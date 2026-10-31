@@ -24363,7 +24363,8 @@ mod tests {
                     demand,
                 )
                 .unwrap();
-            let projection = CompilerInputProjection::from_issued_entries(&[entry]).unwrap();
+            let projection =
+                CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap();
             let mut validation = PackageInterfaceValidation::default();
             let selected =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
@@ -24372,9 +24373,13 @@ mod tests {
                     &validation.inventory,
                 )
                 .unwrap();
-            let output =
-                CapturedCompilerStage::issue(selected, &artifacts, Vec::new(), &mut validation)
-                    .unwrap();
+            let output = CapturedCompilerStage::issue(
+                selected,
+                &artifacts,
+                vec![entry.clone()],
+                &mut validation,
+            )
+            .unwrap();
             crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
                 output.compiler_inputs(),
             )
@@ -30513,7 +30518,7 @@ mod tests {
                     &validation.inventory,
                 )
                 .map_err(compiler_evidence_failure)?;
-            CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
+            CapturedCompilerStage::issue(selection, &artifacts, entries, &mut validation)
                 .map(|stage| stage.compiler_inputs().as_ref().clone())
         })()
         .unwrap();
@@ -30575,7 +30580,7 @@ mod tests {
                     &validation.inventory,
                 )
                 .map_err(compiler_evidence_failure)?;
-            CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
+            CapturedCompilerStage::issue(selection, &artifacts, entries, &mut validation)
                 .map(|stage| stage.compiler_inputs().as_ref().clone())
         })()
         .unwrap();
@@ -30956,7 +30961,7 @@ mod tests {
                 let original = entry.descriptor.id;
                 let projection = interfaces
                     .projection()
-                    .merge(&CompilerInputProjection::from_issued_entries(&[entry]).unwrap())
+                    .merge(&CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap())
                     .unwrap();
                 assert_eq!(
                     projection
@@ -30967,16 +30972,30 @@ mod tests {
                     BTreeSet::from([original])
                 );
                 let mut validation = PackageInterfaceValidation::default();
-                let selected =
+                let mut selected =
                     crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                         &projection,
                         &artifacts.metadata_snapshot(),
                         &validation.inventory,
                     )
                     .unwrap();
-                let output =
-                    CapturedCompilerStage::issue(selected, &artifacts, Vec::new(), &mut validation)
-                        .unwrap();
+                selected.seal_compiler_prefix(&OriginalCompilerInputs::from_issued_support(
+                    &interfaces,
+                ));
+                let output = CapturedCompilerStage::issue(
+                    selected,
+                    &artifacts,
+                    vec![entry.clone()],
+                    &mut validation,
+                )
+                .unwrap();
+                assert!(
+                    output
+                        .producer_certificates()
+                        .iter()
+                        .all(|produced| produced.descriptor.owner == entry.descriptor.owner),
+                    "inherited TYPE inputs are not newly produced values"
+                );
                 crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
                     output.compiler_inputs(),
                 )
@@ -31588,70 +31607,84 @@ mod tests {
         let native = crate::certified_products::tests::recovered_witness_fixtures(&[native])
             .remove(0)
             .product;
-        let support =
-            {
-                let entry = Arc::new(
-                    ArtifactEntry::original(initial.owner.facts.producer, native.clone()).unwrap(),
-                );
-                let artifacts = initial
-                    .artifact_view()
-                    .inventory()
-                    .admit_shared_with_demand(
-                        initial.artifact_view(),
-                        vec![entry.clone()],
-                        crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
-                    )
-                    .unwrap();
-                let requirements =
-                    crate::certified_products::original_native_requirements(&native).unwrap();
-                let value_owner = identity("fixture", "Value");
-                assert!(!requirements.artifact_edges.is_empty());
-                assert!(requirements.artifact_edges.iter().all(|(owner, edge)| owner
-                    == &value_owner
+        let support = {
+            let entry = Arc::new(
+                ArtifactEntry::original(initial.owner.facts.producer, native.clone()).unwrap(),
+            );
+            let artifacts = initial
+                .artifact_view()
+                .inventory()
+                .admit_shared_with_demand(
+                    initial.artifact_view(),
+                    vec![entry.clone()],
+                    crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
+                )
+                .unwrap();
+            let requirements =
+                crate::certified_products::original_native_requirements(&native).unwrap();
+            let value_owner = identity("fixture", "Value");
+            assert!(!requirements.artifact_edges.is_empty());
+            assert!(requirements
+                .artifact_edges
+                .iter()
+                .all(|(owner, edge)| owner == &value_owner
                     && matches!(
                         edge,
                         crate::artifact_inventory::ArtifactDependency::NativeBinding { .. }
                     )));
-                let interfaces = initial
-                    .compiler_source_support()
-                    .selected_interfaces()
-                    .unwrap()
-                    .support_for_owners(vec![value_owner])
-                    .unwrap();
-                assert!(interfaces
-                    .projection()
+            let interfaces = initial
+                .compiler_source_support()
+                .selected_interfaces()
+                .unwrap()
+                .support_for_owners(vec![value_owner])
+                .unwrap();
+            assert!(interfaces
+                .projection()
+                .roles()
+                .iter()
+                .all(|role| role.original().is_none()));
+            let original = entry.descriptor.id;
+            let projection = interfaces
+                .projection()
+                .merge(&CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap())
+                .unwrap();
+            assert_eq!(
+                projection
                     .roles()
                     .iter()
-                    .all(|role| role.original().is_none()));
-                let original = entry.descriptor.id;
-                let projection = interfaces
-                    .projection()
-                    .merge(&CompilerInputProjection::from_issued_entries(&[entry]).unwrap())
-                    .unwrap();
-                assert_eq!(
-                    projection
-                        .roles()
-                        .iter()
-                        .filter_map(CompilerInputRole::original)
-                        .collect::<BTreeSet<_>>(),
-                    BTreeSet::from([original])
-                );
-                let mut validation = PackageInterfaceValidation::default();
-                let selected =
-                    crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
-                        &projection,
-                        &artifacts.metadata_snapshot(),
-                        &validation.inventory,
-                    )
-                    .unwrap();
-                let output =
-                    CapturedCompilerStage::issue(selected, &artifacts, Vec::new(), &mut validation)
-                        .unwrap();
-                crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
-                    output.compiler_inputs(),
+                    .filter_map(CompilerInputRole::original)
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([original])
+            );
+            let mut validation = PackageInterfaceValidation::default();
+            let mut selected =
+                crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
+                    &projection,
+                    &artifacts.metadata_snapshot(),
+                    &validation.inventory,
                 )
-                .unwrap()
-            };
+                .unwrap();
+            selected
+                .seal_compiler_prefix(&OriginalCompilerInputs::from_issued_support(&interfaces));
+            let output = CapturedCompilerStage::issue(
+                selected,
+                &artifacts,
+                vec![entry.clone()],
+                &mut validation,
+            )
+            .unwrap();
+            assert!(
+                output
+                    .producer_certificates()
+                    .iter()
+                    .all(|produced| produced.descriptor.owner == entry.descriptor.owner),
+                "inherited TYPE inputs are not newly produced values"
+            );
+            crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
+                output.compiler_inputs(),
+            )
+            .unwrap()
+        };
         let context = Arc::new(
             initial
                 .as_ref()
@@ -36450,7 +36483,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                     &validation.inventory,
                 )
                 .map_err(compiler_evidence_failure)?;
-            CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
+            CapturedCompilerStage::issue(selection, &artifacts, entries, &mut validation)
                 .map(|stage| stage.compiler_inputs().as_ref().clone())
         })()
         .unwrap();

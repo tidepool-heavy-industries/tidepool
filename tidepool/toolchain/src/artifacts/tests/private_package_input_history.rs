@@ -413,12 +413,29 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         .unwrap(),
     );
     let public_hash = public.semantic_sha256();
+    let full_support = physical.compiler_source_support();
+    let canonical = ArtifactEntry::canonical_artifact_id(original.module_interface());
+    assert!(
+        matches!(full_support.checked_native_input_decision(original_id, canonical, original.owner()).unwrap(),
+        crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) if choices.contains_key(&ORDINAL))
+    );
+    let empty_support = crate::declaration_context::recover_fixture_compiler_support(
+        full_support.projection().clone(),
+        full_support.artifacts().clone(),
+        full_support.native_offers().iter().cloned(),
+        &mut PackageInterfaceValidation::default(),
+    )
+    .unwrap();
+    assert!(
+        matches!(empty_support.checked_native_input_decision(original_id, canonical, original.owner()).unwrap(),
+        crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
+    );
     let empty_request = public
         .prepare_compilation_with_private_input(
             &directory.path().join("empty-private-inputs"),
             &PRODUCER,
             None,
-            Some(physical.clone()),
+            Some(OriginalCompilerInputs::from_issued_support(&empty_support)),
         )
         .unwrap();
     assert!(empty_request.groups.is_empty());
@@ -524,8 +541,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
 
     // Public inheritance retains availability without selecting a body or
     // granting lexical imports for this original.
-    let public_support =
-        crate::artifact_inventory::CompilerSourceSupport::close_complete_output(physical).unwrap();
+    let public_support = empty_support;
     let public_original = Arc::new(
         ExactDeclarationContext::new(&[], &[], Vec::new())
             .unwrap()

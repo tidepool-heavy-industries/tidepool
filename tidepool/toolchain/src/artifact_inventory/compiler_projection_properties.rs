@@ -1782,26 +1782,82 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                                 )
                                 .unwrap();
                                 let inputs = request.compiler_inputs();
+                                let mut validation =
+                                    crate::recovery_artifacts::PackageInterfaceValidation::default(
+                                    );
                                 let continued = crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
-                            inputs, &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-                        ).unwrap();
-                                inputs
-                                    .artifacts()
-                                    .inventory()
-                                    .admit_certified_with_demand(
-                                        inputs.artifacts(),
-                                        vec![Arc::clone(catalog.original(module, version))],
-                                        NativeArtifactDemand::AllGroups,
-                                        &continued,
+                                    inputs, &validation.inventory,
+                                ).unwrap();
+                                let inventory = inputs.artifacts().inventory();
+                                let stage = inventory.bind_segment(
+                                    inputs.artifacts(),
+                                    vec![],
+                                    &continued,
+                                    &mut validation,
+                                )?;
+                                let targets = ORDINALS
+                                    .iter()
+                                    .map(|ordinal| {
+                                        (catalog.original(module, version).as_ref(), *ordinal)
+                                    })
+                                    .collect::<Vec<_>>();
+                                let (prepared, observations) =
+                                    super::tests::source_target_data(&targets);
+                                let observed = AuthenticatedTargetImports::issue(
+                                    &prepared,
+                                    &observations,
+                                    &validation.inventory,
+                                )
+                                .unwrap();
+                                inventory
+                                    .select_native_target(
+                                        stage.captured_stage().physical_cohort(),
+                                        observed,
+                                        None,
+                                        None,
+                                        &[],
+                                        &BTreeMap::new(),
+                                        &mut validation,
                                     )
-                                    .and_then(|view| view.select_admission_roots(vec![root_id]))
+                                    .map(|target| target.artifacts().clone())
                             };
                         let rooted =
                             CompilerSourceSupport::close_complete_output(private.compiler_inputs())
                                 .unwrap()
                                 .certify_original_closure(&selected)
                                 .unwrap();
-                        let empty = receive(private.compiler_inputs().as_ref().clone()).expect_err("Full availability with empty executable roots must refuse direct Original demand");
+                        let full = private.compiler_inputs().compiler_source_support();
+                        let original = catalog.original(module, version);
+                        let ArtifactPayload::Original(product) = &original.payload else {
+                            unreachable!()
+                        };
+                        let canonical =
+                            ArtifactEntry::canonical_artifact_id(product.module_interface());
+                        assert!(
+                            matches!(full.checked_native_input_decision(root_id, canonical, product.owner()).unwrap(),
+                            InputNativeDecision::IssuedChoices(choices) if choices.len() == ORDINALS.len())
+                        );
+                        let empty_support =
+                            crate::declaration_context::recover_fixture_compiler_support(
+                                full.projection().clone(),
+                                full.artifacts().clone(),
+                                full.native_offers().iter().cloned(),
+                                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(
+                                ),
+                            )
+                            .unwrap();
+                        assert!(
+                            matches!(empty_support.checked_native_input_decision(root_id, canonical, product.owner()).unwrap(),
+                            InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
+                        );
+                        let empty = receive(
+                            crate::declaration_context::OriginalCompilerInputs::from_issued_support(
+                                &empty_support,
+                            ),
+                        )
+                        .expect_err(
+                            "an issued empty native choice must refuse target Original demand",
+                        );
                         let CompileError::ArtifactInventory(error) = empty else {
                             panic!("empty continuation must reach the native owner: {empty:?}");
                         };

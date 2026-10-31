@@ -1792,7 +1792,7 @@ fn complete_output_and_support_merge_keep_issued_custody_distinct_from_demand() 
         let output = crate::declaration_context::CapturedCompilerStage::issue(
             selection,
             &base,
-            Vec::new(),
+            entries.clone(),
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
         )
         .unwrap();
