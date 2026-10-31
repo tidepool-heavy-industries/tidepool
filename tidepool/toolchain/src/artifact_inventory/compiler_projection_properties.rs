@@ -1795,11 +1795,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                                     &continued,
                                     &mut validation,
                                 )?;
-                                assert!(stage
-                                    .captured_stage()
-                                    .physical_cohort()
-                                    .producer_certificates()
-                                    .is_empty());
+                                assert!(stage.captured_stage().producer_certificates().is_empty());
                                 let targets = ORDINALS
                                     .iter()
                                     .map(|ordinal| {

@@ -1980,11 +1980,7 @@ fn complete_output_and_support_merge_keep_issued_custody_distinct_from_demand() 
             let physical = receiving_inventory
                 .bind_segment(inputs.artifacts(), vec![], &continuation, &mut validation)
                 .unwrap();
-            assert!(physical
-                .captured_stage()
-                .physical_cohort()
-                .producer_certificates()
-                .is_empty());
+            assert!(physical.captured_stage().producer_certificates().is_empty());
             let root_entry = catalog.originals.first().expect("actual history root");
             let (prepared, accepted) =
                 super::tests::source_target_data(&[(root_entry.as_ref(), 3)]);

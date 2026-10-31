@@ -24477,10 +24477,7 @@ mod tests {
                 Vec::new(),
                 &mut validation,
             )?;
-            assert!(physical
-                .physical_cohort()
-                .producer_certificates()
-                .is_empty());
+            assert!(physical.producer_certificates().is_empty());
             let observed =
                 AuthenticatedTargetImports::issue(&prepared, &accepted, &validation.inventory)
                     .map_err(compiler_evidence_failure)?;

@@ -471,7 +471,6 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         .unwrap();
     assert!(empty_fixed
         .captured_stage()
-        .physical_cohort()
         .producer_certificates()
         .is_empty());
     let observed = certified_products::AuthenticatedTargetImports::issue(
