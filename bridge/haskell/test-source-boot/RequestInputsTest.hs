@@ -686,35 +686,39 @@ sourceEvidenceEquality = do
             ,("row_duplicate",rows ++ rows)]
           pairs = [("equal",selected,selected),("empty",empty,empty)
                   ,("independent",selected,SourceSelectedOriginals rows (makeEvidence 16))]
-            ++ [(label,selected,SourceSelectedOriginals rows other) | (label,other) <- evidenceChanges]
-            ++ [(label,selected,SourceSelectedOriginals other evidence) | (label,other) <- rowChanges]
-          (label,left,right) = pairs !! (choice `mod` length pairs)
+            ++ [(caseName,selected,SourceSelectedOriginals rows other) | (caseName,other) <- evidenceChanges]
+            ++ [(caseName,selected,SourceSelectedOriginals other evidence) | (caseName,other) <- rowChanges]
+          (caseName,left,right) = pairs !! (choice `mod` length pairs)
           leftEvidence = selectedOriginalEvidence left
           rightEvidence = selectedOriginalEvidence right
           renderedEqual = renderDependencyEvidence leftEvidence == renderDependencyEvidence rightEvidence
           oldEqual = selectedOriginalRows left == selectedOriginalRows right && renderedEqual
-          coverage property' = foldr (\(name,_,_) -> cover 0.2 (label == name) name) property' pairs
+          observedTokens = if caseName == "empty" then [] else
+            if caseName == "independent" then tokens else take 16 tokens
+          coverage property' = foldr (\(name,_,_) -> cover 0.2 (caseName == name) name) property' pairs
       in checkCoverage $ coverage $
         cover 5 (left == right) "equal pairs" $
-        cover 5 (any (any (`elem` "\NUL\"\\\n\r\t")) tokens) "escaped text" $
-        cover 5 (any (any (> '\x7f')) tokens) "Unicode text" $
+        cover 5 (any (any (`elem` escapedCharacters)) observedTokens) "escaped text" $
+        cover 5 (any (any (> '\x7f')) observedTokens) "Unicode text" $
         cover 10 (fst flags) "selected resolution" $
         cover 10 (not (fst flags)) "unselected resolution" $
         cover 10 (snd flags) "selected import" $
         cover 10 (not (snd flags)) "unselected import" $
         foldr (\index -> cover 5 (productIndex == index) ("product " ++ show index))
           (foldr (\index -> cover 10 (qualifierIndex == index) ("qualifier " ++ show index))
-            (counterexample label $ conjoin
+            (counterexample caseName $ conjoin
               [ (leftEvidence == rightEvidence) === renderedEqual
               , (left == right) === oldEqual
-              , property (label `elem` ["equal","empty","independent"] || not oldEqual)
+              , property (caseName `elem` ["equal","empty","independent"] || not oldEqual)
               ]) [0..2]) [0..4]
   unless (isSuccess result) (fail "structural source evidence equality differs from its rendered relation")
   where
+    escapedCharacters :: String
+    escapedCharacters = "\NUL\"\\\n\r\t"
     generateCase :: Gen ([String],Int,Int,Int,(Bool,Bool))
     generateCase = (,,,,)
       <$> vectorOf 32 (resize 6 (listOf (frequency
-        [(6,chooseEnum ('a','z')),(1,elements "\NUL\"\\\n\r\t"),(1,elements "λ中🙂")])))
+        [(6,chooseEnum ('a','z')),(1,elements escapedCharacters),(1,elements "λ中🙂")])))
       <*> frequency [(2,pure 0),(1,pure 1),(17,chooseInt (2,10000))]
       <*> chooseInt (0,4) <*> chooseInt (0,2) <*> arbitrary
 
