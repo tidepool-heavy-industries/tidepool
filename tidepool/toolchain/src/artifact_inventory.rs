@@ -13587,7 +13587,7 @@ mod tests {
                     .with_new_product_dependencies(&view.metadata_snapshot(), &requirements)
                     .unwrap();
                 let issued = crate::declaration_context::CapturedCompilerStage::issue(
-                    &mut selection,
+                    selection,
                     &view,
                     vec![native.clone()],
                     &mut validation,
@@ -13596,8 +13596,7 @@ mod tests {
                 let output = issued;
                 let completed =
                     CompilerSourceSupport::close_complete_output(output.compiler_inputs()).unwrap();
-                let closure = selection
-                    .selected_original_closure(output.issued_artifacts())
+                let closure = output.output().selected_original_closure()
                     .unwrap();
                 supports.push(completed.certify_original_closure(&closure).unwrap());
             }
@@ -13793,7 +13792,7 @@ mod tests {
             )
             .unwrap();
             let issued = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut current,
+                current,
                 &physical,
                 entries,
                 &mut operation,
@@ -13809,8 +13808,7 @@ mod tests {
                 .iter()
                 .all(|offer| offer.is_full()));
 
-            let closure = current
-                .selected_original_closure(issued.issued_artifacts())
+            let closure = issued.output().selected_original_closure()
                 .unwrap();
             let expected = closure
                 .native_closure()
@@ -14025,7 +14023,7 @@ mod tests {
                 .with_new_product_dependencies(&physical.metadata_snapshot(), &requirements)
                 .unwrap();
             let issued = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 &physical,
                 vec![native.clone()],
                 &mut validation,
@@ -14034,8 +14032,7 @@ mod tests {
             let output = issued;
             let completed =
                 CompilerSourceSupport::close_complete_output(output.compiler_inputs()).unwrap();
-            let closure = selection
-                .selected_original_closure(output.issued_artifacts())
+            let closure = output.output().selected_original_closure()
                 .unwrap();
             let selected = completed.certify_original_closure(&closure).unwrap();
             let groups = selected.artifacts().capture_graph_selection().native_groups;
@@ -14063,7 +14060,7 @@ mod tests {
                 )
                 .unwrap();
             let output = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 &physical,
                 vec![values.clone()],
                 &mut validation,
@@ -14755,7 +14752,7 @@ mod tests {
                 )
                 .unwrap();
             let inputs = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 &physical,
                 vec![entry.clone()],
                 &mut validation,
@@ -18026,7 +18023,7 @@ mod tests {
                 )
                 .unwrap();
             let output = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 physical,
                 entries,
                 &mut validation,
@@ -18364,7 +18361,7 @@ mod tests {
             )
             .unwrap();
         let alternate_output = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut alternate_selection,
+            alternate_selection,
             &alternate_physical,
             alternate_entries,
             &mut validation,
@@ -22513,7 +22510,7 @@ mod tests {
         let mut competing = selection.clone();
         assert!(matches!(
             crate::declaration_context::CapturedCompilerStage::issue(
-                &mut competing,
+                competing,
                 &baseline,
                 vec![Arc::clone(&incoming), Arc::clone(&previous)],
                 &mut validation,
@@ -22523,7 +22520,7 @@ mod tests {
                     if artifact == incoming.descriptor.id)
         ));
         let stage = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             &baseline,
             vec![Arc::clone(&incoming)],
             &mut validation,
@@ -24138,7 +24135,7 @@ mod tests {
             )
             .unwrap();
         let output = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             &view,
             view.entries(),
             &mut validation,

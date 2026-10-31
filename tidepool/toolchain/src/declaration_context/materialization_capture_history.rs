@@ -754,7 +754,7 @@ fn captured_dependency_graph_files_keep_their_issued_directories() {
             )
             .unwrap();
         let output = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             &physical,
             vec![b.clone()],
             &mut validation,
@@ -902,7 +902,7 @@ fn captured_dependency_graph_files_keep_their_issued_directories() {
             )
             .unwrap();
         let output = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             &physical,
             vec![a.clone()],
             &mut validation,

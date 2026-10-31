@@ -17060,7 +17060,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let stage = CapturedCompilerStage::issue(
-            &mut produced,
+            produced,
             &physical,
             vec![Arc::clone(&entry)],
             &mut validation,
@@ -18993,7 +18993,7 @@ pub(crate) mod tests {
                 .unwrap();
             let inventory = crate::artifact_inventory::ArtifactInventory::default();
             let captured = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selected,
+                selected,
                 &inventory.empty_view(),
                 vec![canonical, entry],
                 &mut PackageInterfaceValidation::with_inventory(Arc::clone(&operation)),
@@ -19449,7 +19449,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let output = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selected,
+            selected,
             &physical,
             vec![entry.clone(), other_entry.clone()],
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
@@ -19699,7 +19699,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let captured = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut passive_selection,
+            passive_selection,
             &inventory.empty_view(),
             vec![
                 Arc::new(ArtifactEntry::canonical(product.module_interface().clone())),
@@ -20123,7 +20123,7 @@ pub(crate) mod tests {
         let before = source.artifacts().capture_graph_selection();
         let fresh_id = fresh_entry.descriptor.id;
         let issued = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut fresh_selection,
+            fresh_selection,
             source.artifacts(),
             vec![fresh_entry],
             &mut crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(Arc::clone(
@@ -20159,8 +20159,7 @@ pub(crate) mod tests {
             .descriptor
             .owner
             .clone();
-        let publication = fresh_selection
-            .produced_authored_original_publication(issued.physical_cohort(), &produced_owner)
+        let publication = issued.output().produced_authored_original_publication( &produced_owner)
             .unwrap();
         let receipt = fresh_selection
             .produced_source_receipt(&produced_owner, issued.issued_artifacts())
@@ -20304,8 +20303,7 @@ pub(crate) mod tests {
         assert!(carried
             .produced_authored_original_publication(issued.physical_cohort(), &produced_owner,)
             .is_err());
-        assert!(fresh_selection
-            .produced_authored_original_publication(output.physical_cohort(), &produced_owner,)
+        assert!(output.output().produced_authored_original_publication( &produced_owner,)
             .is_err());
 
         let empty_product = fixture_finalized_product(
@@ -20343,14 +20341,13 @@ pub(crate) mod tests {
             )
             .unwrap();
         let empty_output = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut empty_selection,
+            empty_selection,
             source.artifacts(),
             vec![empty_entry],
             &mut PackageInterfaceValidation::with_inventory(Arc::clone(&operation)),
         )
         .unwrap();
-        let empty_publication = empty_selection
-            .produced_authored_original_publication(empty_output.physical_cohort(), &empty_owner)
+        let empty_publication = empty_output.output().produced_authored_original_publication( &empty_owner)
             .unwrap();
         assert!(empty_publication
             .native_closure()
@@ -20484,7 +20481,7 @@ pub(crate) mod tests {
             CertifiedSourceSelection::from_compiler_projection(&projection, &metadata, &operation)
                 .unwrap();
         let output = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selected,
+            selected,
             &both,
             vec![entry.clone()],
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
@@ -20633,7 +20630,7 @@ pub(crate) mod tests {
             &view.metadata_snapshot().artifacts[&entry.descriptor.id]
         ));
         let output = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selected,
+            selected,
             &view,
             vec![entry.clone()],
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
@@ -20986,7 +20983,7 @@ pub(crate) mod tests {
             );
             assert_namespace_ids(&selection, &view, namespace_original);
             let stage = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 &view,
                 vec![native.clone()],
                 &mut PackageInterfaceValidation::with_inventory(Arc::clone(&operation)),
@@ -21398,7 +21395,7 @@ pub(crate) mod tests {
                         )
                         .unwrap();
                     let result = crate::declaration_context::CapturedCompilerStage::issue(
-                        &mut selection,
+                        selection,
                         request.artifacts(),
                         vec![fresh_entry.clone()],
                         &mut PackageInterfaceValidation::with_inventory(Arc::clone(&operation)),
@@ -21792,7 +21789,7 @@ pub(crate) mod tests {
                                 .unwrap();
                         }
                         let result = crate::declaration_context::CapturedCompilerStage::issue(
-                            &mut selection,
+                            selection,
                             input.artifacts(),
                             output_indices
                                 .iter()
@@ -22183,7 +22180,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             let stage = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 parent_request.compiler_inputs().artifacts(),
                 vec![parent_entry.clone()],
                 &mut PackageInterfaceValidation::with_inventory(Arc::clone(&operation)),
@@ -22646,7 +22643,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let completed = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             input.artifacts(),
             vec![original.clone()],
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
@@ -23248,7 +23245,7 @@ pub(crate) mod tests {
                     )
                     .unwrap();
                 let completed = crate::declaration_context::CapturedCompilerStage::issue(
-                    &mut selection,
+                    selection,
                     input.artifacts(),
                     vec![output_entry.clone()],
                     &mut PackageInterfaceValidation::with_inventory(Arc::clone(&operation)),
@@ -23548,7 +23545,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             let stage = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 request.compiler_inputs().artifacts(),
                 vec![output.clone()],
                 &mut PackageInterfaceValidation::with_inventory(Arc::clone(&operation)),
@@ -23803,7 +23800,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let result = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             request.artifacts(),
             vec![Arc::new(
                 ArtifactEntry::original(producer.sha256(), fresh.clone()).unwrap(),
@@ -25510,7 +25507,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 let stage = crate::declaration_context::CapturedCompilerStage::issue(
-                    &mut selection,
+                    selection,
                     &inventory.empty_view(),
                     vec![entry.clone()],
                     &mut validation,
@@ -25854,7 +25851,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 let completed = crate::declaration_context::CapturedCompilerStage::issue(
-                    &mut physical,
+                    physical,
                     &inventory.empty_view(),
                     vec![entry.clone()],
                     &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
@@ -25962,7 +25959,7 @@ pub(crate) mod tests {
             let current_output = if mode == "current" {
                 Some(
                     crate::declaration_context::CapturedCompilerStage::issue(
-                        &mut selection,
+                        selection,
                         request.compiler_inputs().artifacts(),
                         vec![entry.clone()],
                         &mut validation,
@@ -26388,7 +26385,7 @@ pub(crate) mod tests {
         let future_owner = (product.owner().unit.clone(), future_module);
         let mut physical_validation = PackageInterfaceValidation::default();
         let completed = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut physical,
+            physical,
             &inventory.empty_view(),
             entries.clone(),
             &mut physical_validation,
@@ -26409,7 +26406,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(matches!(
             crate::declaration_context::CapturedCompilerStage::issue(
-                &mut premature,
+                premature,
                 &inventory.empty_view(),
                 vec![native.clone()],
                 &mut PackageInterfaceValidation::default(),
@@ -26606,7 +26603,7 @@ pub(crate) mod tests {
             )
             .map_err(evidence)?;
         crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             input.artifacts(),
             vec![entry],
             validation,
@@ -27126,14 +27123,13 @@ pub(crate) mod tests {
             .with_new_product_dependencies(&physical.metadata_snapshot(), &requirements)
             .unwrap();
         let output = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut original,
+            original,
             &physical,
             vec![r_entry.clone()],
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
         )
         .unwrap();
-        let closure = original
-            .selected_original_closure(output.issued_artifacts())
+        let closure = output.output().selected_original_closure()
             .unwrap();
         eprintln!(
             "initial completed native rows: R={:?} G={:?}; R={} G={}",
@@ -27278,7 +27274,7 @@ pub(crate) mod tests {
         // Complete the general PrivateAvailability issuer before the bound
         // consumer: J's exact input closure contains the old binding of G7.
         let finished = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut current,
+            current,
             request.artifacts(),
             entries.clone(),
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
@@ -27443,7 +27439,7 @@ pub(crate) mod tests {
         // their equal logical key cannot erase either dependency history.
         let complete =
             CompilerSourceSupport::close_complete_output(finished.compiler_inputs()).unwrap();
-        let closure = current.selected_original_closure(&target).unwrap();
+        let closure = finished.output().selected_original_closure().unwrap();
         let selected = complete.certify_original_closure(&closure).unwrap();
         let context = ExactDeclarationContext::new(&[], &[], vec![])
             .unwrap()
@@ -28767,12 +28763,12 @@ pub(crate) mod tests {
                     },
                 ]),
             );
-            let selection = completed.source_selection();
-            selection.selected_original_closure(early).unwrap();
-            assert!(selection
-                .selected_authored_original_closure(early, "fixture", "Absent")
+            let output = completed.captured_stage().output();
+            output.selected_original_closure().unwrap();
+            assert!(output
+                .selected_authored_original_closure("fixture", "Absent")
                 .is_err());
-            let result = selection.selected_authored_original_closure(early, "fixture", "Authored");
+            let result = output.selected_authored_original_closure("fixture", "Authored");
             assert_eq!(early.selected_native_groups(), before);
             let closure = result.unwrap();
             assert_eq!(closure.products(), &[authored.clone()]);
@@ -28893,9 +28889,7 @@ pub(crate) mod tests {
                             assert_eq!(completed.is_ok(), expected);
                             if let Ok(completed) = completed {
                                 let closure = completed
-                                    .source_selection()
-                                    .selected_authored_original_closure(
-                                        completed.captured_stage().issued_artifacts(),
+                                    .captured_stage().output().selected_authored_original_closure(
                                         "fixture",
                                         "AuthoredTypes",
                                     )
@@ -28909,9 +28903,7 @@ pub(crate) mod tests {
                             assert_eq!(
                                 initial.as_ref().is_ok_and(|completed| {
                                     completed
-                                        .source_selection()
-                                        .selected_authored_original_closure(
-                                            completed.captured_stage().issued_artifacts(),
+                                        .captured_stage().output().selected_authored_original_closure(
                                             "fixture",
                                             "AuthoredTypes",
                                         )
@@ -28964,7 +28956,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(
-            selection.selected_original_closure(&early).is_err(),
+            inventory.admit_certified_with_demand(
+                &early, entries.clone(), NativeArtifactDemand::AllGroups, &selection,
+            ).is_err(),
             "partial recovered graph custody cannot authorize an unavailable whole original"
         );
         assert!(
@@ -29047,9 +29041,7 @@ pub(crate) mod tests {
                 .bind_segment(&available, entries, &selection, &mut validation)
                 .unwrap();
             let result = completed
-                .source_selection()
-                .selected_original_closure_excluding_module(
-                    completed.captured_stage().issued_artifacts(),
+                .captured_stage().output().selected_original_closure_excluding_module(
                     "fixture",
                     probe_name,
                 );
@@ -33803,7 +33795,7 @@ pub(crate) mod tests {
                     .unwrap();
                 let mut selection = initial.source_selection().clone();
                 let stage = crate::declaration_context::CapturedCompilerStage::issue(
-                    &mut selection,
+                    selection,
                     &inventory.empty_view(),
                     entries,
                     &mut PackageInterfaceValidation::with_inventory(Arc::clone(parsed.operation())),
@@ -34223,7 +34215,7 @@ None,
                 );
                 let mut selection = issued.source_selection().clone();
                 let stage = crate::declaration_context::CapturedCompilerStage::issue(
-                    &mut selection,
+                    selection,
                     inputs.artifacts(),
                     vec![entry],
                     &mut PackageInterfaceValidation::with_inventory(Arc::clone(parsed.operation())),
@@ -34782,10 +34774,7 @@ None,
             }),
             "the new G7 declaration imports the existing A original"
         );
-        let selected = planned
-            .certified
-            .source_selection()
-            .selected_original_closure(&view)
+        let selected = planned.completed_output().selected_original_closure()
             .unwrap();
         let selected_fresh = selected
             .products()
@@ -34971,7 +34960,7 @@ None,
                     .unwrap();
                 let mut selection = initial.source_selection().clone();
                 let stage = crate::declaration_context::CapturedCompilerStage::issue(
-                    &mut selection,
+                    selection,
                     &inventory.empty_view(),
                     entries,
                     &mut PackageInterfaceValidation::with_inventory(Arc::clone(parsed.operation())),
@@ -35071,7 +35060,7 @@ None,
                         .unwrap();
                     let mut selection = marker_certified.source_selection().clone();
                     let stage = crate::declaration_context::CapturedCompilerStage::issue(
-                        &mut selection,
+                        selection,
                         &inventory.empty_view(),
                         entries,
                         &mut PackageInterfaceValidation::with_inventory(Arc::clone(
@@ -35336,7 +35325,7 @@ None,
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
             let stage = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 request.compiler_inputs().artifacts(),
                 output_entries,
                 &mut PackageInterfaceValidation::with_inventory(Arc::clone(parsed.operation())),
@@ -35863,7 +35852,7 @@ None,
                     let inputs = request.compiler_inputs();
                     let mut selection = certified.source_selection().clone();
                     let stage = crate::declaration_context::CapturedCompilerStage::issue(
-                        &mut selection,
+                        selection,
                         inputs.artifacts(),
                         entries,
                         &mut PackageInterfaceValidation::with_inventory(Arc::clone(

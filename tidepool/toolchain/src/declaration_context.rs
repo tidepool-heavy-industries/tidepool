@@ -22055,7 +22055,7 @@ mod tests {
                 )
                 .map_err(compiler_evidence_failure)?;
             crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 &inventory.empty_view(),
                 entries,
                 &mut validation,
@@ -24373,7 +24373,7 @@ mod tests {
                 )
                 .unwrap();
             let output = CapturedCompilerStage::issue(
-                &mut selected,
+                selected,
                 &artifacts,
                 Vec::new(),
                 &mut validation,
@@ -24442,7 +24442,7 @@ mod tests {
                 )
                 .map_err(compiler_evidence_failure)?;
             let physical = CapturedCompilerStage::issue(
-                &mut selected,
+                selected,
                 inputs.artifacts(),
                 Vec::new(),
                 &mut validation,
@@ -24692,7 +24692,7 @@ mod tests {
                 )
                 .unwrap();
             let physical = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selected,
+                selected,
                 actual.artifacts(),
                 Vec::new(),
                 &mut validation,
@@ -30517,7 +30517,7 @@ mod tests {
                     &validation.inventory,
                 )
                 .map_err(compiler_evidence_failure)?;
-            CapturedCompilerStage::issue(&mut selection, &artifacts, Vec::new(), &mut validation)
+            CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
                 .map(|stage| stage.compiler_inputs().as_ref().clone())
         })()
         .unwrap();
@@ -30579,7 +30579,7 @@ mod tests {
                     &validation.inventory,
                 )
                 .map_err(compiler_evidence_failure)?;
-            CapturedCompilerStage::issue(&mut selection, &artifacts, Vec::new(), &mut validation)
+            CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
                 .map(|stage| stage.compiler_inputs().as_ref().clone())
         })()
         .unwrap();
@@ -30979,7 +30979,7 @@ mod tests {
                     )
                     .unwrap();
                 let output = CapturedCompilerStage::issue(
-                    &mut selected,
+                    selected,
                     &artifacts,
                     Vec::new(),
                     &mut validation,
@@ -31030,7 +31030,7 @@ mod tests {
                 )
                 .unwrap();
             let physical = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 inputs.artifacts(),
                 Vec::new(),
                 &mut validation,
@@ -31653,7 +31653,7 @@ mod tests {
                     )
                     .unwrap();
                 let output = CapturedCompilerStage::issue(
-                    &mut selected,
+                    selected,
                     &artifacts,
                     Vec::new(),
                     &mut validation,
@@ -31713,7 +31713,7 @@ mod tests {
                 )
                 .unwrap();
             let physical = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 inputs.artifacts(),
                 Vec::new(),
                 &mut validation,
@@ -33172,7 +33172,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
         &projection, &artifacts.metadata_snapshot(),
         &validation.inventory,
     ).map_err(compiler_evidence_failure)?;
-    CapturedCompilerStage::issue(&mut selection, &inventory.empty_view(), entries, &mut validation)
+    CapturedCompilerStage::issue(selection, &inventory.empty_view(), entries, &mut validation)
     .map(|stage| stage.compiler_inputs().as_ref().clone())
 })()
             .unwrap();
@@ -36462,7 +36462,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
                     &validation.inventory,
                 )
                 .map_err(compiler_evidence_failure)?;
-            CapturedCompilerStage::issue(&mut selection, &artifacts, Vec::new(), &mut validation)
+            CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
                 .map(|stage| stage.compiler_inputs().as_ref().clone())
         })()
         .unwrap();
@@ -36593,7 +36593,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
             )
             .unwrap();
         let physical = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             inputs.artifacts(),
             Vec::new(),
             &mut validation,
@@ -36985,7 +36985,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
                     &validation.inventory,
                 )
                 .map_err(compiler_evidence_failure)?;
-            CapturedCompilerStage::issue(&mut selection, &artifacts, Vec::new(), &mut validation)
+            CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
                 .map(|stage| stage.compiler_inputs().as_ref().clone())
         })()
         .unwrap();

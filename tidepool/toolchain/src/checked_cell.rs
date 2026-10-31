@@ -5389,7 +5389,7 @@ mod tests {
                 )
                 .unwrap();
             let stage = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 &artifacts,
                 vec![entry],
                 &mut validation,

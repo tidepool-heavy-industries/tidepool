@@ -11938,7 +11938,7 @@ mod tests {
             )
             .unwrap();
         let completed = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             &inventory.empty_view(),
             vec![entry.clone()],
             &mut validation,

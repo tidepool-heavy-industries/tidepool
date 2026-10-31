@@ -582,8 +582,8 @@ fn raw_original_rebinding_refuses_each_exact_unearned_group() {
                 .collect::<Vec<_>>(),
             vec![original_ordinal]
         );
-        let selected = selection
-            .selected_original_closure(issued.completed_output().artifacts())
+        let selected = issued.completed_output()
+            .selected_original_closure()
             .unwrap();
         assert_eq!(selected.products().len(), 1);
         assert_eq!(selected.products()[0].owner(), product.owner());
@@ -658,10 +658,14 @@ fn raw_original_rebinding_refuses_each_exact_unearned_group() {
                 .collect::<Vec<_>>(),
             vec![expected_original]
         );
-        let result = selection.selected_original_closure(&raw);
+        let result = raw.inventory().admit_certified_with_demand(
+            &raw,
+            vec![raw.entries().into_iter().find(|entry| entry.descriptor.id == expected_original).unwrap()],
+            crate::artifact_inventory::NativeArtifactDemand::AllGroups,
+            selection,
+        );
         assert!(
-            matches!(result, Err(CertificationError::OriginalClosure(ref error))
-                if matches!(error.as_ref(), crate::CompileError::ArtifactInventory(error)
+            matches!(result, Err(crate::CompileError::ArtifactInventory(ref error))
                     if matches!(error.failure,
                         ArtifactInventoryFailure::NativeGroupUnavailable {
                             artifact, original_ordinal: refused_ordinal,
@@ -671,7 +675,7 @@ fn raw_original_rebinding_refuses_each_exact_unearned_group() {
                             selected_original, canonical, selected_canonical,
                         }) if *selected_original == raw_binding(expected_original)
                             && *canonical == expected_canonical
-                            && *selected_canonical == raw_binding(expected_canonical)))),
+                            && *selected_canonical == raw_binding(expected_canonical))),
             "raw singleton group {original_ordinal} must retain its exact issuer refusal: {result:?}"
         );
         let retained = issued
@@ -679,7 +683,8 @@ fn raw_original_rebinding_refuses_each_exact_unearned_group() {
             .artifacts()
             .retain_custody(&raw)
             .unwrap();
-        let selected = selection.selected_original_closure(&retained).unwrap();
+        assert_eq!(retained.capture_graph_selection().namespace, issued.completed_output().artifacts().capture_graph_selection().namespace);
+        let selected = issued.completed_output().selected_original_closure().unwrap();
         assert_eq!(selected.products().len(), 1);
         assert_eq!(selected.products()[0].owner(), product.owner());
     }
@@ -771,17 +776,18 @@ fn selected_planned_original_survives_multiversion_custody_at_consumer_boundary(
         }
         deliberately_missing.insert(original_ordinal);
     }
-    let rebound_result = current
-        .certified
-        .source_selection()
-        .selected_original_closure(&rebound);
+    let rebound_result = rebound.inventory().admit_certified_with_demand(
+        &rebound,
+        vec![rebound.entries().into_iter().find(|entry| entry.descriptor.id == artifact).unwrap()],
+        crate::artifact_inventory::NativeArtifactDemand::AllGroups,
+        current.certified.source_selection(),
+    );
     assert!(
         matches!(&rebound_result,
-        Err(CertificationError::OriginalClosure(error)) if matches!(error.as_ref(),
-            crate::CompileError::ArtifactInventory(error) if matches!(&error.failure,
+        Err(crate::CompileError::ArtifactInventory(error)) if matches!(&error.failure,
                 crate::artifact_inventory::ArtifactInventoryFailure::NativeGroupUnavailable {
                     artifact: refused, original_ordinal,
-                } if *refused == artifact && deliberately_missing.contains(original_ordinal)))),
+                } if *refused == artifact && deliberately_missing.contains(original_ordinal))),
         "the exact current Original must refuse a deliberately missing required group: {:?}",
         rebound_result.as_ref().err(),
     );
@@ -810,10 +816,7 @@ fn selected_planned_original_survives_multiversion_custody_at_consumer_boundary(
                 .flat_map(|version| version.completed_output().artifacts().artifact_ids())
                 .collect()
         );
-        let originals = current
-            .certified
-            .source_selection()
-            .selected_original_closure(&view)
+        let originals = current.completed_output().selected_original_closure()
             .unwrap();
         assert_eq!(originals.products().len(), 1);
         assert_eq!(originals.products()[0].owner(), &selected_owner);
@@ -978,10 +981,7 @@ fn selected_planned_original_matches_generated_issue_and_retention_history() {
                     .flat_map(|version| version.completed_output().artifacts().artifact_ids())
                     .collect()
             );
-            let selected = selected_issue
-                .certified
-                .source_selection()
-                .selected_original_closure(&view)
+            let selected = selected_issue.completed_output().selected_original_closure()
                 .unwrap();
             prop_assert_eq!(selected.products().len(), 1);
             prop_assert_eq!(selected.products()[0].owner(), &selected_owner);

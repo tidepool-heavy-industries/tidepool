@@ -751,7 +751,7 @@ fn original_role_preview_keeps_exact_native_identity_and_refuses_substitution() 
         )
         .unwrap();
     let substitute_output = crate::declaration_context::CapturedCompilerStage::issue(
-        &mut substitute_selection,
+        substitute_selection,
         &substitute_view,
         vec![substitute_entry],
         &mut validation,
@@ -885,7 +885,7 @@ fn preview_reuses_selected_original_with_issued_group_custody() {
         )
         .unwrap();
     let candidate = crate::declaration_context::CapturedCompilerStage::issue(
-        &mut selection,
+        selection,
         &artifacts,
         vec![fixture.original.clone()],
         &mut validation,

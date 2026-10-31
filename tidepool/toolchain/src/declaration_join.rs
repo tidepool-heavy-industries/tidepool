@@ -3794,7 +3794,7 @@ mod authored_tests {
                 )
                 .unwrap();
             let physical = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 inputs.artifacts(),
                 Vec::new(),
                 &mut validation,

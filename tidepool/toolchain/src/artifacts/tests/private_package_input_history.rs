@@ -394,8 +394,8 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         [initial_binding]
     );
     let closure = issued
-        .source_selection()
-        .selected_original_closure(initial_target.artifacts())
+        .output()
+        .selected_original_closure()
         .unwrap();
     let published =
         crate::artifact_inventory::CompilerSourceSupport::close_complete_output(physical)

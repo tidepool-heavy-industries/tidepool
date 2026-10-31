@@ -441,7 +441,7 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
                         &IssuedGroupCandidates::bind(Arc::from([]), std::slice::from_ref(&product)).unwrap(),
                     ).unwrap();
                     let completed = crate::declaration_context::CapturedCompilerStage::issue(
-                        &mut selection, request.compiler_inputs().artifacts(), vec![output.clone()],
+                        selection, request.compiler_inputs().artifacts(), vec![output.clone()],
                         &mut PackageInterfaceValidation::default(),
                     ).unwrap();
                     let actual_role = &completed.compiler_inputs().role_projection().snapshot_roles()[&output.descriptor.owner];

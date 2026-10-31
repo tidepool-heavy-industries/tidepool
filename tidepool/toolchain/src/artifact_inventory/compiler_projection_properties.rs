@@ -723,7 +723,7 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
             )
             .unwrap();
         let issued = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             &physical,
             entries,
             &mut validation,
@@ -783,8 +783,8 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
                 }
             }
         }
-        let closure = selection
-            .selected_original_closure(output.issued_artifacts())
+        let closure = output.output()
+            .selected_original_closure()
             .unwrap();
         let support = empty.certify_original_closure(&closure).unwrap();
         // Compiler roles and Full availability retain every fixture body without
@@ -1622,7 +1622,10 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             );
                         };
                     assert!(
-                        selection.selected_original_closure(available).is_err(),
+                        available.inventory().admit_certified_with_demand(
+                            available, vec![Arc::clone(catalog.original(module, version))],
+                            NativeArtifactDemand::AllGroups, &selection,
+                        ).is_err(),
                         "logical group demand cannot replace an issued compiler-input owner"
                     );
 
@@ -1658,7 +1661,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                         &phase_validation.inventory,
                     ).unwrap();
                     let issued = crate::declaration_context::CapturedCompilerStage::issue(
-                        &mut physical_selection,
+                        physical_selection,
                         &inventory.empty_view(),
                         entries,
                         &mut phase_validation,
@@ -1727,9 +1730,8 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             expected_carriers.values().collect::<BTreeSet<_>>().len(),
                             "each issuing carrier records its canonical binding"
                         );
-                        let selected = physical_selection
+                        let selected = private.output()
                             .selected_authored_original_closure(
-                                private.issued_artifacts(),
                                 &owner(module).unit,
                                 &owner(module).module,
                             )
@@ -1764,7 +1766,10 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                                 let continued = crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
                             inputs, &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
                         ).unwrap();
-                                continued.selected_original_closure(inputs.artifacts())
+                                inputs.artifacts().inventory().admit_certified_with_demand(
+                                    inputs.artifacts(), vec![Arc::clone(catalog.original(module, version))],
+                                    NativeArtifactDemand::AllGroups, &continued,
+                                ).and_then(|view| view.select_admission_roots(vec![root_id]))
                             };
                         let rooted =
                             CompilerSourceSupport::close_complete_output(private.compiler_inputs())
@@ -1772,14 +1777,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                                 .certify_original_closure(&selected)
                                 .unwrap();
                         let empty = receive(private.compiler_inputs().as_ref().clone()).expect_err("Full availability with empty executable roots must refuse direct Original demand");
-                        let crate::certified_products::CertificationError::OriginalClosure(error) =
-                            empty
-                        else {
-                            panic!(
-                                "empty continuation must reach its root-choice refusal: {empty:?}"
-                            );
-                        };
-                        let CompileError::ArtifactInventory(error) = *error else {
+                        let CompileError::ArtifactInventory(error) = empty else {
                             panic!("empty continuation must reach the native owner: {error:?}");
                         };
                         assert!(
@@ -1793,9 +1791,9 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             crate::declaration_context::OriginalCompilerInputs::from_issued_support(
                                 &rooted,
                             );
-                        let original = receive(private).unwrap();
-                        assert_original(&original);
-                        let actual = original.native_closure();
+                        assert_original(&selected);
+                        let actual = receive(private).unwrap();
+                        assert_eq!(actual.selected_native_groups(), expected_groups);
                         assert_eq!(
                             actual.capture_graph_selection().native_groups,
                             expected_exact,

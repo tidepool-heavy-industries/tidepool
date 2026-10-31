@@ -1790,7 +1790,7 @@ fn complete_output_and_support_merge_keep_issued_custody_distinct_from_demand() 
             )
             .unwrap();
         let output = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             &base,
             Vec::new(),
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
@@ -1912,7 +1912,7 @@ fn complete_output_and_support_merge_keep_issued_custody_distinct_from_demand() 
                 &crate::declaration_context::ProtectedScaffoldRequirements::default(),
             )
             .unwrap();
-        let closure = selection.selected_original_closure(&completed).unwrap();
+        let closure = output.output().selected_original_closure().unwrap();
         let opted = merged.certify_original_closure(&closure).unwrap();
         let required = catalog.group_closure(&root_groups(0));
         let expected_groups = identities

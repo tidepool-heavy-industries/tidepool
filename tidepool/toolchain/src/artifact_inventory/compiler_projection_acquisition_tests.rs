@@ -1203,7 +1203,7 @@ fn assert_current_producer_excludes_historical_original(
         .unwrap();
     assert!(pending.has_unissued_current_native_products());
     let captured = crate::declaration_context::CapturedCompilerStage::issue(
-        &mut pending,
+        pending,
         source.issued_artifacts(),
         vec![Arc::clone(current), Arc::clone(historical)],
         &mut validation,

@@ -3852,7 +3852,7 @@ mod normalized_dependency_tests {
             )
             .unwrap();
         let stage = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             &physical,
             entries,
             &mut validation,
@@ -4087,7 +4087,7 @@ mod normalized_dependency_tests {
             )
             .unwrap();
         let stage = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             &physical,
             entries,
             &mut validation,
@@ -4363,7 +4363,7 @@ mod normalized_dependency_tests {
             )
             .unwrap();
         let stage = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             &artifacts,
             entries.clone(),
             &mut validation,
@@ -4638,7 +4638,7 @@ mod normalized_dependency_tests {
             )
             .unwrap();
         let inputs = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             &artifacts,
             entries.clone(),
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
@@ -4882,9 +4882,8 @@ mod normalized_dependency_tests {
         };
         let root_pair = raw_pair(expected_root);
         let hidden_pair = raw_pair(expected_hidden);
-        let root_originals = selection
+        let root_originals = inputs.output()
             .selected_authored_original_closure(
-                inputs.issued_artifacts(),
                 &products[1].owner().unit,
                 &products[1].owner().module,
             )
@@ -5248,7 +5247,7 @@ mod normalized_dependency_tests {
         // selection carries issued availability rather than an unresolved
         // pending requirement.
         let completed = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             &artifacts,
             vec![entry.clone()],
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),

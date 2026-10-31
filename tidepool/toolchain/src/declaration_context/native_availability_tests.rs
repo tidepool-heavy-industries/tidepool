@@ -1108,7 +1108,7 @@ fn selected_output_carries_baseline_type_dependency_without_granting_body() {
                 &validation.inventory,
             )
             .unwrap();
-        CapturedCompilerStage::issue(&mut selection, &artifacts, Vec::new(), &mut validation)
+        CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
             .unwrap()
             .compiler_inputs()
             .as_ref()
@@ -2091,7 +2091,7 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
                    validation: &mut PackageInterfaceValidation| {
         let mut selected = selection.clone();
         let physical = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selected,
+            selected,
             view,
             Vec::new(),
             validation,
@@ -2978,7 +2978,7 @@ fn value_interface_append_keeps_materialized_inputs_until_last_context_release()
                     )
                     .unwrap();
                 let stage = CapturedCompilerStage::issue(
-                    &mut selection,
+                    selection,
                     &artifacts,
                     Vec::new(),
                     &mut validation,
@@ -3061,7 +3061,7 @@ fn custody_only_native_offer_keeps_materialized_inputs_after_issuer_release() {
                     )
                     .unwrap();
                 let stage = CapturedCompilerStage::issue(
-                    &mut selection,
+                    selection,
                     &artifacts,
                     Vec::new(),
                     &mut validation,
@@ -3103,7 +3103,7 @@ fn custody_only_native_offer_keeps_materialized_inputs_after_issuer_release() {
             )
             .unwrap();
         let physical = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             inputs.artifacts(),
             Vec::new(),
             &mut validation,
@@ -3364,7 +3364,7 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
     )
     .unwrap();
     let physical = crate::declaration_context::CapturedCompilerStage::issue(
-        &mut selection,
+        selection,
         inputs.artifacts(),
         Vec::new(),
         &mut validation,
@@ -3608,7 +3608,7 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
         )
         .unwrap();
     let acquired_physical = crate::declaration_context::CapturedCompilerStage::issue(
-        &mut acquired_selection,
+        acquired_selection,
         acquisition_inputs.artifacts(),
         Vec::new(),
         &mut validation,
@@ -4127,7 +4127,7 @@ fn direct_native_advertisement_uses_descendant_contribution_without_sibling_cust
                 &validation.inventory,
             )
             .map_err(compiler_evidence_failure)?;
-        CapturedCompilerStage::issue(&mut selection, &artifacts, entries.clone(), &mut validation)
+        CapturedCompilerStage::issue(selection, &artifacts, entries.clone(), &mut validation)
             .map(|stage| stage.compiler_inputs().as_ref().clone())
     })()
     .unwrap();
@@ -4701,7 +4701,7 @@ fn unchanged_native_availability_merge_preserves_indirect_permissions() {
                 &validation.inventory,
             )
             .map_err(compiler_evidence_failure)?;
-        CapturedCompilerStage::issue(&mut selection, &artifacts, Vec::new(), &mut validation)
+        CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
             .map(|stage| stage.compiler_inputs().as_ref().clone())
     })()
     .unwrap();
@@ -5456,7 +5456,7 @@ fn equal_payload_full_offers_preserve_distinct_carrier_and_group_issuance() {
                 )
                 .unwrap();
             let physical = crate::declaration_context::CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 inputs.artifacts(),
                 Vec::new(),
                 &mut validation,
@@ -6578,7 +6578,7 @@ fn selected_authored_availability_refuses_source_original_spelling_with_full_gro
                 )
                 .unwrap();
             let output = CapturedCompilerStage::issue(
-                &mut selection,
+                selection,
                 &artifacts,
                 Vec::new(),
                 &mut validation,
@@ -6658,7 +6658,7 @@ fn selected_authored_availability_refuses_source_original_spelling_with_full_gro
                 &validation.inventory,
             )
             .map_err(compiler_evidence_failure)?;
-        CapturedCompilerStage::issue(&mut selection, &artifacts, Vec::new(), &mut validation)
+        CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
             .map(|stage| stage.compiler_inputs().as_ref().clone())
     })()
     .is_ok());
@@ -6701,7 +6701,7 @@ fn initial_private_native_offer_reaches_wire_without_lexical_or_instance_authori
                 &validation.inventory,
             )
             .map_err(compiler_evidence_failure)?;
-        CapturedCompilerStage::issue(&mut selection, &artifacts, Vec::new(), &mut validation)
+        CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
             .map(|stage| stage.compiler_inputs().as_ref().clone())
     })()
     .unwrap();
@@ -6950,7 +6950,7 @@ fn native_availability_preserves_ambiguity_and_explicit_selection_refuses_confli
         )
         .unwrap();
     let stage =
-        CapturedCompilerStage::issue(&mut selection_b, &physical, Vec::new(), &mut validation)
+        CapturedCompilerStage::issue(selection_b, &physical, Vec::new(), &mut validation)
             .unwrap();
     let explicit_b = stage.compiler_inputs().as_ref().clone();
     assert!(matches!(ExactCompileContext::new(Arc::new(ambiguous))
@@ -7275,7 +7275,7 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
             )
             .unwrap();
         let stage = CapturedCompilerStage::issue(
-            &mut selection_a,
+            selection_a,
             &physical_a,
             Vec::new(),
             &mut validation,
@@ -7338,7 +7338,7 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
             )
             .unwrap();
         let stage = CapturedCompilerStage::issue(
-            &mut selection_b,
+            selection_b,
             &physical_b,
             Vec::new(),
             &mut validation,
@@ -7768,7 +7768,7 @@ fn availability_refuses_wrong_external_group_before_advertising_binders() {
             )
             .unwrap();
         let selected =
-            CapturedCompilerStage::issue(&mut selection, &physical, Vec::new(), &mut validation)
+            CapturedCompilerStage::issue(selection, &physical, Vec::new(), &mut validation)
                 .map(|stage| stage.compiler_inputs().as_ref().clone());
         if wrong_ordinal {
             assert!(matches!(selected,
@@ -8527,7 +8527,7 @@ fn request_subset_and_empty_availability_cannot_borrow_custody_during_target_adm
         // This target has no fresh native products. Empty physical issuance
         // records that cohort without changing its request's input permissions.
         let physical = crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             inputs.artifacts(),
             Vec::new(),
             &mut validation,
@@ -9028,7 +9028,7 @@ fn recovered_native_offer_preserves_full_partial_and_empty_issuance_modes() {
                     CertifiedSourceSelection::from_compiler_inputs(inputs, &validation.inventory)
                         .unwrap();
                 let physical = CapturedCompilerStage::issue(
-                    &mut selection,
+                    selection,
                     inputs.artifacts(),
                     Vec::new(),
                     &mut validation,
@@ -10449,15 +10449,13 @@ fn historical_canonical_offer_histories_preserve_selected_request_and_recovery()
                             &fresh_projection, &compiled.metadata_snapshot(), &validation.inventory,
                         ).unwrap();
                         let fresh_stage = CapturedCompilerStage::issue(
-                            &mut fresh_selection,
+                            fresh_selection,
                             &compiled,
                             Vec::new(),
                             &mut validation,
                         )
                         .unwrap();
-                        let originals = fresh_stage
-                            .source_selection()
-                            .selected_original_closure(fresh_stage.issued_artifacts())
+                        let originals = fresh_stage.output().selected_original_closure()
                             .unwrap();
                         let fresh_support = crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
                             fresh_stage.compiler_inputs(),
@@ -11691,7 +11689,7 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
                     ));
                 }
                 let physical = CapturedCompilerStage::issue(
-                    &mut selection,
+                    selection,
                     inputs.artifacts(),
                     Vec::new(),
                     &mut validation,
@@ -12231,7 +12229,7 @@ fn candidate_custody_preserves_issued_availability_without_selecting_execution()
                 &validation.inventory,
             )
             .map_err(compiler_evidence_failure)?;
-        CapturedCompilerStage::issue(&mut selection, &artifacts, Vec::new(), &mut validation)
+        CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
             .map(|stage| stage.compiler_inputs().as_ref().clone())
     })()
     .unwrap();
@@ -13994,7 +13992,7 @@ fn completed_request_carries_exact_entries_without_reconstruction() {
                     )
                     .unwrap();
                 let output = crate::declaration_context::CapturedCompilerStage::issue(
-                    &mut selection,
+                    selection,
                     &artifacts,
                     Vec::new(),
                     &mut validation,
@@ -14151,7 +14149,7 @@ fn completed_request_carries_exact_entries_without_reconstruction() {
             )
             .map_err(compiler_evidence_failure)?;
         crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection,
             &artifacts,
             Vec::new(),
             &mut validation,

@@ -1172,7 +1172,7 @@ fn replay_native_transport_history(
         )
         .unwrap();
     let produced = crate::declaration_context::CapturedCompilerStage::issue(
-        &mut output_selection,
+        output_selection,
         actual_request.compiler_inputs().artifacts(),
         vec![dependent_entry.clone()],
         &mut validation,
