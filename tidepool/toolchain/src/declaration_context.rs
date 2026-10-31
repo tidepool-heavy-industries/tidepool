@@ -24538,11 +24538,17 @@ mod tests {
             birth.recorded_rows()[&root].publication()
         );
         assert!(matches!(request_row.native_choices(),
-            Some(crate::exact_context::RecordedNativeChoices::Issued { groups }) if groups.is_empty()));
-        assert_ne!(
+            Some(crate::exact_context::RecordedNativeChoices::Issued { groups }) if !groups.is_empty()));
+        assert_eq!(
             request_row.native_choices(),
             birth.recorded_rows()[&root].native_choices()
         );
+        assert!(request_snapshot
+            .recorded_rows()
+            .contains_key(&identity(&owner.unit, &owner.module)));
+        assert!(!current
+            .recorded_rows()
+            .contains_key(&identity(&owner.unit, &owner.module)));
         let expected_rows =
             std::iter::once((root.clone(), request_row.clone())).collect::<imbl::OrdMap<_, _>>();
         assert_eq!(current.recorded_rows(), &expected_rows);
