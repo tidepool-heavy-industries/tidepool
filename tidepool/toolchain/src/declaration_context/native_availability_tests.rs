@@ -10448,6 +10448,8 @@ fn historical_canonical_offer_histories_preserve_selected_request_and_recovery()
                             unreachable!()
                         };
                         let fresh = product("FreshPublishedConsumer", 94);
+                        // This independent compiler fixture declares both products
+                        // as output; restored historical offers remain separate custody.
                         let compiled = certified_product_artifact_view(
                             producer.sha256(),
                             &[current.clone(), fresh],
@@ -10462,6 +10464,10 @@ fn historical_canonical_offer_histories_preserve_selected_request_and_recovery()
                             .collect::<Vec<_>>();
                         let fresh_projection =
                             CompilerInputProjection::from_issued_entries(&native_entries).unwrap();
+                        let produced_owners = native_entries
+                            .iter()
+                            .map(|entry| entry.descriptor.owner.clone())
+                            .collect();
                         let mut validation = PackageInterfaceValidation::default();
                         let fresh_selection = crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                             &fresh_projection, &compiled.metadata_snapshot(), &validation.inventory,
@@ -10477,14 +10483,8 @@ fn historical_canonical_offer_histories_preserve_selected_request_and_recovery()
                         let fresh_support = crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
                             fresh_stage.compiler_inputs(),
                         ).unwrap();
-                        let source_support = fresh_support
-                            .source_support(
-                                &native_entries
-                                    .iter()
-                                    .map(|entry| entry.descriptor.owner.clone())
-                                    .collect(),
-                            )
-                            .unwrap();
+                        let source_support =
+                            fresh_support.source_support(&produced_owners).unwrap();
                         let publication_context = restored
                             .clone()
                             .extend_issued_compiler_support(&source_support)
