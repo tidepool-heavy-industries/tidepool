@@ -1120,8 +1120,7 @@ fn certify_authored_declaration_inner(
         .as_ref()
         .ok_or_else(|| contract("authored certification has no issued output owner"))?;
     let originals = output
-        .source_selection()
-        .selected_authored_original_closure(output.artifacts(), &candidates[0].unit, &module_name)
+        .selected_authored_original_closure(&candidates[0].unit, &module_name)
         .map_err(|error| contract(&format!("authored original closure: {error}")))?;
     let products = originals.products();
     let mut matches = products.iter().filter(|product| {

@@ -1155,7 +1155,7 @@ impl CapturedCompilerStage {
     /// Issue the physical output cohort once, then carry its exact own offers
     /// through each later type and target projection.
     pub(crate) fn issue(
-        selection: &mut crate::certified_products::CertifiedSourceSelection,
+        mut selection: crate::certified_products::CertifiedSourceSelection,
         baseline: &ArtifactView,
         entries: Vec<Arc<ArtifactEntry>>,
         validation: &mut PackageInterfaceValidation,
@@ -1192,7 +1192,7 @@ impl CapturedCompilerStage {
             baseline,
             entries,
             crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
-            Some(selection),
+            Some(&selection),
         )?;
         let physical = admission.artifacts.clone();
         let projection = selection
@@ -1201,7 +1201,7 @@ impl CapturedCompilerStage {
         timing.advance("issue_current_cohort");
         let validated = physical
             .inventory()
-            .issue_current_cohort_availability(&admission, selection, validation)?;
+            .issue_current_cohort_availability(&admission, &selection, validation)?;
         let issued = RequestNativeAvailability::from_current_cohort(
             &physical,
             validated,
@@ -1224,12 +1224,12 @@ impl CapturedCompilerStage {
         selection.capture_compiler_rows(&admission, &projection)?;
         timing.advance("carry_completed_availability");
         let inputs = Arc::new(OriginalCompilerInputs::normalize_selection(
-            selection,
+            &selection,
             &issued.artifacts,
         )?);
         selection.seal_compiler_prefix(&inputs);
         let output = IssuedOriginalOutput {
-            selection: selection.clone(),
+            selection,
             artifacts: inputs.issued_artifacts().clone(),
             physical_inputs: Arc::clone(&inputs),
             inputs,
@@ -1687,15 +1687,18 @@ impl OriginalCompilerInputs {
             crate::artifact_inventory::CompilerSourceSupport::from_certified_output_fragment(
                 selection, artifacts,
             )?;
-        let native = NativeInputSelection::receive(
-            support.compiler_roles(),
+        let roles = support.compiler_roles();
+        let normalized = support
+            .native_availability()
+            .for_compiler_roles(roles, support.artifacts())?;
+        normalized.validate_role_coverage(roles)?;
+        normalized.validate_compiler_inputs(
+            roles,
             &support.compiler_metadata(),
             support.artifacts(),
-            support.native_availability(),
-            support.native_offers(),
         )?;
         Ok(Self {
-            support: support.retain_normalized_availability(&native.availability)?,
+            support: support.retain_normalized_availability(&normalized)?,
         })
     }
 
@@ -2486,6 +2489,37 @@ impl RequestNativeAvailability {
                 ))
             })
             .collect()
+    }
+
+    /// Validate normalized permissions against their exact receiving compiler
+    /// inputs independently of constructing a request's candidate index.
+    fn validate_compiler_inputs(
+        &self,
+        roles: AdmittedCompilerRoles<'_>,
+        projection: &CompilerArtifactMetadata,
+        artifacts: &ArtifactView,
+    ) -> Result<(), CompileError> {
+        for row in self.rows() {
+            row.validate_full_evidence()?;
+            if row.mode == NativeTransportMode::Full
+                && !row.contributions.iter().any(|contribution| {
+                    contribution.offer().original() == row.original.descriptor.id
+                        && contribution
+                            .offer()
+                            .qualified_private_availability(roles, artifacts)
+                            .is_some()
+                })
+            {
+                return Err(failure(
+                    "normalized Full differs from current canonical namespace",
+                ));
+            }
+            crate::artifact_inventory::validate_consumed_native_namespace(
+                &row.original,
+                &projection.entries,
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_role_coverage(
@@ -5098,26 +5132,9 @@ impl NativeInputSelection {
         normalized: RequestNativeAvailability,
         offers: &[crate::artifact_inventory::IssuedNativeOffer],
     ) -> Result<Self, CompileError> {
+        normalized.validate_compiler_inputs(roles, projection, artifacts)?;
         let mut candidates = imbl::OrdMap::<ExactModuleIdentity, imbl::OrdSet<ArtifactId>>::new();
         for row in normalized.rows() {
-            row.validate_full_evidence()?;
-            if row.mode == NativeTransportMode::Full
-                && !row.contributions.iter().any(|contribution| {
-                    contribution.offer().original() == row.original.descriptor.id
-                        && contribution
-                            .offer()
-                            .qualified_private_availability(roles, artifacts)
-                            .is_some()
-                })
-            {
-                return Err(failure(
-                    "normalized Full differs from current canonical namespace",
-                ));
-            }
-            crate::artifact_inventory::validate_consumed_native_namespace(
-                &row.original,
-                &projection.entries,
-            )?;
             let owner = &row.original.descriptor.owner;
             let Some(role) = roles.get(owner) else {
                 continue;
@@ -13515,11 +13532,7 @@ impl WorldProgramSegment {
             .ok_or_else(|| failure("executable World stage has no planned declaration"))?;
         let output = IssuedOriginalOutput::from_segment_originals(&self.originals)?;
         let originals = output
-            .source_selection()
-            .produced_authored_original_publication(
-                self.originals.captured_stage().physical_cohort(),
-                owner,
-            )
+            .produced_authored_original_publication(owner)
             .map_err(compiler_evidence_failure)?;
         let certificate = crate::declaration_join::certify_world_stage_planned_declaration(
             program,

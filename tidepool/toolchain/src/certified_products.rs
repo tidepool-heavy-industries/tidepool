@@ -1391,13 +1391,13 @@ impl PendingProducts {
     }
 
     fn capture_certificates(
-        mut self,
+        self,
         baseline: &crate::artifact_inventory::ArtifactView,
         entries: Vec<Arc<crate::artifact_inventory::ArtifactEntry>>,
         validation: &mut PackageInterfaceValidation,
     ) -> Result<CapturedProducts, CompileError> {
         let stage = Arc::new(crate::declaration_context::CapturedCompilerStage::issue(
-            &mut self.selection,
+            self.selection,
             baseline,
             entries,
             validation,
@@ -4926,6 +4926,188 @@ fn duplicate_source_binder(
     }))
 }
 
+impl crate::declaration_context::IssuedOriginalOutput {
+    #[cfg(test)]
+    fn selected_original_closure(
+        &self,
+    ) -> CertResult<SelectedOriginalClosure> {
+        self.selected_original_closure_inner(None, None)
+    }
+
+    /// Transfer only the actual producer's known native subset into future
+    /// compiler-input choices. Publication does not execute these groups in the
+    /// current stage, and unoffered body metadata supplies no additional choice.
+    pub(crate) fn produced_authored_original_publication(
+        &self,
+        owner: &crate::declaration_join::ExactModuleIdentity,
+    ) -> CertResult<SelectedOriginalClosure> {
+        let view = self.artifacts();
+        let selection = self.source_selection();
+        let produced =
+            selection.produced_source_receipt(owner, view)?
+                .ok_or(CertificationError::Mismatch(
+                    "authored publication lacks its actual producer",
+                ))?;
+        let original = produced.row().original_artifact_id();
+        let entry = produced.own_offer().original_acquisition();
+        let crate::artifact_inventory::ArtifactPayload::Original(product) = &entry.payload else {
+            return Err(CertificationError::Mismatch(
+                "authored publication body kind",
+            ));
+        };
+        let native_closure = produced
+            .own_offer()
+            .produced_publication_view(view)
+            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
+        if native_closure.entries().iter().any(|entry| {
+            entry.descriptor.owner.unit == owner.unit
+                && entry.descriptor.owner.module == crate::artifacts::AUTHORED_PRODUCT_PROBE_MODULE
+        }) {
+            return Err(CertificationError::Mismatch(
+                "authored original closure retains its transient probe",
+            ));
+        }
+        let support = self.compiler_inputs().compiler_source_support()
+            .source_support(&BTreeSet::from([owner.clone()]))
+            .and_then(|support| support.with_certified_original_choices(selection, &native_closure))
+            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
+        let closure = SelectedOriginalClosure {
+            support,
+            products: vec![product.clone()],
+            selected: vec![original],
+            native_closure,
+            produced: Some(produced),
+        };
+        closure
+            .validate_with(&mut PackageInterfaceValidation::default())
+            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
+        Ok(closure)
+    }
+
+    /// Certify the complete newly authored original. Inherited compiler offers
+    /// retain their issued native demand; they are dependencies, not new roots.
+    pub(crate) fn selected_authored_original_closure(
+        &self,
+        unit: &str,
+        module: &str,
+    ) -> CertResult<SelectedOriginalClosure> {
+        self.selected_original_closure_inner(
+            Some((unit, crate::artifacts::AUTHORED_PRODUCT_PROBE_MODULE)),
+            Some((unit, module)),
+        )
+    }
+
+    /// Authored declarations require every selected original except the
+    /// authenticated generated probe. Required backedges to that owner refuse.
+    #[cfg(test)]
+    fn selected_original_closure_excluding_module(
+        &self,
+        unit: &str,
+        module: &str,
+    ) -> CertResult<SelectedOriginalClosure> {
+        self.selected_original_closure_inner(Some((unit, module)), None)
+    }
+
+    fn selected_original_closure_inner(
+        &self,
+        excluded: Option<(&str, &str)>,
+        authored_root: Option<(&str, &str)>,
+    ) -> CertResult<SelectedOriginalClosure> {
+        let view = self.artifacts();
+        let selection = self.source_selection();
+        let support = self.compiler_inputs().compiler_source_support();
+        let mut selected = support.compiler_metadata().entries;
+        if let Some((unit, module)) = authored_root {
+            // Interface dependencies belong to the complete issued namespace.
+            // Choosing the executable root must follow its validation.
+            if !selected.iter().any(|(owner, entry)| {
+                owner.unit == unit
+                    && owner.module == module
+                    && matches!(
+                        &entry.payload,
+                        crate::artifact_inventory::ArtifactPayload::Original(_)
+                    )
+            }) {
+                return Err(CertificationError::Mismatch(
+                    "authored original has no issued native selection",
+                ));
+            }
+            selected = selected
+                .into_iter()
+                .filter(|(owner, _)| owner.unit == unit && owner.module == module)
+                .collect();
+        }
+        if let Some((unit, module)) = excluded {
+            selected = selected
+                .into_iter()
+                .filter(|(owner, _)| owner.unit != unit || owner.module != module)
+                .collect();
+        }
+        let entries = selected
+            .values()
+            .filter(|entry| {
+                matches!(
+                    &entry.payload,
+                    crate::artifact_inventory::ArtifactPayload::Original(_)
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let selected_ids = entries
+            .iter()
+            .map(|entry| entry.descriptor.id)
+            .collect::<Vec<_>>();
+        let native_closure = view
+            .inventory()
+            .admit_certified_with_demand(
+                view,
+                entries,
+                crate::artifact_inventory::NativeArtifactDemand::AllGroups,
+                selection,
+            )
+            .and_then(|view| view.select_admission_roots(selected_ids.clone()))
+            .map_err(|error| {
+                tracing::debug!(target: "tidepool::artifact_inventory::ambiguity_trace",
+                    stage = "selected_original_closure", ?authored_root, ?excluded, %error,
+                    "compiler original selection refused");
+                CertificationError::OriginalClosure(Box::new(error))
+            })?;
+        if excluded.is_some_and(|(unit, module)| {
+            native_closure.entries().iter().any(|entry| {
+                entry.descriptor.owner.unit == unit && entry.descriptor.owner.module == module
+            })
+        }) {
+            return Err(CertificationError::Mismatch(
+                "authored original closure retains its transient probe",
+            ));
+        }
+        let support = support
+            .source_support(&selected.keys().cloned().collect())
+            .and_then(|support| support.with_certified_original_choices(selection, &native_closure))
+            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
+        let closure = SelectedOriginalClosure {
+            support,
+            products: selected
+                .values()
+                .filter_map(|entry| match &entry.payload {
+                    crate::artifact_inventory::ArtifactPayload::Original(product) => {
+                        Some(product.clone())
+                    }
+                    _ => None,
+                })
+                .collect(),
+            selected: selected_ids,
+            native_closure,
+            produced: None,
+        };
+        closure
+            .validate_with(&mut PackageInterfaceValidation::default())
+            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
+        Ok(closure)
+    }
+
+}
+
 /// Exact type and native roles issued for one compiler request, completed by
 /// that request's validated output rows. Full retained custody is not an offer.
 #[derive(Clone, Debug)]
@@ -6700,193 +6882,6 @@ impl CertifiedSourceSelection {
             }
         }
         Ok(ids)
-    }
-
-    pub(crate) fn selected_original_closure(
-        &self,
-        view: &crate::artifact_inventory::ArtifactView,
-    ) -> CertResult<SelectedOriginalClosure> {
-        self.selected_original_closure_inner(view, None, None)
-    }
-
-    /// Transfer only the actual producer's known native subset into future
-    /// compiler-input choices. Publication does not execute these groups in the
-    /// current stage, and unoffered body metadata supplies no additional choice.
-    pub(crate) fn produced_authored_original_publication(
-        &self,
-        physical: crate::declaration_context::PhysicalCohortInputs<'_>,
-        owner: &crate::declaration_join::ExactModuleIdentity,
-    ) -> CertResult<SelectedOriginalClosure> {
-        let view = physical.artifacts();
-        let produced =
-            self.produced_source_receipt(owner, view)?
-                .ok_or(CertificationError::Mismatch(
-                    "authored publication lacks its actual producer",
-                ))?;
-        let original = produced.row().original_artifact_id();
-        let entry = produced.own_offer().original_acquisition();
-        let crate::artifact_inventory::ArtifactPayload::Original(product) = &entry.payload else {
-            return Err(CertificationError::Mismatch(
-                "authored publication body kind",
-            ));
-        };
-        let native_closure = produced
-            .own_offer()
-            .produced_publication_view(view)
-            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
-        if native_closure.entries().iter().any(|entry| {
-            entry.descriptor.owner.unit == owner.unit
-                && entry.descriptor.owner.module == crate::artifacts::AUTHORED_PRODUCT_PROBE_MODULE
-        }) {
-            return Err(CertificationError::Mismatch(
-                "authored original closure retains its transient probe",
-            ));
-        }
-        let support =
-            crate::artifact_inventory::CompilerSourceSupport::from_certified_output_fragment(
-                self, view,
-            )
-            .and_then(|support| support.source_support(&BTreeSet::from([owner.clone()])))
-            .and_then(|support| support.with_certified_original_choices(self, &native_closure))
-            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
-        let closure = SelectedOriginalClosure {
-            support,
-            products: vec![product.clone()],
-            selected: vec![original],
-            native_closure,
-            produced: Some(produced),
-        };
-        closure
-            .validate_with(&mut PackageInterfaceValidation::default())
-            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
-        Ok(closure)
-    }
-
-    /// Certify the complete newly authored original. Inherited compiler offers
-    /// retain their issued native demand; they are dependencies, not new roots.
-    pub(crate) fn selected_authored_original_closure(
-        &self,
-        view: &crate::artifact_inventory::ArtifactView,
-        unit: &str,
-        module: &str,
-    ) -> CertResult<SelectedOriginalClosure> {
-        self.selected_original_closure_inner(
-            view,
-            Some((unit, crate::artifacts::AUTHORED_PRODUCT_PROBE_MODULE)),
-            Some((unit, module)),
-        )
-    }
-
-    /// Authored declarations require every selected original except the
-    /// authenticated generated probe. Required backedges to that owner refuse.
-    pub(crate) fn selected_original_closure_excluding_module(
-        &self,
-        view: &crate::artifact_inventory::ArtifactView,
-        unit: &str,
-        module: &str,
-    ) -> CertResult<SelectedOriginalClosure> {
-        self.selected_original_closure_inner(view, Some((unit, module)), None)
-    }
-
-    fn selected_original_closure_inner(
-        &self,
-        view: &crate::artifact_inventory::ArtifactView,
-        excluded: Option<(&str, &str)>,
-        authored_root: Option<(&str, &str)>,
-    ) -> CertResult<SelectedOriginalClosure> {
-        let support =
-            crate::artifact_inventory::CompilerSourceSupport::from_certified_output_fragment(
-                self, view,
-            )
-            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
-        let mut selected = support.compiler_metadata().entries;
-        if let Some((unit, module)) = authored_root {
-            // Interface dependencies belong to the complete issued namespace.
-            // Choosing the executable root must follow its validation.
-            if !selected.iter().any(|(owner, entry)| {
-                owner.unit == unit
-                    && owner.module == module
-                    && matches!(
-                        &entry.payload,
-                        crate::artifact_inventory::ArtifactPayload::Original(_)
-                    )
-            }) {
-                return Err(CertificationError::Mismatch(
-                    "authored original has no issued native selection",
-                ));
-            }
-            selected = selected
-                .into_iter()
-                .filter(|(owner, _)| owner.unit == unit && owner.module == module)
-                .collect();
-        }
-        if let Some((unit, module)) = excluded {
-            selected = selected
-                .into_iter()
-                .filter(|(owner, _)| owner.unit != unit || owner.module != module)
-                .collect();
-        }
-        let entries = selected
-            .values()
-            .filter(|entry| {
-                matches!(
-                    &entry.payload,
-                    crate::artifact_inventory::ArtifactPayload::Original(_)
-                )
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let selected_ids = entries
-            .iter()
-            .map(|entry| entry.descriptor.id)
-            .collect::<Vec<_>>();
-        let native_closure = view
-            .inventory()
-            .admit_certified_with_demand(
-                view,
-                entries,
-                crate::artifact_inventory::NativeArtifactDemand::AllGroups,
-                self,
-            )
-            .and_then(|view| view.select_admission_roots(selected_ids.clone()))
-            .map_err(|error| {
-                tracing::debug!(target: "tidepool::artifact_inventory::ambiguity_trace",
-                    stage = "selected_original_closure", ?authored_root, ?excluded, %error,
-                    "compiler original selection refused");
-                CertificationError::OriginalClosure(Box::new(error))
-            })?;
-        if excluded.is_some_and(|(unit, module)| {
-            native_closure.entries().iter().any(|entry| {
-                entry.descriptor.owner.unit == unit && entry.descriptor.owner.module == module
-            })
-        }) {
-            return Err(CertificationError::Mismatch(
-                "authored original closure retains its transient probe",
-            ));
-        }
-        let support = support
-            .source_support(&selected.keys().cloned().collect())
-            .and_then(|support| support.with_certified_original_choices(self, &native_closure))
-            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
-        let closure = SelectedOriginalClosure {
-            support,
-            products: selected
-                .values()
-                .filter_map(|entry| match &entry.payload {
-                    crate::artifact_inventory::ArtifactPayload::Original(product) => {
-                        Some(product.clone())
-                    }
-                    _ => None,
-                })
-                .collect(),
-            selected: selected_ids,
-            native_closure,
-            produced: None,
-        };
-        closure
-            .validate_with(&mut PackageInterfaceValidation::default())
-            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
-        Ok(closure)
     }
 
     /// Assemble pending fixture facts; actual capture still checks every producer.
