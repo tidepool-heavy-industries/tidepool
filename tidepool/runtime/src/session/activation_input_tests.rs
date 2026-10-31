@@ -826,6 +826,10 @@ impl InputFixture {
 
     fn resume_activation(&self, resident: &mut TestSession, hole: ResidentHole) -> ResidentOutcome {
         let site = parked_site(resident, &hole);
+        eprintln!(
+            "ACTIVATION_REPLY_CENSUS before_rejection={}",
+            resident.value_handle_count()
+        );
         assert!(matches!(
             source_action(resident, |resident, settlement| {
                 resident.resume(hole.clone(), (), settlement)
@@ -836,6 +840,10 @@ impl InputFixture {
             })) if rejected == site
         ));
         assert!(resident.parked_holes().contains(&hole.cont_id()));
+        eprintln!(
+            "ACTIVATION_REPLY_CENSUS after_rejection={}",
+            resident.value_handle_count()
+        );
         let reply = resident
             .retain_visible_binding_custody("activationUnitReply")
             .expect("retain the genuine native Unit reply")
@@ -846,6 +854,10 @@ impl InputFixture {
             })
             .expect("deliver native reply custody into the original request"),
         );
+        eprintln!(
+            "ACTIVATION_REPLY_CENSUS after_valid_reply={}",
+            resident.value_handle_count()
+        );
         let captured = resident
             .capture_result_publication(&publication, site, RealmId::ROOT)
             .expect("the protected helper publishes the original typed native result");
@@ -855,6 +867,10 @@ impl InputFixture {
         .expect("settle owned result publication");
         drop(captured.custody);
         resident.settle_dropped_custody();
+        eprintln!(
+            "ACTIVATION_REPLY_CENSUS after_activation_completion={}",
+            resident.value_handle_count()
+        );
         outcome
     }
 
@@ -1637,10 +1653,19 @@ fn settle_request_reservation(
 }
 
 fn settle_request_submission(resident: &mut TestSession, hole: ResidentHole) -> ResidentOutcome {
-    source_action(resident, |resident, settlement| {
+    eprintln!(
+        "ACTIVATION_SUBMISSION_CENSUS before={}",
+        resident.value_handle_count()
+    );
+    let outcome = source_action(resident, |resident, settlement| {
         resident.resume(hole, Ok::<(), ()>(()), settlement)
     })
-    .expect("settle SubmitRequestWith with Right Unit")
+    .expect("settle SubmitRequestWith with Right Unit");
+    eprintln!(
+        "ACTIVATION_SUBMISSION_CENSUS after={}",
+        resident.value_handle_count()
+    );
+    outcome
 }
 
 type InputInterface = Arc<tidepool_toolchain::checked_cell::ExactHostBindingInterface>;
@@ -2225,6 +2250,10 @@ fn original_value_probe(
     source: &str,
     value: i64,
 ) {
+    eprintln!(
+        "ACTIVATION_PROBE_CENSUS before={}",
+        resident.value_handle_count()
+    );
     resident.bootstrap_world(recipe);
     let previous_context = resident.run_context();
     let original_bindings = resident.binding_names_in(resident.public_scope());
@@ -2256,7 +2285,24 @@ fn original_value_probe(
         panic!("pure original-input probe must complete");
     };
     resident.set_run_context(previous_context).unwrap();
+    let probe = resident
+        .state
+        .bindings()
+        .iter_live()
+        .map(|entry| {
+            (
+                entry.name.0.clone(),
+                entry.id,
+                entry.scope,
+                entry.value.handle.raw(),
+            )
+        })
+        .collect::<Vec<_>>();
     resident.retire_scope(private_scope);
+    eprintln!(
+        "ACTIVATION_PROBE_CENSUS after={} bindings_before_retirement={probe:?}",
+        resident.value_handle_count()
+    );
     assert_eq!(
         resident.binding_names_in(resident.public_scope()),
         original_bindings
@@ -3779,6 +3825,17 @@ fn retire_ownerless_input_fixture(resident: &mut TestSession, mounted: MountedAc
     drop(mounted);
     let roots = resident.persistent_roots_count();
     let scope = resident.public_scope();
+    let native = [scope, ScopeId::ROOT]
+        .into_iter()
+        .flat_map(|scope| {
+            resident
+                .state
+                .bindings()
+                .source_instance_keys_in(resident.state.scope_tree(), scope)
+        })
+        .filter_map(|key| resident.state.bindings().native_instance(&key))
+        .map(|lease| (lease.export().clone(), lease.handle()))
+        .collect::<Vec<_>>();
     let retired = resident.retire_scope(scope);
     assert!(
         retired.bindings_retired >= 3,
@@ -3794,6 +3851,12 @@ fn retire_ownerless_input_fixture(resident: &mut TestSession, mounted: MountedAc
     assert!(resident.parked_holes().is_empty());
     assert!(resident.state.parked_ids().is_empty());
     assert_eq!(resident.outstanding_custody(), 0);
+    let engine = resident.state.prepared_mut().unwrap();
+    let retained_native = native
+        .into_iter()
+        .filter(|(_, handle)| engine.prepared_handle_of(handle.raw()) == Some(*handle))
+        .collect::<Vec<_>>();
+    eprintln!("OWNERLESS_NATIVE_CENSUS {retained_native:?}");
     let remaining = resident
         .state
         .bindings()
