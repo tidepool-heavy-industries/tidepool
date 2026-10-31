@@ -862,10 +862,12 @@ async fn checked_terminal_reply_history(child_source: &'static str, has_prefix: 
                 panic!("one actual child installation");
             };
             let retained = installed.policy.retained_operation(child_context).unwrap();
+            // Reply transfer publishes the native prefix while aborting
+            // invocation-local context edits.
             assert_eq!(
                 retained.finalization(),
                 exomonad_actor::HostedOperationFinalization::Settled(Ok(
-                    exomonad_actor::ProviderFinalizationKind::Completed
+                    exomonad_actor::ProviderFinalizationKind::Aborted
                 ))
             );
             let response = retained.reply().unwrap().unwrap();
