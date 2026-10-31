@@ -785,7 +785,7 @@ async fn checked_terminal_reply_history(child_source: &'static str, has_prefix: 
     use std::collections::VecDeque;
     let files = tempfile::tempdir().unwrap();
     super::test_campaign::retain_campaign_trace(files.path());
-    let settings = hosted_test_settings(&files, 1);
+    let settings = hosted_test_settings(&files, 2);
     let (provider, mut requests) = hosted_script_provider();
     let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
         super::startup_persona_acceptance_tests::configure_persona(
