@@ -559,6 +559,34 @@ pub struct CompiledArtifacts {
     pub(crate) exact_source_admission: Option<crate::declaration_context::ExactSourceAdmission>,
 }
 
+/// Authored products and the mandatory evidence issued by their native transaction.
+pub(crate) struct AuthoredCompilation {
+    output: crate::declaration_context::IssuedOriginalOutput,
+    producer: crate::artifact_inventory::CanonicalProducerIdentity,
+    evidence: Arc<cache::CompletedSourceEvidence>,
+    exact: Option<crate::declaration_context::ExactSourceAdmission>,
+}
+
+impl AuthoredCompilation {
+    pub(crate) fn output(&self) -> &crate::declaration_context::IssuedOriginalOutput {
+        &self.output
+    }
+
+    pub(crate) fn producer_identity(&self) -> crate::artifact_inventory::CanonicalProducerIdentity {
+        self.producer
+    }
+
+    pub(crate) fn evidence(&self) -> &cache::CompletedSourceEvidence {
+        &self.evidence
+    }
+
+    pub(crate) fn exact_source_admission(
+        &self,
+    ) -> Option<&crate::declaration_context::ExactSourceAdmission> {
+        self.exact.as_ref()
+    }
+}
+
 /// Candidate suggestions for a worker compile whose source is rendered by the
 /// worker after the request starts (the resident turn lane).
 /// The same offer must be passed to final sealing; a manifest path alone is
@@ -3308,7 +3336,7 @@ pub(crate) fn compile_authored_products(
     context: Option<Arc<crate::declaration_join::ExactDeclarationContext>>,
     authored: &crate::declaration_join::NativeAuthoredDeclarationAdmission,
     settlement: &mut dyn FnMut(tidepool_extract_cmd::CompilerTransactionClose),
-) -> Result<CompiledArtifacts, CompileError> {
+) -> Result<AuthoredCompilation, CompileError> {
     let inv = CompileInvocation {
         source,
         targets: &[target],
@@ -3325,7 +3353,7 @@ pub(crate) fn compile_authored_products(
             settlement,
         },
     )
-    .and_then(CompilationOutput::into_artifacts)
+    .and_then(CompilationOutput::into_authored)
 }
 
 /// Authority selected by the compilation owner, independently of cache hints.
@@ -3569,6 +3597,14 @@ impl<'a> SourceEvidenceAdmission<'a> {
             SourceEvidenceCompletion::Ordinary(completed) => completed,
             SourceEvidenceCompletion::Exact(exact) => exact.source().evidence().as_ref(),
         }
+    }
+
+    fn revalidate_authored(&self) -> Result<&cache::CompletedSourceEvidence, CompileError> {
+        let completed = self.completed();
+        completed
+            .revalidate(self.target_source)
+            .map_err(|failure| source_evidence_failure(self.input_path, failure))?;
+        Ok(completed)
     }
 
     pub(crate) fn shared_completed(&self) -> Arc<cache::CompletedSourceEvidence> {
@@ -3836,6 +3872,7 @@ impl DeclaredSourceSet {
 
 enum CompilationOutput {
     Ordinary(CompiledArtifacts),
+    Authored(AuthoredCompilation),
     Original(ProductionEntryOutput),
 }
 
@@ -3843,8 +3880,17 @@ impl CompilationOutput {
     fn into_artifacts(self) -> Result<CompiledArtifacts, CompileError> {
         match self {
             Self::Ordinary(artifacts) => Ok(artifacts),
-            Self::Original(_) => Err(CompileError::ExtractFailed(
-                "original output is not an ordinary artifact result".into(),
+            Self::Original(_) | Self::Authored(_) => Err(CompileError::ExtractFailed(
+                "output is not an ordinary artifact result".into(),
+            )),
+        }
+    }
+
+    fn into_authored(self) -> Result<AuthoredCompilation, CompileError> {
+        match self {
+            Self::Authored(authored) => Ok(authored),
+            Self::Ordinary(_) | Self::Original(_) => Err(CompileError::ExtractFailed(
+                "output lacks authored compilation evidence".into(),
             )),
         }
     }
@@ -3852,7 +3898,7 @@ impl CompilationOutput {
     fn into_original(self) -> Result<ProductionEntryOutput, CompileError> {
         match self {
             Self::Original(original) => Ok(original),
-            Self::Ordinary(_) => Err(CompileError::ExtractFailed(
+            Self::Ordinary(_) | Self::Authored(_) => Err(CompileError::ExtractFailed(
                 "fresh preparation lacks its published original entry".into(),
             )),
         }
@@ -4411,7 +4457,11 @@ fn compile_invocation_inner(
             validation.inventory.clone(),
         )
         .map_err(compiler_evidence_failure)?;
-        let valid_evidence = evidence.filter(|value| value.revalidate(inv.source).is_ok());
+        let valid_evidence = if authored.is_some() {
+            Some(source_admission.revalidate_authored()?)
+        } else {
+            evidence.filter(|value| value.revalidate(inv.source).is_ok())
+        };
         let cached_receipts: Vec<_> = receipt
             .modules
             .iter()
@@ -4611,13 +4661,10 @@ fn compile_invocation_inner(
             receipt.targets.len(),
         );
         invocation_timing.advance("candidate_publication");
-        artifacts.issued_output = Some(physical_inputs.output().clone());
-        artifacts.certified_groups = physical_inputs.physical_cohort().demanded_products()?;
-        artifacts.recovery_products = certified.data().recovery_products.to_vec();
-        artifacts.completed_source_evidence = valid_evidence.cloned();
-        artifacts.producer_identity = Some(producer.as_slice().try_into().map_err(|_| {
+        let certified_groups = physical_inputs.physical_cohort().demanded_products()?;
+        let producer_identity: [u8; 32] = producer.as_slice().try_into().map_err(|_| {
             CompileError::ExtractFailed("bound compiler producer identity length".into())
-        })?);
+        })?;
         if exact_request.is_none()
             && !matches!(
                 &policy,
@@ -4632,10 +4679,25 @@ fn compile_invocation_inner(
                 &artifacts.module_products[..fresh_count],
             );
         }
+        if authored.is_some() {
+            return Ok(CompilationOutput::Authored(AuthoredCompilation {
+                output: physical_inputs.output().clone(),
+                producer: crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(
+                    &producer,
+                ),
+                evidence: source_admission.shared_completed(),
+                exact: exact_source,
+            }));
+        }
+        artifacts.issued_output = Some(physical_inputs.output().clone());
+        artifacts.certified_groups = certified_groups;
+        artifacts.recovery_products = certified.data().recovery_products.to_vec();
+        artifacts.completed_source_evidence = valid_evidence.cloned();
+        artifacts.producer_identity = Some(producer_identity);
         artifacts.exact_source_admission = exact_source;
-        Ok(artifacts)
+        Ok(CompilationOutput::Ordinary(artifacts))
     })();
-    let artifacts = assembled.map_err(|error| {
+    let output = assembled.map_err(|error| {
         invocation_timing.retry("failure_retention");
         let error = output_owner.retain_failure(&cmd, &compiler_stderr, error);
         invocation_timing.advance("refusal_return");
@@ -4643,7 +4705,7 @@ fn compile_invocation_inner(
     })?;
     invocation_timing.advance("retained_entry_seal");
     invocation_timing.finish(true);
-    Ok(CompilationOutput::Ordinary(artifacts))
+    Ok(output)
 }
 
 // Persistent output owners already hold all raw payloads. Add only diagnostic
@@ -6569,6 +6631,65 @@ mod module_product_tests {
                 if message == "build-action consumed bytes or import witnesses changed",
         ));
         assert_eq!(SOURCE_EVIDENCE_DECODES.with(|count| count.replace(0)), 1);
+    }
+
+    #[test]
+    fn authored_revalidation_preserves_typed_failure_and_shared_completed_owner() {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("Main.hs");
+        let dependency = root.path().join("Dependency.hs");
+        let text = "module Main where\nresult = 42\n";
+        let dependency_text = "module Dependency where\nvalue = 1\n";
+        std::fs::write(&source, text).unwrap();
+        std::fs::write(&dependency, dependency_text).unwrap();
+        let mut evidence = assembly_evidence(&["Main", "Dependency"]);
+        evidence.modules[0].source = source.clone();
+        evidence.modules[1].source = dependency.clone();
+        evidence.sources = [(&source, text), (&dependency, dependency_text)]
+            .into_iter()
+            .map(|(path, bytes)| cache::SourceEvidence {
+                path: path.clone(),
+                sha256: format!("{:x}", Sha256::digest(bytes.as_bytes())),
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&evidence).unwrap();
+        let operation =
+            tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+        let admitted =
+            ParsedSourceEvidence::parse(&operation, &bytes, SourceEvidenceUse::Compiler, &source)
+                .unwrap()
+                .authenticate_for_certification(&source, text)
+                .unwrap();
+        let retained = admitted.shared_completed();
+        assert!(std::ptr::eq(
+            admitted.revalidate_authored().unwrap(),
+            &*retained
+        ));
+        assert!(Arc::ptr_eq(&retained, &admitted.shared_completed()));
+        std::fs::write(&dependency, "changed after authentication").unwrap();
+        let independent_failure = retained.revalidate(text).unwrap_err();
+        let Err(CompileError::CompilerEvidence(error)) = admitted.revalidate_authored() else {
+            panic!("authored output must refuse stale completed source evidence");
+        };
+        let certified_products::CertificationError::CompletedSourceEvidence { input, failure } =
+            *error
+        else {
+            panic!("authored revalidation must retain its typed source failure");
+        };
+        assert_eq!(input, source);
+        assert_eq!(*failure, independent_failure);
+        assert!(matches!(
+            *failure,
+            cache::DependencyEvidenceFailure::Source {
+                reason: cache::SourceWitnessFailure::Changed { .. },
+                ..
+            }
+        ));
+        // Refusal does not rewrite the completed observation or its acquisition.
+        assert!(Arc::ptr_eq(&retained, &admitted.shared_completed()));
+        std::fs::write(&dependency, dependency_text).unwrap();
+        admitted.revalidate_authored().unwrap();
     }
 
     #[test]

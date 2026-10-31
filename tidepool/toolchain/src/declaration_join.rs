@@ -1066,14 +1066,7 @@ fn certify_authored_declaration_inner(
     if std::fs::read(source_path)? != exact_source.as_bytes() {
         return Err(contract("authored source changed during certification"));
     }
-    let producer_identity = compiled
-        .producer_identity
-        .ok_or_else(|| contract("authored certification has no bound compiler identity"))?;
-    let toolchain_identity_sha256 =
-        crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(
-            &producer_identity,
-        )
-        .sha256();
+    let toolchain_identity_sha256 = compiled.producer_identity().sha256();
     let empty_context;
     let scope_context = match context.as_deref() {
         Some(context) => context,
@@ -1084,19 +1077,11 @@ fn certify_authored_declaration_inner(
     };
     let (source_scope, source_roots) = scope_context.authored_output_source_scope(
         &authored,
-        compiled
-            .issued_output
-            .as_ref()
-            .ok_or_else(|| contract("authored certification has no issued output owner"))?,
-        compiled.exact_source_admission.as_ref(),
-        compiled
-            .completed_source_evidence
-            .as_ref()
-            .ok_or_else(|| contract("authored certification has no completed source proof"))?,
+        compiled.output(),
+        compiled.exact_source_admission(),
+        compiled.evidence(),
     )?;
-    let evidence = compiled
-        .module_inventory
-        .ok_or_else(|| contract("authored certification has no final dependency graph"))?;
+    let evidence = &compiled.evidence().modules;
     let source_canonical = std::fs::canonicalize(source_path)?;
     let candidates = evidence
         .iter()
@@ -1115,10 +1100,7 @@ fn certify_authored_declaration_inner(
     // its owner would make successive declarations retain different probes
     // under one module identity. The shared closure admission below refuses
     // any unexpected retained reference to that transient owner.
-    let output = compiled
-        .issued_output
-        .as_ref()
-        .ok_or_else(|| contract("authored certification has no issued output owner"))?;
+    let output = compiled.output();
     let originals = output
         .selected_authored_original_closure(&candidates[0].unit, &module_name)
         .map_err(|error| contract(&format!("authored original closure: {error}")))?;
@@ -1131,13 +1113,10 @@ fn certify_authored_declaration_inner(
     };
     require_authored_original_source(selected, &source_sha256, module.gen.0)?;
 
-    let source_imports = match compiled.exact_source_admission.as_ref() {
+    let source_imports = match compiled.exact_source_admission() {
         Some(admission) => admission.consumed_home_adjacency().clone(),
         None => crate::declaration_context::consumed_source_home_imports(
-            compiled
-                .completed_source_evidence
-                .as_ref()
-                .ok_or_else(|| contract("authored certification has no completed source proof"))?,
+            compiled.evidence(),
             &Default::default(),
         )?,
     };
@@ -1164,8 +1143,8 @@ fn certify_authored_declaration_inner(
     } = planned::ValidatedAuthoredClosure::admit(
         &originals,
         toolchain_identity_sha256,
-        &evidence,
-        compiled.exact_source_admission.as_ref(),
+        evidence,
+        compiled.exact_source_admission(),
         &source_imports,
         Some(&artifact_context),
         includes,

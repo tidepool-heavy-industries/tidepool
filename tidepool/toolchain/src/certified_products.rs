@@ -4928,9 +4928,7 @@ fn duplicate_source_binder(
 
 impl crate::declaration_context::IssuedOriginalOutput {
     #[cfg(test)]
-    fn selected_original_closure(
-        &self,
-    ) -> CertResult<SelectedOriginalClosure> {
+    fn selected_original_closure(&self) -> CertResult<SelectedOriginalClosure> {
         self.selected_original_closure_inner(None, None)
     }
 
@@ -4944,7 +4942,8 @@ impl crate::declaration_context::IssuedOriginalOutput {
         let view = self.artifacts();
         let selection = self.source_selection();
         let produced =
-            selection.produced_source_receipt(owner, view)?
+            selection
+                .produced_source_receipt(owner, view)?
                 .ok_or(CertificationError::Mismatch(
                     "authored publication lacks its actual producer",
                 ))?;
@@ -4967,7 +4966,9 @@ impl crate::declaration_context::IssuedOriginalOutput {
                 "authored original closure retains its transient probe",
             ));
         }
-        let support = self.compiler_inputs().compiler_source_support()
+        let support = self
+            .compiler_inputs()
+            .compiler_source_support()
             .source_support(&BTreeSet::from([owner.clone()]))
             .and_then(|support| support.with_certified_original_choices(selection, &native_closure))
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
@@ -5105,7 +5106,6 @@ impl crate::declaration_context::IssuedOriginalOutput {
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
         Ok(closure)
     }
-
 }
 
 /// Exact type and native roles issued for one compiler request, completed by
