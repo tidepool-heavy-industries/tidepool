@@ -14605,7 +14605,9 @@ pub(crate) fn assert_world_foreign_output_refusal(
         .unwrap()
         .typed_entry()
         .unwrap();
-    assert_eq!(foreign_entry.plan_digest(), actual_entry.plan_digest());
+    // Each admission binds a fresh reservation into the segment digest, even
+    // when the two compiles produce the same nominal entry facts.
+    assert_ne!(foreign_entry.plan_digest(), actual_entry.plan_digest());
     assert_eq!(foreign_entry.origin(), actual_entry.origin());
     assert_eq!(foreign_entry.entry(), actual_entry.entry());
     assert_eq!(
@@ -14614,7 +14616,7 @@ pub(crate) fn assert_world_foreign_output_refusal(
     );
     assert!(
         !foreign.belongs_to_world_item(program, 0),
-        "matching facts do not change the actual request issuer"
+        "shared entry facts do not change the distinct admission issuer"
     );
     let error = pending
         .admit_item(program, foreign.clone(), &produced)

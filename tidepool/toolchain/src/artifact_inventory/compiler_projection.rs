@@ -7793,11 +7793,11 @@ impl CompilerSourceSupport {
     pub(crate) fn assert_completed_support_recovery(
         context: &crate::declaration_context::ExactDeclarationContext,
     ) {
-        use crate::declaration_context::{RecoveredArtifactAcquisition, RecoveryPayloadReference};
-        use crate::exact_context::{hydrate_context, Materializer};
-        use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
         let source = context.compiler_source_support();
         assert!(!source.acquired_native_closures().is_empty());
+        // Observe the received World before any narrowing operation can restore
+        // its completion custody. Transfer must already retain materialization.
+        Self::assert_support_recovery_round_trip(context);
         let owners = source.projection.snapshot_roles().keys().cloned().collect();
         let appended = source
             .checked_program_extension(source)
@@ -7806,10 +7806,19 @@ impl CompilerSourceSupport {
             .unwrap()
             .support;
         let narrowed = appended.source_support(&owners).unwrap();
-        let context = context
+        let transformed = context
             .clone()
             .extend_issued_compiler_support(&narrowed)
             .unwrap();
+        Self::assert_support_recovery_round_trip(&transformed);
+    }
+
+    fn assert_support_recovery_round_trip(
+        context: &crate::declaration_context::ExactDeclarationContext,
+    ) {
+        use crate::declaration_context::{RecoveredArtifactAcquisition, RecoveryPayloadReference};
+        use crate::exact_context::{hydrate_context, Materializer};
+        use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
         let snapshot = context.snapshot();
         let store = MemoryBlockstore::new();
         let mut materializer = Materializer::new(&store);
