@@ -1058,6 +1058,8 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
             .remove(0)
             .product;
             let fresh_entry = Arc::new(ArtifactEntry::original(producer, fresh).unwrap());
+            let fresh_id = fresh_entry.descriptor.id;
+            let fresh_owner = fresh_entry.descriptor.owner.clone();
             let types = published
                 .compiler_source_support()
                 .selected_interfaces()
@@ -1122,23 +1124,48 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
                 .chain(published.artifact_view().binding_dependencies().iter())
                 .all(|edge| certified.artifacts().binding_dependencies().contains(edge)));
             assert_eq!(
-                certified.artifacts().selected_native_groups().len(),
-                fresh_group_count as usize
-                    + published.artifact_view().selected_native_groups().len()
+                certified.artifacts().selected_native_groups(),
+                baseline.artifact_view().selected_native_groups(),
+                "transferring compiler choices does not execute their groups"
             );
-            for selected in fresh_originals
+            let Some(crate::exact_context::RecordedNativeChoices::Issued { groups }) =
+                certified.recorded_rows()[&fresh_owner].native_choices()
+            else {
+                panic!("the fresh authored Original retains its exact compiler choices");
+            };
+            assert_eq!(
+                groups.keys().copied().collect::<BTreeSet<_>>(),
+                (0..fresh_group_count)
+                    .map(|index| 7 + index * 10)
+                    .collect::<BTreeSet<_>>()
+            );
+            assert_eq!(
+                groups.values().copied().collect::<BTreeSet<_>>(),
+                fresh_originals
+                    .native_closure()
+                    .selected_native_binding_rows()
+                    .1
+                    .into_iter()
+                    .filter(|group| group.binding.artifact() == fresh_id)
+                    .collect::<BTreeSet<_>>()
+            );
+            for retained in fresh_originals
                 .native_closure()
                 .capture_graph_selection()
-                .roots
+                .native_groups
                 .iter()
-                .chain(&before.roots)
             {
                 assert!(certified
                     .artifacts()
                     .capture_graph_selection()
-                    .roots
-                    .contains(selected));
+                    .native_groups
+                    .contains(retained));
             }
+            assert!(before.roots.iter().all(|root| certified
+                .artifacts()
+                .capture_graph_selection()
+                .roots
+                .contains(root)));
             assert_eq!(
                 certified.projection().snapshot_roles()[&root.descriptor.owner],
                 role
