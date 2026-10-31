@@ -7388,11 +7388,14 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 AfterLoadBarrier -> Set.empty
           pure (PhaseHomeAuthority settled selectedHomes imports)
         beforeModule phase summary = measureGhc PhasePreparation $ do
+          thread <- if loggerEnabled phaseHomeLogger LogTrace
+            then Just . show <$> liftIO myThreadId else pure Nothing
           let fields = [("cycle",LogText (show requestIdentity))
                 ,("phase",LogText (phaseLabel (phase summary)))
                 ,("unit",LogText (unitString (moduleUnit (ms_mod summary))))
                 ,("module",LogText (moduleNameString (ms_mod_name summary)))
                 ,("target",LogBool (ms_mod_name summary == targetName))]
+                ++ maybe [] (\value -> [("thread",LogText value)]) thread
           logTrace phaseHomeLogger "phase.prepare_begin" fields
           liftIO $ recordPhaseWork $ \work -> case phase summary of
             CheckedModuleFrontend _ -> work

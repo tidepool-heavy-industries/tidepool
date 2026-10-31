@@ -1,6 +1,7 @@
 {-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE MagicHash #-}
 
 module Tidepool.ExactHydration
   ( OriginalInterfaceArtifacts, newOriginalInterfaceArtifacts, newOriginalInterfaceArtifactsWithSessionCaptures
@@ -67,6 +68,7 @@ import Tidepool.TypedSegment.Types (GeneratedSegmentOperations, generatedSegment
 import Tidepool.Session (SessionModule(..), SessionModuleKind(..), parseSessionModule, sessionModuleString, CapturedSessionInterface, capturedSessionInterfaceBody, capturedSessionInterface, capturedSessionInterfaceEvidence, capturedSessionInterfaceEvidenceBodies, capturedSessionCompilerProduct, sameCapturedSessionInterfaceOwner, captureHydratedSessionInterface)
 import Control.Monad (forM, forM_, unless, foldM, when)
 import Control.Concurrent.MVar (MVar, newMVar, modifyMVar, modifyMVarMasked)
+import Control.Concurrent (myThreadId)
 import GHC.Types.Name.Cache (NameCache(nsNames,nsUniqChar), OrigNameCache)
 import Control.Monad.IO.Class (liftIO)
 import Data.List (mapAccumL)
@@ -155,6 +157,10 @@ import GHC.Fingerprint.Type (Fingerprint)
 import System.IO (fixIO)
 import System.Mem.StableName (StableName, makeStableName, hashStableName)
 import GHC.Stack (HasCallStack, callStack, prettyCallStack)
+import GHC.Clock (getMonotonicTimeNSec)
+import GHC.Exts (keepAlive#)
+import GHC.IO (IO(..))
+import Tidepool.ExtractUtil (trySynchronous)
 import Tidepool.Logging (Logger, LogLevel(LogTrace), LogValue(..), loggerEnabled, readLogger, logTrace)
 import Tidepool.TurnSource (preambleImportMarker, ImportOrigin(..), ImportRendering, importRenderingSource, importRenderingOrigins)
 import Tidepool.ImportSyntax
@@ -1775,10 +1781,12 @@ tracePhaseSelectionWith :: HasCallStack => Logger -> String -> Maybe PhaseHomeAu
   -> HydratedExactInterfaces -> HscEnv -> IO ()
 tracePhaseSelectionWith logger operation authority selected environment =
   when (loggerEnabled logger LogTrace) $ do
+    thread <- show <$> myThreadId
     let rows = Map.toAscList (heiPhaseHomes selected)
         count = Map.size (heiPhaseHomes selected)
         limit = 64
     logTrace logger "phase.selection" [("operation",LogText operation)
+      ,("thread",LogText thread)
       ,("rows",LogInteger (fromIntegral count))
       ,("shown",LogInteger (fromIntegral (min limit count)))
       ,("truncated",LogBool (count > limit))
@@ -1797,6 +1805,7 @@ tracePhaseSelectionWith logger operation authority selected environment =
             ,("current_home_hint",LogInteger (fromIntegral (hashStableName identity)))
             ,("same_metadata",LogBool (sameInterfaceMetadata expected home))]
       logTrace logger "phase.selection_home" ([("operation",LogText operation)
+        ,("thread",LogText thread)
         ,("unit",LogText (fst key)),("module",LogText (snd key))
         ,("selection",LogText (case state of HydratedSelectedHome _ -> "ordinary"; HydratedBootShadowed _ -> "boot_shadowed"))
         ,("roster",LogText (case (authority,roster) of
@@ -1807,15 +1816,87 @@ tracePhaseSelectionWith logger operation authority selected environment =
             (_,Just (PhaseAvailableOrdinaryHome _)) -> "available"))
         ,("selected_home_hint",LogInteger (fromIntegral (hashStableName expectedIdentity)))] ++ present)
 
-traceBoundDetails :: HasCallStack => Logger -> (String,String) -> String -> Bool
+-- This observation exists only during one trace-enabled bind. Its marker
+-- correlates events; it is never a compiler identity or an authority witness.
+data PhaseBindObservation = PhaseBindObservation !Logger !String !String
+  !(Set.Set (String,String))
+
+phaseBindFields :: PhaseBindObservation -> [(String,LogValue)]
+phaseBindFields (PhaseBindObservation _ thread marker _) =
+  [("thread",LogText thread),("bind_observation",LogText marker)]
+
+-- StableName does not retain its referent. Keep the actual evaluated results
+-- alive across all comparisons, including a competing evaluation's local result.
+withLiveObservation :: a -> IO b -> IO b
+withLiveObservation value (IO action) = IO (\state -> keepAlive# value state action)
+
+-- Keep each post-mismatch observation at an IO call boundary, separate from
+-- the already-returned A/B values. This does not issue or install a home.
+rereadHomeDetails :: HomeModInfo -> IO ModDetails
+rereadHomeDetails home = evaluate (hm_details home)
+{-# NOINLINE rereadHomeDetails #-}
+
+checkBoundDetails :: HasCallStack => Maybe PhaseBindObservation -> (String,String)
+  -> HomeModInfo -> HomeModInfo -> IO ()
+checkBoundDetails Nothing key expected present = do
+  expectedDetails <- evaluate (hm_details expected) >>= makeStableName
+  presentDetails <- evaluate (hm_details present) >>= makeStableName
+  unless (expectedDetails == presentDetails) (refuseBoundDetails key)
+checkBoundDetails (Just observation@(PhaseBindObservation logger _ _ sampled)) key expected present = do
+  expectedHome <- evaluate expected >>= makeStableName
+  presentHome <- evaluate present >>= makeStableName
+  valueA <- evaluate (hm_details expected)
+  withLiveObservation valueA $ do
+    nameA <- makeStableName valueA
+    valueB <- evaluate (hm_details present)
+    withLiveObservation valueB $ do
+      nameB <- makeStableName valueB
+      let sameDetails = nameA == nameB
+          fields = phaseBindFields observation ++
+            [("unit",LogText (fst key)),("module",LogText (snd key))
+            ,("selection",LogText "ordinary"),("same_home",LogBool (expectedHome == presentHome))
+            ,("same_details",LogBool sameDetails)
+            ,("selected_details_hint",LogInteger (fromIntegral (hashStableName nameA)))
+            ,("current_details_hint",LogInteger (fromIntegral (hashStableName nameB)))
+            ,("site",LogText (prettyCallStack callStack))]
+      when (key `Set.member` sampled || not sameDetails) $
+        logTrace logger "phase.bind_details" fields
+      unless sameDetails $ do
+        -- The original refusal is fixed before these bounded rereads. Their
+        -- outcome cannot admit the environment or replace its typed conflict.
+        outcome <- trySynchronous $ do
+          valueC <- rereadHomeDetails expected
+          withLiveObservation valueC $ do
+            nameC <- makeStableName valueC
+            valueD <- rereadHomeDetails present
+            withLiveObservation valueD $ do
+              nameD <- makeStableName valueD
+              logTrace logger "phase.bind_reread" (fields ++
+                [("same_reread_details",LogBool (nameC == nameD))
+                ,("a_equals_c",LogBool (nameA == nameC)),("a_equals_d",LogBool (nameA == nameD))
+                ,("b_equals_c",LogBool (nameB == nameC)),("b_equals_d",LogBool (nameB == nameD))
+                ,("reread_selected_details_hint",LogInteger (fromIntegral (hashStableName nameC)))
+                ,("reread_current_details_hint",LogInteger (fromIntegral (hashStableName nameD)))])
+        case outcome of
+          Left failure -> logTrace logger "phase.bind_reread_failed"
+            (fields ++ [("detail",LogText (show failure))])
+          Right () -> pure ()
+        refuseBoundDetails key
+
+traceBootDetails :: HasCallStack => PhaseBindObservation -> (String,String)
   -> StableName ModDetails -> StableName ModDetails -> IO ()
-traceBoundDetails logger key state sampled expected present =
-  when (sampled || expected /= present) $
-    logTrace logger "phase.bind_details" [("unit",LogText (fst key)),("module",LogText (snd key))
-      ,("selection",LogText state),("same_details",LogBool (expected == present))
+traceBootDetails observation@(PhaseBindObservation logger _ _ sampled) key expected present =
+  when (key `Set.member` sampled || expected /= present) $
+    logTrace logger "phase.bind_details" (phaseBindFields observation ++
+      [("unit",LogText (fst key)),("module",LogText (snd key))
+      ,("selection",LogText "boot_shadowed"),("same_details",LogBool (expected == present))
       ,("selected_details_hint",LogInteger (fromIntegral (hashStableName expected)))
       ,("current_details_hint",LogInteger (fromIntegral (hashStableName present)))
-      ,("site",LogText (prettyCallStack callStack))]
+      ,("site",LogText (prettyCallStack callStack))])
+
+refuseBoundDetails :: (String,String) -> IO result
+refuseBoundDetails key =
+  throwIO (InterfacePhaseHomeConflict key (PhaseHomeDetailsAllocationChanged BindHydratedPhase))
 
 hydratedExactEnvironment :: HydratedExactInterfaces -> HscEnv
 hydratedExactEnvironment = heiEnvironment
@@ -2053,9 +2134,15 @@ bindHydratedInterfacePhase :: HasCallStack => HydratedExactInterfaces -> HscEnv 
 bindHydratedInterfacePhase previous@HydratedExactInterfaces {heiClosure=closure@(HydratedInterfaceClosure rows),heiPhaseHomes=homes} environment = do
   requireSameHydrationIssuer (heiEnvironment previous) environment
   logger <- readLogger "tidepool.compiler.phase_home"
+  observation <- if loggerEnabled logger LogTrace then do
+      thread <- show <$> myThreadId
+      marker <- show <$> getMonotonicTimeNSec
+      let current = PhaseBindObservation logger thread marker (Set.fromList (take 64 (Map.keys rows)))
+      logTrace logger "phase.bind_begin" (phaseBindFields current ++
+        [("rows",LogInteger (fromIntegral (Map.size rows))),("site",LogText (prettyCallStack callStack))])
+      pure (Just current)
+    else pure Nothing
   tracePhaseSelectionWith logger "bind.before" Nothing previous environment
-  let traceEnabled = loggerEnabled logger LogTrace
-  let sampled = Set.fromList (take 64 (Map.keys rows))
   selected <- Map.traverseWithKey (\key (VerifiedHydratedInterface artifact compiler _ _,_) -> do
     state <- maybe (throwIO (InterfaceHydratedHomeMissing key)) (pure . snd) (Map.lookup key homes)
     case state of
@@ -2070,12 +2157,11 @@ bindHydratedInterfacePhase previous@HydratedExactInterfaces {heiClosure=closure@
           (throwIO (InterfacePhaseHomeConflict key (PhaseHomeZeroFingerprint BindHydratedPhase)))
         expectedDetails <- evaluate (hm_details boot) >>= makeStableName
         presentDetails <- evaluate (hm_details present) >>= makeStableName
-        when traceEnabled (traceBoundDetails logger key "boot_shadowed" (key `Set.member` sampled) expectedDetails presentDetails)
+        forM_ observation $ \current -> traceBootDetails current key expectedDetails presentDetails
         unless (sameInterfaceMetadata boot present)
           (throwIO (InterfacePhaseHomeConflict key (PhaseHomeMetadataMismatch BindHydratedPhase
             (phaseHomeMetadata boot) (phaseHomeMetadata present))))
-        unless (expectedDetails == presentDetails)
-          (throwIO (InterfacePhaseHomeConflict key (PhaseHomeDetailsAllocationChanged BindHydratedPhase)))
+        unless (expectedDetails == presentDetails) (refuseBoundDetails key)
         pure (artifact,HydratedBootShadowed present)
       HydratedSelectedHome expected -> do
         owner <- case compiler of
@@ -2089,11 +2175,7 @@ bindHydratedInterfacePhase previous@HydratedExactInterfaces {heiClosure=closure@
         case owner of
           SessionHomeInterface _ -> checkInstalledInterfaceAllocation BindHydratedPhase key owner present
           _ -> do
-            expectedDetails <- evaluate (hm_details expected) >>= makeStableName
-            presentDetails <- evaluate (hm_details present) >>= makeStableName
-            when traceEnabled (traceBoundDetails logger key "ordinary" (key `Set.member` sampled) expectedDetails presentDetails)
-            unless (expectedDetails == presentDetails)
-              (throwIO (InterfacePhaseHomeConflict key (PhaseHomeDetailsAllocationChanged BindHydratedPhase)))
+            checkBoundDetails observation key expected present
         pure (artifact,HydratedSelectedHome present)) rows
   pure HydratedExactInterfaces {heiEnvironment=environment,heiClosure=closure,heiPhaseHomes=selected}
 
