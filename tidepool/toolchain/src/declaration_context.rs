@@ -31261,10 +31261,11 @@ mod tests {
                 assert!(
                     matches!(
                         &refused,
-                        Err(CompileError::ArtifactInventory(error)) if matches!(error.failure,
-                            crate::artifact_inventory::ArtifactInventoryFailure::NativeGroupUnavailable {
-                                artifact, original_ordinal: 7,
-                            } if artifact == id)
+                        Err(CompileError::CompilerEvidence(error)) if matches!(error.as_ref(),
+                            crate::certified_products::CertificationError::SourceOutsideCompilerSelection {
+                                owner, requested_version, original_ordinal: None,
+                            } if owner == &identity(&expected.owner().unit, module)
+                                && requested_version == &expected.owner().module_version)
                     ),
                     "custody-only Right must refuse target demand: {refused:?}"
                 );
@@ -31970,10 +31971,65 @@ mod tests {
             store.put_keyed(&cid, &bytes).unwrap();
         }
         let decoded = crate::exact_context::hydrate_context(&store, written.root()).unwrap();
+        let acquired = Arc::new(
+            inventory
+                .context_for_expected_snapshot(written.root(), &decoded)
+                .unwrap(),
+        );
+        assert_eq!(
+            acquired.compiler_source_support().recorded_rows(),
+            narrowed.compiler_source_support().recorded_rows()
+        );
+        // Cold authentication restores compiler facts and bytes, not an old
+        // process's retained file owner. Exercise that independent request first.
+        let cold_request = acquired
+            .prepare_compilation(&scratch.path().join("cold"), &producer)
+            .unwrap();
+        assert!(cold_request.groups.is_empty());
+        assert!(!cold_request.materialization.rows.is_empty());
+        assert!(cold_request.materialization.payload_work.written_bytes > 0);
+        assert_eq!(cold_request.artifacts.len(), original.artifacts.len());
+        for artifact in &cold_request.artifacts {
+            let prior = original
+                .artifacts
+                .iter()
+                .find(|prior| {
+                    prior.interface.unit == artifact.interface.unit
+                        && prior.interface.module == artifact.interface.module
+                })
+                .unwrap();
+            assert_eq!(artifact.interface.sha256, prior.interface.sha256);
+            assert_eq!(
+                std::fs::read(&artifact.interface.path).unwrap(),
+                std::fs::read(&prior.interface.path).unwrap()
+            );
+            match (&artifact.product, &prior.product) {
+                (Some(actual), Some(expected)) => assert_eq!(
+                    std::fs::read(&actual.path).unwrap(),
+                    std::fs::read(&expected.path).unwrap()
+                ),
+                (None, None) => {}
+                _ => panic!("cold request changed the selected artifact role"),
+            }
+        }
+        assert!(cold_request
+            .validate_receipt(
+                &import_receipt(scratch.path(), &cold_request, "HiddenNative"),
+                None,
+                &acquired
+            )
+            .is_err());
+        drop(cold_request);
+        drop(acquired);
         let acquired = inventory
             .context_for_expected_snapshot(written.root(), &decoded)
             .unwrap();
-        let support = acquired.compiler_source_support().clone();
+        // Live reuse separately retains the actual old file custody; it does
+        // not replace the authenticated recovered compiler roles or choices.
+        let support = acquired
+            .compiler_source_support()
+            .retain_custody(&retained)
+            .unwrap();
         assert_eq!(
             support.recorded_rows(),
             narrowed.compiler_source_support().recorded_rows()
