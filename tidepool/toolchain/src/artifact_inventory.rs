@@ -26,7 +26,6 @@ pub use native_occurrence_conflict::{
     NativeOccurrenceOrigin, NativeOccurrenceWitness, NativeSlotDifference, NativeSlotEvidence,
 };
 mod native_availability;
-#[cfg(test)]
 pub(crate) use compiler_projection::{
     AcquiredNativeClosures, CarriedCompilerSelection, CompilerPrimaryInput, CompilerSourceSupport,
     DemandCompilerProjection, InputNativeDecision, RecordedInputNativeDecisions,
