@@ -20,8 +20,11 @@ compiler helpers. Validate every acquired dependency's PACKAGE grant and selecte
 children; equal code identities do not equate acquisitions. Intrinsic `Static`
 constructor reply rows carry type facts, while site-dependent replies carry a
 separate authority obligation. The support must retain no user turn or source
-custody. Fresh host-built data can be ownerless: its still-pinned installation
-carrier supplies binding identity, and handle adoption checks liveness.
+custody. Heap constructors can be ownerless even when their fields retain native
+closures. Binding identity comes from the ordinary installing program or the
+issued checked/host interface, independently of descriptor ownership. Handle
+adoption checks liveness, and heap reachability retains nested native code.
+Host-built values keep their installation carrier pinned through binding.
 
 Session state has one mutable owner at a time. `SessionRegistry` controls
 checkout admission; `PersistentSession` owns the resident execution contract;

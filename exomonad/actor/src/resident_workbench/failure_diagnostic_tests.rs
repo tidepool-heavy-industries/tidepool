@@ -49,7 +49,10 @@ fn activation_suspension_keeps_primary_and_abort_failure() {
     let error = ResidentActorWorkbenchError::ActivationBindingCommitted {
         binding: tidepool_repr::SessionVarId::from_extract(42),
         source: Box::new(ResidentActorWorkbenchError::ActivationPreviewSuspended {
-            cleanup: Some(ResidentError::InvalidActivationInput { site: 43 }),
+            cleanup: Some(ResidentError::InvalidActivationInput {
+                site: 43,
+                reason: tidepool_runtime::session::ActivationInputRefusal::ReleasedHandle,
+            }),
         }),
     };
     let rendered = error.to_string();

@@ -1136,7 +1136,8 @@ impl<'a> PrivateHostBinding<'a> {
 }
 
 enum PreparedBindingInstall<'a> {
-    Turn(Option<&'a CheckedTurnCompletion>),
+    Turn(ProgramId),
+    CheckedTurn(&'a CheckedTurnCompletion),
     Host(HostBindingInstall<'a>),
 }
 
@@ -2900,6 +2901,45 @@ pub enum ResidentContinuationEvent {
     Retired(String),
 }
 
+/// The failed relationship at an original activation-input boundary.
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ActivationInputRefusal {
+    #[error("the original continuation is no longer parked")]
+    MissingContinuation,
+    #[error("the parked frame has no issued site")]
+    MissingParkedSite,
+    #[error("the actual parked site is {actual}")]
+    SiteMismatch { actual: u64 },
+    #[error("the original site metadata is absent")]
+    MissingSiteMetadata,
+    #[error("canonical witness count {witnesses} differs from input count {inputs}")]
+    WitnessArity { inputs: usize, witnesses: usize },
+    #[error("expected one canonical input, found {actual}")]
+    InputArity { actual: usize },
+    #[error("invalid original request layout: {0}")]
+    RequestLayout(#[source] crate::RequestInputLayoutError),
+    #[error("the installed site has no request type graph")]
+    MissingSiteTypeEvidence,
+    #[error("the parked frame has no unclaimed live payload")]
+    MissingLivePayload,
+    #[error("the owned input handle is no longer live")]
+    ReleasedHandle,
+    #[error("the current runtime context differs from its admission")]
+    ContextChanged,
+    #[error("the interface is not for an original live input")]
+    InterfacePurpose,
+    #[error("the interface has another original type prototype")]
+    InterfacePrototype,
+    #[error("the interface has no original canonical input witness")]
+    MissingInterfaceWitness,
+    #[error("the interface binder differs from its reserved identity")]
+    BinderIdentity,
+    #[error("result publication requires the root resource scope")]
+    ResultRealm,
+    #[error("the parked frame has no result-capture site")]
+    MissingCaptureSite,
+}
+
 /// Why a resident-session operation was refused or failed.
 #[derive(thiserror::Error, Debug)]
 pub enum ResidentError {
@@ -2949,8 +2989,12 @@ pub enum ResidentError {
     MissingOriginalSource { site: u64, known_origins: usize },
     #[error("site {site} has {origins} distinct original runtime source owners")]
     AmbiguousOriginalSource { site: u64, origins: usize },
-    #[error("activation site {site} lacks its original live input/type evidence")]
-    InvalidActivationInput { site: u64 },
+    #[error("activation site {site} refused its original live input: {reason}")]
+    InvalidActivationInput {
+        site: u64,
+        #[source]
+        reason: ActivationInputRefusal,
+    },
     #[error("activation site {site} lacks its original canonical input type witness")]
     MissingActivationInputWitness { site: u64 },
     #[error("activation site {site} has multiple original execution contexts: {contexts:?}")]
@@ -4230,7 +4274,13 @@ impl AuthenticatedParkedSite<'_> {
         input: usize,
     ) -> Result<&tidepool_toolchain::checked_cell::CanonicalInputTypeWitness, ResidentError> {
         if self.metadata.input_type_witnesses.len() != self.metadata.inputs.len() {
-            return Err(ResidentError::InvalidActivationInput { site: self.site });
+            return Err(ResidentError::InvalidActivationInput {
+                site: self.site,
+                reason: ActivationInputRefusal::WitnessArity {
+                    inputs: self.metadata.inputs.len(),
+                    witnesses: self.metadata.input_type_witnesses.len(),
+                },
+            });
         }
         self.metadata
             .input_type_witnesses
@@ -4243,7 +4293,12 @@ impl AuthenticatedParkedSite<'_> {
         &self,
     ) -> Result<&tidepool_toolchain::checked_cell::CanonicalInputTypeWitness, ResidentError> {
         if self.metadata.inputs.len() != 1 {
-            return Err(ResidentError::InvalidActivationInput { site: self.site });
+            return Err(ResidentError::InvalidActivationInput {
+                site: self.site,
+                reason: ActivationInputRefusal::InputArity {
+                    actual: self.metadata.inputs.len(),
+                },
+            });
         }
         self.canonical_input(0)
     }
@@ -5000,16 +5055,24 @@ where
         if !Arc::ptr_eq(&input.custody.cleanup.0, &self.custody_cleanup) {
             return Err(ResidentError::ForeignCustody);
         }
-        let invalid = || ResidentError::InvalidActivationInput { site: input.site };
-        let raw = input.custody.handle.ok_or_else(invalid)?;
-        if self.run_context.lexical_scope != scope
-            || self
-                .state
-                .require_prepared()?
-                .prepared_handle_of(raw)
-                .is_none()
+        let invalid = |reason| ResidentError::InvalidActivationInput {
+            site: input.site,
+            reason,
+        };
+        let raw = input
+            .custody
+            .handle
+            .ok_or_else(|| invalid(ActivationInputRefusal::ReleasedHandle))?;
+        if self.run_context.lexical_scope != scope {
+            return Err(invalid(ActivationInputRefusal::ContextChanged));
+        }
+        if self
+            .state
+            .require_prepared()?
+            .prepared_handle_of(raw)
+            .is_none()
         {
-            return Err(invalid());
+            return Err(invalid(ActivationInputRefusal::ReleasedHandle));
         }
         self.admit_original_source_work_in(&input.original_source, scope)?;
         let mut digest = blake3::Hasher::new();
@@ -6349,32 +6412,39 @@ where
         continuation: &str,
         expected_site: Option<u64>,
     ) -> Result<AuthenticatedParkedSite<'_>, ResidentError> {
-        let invalid = || ResidentError::InvalidActivationInput {
+        let invalid = |reason| ResidentError::InvalidActivationInput {
             site: expected_site.unwrap_or(0),
+            reason,
         };
         let entry = self
             .parked
             .iter()
             .find(|entry| entry.name == continuation)
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid(ActivationInputRefusal::MissingContinuation))?;
         let site = self
             .state
             .prepared()
             .and_then(|engine| engine.parked_site(entry.id))
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid(ActivationInputRefusal::MissingParkedSite))?;
         if expected_site.is_some_and(|expected| expected != site) {
-            return Err(invalid());
+            return Err(invalid(ActivationInputRefusal::SiteMismatch {
+                actual: site,
+            }));
         }
         let interfaces = entry
             .provenance
             .authenticated_inputs
             .get(&site)
             .ok_or(ResidentError::UnauthenticatedActivationInputWitness { site })?;
-        let metadata = entry
-            .provenance
-            .sites
-            .get(&site)
-            .ok_or(ResidentError::InvalidActivationInput { site })?;
+        let metadata =
+            entry
+                .provenance
+                .sites
+                .get(&site)
+                .ok_or(ResidentError::InvalidActivationInput {
+                    site,
+                    reason: ActivationInputRefusal::MissingSiteMetadata,
+                })?;
         Ok(AuthenticatedParkedSite {
             site,
             metadata,
@@ -6392,7 +6462,7 @@ where
         realm: RealmId,
         site: u64,
     ) -> Result<RuntimeActivationInput, ResidentError> {
-        let invalid = || ResidentError::InvalidActivationInput { site };
+        let invalid = |reason| ResidentError::InvalidActivationInput { site, reason };
         let parked = self.authenticated_parked_site(hole.cont_id(), Some(site))?;
         let original_source = parked.original_sources.require_unique(site)?;
         let layout = parked
@@ -6403,7 +6473,7 @@ where
                 | crate::RequestInputLayoutError::MissingWitness { .. } => {
                     ResidentError::MissingActivationInputWitness { site }
                 }
-                _ => invalid(),
+                other => invalid(ActivationInputRefusal::RequestLayout(other)),
             })?;
         let input_type_witness = layout.input().clone();
         let input_type = input_type_witness.signature().presentation().to_owned();
@@ -6416,7 +6486,7 @@ where
             .state
             .prepared()
             .and_then(|engine| engine.request_site_type_evidence(site))
-            .ok_or_else(invalid)?
+            .ok_or_else(|| invalid(ActivationInputRefusal::MissingSiteTypeEvidence))?
             .authenticate_request_types(signatures, &interfaces.types)
             .map_err(SessionError::Compile)?;
         let prototype =
@@ -6430,7 +6500,7 @@ where
             .map_err(SessionError::Compile)?;
         let custody = self
             .live_payload_handle_owned_by(hole.cont_id(), realm)?
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid(ActivationInputRefusal::MissingLivePayload))?;
         Ok(RuntimeActivationInput {
             original_source,
             site,
@@ -6464,7 +6534,10 @@ where
         let type_witness = self.progress_type_witness(hole.cont_id())?;
         let custody = self
             .live_payload_handle_owned_by(hole.cont_id(), realm)?
-            .ok_or(ResidentError::InvalidActivationInput { site: 0 })?;
+            .ok_or(ResidentError::InvalidActivationInput {
+                site: 0,
+                reason: ActivationInputRefusal::MissingLivePayload,
+            })?;
         Ok(RuntimeProgressPublication {
             custody,
             type_witness,
@@ -6479,12 +6552,13 @@ where
         hole: &ResidentHole,
     ) -> Result<Arc<tidepool_toolchain::checked_cell::CanonicalInputTypeWitness>, ResidentError>
     {
-        let invalid = || ResidentError::InvalidActivationInput { site };
         let parked = self.authenticated_parked_site(hole.cont_id(), Some(site))?;
-        let layout = parked
-            .metadata
-            .request_input_layout()
-            .map_err(|_| invalid())?;
+        let layout = parked.metadata.request_input_layout().map_err(|error| {
+            ResidentError::InvalidActivationInput {
+                site,
+                reason: ActivationInputRefusal::RequestLayout(error),
+            }
+        })?;
         Ok(Arc::new(layout.response().clone()))
     }
 
@@ -6515,28 +6589,28 @@ where
         site: u64,
         realm: RealmId,
     ) -> Result<RuntimeResultPublication, ResidentError> {
-        let invalid = || ResidentError::InvalidActivationInput { site };
+        let invalid = |reason| ResidentError::InvalidActivationInput { site, reason };
         if realm != RealmId::ROOT {
-            return Err(invalid());
+            return Err(invalid(ActivationInputRefusal::ResultRealm));
         }
         let entry = self
             .parked
             .iter()
             .find(|entry| entry.name == hole.cont_id())
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid(ActivationInputRefusal::MissingContinuation))?;
         let (actual, input) = self
             .state
             .prepared_mut()
             .and_then(|engine| engine.parked_capture_site(entry.id))
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid(ActivationInputRefusal::MissingCaptureSite))?;
         if actual != site {
-            return Err(invalid());
+            return Err(invalid(ActivationInputRefusal::SiteMismatch { actual }));
         }
         let parked = self.authenticated_parked_site(hole.cont_id(), Some(site))?;
         let type_witness = Arc::new(parked.canonical_input(input)?.clone());
         let custody = self
             .live_payload_handle_owned_by(hole.cont_id(), RealmId::ROOT)?
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid(ActivationInputRefusal::MissingLivePayload))?;
         Ok(RuntimeResultPublication {
             custody,
             type_witness,
@@ -6902,22 +6976,29 @@ where
         let reservation = &owner.reservation;
         let scope = reservation.scope;
         let generation = reservation.generation;
-        let invalid = || ResidentError::InvalidActivationInput {
+        let invalid = |reason| ResidentError::InvalidActivationInput {
             site: owner.input.site,
+            reason,
         };
         if !Arc::ptr_eq(&owner.input.custody.cleanup.0, &self.custody_cleanup) {
             return Err(ResidentError::ForeignCustody);
         }
         self.state
             .validate_binding_interface(reservation, &interface)?;
-        if self.run_context != owner.run_context
-            || interface.purpose()
-                != tidepool_toolchain::checked_cell::BindingInterfacePurpose::OriginalLiveInput
-            || !Arc::ptr_eq(interface.prototype(), &owner.input.prototype)
-        {
-            return Err(invalid());
+        if self.run_context != owner.run_context {
+            return Err(invalid(ActivationInputRefusal::ContextChanged));
         }
-        let witnessed = interface.original_input_type().ok_or_else(invalid)?;
+        if interface.purpose()
+            != tidepool_toolchain::checked_cell::BindingInterfacePurpose::OriginalLiveInput
+        {
+            return Err(invalid(ActivationInputRefusal::InterfacePurpose));
+        }
+        if !Arc::ptr_eq(interface.prototype(), &owner.input.prototype) {
+            return Err(invalid(ActivationInputRefusal::InterfacePrototype));
+        }
+        let witnessed = interface
+            .original_input_type()
+            .ok_or_else(|| invalid(ActivationInputRefusal::MissingInterfaceWitness))?;
         if owner.input.input_type_witness.as_ref() != witnessed
             || owner.input.input_type_witness.metadata_digest() != witnessed.metadata_digest()
         {
@@ -6934,7 +7015,7 @@ where
             || binder.var_id != session_var_id(&binder.module, &binder.name)
             || binder.host_authority.is_some()
         {
-            return Err(invalid());
+            return Err(invalid(ActivationInputRefusal::BinderIdentity));
         }
         let binding = SessionVarId::from_extract(binder.var_id);
         let private_before = private
@@ -6957,20 +7038,16 @@ where
             .transpose()?;
         self.state.validate_new_binding_ids([binding])?;
         self.state.validate_binding_interface_target(reservation)?;
-        let raw = owner.input.custody.handle.ok_or_else(invalid)?;
+        let raw = owner
+            .input
+            .custody
+            .handle
+            .ok_or_else(|| invalid(ActivationInputRefusal::ReleasedHandle))?;
         let handle = self
             .state
             .require_prepared()?
             .prepared_handle_of(raw)
-            .ok_or_else(invalid)?;
-        if self
-            .state
-            .require_prepared()?
-            .owner_of_handle(handle)
-            .is_none()
-        {
-            return Err(invalid());
-        }
+            .ok_or_else(|| invalid(ActivationInputRefusal::ReleasedHandle))?;
         let staged = self
             .state
             .stage_checked_value_interface(interface.value_interface_certificate())?;
@@ -8167,13 +8244,12 @@ where
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<HostBindingCapture, ResidentError> {
         self.bind_prepared(
-            program,
             scope,
             gen,
             &[(binder, handle)],
             match install {
                 Some(install) => PreparedBindingInstall::Host(install),
-                None => PreparedBindingInstall::Turn(None),
+                None => PreparedBindingInstall::Turn(program),
             },
             &Arc::new(ProgramProvenance::default()),
             settlement,
@@ -8198,18 +8274,15 @@ where
         let provenance = Arc::clone(&transfer.provenance);
         let raw = transfer.handle;
         let engine = self.state.require_prepared()?;
-        let located = engine
-            .prepared_handle_of(raw)
-            .and_then(|handle| Some((handle, engine.owner_of_handle(handle)?)));
-        let Some((handle, program)) = located else {
-            return Err(ResidentError::Run(RuntimeError::Jit(EffectError::Handler(
-                "compiled binding mount received an unknown or already-consumed handle".into(),
-            ))));
+        let Some(handle) = engine.prepared_handle_of(raw) else {
+            return Err(PreparedRuntimeError::Run(
+                tidepool_codegen::prepared_program::ExecutionError::UnknownPreparedHandle,
+            )
+            .into());
         };
         // `bind_prepared` owns the handle from here, releasing it on failure.
         transfer.commit();
         self.bind_prepared(
-            program,
             scope,
             gen,
             &[(binder, handle)],
@@ -9605,11 +9678,15 @@ where
                     PreparedTurnMode::Binding { binder, generation } => {
                         captured = self
                             .bind_prepared(
-                                program,
                                 lexical_scope,
                                 generation,
                                 &[(binder, handle)],
-                                PreparedBindingInstall::Turn(checked.root().map(Arc::as_ref)),
+                                match checked.root() {
+                                    Some(completion) => {
+                                        PreparedBindingInstall::CheckedTurn(completion)
+                                    }
+                                    None => PreparedBindingInstall::Turn(program),
+                                },
                                 &provenance,
                                 settlement,
                             )?
@@ -9668,11 +9745,13 @@ where
                     binders.iter().zip(fields).collect();
                 captured = self
                     .bind_prepared(
-                        program,
                         lexical_scope,
                         generation,
                         &bound,
-                        PreparedBindingInstall::Turn(checked.root().map(Arc::as_ref)),
+                        match checked.root() {
+                            Some(completion) => PreparedBindingInstall::CheckedTurn(completion),
+                            None => PreparedBindingInstall::Turn(program),
+                        },
                         &provenance,
                         settlement,
                     )?
@@ -9769,7 +9848,6 @@ where
     /// outside both the resource-scope registry and the binding table.
     fn bind_prepared(
         &mut self,
-        program: ProgramId,
         scope: ScopeId,
         generation: Generation,
         bound: &[(&BoundBinder, PreparedHandle)],
@@ -9817,7 +9895,7 @@ where
         }
         let binders = bound.iter().map(|(binder, _)| *binder).collect::<Vec<_>>();
         let overlay_validation = match &install {
-            PreparedBindingInstall::Turn(Some(completion)) => completion
+            PreparedBindingInstall::CheckedTurn(completion) => completion
                 .validates_private_overlay(&self.state, scope, &binders)
                 .map(|private| private.then_some(completion)),
             _ => Ok(None),
@@ -9825,7 +9903,7 @@ where
         let private_overlay = match overlay_validation {
             Ok(completion) => completion,
             Err(error) => {
-                if let PreparedBindingInstall::Turn(Some(completion)) = &install {
+                if let PreparedBindingInstall::CheckedTurn(completion) = &install {
                     completion.fail();
                 }
                 if let Some(engine) = self.state.prepared_mut() {
@@ -9835,7 +9913,7 @@ where
             }
         };
         let capture_preflight = (|| -> Result<_, SessionError> {
-            let PreparedBindingInstall::Turn(Some(completion)) = &install else {
+            let PreparedBindingInstall::CheckedTurn(completion) = &install else {
                 return Ok(None);
             };
             let ticket = completion.capture_ticket()?;
@@ -9867,10 +9945,13 @@ where
             engine.release_all(bound.iter().map(|(_, handle)| *handle));
             return Err(SessionError::DeadScope(scope).into());
         }
-        let unit = if !matches!(&install, PreparedBindingInstall::Turn(None)) {
-            "main".to_owned()
-        } else {
-            engine.entry_unit(program).unwrap_or_default()
+        let unit = match &install {
+            PreparedBindingInstall::Turn(program) => {
+                engine.entry_unit(*program).unwrap_or_default()
+            }
+            PreparedBindingInstall::CheckedTurn(_) | PreparedBindingInstall::Host(_) => {
+                "main".to_owned()
+            }
         };
         for (_, handle) in bound {
             if !engine.adopt(*handle) {
@@ -10004,7 +10085,7 @@ where
                 self.state.commit_staged_value_interface(host.interface);
                 true
             }
-            PreparedBindingInstall::Turn(_) => false,
+            PreparedBindingInstall::Turn(_) | PreparedBindingInstall::CheckedTurn(_) => false,
         };
         for (binder, _) in bound {
             self.state

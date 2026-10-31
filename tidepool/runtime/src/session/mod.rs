@@ -218,14 +218,14 @@ pub use facade::{
 };
 
 pub use resident::{
-    truncate_preview_at_line, ActivationDisplayOwners, CompiledActivationPreview,
-    HostBindingPrototype, HostBindingType, HostCarrier, HostPayload, MountedActivationInput,
-    NotebookContinuationCleanup, PreparedSourceStartupEntry, PreparedStartupEntry,
-    ProgramProvenance, ProgramProvenanceError, RequestReceiverEntry, ResidentContinuationEvent,
-    ResidentError, ResidentHole, ResidentOutcome, ResidentParcel, ResidentResumeError,
-    ResidentSession, ResidentSessionResidency, RootCustody, RuntimeActivationInput,
-    RuntimeActivationInputAdmission, RuntimeActivationPreviewAdmission, RuntimeProgressPublication,
-    RuntimeResultParcel, RuntimeResultPublication, SessionRunContext,
+    truncate_preview_at_line, ActivationDisplayOwners, ActivationInputRefusal,
+    CompiledActivationPreview, HostBindingPrototype, HostBindingType, HostCarrier, HostPayload,
+    MountedActivationInput, NotebookContinuationCleanup, PreparedSourceStartupEntry,
+    PreparedStartupEntry, ProgramProvenance, ProgramProvenanceError, RequestReceiverEntry,
+    ResidentContinuationEvent, ResidentError, ResidentHole, ResidentOutcome, ResidentParcel,
+    ResidentResumeError, ResidentSession, ResidentSessionResidency, RootCustody,
+    RuntimeActivationInput, RuntimeActivationInputAdmission, RuntimeActivationPreviewAdmission,
+    RuntimeProgressPublication, RuntimeResultParcel, RuntimeResultPublication, SessionRunContext,
 };
 
 pub use view::{hide_preamble_exports, HaskellTypeSource, SessionCompileView, SourceImports};

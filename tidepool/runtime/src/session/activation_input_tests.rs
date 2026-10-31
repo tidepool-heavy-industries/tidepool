@@ -3719,16 +3719,175 @@ fn activation_ownerless_heap_text_mounts_and_reads_through_issued_interface() {
     let (submission, activation) = fixture.deliver(&mut resident, reservation, 1);
     let site = parked_site(&mut resident, &activation);
     let realm = resident.parked_realm(&activation).unwrap();
-    let input = resident.capture_activation_input(&activation, realm, site).unwrap();
+    let input = resident
+        .capture_activation_input(&activation, realm, site)
+        .unwrap();
     let engine = resident.state.prepared_mut().unwrap();
-    let handle = engine.prepared_handle_of(input.custody.handle.unwrap()).unwrap();
-    assert!(engine.owner_of_handle(handle).is_none(), "fixture must be an evaluated heap constructor without a descriptor owner");
+    let handle = engine
+        .prepared_handle_of(input.custody.handle.unwrap())
+        .unwrap();
+    assert!(
+        engine.owner_of_handle(handle).is_none(),
+        "fixture must be an evaluated heap constructor without a descriptor owner"
+    );
     let (owner, interface) = issued_captured_input(&mut resident, input, fixture.recipe.clone());
     let mounted = mount_original(&mut resident, owner, interface);
-    original_value_probe(&mut resident, &fixture.recipe, "read (Text.unpack sessionInput) :: Int", 42);
+    assert!(matches!(
+        fixture.resume_activation(&mut resident, activation),
+        ResidentOutcome::Completed { .. }
+    ));
+    assert!(matches!(
+        settle_request_submission(&mut resident, submission),
+        ResidentOutcome::Completed { .. }
+    ));
+    let engine = resident.state.prepared_mut().unwrap();
+    let collections = engine.heap_stats().gc_count;
+    engine.quiesce_and_collect_now().unwrap();
+    assert_eq!(engine.heap_stats().gc_count, collections + 1);
+    original_value_probe(
+        &mut resident,
+        &fixture.recipe,
+        "if sessionInput == Text.pack \"42\" then (42 :: Int) else 0",
+        42,
+    );
+    retire_ownerless_input_fixture(&mut resident, mounted);
+}
+
+fn retire_ownerless_input_fixture(resident: &mut TestSession, mounted: MountedActivationInput) {
+    let binding = mounted.binding();
     drop(mounted);
-    assert!(matches!(fixture.resume_activation(&mut resident, activation), ResidentOutcome::Completed { .. }));
-    assert!(matches!(settle_request_submission(&mut resident, submission), ResidentOutcome::Completed { .. }));
+    let roots = resident.persistent_roots_count();
+    let scope = resident.public_scope();
+    let retired = resident.retire_scope(scope);
+    assert!(
+        retired.bindings_retired >= 3,
+        "the fixture retires its input and native receiver bindings together"
+    );
+    assert_eq!(
+        retired.roots_released,
+        roots - resident.persistent_roots_count()
+    );
+    assert!(resident.state.bindings().get(binding).is_none());
+    assert!(resident.state.binding_provenance(binding.raw()).is_none());
+    assert_eq!(resident.retire_scope(scope), ScopeRetirement::default());
+    assert!(resident.parked_holes().is_empty());
+    assert_eq!(resident.outstanding_custody(), 0);
+}
+
+#[test]
+fn activation_ownerless_constructor_retains_nested_closure_after_callers_and_collection() {
+    let fixture = InputFixture::compile_with_imports(
+        include_str!("fixtures/activation-input-heap-closure.hs"),
+        false,
+        SessionId(1852),
+        &["qualified GHC.Exts as Exts"],
+    );
+    let mut resident = fixture.fresh();
+    let reservation = fixture.start(&mut resident);
+    let (submission, activation) = fixture.deliver(&mut resident, reservation, 1);
+    let site = parked_site(&mut resident, &activation);
+    let realm = resident.parked_realm(&activation).unwrap();
+    let input = resident
+        .capture_activation_input(&activation, realm, site)
+        .unwrap();
+    let engine = resident.state.prepared_mut().unwrap();
+    let handle = engine
+        .prepared_handle_of(input.custody.handle.unwrap())
+        .unwrap();
+    assert!(
+        engine.owner_of_handle(handle).is_none(),
+        "the outer constructor must be ownerless even though its nested closure needs native code"
+    );
+    let (owner, interface) = issued_captured_input(&mut resident, input, fixture.recipe.clone());
+    let mounted = mount_original(&mut resident, owner, interface);
+    assert!(matches!(
+        fixture.resume_activation(&mut resident, activation),
+        ResidentOutcome::Completed { .. }
+    ));
+    assert!(matches!(
+        settle_request_submission(&mut resident, submission),
+        ResidentOutcome::Completed { .. }
+    ));
+    let InputFixture {
+        root: _root,
+        recipe,
+        producer,
+        ..
+    } = fixture;
+    drop(producer);
+    assert!(resident.parked_holes().is_empty());
+    let engine = resident.state.prepared_mut().unwrap();
+    let collections = engine.heap_stats().gc_count;
+    engine.quiesce_and_collect_now().unwrap();
+    assert_eq!(engine.heap_stats().gc_count, collections + 1);
+    original_value_probe(
+        &mut resident,
+        &recipe,
+        "case sessionInput of Just f -> f (1 :: Int); Nothing -> 0",
+        42,
+    );
+    retire_ownerless_input_fixture(&mut resident, mounted);
+}
+
+#[test]
+fn activation_mount_refuses_a_released_live_handle_before_reservation_consumption() {
+    let fixture = InputFixture::compile_with_imports(
+        include_str!("fixtures/activation-input-heap-text.hs"),
+        false,
+        SessionId(1853),
+        &["qualified Data.Text as Text", "qualified GHC.Exts as Exts"],
+    );
+    let mut resident = fixture.fresh();
+    let reservation = fixture.start(&mut resident);
+    let (submission, activation) = fixture.deliver(&mut resident, reservation, 1);
+    let site = parked_site(&mut resident, &activation);
+    let realm = RealmId::fresh();
+    let input = resident
+        .capture_activation_input(&activation, realm, site)
+        .unwrap();
+    let raw = input.custody.handle.unwrap();
+    let (owner, interface) = issued_captured_input(&mut resident, input, fixture.recipe.clone());
+    let reservation = owner.reservation().clone();
+    let visibility = resident
+        .public_visibility_snapshot_in(resident.public_scope())
+        .unwrap();
+    assert!(resident
+        .state
+        .prepared_mut()
+        .unwrap()
+        .prepared_handle_of(raw)
+        .is_some());
+    assert_eq!(resident.close_realm(realm), (0, 1));
+    let handles = resident.value_handle_count();
+    let roots = resident.persistent_roots_count();
+    let error = source_action(&mut resident, |resident, settlement| {
+        resident.mount_activation_input(owner, interface.clone(), settlement)
+    })
+    .err()
+    .expect("released input handle must refuse");
+    assert!(
+        matches!(error, ResidentError::InvalidActivationInput { site: rejected, reason: ActivationInputRefusal::ReleasedHandle } if rejected == site)
+    );
+    assert_eq!(resident.value_handle_count(), handles);
+    assert_eq!(resident.persistent_roots_count(), roots);
+    assert_eq!(resident.outstanding_custody(), 0);
+    assert_eq!(
+        resident
+            .public_visibility_snapshot_in(resident.public_scope())
+            .unwrap(),
+        visibility
+    );
+    assert!(resident
+        .state
+        .validate_binding_interface(&reservation, &interface)
+        .is_ok());
+    assert!(resident
+        .state
+        .retained_checked_value_artifact(interface.value_interface_certificate().owner())
+        .is_none());
+    for hole in [submission, activation] {
+        resident.abort_continuation(hole.cont_id()).unwrap();
+    }
 }
 
 #[test]
@@ -3759,12 +3918,12 @@ fn activation_function_input_preserves_value_across_repeated_checked_mounts() {
         if let Some(previous) = &previous_hole {
             assert!(matches!(
                 resident.capture_activation_input(previous, realm, site),
-                Err(ResidentError::InvalidActivationInput { site: rejected }) if rejected == site
+                Err(ResidentError::InvalidActivationInput { site: rejected, .. }) if rejected == site
             ));
         }
         assert!(matches!(
             resident.capture_activation_input(&hole, realm, wrong_site),
-            Err(ResidentError::InvalidActivationInput { site: rejected }) if rejected == wrong_site
+            Err(ResidentError::InvalidActivationInput { site: rejected, .. }) if rejected == wrong_site
         ));
         assert_eq!(resident.outstanding_custody(), custody);
         assert_eq!(
@@ -8596,7 +8755,7 @@ fn request_input_layout_captures_original_nominal_input_and_optional_progress() 
         assert_eq!(expected_response.as_ref(), layout.response());
         assert!(matches!(
             resident.request_result_type_witness(site ^ 1, &submission),
-            Err(ResidentError::InvalidActivationInput { site: rejected }) if rejected == site ^ 1
+            Err(ResidentError::InvalidActivationInput { site: rejected, .. }) if rejected == site ^ 1
         ));
 
         let row = resident
@@ -8646,7 +8805,7 @@ fn request_input_layout_captures_original_nominal_input_and_optional_progress() 
         let outcome = settle_request_submission(&mut resident, submission);
         assert!(matches!(
             resident.request_result_type_witness(site, &retired_submission),
-            Err(ResidentError::InvalidActivationInput { site: rejected }) if rejected == site
+            Err(ResidentError::InvalidActivationInput { site: rejected, .. }) if rejected == site
         ));
         if index == 0 {
             reservation = suspended(outcome);
