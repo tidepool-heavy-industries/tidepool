@@ -6837,6 +6837,7 @@ pub(crate) enum ResidentWorkbenchStep {
         outcome: Box<ResidentWorkbenchSuspension>,
     },
     Replied {
+        continuation: ResidentHole,
         claim: crate::request::RequestReplyClaim,
         request: crate::RequestId,
         result: RootCustody,
@@ -9749,6 +9750,31 @@ where
     H: DispatchEffect<O> + Send + 'static,
     O: OutputSink + Sync + 'static,
 {
+    /// The actor's accepted ReplyAttempt owns the terminal decision. Retire
+    /// its original authored frame through the same private execution owner.
+    pub(crate) async fn settle_terminal_reply(
+        &self,
+        context: crate::ActorSessionContext,
+        continuation: ResidentHole,
+    ) -> Result<tidepool_runtime::session::TerminalTransferCompletion, ResidentActorWorkbenchError>
+    {
+        let private = self
+            .private_execution
+            .as_ref()
+            .map(|private| private.admission.clone());
+        self.access
+            .with_machine(context, move |session, context, _| {
+                session
+                    .settle_terminal_transfer(
+                        private.as_ref(),
+                        continuation,
+                        context.placement.resource_scope,
+                    )
+                    .map_err(ResidentActorWorkbenchError::Resident)
+            })
+            .await
+    }
+
     pub(crate) fn actor_initialization_cleanup(
         &self,
         context: crate::ActorSessionContext,

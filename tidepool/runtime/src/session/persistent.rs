@@ -4691,7 +4691,8 @@ impl PersistentSession {
                     }
                     public.world.clone()
                 }
-                tidepool_toolchain::compiler_world::CompletedPrivateCompilerProgress::Checked(_) => {
+                tidepool_toolchain::compiler_world::CompletedPrivateCompilerProgress::Checked(_)
+                | tidepool_toolchain::compiler_world::CompletedPrivateCompilerProgress::TerminalPrefix(_) => {
                     public.world.promote_private_bindings(
                         &world.association.world,
                         &world.private.world,

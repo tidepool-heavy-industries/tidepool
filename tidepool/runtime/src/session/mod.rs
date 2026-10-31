@@ -226,6 +226,7 @@ pub use resident::{
     ResidentResumeError, ResidentSession, ResidentSessionResidency, RootCustody,
     RuntimeActivationInput, RuntimeActivationInputAdmission, RuntimeActivationPreviewAdmission,
     RuntimeProgressPublication, RuntimeResultParcel, RuntimeResultPublication, SessionRunContext,
+    TerminalTransferCompletion,
 };
 
 pub use view::{hide_preamble_exports, HaskellTypeSource, SessionCompileView, SourceImports};

@@ -50,7 +50,10 @@ successful completion. Authenticated Expression items issue no capture bindings,
 value interfaces or retained result roots. Their native entry, source custody and
 ordered World completion still require the ordinary runtime checks. Neither
 binding names nor a frontend flag determine publication. Failure or cancellation
-before publication publishes no cell names.
+before publication publishes no cell names. An accepted terminal reply may
+publish the authenticated completed prefix only after its actual checked root
+frame retires. It does not complete the interrupted item's captures or its unrun
+suffix; reply acceptance alone does not certify publication.
 Neither failure nor rejection rolls back earlier external effects; preserve effect receipts rather than
 inferring that a missing binding means nothing happened. Exact transport
 retries return retained receipts, while newly submitted source is new intent.

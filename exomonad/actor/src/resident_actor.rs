@@ -10345,6 +10345,7 @@ where
                                     );
                                     return Ok(FragmentAdvance::Settled(
                                         ResidentWorkbenchStep::Replied {
+                                            continuation: attempt.continuation,
                                             claim,
                                             request: attempt.request,
                                             result: attempt.result,
@@ -11285,6 +11286,7 @@ where
                         )));
                     }
                     ResidentWorkbenchStep::Replied {
+                        continuation,
                         claim,
                         request: _,
                         result,
@@ -11332,6 +11334,18 @@ where
                         };
                         merge_retained_bindings(&mut receipt, &cursor.unit.recovered_bindings);
                         cursor.receipts.push(receipt);
+                        workbench
+                            .settle_terminal_reply(context.clone(), continuation)
+                            .await
+                            .map_err(|source| WorkbenchExecutionFailure {
+                                receipts: cursor.receipts.clone(),
+                                point: WorkbenchFailurePoint::Finalization {
+                                    completed_input_units: cursor.index + 1,
+                                },
+                                publication: None,
+                                total: request.items.len(),
+                                source,
+                            })?;
                         return Ok(WorkbenchRunAdvance::Complete(KernelStep::ContinueLater(
                             workbench_response(
                                 WorkbenchRunStatus::Replied,

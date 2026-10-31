@@ -4251,6 +4251,17 @@ pub struct NotebookContinuationCleanup {
     realm: RealmId,
 }
 
+/// Observed terminal retirement. A checked prefix excludes the unfinished
+/// terminal item and records its unrun suffix without claiming native return.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalTransferCompletion {
+    CheckedPrefix {
+        terminal_item: usize,
+        unrun_suffix: usize,
+    },
+    Unchecked,
+}
+
 struct ParkedContinuation {
     name: String,
     id: ContinuationId,
@@ -4332,6 +4343,8 @@ pub struct ResidentSession<H, O> {
     parked: Vec<ParkedContinuation>,
     continuation_resource_owners: Vec<ContinuationResourceOwner>,
     continuation_observer: Option<Arc<dyn Fn(ResidentContinuationEvent) + Send + Sync>>,
+    #[cfg(test)]
+    terminal_retirement_observer: Option<Box<dyn FnOnce() + Send>>,
     /// Private request carriers remain rooted for closures that captured them,
     /// but never become ordinary unqualified workbench vocabulary.
     hidden_host_bindings: HashMap<SessionVarId, HiddenHostBinding>,
@@ -4541,6 +4554,8 @@ where
             captured,
             cont_id_issuer: MonotonicIdIssuer::new("scont"),
             parked: Vec::new(),
+            #[cfg(test)]
+            terminal_retirement_observer: None,
             continuation_resource_owners: Vec::new(),
             continuation_observer: None,
             hidden_host_bindings: HashMap::new(),
@@ -10665,6 +10680,99 @@ where
         Ok(())
     }
 
+    /// Settle the exact frame whose terminal effect its interpreter accepted.
+    /// Acceptance belongs to that interpreter; this owner authenticates the
+    /// private execution, native frame, checked root and actual prefix. Ordinary
+    /// cancellation still uses `abort_continuation` and cannot publish a prefix.
+    pub fn settle_terminal_transfer(
+        &mut self,
+        private: Option<&Arc<super::PrivateExecutionAdmission>>,
+        hole: ResidentHole,
+        realm: RealmId,
+    ) -> Result<TerminalTransferCompletion, ResidentError> {
+        self.settle_dropped_custody();
+        let entry = self
+            .parked
+            .iter()
+            .find(|entry| entry.name == hole.cont_id())
+            .ok_or_else(|| ResidentError::WrongContinuation {
+                attempted: hole.cont_id().to_owned(),
+                pending: self.parked.iter().map(|entry| entry.name.clone()).collect(),
+            })?;
+        if self.run_context.resource_scope != realm
+            || self.state.parked_realm(entry.id) != Some(realm)
+            || entry.seed.lexical_scope != self.run_context.lexical_scope
+        {
+            return Err(SessionError::from(super::SessionTransitionReason::OwnerChanged).into());
+        }
+        let checked = match &entry.seed.checked {
+            HoleCheckedAuthority::Root(root) => Some(root.clone()),
+            HoleCheckedAuthority::None => None,
+            HoleCheckedAuthority::BorrowedChild(_) => {
+                return Err(
+                    SessionError::from(super::SessionTransitionReason::OwnerChanged).into(),
+                );
+            }
+        };
+        let frame_id = entry.id;
+        let prepared = match (&checked, private) {
+            (Some(checked), Some(private)) => {
+                Some(checked.prepare_terminal_prefix(&self.state, private)?)
+            }
+            (Some(_), None) => {
+                return Err(
+                    SessionError::from(super::SessionTransitionReason::OwnerChanged).into(),
+                );
+            }
+            (None, Some(private)) => {
+                private.validate_unchecked_return(&self.state, entry.seed.lexical_scope)?;
+                None
+            }
+            (None, None) => None,
+        };
+        let observed = checked.as_ref().map(|checked| checked.terminal_position());
+        let aborted = self.on_eval_thread(move |engine, _table, _handlers, _captured| {
+            Ok(engine.abort_parked(frame_id))
+        });
+        if let Err(error) = aborted.and_then(|outcome| outcome.map_err(ResidentError::from)) {
+            self.reconcile_failed_reentry(hole.cont_id(), frame_id);
+            self.settle_dropped_custody();
+            return Err(error);
+        }
+        #[cfg(test)]
+        if let Some(observer) = self.terminal_retirement_observer.take() {
+            observer();
+        }
+        let completed = match (checked.as_ref(), private, prepared) {
+            (Some(checked), Some(private), Some(prepared)) => {
+                checked.commit_terminal_prefix(&self.state, private, prepared)
+            }
+            (None, Some(private), None) => {
+                private.validate_unchecked_return(&self.state, self.run_context.lexical_scope)
+            }
+            (None, None, None) => Ok(()),
+            _ => unreachable!("terminal preparation retains its exact checked owner"),
+        };
+        if completed.is_err() {
+            if let Some(checked) = &checked {
+                checked.fail();
+            }
+        }
+        // This is terminal retirement, not failed re-entry. The ready frontier
+        // is installed only after native abortion; an intervening fence instead
+        // leaves the checked owner failed while preserving the accepted effect.
+        self.retire_resumed(Some(hole.cont_id()));
+        self.settle_dropped_custody();
+        completed?;
+        Ok(match observed {
+            Some((terminal_item, unrun_suffix)) => TerminalTransferCompletion::CheckedPrefix {
+                terminal_item,
+                unrun_suffix,
+            },
+            None => TerminalTransferCompletion::Unchecked,
+        })
+    }
+
     fn reenter(
         &mut self,
         cont_id: &str,
@@ -12811,6 +12919,171 @@ mod authored_publication_tests {
         resident.freeze_private_execution(&execution).unwrap();
     }
 
+    fn parked_terminal_fixture(session: SessionId) -> (CheckedCaptureFixture, ResidentHole) {
+        let mut fixture = checked_capture_fixture_with_effects(
+            session,
+            include_str!("fixtures/checked-terminal-interrupted-binding.hs"),
+            &[tidepool_mcp::agent_tools_decl()],
+        );
+        fixture
+            .resident
+            .set_actor_execution(
+                SessionRunContext {
+                    lexical_scope: fixture.execution.private_scope(),
+                    ..SessionRunContext::ROOT
+                },
+                EffectRunPolicy::SuspendAll,
+                LivePayloadPolicy::HASKELL_EFFECT_VALUE,
+            )
+            .unwrap();
+        let binder = &fixture.bound[0];
+        let outcome = source_action(
+            &mut fixture.resident,
+            &fixture.original,
+            |resident, report| {
+                resident.run_bind_with_sites(
+                    &binder.name,
+                    fixture.compiled.code(),
+                    binder,
+                    fixture.reservation.value_generation().unwrap(),
+                    report,
+                )
+            },
+        )
+        .unwrap();
+        let ResidentOutcome::Suspended { hole, .. } = outcome else {
+            panic!("the checked binding must reach its actual AgentTools effect");
+        };
+        assert_eq!(fixture.resident.parked.len(), 1);
+        assert!(fixture
+            .resident
+            .freeze_private_execution(&fixture.execution)
+            .is_err());
+        (fixture, hole)
+    }
+
+    #[test]
+    fn terminal_transfer_requires_its_actual_private_root_and_retires_once() {
+        let (mut own, hole) = parked_terminal_fixture(SessionId(1030));
+        let (mut foreign, foreign_hole) = parked_terminal_fixture(SessionId(1031));
+        let before = own.prefix.snapshot();
+        assert!(own
+            .resident
+            .settle_terminal_transfer(Some(&foreign.execution), hole.clone(), RealmId::ROOT,)
+            .is_err());
+        assert!(own
+            .resident
+            .settle_terminal_transfer(None, hole.clone(), RealmId::ROOT,)
+            .is_err());
+        assert!(own
+            .resident
+            .settle_terminal_transfer(Some(&own.execution), hole.clone(), RealmId(u64::MAX),)
+            .is_err());
+        assert_eq!(own.resident.parked.len(), 1);
+        assert!(Arc::ptr_eq(&before, &own.prefix.snapshot()));
+        let entry = &mut own.resident.parked[0];
+        let root = entry.seed.checked.root().unwrap().clone();
+        let actual = std::mem::replace(
+            &mut entry.seed.checked,
+            HoleCheckedAuthority::BorrowedChild(ChildCallbackCustody {
+                parent: entry.id,
+                lexical_scope: entry.seed.lexical_scope,
+                parent_realm: RealmId::ROOT,
+                relationship: ChildBorrowKind::GreenThread,
+                checked: Some(root.child_borrow(ChildBorrowKind::GreenThread)),
+            }),
+        );
+        assert!(own
+            .resident
+            .settle_terminal_transfer(Some(&own.execution), hole.clone(), RealmId::ROOT,)
+            .is_err());
+        assert_eq!(own.resident.parked.len(), 1);
+        own.resident.parked[0].seed.checked = actual;
+        assert!(Arc::ptr_eq(&before, &own.prefix.snapshot()));
+        let source_fence = own.original.source_admission().fence().unwrap();
+        assert!(matches!(
+            own.resident.settle_terminal_transfer(
+                Some(&own.execution),
+                hole.clone(),
+                RealmId::ROOT
+            ),
+            Err(ResidentError::Session(SessionError::SourceAdmission(
+                super::super::SourceAdmissionError::Closed { .. }
+            )))
+        ));
+        assert_eq!(own.resident.parked.len(), 1);
+        assert!(Arc::ptr_eq(&before, &own.prefix.snapshot()));
+        source_fence.reopen(own.original.original_source()).unwrap();
+        let native_before = own.resident.residency().unwrap();
+        assert_eq!(
+            own.resident
+                .settle_terminal_transfer(Some(&own.execution), hole.clone(), RealmId::ROOT,)
+                .unwrap(),
+            TerminalTransferCompletion::CheckedPrefix {
+                terminal_item: 0,
+                unrun_suffix: 1,
+            }
+        );
+        assert!(own.resident.parked.is_empty());
+        let native_after = own.resident.residency().unwrap();
+        assert_eq!(native_after.parked + 1, native_before.parked);
+        assert!(own
+            .resident
+            .settle_terminal_transfer(Some(&own.execution), hole, RealmId::ROOT,)
+            .is_err());
+        assert_eq!(
+            own.prefix.snapshot().compiler_prefix().next_item(),
+            0,
+            "terminal interruption does not claim the unfinished binding's captures"
+        );
+        assert!(own
+            .resident
+            .current_binding_in(own.execution.private_scope(), "terminalInterrupted")
+            .is_none());
+        let frozen = own
+            .resident
+            .freeze_private_execution(&own.execution)
+            .unwrap();
+        assert!(frozen.native_write_ids().is_empty());
+        foreign
+            .resident
+            .abort_continuation(foreign_hole.cont_id())
+            .unwrap();
+    }
+
+    #[test]
+    fn terminal_transfer_source_fence_after_native_retirement_cannot_become_ready() {
+        let (mut fixture, hole) = parked_terminal_fixture(SessionId(1032));
+        let admission = fixture.original.source_admission().clone();
+        fixture.resident.terminal_retirement_observer = Some(Box::new(move || {
+            admission.fence().unwrap();
+        }));
+        assert!(matches!(
+            fixture.resident.settle_terminal_transfer(
+                Some(&fixture.execution),
+                hole,
+                RealmId::ROOT
+            ),
+            Err(ResidentError::Session(SessionError::SourceAdmission(
+                super::super::SourceAdmissionError::Closed { .. }
+            )))
+        ));
+        assert!(
+            fixture.resident.parked.is_empty(),
+            "native retirement already committed"
+        );
+        assert_eq!(fixture.resident.residency().unwrap().parked, 0);
+        assert!(fixture
+            .resident
+            .freeze_private_execution(&fixture.execution)
+            .is_err());
+        assert_eq!(fixture.prefix.snapshot().compiler_prefix().next_item(), 0);
+        assert!(fixture
+            .resident
+            .current_binding_in(fixture.execution.private_scope(), "terminalInterrupted")
+            .is_none());
+    }
+
     fn checked_capture_fixture(session: SessionId) -> CheckedCaptureFixture {
         checked_capture_fixture_from(
             session,
@@ -12819,6 +13092,14 @@ mod authored_publication_tests {
     }
 
     fn checked_capture_fixture_from(session: SessionId, source: &str) -> CheckedCaptureFixture {
+        checked_capture_fixture_with_effects(session, source, &[])
+    }
+
+    fn checked_capture_fixture_with_effects(
+        session: SessionId,
+        source: &str,
+        declarations: &[tidepool_mcp::EffectDecl],
+    ) -> CheckedCaptureFixture {
         use super::world_cell_test_support::{
             bootstrap_world_for, plan_fixture_cell_for, InputRecipe,
         };
@@ -12829,12 +13110,20 @@ mod authored_publication_tests {
         use tidepool_testing::effect_surface::TestEffectSurface;
         tidepool_testing::eval_harness::require_extract();
         let root = tempfile::tempdir().unwrap();
-        let effects = TestEffectSurface::minimal(&[]).unwrap();
-        let recipe = InputRecipe::capture(
-            effects.preamble().to_owned(),
-            effects.row().to_owned(),
-            effects.include_paths().to_vec(),
-        );
+        let effects = TestEffectSurface::minimal(declarations).unwrap();
+        let preamble = if declarations.is_empty() {
+            effects.preamble().to_owned()
+        } else {
+            crate::session::insert_preamble_imports(
+                effects.preamble(),
+                "Tidepool.Actors.Internal.Agent (installRequestReceiver)",
+            )
+        };
+        let mut includes = effects.include_paths().to_vec();
+        if !declarations.is_empty() {
+            includes.push(tidepool_testing::eval_harness::actor_sources_path());
+        }
+        let recipe = InputRecipe::capture(preamble, effects.row().to_owned(), includes);
         let library = SessionLib::open(session, root.path(), ModuleEnv::standalone_default())
             .unwrap()
             .with_validation_include(recipe.include.clone());

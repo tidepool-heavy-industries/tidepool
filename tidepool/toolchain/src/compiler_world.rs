@@ -1806,6 +1806,10 @@ pub enum CompletedPrivateCompilerProgress {
     /// A real completed checked-cell successor was issued by the cell owner.
     /// The existing checked promotion path validates its full lineage.
     Checked(Arc<PrivateSettledFrontier>),
+    /// An authenticated terminal transfer stopped at one checked native item.
+    /// Only the completed predecessor is promotable; the current item did not
+    /// return its captures and the remaining program was not executed.
+    TerminalPrefix(Arc<PrivateSettledFrontier>),
     /// Accepted visible host bindings issued a real compiler row and their
     /// named facts were projected into the private World. No checked item
     /// completed for this invocation.
@@ -1830,6 +1834,7 @@ pub enum PrivateCheckedItemProgress {
     NotStarted,
     Started,
     Completed,
+    TerminalPrefix,
 }
 
 #[derive(Clone, Debug)]
@@ -2062,6 +2067,7 @@ enum PrivateSettledKind {
     Borrowed,
     Host,
     Checked,
+    TerminalPrefix,
 }
 
 impl std::fmt::Debug for PrivateSettledFrontier {
@@ -2085,6 +2091,9 @@ impl PrivateSettledFrontier {
             PrivateSettledKind::Borrowed => CompletedPrivateCompilerProgress::Unchanged,
             PrivateSettledKind::Host => CompletedPrivateCompilerProgress::HostChanged(self.clone()),
             PrivateSettledKind::Checked => CompletedPrivateCompilerProgress::Checked(self.clone()),
+            PrivateSettledKind::TerminalPrefix => {
+                CompletedPrivateCompilerProgress::TerminalPrefix(self.clone())
+            }
         }
     }
 
@@ -2141,6 +2150,51 @@ impl PrivateSettledFrontier {
         }))
     }
 
+    /// Authenticate the predecessor of the actual native terminal item without
+    /// advancing its cursor or manufacturing the item's unreturned bindings.
+    pub fn complete_terminal_prefix(
+        &self,
+        program: &crate::checked_cell::CellProgram,
+        current: &Arc<crate::checked_cell::ExactCompiledItem>,
+        predecessor: &Arc<CompilerWorld>,
+    ) -> Result<Arc<Self>, CompileError> {
+        let output = program.world_program();
+        let ordinal = current.item().index();
+        let issued = program
+            .items()
+            .get(ordinal)
+            .filter(|issued| issued.checked_item() == current.item())
+            .and_then(crate::checked_cell::CellProgramItem::native)
+            .is_some_and(|issued| Arc::ptr_eq(issued, current));
+        let ordered = if ordinal == 0 {
+            predecessor.logical_id() == output.logical().logical_id()
+        } else {
+            predecessor.position.as_ref().is_some_and(|position| {
+                position.original_base == *output.logical().logical_id()
+                    && position.certificate == *output.certificate_sha256()
+                    && position.next_item == ordinal
+                    && position.total_items == program.items().len()
+            })
+        };
+        if !issued
+            || !ordered
+            || self.world.logical_id() != output.logical().logical_id()
+            || predecessor.restoration.producer != self.world.restoration.producer
+            || predecessor.restoration.profile != self.world.restoration.profile
+            || predecessor.restoration.inputs.sources.seal()
+                != self.world.restoration.inputs.sources.seal()
+        {
+            return Err(source_failure(
+                "terminal prefix belongs to another frontier, item or program",
+            ));
+        }
+        Ok(Arc::new(Self {
+            birth: self.birth,
+            world: predecessor.clone(),
+            kind: PrivateSettledKind::TerminalPrefix,
+        }))
+    }
+
     pub fn apply_host_successor(
         &self,
         successor: &CompilerWorldHostSuccessor,
@@ -2154,7 +2208,7 @@ impl PrivateSettledFrontier {
             birth: self.birth,
             world: successor.world.clone(),
             kind: match self.kind {
-                PrivateSettledKind::Checked => PrivateSettledKind::Checked,
+                PrivateSettledKind::Checked | PrivateSettledKind::TerminalPrefix => self.kind,
                 _ if !successor.progress.is_empty() => PrivateSettledKind::Host,
                 _ => self.kind,
             },
@@ -2508,6 +2562,14 @@ impl CompilerWorld {
                     original_public,
                     private,
                     PrivateSettledKind::Checked,
+                )?;
+                true
+            }
+            CompletedPrivateCompilerProgress::TerminalPrefix(frontier) => {
+                frontier.validate_publication(
+                    original_public,
+                    private,
+                    PrivateSettledKind::TerminalPrefix,
                 )?;
                 true
             }

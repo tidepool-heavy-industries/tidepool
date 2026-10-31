@@ -128,6 +128,7 @@ pub struct DiscardedPrivateBinding {
 pub enum SupersededCompilerProgress {
     Unchanged,
     Checked,
+    TerminalPrefix,
     HostChanged,
     /// An admitted program ended before its complete private frontier was sealed.
     Incomplete,
@@ -1608,6 +1609,9 @@ impl PrivateExecutionAdmission {
                 CompletedPrivateCompilerProgress::Checked(_) => {
                     PrivateCheckedItemProgress::Completed
                 }
+                CompletedPrivateCompilerProgress::TerminalPrefix(_) => {
+                    PrivateCheckedItemProgress::TerminalPrefix
+                }
                 _ => PrivateCheckedItemProgress::NotStarted,
             },
             PrivateAuthoredProgram::Active { .. }
@@ -2904,6 +2908,7 @@ enum CellPhase {
     Parked(Arc<RunningCheckedItem>),
     Capturing(Arc<RunningCheckedItem>),
     Complete(Arc<RuntimeCheckedPrefixSnapshot>),
+    TerminalPrefix(Arc<RuntimeCheckedPrefixSnapshot>),
     HostConstructorConsumed(Arc<RuntimeCheckedPrefixSnapshot>),
     Failed(Arc<RuntimeCheckedPrefixSnapshot>),
     ReturnedAfterRetirement(Arc<RuntimeCheckedPrefixSnapshot>),
@@ -2935,6 +2940,7 @@ impl RuntimeCheckedState {
         match &self.phase {
             CellPhase::Ready(snapshot)
             | CellPhase::Complete(snapshot)
+            | CellPhase::TerminalPrefix(snapshot)
             | CellPhase::HostConstructorConsumed(snapshot)
             | CellPhase::Failed(snapshot)
             | CellPhase::ReturnedAfterRetirement(snapshot) => snapshot,
@@ -3631,6 +3637,16 @@ pub(crate) struct CheckedTurnCompletion {
     running: Arc<RunningCheckedItem>,
 }
 
+/// Prospective terminal lineage. Native retirement must succeed before its
+/// exact checked owner may install this frontier.
+pub(crate) struct PreparedTerminalPrefix {
+    prefix: Arc<RuntimeCheckedPrefix>,
+    running: Arc<RunningCheckedItem>,
+    frontier: Arc<PrivateSettledFrontier>,
+}
+
+static_assertions::assert_not_impl_any!(PreparedTerminalPrefix: Clone, Copy);
+
 /// Effective ancestry relative to the checked root item. A green descendant
 /// remains green when it enters a synchronous resource scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3849,6 +3865,101 @@ impl Drop for CheckedCaptureTicket {
 }
 
 impl CheckedTurnCompletion {
+    pub(crate) fn terminal_position(&self) -> (usize, usize) {
+        let item = self.running.execution.item().index();
+        (item, self.prefix.program.items().len() - item - 1)
+    }
+
+    fn with_terminal_state<T>(
+        &self,
+        session: &PersistentSession,
+        private: &Arc<PrivateExecutionAdmission>,
+        operation: impl FnOnce(
+            &mut RuntimeCheckedState,
+            &mut PrivateExecutionState,
+        ) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        let selected = RuntimeCheckedReturnOwner {
+            prefix: Arc::downgrade(&self.prefix),
+            execution: Arc::downgrade(private),
+            running: Arc::downgrade(&self.running),
+            original: private.original_source()?.source_admission().clone(),
+            admission_digest: self.prefix.admission.digest(),
+        };
+        let mut state = self.prefix.state.lock();
+        let mut lifecycle = private.state.lock();
+        self.prefix.started.checkpoint()?;
+        if !self.prefix.admission.belongs_to(session)
+            || !selected.matches_active(&self.prefix, private, &self.running, &state, &lifecycle)
+        {
+            return Err(super::SessionTransitionReason::OwnerChanged.into());
+        }
+        session.validate_lexical_scope_lease(private.private_scope(), &private.scope_lease)?;
+        if !state.snapshot().is_current_predecessor_locked(
+            &self.prefix.admission,
+            session,
+            private.private_scope(),
+            Some(&lifecycle),
+        )? {
+            return Err(super::SessionTransitionReason::PublicBaselineChanged.into());
+        }
+        state
+            .snapshot()
+            .scoped_inputs
+            .validate_item(session, self.running.execution.item())?;
+        self.prefix
+            .admission
+            .with_open_sources(|| operation(&mut state, &mut lifecycle))?
+    }
+
+    pub(crate) fn prepare_terminal_prefix(
+        &self,
+        session: &PersistentSession,
+        private: &Arc<PrivateExecutionAdmission>,
+    ) -> Result<PreparedTerminalPrefix, SessionError> {
+        self.with_terminal_state(session, private, |state, lifecycle| {
+            let frontier = PrivateExecutionAdmission::active_terminal(
+                lifecycle,
+                self.prefix.admission.digest(),
+            )?
+            .complete_terminal_prefix(
+                &self.prefix.program,
+                &self.running.execution,
+                state.snapshot().world(),
+            )?;
+            Ok(PreparedTerminalPrefix {
+                prefix: self.prefix.clone(),
+                running: self.running.clone(),
+                frontier,
+            })
+        })
+    }
+
+    pub(crate) fn commit_terminal_prefix(
+        &self,
+        session: &PersistentSession,
+        private: &Arc<PrivateExecutionAdmission>,
+        prepared: PreparedTerminalPrefix,
+    ) -> Result<(), SessionError> {
+        if !Arc::ptr_eq(&prepared.prefix, &self.prefix)
+            || !Arc::ptr_eq(&prepared.running, &self.running)
+        {
+            return Err(super::SessionTransitionReason::OwnerChanged.into());
+        }
+        let prior = self.with_terminal_state(session, private, |state, lifecycle| {
+            if !prepared.frontier.matches_world(state.snapshot().world()) {
+                return Err(SessionError::WorldCellPublicationBaseStale);
+            }
+            state.phase = CellPhase::TerminalPrefix(state.snapshot().clone());
+            Ok(std::mem::replace(
+                &mut lifecycle.authored,
+                PrivateAuthoredProgram::Ready(prepared.frontier),
+            ))
+        })?;
+        drop(prior);
+        Ok(())
+    }
+
     pub(crate) fn child_borrow(&self, kind: ChildBorrowKind) -> CheckedItemBorrow {
         CheckedItemBorrow {
             prefix: Arc::downgrade(&self.prefix),
@@ -6344,6 +6455,9 @@ impl PersistentSession {
                     CompletedPrivateCompilerProgress::Checked(_) => {
                         SupersededCompilerProgress::Checked
                     }
+                    CompletedPrivateCompilerProgress::TerminalPrefix(_) => {
+                        SupersededCompilerProgress::TerminalPrefix
+                    }
                     CompletedPrivateCompilerProgress::HostChanged(_) => {
                         SupersededCompilerProgress::HostChanged
                     }
@@ -6443,6 +6557,9 @@ impl PersistentSession {
                 &mut state.authored,
                 PrivateAuthoredProgram::Superseded(match compiler_progress {
                     SupersededCompilerProgress::Checked => PrivateCheckedItemProgress::Completed,
+                    SupersededCompilerProgress::TerminalPrefix => {
+                        PrivateCheckedItemProgress::TerminalPrefix
+                    }
                     SupersededCompilerProgress::Incomplete => PrivateCheckedItemProgress::Started,
                     _ => PrivateCheckedItemProgress::NotStarted,
                 }),

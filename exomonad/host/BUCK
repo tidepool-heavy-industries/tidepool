@@ -945,6 +945,10 @@ rust_filegroup(
         "src/actor_host/fixtures/sync_reload_publish_b_draft.hs": "exomonad/host/src/actor_host/fixtures/sync_reload_publish_b_draft.hs",
         "src/actor_host/fixtures/sync_reload_spec_a.hs": "exomonad/host/src/actor_host/fixtures/sync_reload_spec_a.hs",
         "src/actor_host/fixtures/sync_reload_spec_b.hs": "exomonad/host/src/actor_host/fixtures/sync_reload_spec_b.hs",
+        "src/actor_host/fixtures/terminal_reply_prefix.hs": "exomonad/host/src/actor_host/fixtures/terminal_reply_prefix.hs",
+        "src/actor_host/fixtures/terminal_reply_root.hs": "exomonad/host/src/actor_host/fixtures/terminal_reply_root.hs",
+        "src/actor_host/fixtures/terminal_reply_singleton.hs": "exomonad/host/src/actor_host/fixtures/terminal_reply_singleton.hs",
+        "src/actor_host/fixtures/terminal_reply_spec.hs": "exomonad/host/src/actor_host/fixtures/terminal_reply_spec.hs",
         "src/actor_host/fixtures/terminal_transfer_request.hs": "exomonad/host/src/actor_host/fixtures/terminal_transfer_request.hs",
         "src/actor_host/fixtures/terminal_transfer_setup.hs": "exomonad/host/src/actor_host/fixtures/terminal_transfer_setup.hs",
         "src/actor_host/fixtures/three_actor_workload_roster.json": "exomonad/host/src/actor_host/fixtures/three_actor_workload_roster.json",
@@ -4449,6 +4453,10 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/sync_reload_publish_b_draft.hs": "src/actor_host/fixtures/sync_reload_publish_b_draft.hs",
         "exomonad/host/src/actor_host/fixtures/sync_reload_spec_a.hs": "src/actor_host/fixtures/sync_reload_spec_a.hs",
         "exomonad/host/src/actor_host/fixtures/sync_reload_spec_b.hs": "src/actor_host/fixtures/sync_reload_spec_b.hs",
+        "exomonad/host/src/actor_host/fixtures/terminal_reply_prefix.hs": "src/actor_host/fixtures/terminal_reply_prefix.hs",
+        "exomonad/host/src/actor_host/fixtures/terminal_reply_root.hs": "src/actor_host/fixtures/terminal_reply_root.hs",
+        "exomonad/host/src/actor_host/fixtures/terminal_reply_singleton.hs": "src/actor_host/fixtures/terminal_reply_singleton.hs",
+        "exomonad/host/src/actor_host/fixtures/terminal_reply_spec.hs": "src/actor_host/fixtures/terminal_reply_spec.hs",
         "exomonad/host/src/actor_host/fixtures/terminal_transfer_request.hs": "src/actor_host/fixtures/terminal_transfer_request.hs",
         "exomonad/host/src/actor_host/fixtures/terminal_transfer_setup.hs": "src/actor_host/fixtures/terminal_transfer_setup.hs",
         "exomonad/host/src/actor_host/fixtures/three_actor_workload_roster.json": "src/actor_host/fixtures/three_actor_workload_roster.json",
@@ -6213,6 +6221,34 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f73796e635f72656c6f61645f737065635f622e6873",
     src = "src/actor_host/fixtures/sync_reload_spec_b.hs",
     out = "sync_reload_spec_b.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7465726d696e616c5f7265706c795f7072656669782e6873",
+    src = "src/actor_host/fixtures/terminal_reply_prefix.hs",
+    out = "terminal_reply_prefix.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7465726d696e616c5f7265706c795f726f6f742e6873",
+    src = "src/actor_host/fixtures/terminal_reply_root.hs",
+    out = "terminal_reply_root.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7465726d696e616c5f7265706c795f73696e676c65746f6e2e6873",
+    src = "src/actor_host/fixtures/terminal_reply_singleton.hs",
+    out = "terminal_reply_singleton.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7465726d696e616c5f7265706c795f737065632e6873",
+    src = "src/actor_host/fixtures/terminal_reply_spec.hs",
+    out = "terminal_reply_spec.hs",
     visibility = ["PUBLIC"],
 )
 

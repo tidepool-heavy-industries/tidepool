@@ -775,3 +775,154 @@ async fn fresh_context_child_owns_and_retires_its_machine() {
     assert_eq!(retained_committed_display_text(&store, &actor_output_origin(&super::runtime_namespace(campaign.session_root.path()), campaign.actor.identity()), &result), "42", "{result}");
 })).await;
 }
+
+async fn checked_terminal_reply_history(child_source: &'static str, has_prefix: bool) {
+    use super::hosted_test_context::HostedTestRuntime;
+    use super::test_campaign::{
+        hosted_script_provider, hosted_test_settings, next_hosted_script_round,
+        retained_committed_display_texts,
+    };
+    use std::collections::VecDeque;
+    let files = tempfile::tempdir().unwrap();
+    super::test_campaign::retain_campaign_trace(files.path());
+    let settings = hosted_test_settings(&files, 1);
+    let (provider, mut requests) = hosted_script_provider();
+    let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
+        super::startup_persona_acceptance_tests::configure_persona(
+            config,
+            super::startup_persona_acceptance_tests::PersonaSpec::Companion,
+            |workspace, _| {
+                std::fs::write(
+                    workspace.join(".exomonad/AgentSpec.hs"),
+                    include_str!("fixtures/terminal_reply_spec.hs"),
+                )
+                .unwrap()
+            },
+        );
+    })
+    .await
+    .unwrap();
+    host.run_scenario(|host| {
+        Box::pin(async move {
+            let root = harness::model::AgentPath("/root".into());
+            let mut pending = VecDeque::new();
+            host.input("Run the finite typed child reply history.")
+                .await
+                .unwrap();
+            let round = host
+                .while_host_running(next_hosted_script_round(&mut requests, &mut pending, &root))
+                .await
+                .unwrap();
+            let parent_operation = round.operation("terminal-parent");
+            round.sync_call_named(
+                "terminal-parent",
+                "haskell",
+                include_str!("fixtures/terminal_reply_root.hs"),
+            );
+            let child = host
+                .while_operation_succeeds(&parent_operation, requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let child_identity = child.host_identity();
+            assert_ne!(
+                child_identity.actor, root,
+                "parent settled before any actual child provider call"
+            );
+            let child_operation = child.operation("terminal-child");
+            let child_context = super::embedded_harness::embedded_invocation_context(
+                &child_identity,
+                &child_operation,
+            )
+            .unwrap();
+            child.sync_call_named("terminal-child", "haskell", child_source);
+            let parent = host
+                .while_host_running(next_hosted_script_round(&mut requests, &mut pending, &root))
+                .await
+                .unwrap();
+            let parent_result = parent.settled_output("terminal-parent");
+            let pages = retained_committed_display_texts(
+                &host.runtime.store(),
+                &actor_output_origin(host.runtime.run_identity(), host.context.actor.identity()),
+                &parent_result,
+            );
+            assert_eq!(
+                pages.last().map(String::as_str),
+                Some("True"),
+                "full typed settlement is retained before its success assertion: {pages:?}"
+            );
+            let installations = host
+                .context
+                .observer
+                .installations()
+                .into_iter()
+                .filter(|installed| installed.actor.identity() != host.context.actor.identity())
+                .collect::<Vec<_>>();
+            let [installed] = installations.as_slice() else {
+                panic!("one actual child installation");
+            };
+            let retained = installed.policy.retained_operation(child_context).unwrap();
+            assert_eq!(
+                retained.finalization(),
+                exomonad_actor::HostedOperationFinalization::Settled(Ok(
+                    exomonad_actor::ProviderFinalizationKind::Completed
+                ))
+            );
+            let response = retained.reply().unwrap().unwrap();
+            assert_eq!(
+                response.status,
+                tidepool_runtime::session::WorkbenchRunStatus::Replied
+            );
+            assert_eq!(
+                response.items.last().unwrap().terminal_transfer,
+                Some(tidepool_runtime::session::WorkbenchTerminalTransfer::ReplyAccepted)
+            );
+            let Some(tidepool_runtime::session::WorkbenchPublicationOutcome::Published {
+                bindings,
+            }) = &response.publication
+            else {
+                panic!("accepted reply must publish its checked prefix: {response:?}");
+            };
+            assert_eq!(
+                bindings.iter().any(|name| name == "replyPrefix"),
+                has_prefix
+            );
+            assert!(!bindings.iter().any(|name| name == "replySuffix"));
+            assert_eq!(response.next_index, if has_prefix { 2 } else { 1 });
+            assert_eq!(response.total, if has_prefix { 4 } else { 1 });
+            if has_prefix {
+                let reused = host
+                    .while_host_running(dispatch_haskell_script(
+                        installed.policy.as_ref(),
+                        "display (replyPrefix == T.pack \"terminal-prefix-ok\")",
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    retained_committed_display_text(
+                        &host.runtime.store(),
+                        &actor_output_origin(
+                            host.runtime.run_identity(),
+                            installed.actor.identity()
+                        ),
+                        &reused,
+                    ),
+                    "True",
+                    "a later notebook consumer reads the actually published prefix"
+                );
+            }
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn authored_reply_singleton_publishes_checked_terminal_prefix() {
+    checked_terminal_reply_history(include_str!("fixtures/terminal_reply_singleton.hs"), false)
+        .await;
+}
+
+#[tokio::test]
+async fn authored_reply_publishes_completed_prefix_and_skips_suffix() {
+    checked_terminal_reply_history(include_str!("fixtures/terminal_reply_prefix.hs"), true).await;
+}
