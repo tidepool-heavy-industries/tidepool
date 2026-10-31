@@ -1,68 +1,53 @@
-# Complete admission once
+# Admission performance follow-ups
 
-Implement from `031bbd10692230b6ba6c59592806257f02fbe748`. Preserve supported
-Haskell behavior, exact ownership, typed refusals and cleanup. The Astra-high
-adversarial review narrowed the custody work and held publication preselection
-behind refusal equivalence. No broad cache or compiler recovery redesign belongs
-to this wave.
+Implementation and fresh production comparison are qualified at
+`2173dd76da63c03b6f1f70b9b81dc0918ad6b1df`. Exact commands, component controls,
+runtime inputs, paired histories and limits are retained under
+`/srv/swarm/evidence/inanna/persona-admission-wave-20261030` in
+`implementation.json` and `result.md`. The items below are remaining
+investigations, not an additional implementation tranche.
 
-## Implementation parcels
+## Publication preselection remains held
 
-1. Pass the authenticated source scope into the existing Original execution
-   constructor. Compute missing obligations before pruning lexical entries,
-   install complete facts before its sole finalization, and delete both caller
-   rebuild/finalization tails. Preserve ordinary observation checks and independent
-   physical output/native completion authentication.
-2. Carry already-complete custody through fragment merges using the existing
-   retained-custody constructor. World-stage fragments borrow artifacts and
-   closures from the same closed input owner and need no second full fold.
-3. During incremental append, retain all record/collision checks and fold every
-   genuinely new acquisition. Skip only an owner already held by the receiving
-   closed support, identified by actual Arc identity. Real narrowing still
-   restores necessary custody. Equal bytes never equate acquisitions.
-
-Separate clean worker checkouts own constructor and custody changes. Each compiles
-production and affected tests, executes focused counted checks, and delivers its
-complete base-to-tip diff. Integration reviews production consumers and runs a
-joined Persona history through the production bundle.
-
-## Held investigation
-
-Publication preselection stays eager until every fallible operation currently
+Keep eager candidate construction until every fallible operation currently
 performed for unselected candidates is covered by an existing issued guarantee
 or equivalent validation without context materialization. Validate both success
-and invalid-unselected refusal; module-name filtering is insufficient. If the
-proof does not close in this bounded pass, retain the current behavior and report
-the precise outstanding obligation.
+and invalid-unselected refusal; module-name filtering is insufficient. Parent
+normalization authenticates recorded commitments but does not establish that
+projection-specific source scope, role availability and materialization checks
+are redundant. Earlier selection also changes failure precedence. Preserve the
+eager path until those obligations close.
 
-Compiler diagnosis remains pinned to `1ea65230dc0ec05851fedbb1ae470a5a633007f7`
-versus `031bbd10692230b6ba6c59592806257f02fbe748`, independent of implementation
-branches. Compare exact TYPE/version selections and generated modules, then split
-dependency staging from source revalidation and stage setup where evidence is
-missing. Allocation, live heap, RTS capacity and RSS are distinct observations.
-Single-change diagnostic interventions require matched instrumentation and
-explicit workload differences; do not infer a leak or copying from shared cache
-references. Larger recovery changes require a separate decision.
+## Choose the next cost owner from measured work
 
-## Acceptance
+The fresh pair localizes its saving to products admission. Remaining candidate
+costs include about 17 seconds of products admission and 25.8 seconds of physical
+compiler service across the selected history. Service includes callbacks and
+waits, not only GHC CPU. Neither sampled RSS nor observed cgroup peaks establishes
+a material memory improvement.
 
-Use independent graph/reference oracles and owner-issued histories. Do not keep
-superseded production APIs behind test-only routes. Cover missing-obligation
-census, source authority, another physical output, equal bytes with different
-acquisitions, repeated owners, narrowing, materialization, recovery, required
-payload survival and unrelated sibling release. Structural counters must detect
-an extra finalization or redundant custody fold without relying on elapsed time.
+Use the new bounded Original preparation and World child phases to choose the
+next investigation. Dependency staging and dependency-basis freezing are small
+in this history; do not introduce a larger recovery cache on that premise.
+The earlier `1ea65230` versus `031bbd` diagnosis found matching observed source
+and package reuse, but lacked full exact TYPE/version and generated-body
+manifests. It does not establish equal compiler state or a causal GC regression.
+Allocation, live heap, RTS capacity and RSS remain distinct observations.
 
-After focused qualification, retain a joined production bundle and compare it
-against the independently retained `031bbd` producer. Run fresh matched
-success/import/bind/display, deliberate rejection, valid-consumer histories with
-the same inputs, settings and explicit absence of GHCRTS overrides. Retain complete
-diagnostics, resource sampling and cleanup. Start with one fresh pair; repeat only
-to resolve disagreement or inconclusive evidence. Report startup separately and
-do not sum inclusive timers. No speedup threshold substitutes for correctness.
+Two separate source leads require their own consumer proof and measurement:
+
+- `ProgramSourceSupportState::admit_program_support_inner` still finalizes twice,
+  but intervening metadata and selection reads depend on the finalized namespace.
+  Moving the boundary requires preserving those facts and source authority.
+- Cold recovery finishes a reconstructed context before rebinding its baseline.
+  Equality and custody authentication remain necessary; determine whether the
+  second reconstruction is material before changing its owner.
+
+Future comparisons must retain the exact runtime, actual input bytes, typed
+refusal and successful follow-up, public receipts, and cleanup evidence. Keep
+candidate-only probes distinct from unavailable baseline measurements, and do
+not add nested timing intervals or treat one pair as a performance distribution.
 
 The live Persona workspace `/srv/swarm/checkouts/LettaPersona-source-core-20261029`,
-run `4c2abca9-359d-49b7-b477-d94e8e73277d`, and ports 8091/8092 are protected.
-Preserve unrelated integration WIP. Evidence for this wave belongs under
-`/srv/swarm/evidence/inanna/persona-admission-wave-20261030` and the named worker
-evidence directories. Prior-wave artifacts remain immutable.
+run `4c2abca9-359d-49b7-b477-d94e8e73277d`, and ports 8091/8092 remain protected.
+Preserve unrelated integration WIP and the immutable prior-wave evidence.
