@@ -5381,7 +5381,7 @@ mod tests {
             let projection =
                 CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap();
             let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &artifacts.metadata_snapshot(),

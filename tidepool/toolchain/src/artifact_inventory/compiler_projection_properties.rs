@@ -715,7 +715,7 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
             .unwrap();
         let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &physical.metadata_snapshot(),
@@ -1778,7 +1778,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                                 .unwrap();
                         let empty = receive(private.compiler_inputs().as_ref().clone()).expect_err("Full availability with empty executable roots must refuse direct Original demand");
                         let CompileError::ArtifactInventory(error) = empty else {
-                            panic!("empty continuation must reach the native owner: {error:?}");
+                            panic!("empty continuation must reach the native owner: {empty:?}");
                         };
                         assert!(
                             matches!(

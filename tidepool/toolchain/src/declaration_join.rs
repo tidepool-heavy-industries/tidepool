@@ -3787,7 +3787,7 @@ mod authored_tests {
                 .unwrap();
             let inputs = request.compiler_inputs();
             let mut validation = PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
                     inputs,
                     &validation.inventory,

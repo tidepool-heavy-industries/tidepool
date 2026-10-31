@@ -992,11 +992,6 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
     let published = fixture.publication.context();
     let before = published.artifact_view().capture_graph_selection();
     let before_sha = published.semantic_sha256();
-    let complete = fixture
-        .entry
-        .products()
-        .original_execution_context()
-        .unwrap();
     let originals = fixture.entry.products().planned_original_output().unwrap()
         .selected_original_closure().unwrap();
     let original_graph = originals.native_closure().capture_graph_selection();
@@ -1154,7 +1149,7 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
                 .admit_shared(types.artifacts(), vec![fresh_entry.clone()])
                 .unwrap();
             let mut fresh_projection = types.projection().clone();
-            let incoming = CompilerInputProjection::from_issued_entries(&[fresh_entry]).unwrap();
+            let incoming = CompilerInputProjection::from_issued_entries(&[fresh_entry.clone()]).unwrap();
             for (owner, role) in incoming.snapshot_roles() {
                 fresh_projection
                     .admit_role(owner.clone(), role.clone())
@@ -1169,9 +1164,7 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
                 .unwrap();
             let fresh_stage = crate::declaration_context::CapturedCompilerStage::issue(
                 fresh_selection, types.artifacts(),
-                fresh_view.entries().into_iter().filter(|entry| {
-                    matches!(entry.payload, ArtifactPayload::Original(_))
-                }).collect(), &mut offer_validation,
+                vec![fresh_entry], &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
             ).unwrap();
             let fresh_originals = fresh_stage.output().selected_original_closure().unwrap();
             let baseline = published

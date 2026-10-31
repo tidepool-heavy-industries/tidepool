@@ -3844,7 +3844,7 @@ mod normalized_dependency_tests {
             .unwrap();
         let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &physical.metadata_snapshot(),
@@ -4079,7 +4079,7 @@ mod normalized_dependency_tests {
             .unwrap();
         let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &physical.metadata_snapshot(),
@@ -4355,7 +4355,7 @@ mod normalized_dependency_tests {
             .unwrap();
         let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &artifacts.metadata_snapshot(),
@@ -4630,7 +4630,7 @@ mod normalized_dependency_tests {
             )
             .unwrap();
         let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &artifacts.metadata_snapshot(),
@@ -5236,7 +5236,7 @@ mod normalized_dependency_tests {
             )
             .unwrap();
         let projection = CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &artifacts.metadata_snapshot(),

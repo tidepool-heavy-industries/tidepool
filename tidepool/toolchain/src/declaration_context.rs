@@ -22047,7 +22047,7 @@ mod tests {
                 crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
             )?;
             let projection = CompilerInputProjection::from_issued_entries(&entries)?;
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &artifacts.metadata_snapshot(),
@@ -24365,7 +24365,7 @@ mod tests {
                 .unwrap();
             let projection = CompilerInputProjection::from_issued_entries(&[entry]).unwrap();
             let mut validation = PackageInterfaceValidation::default();
-            let mut selected =
+            let selected =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &artifacts.metadata_snapshot(),
@@ -24435,7 +24435,7 @@ mod tests {
             let inputs = ProtectedScaffoldRequirements::default()
                 .compiler_inputs(&Arc::new(context.clone()), None)?;
             let mut validation = PackageInterfaceValidation::default();
-            let mut selected =
+            let selected =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
                     &inputs,
                     &validation.inventory,
@@ -24685,7 +24685,7 @@ mod tests {
                 .compiler_inputs(acquired, None)
                 .unwrap();
             let mut validation = PackageInterfaceValidation::default();
-            let mut selected =
+            let selected =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
                     &actual,
                     &validation.inventory,
@@ -30510,7 +30510,7 @@ mod tests {
             )?;
             let projection = CompilerInputProjection::from_issued_entries(&entries)?;
             let mut validation = PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &artifacts.metadata_snapshot(),
@@ -30572,7 +30572,7 @@ mod tests {
             )?;
             let projection = CompilerInputProjection::from_issued_entries(&entries)?;
             let mut validation = PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &artifacts.metadata_snapshot(),
@@ -30971,7 +30971,7 @@ mod tests {
                     BTreeSet::from([original])
                 );
                 let mut validation = PackageInterfaceValidation::default();
-                let mut selected =
+                let selected =
                     crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                         &projection,
                         &artifacts.metadata_snapshot(),
@@ -31023,7 +31023,7 @@ mod tests {
                 tidepool_repr::execution_schema::Group::Recursive(bindings) => &bindings[0],
             };
             let mut validation = PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
                     inputs,
                     &validation.inventory,
@@ -31645,7 +31645,7 @@ mod tests {
                     BTreeSet::from([original])
                 );
                 let mut validation = PackageInterfaceValidation::default();
-                let mut selected =
+                let selected =
                     crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                         &projection,
                         &artifacts.metadata_snapshot(),
@@ -31706,7 +31706,7 @@ mod tests {
                 crate::certified_products::ReceiptImportOwner::Retained { generation: 11, .. }
             ));
             let mut validation = PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
                     inputs,
                     &validation.inventory,
@@ -33168,7 +33168,7 @@ mod tests {
     )?;
     let projection = CompilerInputProjection::from_issued_entries(&entries)?;
     let mut validation = PackageInterfaceValidation::default();
-let mut selection = crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
+let selection = crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
         &projection, &artifacts.metadata_snapshot(),
         &validation.inventory,
     ).map_err(compiler_evidence_failure)?;
@@ -33232,7 +33232,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
             .tempdir_in(root)
             .unwrap()
             .keep();
-        let mut request = context
+        let request = context
             .prepare_compilation(&request_root, SOURCE_TEST_PRODUCER)
             .unwrap()
             .with_source_search_context(&include);
@@ -33514,7 +33514,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
             Arc::from(values[0].interface().interface_bytes()),
         )])
         .unwrap();
-        let mut request = context
+        let request = context
             .prepare_compilation(&directory.path().join("request-14"), SOURCE_TEST_PRODUCER)
             .unwrap()
             .with_checked_value_imports(inputs.import_authority())
@@ -33993,7 +33993,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
                 lexical: crate::exact_context::ExactLexicalSnapshot::default(),
             },
         ));
-        let mut request = context
+        let request = context
             .prepare_compilation(
                 &directory.path().join("canonical-request"),
                 SOURCE_TEST_PRODUCER,
@@ -35246,7 +35246,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
             .artifact_view()
             .entries_for_owners(std::iter::once(identity("fixture", "InstanceRelay")))
             .unwrap();
-        let mut request = context
+        let request = context
             .prepare_compilation(&directory.path().join("request-28"), PROGRAM_TEST_PRODUCER)
             .unwrap();
         request.program.program_support = Some(ProgramSourceSupport {
@@ -36455,7 +36455,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
             )?;
             let projection = CompilerInputProjection::from_issued_entries(&entries)?;
             let mut validation = PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &artifacts.metadata_snapshot(),
@@ -36586,7 +36586,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
             panic!("the selected compiler role remains the issued Original");
         };
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
                 inputs,
                 &validation.inventory,
@@ -36978,7 +36978,7 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
             )?;
             let projection = CompilerInputProjection::from_issued_entries(&entries)?;
             let mut validation = PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &artifacts.metadata_snapshot(),

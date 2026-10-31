@@ -1782,7 +1782,7 @@ fn complete_output_and_support_merge_keep_issued_custody_distinct_from_demand() 
             )
             .unwrap();
         let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &base.metadata_snapshot(),
@@ -1796,7 +1796,6 @@ fn complete_output_and_support_merge_keep_issued_custody_distinct_from_demand() 
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
         )
         .unwrap();
-        let completed = output.issued_artifacts().clone();
         let support =
             CompilerSourceSupport::close_complete_output(output.compiler_inputs()).unwrap();
         let mut rows = Rows::default();

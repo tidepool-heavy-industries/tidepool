@@ -1101,7 +1101,7 @@ fn selected_output_carries_baseline_type_dependency_without_granting_body() {
         let projection =
             CompilerInputProjection::from_issued_entries(&[output, dependency]).unwrap();
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &artifacts.metadata_snapshot(),
@@ -2089,14 +2089,13 @@ fn original_receipt_retains_transitive_support_without_unrelated_offer() {
                    target: &Arc<tidepool_repr::execution_schema::PreparedProgram>,
                    accepted: &[AcceptedGlobal],
                    validation: &mut PackageInterfaceValidation| {
-        let mut selected = selection.clone();
+        let selected = selection.clone();
         let physical = crate::declaration_context::CapturedCompilerStage::issue(
             selected,
             view,
             Vec::new(),
             validation,
         )?;
-        let selected = physical.source_selection();
         let observed = AuthenticatedTargetImports::issue(target, accepted, &validation.inventory)
             .map_err(compiler_evidence_failure)?;
         let demanded = view.inventory().select_native_target(
@@ -2971,7 +2970,7 @@ fn value_interface_append_keeps_materialized_inputs_until_last_context_release()
                     .unwrap();
                 let projection = CompilerInputProjection::from_issued_entries(&[entry]).unwrap();
                 let mut validation = PackageInterfaceValidation::default();
-                let mut selection =
+                let selection =
                     crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                         &projection,
                         &artifacts.metadata_snapshot(),
@@ -3054,7 +3053,7 @@ fn custody_only_native_offer_keeps_materialized_inputs_after_issuer_release() {
                     .unwrap();
                 let projection = CompilerInputProjection::from_issued_entries(&[entry]).unwrap();
                 let mut validation = PackageInterfaceValidation::default();
-                let mut selection =
+                let selection =
                     crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                         &projection,
                         &artifacts.metadata_snapshot(),
@@ -3097,7 +3096,7 @@ fn custody_only_native_offer_keeps_materialized_inputs_after_issuer_release() {
             unreachable!()
         };
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
                 inputs,
                 &validation.inventory,
@@ -3359,7 +3358,7 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
         "private body metadata would incorrectly preserve this replay root if used as compiler policy"
     );
     let mut validation = PackageInterfaceValidation::default();
-    let mut selection = crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
+    let selection = crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
         inputs,
         &validation.inventory,
     )
@@ -3462,7 +3461,7 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
         }
     }
     let issued = inputs.native_availability(entry.descriptor.id).unwrap();
-    let cloned = selection.clone();
+    let cloned = physical.source_selection().clone();
     assert!(cloned
         .issued_native_availability()
         .any(|available| Arc::ptr_eq(available, &issued)));
@@ -3602,7 +3601,7 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
     let product_inputs = ProductCompilerInputs::from_exact(acquisition_inputs)
         .with_original_bindings(bindings, &validation.inventory)
         .unwrap();
-    let mut acquired_selection =
+    let acquired_selection =
         crate::certified_products::CertifiedSourceSelection::from_product_compiler_inputs(
             &product_inputs,
             &validation.inventory,
@@ -4121,7 +4120,7 @@ fn direct_native_advertisement_uses_descendant_contribution_without_sibling_cust
         )?;
         let projection = CompilerInputProjection::from_issued_entries(&entries)?;
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &artifacts.metadata_snapshot(),
@@ -4695,7 +4694,7 @@ fn unchanged_native_availability_merge_preserves_indirect_permissions() {
         )?;
         let projection = CompilerInputProjection::from_issued_entries(&entries)?;
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &artifacts.metadata_snapshot(),
@@ -5450,7 +5449,7 @@ fn equal_payload_full_offers_preserve_distinct_carrier_and_group_issuance() {
                 .all(|role| role.original().is_none()));
             assert!(inputs.artifacts().selected_native_groups().is_empty());
             let mut validation = PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
                     inputs,
                     &validation.inventory,
@@ -6571,7 +6570,7 @@ fn selected_authored_availability_refuses_source_original_spelling_with_full_gro
                 .unwrap();
             let projection = CompilerInputProjection::from_issued_entries(&[entry]).unwrap();
             let mut validation = PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &artifacts.metadata_snapshot(),
@@ -6652,7 +6651,7 @@ fn selected_authored_availability_refuses_source_original_spelling_with_full_gro
         )?;
         let projection = CompilerInputProjection::from_issued_entries(&entries)?;
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &artifacts.metadata_snapshot(),
@@ -6695,7 +6694,7 @@ fn initial_private_native_offer_reaches_wire_without_lexical_or_instance_authori
         )?;
         let projection = CompilerInputProjection::from_issued_entries(&entries)?;
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &artifacts.metadata_snapshot(),
@@ -6943,7 +6942,7 @@ fn native_availability_preserves_ambiguity_and_explicit_selection_refuses_confli
         .unwrap();
     let projection_b = CompilerInputProjection::from_issued_entries(&[entries[1].clone()]).unwrap();
     let mut validation = PackageInterfaceValidation::default();
-    let mut selection_b =
+    let selection_b =
         crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
             &projection_b,
             &physical.metadata_snapshot(),
@@ -7268,7 +7267,7 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
         let projection_a =
             CompilerInputProjection::from_issued_entries(&[entries[0].clone()]).unwrap();
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection_a =
+        let selection_a =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection_a,
                 &physical_a.metadata_snapshot(),
@@ -7331,7 +7330,7 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
         let projection_b =
             CompilerInputProjection::from_issued_entries(&[entries[1].clone()]).unwrap();
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection_b =
+        let selection_b =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection_b,
                 &physical_b.metadata_snapshot(),
@@ -7761,7 +7760,7 @@ fn availability_refuses_wrong_external_group_before_advertising_binders() {
             )
             .unwrap();
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &physical.metadata_snapshot(),
@@ -8516,7 +8515,7 @@ fn request_subset_and_empty_availability_cannot_borrow_custody_during_target_adm
             .unwrap();
         let inputs = request.compiler_inputs();
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
                 inputs,
                 &validation.inventory,
@@ -9026,7 +9025,7 @@ fn recovered_native_offer_preserves_full_partial_and_empty_issuance_modes() {
                 use crate::certified_products::{CertificationError, CertifiedSourceSelection};
                 let inputs = request.compiler_inputs();
                 let mut validation = PackageInterfaceValidation::default();
-                let mut selection =
+                let selection =
                     CertifiedSourceSelection::from_compiler_inputs(inputs, &validation.inventory)
                         .unwrap();
                 let physical = CapturedCompilerStage::issue(
@@ -10448,7 +10447,7 @@ fn historical_canonical_offer_histories_preserve_selected_request_and_recovery()
                         let fresh_projection =
                             CompilerInputProjection::from_issued_entries(&native_entries).unwrap();
                         let mut validation = PackageInterfaceValidation::default();
-                        let mut fresh_selection = crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
+                        let fresh_selection = crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                             &fresh_projection, &compiled.metadata_snapshot(), &validation.inventory,
                         ).unwrap();
                         let fresh_stage = CapturedCompilerStage::issue(
@@ -11676,7 +11675,7 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
                         if choices == &expected_choices
                 ));
                 let mut validation = PackageInterfaceValidation::default();
-                let mut selection =
+                let selection =
                     crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
                         inputs,
                         &validation.inventory,
@@ -12225,7 +12224,7 @@ fn candidate_custody_preserves_issued_availability_without_selecting_execution()
         )?;
         let projection = CompilerInputProjection::from_issued_entries(&entries)?;
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &artifacts.metadata_snapshot(),
@@ -13987,7 +13986,7 @@ fn completed_request_carries_exact_entries_without_reconstruction() {
                     .unwrap();
                 let projection = CompilerInputProjection::from_issued_entries(&[entry]).unwrap();
                 let mut validation = PackageInterfaceValidation::default();
-                let mut selection =
+                let selection =
                     crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                         &projection,
                         &artifacts.metadata_snapshot(),
@@ -14144,7 +14143,7 @@ fn completed_request_carries_exact_entries_without_reconstruction() {
         )?;
         let projection = CompilerInputProjection::from_issued_entries(&entries)?;
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &artifacts.metadata_snapshot(),

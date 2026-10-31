@@ -746,7 +746,7 @@ fn captured_dependency_graph_files_keep_their_issued_directories() {
             .unwrap();
         let projection = CompilerInputProjection::from_issued_entries(&[b.clone()]).unwrap();
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &physical.metadata_snapshot(),
@@ -894,7 +894,7 @@ fn captured_dependency_graph_files_keep_their_issued_directories() {
             .unwrap();
         let projection = CompilerInputProjection::from_issued_entries(&[a.clone()]).unwrap();
         let mut validation = PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &physical.metadata_snapshot(),

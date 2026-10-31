@@ -743,7 +743,7 @@ fn original_role_preview_keeps_exact_native_identity_and_refuses_substitution() 
     let substitute_projection =
         CompilerInputProjection::from_issued_entries(&[substitute_entry.clone()]).unwrap();
     let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-    let mut substitute_selection =
+    let substitute_selection =
         crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
             &substitute_projection,
             &substitute_view.metadata_snapshot(),
@@ -877,7 +877,7 @@ fn preview_reuses_selected_original_with_issued_group_custody() {
     let projection =
         CompilerInputProjection::from_issued_entries(&[fixture.original.clone()]).unwrap();
     let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-    let mut selection =
+    let selection =
         crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
             &projection,
             &artifacts.metadata_snapshot(),

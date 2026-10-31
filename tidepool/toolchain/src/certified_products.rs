@@ -17053,7 +17053,7 @@ pub(crate) mod tests {
             .unwrap();
         let projection =
             CompilerInputProjection::from_issued_entries(&[Arc::clone(&entry)]).unwrap();
-        let mut produced = CertifiedSourceSelection::from_compiler_projection(
+        let produced = CertifiedSourceSelection::from_compiler_projection(
             &projection,
             &physical.metadata_snapshot(),
             &operation,
@@ -19442,7 +19442,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let operation = Arc::new(InventoryOperation::new(Default::default()));
-        let mut selected = CertifiedSourceSelection::from_compiler_projection(
+        let selected = CertifiedSourceSelection::from_compiler_projection(
             &projection,
             &physical.metadata_snapshot(),
             &operation,
@@ -20478,7 +20478,7 @@ pub(crate) mod tests {
         assert!(metadata.artifacts.contains_key(&entry.descriptor.id));
         assert!(metadata.artifacts.contains_key(&other.descriptor.id));
         let operation = InventoryOperation::new(Default::default());
-        let mut selected =
+        let selected =
             CertifiedSourceSelection::from_compiler_projection(&projection, &metadata, &operation)
                 .unwrap();
         let output = crate::declaration_context::CapturedCompilerStage::issue(
@@ -25504,7 +25504,7 @@ pub(crate) mod tests {
                 let projection =
                     CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap();
                 let mut validation = PackageInterfaceValidation::default();
-                let mut selection = CertifiedSourceSelection::from_compiler_projection(
+                let selection = CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &available.metadata_snapshot(),
                     &validation.inventory,
@@ -25848,7 +25848,7 @@ pub(crate) mod tests {
                         NativeArtifactDemand::ScopeInterfaces,
                     )
                     .unwrap();
-                let mut physical = CertifiedSourceSelection::from_compiler_projection(
+                let physical = CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &available.metadata_snapshot(),
                     &PackageInterfaceValidation::default().inventory,
@@ -26380,7 +26380,7 @@ pub(crate) mod tests {
         // Physical issuance needs the actual future TYPE dependency. The private
         // handoff below removes its compiler role without granting a value.
         let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
-        let mut physical = CertifiedSourceSelection::from_compiler_projection(
+        let physical = CertifiedSourceSelection::from_compiler_projection(
             &projection,
             &available.metadata_snapshot(),
             &PackageInterfaceValidation::default().inventory,
@@ -26403,7 +26403,7 @@ pub(crate) mod tests {
             .is_empty());
 
         let native_only = CompilerInputProjection::from_issued_entries(&[native.clone()]).unwrap();
-        let mut premature = CertifiedSourceSelection::from_compiler_projection(
+        let premature = CertifiedSourceSelection::from_compiler_projection(
             &native_only,
             &available.metadata_snapshot(),
             &PackageInterfaceValidation::default().inventory,
@@ -27446,7 +27446,7 @@ pub(crate) mod tests {
         let complete =
             CompilerSourceSupport::close_complete_output(finished.compiler_inputs()).unwrap();
         let closure = finished.output().selected_original_closure().unwrap();
-        let selected = complete.certify_original_closure(&closure).unwrap();
+        let selected = complete.retain_custody(&target).unwrap().certify_original_closure(&closure).unwrap();
         let context = ExactDeclarationContext::new(&[], &[], vec![])
             .unwrap()
             .extend_issued_compiler_support(&selected)
@@ -33799,7 +33799,7 @@ pub(crate) mod tests {
                     })
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap();
-                let mut selection = initial.source_selection().clone();
+                let selection = initial.source_selection().clone();
                 let stage = crate::declaration_context::CapturedCompilerStage::issue(
                     selection,
                     &inventory.empty_view(),
@@ -34219,7 +34219,7 @@ None,
                     )
                     .unwrap(),
                 );
-                let mut selection = issued.source_selection().clone();
+                let selection = issued.source_selection().clone();
                 let stage = crate::declaration_context::CapturedCompilerStage::issue(
                     selection,
                     inputs.artifacts(),
@@ -34782,6 +34782,15 @@ None,
         );
         let selected = planned.completed_output().selected_original_closure()
             .unwrap();
+        let admitted = view.inventory().admit_certified_with_demand(
+            &view,
+            view.entries().into_iter().filter(|entry| selected.selected.contains(&entry.descriptor.id)).collect(),
+            crate::artifact_inventory::NativeArtifactDemand::AllGroups,
+            planned.certified.source_selection(),
+        ).unwrap().select_admission_roots(selected.selected.clone()).unwrap();
+        assert_eq!(admitted.capture_graph_selection().native_groups, selected.native_closure().capture_graph_selection().native_groups);
+        assert_eq!(admitted.binding_dependencies(), selected.native_closure().binding_dependencies());
+
         let selected_fresh = selected
             .products()
             .iter()
@@ -34964,7 +34973,7 @@ None,
                     })
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap();
-                let mut selection = initial.source_selection().clone();
+                let selection = initial.source_selection().clone();
                 let stage = crate::declaration_context::CapturedCompilerStage::issue(
                     selection,
                     &inventory.empty_view(),
@@ -35064,7 +35073,7 @@ None,
                         })
                         .collect::<Result<Vec<_>, _>>()
                         .unwrap();
-                    let mut selection = marker_certified.source_selection().clone();
+                    let selection = marker_certified.source_selection().clone();
                     let stage = crate::declaration_context::CapturedCompilerStage::issue(
                         selection,
                         &inventory.empty_view(),
@@ -35318,7 +35327,7 @@ None,
             // Production certification issues a complete current product even
             // when the target has not demanded every body. The private-input
             // handoff must preserve that issuance for a later notebook cell.
-            let mut selection = certified.source_selection().clone();
+            let selection = certified.source_selection().clone();
             let output_entries = certified
                 .data()
                 .recovery_products
@@ -35856,7 +35865,7 @@ None,
                         .collect::<Result<Vec<_>, _>>()
                         .unwrap();
                     let inputs = request.compiler_inputs();
-                    let mut selection = certified.source_selection().clone();
+                    let selection = certified.source_selection().clone();
                     let stage = crate::declaration_context::CapturedCompilerStage::issue(
                         selection,
                         inputs.artifacts(),

@@ -4261,14 +4261,13 @@ impl ArtifactInventory {
         if !Arc::ptr_eq(&self.0, &parent.lease.inventory.0) {
             return Err(failure("physical segment belongs to another inventory"));
         }
-        let mut selection = selection.clone();
         let physical = Arc::new(crate::declaration_context::CapturedCompilerStage::issue(
-            &mut selection,
+            selection.clone(),
             parent,
             entries,
             validation,
         )?);
-        self.index_admitted_segment(physical, &selection)
+        self.bind_captured_segment(physical)
     }
 
     pub(crate) fn bind_captured_segment(
@@ -13785,7 +13784,7 @@ mod tests {
                 .unwrap();
             let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
             let mut operation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-            let mut current = CertifiedSourceSelection::from_compiler_projection(
+            let current = CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &physical.metadata_snapshot(),
                 &operation.inventory,
@@ -14013,7 +14012,7 @@ mod tests {
                 NativeOriginalRequirement::for_projection(&projection, &physical, &[]).unwrap();
             assert_eq!(requirements.len(), 1);
             let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &physical.metadata_snapshot(),
@@ -14053,7 +14052,7 @@ mod tests {
             let projection =
                 CompilerInputProjection::from_issued_entries(&[values.clone()]).unwrap();
             let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &physical.metadata_snapshot(),
@@ -14745,7 +14744,7 @@ mod tests {
             let projection =
                 CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap();
             let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &physical.metadata_snapshot(),
@@ -18016,7 +18015,7 @@ mod tests {
         ] {
             let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
             let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-            let mut selection =
+            let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &physical.metadata_snapshot(),
@@ -18354,7 +18353,7 @@ mod tests {
         let alternate_projection =
             CompilerInputProjection::from_issued_entries(&alternate_entries).unwrap();
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-        let mut alternate_selection =
+        let alternate_selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &alternate_projection,
                 &alternate_physical.metadata_snapshot(),
@@ -22467,7 +22466,7 @@ mod tests {
         let projection =
             CompilerInputProjection::from_issued_entries(&[Arc::clone(&incoming)]).unwrap();
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &baseline.metadata_snapshot(),
@@ -22505,7 +22504,7 @@ mod tests {
             retained_product.original_native(),
         ));
         drop(admission);
-        let mut competing = selection.clone();
+        let competing = selection.clone();
         assert!(matches!(
             crate::declaration_context::CapturedCompilerStage::issue(
                 competing,
@@ -24125,7 +24124,7 @@ mod tests {
         );
         let projection = CompilerInputProjection::from_issued_entries(&view.entries()).unwrap();
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-        let mut selection =
+        let selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &view.metadata_snapshot(),
@@ -24148,6 +24147,7 @@ mod tests {
         );
         drop(merged);
         drop(support);
+        let selection = output.source_selection().clone();
         drop(output);
         let before_consumer = inventory.metrics();
         let second = inventory
