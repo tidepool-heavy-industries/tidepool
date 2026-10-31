@@ -1128,6 +1128,11 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
                 baseline.artifact_view().selected_native_groups(),
                 "transferring compiler choices does not execute their groups"
             );
+            assert_eq!(
+                certified.artifacts().selected_native_binding_rows().1,
+                baseline.artifact_view().selected_native_binding_rows().1,
+                "existing executable demand keeps its exact bound issuers"
+            );
             let Some(crate::exact_context::RecordedNativeChoices::Issued { groups }) =
                 certified.recorded_rows()[&fresh_owner].native_choices()
             else {
