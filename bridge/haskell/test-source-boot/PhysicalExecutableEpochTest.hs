@@ -1,4 +1,4 @@
-module PhysicalExecutableEpochTest (physicalExecutableEpoch, exactInterfaceOwnerReuse, sourceSummaryContinuation) where
+module PhysicalExecutableEpochTest (physicalExecutableEpoch, exactInterfaceOwnerReuse, sourceSummaryContinuation, ordinaryPhaseAllocationBoundaries) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
@@ -16,19 +16,20 @@ import Control.Monad.IO.Class (liftIO)
 import Tidepool.Binders (ExportItem, extractBindersNamedGhc, exportItemName)
 import GHC.Unit.Module.Location (ml_hs_file)
 import GHC.Unit.Module.ModSummary (ms_location)
-import GHC.Driver.Env (HscEnv(..), hsc_HPT, hscEPS)
+import GHC.Driver.Env (HscEnv(..), hsc_HPT, hscEPS, hscUpdateHPT)
+import GHC.Types.Name.Cache (NameCache(..))
 import GHC.Driver.Env.Types (hsc_unit_env)
 import GHC.Linker.Loader qualified as Linker
 import GHC.Linker.Types (linkableModule, linkableObjs, linkableLibs)
 import GHC.Runtime.Interpreter.Types
   ( Interp(..), InterpInstance(ExternalInterp), ExtInterp(ExtIServ), ExtInterpState(..)
   , InterpStatus(..), ExtInterpInstance(..), InterpProcess(..) )
-import GHC.Unit.Home.ModInfo (HomeModInfo(..), eltsHpt, lookupHpt)
+import GHC.Unit.Home.ModInfo (HomeModInfo(..), eltsHpt, lookupHpt, delFromHpt)
 import GHC.Unit.Env (UnitEnv(..))
 import GHC.Unit.External (ExternalUnitCache(..), ExternalPackageState(..))
 import GHC.Unit.Module (Module, mkModuleName, moduleName, moduleNameString, moduleUnit)
 import GHC.Unit.Module.Env (moduleEnvElts)
-import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_final_exts, mi_iface_hash)
+import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_final_exts, mi_iface_hash, mi_hsc_src)
 import GHC.Unit.Module.Graph (mgModSummaries', mkModuleGraph, ModuleGraphNode(..))
 import GHC.Unit.Types (unitString)
 import SourceBootFixtureSupport (captureDiagnostics, withScratch, withTiming)
@@ -42,14 +43,68 @@ import Numeric (showHex)
 import Tidepool.GhcPipeline
   ( CompilerScope, scopedCompile, scopedRunGhc, CompilerTransactionFailure(..), CheckedEnvironmentResult(..), PipelineSelection(..)
   , CompilePurpose(..), renderType
+  , pprPipelineResult, prHscEnv, pprCompletedModuleInterface
   , withResidentCompilerScopes, withScopedExactInterfaceTransaction )
 import Tidepool.ExactHydration
   ( ExactIfaceArtifact(..), ExactInterfaceOperations, runExactInterfaceOperation
-  , serializeOriginalInterface, readExactIfaceArtifacts, hydrateExactScope, exactInterfaceSummary )
+  , serializeOriginalInterface, readExactIfaceArtifacts, hydrateExactScope, exactInterfaceSummary
+  , captureCompletedInterfaceInputs, emptyHydratedInterfaceClosure, retainInstalledInterfaceInputs
+  , readVerifiedExactIfaceClosure, hydrateInterfaceInputs, hydratedExactEnvironment
+  , hydratedInterfaceProduct, bindHydratedInterfacePhase
+  , InterfaceInputFailure(..), PhaseHomeConflictReason(..), PhaseHomeOperation(..) )
 import Tidepool.DeclarationJoin
   ( DeclarationArtifact(..), DeclarationJoinInput(..), DeclarationInventory(..), DeclarationInventoryOutcome(..)
   , DeclarationJoinOutcome(..), InstanceInventory(..), JoinDecision(..), JoinRejection(..), ModuleSnapshot(..)
   , ReservedJoin(..), inspectDeclarationArtifacts, validateDeclarationJoin )
+
+ordinaryPhaseAllocationBoundaries :: IO ()
+ordinaryPhaseAllocationBoundaries = withTiming $ withScratch $ \work -> do
+  let name = mkModuleName "OrdinaryPhaseAllocation"
+      source = work </> "OrdinaryPhaseAllocation.hs"
+      interfacePath = work </> "OrdinaryPhaseAllocation.original.hi"
+      key = ("main","OrdinaryPhaseAllocation")
+  writeFile source "module OrdinaryPhaseAllocation where\nresult :: Int\nresult = 42\n"
+  withResidentCompilerScopes [work] $ \runScope -> runScope (pure ()) $ \compiler -> do
+    prepared <- scopedCompile compiler (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+      Nothing source [work] Nothing
+    let original = prHscEnv (pprPipelineResult prepared)
+    completed <- pprCompletedModuleInterface prepared name
+      >>= maybe (fail "ordinary allocation control lacks its completed compiler owner") pure
+    closure <- captureCompletedInterfaceInputs original emptyHydratedInterfaceClosure [] [completed]
+    selected <- retainInstalledInterfaceInputs original closure
+    home <- maybe (fail "ordinary allocation control lacks its original HPT home") pure
+      (lookupHpt (hsc_HPT original) name)
+    bytes <- serializeOriginalInterface original work (hm_iface home)
+    BS.writeFile interfacePath bytes
+    let artifact = ExactIfaceArtifact "main" "OrdinaryPhaseAllocation" interfacePath (digest bytes) []
+        absent = hscUpdateHPT (\table -> delFromHpt table name) original
+    captured <- readVerifiedExactIfaceClosure absent [artifact] >>= either fail pure
+    replacement <- hydrateInterfaceInputs absent captured
+    let receiving = hydratedExactEnvironment replacement
+        issuer environment = (nsUniqChar (hsc_NC environment),nsNames (hsc_NC environment))
+    (_,actual) <- either fail pure (hydratedInterfaceProduct replacement artifact)
+    unless (issuer original == issuer receiving
+        && mi_module (hm_iface home) == mi_module (hm_iface actual)
+        && mi_hsc_src (hm_iface home) == mi_hsc_src (hm_iface actual)
+        && mi_iface_hash (mi_final_exts (hm_iface home)) == mi_iface_hash (mi_final_exts (hm_iface actual)))
+      (fail "ordinary allocation control changed issuer or interface metadata")
+    expectedDetails <- evaluate (hm_details home) >>= makeStableName
+    actualDetails <- evaluate (hm_details actual) >>= makeStableName
+    unless (expectedDetails /= actualDetails)
+      (fail "ordinary allocation control did not produce distinct genuine details")
+    -- Both issuers produced valid selections from the same authenticated bytes.
+    -- Crossing their environments cannot transfer the selected allocation.
+    _ <- bindHydratedInterfacePhase selected original
+    _ <- bindHydratedInterfacePhase replacement receiving
+    refused <- try (bindHydratedInterfacePhase selected receiving)
+    case refused of
+      Left failure | failure == InterfacePhaseHomeConflict key
+          (PhaseHomeDetailsAllocationChanged BindHydratedPhase) -> pure ()
+      Left failure -> fail ("ordinary allocation crossing lost its typed refusal: " ++ show (failure :: InterfaceInputFailure))
+      Right _ -> fail "ordinary phase binding accepted another same-fingerprint details allocation"
+    _ <- bindHydratedInterfacePhase selected original
+    _ <- bindHydratedInterfacePhase replacement receiving
+    putStrLn "ordinary phase allocation: original and fresh issuer selections bind; same-bytes same-NameCache crossing refuses without mutation"
 
 -- C symbol replacement and partial loader failure require retiring the actual
 -- interpreter process. A rolled-back LoaderState cannot unload its objects.

@@ -17,7 +17,7 @@ import CandidateExecutionSourcesTest (candidateExecutionSourcesTest)
 import ExecutionSourceDecodeTest (executionSourceDecodeChecks, executionSourceResolutionBudgetChecks)
 import FinalizedCoreTest (finalizedCoreChecks, postloadProviderFrontendOnce, memoIngressSelectionHistory, snapshotExecutableHook, unownedUpToDateDependency, mixedCandidateLoads, canonicalLoadGraphHistories, agentPageDisplayFinalizationHistory)
 import ProgressBoundaryTest (progressBoundaryChecks, watchReplyEvidenceChecks, watchReplyWarmAuthorityChecks)
-import PhysicalExecutableEpochTest (exactInterfaceOwnerReuse, physicalExecutableEpoch, sourceSummaryContinuation)
+import PhysicalExecutableEpochTest (exactInterfaceOwnerReuse, physicalExecutableEpoch, sourceSummaryContinuation, ordinaryPhaseAllocationBoundaries)
 
 main :: IO ()
 main = runTests tests
@@ -79,6 +79,7 @@ tests = testGroup "source-boot"
   , testCase "resident source summary continuation" sourceSummaryContinuation
   , testCase "physical native executable epoch" physicalExecutableEpoch
   , testCase "exact interface compiler owner reuse" exactInterfaceOwnerReuse
+  , testCase "ordinary phase allocation selection refuses same-fingerprint replacement" ordinaryPhaseAllocationBoundaries
   , testCase "snapshot executable hook" snapshotExecutableHook
   , testCase "mixed candidate load kinds" mixedCandidateLoads
   , testCase "canonical load graph histories" canonicalLoadGraphHistories
