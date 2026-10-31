@@ -30425,6 +30425,11 @@ mod tests {
         );
         let scaffold = ProtectedScaffoldRequirements::default();
         let inputs = scaffold.compiler_inputs(&context, None).unwrap();
+        let offered = inputs.private_native_availability().issued_group_rows(
+            &inputs.artifacts().selected_native_binding_rows().1.into_iter().collect(),
+            &PackageInterfaceValidation::default().inventory,
+        ).unwrap();
+        assert!(!offered.is_empty(), "the request must carry actual issued native rows");
         let scratch = tempfile::tempdir().unwrap();
         let mut prepared = NativeCompilerTransport::lower(ExactRequestInputs::issue(
             context.clone(),
@@ -30524,6 +30529,20 @@ mod tests {
             ));
         }
         assert_eq!(request.groups.imports(parent).unwrap(), expected);
+        // Consume the original request offer together with its materialized
+        // baseline through the same selected-row join used by target admission.
+        let target = certify_artifact_view_groups(
+            request.compiler_inputs().artifacts(),
+            None,
+            Some(CertifiedNativeGroupBaseline::Target(&request.groups)),
+            &mut PackageInterfaceValidation::default(),
+            Some(&offered),
+            NativeGroupBaselineScope::SelectedBindings,
+        ).expect("target admission preserves the original offered physical issuer");
+        for (binding, row) in &offered {
+            assert!(target.get(*binding).unwrap().same_issuance(row.product()));
+            assert!(Arc::ptr_eq(request.groups.issued_row(*binding).unwrap(), row));
+        }
     }
 
     #[test]
