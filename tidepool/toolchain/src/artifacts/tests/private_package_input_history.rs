@@ -506,16 +506,16 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     assert!(public.recovery_products().is_empty());
     assert!(public.lexical_graph().is_empty());
     assert!(public.compiler_input_roles().is_empty());
-    assert_eq!(request.groups.len(), 1);
-    assert!(matches!(
-        request.groups[0].imports(),
-        [PendingImportOwner::Package { .. }]
-    ));
-    let effective = request.compiler_inputs();
-    assert_eq!(
-        effective.artifacts().selected_native_binding_rows().1,
-        [initial_binding]
+    assert!(
+        request.groups.is_empty(),
+        "carried compiler choices do not execute their groups"
     );
+    let effective = request.compiler_inputs();
+    assert!(effective
+        .artifacts()
+        .selected_native_binding_rows()
+        .1
+        .is_empty());
     let choice = effective
         .compiler_source_support()
         .checked_native_input_decision(
@@ -562,6 +562,13 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         matches!(admitted.imports(), [PendingImportOwner::Source { binder, .. }]
         if binder == &reader())
     );
+
+    let resolved = admitted.resolve_sources().unwrap();
+    assert_eq!(resolved.groups(), &BTreeSet::from([initial_binding]));
+    assert!(matches!(
+        resolved.shared_group(initial_binding).unwrap().imports(),
+        [PendingImportOwner::Package { .. }]
+    ));
 
     // Public inheritance retains availability without selecting a body or
     // granting lexical imports for this original.

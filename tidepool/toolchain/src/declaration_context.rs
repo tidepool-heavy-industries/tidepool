@@ -32012,13 +32012,19 @@ mod tests {
                 _ => panic!("cold request changed the selected artifact role"),
             }
         }
-        assert!(cold_request
+        let cold_refusal = cold_request
             .validate_receipt(
                 &import_receipt(scratch.path(), &cold_request, "HiddenNative"),
                 None,
-                &acquired
+                &acquired,
             )
-            .is_err());
+            .unwrap_err();
+        assert!(
+            matches!(&cold_refusal, CompileError::ExactImportWitness(error)
+            if error.import == identity("fixture", "HiddenNative")
+                && error.reason == ExactImportWitnessRefusal::OutsideSelectedGraph),
+            "{cold_refusal:?}"
+        );
         drop(cold_request);
         drop(acquired);
         let acquired = inventory
@@ -32082,15 +32088,18 @@ mod tests {
         let blocked = next
             .prepare_compilation(&scratch.path().join("request-7"), &producer)
             .unwrap();
+        let retained_refusal = blocked
+            .validate_receipt(
+                &import_receipt(scratch.path(), &blocked, "HiddenNative"),
+                None,
+                &next,
+            )
+            .unwrap_err();
         assert!(
-            blocked
-                .validate_receipt(
-                    &import_receipt(scratch.path(), &blocked, "HiddenNative"),
-                    None,
-                    &next,
-                )
-                .is_err(),
-            "retained executable availability grants no authored lexical import"
+            matches!(&retained_refusal, CompileError::ExactImportWitness(error)
+            if error.import == identity("fixture", "HiddenNative")
+                && error.reason == ExactImportWitnessRefusal::OutsideSelectedGraph),
+            "retained availability grants no authored lexical import: {retained_refusal:?}"
         );
         drop(original);
         drop(context);
