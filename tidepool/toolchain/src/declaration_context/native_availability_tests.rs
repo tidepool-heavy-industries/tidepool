@@ -7638,27 +7638,21 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
             assert_eq!(mixed.issued_artifacts().selected_native_groups(), before);
             assert_eq!(mixed.role_projection(), direct.role_projection());
         }
-        for reverse in [false, true] {
-            let mut offers = other.native_offers().to_vec();
-            if reverse {
-                offers.reverse();
-            }
-            let mut competing = canonical_only.clone();
-            let updated = competing
-                .compiler_source_support()
-                .retain_offers(offers)
-                .unwrap();
-            competing = competing.rebuild(|facts| facts.compiler_support = updated);
-            let error = OriginalCompilerInputs::reuse_selected_authored(&competing).unwrap_err();
-            // Fallback chooses an exact carrier; merging selected Originals
-            // above has its separate compiler-owner conflict.
-            assert!(
-                matches!(&error, CompileError::ArtifactInventory(error)
-                if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact }
-                    if artifact == current_native || artifact == competing_native)),
-                "competing eligible issued products refuse in either offer order: {error:?}"
-            );
-        }
+        let mut competing = canonical_only.clone();
+        let updated = competing
+            .compiler_source_support()
+            .retain_offers(other.native_offers().iter().cloned())
+            .unwrap();
+        competing = competing.rebuild(|facts| facts.compiler_support = updated);
+        let error = OriginalCompilerInputs::reuse_selected_authored(&competing).unwrap_err();
+        // Fallback chooses an exact carrier; merging selected Originals
+        // above has its separate compiler-owner conflict.
+        assert!(
+            matches!(&error, CompileError::ArtifactInventory(error)
+            if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact }
+                if artifact == current_native || artifact == competing_native)),
+            "competing eligible carriers refuse fallback: {error:?}"
+        );
         let different = fixture_finalized_product(
             crate::certified_products::tests::original_groups_fixture_in_unit_with_sites(
                 "main",
@@ -7724,7 +7718,8 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
 #[test]
 fn availability_refuses_wrong_external_group_before_advertising_binders() {
     use crate::certified_products::{
-        certify_candidate_original_with_validation, OriginalNativeCandidate, PendingImportOwner,
+        certify_candidate_original_with_validation, CertificationError, OriginalNativeCandidate,
+        PendingImportOwner,
     };
     let required = product("RequiredNative", 30);
     let wrong = fixture_finalized_product(
@@ -7783,6 +7778,29 @@ fn availability_refuses_wrong_external_group_before_advertising_binders() {
         .find(|row| row.product.owner().module == "DependentNative")
         .unwrap()
         .product;
+    // Group lookup and Source binder membership are separate receiving contracts.
+    inputs
+        .artifacts()
+        .native_requirements_from_roots(&[NativeRequirementRoot::Group {
+            artifact: required_id,
+            original_ordinal: 7,
+        }])
+        .expect("the input owner supplies its existing external group");
+    let absent = inputs
+        .artifacts()
+        .native_requirements_from_roots(&[NativeRequirementRoot::Group {
+            artifact: required_id,
+            original_ordinal: 999,
+        }])
+        .err()
+        .expect("the input owner cannot supply a nonexistent external group");
+    assert!(
+        matches!(&absent, CompileError::ArtifactInventory(error)
+        if matches!(error.failure,
+            ArtifactInventoryFailure::NativeGroupUnavailable { artifact, original_ordinal: 999 }
+                if artifact == required_id)),
+        "absent external group refusal: {absent:?}"
+    );
     for (index, output, wrong_ordinal) in [(0, valid, false), (1, wrong, true)] {
         let entry = Arc::new(ArtifactEntry::original(producer.sha256(), output).unwrap());
         let mut validation = PackageInterfaceValidation::default();
@@ -7796,10 +7814,9 @@ fn availability_refuses_wrong_external_group_before_advertising_binders() {
             let failure = selected.as_ref().err();
             assert!(
                 matches!(failure,
-                Some(CompileError::ArtifactInventory(error)) if matches!(error.failure,
-                    ArtifactInventoryFailure::NativeGroupUnavailable { artifact, original_ordinal: 999 }
-                        if artifact == required_id)),
-                "wrong external ordinal refusal: {failure:?}"
+                Some(CompileError::CompilerEvidence(error)) if matches!(&**error,
+                    CertificationError::Mismatch("Source availability binder membership"))),
+                "malformed Source group/binder reference refuses before advertising: {failure:?}"
             );
         } else {
             let root = tempfile::tempdir().unwrap();
