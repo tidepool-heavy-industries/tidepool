@@ -39,7 +39,7 @@ data DependencyEvidence = DependencyEvidence
   , dependencyResolutions :: [DependencyResolution]
   , dependencyPackages :: [String]
   , dependencyModules :: [DependencyModule]
-  }
+  } deriving (Eq)
 
 -- | The fresh-source direct graph that produced the paired module products. This is
 -- post-downsweep evidence; it does not by itself authorize a future compile
@@ -92,7 +92,7 @@ data DependencyImport = DependencyImport
 data DependencySource = DependencySource
   { dependencySourcePath :: FilePath
   , dependencySourceSha256 :: String
-  }
+  } deriving (Eq)
 
 data DependencyResolution = DependencyResolution
   { dependencyResolutionQualifier :: DependencyQualifier

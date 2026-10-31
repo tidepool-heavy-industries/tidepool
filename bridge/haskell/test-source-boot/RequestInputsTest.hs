@@ -2,7 +2,7 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.GhcPipeline (PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
@@ -113,7 +113,7 @@ import Tidepool.Binders (analyzeCellWithFlags, cellPlanPrologue, prologueImports
   , preparedTypedSegmentTemplate, preparedTypedSegmentLineOffset, preparedTypedSegmentImports)
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyModule(..)
-  , DependencyImport(..), DependencyQualifier(..) )
+  , DependencyImport(..), DependencyQualifier(..), ProductAvailability(..), renderDependencyEvidence )
 import Tidepool.ExactHydration (emptyHydratedInterfaceClosure, ExactIfaceArtifact(..), hydrateExactScope
   , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
   , generatedTypedSegmentRecipeWithImportRendering, hydratedExactInterfaces, hydratedInterfaceProduct
@@ -599,6 +599,124 @@ artifactByteOwnership = do
       (sourceOwner,_,_) = BSI.toForeignPtr source
       (bodyOwner,_,_) = BSI.toForeignPtr same
   unless (sourceOwner == bodyOwner) (fail "artifact byte capture copied its strict body")
+
+-- Compare the replacement relation with the existing wire representation on
+-- pairs. Single-field changes keep unrelated fields equal, so a forgotten
+-- field cannot hide behind another difference between arbitrary records.
+sourceEvidenceEquality :: IO ()
+sourceEvidenceEquality = do
+  result <- quickCheckWithResult stdArgs {maxSuccess=1200,maxSize=8,replay=Just (mkQCGen 20261030,0)} $
+    forAllShrink generateCase shrink $ \(tokens,choice,productIndex,qualifierIndex,flags) ->
+      let token index = (tokens ++ repeat "") !! index ++ "#" ++ show index
+          changed value = value ++ "\NUL\"\\λ"
+          products = [ProductReady,ProductBoot,ProductInterfaceOnly,ProductMissingInterface,ProductProjectionRejected]
+          product' = products !! productIndex
+          qualifier = [DependencyUnqualified,DependencyThisUnit (token 0),DependencyOtherUnit (token 0)] !! qualifierIndex
+          anotherQualifier = case qualifier of
+            DependencyUnqualified -> DependencyThisUnit (token 0)
+            DependencyThisUnit _ -> DependencyOtherUnit (token 0)
+            DependencyOtherUnit _ -> DependencyUnqualified
+          optional Nothing = Just (token 1)
+          optional (Just _) = Nothing
+          first edit (value:rest) = edit value : rest
+          first _ [] = []
+          makeEvidence offset = DependencyEvidence (fst flags) (snd flags)
+            [DependencySource (token offset) (token (offset+1)),DependencySource (token (offset+2)) (token (offset+3))]
+            [DependencyResolution qualifier (token (offset+4)) False
+              (if fst flags then Just (token (offset+5)) else Nothing) [token (offset+5),token (offset+6)]
+            ,DependencyResolution anotherQualifier (token (offset+7)) True (Just (token (offset+8))) [token (offset+9),token (offset+8)]]
+            [token (offset+10),token (offset+11)]
+            [DependencyModule (token (offset+12)) (token (offset+13)) False (token offset)
+              [DependencyImport qualifier (token (offset+4)) False (if snd flags then Just (token (offset+5)) else Nothing)
+              ,DependencyImport anotherQualifier (token (offset+7)) True (Just (token (offset+8)))] product'
+            ,DependencyModule (token (offset+14)) (token (offset+15)) True (token (offset+2)) [] ProductBoot]
+          evidence = makeEvidence 0
+          rows = [((token 0,token 1),token 2,token 3,token 4),((token 5,token 6),token 7,token 8,token 9)]
+          selected = SourceSelectedOriginals rows evidence
+          empty = SourceSelectedOriginals [] (DependencyEvidence False False [] [] [] [])
+          source edit = evidence {dependencySources=first edit (dependencySources evidence)}
+          resolution edit = evidence {dependencyResolutions=first edit (dependencyResolutions evidence)}
+          node edit = evidence {dependencyModules=first edit (dependencyModules evidence)}
+          edge edit = node (\value -> value {dependencyModuleImports=first edit (dependencyModuleImports value)})
+          evidenceChanges =
+            [("cache_safe",evidence {dependencyCacheSafe=not (dependencyCacheSafe evidence)})
+            ,("selection_complete",evidence {dependencySelectionComplete=not (dependencySelectionComplete evidence)})
+            ,("sources_empty",evidence {dependencySources=[]})
+            ,("source_path",source (\value -> value {dependencySourcePath=changed (dependencySourcePath value)}))
+            ,("source_sha",source (\value -> value {dependencySourceSha256=changed (dependencySourceSha256 value)}))
+            ,("source_order",evidence {dependencySources=reverse (dependencySources evidence)})
+            ,("source_duplicate",evidence {dependencySources=dependencySources evidence ++ dependencySources evidence})
+            ,("resolutions_empty",evidence {dependencyResolutions=[]})
+            ,("resolution_qualifier",resolution (\value -> value {dependencyResolutionQualifier=anotherQualifier}))
+            ,("resolution_module",resolution (\value -> value {dependencyResolutionModule=changed (dependencyResolutionModule value)}))
+            ,("resolution_boot",resolution (\value -> value {dependencyResolutionBoot=not (dependencyResolutionBoot value)}))
+            ,("resolution_selected",resolution (\value -> value {dependencyResolutionSelected=optional (dependencyResolutionSelected value)}))
+            ,("resolution_candidates",resolution (\value -> value {dependencyResolutionCandidates=[]}))
+            ,("candidate_order",resolution (\value -> value {dependencyResolutionCandidates=reverse (dependencyResolutionCandidates value)}))
+            ,("candidate_duplicate",resolution (\value -> value {dependencyResolutionCandidates=dependencyResolutionCandidates value ++ dependencyResolutionCandidates value}))
+            ,("resolution_order",evidence {dependencyResolutions=reverse (dependencyResolutions evidence)})
+            ,("resolution_duplicate",evidence {dependencyResolutions=dependencyResolutions evidence ++ dependencyResolutions evidence})
+            ,("packages_empty",evidence {dependencyPackages=[]})
+            ,("package_value",evidence {dependencyPackages=first changed (dependencyPackages evidence)})
+            ,("package_order",evidence {dependencyPackages=reverse (dependencyPackages evidence)})
+            ,("package_duplicate",evidence {dependencyPackages=dependencyPackages evidence ++ dependencyPackages evidence})
+            ,("modules_empty",evidence {dependencyModules=[]})
+            ,("module_unit",node (\value -> value {dependencyModuleUnit=changed (dependencyModuleUnit value)}))
+            ,("module_name",node (\value -> value {dependencyModuleName=changed (dependencyModuleName value)}))
+            ,("module_boot",node (\value -> value {dependencyModuleBoot=not (dependencyModuleBoot value)}))
+            ,("module_source",node (\value -> value {dependencyModuleSource=changed (dependencyModuleSource value)}))
+            ,("module_imports",node (\value -> value {dependencyModuleImports=[]}))
+            ,("module_product",node (\value -> value {dependencyModuleProduct=products !! ((productIndex+1) `mod` length products)}))
+            ,("import_qualifier",edge (\value -> value {dependencyImportQualifier=anotherQualifier}))
+            ,("import_name",edge (\value -> value {dependencyImportName=changed (dependencyImportName value)}))
+            ,("import_boot",edge (\value -> value {dependencyImportBoot=not (dependencyImportBoot value)}))
+            ,("import_selected",edge (\value -> value {dependencyImportSelected=optional (dependencyImportSelected value)}))
+            ,("import_order",node (\value -> value {dependencyModuleImports=reverse (dependencyModuleImports value)}))
+            ,("import_duplicate",node (\value -> value {dependencyModuleImports=dependencyModuleImports value ++ dependencyModuleImports value}))
+            ,("module_order",evidence {dependencyModules=reverse (dependencyModules evidence)})
+            ,("module_duplicate",evidence {dependencyModules=dependencyModules evidence ++ dependencyModules evidence})]
+          rowChanges =
+            [("rows_empty",[])
+            ,("row_unit",first (\((unit,name),certificate,interfaceSha,sourceSha) -> ((changed unit,name),certificate,interfaceSha,sourceSha)) rows)
+            ,("row_module",first (\((unit,name),certificate,interfaceSha,sourceSha) -> ((unit,changed name),certificate,interfaceSha,sourceSha)) rows)
+            ,("row_certificate",first (\(owner,certificate,interfaceSha,sourceSha) -> (owner,changed certificate,interfaceSha,sourceSha)) rows)
+            ,("row_interface",first (\(owner,certificate,interfaceSha,sourceSha) -> (owner,certificate,changed interfaceSha,sourceSha)) rows)
+            ,("row_source",first (\(owner,certificate,interfaceSha,sourceSha) -> (owner,certificate,interfaceSha,changed sourceSha)) rows)
+            ,("row_order",reverse rows)
+            ,("row_duplicate",rows ++ rows)]
+          pairs = [("equal",selected,selected),("empty",empty,empty)
+                  ,("independent",selected,SourceSelectedOriginals rows (makeEvidence 16))]
+            ++ [(label,selected,SourceSelectedOriginals rows other) | (label,other) <- evidenceChanges]
+            ++ [(label,selected,SourceSelectedOriginals other evidence) | (label,other) <- rowChanges]
+          (label,left,right) = pairs !! (choice `mod` length pairs)
+          leftEvidence = selectedOriginalEvidence left
+          rightEvidence = selectedOriginalEvidence right
+          renderedEqual = renderDependencyEvidence leftEvidence == renderDependencyEvidence rightEvidence
+          oldEqual = selectedOriginalRows left == selectedOriginalRows right && renderedEqual
+          coverage property' = foldr (\(name,_,_) -> cover 0.2 (label == name) name) property' pairs
+      in checkCoverage $ coverage $
+        cover 5 (left == right) "equal pairs" $
+        cover 5 (any (any (`elem` "\NUL\"\\\n\r\t")) tokens) "escaped text" $
+        cover 5 (any (any (> '\x7f')) tokens) "Unicode text" $
+        cover 10 (fst flags) "selected resolution" $
+        cover 10 (not (fst flags)) "unselected resolution" $
+        cover 10 (snd flags) "selected import" $
+        cover 10 (not (snd flags)) "unselected import" $
+        foldr (\index -> cover 5 (productIndex == index) ("product " ++ show index))
+          (foldr (\index -> cover 10 (qualifierIndex == index) ("qualifier " ++ show index))
+            (counterexample label $ conjoin
+              [ (leftEvidence == rightEvidence) === renderedEqual
+              , (left == right) === oldEqual
+              , property (label `elem` ["equal","empty","independent"] || not oldEqual)
+              ]) [0..2]) [0..4]
+  unless (isSuccess result) (fail "structural source evidence equality differs from its rendered relation")
+  where
+    generateCase :: Gen ([String],Int,Int,Int,(Bool,Bool))
+    generateCase = (,,,,)
+      <$> vectorOf 32 (resize 6 (listOf (frequency
+        [(6,chooseEnum ('a','z')),(1,elements "\NUL\"\\\n\r\t"),(1,elements "λ中🙂")])))
+      <*> frequency [(2,pure 0),(1,pure 1),(17,chooseInt (2,10000))]
+      <*> chooseInt (0,4) <*> chooseInt (0,2) <*> arbitrary
 
 -- The genuine issuer owns semantic selection and certificates. This test
 -- adapts only its file transport to a live sealed arena in the consuming process;

@@ -1424,8 +1424,7 @@ revalidateSourceResolutionObservation (SourceResolutionObservation sources resol
 
 instance Eq SourceSelectedOriginals where
   left == right = selectedOriginalRows left == selectedOriginalRows right
-    && renderDependencyEvidence (selectedOriginalEvidence left)
-      == renderDependencyEvidence (selectedOriginalEvidence right)
+    && selectedOriginalEvidence left == selectedOriginalEvidence right
 
 instance Show SourceSelectedOriginals where
   show selected = "SourceSelectedOriginals " ++ show (selectedOriginalRows selected)

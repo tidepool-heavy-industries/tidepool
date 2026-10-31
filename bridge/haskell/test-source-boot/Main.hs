@@ -10,6 +10,7 @@ import RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifa
 import RequestInputsTest (candidateNativeCensusTransport, canonicalLoadFailureTransport)
 import RequestInputsTest (compilerServiceBootBoundaries, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws)
 import RequestInputsTest (bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage)
+import RequestInputsTest (sourceEvidenceEquality)
 import RequestInputsTest (worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections)
 import SourceBootFixtureSupport (withTiming, withScratch)
 import CandidateExecutionSourcesTest (candidateExecutionSourcesTest)
@@ -46,6 +47,7 @@ tests = testGroup "source-boot"
   , testCase "diagnostic counter capture separates complete evidence from bounded display" diagnosticCounterCapture
   , testCase "owned arena range reads" ownedArenaRangeReads
   , testCase "artifact byte ownership" artifactByteOwnership
+  , testCase "source evidence structural equality preserves rendered relation" sourceEvidenceEquality
   , testCase "request input custody histories" requestInputHistories
   , testCase "owned scope input reuse" ownedScopeInputReuse
   , testCase "candidate native census transport" candidateNativeCensusTransport
