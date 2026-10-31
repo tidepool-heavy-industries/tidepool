@@ -3222,6 +3222,7 @@ runHeldWorldSource :: IO () -> Maybe CompilerProducerIdentity -> CompilerUnivers
   -> HeldCompilerWorld -> CompilerExecutionGrant -> CompilerExecutor -> WorldSourceOperation result -> Ghc result
 runHeldWorldSource guard producer universe baseEnv timing attempt
     world@(HeldCompilerWorld facts _ (WorldMaterialization _ _ roots materializedNames paths sourceHints _ _ _) _) grant executor operation = withHeldWorldInputFailures operation $ do
+  setupObservation <- beginResourceTiming timing
   let (purpose,path,operationDirectory,offset,retained) = case operation of
         WorldCellSource question _ _ stage _ selected ->
           (worldCellStagePurpose stage,heldWorldCellStagePath stage,worldCellPrepareDirectory question,
@@ -3489,16 +3490,18 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         Nothing timing identity start resources withAliases path
       completeDependencies = do
         final <- getSession
-        pending <- liftIO (stageHeldWorldDependencies executor dependencies withAliases final path)
+        pending <- liftIO $ timeDetailPhase timing "world_completion" "dependency_staging"
+          (stageHeldWorldDependencies executor dependencies withAliases final path)
         recovery <- liftIO (worldDependencyRecovery dependencies)
         (selected,sourceImports) <- liftIO (readIORef importsRef >>= maybe (do
           traceStageIO "dependency-imports-missing" []
           throwIO WorldCellCorrupt) pure)
         let WorldSourceSelection sourceSelection _ _ _ _ = selected
-        forM_ sourceSelection $ \value -> do
+        timeDetailPhase timing "world_completion" "source_revalidation" $ forM_ sourceSelection $ \value -> do
           unchanged <- liftIO (revalidateSourceSelectedOriginals value)
           unless unchanged (liftIO (throwIO WorldCellUnavailable))
         pure (pending,recovery,selected,sourceImports)
+  endResourceTiming setupObservation "world_stage_setup" "before_compile_cycle"
   case operation of
     WorldCellSource _ _ _ _ selection _ -> do
       traceStage "compiler-stage-started" []
@@ -3527,7 +3530,8 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
             inventory <- certifyPlannedDeclaration planned final >>= either fail pure
             pure (planned,inventory)) (worldPlannedDeclaration purpose)
           frozenDependencies <- liftIO $ measureCompilerTimingPhase completionTiming CompletionEvidence
-            (traverse freezeDependencyBasis dependencyBasis)
+            (timeDetailPhase timing "world_completion" "dependency_basis_freeze"
+              (traverse freezeDependencyBasis dependencyBasis))
           pure (CompletedWorldCompilerResult result recovery guard
             (WorldCompilerCompletion
               WorldCellInputs

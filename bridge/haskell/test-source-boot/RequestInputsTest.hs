@@ -5074,6 +5074,20 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
           fired <- newIORef False
           requestOwner <- myThreadId
           let frontendMarker = "tidepool-canonical-frontend module=WorldCancellationNames"
+              requireChildTimings completed log = do
+                unless (not ("[compiler diagnostics truncated at 4 MiB]" `isInfixOf` log))
+                  (fail "World child timing control has incomplete diagnostics")
+                let phases = [("world_stage_setup","before_compile_cycle",True)]
+                      ++ [("world_completion",phase,completed)
+                        | phase <- ["dependency_staging","source_revalidation","dependency_basis_freeze"]]
+                forM_ phases $ \(parent,phase,finished) -> do
+                  let marker = "tidepool-timing-detail parent=" ++ parent ++ " phase=" ++ phase ++ " "
+                      rows = filter (marker `isPrefixOf`) (lines log)
+                  unless (length rows == if finished then 1 else 0)
+                    (fail ("World child timing completion differs for " ++ phase))
+                  forM_ rows $ \row -> unless (all (`isInfixOf` row)
+                      [" start_ns="," end_ns="," wall_ns="," cpu_ns="," rts_scope=process_delta"])
+                    (fail "World child timing omitted its clock/counter scope")
           ((interrupted,poisoned),cancelledLog) <- captureDiagnostics $ runScope (pure ()) $ \compiler -> do
             acquire compiler
             interrupted <- try (withDiagnosticWriteFault frontendMarker fired
@@ -5081,6 +5095,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
             poisoned <- try (scopedRunGhc compiler (pure ())) :: IO (Either CompilerTransactionFailure ())
             pure (interrupted,poisoned)
           hPutStrLn stderr cancelledLog
+          requireChildTimings False cancelledLog
           reached <- readIORef fired
           unless (reached && case interrupted of Left ThreadKilled -> True; _ -> False)
             (fail "native preparation did not propagate cancellation before dependency commitment")
@@ -5102,6 +5117,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
               (throwIO (NativeReplyCorrupt nativeCause)) (issueCancellation compiler))
               :: IO (Either SomeException ())
           hPutStrLn stderr nativeLog
+          requireChildTimings False nativeLog
           nativeReached <- readIORef nativeFired
           unless nativeReached (fail "native load fault did not reach the fresh GHC frontend")
           case nativeFailure of
@@ -5117,6 +5133,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
           (_,retryLog) <- captureDiagnostics $
             runScope (pure ()) $ \compiler -> acquire compiler >> void (issueCancellation compiler)
           hPutStrLn stderr retryLog
+          requireChildTimings True retryLog
           pure (counterValues "world.cell.source_frontends.main:WorldCancellationNames" cancelledLog,
             counterValues "world.cell.source_frontends.main:WorldCancellationNames" retryLog,
             beforeCounts,afterCounts)
