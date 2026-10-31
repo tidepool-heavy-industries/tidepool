@@ -1,4 +1,4 @@
-module PhysicalExecutableEpochTest (physicalExecutableEpoch, exactInterfaceOwnerReuse, sourceSummaryContinuation, ordinaryPhaseAllocationBoundaries) where
+module PhysicalExecutableEpochTest (physicalExecutableEpoch, exactInterfaceOwnerReuse, sourceSummaryContinuation, ordinaryPhaseAllocationBoundaries, ordinaryPhaseMismatchDiagnostics) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, takeMVar)
@@ -7,7 +7,7 @@ import Control.Monad (forM, unless)
 import Crypto.Hash.SHA256 qualified as SHA
 import Data.ByteString qualified as BS
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, isPrefixOf, tails)
 import Data.Maybe (isJust, isNothing)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -34,6 +34,7 @@ import GHC.Unit.Module.Graph (mgModSummaries', mkModuleGraph, ModuleGraphNode(..
 import GHC.Unit.Types (unitString)
 import SourceBootFixtureSupport (captureDiagnostics, withScratch, withTiming)
 import System.Directory (copyFile, doesFileExist)
+import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>))
 import System.IO (hPutStr, stderr)
 import System.Mem.StableName (StableName, makeStableName)
@@ -51,6 +52,7 @@ import Tidepool.ExactHydration
   , captureCompletedInterfaceInputs, emptyHydratedInterfaceClosure, retainInstalledInterfaceInputs
   , readVerifiedExactIfaceClosure, hydrateInterfaceInputs, hydratedExactEnvironment
   , hydratedInterfaceProduct, bindHydratedInterfacePhase
+  , HydratedExactInterfaces
   , InterfaceInputFailure(..), PhaseHomeConflictReason(..), PhaseHomeOperation(..) )
 import Tidepool.DeclarationJoin
   ( DeclarationArtifact(..), DeclarationJoinInput(..), DeclarationInventory(..), DeclarationInventoryOutcome(..)
@@ -58,11 +60,70 @@ import Tidepool.DeclarationJoin
   , ReservedJoin(..), inspectDeclarationArtifacts, validateDeclarationJoin )
 
 ordinaryPhaseAllocationBoundaries :: IO ()
-ordinaryPhaseAllocationBoundaries = withTiming $ withScratch $ \work -> do
+ordinaryPhaseAllocationBoundaries = withOrdinaryPhaseAllocations $ \selected original replacement receiving -> do
+  _ <- bindHydratedInterfacePhase selected original
+  _ <- bindHydratedInterfacePhase replacement receiving
+  refused <- try (bindHydratedInterfacePhase selected receiving)
+  requireOrdinaryAllocationRefusal refused
+  _ <- bindHydratedInterfacePhase selected original
+  _ <- bindHydratedInterfacePhase replacement receiving
+  putStrLn "ordinary phase allocation: original and fresh issuer selections bind; same-bytes same-NameCache crossing refuses without mutation"
+
+ordinaryPhaseMismatchDiagnostics :: IO ()
+ordinaryPhaseMismatchDiagnostics = withOrdinaryPhaseAllocations $ \selected original replacement receiving -> do
+  let withLog level action = bracket (lookupEnv "TIDEPOOL_LOG") restore $ \_ ->
+        setEnv "TIDEPOOL_LOG" level >> action
+      restore = maybe (unsetEnv "TIDEPOOL_LOG") (setEnv "TIDEPOOL_LOG")
+      events name output = filter (("\"event\":\"" ++ name ++ "\"") `isInfixOf`) (lines output)
+      -- The diagnostic thread/marker strings contain no JSON escape syntax.
+      field name line = case [drop (length prefix) suffix | suffix <- tails line, prefix `isPrefixOf` suffix] of
+        [value] -> takeWhile (/= '"') value
+        _ -> ""
+        where prefix = "\"" ++ name ++ "\":\""
+      correlation line = (field "thread" line,field "bind_observation" line)
+  ((),positive) <- withLog "trace" $ captureDiagnostics $ do
+    _ <- bindHydratedInterfacePhase selected original
+    pure ()
+  unless (null (events "phase.bind_reread" positive)
+      && case events "phase.bind_details" positive of
+        [line] -> all (`isInfixOf` line) ["\"same_home\":true","\"same_details\":true"]
+        _ -> False)
+    (fail "same-owner positive lacked its same-bind identity observation or reread details")
+  (refused,diagnostics) <- withLog "trace" $ captureDiagnostics $
+    try (bindHydratedInterfacePhase selected receiving)
+  requireOrdinaryAllocationRefusal refused
+  case (events "phase.bind_begin" diagnostics,events "phase.bind_details" diagnostics,events "phase.bind_reread" diagnostics) of
+    ([begin],[details],[reread]) -> do
+      let expected = correlation begin
+      unless (not (null (fst expected)) && not (null (snd expected))
+          && correlation details == expected && correlation reread == expected
+          && all (`isInfixOf` reread)
+            ["\"same_home\":false","\"same_details\":false","\"same_reread_details\":false"
+            ,"\"a_equals_c\":true","\"a_equals_d\":false"
+            ,"\"b_equals_c\":false","\"b_equals_d\":true"])
+        (fail "ordinary mismatch diagnostics lost exact invocation or retained A/B/C/D relations")
+    _ -> fail "ordinary mismatch did not emit one bounded initial comparison and reread"
+  (disabled,quiet) <- withLog "off" $ captureDiagnostics $
+    try (bindHydratedInterfacePhase selected receiving)
+  requireOrdinaryAllocationRefusal disabled
+  unless (not ("tidepool.compiler.phase_home" `isInfixOf` quiet))
+    (fail "trace-disabled ordinary refusal emitted phase observations")
+  _ <- bindHydratedInterfacePhase selected original
+  _ <- bindHydratedInterfacePhase replacement receiving
+  putStrLn "ordinary mismatch diagnostics: correlated genuine competing owners; A=C, B=D, C/=D; original refusal and trace-off behavior preserved"
+
+requireOrdinaryAllocationRefusal :: Either InterfaceInputFailure HydratedExactInterfaces -> IO ()
+requireOrdinaryAllocationRefusal refused = case refused of
+  Left failure | failure == InterfacePhaseHomeConflict ("main","OrdinaryPhaseAllocation")
+      (PhaseHomeDetailsAllocationChanged BindHydratedPhase) -> pure ()
+  Left failure -> fail ("ordinary allocation crossing lost its typed refusal: " ++ show failure)
+  Right _ -> fail "ordinary phase binding accepted another same-fingerprint details allocation"
+
+withOrdinaryPhaseAllocations :: (HydratedExactInterfaces -> HscEnv -> HydratedExactInterfaces -> HscEnv -> IO ()) -> IO ()
+withOrdinaryPhaseAllocations use = withTiming $ withScratch $ \work -> do
   let name = mkModuleName "OrdinaryPhaseAllocation"
       source = work </> "OrdinaryPhaseAllocation.hs"
       interfacePath = work </> "OrdinaryPhaseAllocation.original.hi"
-      key = ("main","OrdinaryPhaseAllocation")
   writeFile source "module OrdinaryPhaseAllocation where\nresult :: Int\nresult = 42\n"
   withResidentCompilerScopes [work] $ \runScope -> runScope (pure ()) $ \compiler -> do
     prepared <- scopedCompile compiler (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
@@ -94,17 +155,7 @@ ordinaryPhaseAllocationBoundaries = withTiming $ withScratch $ \work -> do
       (fail "ordinary allocation control did not produce distinct genuine details")
     -- Both issuers produced valid selections from the same authenticated bytes.
     -- Crossing their environments cannot transfer the selected allocation.
-    _ <- bindHydratedInterfacePhase selected original
-    _ <- bindHydratedInterfacePhase replacement receiving
-    refused <- try (bindHydratedInterfacePhase selected receiving)
-    case refused of
-      Left failure | failure == InterfacePhaseHomeConflict key
-          (PhaseHomeDetailsAllocationChanged BindHydratedPhase) -> pure ()
-      Left failure -> fail ("ordinary allocation crossing lost its typed refusal: " ++ show (failure :: InterfaceInputFailure))
-      Right _ -> fail "ordinary phase binding accepted another same-fingerprint details allocation"
-    _ <- bindHydratedInterfacePhase selected original
-    _ <- bindHydratedInterfacePhase replacement receiving
-    putStrLn "ordinary phase allocation: original and fresh issuer selections bind; same-bytes same-NameCache crossing refuses without mutation"
+    use selected original replacement receiving
 
 -- C symbol replacement and partial loader failure require retiring the actual
 -- interpreter process. A rolled-back LoaderState cannot unload its objects.
