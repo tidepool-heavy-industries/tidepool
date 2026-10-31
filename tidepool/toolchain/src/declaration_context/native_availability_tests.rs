@@ -7717,6 +7717,7 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
 
 #[test]
 fn availability_refuses_wrong_external_group_before_advertising_binders() {
+    use crate::artifact_inventory::NativeRequirementRoot;
     use crate::certified_products::{
         certify_candidate_original_with_validation, CertificationError, OriginalNativeCandidate,
         PendingImportOwner,
