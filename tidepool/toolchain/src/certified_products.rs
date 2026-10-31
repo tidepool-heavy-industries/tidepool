@@ -27453,6 +27453,8 @@ pub(crate) mod tests {
             .unwrap()
             .inputs()
             .clone();
+        // Native demand is a later request, with its own operation-local row assembly.
+        let mut validation = PackageInterfaceValidation::default();
         let mut uses = Vec::new();
         for (entry, product, ordinal) in [(&g_entry, &g, 7), (&j_entry, &j, 9)] {
             let primary = inputs
