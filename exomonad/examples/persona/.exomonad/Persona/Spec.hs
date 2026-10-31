@@ -58,7 +58,7 @@ data PersonaTools effects mode = PersonaTools
 -- A Jev/Reflect-using hook needs those effects in this signature's constraints.
 -- Save the implementation in a module, connect it here, then reload. You can
 -- add or replace the hook without adding a new registered tool.
-agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Subset effects (ContextOrderedEffects effects), Members '[Commands, FsRead, FsWrite, Console] effects)
+agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Subset effects (ContextOrderedEffects effects), Members '[Commands, FsRead, FsWrite, Console, Watches] effects)
   => AgentSpec (PersonaTools effects) effects
 agentSpec = defaultSpec { specTools = PersonaTools
   { read_file = presentWith presentJson $ syncTool
@@ -80,7 +80,7 @@ agentSpec = defaultSpec { specTools = PersonaTools
 
 -- Optional arrival policy: retain authored memory and describe actual runtime
 -- facts as observed while initialization is running.
-runtimeSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Subset effects (ContextOrderedEffects effects), Members '[Commands, FsRead, FsWrite, Console, RuntimeInfo] effects)
+runtimeSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Subset effects (ContextOrderedEffects effects), Members '[Commands, FsRead, FsWrite, Console, RuntimeInfo, Watches] effects)
   => AgentSpec (PersonaTools effects) effects
 runtimeSpec = agentSpec { initialContext = Just Orientation.startupWithRuntime }
 
