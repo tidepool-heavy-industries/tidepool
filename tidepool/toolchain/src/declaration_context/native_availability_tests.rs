@@ -1099,20 +1099,36 @@ fn selected_output_carries_baseline_type_dependency_without_granting_body() {
             )
             .unwrap();
         let projection =
-            CompilerInputProjection::from_issued_entries(&[output, dependency]).unwrap();
+            CompilerInputProjection::from_issued_entries(&[output.clone(), dependency]).unwrap();
         let mut validation = PackageInterfaceValidation::default();
-        let selection =
+        let mut selection =
             crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                 &projection,
                 &artifacts.metadata_snapshot(),
                 &validation.inventory,
             )
             .unwrap();
-        CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
-            .unwrap()
-            .compiler_inputs()
-            .as_ref()
-            .clone()
+        selection.seal_compiler_prefix(&OriginalCompilerInputs::from_issued_support(
+            baseline.compiler_source_support(),
+        ));
+        let output_id = output.descriptor.id;
+        let stage =
+            CapturedCompilerStage::issue(selection, &artifacts, vec![output], &mut validation)
+                .unwrap();
+        assert_eq!(
+            stage
+                .producer_certificates()
+                .iter()
+                .filter(|entry| matches!(&entry.payload, ArtifactPayload::Original(_)))
+                .map(|entry| entry.descriptor.id)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([output_id])
+        );
+        assert!(stage
+            .producer_certificates()
+            .iter()
+            .all(|entry| { entry.descriptor.owner.module != baseline_product.owner().module }));
+        stage.compiler_inputs().as_ref().clone()
     };
     let offered = identity("fixture", "PrivateFragment");
     assert_eq!(
@@ -2968,7 +2984,8 @@ fn value_interface_append_keeps_materialized_inputs_until_last_context_release()
                         crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
                     )
                     .unwrap();
-                let projection = CompilerInputProjection::from_issued_entries(&[entry]).unwrap();
+                let projection =
+                    CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap();
                 let mut validation = PackageInterfaceValidation::default();
                 let selection =
                     crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
@@ -2980,7 +2997,7 @@ fn value_interface_append_keeps_materialized_inputs_until_last_context_release()
                 let stage = CapturedCompilerStage::issue(
                     selection,
                     &artifacts,
-                    Vec::new(),
+                    vec![entry],
                     &mut validation,
                 )
                 .unwrap();
@@ -3051,7 +3068,8 @@ fn custody_only_native_offer_keeps_materialized_inputs_after_issuer_release() {
                         crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
                     )
                     .unwrap();
-                let projection = CompilerInputProjection::from_issued_entries(&[entry]).unwrap();
+                let projection =
+                    CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap();
                 let mut validation = PackageInterfaceValidation::default();
                 let selection =
                     crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
@@ -3063,7 +3081,7 @@ fn custody_only_native_offer_keeps_materialized_inputs_after_issuer_release() {
                 let stage = CapturedCompilerStage::issue(
                     selection,
                     &artifacts,
-                    Vec::new(),
+                    vec![entry],
                     &mut validation,
                 )
                 .unwrap();
@@ -4700,7 +4718,7 @@ fn unchanged_native_availability_merge_preserves_indirect_permissions() {
                 &validation.inventory,
             )
             .map_err(compiler_evidence_failure)?;
-        CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
+        CapturedCompilerStage::issue(selection, &artifacts, entries, &mut validation)
             .map(|stage| stage.compiler_inputs().as_ref().clone())
     })()
     .unwrap();
@@ -6567,7 +6585,8 @@ fn selected_authored_availability_refuses_source_original_spelling_with_full_gro
                     crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
                 )
                 .unwrap();
-            let projection = CompilerInputProjection::from_issued_entries(&[entry]).unwrap();
+            let projection =
+                CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap();
             let mut validation = PackageInterfaceValidation::default();
             let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
@@ -6577,7 +6596,7 @@ fn selected_authored_availability_refuses_source_original_spelling_with_full_gro
                 )
                 .unwrap();
             let output =
-                CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
+                CapturedCompilerStage::issue(selection, &artifacts, vec![entry], &mut validation)
                     .unwrap()
                     .compiler_inputs()
                     .as_ref()
@@ -6653,7 +6672,7 @@ fn selected_authored_availability_refuses_source_original_spelling_with_full_gro
                 &validation.inventory,
             )
             .map_err(compiler_evidence_failure)?;
-        CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
+        CapturedCompilerStage::issue(selection, &artifacts, entries, &mut validation)
             .map(|stage| stage.compiler_inputs().as_ref().clone())
     })()
     .is_ok());
@@ -6696,7 +6715,7 @@ fn initial_private_native_offer_reaches_wire_without_lexical_or_instance_authori
                 &validation.inventory,
             )
             .map_err(compiler_evidence_failure)?;
-        CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
+        CapturedCompilerStage::issue(selection, &artifacts, entries, &mut validation)
             .map(|stage| stage.compiler_inputs().as_ref().clone())
     })()
     .unwrap();
@@ -7273,9 +7292,13 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
                 &validation.inventory,
             )
             .unwrap();
-        let stage =
-            CapturedCompilerStage::issue(selection_a, &physical_a, Vec::new(), &mut validation)
-                .unwrap();
+        let stage = CapturedCompilerStage::issue(
+            selection_a,
+            &physical_a,
+            vec![entries[0].clone()],
+            &mut validation,
+        )
+        .unwrap();
         let selected_a = stage.compiler_inputs().as_ref().clone();
         let support_a =
             crate::artifact_inventory::CompilerSourceSupport::close_complete_output(&selected_a)
@@ -7332,9 +7355,13 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
                 &validation.inventory,
             )
             .unwrap();
-        let stage =
-            CapturedCompilerStage::issue(selection_b, &physical_b, Vec::new(), &mut validation)
-                .unwrap();
+        let stage = CapturedCompilerStage::issue(
+            selection_b,
+            &physical_b,
+            vec![entries[1].clone()],
+            &mut validation,
+        )
+        .unwrap();
         let other = stage.compiler_inputs().as_ref().clone();
         let conflict_root = tempfile::tempdir().unwrap();
         assert!(matches!(ExactCompileContext::new(Arc::new(context.clone()))
@@ -7746,7 +7773,7 @@ fn availability_refuses_wrong_external_group_before_advertising_binders() {
         let physical = inventory
             .admit_shared_with_demand(
                 &inventory.empty_view(),
-                entries,
+                entries.clone(),
                 crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
             )
             .unwrap();
@@ -7758,9 +7785,8 @@ fn availability_refuses_wrong_external_group_before_advertising_binders() {
                 &validation.inventory,
             )
             .unwrap();
-        let selected =
-            CapturedCompilerStage::issue(selection, &physical, Vec::new(), &mut validation)
-                .map(|stage| stage.compiler_inputs().as_ref().clone());
+        let selected = CapturedCompilerStage::issue(selection, &physical, entries, &mut validation)
+            .map(|stage| stage.compiler_inputs().as_ref().clone());
         if wrong_ordinal {
             assert!(matches!(selected,
                 Err(CompileError::ArtifactInventory(error)) if matches!(error.failure,
@@ -10443,7 +10469,7 @@ fn historical_canonical_offer_histories_preserve_selected_request_and_recovery()
                         let fresh_stage = CapturedCompilerStage::issue(
                             fresh_selection,
                             &compiled,
-                            Vec::new(),
+                            native_entries,
                             &mut validation,
                         )
                         .unwrap();
@@ -12220,7 +12246,7 @@ fn candidate_custody_preserves_issued_availability_without_selecting_execution()
                 &validation.inventory,
             )
             .map_err(compiler_evidence_failure)?;
-        CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
+        CapturedCompilerStage::issue(selection, &artifacts, entries, &mut validation)
             .map(|stage| stage.compiler_inputs().as_ref().clone())
     })()
     .unwrap();
@@ -13973,7 +13999,8 @@ fn completed_request_carries_exact_entries_without_reconstruction() {
                         crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
                     )
                     .unwrap();
-                let projection = CompilerInputProjection::from_issued_entries(&[entry]).unwrap();
+                let projection =
+                    CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap();
                 let mut validation = PackageInterfaceValidation::default();
                 let selection =
                     crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
@@ -13985,7 +14012,7 @@ fn completed_request_carries_exact_entries_without_reconstruction() {
                 let output = crate::declaration_context::CapturedCompilerStage::issue(
                     selection,
                     &artifacts,
-                    Vec::new(),
+                    vec![entry],
                     &mut validation,
                 )
                 .unwrap();
@@ -14142,7 +14169,7 @@ fn completed_request_carries_exact_entries_without_reconstruction() {
         crate::declaration_context::CapturedCompilerStage::issue(
             selection,
             &artifacts,
-            Vec::new(),
+            entries,
             &mut validation,
         )
     })()
