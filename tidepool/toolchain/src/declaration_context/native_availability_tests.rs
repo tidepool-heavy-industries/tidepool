@@ -1002,6 +1002,7 @@ fn issued_offer_retention_preserves_materialization_parent_precedence() {
                     parents,
                     tempfile::tempdir().unwrap(),
                     &RequestInputTransport::OwnedArena,
+                    None,
                 )
             })
             .unwrap();

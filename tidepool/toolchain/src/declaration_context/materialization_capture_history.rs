@@ -812,6 +812,7 @@ fn captured_dependency_graph_files_keep_their_issued_directories() {
                     parents,
                     tempfile::tempdir().unwrap(),
                     &RequestInputTransport::OwnedArena,
+                    None,
                 )
             })
             .unwrap()
@@ -828,6 +829,7 @@ fn captured_dependency_graph_files_keep_their_issued_directories() {
             vec![],
             tempfile::tempdir().unwrap(),
             &RequestInputTransport::OwnedArena,
+            None,
         )
         .unwrap();
     let independent_b_graph = independent_b.graph_paths[&graph_b.digest()].clone();
@@ -1238,6 +1240,18 @@ fn late_private_native_literals_and_graphs_survive_detached_capture() {
     );
     let materialize = |context: &Arc<ExactDeclarationContext>, inputs: &RequestCompilerInputs| {
         let metadata = &inputs.metadata;
+        let offered = inputs
+            .private_native_availability()
+            .issued_group_rows(
+                &inputs
+                    .artifacts()
+                    .selected_native_binding_rows()
+                    .1
+                    .into_iter()
+                    .collect(),
+                &PackageInterfaceValidation::default().inventory,
+            )
+            .unwrap();
         inputs
             .artifacts()
             .retain_materialization(metadata, |parents| {
@@ -1247,6 +1261,7 @@ fn late_private_native_literals_and_graphs_survive_detached_capture() {
                     parents,
                     tempfile::tempdir().unwrap(),
                     &RequestInputTransport::OwnedArena,
+                    Some(&offered),
                 )
             })
             .unwrap()
