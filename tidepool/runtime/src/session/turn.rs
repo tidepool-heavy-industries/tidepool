@@ -6025,6 +6025,41 @@ mod tests {
         assert!(!fixture.root.path().join("CheckedHomeValue.hs").exists());
     }
 
+    fn assert_first_preparation_preserves_publication(
+        before: crate::session::PublicVisibilitySnapshot,
+        after: crate::session::PublicVisibilitySnapshot,
+    ) {
+        // A first-cell preparation initializes the resident machine. All
+        // public binding, declaration and source authority remains unchanged.
+        assert!(
+            before.machine_incarnation.is_none(),
+            "fixture starts before machine allocation"
+        );
+        assert!(
+            after.machine_incarnation.is_some(),
+            "preparation initializes its actual machine owner"
+        );
+        assert_eq!(
+            (
+                after.scope,
+                after.epoch,
+                after.declaration_tip,
+                after.bindings,
+                after.source_instances,
+                after.source_selection
+            ),
+            (
+                before.scope,
+                before.epoch,
+                before.declaration_tip,
+                before.bindings,
+                before.source_instances,
+                before.source_selection
+            ),
+            "preparation cannot publish notebook state"
+        );
+    }
+
     #[test]
     fn held_world_agent_spec_names_fail_as_source_diagnostics_before_publication() {
         use crate::session::world_cell_test_support::{
@@ -6086,8 +6121,8 @@ mod tests {
                 let (checked, _) = result.unwrap();
                 assert_eq!(
                     checked.items.len(),
-                    2,
-                    "declaration and display are checked together"
+                    3,
+                    "import, declaration and display are checked together"
                 );
             } else {
                 let failure = result
@@ -6108,27 +6143,11 @@ mod tests {
                                 .is_some_and(|span| span.file == "<cell>" && span.start_line == 1)),
                     "{diagnostics:?}"
                 );
-                let after = state.public_visibility_snapshot_in(source.scope()).unwrap();
-                assert_eq!(
-                    (
-                        after.scope,
-                        after.epoch,
-                        after.declaration_tip,
-                        after.bindings,
-                        after.source_instances,
-                        after.source_selection
-                    ),
-                    (
-                        before.scope,
-                        before.epoch,
-                        before.declaration_tip,
-                        before.bindings,
-                        before.source_instances,
-                        before.source_selection
-                    ),
-                    "rejected preparation cannot publish notebook state"
-                );
             }
+            assert_first_preparation_preserves_publication(
+                before,
+                state.public_visibility_snapshot_in(source.scope()).unwrap(),
+            );
         }
     }
 
@@ -6207,27 +6226,9 @@ mod tests {
                     "{diagnostics:?}"
                 );
             }
-            // Preparation may initialize a machine. Its public bindings,
-            // declarations and source selections still cannot advance.
-            let after = state.public_visibility_snapshot_in(source.scope()).unwrap();
-            assert_eq!(
-                (
-                    after.scope,
-                    after.epoch,
-                    after.declaration_tip,
-                    after.bindings,
-                    after.source_instances,
-                    after.source_selection
-                ),
-                (
-                    before.scope,
-                    before.epoch,
-                    before.declaration_tip,
-                    before.bindings,
-                    before.source_instances,
-                    before.source_selection
-                ),
-                "preparation cannot publish request bindings or declarations"
+            assert_first_preparation_preserves_publication(
+                before,
+                state.public_visibility_snapshot_in(source.scope()).unwrap(),
             );
         }
     }
