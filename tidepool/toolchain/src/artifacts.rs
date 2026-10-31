@@ -7656,6 +7656,11 @@ mod module_product_tests {
                     );
                 }
             }
+            if mixed {
+                crate::artifact_inventory::CompilerSourceSupport::assert_completed_support_recovery(
+                    program.items().last().unwrap().compiler_context(),
+                );
+            }
             if declaration_only {
                 let item = &program.items()[0];
                 assert!(item.native().is_none());

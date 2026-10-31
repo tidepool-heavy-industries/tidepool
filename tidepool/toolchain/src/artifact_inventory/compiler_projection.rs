@@ -1875,11 +1875,9 @@ impl SupportDraft {
         result
     }
 
-    /// Merge completion custody into the draft. Completion-set bookkeeping and
-    /// pairing against the final acquired entries happen once in [`close`].
-    /// Only new physical completion owners merge custody here; repeated
-    /// enrichment never re-folds held owners. Equal recorded facts alone do
-    /// not establish an already-held acquisition.
+    /// Validate completion-set collisions before retaining new physical owners.
+    /// Repeated enrichment never re-folds held owners; equal recorded facts
+    /// alone do not establish an already-held acquisition.
     fn append_acquired_closures(
         &mut self,
         incoming: &AcquiredNativeClosures,
@@ -7792,6 +7790,100 @@ impl CompilerInputProjection {
 
 #[cfg(test)]
 impl CompilerSourceSupport {
+    pub(crate) fn assert_completed_support_recovery(
+        context: &crate::declaration_context::ExactDeclarationContext,
+    ) {
+        use crate::declaration_context::{RecoveredArtifactAcquisition, RecoveryPayloadReference};
+        use crate::exact_context::{hydrate_context, Materializer};
+        use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
+        let source = context.compiler_source_support();
+        assert!(!source.acquired_native_closures().is_empty());
+        let owners = source.projection.snapshot_roles().keys().cloned().collect();
+        let appended = source
+            .checked_program_extension(source)
+            .unwrap()
+            .apply()
+            .unwrap()
+            .support;
+        let narrowed = appended.source_support(&owners).unwrap();
+        let context = context
+            .clone()
+            .extend_issued_compiler_support(&narrowed)
+            .unwrap();
+        let snapshot = context.snapshot();
+        let store = MemoryBlockstore::new();
+        let mut materializer = Materializer::new(&store);
+        let published = materializer.materialize_context(None, &snapshot).unwrap();
+        for (cid, bytes) in materializer.finish().unwrap().into_blocks() {
+            store.put_keyed(&cid, &bytes).unwrap();
+        }
+        let restored = hydrate_context(&store, published.root()).unwrap();
+        let graph = restored.snapshot().graph_selection().unwrap();
+        let mut artifacts = graph
+            .bindings
+            .iter()
+            .map(|binding| binding.artifact)
+            .collect::<BTreeSet<_>>();
+        artifacts.extend(snapshot.native_package_artifacts_introduced(None));
+        let root = tempfile::tempdir().unwrap();
+        let references = context
+            .materialize_recovery_artifacts(root.path(), &artifacts)
+            .unwrap();
+        assert!(
+            !references.is_empty(),
+            "actual HOME completion custody reaches physical materialization"
+        );
+        let descriptors = references
+            .iter()
+            .map(|reference| match reference {
+                RecoveryPayloadReference::Original(reference) => {
+                    ArtifactDescriptor::from_recovery_product(reference)
+                }
+                RecoveryPayloadReference::Canonical(reference) => {
+                    ArtifactDescriptor::from_recovery_module_interface(reference)
+                }
+                RecoveryPayloadReference::Join(reference) => {
+                    ArtifactDescriptor::from_recovery_join(reference)
+                }
+                RecoveryPayloadReference::Value(reference) => {
+                    ArtifactDescriptor::from_recovery_value_interface(reference)
+                }
+                RecoveryPayloadReference::PackageCode(reference) => {
+                    ArtifactDescriptor::from_recovery_package_code(reference)
+                }
+            })
+            .collect::<Vec<_>>();
+        let dependencies = restored.snapshot().binding_dependencies().unwrap();
+        let recovered = RecoveredArtifactAcquisition::new(root.path())
+            .capture_payloads_bound(&references, &descriptors, &graph.bindings, &dependencies)
+            .unwrap()
+            .context_for_expected_snapshot(published.root(), &restored)
+            .unwrap();
+        assert_eq!(
+            recovered.artifact_view().capture_graph_selection(),
+            context.artifact_view().capture_graph_selection()
+        );
+        assert_eq!(
+            recovered.compiler_source_support().native_closure_records(),
+            context.compiler_source_support().native_closure_records()
+        );
+        let missing = RecoveredArtifactAcquisition::new(root.path()).capture_payloads_bound(
+            &references[1..],
+            &descriptors[1..],
+            &graph.bindings,
+            &dependencies,
+        );
+        assert!(
+            match missing {
+                Err(_) => true,
+                Ok(acquired) => acquired
+                    .context_for_expected_snapshot(published.root(), &restored)
+                    .is_err(),
+            },
+            "snapshot facts cannot fill a missing acquired payload"
+        );
+    }
+
     // Reference the former closed-intermediate sequence. The same solver
     // and qualifier stay authoritative; this oracle isolates whether moving
     // their assembly boundary changes final facts or refusal behavior.
@@ -8060,12 +8152,7 @@ mod tests {
     fn assert_acquired_support_transfer_history(
         owners: &[Arc<crate::linked_native::AcquiredNativeClosure>],
     ) {
-        use crate::declaration_context::{
-            ExactDeclarationContext, RecoveredArtifactAcquisition, RecoveryPayloadReference,
-        };
-        use crate::exact_context::{hydrate_context, Materializer};
         use crate::host_work::{HostWorkCounter, HostWorkObservation};
-        use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
 
         let mut support = CompilerSourceSupport::empty();
         for owner in owners {
@@ -8182,82 +8269,6 @@ mod tests {
         assert!(!narrowed.artifacts.artifact_ids().contains(&sibling_id));
         drop(broad);
         assert!(sibling_owner.upgrade().is_none());
-
-        let context = ExactDeclarationContext::empty()
-            .extend_issued_compiler_support(&narrowed)
-            .unwrap();
-        let snapshot = context.snapshot();
-        let store = MemoryBlockstore::new();
-        let mut materializer = Materializer::new(&store);
-        let published = materializer.materialize_context(None, &snapshot).unwrap();
-        for (cid, bytes) in materializer.finish().unwrap().into_blocks() {
-            store.put_keyed(&cid, &bytes).unwrap();
-        }
-        let restored = hydrate_context(&store, published.root()).unwrap();
-        let graph = restored.snapshot().graph_selection().unwrap();
-        let mut artifacts = graph
-            .bindings
-            .iter()
-            .map(|binding| binding.artifact)
-            .collect::<BTreeSet<_>>();
-        artifacts.extend(snapshot.native_package_artifacts_introduced(None));
-        let root = tempfile::tempdir().unwrap();
-        let references = context
-            .materialize_recovery_artifacts(root.path(), &artifacts)
-            .unwrap();
-        assert!(
-            !references.is_empty(),
-            "actual HOME completion custody reaches physical materialization"
-        );
-        let descriptors = references
-            .iter()
-            .map(|reference| match reference {
-                RecoveryPayloadReference::Original(reference) => {
-                    ArtifactDescriptor::from_recovery_product(reference)
-                }
-                RecoveryPayloadReference::Canonical(reference) => {
-                    ArtifactDescriptor::from_recovery_module_interface(reference)
-                }
-                RecoveryPayloadReference::Join(reference) => {
-                    ArtifactDescriptor::from_recovery_join(reference)
-                }
-                RecoveryPayloadReference::Value(reference) => {
-                    ArtifactDescriptor::from_recovery_value_interface(reference)
-                }
-                RecoveryPayloadReference::PackageCode(reference) => {
-                    ArtifactDescriptor::from_recovery_package_code(reference)
-                }
-            })
-            .collect::<Vec<_>>();
-        let dependencies = restored.snapshot().binding_dependencies().unwrap();
-        let recovered = RecoveredArtifactAcquisition::new(root.path())
-            .capture_payloads_bound(&references, &descriptors, &graph.bindings, &dependencies)
-            .unwrap()
-            .context_for_expected_snapshot(published.root(), &restored)
-            .unwrap();
-        assert_eq!(
-            recovered.artifact_view().capture_graph_selection(),
-            context.artifact_view().capture_graph_selection()
-        );
-        assert_eq!(
-            recovered.compiler_source_support().native_closure_records(),
-            context.compiler_source_support().native_closure_records()
-        );
-        let missing = RecoveredArtifactAcquisition::new(root.path()).capture_payloads_bound(
-            &references[1..],
-            &descriptors,
-            &graph.bindings,
-            &dependencies,
-        );
-        assert!(
-            match missing {
-                Err(_) => true,
-                Ok(acquired) => acquired
-                    .context_for_expected_snapshot(published.root(), &restored)
-                    .is_err(),
-            },
-            "snapshot facts cannot fill a missing acquired payload"
-        );
     }
 
     fn value_certificate(
