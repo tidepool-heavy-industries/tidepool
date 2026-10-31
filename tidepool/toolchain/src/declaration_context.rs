@@ -31260,13 +31260,17 @@ mod tests {
                     .native_offers()
                     .iter()
                     .all(|offer| offer.original() != id));
-                assert!(matches!(
-                    demand(&joined_request, expected),
-                    Err(CompileError::ArtifactInventory(error)) if matches!(error.failure,
-                        crate::artifact_inventory::ArtifactInventoryFailure::NativeGroupUnavailable {
-                            artifact, original_ordinal: 7,
-                        } if artifact == id)
-                ));
+                let refused = demand(&joined_request, expected);
+                assert!(
+                    matches!(
+                        &refused,
+                        Err(CompileError::ArtifactInventory(error)) if matches!(error.failure,
+                            crate::artifact_inventory::ArtifactInventoryFailure::NativeGroupUnavailable {
+                                artifact, original_ordinal: 7,
+                            } if artifact == id)
+                    ),
+                    "custody-only Right must refuse target demand: {refused:?}"
+                );
                 joined_request
                     .context()
                     .artifact_view()
@@ -31997,7 +32001,13 @@ mod tests {
             .prepare_compilation(&scratch.path().join("projected"), &producer)
             .unwrap();
         let projected_owner = &request.materialization;
-        assert!(projected_owner.rows.is_empty());
+        assert!(
+            projected_owner.rows.is_empty(),
+            "projected rows {:?}; original rows {:?}; written bytes {}",
+            projected_owner.rows,
+            original.materialization.rows,
+            projected_owner.payload_work.written_bytes
+        );
         assert_eq!(projected_owner.payload_work.written_bytes, 0);
         assert!(
             request.groups.is_empty(),
