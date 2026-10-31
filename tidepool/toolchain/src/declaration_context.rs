@@ -19179,6 +19179,18 @@ enum NativeGroupBaselineScope {
     SelectedBindings,
 }
 
+/// The owner supplying a row at the selected physical-group join.
+#[derive(Clone, Copy, Debug)]
+enum NativeGroupRowOrigin {
+    DemandBaseline,
+    TargetBaseline,
+    WorldStageBaseline,
+    WorldTargetBaseline,
+    InitialRequestBaseline,
+    MaterializationBaseline,
+    OfferedInput,
+}
+
 fn certify_artifact_view_groups(
     view: &ArtifactView,
     candidates: Option<&crate::certified_products::IssuedGroupCandidates>,
@@ -19241,30 +19253,56 @@ fn certify_artifact_view_groups(
     }
     let mut current = Vec::new();
     let mut current_positions = BTreeMap::new();
-    let mut inherit =
-        |key: NativeGroupKey, group: &PendingCertifiedGroup| -> Result<(), CompileError> {
-            crate::host_work::checkpoint()?;
-            if !metadata.selected_native_groups.contains(&key) {
-                return Err(failure("artifact view removed a previously selected group"));
-            }
-            if let Some(position) = current_positions.get(&key) {
-                let candidate: &PendingCertifiedGroup = &current[*position];
-                if !candidate.same_issuance(group) {
-                    return Err(failure(
-                        "scoped aliases have competing physical row issuers",
-                    ));
-                }
-            } else {
-                validation
-                    .inventory
-                    .reserve::<PendingCertifiedGroup>(1)
-                    .map_err(|error| compiler_evidence_failure(error.into()))?;
-                current_positions.insert(key, current.len());
-                current.push(group.clone());
-            }
-            Ok(())
+    let mut inherited_origins = BTreeMap::new();
+    let mut inherit = |binding: crate::artifact_inventory::NativeGroupBinding,
+                       origin: NativeGroupRowOrigin,
+                       group: &PendingCertifiedGroup|
+     -> Result<(), CompileError> {
+        let key = NativeGroupKey {
+            artifact: binding.binding.artifact(),
+            original_ordinal: binding.original_ordinal,
         };
+        crate::host_work::checkpoint()?;
+        if !metadata.selected_native_groups.contains(&key) {
+            return Err(failure("artifact view removed a previously selected group"));
+        }
+        if let Some(position) = current_positions.get(&key) {
+            let candidate: &PendingCertifiedGroup = &current[*position];
+            if !candidate.same_issuance(group) {
+                let (previous_binding, previous_origin) = &inherited_origins[&key];
+                let comparison = candidate.compare_issuance(group);
+                tracing::warn!(target: "tidepool_toolchain::artifacts",
+                        phase = "native_physical_issuer_conflict", ?key,
+                        ?previous_binding, ?previous_origin,
+                        incoming_binding = ?binding, incoming_origin = ?origin,
+                        same_origin = comparison.same_origin,
+                        same_owner = comparison.same_owner,
+                        same_group_allocation = comparison.same_group_allocation,
+                        same_pending_imports_allocation = comparison.same_pending_imports_allocation,
+                        groups_equal = comparison.groups_equal,
+                        pending_imports_equal = comparison.pending_imports_equal,
+                        "selected physical group has competing issued owners");
+                return Err(failure(
+                    "scoped aliases have competing physical row issuers",
+                ));
+            }
+        } else {
+            validation
+                .inventory
+                .reserve::<(
+                    PendingCertifiedGroup,
+                    crate::artifact_inventory::NativeGroupBinding,
+                    NativeGroupRowOrigin,
+                )>(1)
+                .map_err(|error| compiler_evidence_failure(error.into()))?;
+            current_positions.insert(key, current.len());
+            inherited_origins.insert(key, (binding, origin));
+            current.push(group.clone());
+        }
+        Ok(())
+    };
     let mut inherit_binding = |binding: crate::artifact_inventory::NativeGroupBinding,
+                               origin: NativeGroupRowOrigin,
                                group: &PendingCertifiedGroup|
      -> Result<(), CompileError> {
         if !selected.contains(&binding) {
@@ -19275,41 +19313,51 @@ fn certify_artifact_view_groups(
                 }
             }
         }
-        inherit(
-            NativeGroupKey {
-                artifact: binding.binding.artifact(),
-                original_ordinal: binding.original_ordinal,
-            },
-            group,
-        )
+        inherit(binding, origin, group)
     };
     match bound_baseline {
         Some(CertifiedNativeGroupBaseline::Demand(groups)) => {
             for (binding, group) in groups.bound_rows() {
-                inherit_binding(binding, group)?;
+                inherit_binding(binding, NativeGroupRowOrigin::DemandBaseline, group)?;
             }
         }
         Some(CertifiedNativeGroupBaseline::Target(groups)) => {
             for (binding, entry) in &groups.selected {
-                inherit_binding(*binding, &groups.groups[entry.physical_index])?;
+                inherit_binding(
+                    *binding,
+                    NativeGroupRowOrigin::TargetBaseline,
+                    &groups.groups[entry.physical_index],
+                )?;
             }
         }
         Some(CertifiedNativeGroupBaseline::WorldPrefix { stage, prior }) => {
             for (binding, group) in stage.bound_rows() {
-                inherit_binding(binding, group)?;
+                inherit_binding(binding, NativeGroupRowOrigin::WorldStageBaseline, group)?;
             }
             for (binding, entry) in &prior.selected {
-                inherit_binding(*binding, &prior.groups[entry.physical_index])?;
+                inherit_binding(
+                    *binding,
+                    NativeGroupRowOrigin::WorldTargetBaseline,
+                    &prior.groups[entry.physical_index],
+                )?;
             }
         }
         Some(CertifiedNativeGroupBaseline::InitialRequest(request)) => {
             for (binding, entry) in &request.groups.selected {
-                inherit_binding(*binding, &request.groups.groups[entry.physical_index])?;
+                inherit_binding(
+                    *binding,
+                    NativeGroupRowOrigin::InitialRequestBaseline,
+                    &request.groups.groups[entry.physical_index],
+                )?;
             }
         }
         Some(CertifiedNativeGroupBaseline::Rows(rows)) => {
             for (binding, row) in rows.iter() {
-                inherit_binding(*binding, row.product())?;
+                inherit_binding(
+                    *binding,
+                    NativeGroupRowOrigin::MaterializationBaseline,
+                    row.product(),
+                )?;
             }
         }
         _ => {}
@@ -19317,7 +19365,7 @@ fn certify_artifact_view_groups(
     if let Some(issued) = issued_rows {
         for binding in &selected_bindings {
             if let Some(row) = issued.get(binding) {
-                inherit_binding(*binding, row.product())?;
+                inherit_binding(*binding, NativeGroupRowOrigin::OfferedInput, row.product())?;
             }
         }
     }

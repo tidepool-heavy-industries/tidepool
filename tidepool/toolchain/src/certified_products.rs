@@ -2303,6 +2303,17 @@ impl CertifiedRetainedCoreProducts {
     }
 }
 
+/// Bounded observations of two existing issuers; these facts confer no authority.
+#[derive(Debug)]
+pub(crate) struct NativeGroupIssuanceComparison {
+    pub(crate) same_origin: bool,
+    pub(crate) same_owner: bool,
+    pub(crate) same_group_allocation: bool,
+    pub(crate) same_pending_imports_allocation: bool,
+    pub(crate) groups_equal: bool,
+    pub(crate) pending_imports_equal: bool,
+}
+
 impl PendingCertifiedGroup {
     fn same_authenticated_group(&self, original: &AuthenticatedOriginalGroup) -> bool {
         self.origin == original.origin
@@ -2315,6 +2326,17 @@ impl PendingCertifiedGroup {
             && self.owner == other.owner
             && Arc::ptr_eq(&self.group, &other.group)
             && Arc::ptr_eq(&self.imports, &other.imports)
+    }
+
+    pub(crate) fn compare_issuance(&self, other: &Self) -> NativeGroupIssuanceComparison {
+        NativeGroupIssuanceComparison {
+            same_origin: self.origin == other.origin,
+            same_owner: self.owner == other.owner,
+            same_group_allocation: Arc::ptr_eq(&self.group, &other.group),
+            same_pending_imports_allocation: Arc::ptr_eq(&self.imports, &other.imports),
+            groups_equal: self.group == other.group,
+            pending_imports_equal: self.imports == other.imports,
+        }
     }
 
     pub fn origin(&self) -> ProductOrigin {
