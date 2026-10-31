@@ -6137,6 +6137,7 @@ mod tests {
                     diagnostics
                         .iter()
                         .any(|diagnostic| diagnostic.message.contains("AgentSpec")
+                            && diagnostic.message.contains("Not in scope")
                             && diagnostic
                                 .span
                                 .as_ref()
