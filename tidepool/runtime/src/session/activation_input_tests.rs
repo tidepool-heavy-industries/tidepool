@@ -3744,6 +3744,7 @@ fn activation_ownerless_heap_text_mounts_and_reads_through_issued_interface() {
     let collections = engine.heap_stats().gc_count;
     engine.quiesce_and_collect_now().unwrap();
     assert_eq!(engine.heap_stats().gc_count, collections + 1);
+    resident.bootstrap_world(&fixture.recipe);
     original_value_probe(
         &mut resident,
         &fixture.recipe,
@@ -3826,6 +3827,7 @@ fn activation_ownerless_constructor_retains_nested_closure_after_callers_and_col
     let collections = engine.heap_stats().gc_count;
     engine.quiesce_and_collect_now().unwrap();
     assert_eq!(engine.heap_stats().gc_count, collections + 1);
+    resident.bootstrap_world(&recipe);
     original_value_probe(
         &mut resident,
         &recipe,
