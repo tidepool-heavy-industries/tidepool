@@ -1659,7 +1659,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                         CompilerInputProjection::from_issued_entries(&entries).unwrap();
                     let mut phase_validation =
                         crate::recovery_artifacts::PackageInterfaceValidation::default();
-                    let mut physical_selection = crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
+                    let physical_selection = crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                         &physical_projection, &physical.metadata_snapshot(),
                         &phase_validation.inventory,
                     ).unwrap();

@@ -735,11 +735,8 @@ fn raw_original_rebinding_refuses_each_exact_unearned_group() {
             .certify_original_closure(&selected)
             .unwrap();
         assert_eq!(
-            transferred
-                .artifacts()
-                .capture_graph_selection()
-                .native_groups,
-            admitted.capture_graph_selection().native_groups
+            transferred.artifacts().selected_native_binding_rows().1,
+            admitted.selected_native_binding_rows().1
         );
 
         assert_eq!(selected.products().len(), 1);
@@ -915,11 +912,8 @@ fn selected_planned_original_survives_multiversion_custody_at_consumer_boundary(
             .certify_original_closure(&originals)
             .unwrap();
         assert_eq!(
-            transferred
-                .artifacts()
-                .capture_graph_selection()
-                .native_groups,
-            admitted.capture_graph_selection().native_groups
+            transferred.artifacts().selected_native_binding_rows().1,
+            admitted.selected_native_binding_rows().1
         );
 
         assert_eq!(originals.products().len(), 1);
@@ -1123,11 +1117,8 @@ fn selected_planned_original_matches_generated_issue_and_retention_history() {
                 .certify_original_closure(&selected)
                 .unwrap();
             assert_eq!(
-                transferred
-                    .artifacts()
-                    .capture_graph_selection()
-                    .native_groups,
-                admitted.capture_graph_selection().native_groups
+                transferred.artifacts().selected_native_binding_rows().1,
+            admitted.selected_native_binding_rows().1
             );
 
             prop_assert_eq!(selected.products().len(), 1);

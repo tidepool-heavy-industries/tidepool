@@ -27,7 +27,6 @@ pub use native_occurrence_conflict::{
 };
 mod native_availability;
 #[cfg(test)]
-pub(crate) use compiler_projection::RecordedCompilerRole;
 pub(crate) use compiler_projection::{
     AcquiredNativeClosures, CarriedCompilerSelection, CompilerPrimaryInput, CompilerSourceSupport,
     DemandCompilerProjection, InputNativeDecision, RecordedInputNativeDecisions,
@@ -14010,7 +14009,7 @@ mod tests {
                 NativeOriginalRequirement::for_projection(&projection, &physical, &[]).unwrap();
             assert_eq!(requirements.len(), 1);
             let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-            let selection =
+            let mut selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &projection,
                     &physical.metadata_snapshot(),

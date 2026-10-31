@@ -33981,7 +33981,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 lexical: crate::exact_context::ExactLexicalSnapshot::default(),
             },
         ));
-        let request = context
+        let mut request = context
             .prepare_compilation(
                 &directory.path().join("canonical-request"),
                 SOURCE_TEST_PRODUCER,
@@ -35234,7 +35234,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .artifact_view()
             .entries_for_owners(std::iter::once(identity("fixture", "InstanceRelay")))
             .unwrap();
-        let request = context
+        let mut request = context
             .prepare_compilation(&directory.path().join("request-28"), PROGRAM_TEST_PRODUCER)
             .unwrap();
         request.program.program_support = Some(ProgramSourceSupport {
