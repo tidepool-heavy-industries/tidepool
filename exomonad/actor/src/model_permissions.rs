@@ -18,8 +18,11 @@ pub enum ModelPermissionError {
     EffortFamilyMismatch,
     #[error("requested model or effort exceeds parent authority")]
     ExceedsParent,
-    #[error("declared model effects differ from model permissions")]
-    EffectMismatch,
+    #[error("declared model effects differ from model permissions: missing permissions for {missing_permissions_for:?}; permissions without declared effects for {undeclared_permissions_for:?}")]
+    EffectMismatch {
+        missing_permissions_for: Vec<ActorEffectKey>,
+        undeclared_permissions_for: Vec<ActorEffectKey>,
+    },
     #[error("declared effects contain duplicates")]
     DuplicateEffects,
     #[error("catalog model key resolves to conflicting admitted provider identities")]
@@ -266,8 +269,20 @@ impl ModelPermissions {
             .filter(|e| e.model_permission().is_some())
             .collect();
         let projected = self.effect_keys();
-        if declared.len() != projected.len() || declared.iter().any(|e| !projected.contains(e)) {
-            return Err(ModelPermissionError::EffectMismatch);
+        let missing_permissions_for = declared
+            .iter()
+            .copied()
+            .filter(|effect| !projected.contains(effect))
+            .collect::<Vec<_>>();
+        let undeclared_permissions_for = projected
+            .into_iter()
+            .filter(|effect| !declared.contains(effect))
+            .collect::<Vec<_>>();
+        if !missing_permissions_for.is_empty() || !undeclared_permissions_for.is_empty() {
+            return Err(ModelPermissionError::EffectMismatch {
+                missing_permissions_for,
+                undeclared_permissions_for,
+            });
         }
         Ok(())
     }
@@ -418,6 +433,26 @@ mod tests {
                 .collect(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn effect_mismatch_identifies_missing_and_undeclared_permissions() {
+        let policy = permissions(&[(1, 0, 0)]);
+        let matching = policy.effect_keys();
+        assert_eq!(policy.validate_declared_effects(&matching), Ok(()));
+
+        let requested = permissions(&[(2, 0, 0)]).effect_keys();
+        assert_eq!(
+            policy.validate_declared_effects(&requested),
+            Err(ModelPermissionError::EffectMismatch {
+                missing_permissions_for: requested,
+                undeclared_permissions_for: matching.clone(),
+            })
+        );
+        assert_eq!(
+            policy.validate_declared_effects(&[matching[0], matching[0]]),
+            Err(ModelPermissionError::DuplicateEffects)
+        );
     }
 
     proptest! {
