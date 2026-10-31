@@ -21988,7 +21988,7 @@ pub(crate) mod request_tests {
                 .expect("the same operand crosses parser END into native preparation");
             assert!(prepared.items.iter().any(|item| item.ready.item.world_selected_runtime_inputs()
                 .inputs().iter().any(|input| matches!(input.origin(),
-                    tidepool_toolchain::compiler_world::WorldCellRuntimeInputOrigin::CellOperand)
+                    tidepool_toolchain::compiler_world::WorldCellInputOrigin::CellOperand)
                     && input.checked_row().is_some_and(|row| row.certified_interface().requirements()
                         .iter().any(|owner| owner.module == "Tidepool.Aeson.Value")))),
                 "native preparation selects the actual operand with its issued nominal JSON TYPE requirement");
