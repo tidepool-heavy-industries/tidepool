@@ -10761,11 +10761,6 @@ mod tests {
 
     #[test]
     fn program_fragment_keeps_selected_acquisitions_across_equal_witness_allocations() {
-        let offer_operation = std::sync::Arc::new(
-            tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-        );
-        let mut offer_validation =
-            crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
         use crate::declaration_context::NativeTransportMode;
 
         for distinct_witness in [false, true] {
@@ -10827,6 +10822,10 @@ mod tests {
                 ),
             ]
             .map(|(entries, marker, groups)| {
+                // These supports are independently issued. Sharing row assembly
+                // here would reuse one operation across different physical owners.
+                let mut offer_validation =
+                    crate::recovery_artifacts::PackageInterfaceValidation::default();
                 let inventory = ArtifactInventory::default();
                 let base = inventory
                     .admit_shared_with_demand(
