@@ -65,6 +65,7 @@ pub fn green() -> Effect {
         default_row_args: &[],
         extra_imports: &["import Tidepool.Async"],
         type_defs: vec![TypeDef {
+            structural_display: false,
             name: "AsyncStatus",
             wire_rust: None,
             haskell_module: None,

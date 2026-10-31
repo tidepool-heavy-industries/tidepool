@@ -24,6 +24,7 @@ pub fn agent_inspection() -> Effect {
         extra_imports: &[],
         type_defs: vec![
             TypeDef {
+                structural_display: false,
                 name: "ObservationShareResult", wire_rust: None, haskell_module: None,
                 shape: TypeShape::Sum { variants: ["ObservationShared", "ObservationRecipientUnavailable", "ObservationScopeUnavailable", "ObservationUnauthorized"]
                     .into_iter().map(|name| variant(name, vec![])).collect() },
@@ -31,12 +32,14 @@ pub fn agent_inspection() -> Effect {
                 doc: &["Observation sharing never grants mutation or lifecycle control."],
             },
             TypeDef {
+                structural_display: false,
                 name: "ProviderFailureKind", wire_rust: None, haskell_module: None,
                 shape: TypeShape::Sum { variants: vec![variant("RequestRejected", vec![]),
                     variant("TransportFailed", vec![]), variant("OtherProviderFailure", vec![HsType::Text])] },
                 json: JsonInstance::None, derives: NO_WIRE, domain: None, doc: &[],
             },
             TypeDef {
+                structural_display: false,
                 name: "ProviderHealth", wire_rust: None, haskell_module: None,
                 shape: TypeShape::Sum { variants: vec![
                     variant("ProviderUnknown", vec![]), variant("ProviderActive", vec![]),
@@ -45,6 +48,7 @@ pub fn agent_inspection() -> Effect {
                 ] }, json: JsonInstance::None, derives: NO_WIRE, domain: None, doc: &[],
             },
             TypeDef {
+                structural_display: false,
                 name: "AgentDisposition", wire_rust: None, haskell_module: None,
                 shape: TypeShape::Sum { variants: vec![
                     variant("Working", vec![]), variant("NeedsAttention", vec![]),
@@ -53,6 +57,7 @@ pub fn agent_inspection() -> Effect {
                 doc: &["Derived request/provider posture; only IdleRetained is a retirement candidate."],
             },
             TypeDef {
+                structural_display: false,
                 name: "CacheBoundaryReason",
                 wire_rust: None,
                 haskell_module: None,
@@ -70,6 +75,7 @@ pub fn agent_inspection() -> Effect {
                 doc: &["Why Tidepool expected this provider context boundary."],
             },
             TypeDef {
+                structural_display: false,
                 name: "AgentRosterState",
                 wire_rust: None,
                 haskell_module: None,
@@ -88,6 +94,7 @@ pub fn agent_inspection() -> Effect {
                 doc: &[],
             },
             TypeDef {
+                structural_display: false,
                 name: "AgentWorkbenchTransfer",
                 wire_rust: None,
                 haskell_module: None,
@@ -103,6 +110,7 @@ pub fn agent_inspection() -> Effect {
                 doc: &["An accepted terminal control transfer from the resident workbench."],
             },
             TypeDef {
+                structural_display: false,
                 name: "AgentWorkbenchPosture",
                 wire_rust: None,
                 haskell_module: None,
@@ -129,6 +137,7 @@ pub fn agent_inspection() -> Effect {
                 ],
             },
             TypeDef {
+                structural_display: false,
                 name: "AgentRosterEntry",
                 wire_rust: None,
                 haskell_module: None,
@@ -193,6 +202,7 @@ pub fn agent_inspection() -> Effect {
                 doc: &["One authorized actor visible to the executing supervisor."],
             },
             TypeDef {
+                structural_display: false,
                 name: "AgentForgetOutcome",
                 wire_rust: None,
                 haskell_module: None,

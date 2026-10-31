@@ -19,6 +19,7 @@ const DERIVES: WireDerives = WireDerives(&[
 
 fn sum(name: &'static str, wire: &'static str, variants: Vec<SumVariant>) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust: Some(wire),
         haskell_module: Some("Tidepool.Effects.Core"),

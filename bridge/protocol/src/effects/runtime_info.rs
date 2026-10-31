@@ -118,6 +118,7 @@ fn field(hs_name: &'static str, rust_name: &'static str, ty: HsType) -> RecordFi
 }
 fn record(name: &'static str, fields: Vec<RecordField>, doc: &'static [&'static str]) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust: Some(name),
         haskell_module: None,
@@ -134,6 +135,7 @@ fn sum(
     doc: &'static [&'static str],
 ) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust: Some(name),
         haskell_module: None,

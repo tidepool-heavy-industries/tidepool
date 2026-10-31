@@ -51,6 +51,7 @@ fn identity(
     from_wire: Option<AdapterKind>,
 ) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust: Some(wire_rust),
         haskell_module: None,
@@ -124,6 +125,7 @@ pub fn worktree() -> Effect {
 fn type_defs() -> Vec<TypeDef> {
     vec![
         TypeDef {
+            structural_display: false,
             name: "WorkspaceHandle",
             wire_rust: Some("WtWorkspaceHandle"),
             haskell_module: None,
@@ -201,6 +203,7 @@ fn type_defs() -> Vec<TypeDef> {
             }),
         ),
         TypeDef {
+            structural_display: false,
             name: "WorktreeSource",
             wire_rust: Some("WtWorktreeSource"),
             haskell_module: None,
@@ -236,6 +239,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["Haskell `WorktreeSource`."],
         },
         TypeDef {
+            structural_display: false,
             name: "DirtyPolicy",
             wire_rust: Some("WtDirtyPolicy"),
             haskell_module: None,
@@ -269,6 +273,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "WorktreeSpec",
             wire_rust: Some("WtWorktreeSpec"),
             haskell_module: None,
@@ -306,6 +311,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["Haskell `WorktreeSpec` — built in Haskell, consumed in Rust."],
         },
         TypeDef {
+            structural_display: false,
             name: "InProgressKind",
             wire_rust: Some("WtInProgressKind"),
             haskell_module: None,
@@ -359,6 +365,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "DirtySummary",
             wire_rust: Some("WtDirtySummary"),
             haskell_module: None,
@@ -418,6 +425,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "HeadState",
             wire_rust: Some("WtHeadState"),
             haskell_module: None,
@@ -465,6 +473,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["The checked-out identity at submission-observation time."],
         },
         TypeDef {
+            structural_display: false,
             name: "WorkingState",
             wire_rust: Some("WtWorkingState"),
             haskell_module: None,
@@ -496,6 +505,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["Mutable repository state observed with a submitted HEAD."],
         },
         TypeDef {
+            structural_display: false,
             name: "SubmissionObservation",
             wire_rust: Some("WtSubmissionObservation"),
             haskell_module: None,
@@ -549,6 +559,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "GitFailureReceipt",
             wire_rust: Some("WtGitFailureReceipt"),
             haskell_module: None,
@@ -614,6 +625,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "WorktreeReceipt",
             wire_rust: Some("WtWorktreeReceipt"),
             haskell_module: None,
@@ -678,6 +690,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "WorktreeHandle",
             wire_rust: Some("WtWorktreeHandle"),
             haskell_module: None,
@@ -704,6 +717,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "WorktreeSummary",
             wire_rust: Some("WtWorktreeSummary"),
             haskell_module: None,
@@ -739,6 +753,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "MergeRequest",
             wire_rust: Some("WtMergeRequest"),
             haskell_module: None,
@@ -803,6 +818,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "MergeOutcome",
             wire_rust: Some("WtMergeOutcome"),
             haskell_module: None,

@@ -33,6 +33,7 @@ pub fn actor_local() -> Effect {
         default_row_args: &["Maybe"],
         extra_imports: &["import Tidepool.Actor"],
         type_defs: vec![TypeDef {
+            structural_display: false,
             name: "ActorInputOrigin",
             wire_rust: None,
             haskell_module: None,

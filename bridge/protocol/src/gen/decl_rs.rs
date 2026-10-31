@@ -22,7 +22,7 @@ pub fn module_index(effects: &[Effect]) -> GeneratedFile {
         &effects.iter().map(module_name).collect::<Vec<_>>(),
         true,
     );
-    let imports: std::collections::BTreeSet<_> = effects
+    let mut imports: std::collections::BTreeSet<_> = effects
         .iter()
         .flat_map(|effect| {
             effect
@@ -31,6 +31,16 @@ pub fn module_index(effects: &[Effect]) -> GeneratedFile {
                 .filter_map(|reference| reference.core_import())
         })
         .collect();
+    if effects
+        .iter()
+        .flat_map(|effect| &effect.type_defs)
+        .any(|definition| definition.structural_display)
+    {
+        imports.insert(
+            "import Tidepool.Inspection.Display (Display(displayTree), genericDisplayTree)"
+                .to_owned(),
+        );
+    }
     contents.push_str(&format!(
         "\npub(crate) const MODEL_FAMILY_VOCABULARY: &str = {};\n",
         rust_string_literal(&crate::actor_profiles::family_vocabulary())
@@ -152,7 +162,7 @@ pub fn module_index(effects: &[Effect]) -> GeneratedFile {
         }
         contents.push_str("];\n");
     }
-    contents.push_str("\npub(crate) fn operation_documentation(type_name: &str) -> Option<Vec<crate::EffectOperationDocumentation>> {\n    Some(match type_name {\n");
+    contents.push_str("\npub(crate) fn operation_documentation(\n    type_name: &str,\n) -> Option<Vec<crate::EffectOperationDocumentation>> {\n    Some(match type_name {\n");
     for effect in effects {
         contents.push_str(&format!(
             "        {} => vec![\n",

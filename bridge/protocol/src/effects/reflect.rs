@@ -52,6 +52,7 @@ pub fn reflect() -> Effect {
         extra_imports: &[],
         type_defs: vec![
             TypeDef {
+                structural_display: false,
                 name: "ResultReference",
                 wire_rust: Some("RfResultReference"),
                 haskell_module: None,
@@ -79,6 +80,7 @@ pub fn reflect() -> Effect {
                 ],
             },
             TypeDef {
+                structural_display: false,
                 name: "ResultInspectionError",
                 wire_rust: Some("RfResultError"),
                 haskell_module: None,
@@ -114,6 +116,7 @@ pub fn reflect() -> Effect {
                 ],
             },
             TypeDef {
+                structural_display: false,
                 name: "ConversationRole",
                 wire_rust: Some("RfRole"),
                 haskell_module: None,
@@ -133,6 +136,7 @@ pub fn reflect() -> Effect {
                 doc: &["Who authored a message, as the provider recorded it."],
             },
             TypeDef {
+                structural_display: false,
                 name: "TurnItem",
                 wire_rust: Some("RfTurnItem"),
                 haskell_module: None,
@@ -173,6 +177,7 @@ pub fn reflect() -> Effect {
                 ],
             },
             TypeDef {
+                structural_display: false,
                 name: "ConversationTurnState",
                 wire_rust: Some("RfTurnState"),
                 haskell_module: None,
@@ -210,6 +215,7 @@ pub fn reflect() -> Effect {
                 ],
             },
             TypeDef {
+                structural_display: false,
                 name: "TurnObservation",
                 wire_rust: Some("RfTurnObservation"),
                 haskell_module: None,
@@ -257,6 +263,7 @@ pub fn reflect() -> Effect {
                 ],
             },
             TypeDef {
+                structural_display: false,
                 name: "ConversationTurn",
                 wire_rust: Some("RfConversationTurn"),
                 haskell_module: None,
@@ -292,6 +299,7 @@ pub fn reflect() -> Effect {
                 ],
             },
             TypeDef {
+                structural_display: false,
                 name: "ReflectError",
                 wire_rust: Some("RfError"),
                 haskell_module: None,

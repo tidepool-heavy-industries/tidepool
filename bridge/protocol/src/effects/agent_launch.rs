@@ -158,6 +158,7 @@ fn sum_type(
     variants: Vec<(&'static str, Vec<HsType>)>,
 ) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust,
         haskell_module: None,
@@ -396,6 +397,7 @@ fn context_types() -> Vec<TypeDef> {
             ("ArgonReasoning", vec![HsType::Named("ArgonEffort")]),
         ]),
         TypeDef {
+            structural_display: false,
             name: "WorkerLifetime",
             wire_rust: None,
             haskell_module: None,
@@ -422,6 +424,7 @@ fn context_types() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "CheckpointRefusal",
             wire_rust: None,
             haskell_module: None,

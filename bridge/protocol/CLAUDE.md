@@ -20,6 +20,11 @@ catalog-source preparation require the same check. Refresh is an explicit writer
 Commit the resulting mirrors with their schema change. Never edit generated
 snapshots by hand or weaken the frozen source comparison.
 
+Supporting data types may explicitly opt in to structural Haskell display. The
+owner generates Generic and Display together; the existing generic renderer
+retains lazy fields and expansion. Keep capability-bearing types opaque. Display
+metadata does not change JSON or Rust wire codecs.
+
 Validation includes schema checks, compiled Rust codecs, and the three real GHC
 consumer/codec tests in `bridge/mcp/tests/generated_surface_contracts.rs`.
 A refusal first establishes a valid compiled or decoded control.

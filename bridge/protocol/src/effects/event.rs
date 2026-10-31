@@ -120,6 +120,7 @@ fn identity(
     doc: &'static [&'static str],
 ) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust: Some(wire_rust),
         haskell_module: None,
@@ -228,6 +229,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         ),
         TypeDef {
+            structural_display: false,
             name: "SubscriptionId",
             wire_rust: Some("EvSubscriptionId"),
             haskell_module: None,
@@ -243,6 +245,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["Haskell `SubscriptionId` — one live caller-owned registration."],
         },
         TypeDef {
+            structural_display: false,
             name: "MailboxId",
             wire_rust: Some("EvMailboxId"),
             haskell_module: None,
@@ -258,6 +261,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["Haskell `MailboxId` — one live, issuer-bound mailbox capability."],
         },
         TypeDef {
+            structural_display: false,
             name: "EventWatch",
             wire_rust: Some("EvWatch"),
             haskell_module: None,
@@ -303,6 +307,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "HeadChangeKind",
             wire_rust: Some("EvHeadChangeKind"),
             haskell_module: None,
@@ -353,6 +358,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "HeadChangeReceipt",
             wire_rust: Some("EvHeadChangeReceipt"),
             haskell_module: None,
@@ -402,6 +408,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["Haskell `HeadChangeReceipt`."],
         },
         TypeDef {
+            structural_display: false,
             name: "CommitReceipt",
             wire_rust: Some("EvCommitReceipt"),
             haskell_module: None,
@@ -457,6 +464,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["Haskell `CommitReceipt`."],
         },
         TypeDef {
+            structural_display: false,
             name: "Tick",
             // The Rust struct name differs from the Haskell type name — the
             // hand-written block already spelled it `EvTickReceipt`, not
@@ -482,6 +490,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "RepositoryEvent",
             wire_rust: Some("EvRepositoryEvent"),
             haskell_module: None,

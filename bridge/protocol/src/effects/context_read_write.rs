@@ -257,6 +257,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         ),
         TypeDef {
+            structural_display: false,
             name: "RetainedExchangeReference",
             wire_rust: Some("RetainedExchangeReference"),
             haskell_module: Some("Tidepool.Effects.Core"),
@@ -389,6 +390,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         ),
         TypeDef {
+            structural_display: false,
             name: "ContextTransaction",
             wire_rust: Some("ContextTransaction"),
             haskell_module: Some("Tidepool.Effects.Core"),
@@ -455,6 +457,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         ),
         TypeDef {
+            structural_display: false,
             name: "InitialContextIdentity",
             wire_rust: Some("InitialContextIdentity"),
             haskell_module: Some("Tidepool.Effects.Core"),
@@ -488,6 +491,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "InitialContextPublicationReceipt",
             wire_rust: Some("InitialContextPublicationReceipt"),
             haskell_module: Some("Tidepool.Effects.Core"),
@@ -516,6 +520,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "InitialContextObservation",
             wire_rust: Some("InitialContextObservation"),
             haskell_module: Some("Tidepool.Effects.Core"),
@@ -570,6 +575,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         },
         TypeDef {
+            structural_display: false,
             name: "ContextReference",
             wire_rust: Some("ContextReference"),
             haskell_module: Some("Tidepool.Effects.Core"),
@@ -599,6 +605,7 @@ fn type_defs() -> Vec<TypeDef> {
             ],
         ),
         TypeDef {
+            structural_display: false,
             name: "ContextTextSelector",
             wire_rust: Some("ContextTextSelector"),
             haskell_module: Some("Tidepool.Effects.Core"),
@@ -639,6 +646,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["Selects one visible text field within native context evidence."],
         },
         TypeDef {
+            structural_display: false,
             name: "ContextVisibleText",
             wire_rust: Some("ContextVisibleText"),
             haskell_module: Some("Tidepool.Effects.Core"),
@@ -665,6 +673,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["A full visible native text field with its exact selector and editability."],
         },
         TypeDef {
+            structural_display: false,
             name: "ContextBlock",
             wire_rust: Some("ContextBlock"),
             haskell_module: Some("Tidepool.Effects.Core"),
@@ -721,6 +730,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["One editable text block or host-owned native evidence block."],
         },
         TypeDef {
+            structural_display: false,
             name: "ContextDocument",
             wire_rust: Some("ContextDocument"),
             haskell_module: Some("Tidepool.Effects.Core"),
@@ -781,6 +791,7 @@ fn sum(
     doc: &'static [&'static str],
 ) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust: Some(name),
         haskell_module: Some("Tidepool.Effects.Core"),
@@ -803,6 +814,7 @@ fn sum(
 
 fn record(name: &'static str, fields: Vec<RecordField>) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust: Some(name),
         haskell_module: Some("Tidepool.Effects.Core"),
@@ -816,6 +828,7 @@ fn record(name: &'static str, fields: Vec<RecordField>) -> TypeDef {
 
 fn variants(name: &'static str, variants: Vec<SumVariant>) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust: Some(name),
         haskell_module: Some("Tidepool.Effects.Core"),

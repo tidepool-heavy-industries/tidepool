@@ -134,7 +134,7 @@ raiseContextOrdered = raise . raise . id
 type family ConcurrentEffects (effects :: [Type -> Type]) :: Constraint where
   ConcurrentEffects '[] = ()
   ConcurrentEffects (ContextReadWrite ': effects) =
-    TypeError ('Text "ContextReadWrite cannot be used by a concurrent tool, model callback, or hook.")
+    TypeError ('Text "ContextReadWrite cannot be used by a concurrent tool, model callback, or hook. Use a narrow ordinary callback spec; Sync tools (including notebook and reload tools) cannot be model callbacks. In a synchronous notebook, apply raiseContextOrdered to the whole ordinary program.")
   ConcurrentEffects (Reload ': effects) =
-    TypeError ('Text "Reload cannot be used by a concurrent tool, model callback, or hook.")
+    TypeError ('Text "Reload cannot be used by a concurrent tool, model callback, or hook. Use a narrow ordinary callback spec; Sync tools (including notebook and reload tools) cannot be model callbacks. In a synchronous notebook, apply raiseContextOrdered to the whole ordinary program.")
   ConcurrentEffects (effect ': effects) = ConcurrentEffects effects

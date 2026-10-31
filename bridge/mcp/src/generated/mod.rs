@@ -80,6 +80,7 @@ pub(crate) const MODEL_FAMILY_VOCABULARY: &str = "data OpenAI\ndata Argon\ndata 
 
 pub(crate) const CORE_IMPORTS: &[&str] = &[
     "import Tidepool.Duration (Duration)",
+    "import Tidepool.Inspection.Display (Display(displayTree), genericDisplayTree)",
     "import Tidepool.Internal.ActorExit (ActorExit)",
     "import Tidepool.Internal.ActorRef (ActorRef)",
     "import Tidepool.Internal.RequestSite (RequestSite)",
@@ -1108,7 +1109,9 @@ pub(crate) const AUTHORED_HIDING_IMPORTS: &[&str] = &[
 /// Capability types reimported without constructors into Authored.
 pub(crate) const AUTHORED_ABSTRACT_TYPES: &[&str] = &["WorkspaceHandle"];
 
-pub(crate) fn operation_documentation(type_name: &str) -> Option<Vec<crate::EffectOperationDocumentation>> {
+pub(crate) fn operation_documentation(
+    type_name: &str,
+) -> Option<Vec<crate::EffectOperationDocumentation>> {
     Some(match type_name {
         "Console" => vec![
             crate::EffectOperationDocumentation { name: "Print".into(), signature: "Print :: Text -> Console ()".into(), contract: vec![], source: None, examples: vec![] },

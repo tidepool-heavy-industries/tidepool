@@ -20,6 +20,7 @@ fn named(name: &'static str) -> HsType {
 }
 fn sum(name: &'static str, variants: Vec<(&'static str, Vec<HsType>)>) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust: Some(name),
         haskell_module: Some("Tidepool.Effects.Core"),
@@ -41,6 +42,7 @@ fn sum(name: &'static str, variants: Vec<(&'static str, Vec<HsType>)>) -> TypeDe
 }
 fn record(name: &'static str, fields: Vec<(&'static str, &'static str, HsType)>) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust: Some(name),
         haskell_module: Some("Tidepool.Effects.Core"),

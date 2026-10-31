@@ -33,6 +33,7 @@ pub fn source() -> Effect {
         extra_imports: &[],
         type_defs: vec![
             TypeDef {
+                structural_display: false,
                 name: "SourceModule",
                 wire_rust: Some("SrModule"),
                 haskell_module: None,
@@ -51,6 +52,7 @@ pub fn source() -> Effect {
                 ],
             },
             TypeDef {
+                structural_display: false,
                 name: "SourceRevision",
                 wire_rust: Some("SrRevision"),
                 haskell_module: None,
@@ -78,6 +80,7 @@ pub fn source() -> Effect {
                 ],
             },
             TypeDef {
+                structural_display: false,
                 name: "SourceStatus",
                 wire_rust: Some("SrStatus"),
                 haskell_module: None,

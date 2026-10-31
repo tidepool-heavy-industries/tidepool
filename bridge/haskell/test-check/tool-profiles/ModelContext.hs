@@ -3,7 +3,7 @@ module ModelContext where
 import Control.Monad.Freer (Eff, send)
 import Data.Text (Text)
 import Tidepool.Agent.Contract
-import Tidepool.Effects.Core (ContextReadWrite (..), ModelCall, Model (CustomModel), Backend (OpenAIPlan))
+import Tidepool.Effects.Core (ContextReadWrite (..), Reload, ModelCall, Model (CustomModel), Backend (OpenAIPlan))
 import qualified Tidepool.Model as Model
 
 selectedModel :: Model.Model Model.OpenAI
@@ -15,3 +15,10 @@ spec = defaultSpec {afterTool = Just (\_ _ -> send (SetNextModelWith (CustomMode
 
 invalid :: Eff '[ContextReadWrite, ModelCall Model.OpenAI] (Model.ModelResult Text)
 invalid = Model.invokeModel (Model.textTurn selectedModel spec "instructions") "input"
+
+-- Reload has the same invocation-only boundary even when its hook is inert.
+reloadSpec :: AgentSpec NoTools '[Reload, ModelCall Model.OpenAI]
+reloadSpec = defaultSpec {afterTool = Just (\_ _ -> pure NoAnnotation)}
+
+invalidReload :: Eff '[Reload, ModelCall Model.OpenAI] (Model.ModelResult Text)
+invalidReload = Model.invokeModel (Model.textTurn selectedModel reloadSpec "instructions") "input"

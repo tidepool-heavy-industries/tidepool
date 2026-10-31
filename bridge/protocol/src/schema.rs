@@ -404,7 +404,7 @@ impl Effect {
 
     /// Every rendered `type_defs` entry, in emission order: every shape
     /// declaration in schema order, then every `ToJSON` instance in schema
-    /// order, then the derived error ADT.
+    /// order, then opt-in structural Display instances, then the derived error ADT.
     ///
     /// That order is not a preference — it is the order the hand-written
     /// projection already emits, and the focused protocol compatibility tests
@@ -414,6 +414,7 @@ impl Effect {
     pub fn type_def_texts(&self) -> Vec<String> {
         let mut out: Vec<String> = self.type_defs.iter().map(TypeDef::render_decl).collect();
         out.extend(self.type_defs.iter().filter_map(TypeDef::render_json));
+        out.extend(self.type_defs.iter().filter_map(TypeDef::render_display));
         if let Some(e) = &self.errors {
             out.push(e.render());
         }

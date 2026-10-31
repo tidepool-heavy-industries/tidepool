@@ -48,6 +48,9 @@ pub struct TypeDef {
     pub haskell_module: Option<&'static str>,
     /// What kind of declaration this is.
     pub shape: TypeShape,
+    /// Opt in to structural Haskell Display through the existing generic renderer.
+    /// Capability-bearing and otherwise opaque types stay opted out.
+    pub structural_display: bool,
     /// Which JSON instances to emit, if any.
     pub json: JsonInstance,
     /// The derive set on the Rust wire type.
@@ -102,7 +105,7 @@ impl TypeDef {
             && !matches!(self.shape, TypeShape::Sum { .. })
     }
 
-    /// The Haskell `data … deriving (Show, Eq)` declaration.
+    /// The Haskell data declaration, deriving Generic when JSON or structural display needs it.
     #[must_use]
     pub fn render_decl(&self) -> String {
         let name = self.name;
@@ -141,12 +144,23 @@ impl TypeDef {
                 format!("{name} {}", payload.hs().render_app_arg())
             }
         };
-        let derives = if matches!(self.json, JsonInstance::Generic) {
+        let derives = if self.structural_display || matches!(self.json, JsonInstance::Generic) {
             "Show, Eq, Generic"
         } else {
             "Show, Eq"
         };
         format!("data {name} = {body} deriving ({derives})")
+    }
+
+    /// Structural presentation belongs beside the generated data definition.
+    #[must_use]
+    pub fn render_display(&self) -> Option<String> {
+        self.structural_display.then(|| {
+            format!(
+                "instance Display {} where displayTree = genericDisplayTree",
+                self.name
+            )
+        })
     }
 
     /// The JSON instance declarations, or `None` for
@@ -968,6 +982,7 @@ mod tests {
     #[test]
     fn named_sum_fields_render_as_haskell_record_constructors() {
         let type_def = TypeDef {
+            structural_display: false,
             name: "Head",
             wire_rust: None,
             haskell_module: None,
@@ -1026,6 +1041,7 @@ mod tests {
             ],
         };
         let type_def = TypeDef {
+            structural_display: false,
             name: "Payload",
             wire_rust: None,
             haskell_module: None,
@@ -1045,6 +1061,7 @@ mod tests {
     #[test]
     fn empty_named_sum_constructor_is_rejected() {
         let type_def = TypeDef {
+            structural_display: false,
             name: "Empty",
             wire_rust: None,
             haskell_module: None,
@@ -1068,6 +1085,7 @@ mod tests {
     }
     fn json_type(shape: TypeShape, json: JsonInstance) -> TypeDef {
         TypeDef {
+            structural_display: false,
             name: "JsonContract",
             wire_rust: None,
             haskell_module: None,

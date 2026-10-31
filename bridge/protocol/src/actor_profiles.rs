@@ -670,6 +670,7 @@ pub fn tool_key_definition() -> TypeDef {
             }),
     );
     TypeDef {
+        structural_display: false,
         name: "ToolEffectKey",
         wire_rust: None,
         haskell_module: None,
@@ -683,6 +684,7 @@ pub fn tool_key_definition() -> TypeDef {
 
 fn actor_key_definition_for(effects: &[NominalEffect]) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name: "ActorEffectKey",
         wire_rust: None,
         haskell_module: None,
@@ -881,7 +883,7 @@ fn render(effects: &[NominalEffect]) -> Vec<GeneratedFile> {
     }
     rust.push_str("            _ => ActorEffectKey::deserialize(serde::de::value::StrDeserializer::<D::Error>::new(\n                &name,\n            ))\n            .map(Self::Actor),\n        }\n    }\n}\n");
     let mut bridge = crate::gen::header("//! ", "Nominal actor effect key bridge");
-    bridge.push_str("\n#[derive(Debug, Clone, Copy, PartialEq, Eq, tidepool_bridge_derive::FromHaskell, tidepool_bridge_derive::ToHaskell)]\npub enum ActorEffectKeyWire {\n");
+    bridge.push_str("\n#[derive(\n    Debug,\n    Clone,\n    Copy,\n    PartialEq,\n    Eq,\n    tidepool_bridge_derive::FromHaskell,\n    tidepool_bridge_derive::ToHaskell,\n)]\npub enum ActorEffectKeyWire {\n");
     let mut bridge_effects = actor.clone();
     bridge_effects.sort_by_key(|effect| effect.bridge_order);
     for effect in &bridge_effects {
@@ -917,7 +919,7 @@ fn render(effects: &[NominalEffect]) -> Vec<GeneratedFile> {
         ));
     }
     bridge.push_str("            _ => return Err(\"legacy actor effect has no nominal wire identity\"),\n        })\n    }\n}\n");
-    bridge.push_str("\n#[derive(Debug, Clone, Copy, PartialEq, Eq, tidepool_bridge_derive::FromHaskell, tidepool_bridge_derive::ToHaskell)]\npub enum ToolEffectKeyWire {\n    #[haskell(module = \"Tidepool.Effects.Core\")]\n    ActorEffect(ActorEffectKeyWire),\n");
+    bridge.push_str("\n#[derive(\n    Debug,\n    Clone,\n    Copy,\n    PartialEq,\n    Eq,\n    tidepool_bridge_derive::FromHaskell,\n    tidepool_bridge_derive::ToHaskell,\n)]\npub enum ToolEffectKeyWire {\n    #[haskell(module = \"Tidepool.Effects.Core\")]\n    ActorEffect(ActorEffectKeyWire),\n");
     for effect in &invocation {
         bridge.push_str(&format!(
             "    #[haskell(module = \"Tidepool.Effects.Core\")]\n    {},\n",
@@ -1015,7 +1017,7 @@ fn render(effects: &[NominalEffect]) -> Vec<GeneratedFile> {
     hs.push_str("id\n");
     hs.push_str("\ntype family ConcurrentEffects (effects :: [Type -> Type]) :: Constraint where\n  ConcurrentEffects '[] = ()\n");
     for effect in &invocation {
-        hs.push_str(&format!("  ConcurrentEffects ({} ': effects) =\n    TypeError ('Text \"{} cannot be used by a concurrent tool, model callback, or hook.\")\n", effect.identity.haskell_name, effect.identity.haskell_name));
+        hs.push_str(&format!("  ConcurrentEffects ({} ': effects) =\n    TypeError ('Text \"{} cannot be used by a concurrent tool, model callback, or hook. Use a narrow ordinary callback spec; Sync tools (including notebook and reload tools) cannot be model callbacks. In a synchronous notebook, apply raiseContextOrdered to the whole ordinary program.\")\n", effect.identity.haskell_name, effect.identity.haskell_name));
     }
     hs.push_str("  ConcurrentEffects (effect ': effects) = ConcurrentEffects effects\n");
     let mut row = "{-# LANGUAGE DataKinds #-}\n{-# LANGUAGE FlexibleInstances #-}\n{-# LANGUAGE GADTs #-}\n{-# LANGUAGE KindSignatures #-}\n{-# LANGUAGE MultiParamTypeClasses #-}\n{-# LANGUAGE RoleAnnotations #-}\n{-# LANGUAGE ScopedTypeVariables #-}\n{-# LANGUAGE TypeApplications #-}\n{-# LANGUAGE TypeOperators #-}\n{-# LANGUAGE UndecidableInstances #-}\n".to_owned();

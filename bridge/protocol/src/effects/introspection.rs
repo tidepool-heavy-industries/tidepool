@@ -486,6 +486,7 @@ fn documented_field(
 
 fn record(name: &'static str, fields: Vec<RecordField>, doc: &'static [&'static str]) -> TypeDef {
     TypeDef {
+        structural_display: true,
         name,
         wire_rust: None,
         haskell_module: None,
@@ -507,6 +508,7 @@ fn variant(ctor: &'static str, fields: Vec<HsType>) -> SumVariant {
 
 fn sum(name: &'static str, variants: Vec<SumVariant>, doc: &'static [&'static str]) -> TypeDef {
     TypeDef {
+        structural_display: true,
         name,
         wire_rust: None,
         haskell_module: None,
@@ -532,6 +534,62 @@ fn closed_sum(name: &'static str, constructors: &'static [&'static str]) -> Type
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structural_display_is_explicit_and_preserves_wire_and_json() {
+        let effects = crate::effects::all();
+        for effect in &effects {
+            for definition in &effect.type_defs {
+                assert_eq!(
+                    definition.structural_display,
+                    effect.name == "Introspection",
+                    "{}.{} display must be explicitly selected",
+                    effect.name,
+                    definition.name
+                );
+            }
+            let mut toggled = effect.clone();
+            for definition in &mut toggled.type_defs {
+                definition.structural_display = !definition.structural_display;
+            }
+            assert_eq!(
+                crate::gen::wire_rs::file(effect).contents,
+                crate::gen::wire_rs::file(&toggled).contents,
+                "display metadata must not change wire code for {}",
+                effect.name
+            );
+            assert_eq!(
+                effect
+                    .type_defs
+                    .iter()
+                    .map(TypeDef::render_json)
+                    .collect::<Vec<_>>(),
+                toggled
+                    .type_defs
+                    .iter()
+                    .map(TypeDef::render_json)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let effect = introspection();
+        assert!(effect.type_defs.iter().all(|definition| definition
+            .render_decl()
+            .ends_with("deriving (Show, Eq, Generic)")));
+        assert!(effect
+            .type_defs
+            .iter()
+            .all(|definition| definition.render_display().is_some()));
+        let with_display = crate::gen::decl_rs::module_index(&[effect.clone()]).contents;
+        let mut without_display = effect;
+        for definition in &mut without_display.type_defs {
+            definition.structural_display = false;
+        }
+        let without_display = crate::gen::decl_rs::module_index(&[without_display]).contents;
+        assert!(with_display.contains(
+            "import Tidepool.Inspection.Display (Display(displayTree), genericDisplayTree)"
+        ));
+        assert!(!without_display.contains("Tidepool.Inspection.Display"));
+    }
 
     #[test]
     fn structured_introspection_schema_is_actor_serviced_and_typed() {
@@ -577,19 +635,19 @@ mod tests {
 
         let declarations = effect.type_def_texts();
         for required in [
-            "data NameQuery = NameQuery { queryScope :: NameScope, queryNamespace :: NameNamespace, queryName :: Text } deriving (Show, Eq)",
-            "data TypeInfo = TypeInfo { typeIdentifier :: IdentifierRef, typeExpression :: TypeExpression, typeProvenance :: ScopeProvenance } deriving (Show, Eq)",
-            "data ConstructorInfo = ConstructorInfo { constructorRef :: IdentifierRef, constructorType :: TypeExpression, constructorArguments :: [TypeExpression], recordFields :: [FieldInfo] } deriving (Show, Eq)",
-            "data FieldInfo = FieldInfo { fieldName :: Text, fieldType :: TypeExpression } deriving (Show, Eq)",
-            "data FitAvailability = FitAvailable | FitPolymorphic | FitUnavailable | FitUnknown deriving (Show, Eq)",
-            "data Fit = Fit { fitAvailability :: FitAvailability, fitIdentifier :: IdentifierRef, fitProvenance :: ScopeProvenance } deriving (Show, Eq)",
-            "data ExpressionType = ExpressionType { expressionSource :: Text, expressionDisplay :: Text, expressionAvailability :: FitAvailability, expressionProvenance :: ScopeProvenance } deriving (Show, Eq)",
-            "data TypeMatchQuality = TypeMatchExact | TypeMatchUsable deriving (Show, Eq)",
-            "data TypeMatch = TypeMatch { typeMatchName :: Text, typeMatchModule :: Maybe Text, typeMatchSignature :: Text, typeMatchQuality :: TypeMatchQuality, typeMatchAvailability :: FitAvailability, typeMatchReferences :: [IdentifierRef], typeMatchReference :: IdentifierRef } deriving (Show, Eq)",
-            "data TypeMatches = TypeMatches { typeMatches :: [TypeMatch], typeMatchesObserved :: Int, typeMatchesLimit :: Int, typeMatchesProvenance :: ScopeProvenance } deriving (Show, Eq)",
-            "data DiagnosticSpan = DiagnosticSpan { spanFile :: Text, spanStartLine :: Int, spanStartCol :: Int, spanEndLine :: Int, spanEndCol :: Int } deriving (Show, Eq)",
-            "data DiagnosticSeverity = DiagnosticError | DiagnosticWarning deriving (Show, Eq)",
-            "data Diagnostic = Diagnostic { diagnosticSpan :: Maybe DiagnosticSpan, diagnosticSeverity :: DiagnosticSeverity, diagnosticMessage :: Text } deriving (Show, Eq)",
+            "data NameQuery = NameQuery { queryScope :: NameScope, queryNamespace :: NameNamespace, queryName :: Text } deriving (Show, Eq, Generic)",
+            "data TypeInfo = TypeInfo { typeIdentifier :: IdentifierRef, typeExpression :: TypeExpression, typeProvenance :: ScopeProvenance } deriving (Show, Eq, Generic)",
+            "data ConstructorInfo = ConstructorInfo { constructorRef :: IdentifierRef, constructorType :: TypeExpression, constructorArguments :: [TypeExpression], recordFields :: [FieldInfo] } deriving (Show, Eq, Generic)",
+            "data FieldInfo = FieldInfo { fieldName :: Text, fieldType :: TypeExpression } deriving (Show, Eq, Generic)",
+            "data FitAvailability = FitAvailable | FitPolymorphic | FitUnavailable | FitUnknown deriving (Show, Eq, Generic)",
+            "data Fit = Fit { fitAvailability :: FitAvailability, fitIdentifier :: IdentifierRef, fitProvenance :: ScopeProvenance } deriving (Show, Eq, Generic)",
+            "data ExpressionType = ExpressionType { expressionSource :: Text, expressionDisplay :: Text, expressionAvailability :: FitAvailability, expressionProvenance :: ScopeProvenance } deriving (Show, Eq, Generic)",
+            "data TypeMatchQuality = TypeMatchExact | TypeMatchUsable deriving (Show, Eq, Generic)",
+            "data TypeMatch = TypeMatch { typeMatchName :: Text, typeMatchModule :: Maybe Text, typeMatchSignature :: Text, typeMatchQuality :: TypeMatchQuality, typeMatchAvailability :: FitAvailability, typeMatchReferences :: [IdentifierRef], typeMatchReference :: IdentifierRef } deriving (Show, Eq, Generic)",
+            "data TypeMatches = TypeMatches { typeMatches :: [TypeMatch], typeMatchesObserved :: Int, typeMatchesLimit :: Int, typeMatchesProvenance :: ScopeProvenance } deriving (Show, Eq, Generic)",
+            "data DiagnosticSpan = DiagnosticSpan { spanFile :: Text, spanStartLine :: Int, spanStartCol :: Int, spanEndLine :: Int, spanEndCol :: Int } deriving (Show, Eq, Generic)",
+            "data DiagnosticSeverity = DiagnosticError | DiagnosticWarning deriving (Show, Eq, Generic)",
+            "data Diagnostic = Diagnostic { diagnosticSpan :: Maybe DiagnosticSpan, diagnosticSeverity :: DiagnosticSeverity, diagnosticMessage :: Text } deriving (Show, Eq, Generic)",
         ] {
             assert!(declarations.iter().any(|declaration| declaration == required));
         }

@@ -26,6 +26,7 @@ fn variant(ctor: &'static str, fields: Vec<HsType>) -> SumVariant {
 }
 fn sum(name: &'static str, variants: Vec<SumVariant>) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust: None,
         haskell_module: None,

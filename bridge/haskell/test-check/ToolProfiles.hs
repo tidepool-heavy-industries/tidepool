@@ -10,6 +10,7 @@ import Control.Monad.Freer (Eff, interpret, reinterpret, run, send)
 import Control.Monad.Freer.State (State, get, modify, runState)
 import Data.List (isInfixOf)
 import Data.Text (Text)
+import qualified Data.Text as Text
 import GHC.Generics (Generic)
 import QuantitiesContract (quantitiesTests)
 import System.Directory (createDirectoryIfMissing)
@@ -23,7 +24,8 @@ import Tidepool.Aeson.Value (Value (..), ToJSON (toJSON), object, (.=))
 import qualified Tidepool.Aeson.KeyMap as KM
 import Tidepool.Effects.Core (AgentTools (..), Commands, ContextReadWrite (..), Reload)
 import Tidepool.Internal.ActorProfiles (ActorEffects)
-import Tidepool.Inspection.Display (WorkbenchDisplay (..))
+import Tidepool.Inspection.Display (Display (displayTree, displayWith), WorkbenchDisplay (..))
+import Tidepool.Inspection.Tree
 import Tidepool.Test.Runner
 
 data Tools mode = Tools
@@ -331,6 +333,86 @@ endpointIndexTests =
   , testCase "unit calls and notifications retain distinct implementations" $ compileProfile "UnitEndpoints" Accepted
   ]
 
+introspectionDisplayData :: IO ()
+introspectionDisplayData = do
+  let identifier = Core.IdentifierRef "Example" "λ" Core.ValueIdentifier
+      provenance = Core.ScopeProvenance (Core.PublicModule "Example") 7 "revision-λ"
+      expression = Core.TypeExpression "Text -> Text" ["a"] ["Show a"]
+      constructor = Core.ConstructorInfo identifier expression [expression] [Core.FieldInfo "value" expression]
+      declaration = Core.DataDeclaration ["a"] [constructor]
+      info = Core.IdentifierInfo identifier declaration (Just identifier) provenance
+      query = Core.NameQuery (Core.PublicModule "Example") Core.AnyName "λ"
+      match = Core.TypeMatch "λ" (Just "Example") "Text -> Text" Core.TypeMatchExact Core.FitAvailable [identifier] identifier
+      diagnostic = Core.Diagnostic (Just (Core.DiagnosticSpan "example.hs" 1 2 3 4)) Core.DiagnosticError "missing λ"
+      values =
+        [ ("IdentifierInfo", displayTree (Right info :: Either Core.QueryError Core.IdentifierInfo))
+        , ("TypeInfo", displayTree (Right (Core.TypeInfo identifier expression provenance) :: Either Core.QueryError Core.TypeInfo))
+        , ("ScopeProvenance", displayTree (Right provenance :: Either Core.QueryError Core.ScopeProvenance))
+        , ("NameRefList", displayTree (Right (Core.NameRefList [identifier] 1 20 provenance) :: Either Core.QueryError Core.NameRefList))
+        , ("Fit", displayTree (Right (Core.Fit Core.FitAvailable identifier provenance) :: Either Core.QueryError Core.Fit))
+        , ("ExpressionType", displayTree (Right (Core.ExpressionType "f λ" "Text" Core.FitAvailable provenance) :: Either Core.QueryError Core.ExpressionType))
+        , ("TypeMatches", displayTree (Right (Core.TypeMatches [match] 1 20 provenance) :: Either Core.QueryError Core.TypeMatches))
+        ]
+  mapM_ (\(constructorName, tree) -> do
+    let (text, remainder, unavailable) = renderTree 32768 tree
+    require ("Right preserves " <> Text.unpack constructorName)
+      (Text.isPrefixOf "Right " text && Text.isInfixOf constructorName text && Text.isInfixOf "λ" text
+        && not (Text.isInfixOf "<opaque>" text) && not unavailable && noRemainder remainder)) values
+  mapM_ (\(constructorName, failure) -> do
+    let (text, truncated) = displayWith 32768 (Left failure :: Either Core.QueryError Core.IdentifierInfo)
+    require ("Left preserves " <> Text.unpack constructorName)
+      (Text.isPrefixOf "Left " text && Text.isInfixOf constructorName text
+        && Text.isInfixOf "λ" text && not (Text.isInfixOf "<opaque>" text) && not truncated))
+    [ ("UnknownIdentifier", Core.UnknownIdentifier query)
+    , ("AmbiguousIdentifier", Core.AmbiguousIdentifier query [identifier])
+    , ("UnknownModule", Core.UnknownModule "module-λ")
+    , ("UnsupportedDeclaration", Core.UnsupportedDeclaration "declaration-λ")
+    , ("CompilerUnavailable", Core.CompilerUnavailable "compiler-λ")
+    , ("ScopeChanged", Core.ScopeChanged provenance provenance)
+    , ("ExpressionRejected", Core.ExpressionRejected [diagnostic]) ]
+  case displayTree info of
+    Constructor "IdentifierInfo" fields -> do
+      require "generated display retains the schema's record selectors"
+        (map fst fields == ["inspectedIdentifier", "identifierDeclaration", "identifierParent", "identifierProvenance"])
+      case lookup "identifierDeclaration" fields of
+        Just (Constructor "DataDeclaration" [("1", _), ("2", _)]) -> pure ()
+        _ -> error "nested declaration did not select its structural Display dictionary"
+    _ -> error "IdentifierInfo did not select its structural Display dictionary"
+  where
+    noRemainder Nothing = True
+    noRemainder (Just _) = False
+
+introspectionDisplayExpansion :: IO ()
+introspectionDisplayExpansion = do
+  let identifier index = Core.IdentifierRef "Example" ("λ" <> Text.pack (show index)) Core.ValueIdentifier
+      provenance = Core.ScopeProvenance Core.CurrentScope 1 "revision"
+      value = Right (Core.NameRefList (map identifier [1 :: Int .. 20]) 20 20 provenance)
+        :: Either Core.QueryError Core.NameRefList
+      initial = newDisplayState 80 (displayTree value)
+  require "bounded introspection preview retains expansion" (not (null (displayStateKeys initial)))
+  pages <- collect 200 initial
+  require "expansion reaches populated nested Unicode fields"
+    (any (Text.isInfixOf "λ20") pages && all ((<= 80) . Text.length) pages
+      && all (not . Text.isInfixOf "<opaque>") pages)
+  let lazyValue = Core.NameRefList (map identifier [1 :: Int .. 9] ++ error "forced introspection list tail") 99 20
+        provenance
+      lazyState = newDisplayState 1024 (displayTree lazyValue)
+  require "collapsed generated record and list payloads remain lazy"
+    (Text.isInfixOf "NameRefList" (displayStateText lazyState) && not (null (displayStateKeys lazyState)))
+  let (tag, suffix, unavailable) = renderTree 6 (displayTree (Right (error "forced introspection outcome") :: Either Core.QueryError Core.IdentifierInfo))
+  require "an outcome prefix does not force its generated payload"
+    (tag == "Right " && not unavailable && case suffix of Just _ -> True; Nothing -> False)
+  where
+    collect remaining state
+      | remaining <= (0 :: Int) = error "introspection expansion did not terminate"
+      | otherwise = do
+          require "introspection page retains supported detail" (not (displayStateUnavailable state))
+          case displayStateKeys state of
+            [] -> pure [displayStateText state]
+            (key, _) : _ -> case expandDisplayState 80 key state of
+              Nothing -> error "introspection expansion key was lost"
+              Just detail -> (displayStateText state :) <$> collect (remaining - 1) detail
+
 tests :: TestTree
 tests = testGroup "tool profile contract" $
   [ testCase "built-in installers retain their actor row and response and watch displays" $ do
@@ -346,6 +428,8 @@ tests = testGroup "tool profile contract" $
   , testCase "nested bounded and installed handlers preserve semantic presentation" presentedCompositionContracts
   , testCase "ordinary compiled model program can be raised into sync context" $
       compileProfile "RaisedModelTurn" Accepted
+  , testCase "introspection display preserves populated data and typed outcomes" introspectionDisplayData
+  , testCase "introspection display expands bounded Unicode and leaves tails lazy" introspectionDisplayExpansion
   , testCase "sync context admits explicit effort changes" $
       compileProfile "ContextEffort" Accepted
   , testCase "async row cannot change next model" $
@@ -361,7 +445,7 @@ tests = testGroup "tool profile contract" $
   , testCase "concrete native notebook cannot borrow another actor command row" $
       compileProfile "ConcreteNativeProfile" (Rejected ["Commands"])
   , testCase "model hook cannot borrow caller sync context authority" $
-      compileProfile "ModelContext" (Rejected ["cannot be used by a concurrent tool"])
+      compileProfile "ModelContext" (Rejected ["ContextReadWrite cannot be used by a concurrent tool", "Reload cannot be used by a concurrent tool", "raiseContextOrdered"])
   ] ++ presentationTests ++ endpointIndexTests ++ quantitiesTests
 
 main :: IO ()

@@ -22,6 +22,7 @@ fn actor_lifecycle() -> TypeDef {
         doc: &[],
     };
     TypeDef {
+        structural_display: false,
         name: "ActorLifecycle",
         wire_rust: None,
         haskell_module: Some("Tidepool.Effects.Core"),

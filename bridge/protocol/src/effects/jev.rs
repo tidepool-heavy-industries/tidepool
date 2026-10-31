@@ -49,6 +49,7 @@ pub fn jev() -> Effect {
         default_row_args: &[],
         extra_imports: &[],
         type_defs: vec![TypeDef {
+            structural_display: false,
             name: "JevCallError",
             wire_rust: Some("JevCallFailure"),
             haskell_module: Some("Tidepool.Effects.Core"),

@@ -61,6 +61,7 @@ pub fn actor_context() -> Effect {
 fn type_defs() -> Vec<TypeDef> {
     vec![
         TypeDef {
+            structural_display: false,
             name: "ProviderUsageObservation", wire_rust: None, haskell_module: None,
             shape: TypeShape::Record { fields: vec![
                 field("usageObservationId", HsType::Text),
@@ -72,6 +73,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["One durable provider usage observation; legacy sources may repeat the same response. No activation attribution is inferred."],
         },
         TypeDef {
+            structural_display: false,
             name: "ProviderUsageScope", wire_rust: None, haskell_module: None,
             shape: TypeShape::Sum { variants: vec![
                 SumVariant { ctor: "UsageThread", fields: VariantFields::Positional(vec![HsType::Text]), doc: &[] },
@@ -82,6 +84,7 @@ fn type_defs() -> Vec<TypeDef> {
         },
         closed_sum("ProviderUsageCompleteness", &["UsagePartial", "UsageComplete"]),
         TypeDef {
+            structural_display: false,
             name: "ProviderUsageSummary", wire_rust: None, haskell_module: None,
             shape: TypeShape::Record { fields: vec![
                 field("usageSummaryScope", HsType::Named("ProviderUsageScope")),
@@ -97,6 +100,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["Totals from unique durable responses. UsageComplete covers the observed scope through a provider turn-completion boundary, not future thread work. Nothing means totals are unavailable."],
         },
         TypeDef {
+            structural_display: false,
             name: "ActivationKind",
             wire_rust: None,
             haskell_module: None,
@@ -127,6 +131,7 @@ fn type_defs() -> Vec<TypeDef> {
             doc: &["Why the current external application turn was activated."],
         },
         TypeDef {
+            structural_display: false,
             name: "ActorContextInfo",
             wire_rust: None,
             haskell_module: None,
@@ -162,6 +167,7 @@ fn type_defs() -> Vec<TypeDef> {
 
 fn closed_sum(name: &'static str, constructors: &'static [&'static str]) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust: None,
         haskell_module: None,

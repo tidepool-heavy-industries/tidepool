@@ -64,6 +64,7 @@ pub fn actor() -> Effect {
         type_defs: vec![
 
             TypeDef {
+                structural_display: false,
                 name: "ActorEffectProfile",
                 wire_rust: None,
                 haskell_module: None,
@@ -91,6 +92,7 @@ pub fn actor() -> Effect {
                 doc: &["Closed interpreter profile selected for one actor incarnation."],
             },
             TypeDef {
+                structural_display: false,
                 name: "ActorTerminalStatus",
                 wire_rust: None,
                 haskell_module: None,
@@ -129,6 +131,7 @@ pub fn actor() -> Effect {
                 doc: &[],
             },
             TypeDef {
+                structural_display: false,
                 name: "ActorCallStatus",
                 wire_rust: None,
                 haskell_module: None,

@@ -6,6 +6,7 @@ use crate::schema::{
 };
 fn sum(name: &'static str, variants: Vec<SumVariant>) -> TypeDef {
     TypeDef {
+        structural_display: false,
         name,
         wire_rust: Some(name),
         haskell_module: Some("Tidepool.Effects.Core"),
