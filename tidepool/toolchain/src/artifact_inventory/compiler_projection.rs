@@ -1877,15 +1877,18 @@ impl SupportDraft {
 
     /// Merge completion custody into the draft. Completion-set bookkeeping and
     /// pairing against the final acquired entries happen once in [`close`].
-    /// Only the incoming completions merge custody here; repeated enrichment
-    /// never re-folds the accumulated set, and [`close`] performs the single
-    /// final pairing pass.
+    /// Only new physical completion owners merge custody here; repeated
+    /// enrichment never re-folds held owners. Equal recorded facts alone do
+    /// not establish an already-held acquisition.
     fn append_acquired_closures(
         &mut self,
         incoming: &AcquiredNativeClosures,
     ) -> Result<(), CompileError> {
         let completions = self.native_closures.append(incoming)?;
         for completion in incoming.iter() {
+            if self.native_closures.contains_owner(completion) {
+                continue;
+            }
             crate::host_work::record_host_work(
                 crate::host_work::HostWorkCounter::CompletionCustodyFold,
                 1,
@@ -2023,17 +2026,17 @@ impl CheckedProgramExtension<'_> {
             &new_offers,
             Default::default(),
         )?;
-        let artifacts =
-            incoming
-                .native_closures
-                .iter()
-                .try_fold(artifacts, |view, completion| {
-                    crate::host_work::record_host_work(
-                        crate::host_work::HostWorkCounter::CompletionCustodyFold,
-                        1,
-                    );
-                    view.retain_custody(completion.artifacts())
-                })?;
+        let artifacts = incoming
+            .native_closures
+            .iter()
+            .filter(|completion| !receiving.native_closures.contains_owner(completion))
+            .try_fold(artifacts, |view, completion| {
+                crate::host_work::record_host_work(
+                    crate::host_work::HostWorkCounter::CompletionCustodyFold,
+                    1,
+                );
+                view.retain_custody(completion.artifacts())
+            })?;
         if promotion {
             native_availability =
                 native_availability.for_compiler_roles(selected.admitted_roles(), &artifacts)?;
@@ -3930,7 +3933,7 @@ impl CompilerSourceSupport {
             "exact.compiler_support.merge_output_fragments",
             "retain_issuance",
         );
-        let result = Self::complete_resolved(
+        let result = Self::complete_retained(
             inputs,
             self.native_offers
                 .iter()
@@ -6289,21 +6292,11 @@ impl CompilerSourceSupport {
                 offers.push(offer.clone());
             }
         }
-        // Completion custody joins the acquired artifacts before the draft
-        // exists; `close` never re-folds it.
-        let artifacts = inputs.acquired_native_closures().iter().try_fold(
-            artifacts.clone(),
-            |view, completion| {
-                crate::host_work::record_host_work(
-                    crate::host_work::HostWorkCounter::CompletionCustodyFold,
-                    1,
-                );
-                view.retain_custody(completion.artifacts())
-            },
-        )?;
+        // Artifacts and completion owners come from the same closed support.
+        // Selecting compiler roles does not narrow its physical custody.
         SupportDraft {
             projection,
-            artifacts,
+            artifacts: artifacts.clone(),
             native_fact_owner: inputs.native_fact_base().cloned(),
             native_offers: offers.into(),
             native_offer_facts,
@@ -7954,6 +7947,23 @@ mod tests {
                 matches!(held.append(&incoming), Err(CompileError::ExtractFailed(detail))
                 if detail.ends_with("acquired HOME binding has competing physical occurrences"))
             );
+            let mut held_support = CompilerSourceSupport::empty().reopen();
+            held_support.append_acquired_closures(&held).unwrap();
+            let held_support = held_support.close().unwrap();
+            let mut incoming_support = CompilerSourceSupport::empty().reopen();
+            incoming_support
+                .append_acquired_closures(&incoming)
+                .unwrap();
+            let incoming_support = incoming_support.close().unwrap();
+            assert!(held_support
+                .with_acquired_native_closures_from(&incoming_support)
+                .is_err());
+            assert!(held_support
+                .checked_program_extension(&incoming_support)
+                .is_err());
+            assert!(held_support
+                .merge_output_fragments(&incoming_support)
+                .is_err());
             let operation =
                 tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
             for binding in common {
@@ -8043,7 +8053,211 @@ mod tests {
                 home_demands > 0,
                 "actual dependent target exercises HOME demand lookup"
             );
+            assert_acquired_support_transfer_history(owners);
         }
+    }
+
+    fn assert_acquired_support_transfer_history(
+        owners: &[Arc<crate::linked_native::AcquiredNativeClosure>],
+    ) {
+        use crate::declaration_context::{
+            ExactDeclarationContext, RecoveredArtifactAcquisition, RecoveryPayloadReference,
+        };
+        use crate::exact_context::{hydrate_context, Materializer};
+        use crate::host_work::{HostWorkCounter, HostWorkObservation};
+        use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
+
+        let mut support = CompilerSourceSupport::empty();
+        for owner in owners {
+            let mut incoming = CompilerSourceSupport::empty().reopen();
+            incoming
+                .append_acquired_closures(&AcquiredNativeClosures::one(Arc::clone(owner)).unwrap())
+                .unwrap();
+            let incoming = incoming.close().unwrap();
+            let was_held = support.native_closures.contains_owner(owner);
+            let append_work = HostWorkObservation::new();
+            let appended = append_work
+                .scope(|| support.with_acquired_native_closures_from(&incoming))
+                .unwrap();
+            assert_eq!(
+                append_work
+                    .snapshot()
+                    .get(HostWorkCounter::CompletionCustodyFold),
+                u64::from(!was_held),
+                "only the exact held acquisition may skip custody transfer"
+            );
+            let apply_work = HostWorkObservation::new();
+            let applied = apply_work
+                .scope(|| {
+                    support
+                        .checked_program_extension(&incoming)
+                        .unwrap()
+                        .apply()
+                })
+                .unwrap()
+                .support;
+            assert_eq!(
+                apply_work
+                    .snapshot()
+                    .get(HostWorkCounter::CompletionCustodyFold),
+                u64::from(!was_held)
+            );
+            let merge_work = HostWorkObservation::new();
+            let merged = merge_work
+                .scope(|| support.merge_output_fragments(&incoming))
+                .unwrap();
+            assert_eq!(
+                merge_work
+                    .snapshot()
+                    .get(HostWorkCounter::CompletionCustodyFold),
+                0
+            );
+            // The graph oracle composes raw custody, independently of compiler
+            // row selection, native closure bookkeeping and support closing.
+            let expected = support
+                .artifacts
+                .retain_custody(incoming.artifacts())
+                .unwrap();
+            for actual in [&appended, &applied, &merged] {
+                assert_eq!(
+                    actual.artifacts.capture_graph_selection(),
+                    expected.capture_graph_selection()
+                );
+                assert!(actual.native_closures.contains_owner(owner));
+            }
+            support = merged;
+        }
+        let repeated_work = HostWorkObservation::new();
+        let repeated = repeated_work.scope(|| {
+            support
+                .with_acquired_native_closures_from(&support)
+                .unwrap()
+                .checked_program_extension(&support)
+                .unwrap()
+                .apply()
+                .unwrap()
+                .support
+        });
+        assert_eq!(
+            repeated_work
+                .snapshot()
+                .get(HostWorkCounter::CompletionCustodyFold),
+            0
+        );
+        assert!(repeated
+            .native_closures
+            .same_held_owners(&support.native_closures));
+
+        let sibling = Arc::new(ArtifactEntry::canonical(
+            crate::certified_products::fixture_module_interface(
+                [2; 32],
+                "fixture",
+                "UnusedCompletionSibling",
+                BTreeMap::new(),
+            ),
+        ));
+        let sibling_id = sibling.descriptor.id;
+        let sibling_owner = Arc::downgrade(&sibling);
+        let unrelated = ArtifactInventory::default();
+        let sibling_view = unrelated
+            .admit_shared(&unrelated.empty_view(), vec![sibling])
+            .unwrap();
+        let broad = support.retain_custody(&sibling_view).unwrap();
+        drop(sibling_view);
+        let narrow_work = HostWorkObservation::new();
+        let narrowed = narrow_work
+            .scope(|| broad.source_support(&BTreeSet::new()))
+            .unwrap();
+        assert_eq!(
+            narrow_work
+                .snapshot()
+                .get(HostWorkCounter::CompletionCustodyFold),
+            support.native_closures.iter().count() as u64,
+            "narrowing still restores every acquired completion's physical custody"
+        );
+        assert_eq!(
+            narrowed.artifacts.capture_graph_selection(),
+            support.artifacts.capture_graph_selection()
+        );
+        assert!(!narrowed.artifacts.artifact_ids().contains(&sibling_id));
+        drop(broad);
+        assert!(sibling_owner.upgrade().is_none());
+
+        let context = ExactDeclarationContext::empty()
+            .extend_issued_compiler_support(&narrowed)
+            .unwrap();
+        let snapshot = context.snapshot();
+        let store = MemoryBlockstore::new();
+        let mut materializer = Materializer::new(&store);
+        let published = materializer.materialize_context(None, &snapshot).unwrap();
+        for (cid, bytes) in materializer.finish().unwrap().into_blocks() {
+            store.put_keyed(&cid, &bytes).unwrap();
+        }
+        let restored = hydrate_context(&store, published.root()).unwrap();
+        let graph = restored.snapshot().graph_selection().unwrap();
+        let mut artifacts = graph
+            .bindings
+            .iter()
+            .map(|binding| binding.artifact)
+            .collect::<BTreeSet<_>>();
+        artifacts.extend(snapshot.native_package_artifacts_introduced(None));
+        let root = tempfile::tempdir().unwrap();
+        let references = context
+            .materialize_recovery_artifacts(root.path(), &artifacts)
+            .unwrap();
+        assert!(
+            !references.is_empty(),
+            "actual HOME completion custody reaches physical materialization"
+        );
+        let descriptors = references
+            .iter()
+            .map(|reference| match reference {
+                RecoveryPayloadReference::Original(reference) => {
+                    ArtifactDescriptor::from_recovery_product(reference)
+                }
+                RecoveryPayloadReference::Canonical(reference) => {
+                    ArtifactDescriptor::from_recovery_module_interface(reference)
+                }
+                RecoveryPayloadReference::Join(reference) => {
+                    ArtifactDescriptor::from_recovery_join(reference)
+                }
+                RecoveryPayloadReference::Value(reference) => {
+                    ArtifactDescriptor::from_recovery_value_interface(reference)
+                }
+                RecoveryPayloadReference::PackageCode(reference) => {
+                    ArtifactDescriptor::from_recovery_package_code(reference)
+                }
+            })
+            .collect::<Vec<_>>();
+        let dependencies = restored.snapshot().binding_dependencies().unwrap();
+        let recovered = RecoveredArtifactAcquisition::new(root.path())
+            .capture_payloads_bound(&references, &descriptors, &graph.bindings, &dependencies)
+            .unwrap()
+            .context_for_expected_snapshot(published.root(), &restored)
+            .unwrap();
+        assert_eq!(
+            recovered.artifact_view().capture_graph_selection(),
+            context.artifact_view().capture_graph_selection()
+        );
+        assert_eq!(
+            recovered.compiler_source_support().native_closure_records(),
+            context.compiler_source_support().native_closure_records()
+        );
+        let missing = RecoveredArtifactAcquisition::new(root.path()).capture_payloads_bound(
+            &references[1..],
+            &descriptors,
+            &graph.bindings,
+            &dependencies,
+        );
+        assert!(
+            match missing {
+                Err(_) => true,
+                Ok(acquired) => acquired
+                    .context_for_expected_snapshot(published.root(), &restored)
+                    .is_err(),
+            },
+            "snapshot facts cannot fill a missing acquired payload"
+        );
     }
 
     fn value_certificate(
