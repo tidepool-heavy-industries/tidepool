@@ -1,5 +1,6 @@
 //! Compiler namespace choices and target demand are independent of custody.
 //! Expectations come from fixture facts and finite-set recomputation.
+use super::compiler_projection::FixtureRelation;
 use super::*;
 use crate::certified_products::{
     tests::{
@@ -24,6 +25,7 @@ type RawGroup = (usize, usize, u32);
 type Roles = [Option<usize>; MODULES];
 
 struct Catalog {
+    cross_version: bool,
     originals: Vec<Arc<ArtifactEntry>>,
     interfaces: Vec<Arc<ArtifactEntry>>,
     capture: Arc<ArtifactEntry>,
@@ -203,12 +205,40 @@ impl Catalog {
             ),
         ));
         Self {
+            cross_version,
             originals,
             interfaces,
             capture,
             edges,
             generations,
         }
+    }
+
+    fn related_originals(&self, relation: FixtureRelation) -> Vec<Arc<ArtifactEntry>> {
+        let entries = match relation {
+            FixtureRelation::SameIssuance => self.originals.clone(),
+            FixtureRelation::EquivalentOuterWrapper => self
+                .originals
+                .iter()
+                .map(|entry| Arc::new((**entry).clone()))
+                .collect(),
+            FixtureRelation::IndependentEqualRecords => {
+                Self::new(self.cross_version, self.generations).originals
+            }
+        };
+        for (original, related) in self.originals.iter().zip(&entries) {
+            assert_eq!(original.descriptor, related.descriptor);
+            assert_eq!(original.requirements, related.requirements);
+            assert_eq!(
+                Arc::ptr_eq(original, related),
+                matches!(relation, FixtureRelation::SameIssuance)
+            );
+            assert_eq!(
+                original.same_issuing_authority(related),
+                !matches!(relation, FixtureRelation::IndependentEqualRecords)
+            );
+        }
+        entries
     }
 
     fn capture_identity(module: usize, version: usize) -> SymbolIdentity {
@@ -1134,6 +1164,10 @@ fn same_view_a_b_a_materialization_reuses_only_the_exact_projection() {
 
 #[derive(Clone, Debug)]
 enum Op {
+    Reacquire {
+        domain: usize,
+        relation: FixtureRelation,
+    },
     Offer {
         domain: usize,
         module: usize,
@@ -1192,6 +1226,15 @@ enum Op {
 
 fn operation() -> impl Strategy<Value = Op> {
     prop_oneof![
+        (
+            0usize..4,
+            prop::sample::select(vec![
+                FixtureRelation::SameIssuance,
+                FixtureRelation::EquivalentOuterWrapper,
+                FixtureRelation::IndependentEqualRecords
+            ])
+        )
+            .prop_map(|(domain, relation)| Op::Reacquire { domain, relation }),
         (0usize..4, 0usize..MODULES, 0usize..VERSIONS).prop_map(|(domain, module, version)| {
             Op::Offer {
                 domain,
@@ -1244,7 +1287,7 @@ fn operation() -> impl Strategy<Value = Op> {
     ]
 }
 
-fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 13], [usize; 13], [usize; 13]) {
+fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [usize; 14]) {
     let view = catalog.full_view();
     let baseline = view.descriptors();
     let mut actual = std::array::from_fn::<_, 4, _>(|_| catalog.projection(&view, [None; MODULES]));
@@ -1258,10 +1301,10 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 13], [usize; 13], [u
         Refusal,
         Absent,
     }
-    let mut attempted = [0usize; 13];
-    let mut successes = [0usize; 13];
-    let mut refusals = [0usize; 13];
-    let mut absent = [0usize; 13];
+    let mut attempted = [0usize; 14];
+    let mut successes = [0usize; 14];
+    let mut refusals = [0usize; 14];
+    let mut absent = [0usize; 14];
     for operation in operations {
         let kind = match operation {
             Op::Offer { .. } => 0,
@@ -1277,10 +1320,53 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 13], [usize; 13], [u
             Op::RecoverDemand { .. } => 10,
             Op::ReleaseSegment { .. } => 11,
             Op::DeclarationOriginal { .. } => 12,
+            Op::Reacquire { .. } => 13,
         };
         attempted[kind] += 1;
         let mut outcome = Outcome::Success;
         match *operation {
+            Op::Reacquire { domain, relation } => {
+                if let Some(previous) = &segments[domain] {
+                    let bindings = previous.selected_native_binding_rows().1;
+                    let next = previous
+                        .inventory()
+                        .admit_shared_with_demand(
+                            previous,
+                            catalog.related_originals(relation),
+                            NativeArtifactDemand::ScopeInterfaces,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        next.selected_native_groups(),
+                        selected[domain]
+                            .iter()
+                            .map(|group| catalog.key(*group))
+                            .collect(),
+                        "equal payload custody adds no executable permission"
+                    );
+                    assert_eq!(
+                        next.selected_native_binding_rows().1,
+                        bindings,
+                        "reacquisition cannot replace selected group identities"
+                    );
+                    let before_scope = SelectedOriginalGroupScope::selected(previous);
+                    let after_scope = SelectedOriginalGroupScope::selected(&next);
+                    for binding in bindings {
+                        assert!(
+                            before_scope
+                                .group_payload(binding)
+                                .unwrap()
+                                .same_issuing_authority(
+                                    after_scope.group_payload(binding).unwrap()
+                                ),
+                            "selected group keeps its physical issuer across equivalent custody"
+                        );
+                    }
+                    segments[domain] = Some(next);
+                } else {
+                    outcome = Outcome::Absent;
+                }
+            }
             Op::Offer {
                 domain,
                 module,
@@ -1765,7 +1851,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 13], [usize; 13], [u
         assert_eq!(view.descriptors(), baseline);
     }
     assert!(
-        (0..13).all(|kind| successes[kind] + refusals[kind] > 0),
+        (0..14).all(|kind| successes[kind] + refusals[kind] > 0),
         "every operation must reach its production boundary"
     );
     assert!(
@@ -1786,7 +1872,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 13], [usize; 13], [u
             "the guided absent prerequisite cohort is reached"
         );
     }
-    for kind in 0..13 {
+    for kind in 0..14 {
         assert_eq!(
             attempted[kind],
             successes[kind] + refusals[kind] + absent[kind]
@@ -1817,7 +1903,7 @@ fn compiler_domains_and_target_roots_match_independent_variant_histories() {
     let callbacks = RefCell::new(0usize);
     let completed = RefCell::new(0usize);
     let initial_failure = RefCell::new(None);
-    let observed = RefCell::new([[0usize; 13]; 3]);
+    let observed = RefCell::new([[0usize; 14]; 3]);
     let strategy = (
         any::<bool>(),
         prop::array::uniform6(1u64..1000),
@@ -1991,6 +2077,45 @@ fn compiler_domains_and_target_roots_match_independent_variant_histories() {
                 },
                 Op::ReleaseSegment { domain: 3 },
             ];
+            // Exercise each acquisition relation first with TYPE-only custody,
+            // then with an exact partial target. Recovery consumes that received
+            // view before any narrowing could repair its retained graph.
+            for relation in [
+                FixtureRelation::SameIssuance,
+                FixtureRelation::EquivalentOuterWrapper,
+                FixtureRelation::IndependentEqualRecords,
+            ] {
+                operations.extend([
+                    Op::IssueSegment { domain: 0 },
+                    Op::Reacquire {
+                        domain: 0,
+                        relation,
+                    },
+                    Op::Demand {
+                        domain: 0,
+                        module: 0,
+                        version: 0,
+                        ordinal: 3,
+                        whole: false,
+                    },
+                    Op::Reacquire {
+                        domain: 0,
+                        relation,
+                    },
+                    Op::RecoverDemand {
+                        domain: 0,
+                        mutation: 0,
+                    },
+                    Op::Demand {
+                        domain: 0,
+                        module: 0,
+                        version: 0,
+                        ordinal: 11,
+                        whole: false,
+                    },
+                    Op::ReleaseSegment { domain: 0 },
+                ]);
+            }
             operations.extend(tail);
             let outcomes = replay(&catalog, &operations);
             for (totals, values) in observed

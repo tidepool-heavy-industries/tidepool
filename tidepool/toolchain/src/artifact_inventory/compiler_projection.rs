@@ -7942,8 +7942,144 @@ impl CompilerSourceSupport {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum FixtureRelation {
+    SameIssuance,
+    EquivalentOuterWrapper,
+    IndependentEqualRecords,
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fixture owns one selected support issuance. Validation cannot be
+    /// accidentally reused by the caller for another native-row issuer.
+    struct SupportFixture {
+        entries: Vec<Arc<ArtifactEntry>>,
+        support: CompilerSourceSupport,
+    }
+
+    impl SupportFixture {
+        fn new(entries: Vec<Arc<ArtifactEntry>>) -> Self {
+            let inventory = ArtifactInventory::default();
+            let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
+            let view = inventory
+                .admit_shared(&inventory.empty_view(), entries.clone())
+                .unwrap();
+            let support = CompilerSourceSupport::from_selected_issuance(
+                projection,
+                view,
+                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+            )
+            .unwrap();
+            Self { entries, support }
+        }
+
+        fn affinity() -> Self {
+            Self::new(decision_affinity_entries())
+        }
+
+        fn related_affinity(relation: FixtureRelation) -> (Self, Self) {
+            let source = Self::affinity();
+            let related = match relation {
+                FixtureRelation::SameIssuance => Self {
+                    entries: source.entries.clone(),
+                    support: source.support.clone(),
+                },
+                FixtureRelation::EquivalentOuterWrapper => {
+                    let entries = source
+                        .entries
+                        .iter()
+                        .map(|entry| Arc::new((**entry).clone()))
+                        .collect::<Vec<_>>();
+                    let inventory = ArtifactInventory::default();
+                    let view = inventory
+                        .admit_shared(&inventory.empty_view(), entries.clone())
+                        .unwrap();
+                    let support = source
+                        .support
+                        .rebuild(
+                            source.support.projection.clone(),
+                            view,
+                            source.support.native_offers.iter().cloned(),
+                        )
+                        .unwrap();
+                    Self { entries, support }
+                }
+                FixtureRelation::IndependentEqualRecords => Self::affinity(),
+            };
+            assert_eq!(source.entries.len(), related.entries.len());
+            for (left, right) in source.entries.iter().zip(&related.entries) {
+                assert_eq!(left.descriptor, right.descriptor);
+                assert_eq!(left.requirements, right.requirements);
+                assert_eq!(
+                    Arc::ptr_eq(left, right),
+                    matches!(relation, FixtureRelation::SameIssuance)
+                );
+                assert_eq!(
+                    left.same_issued_facts(right),
+                    !matches!(relation, FixtureRelation::IndependentEqualRecords)
+                );
+                assert_eq!(
+                    left.same_issuing_authority(right),
+                    !matches!(relation, FixtureRelation::IndependentEqualRecords)
+                );
+                let (ArtifactPayload::Original(left), ArtifactPayload::Original(right)) =
+                    (&left.payload, &right.payload)
+                else {
+                    unreachable!("affinity Originals")
+                };
+                assert_eq!(
+                    left.source_admission().map(|source| source.source_sha256()),
+                    right
+                        .source_admission()
+                        .map(|source| source.source_sha256())
+                );
+                assert_eq!(
+                    Arc::ptr_eq(left.original_native(), right.original_native()),
+                    !matches!(relation, FixtureRelation::IndependentEqualRecords)
+                );
+            }
+            assert!(source.support.same_recorded_facts(&related.support));
+            (source, related)
+        }
+
+        /// Select a fresh scope over these entry acquisitions. Even a pair
+        /// sharing entries issues separate scoped rows here; the entry relation
+        /// does not promise identical support or offer issuance afterward.
+        fn issue_group_selection(
+            self,
+            marker: &str,
+            groups: BTreeSet<NativeGroupKey>,
+        ) -> CompilerSourceSupport {
+            let inventory = ArtifactInventory::default();
+            let base = inventory
+                .admit_shared_with_demand(
+                    &inventory.empty_view(),
+                    self.entries.clone(),
+                    NativeArtifactDemand::ScopeInterfaces,
+                )
+                .unwrap();
+            let view = inventory
+                .admit_recovery_selection(
+                    &base,
+                    vec![Arc::new(crate::artifact_inventory::tests::entry(
+                        marker,
+                        &[],
+                    ))],
+                    &groups,
+                )
+                .unwrap();
+            assert_eq!(view.selected_native_groups(), groups);
+            CompilerSourceSupport::from_selected_issuance(
+                CompilerInputProjection::from_issued_entries(&self.entries).unwrap(),
+                view,
+                &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+            )
+            .unwrap()
+        }
+    }
 
     #[test]
     fn live_type_candidates_reuse_exact_binding_and_refuse_competing_issuers() {
@@ -9997,20 +10133,7 @@ mod tests {
 
     #[test]
     fn native_offer_facts_equality_survives_reversed_live_order() {
-        let offer_operation = std::sync::Arc::new(
-            tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-        );
-        let mut offer_validation =
-            crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
-        let entries = decision_affinity_entries();
-        let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
-        let inventory = ArtifactInventory::default();
-        let view = inventory
-            .admit_shared(&inventory.empty_view(), entries)
-            .unwrap();
-        let source =
-            CompilerSourceSupport::from_selected_issuance(projection, view, &mut offer_validation)
-                .unwrap();
+        let source = SupportFixture::affinity().support;
         assert!(source.native_offers.len() > 1);
         let reversed = source
             .rebuild(
@@ -10046,46 +10169,10 @@ mod tests {
 
     #[test]
     fn narrowing_keeps_selected_acquisitions_across_equivalent_payload_wrappers() {
-        let offer_operation = std::sync::Arc::new(
-            tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-        );
-        let mut offer_validation =
-            crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
-        let entries = decision_affinity_entries();
-        // A sibling inventory holds equal-by-content but pointer-distinct
-        // outer wrappers around the same issued authority.
-        let replacement = entries
-            .iter()
-            .map(|entry| Arc::new(entry.as_ref().clone()))
-            .collect::<Vec<_>>();
-        for (issued, clone) in entries.iter().zip(&replacement) {
-            assert!(
-                !Arc::ptr_eq(issued, clone),
-                "fixture must mint pointer-distinct outer wrappers"
-            );
-        }
-        let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
-        let inventory = ArtifactInventory::default();
-        let view = inventory
-            .admit_shared(&inventory.empty_view(), entries)
-            .unwrap();
-        let source = CompilerSourceSupport::from_selected_issuance(
-            projection.clone(),
-            view,
-            &mut offer_validation,
-        )
-        .unwrap();
-        let sibling = ArtifactInventory::default();
-        let sibling_view = sibling
-            .admit_shared(&sibling.empty_view(), replacement)
-            .unwrap();
-        let rebuilt = source
-            .rebuild(
-                projection,
-                sibling_view,
-                source.native_offers.iter().cloned(),
-            )
-            .unwrap();
+        let (fixture, related) =
+            SupportFixture::related_affinity(FixtureRelation::EquivalentOuterWrapper);
+        let rebuilt = related.support;
+        let source = fixture.support;
         let retained_graph = rebuilt.artifacts.capture_graph_selection();
         for (owner, row) in rebuilt.selected.iter() {
             let selected = &source.selected[owner];
@@ -10308,22 +10395,10 @@ mod tests {
     fn fused_value_template_support_matches_composition_and_cold_facts() {
         use crate::exact_context::{PublicationNativeFacts, PublicationNativeMaps};
         use crate::host_work::{HostWorkCounter, HostWorkObservation};
-        let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-        let entries = decision_affinity_entries();
-        let issue =
-            |entries: Vec<Arc<ArtifactEntry>>,
-             validation: &mut crate::recovery_artifacts::PackageInterfaceValidation| {
-                let inventory = ArtifactInventory::default();
-                CompilerSourceSupport::from_selected_issuance(
-                    CompilerInputProjection::from_issued_entries(&entries).unwrap(),
-                    inventory
-                        .admit_shared(&inventory.empty_view(), entries)
-                        .unwrap(),
-                    validation,
-                )
-                .unwrap()
-            };
-        let source = issue(entries.clone(), &mut validation);
+        let SupportFixture {
+            entries,
+            support: source,
+        } = SupportFixture::affinity();
         let mut distinct_entries = entries.clone();
         let sibling = Arc::new(ArtifactEntry::canonical(
             crate::certified_products::fixture_module_interface(
@@ -10336,7 +10411,7 @@ mod tests {
         let sibling_id = sibling.descriptor.id;
         let sibling_owner = Arc::downgrade(&sibling);
         distinct_entries.push(sibling);
-        let other = issue(distinct_entries, &mut validation);
+        let other = SupportFixture::new(distinct_entries).support;
         assert!(
             source
                 .selected
@@ -10465,21 +10540,10 @@ mod tests {
     fn support_merge_closes_once_after_normalizing_final_selected_rows() {
         use crate::exact_context::take_native_fact_work;
 
-        let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
-            Default::default(),
-        ));
-        let mut validation =
-            crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(operation);
-        let entries = decision_affinity_entries();
-        let inventory = ArtifactInventory::default();
-        let source = CompilerSourceSupport::from_selected_issuance(
-            CompilerInputProjection::from_issued_entries(&entries).unwrap(),
-            inventory
-                .admit_shared(&inventory.empty_view(), entries.clone())
-                .unwrap(),
-            &mut validation,
-        )
-        .unwrap();
+        let SupportFixture {
+            entries,
+            support: source,
+        } = SupportFixture::affinity();
         for owners in [
             source.projection.roles.keys().cloned().collect::<Vec<_>>(),
             vec![entries[0].descriptor.owner.clone()],
@@ -10605,14 +10669,8 @@ mod tests {
 
     #[test]
     fn ordinary_native_fact_successors_encode_only_changed_facts() {
-        let offer_operation = std::sync::Arc::new(
-            tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-        );
-        let mut offer_validation =
-            crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
         use crate::exact_context::{take_native_fact_work, NativeFactWork};
         for unrelated in [1, 32, 128] {
-            let inventory = ArtifactInventory::default();
             let mut entries = decision_affinity_entries();
             entries.extend((0..unrelated).map(|index| {
                 Arc::new(ArtifactEntry::canonical(
@@ -10624,17 +10682,8 @@ mod tests {
                     ),
                 ))
             }));
-            let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
-            let view = inventory
-                .admit_shared(&inventory.empty_view(), entries)
-                .unwrap();
             take_native_fact_work();
-            let source = CompilerSourceSupport::from_selected_issuance(
-                projection,
-                view,
-                &mut offer_validation,
-            )
-            .unwrap();
+            let source = SupportFixture::new(entries).support;
             let cold = take_native_fact_work();
             assert!(
                 cold.changed_entries > 0
@@ -10668,6 +10717,7 @@ mod tests {
                     BTreeMap::new(),
                 ),
             ));
+            let inventory = ArtifactInventory::default();
             let projection =
                 CompilerInputProjection::from_issued_entries(&[Arc::clone(&addition)]).unwrap();
             let view = inventory
@@ -10763,43 +10813,18 @@ mod tests {
     fn program_fragment_keeps_selected_acquisitions_across_equal_witness_allocations() {
         use crate::declaration_context::NativeTransportMode;
 
-        for distinct_witness in [false, true] {
-            let receiving_entries = decision_affinity_entries();
-            let incoming_entries = if distinct_witness {
-                decision_affinity_entries()
-            } else {
-                receiving_entries
-                    .iter()
-                    .map(|entry| Arc::new((**entry).clone()))
-                    .collect()
-            };
-            for (receiving, incoming) in receiving_entries.iter().zip(&incoming_entries) {
-                assert_eq!(receiving.descriptor, incoming.descriptor);
-                assert_eq!(receiving.requirements, incoming.requirements);
-                assert!(!Arc::ptr_eq(receiving, incoming));
-                let (ArtifactPayload::Original(first), ArtifactPayload::Original(second)) =
-                    (&receiving.payload, &incoming.payload)
-                else {
-                    unreachable!()
-                };
-                assert_eq!(
-                    first
-                        .source_admission()
-                        .map(|admission| admission.source_sha256()),
-                    second
-                        .source_admission()
-                        .map(|admission| admission.source_sha256())
-                );
-                assert_eq!(
-                    Arc::ptr_eq(first.original_native(), second.original_native()),
-                    !distinct_witness
-                );
-            }
+        for relation in [
+            FixtureRelation::SameIssuance,
+            FixtureRelation::EquivalentOuterWrapper,
+            FixtureRelation::IndependentEqualRecords,
+        ] {
+            let (receiving_fixture, incoming_fixture) = SupportFixture::related_affinity(relation);
+            let receiving_entries = &receiving_fixture.entries;
             let child = receiving_entries[0].descriptor.id;
             let parent = receiving_entries[1].descriptor.id;
             let [receiving, incoming] = [
                 (
-                    receiving_entries.clone(),
+                    receiving_fixture,
                     "ReceivingWrapper",
                     BTreeSet::from([NativeGroupKey {
                         artifact: child,
@@ -10807,7 +10832,7 @@ mod tests {
                     }]),
                 ),
                 (
-                    incoming_entries,
+                    incoming_fixture,
                     "IncomingWrapper",
                     BTreeSet::from([
                         NativeGroupKey {
@@ -10821,45 +10846,15 @@ mod tests {
                     ]),
                 ),
             ]
-            .map(|(entries, marker, groups)| {
-                // These supports are independently issued. Sharing row assembly
-                // here would reuse one operation across different physical owners.
-                let mut offer_validation =
-                    crate::recovery_artifacts::PackageInterfaceValidation::default();
-                let inventory = ArtifactInventory::default();
-                let base = inventory
-                    .admit_shared_with_demand(
-                        &inventory.empty_view(),
-                        entries.clone(),
-                        NativeArtifactDemand::ScopeInterfaces,
-                    )
-                    .unwrap();
-                let view = inventory
-                    .admit_recovery_selection(
-                        &base,
-                        vec![Arc::new(crate::artifact_inventory::tests::entry(
-                            marker,
-                            &[],
-                        ))],
-                        &groups,
-                    )
-                    .unwrap();
-                assert_eq!(view.selected_native_groups(), groups);
-                CompilerSourceSupport::from_selected_issuance(
-                    CompilerInputProjection::from_issued_entries(&entries).unwrap(),
-                    view,
-                    &mut offer_validation,
-                )
-                .unwrap()
-            });
+            .map(|(fixture, marker, groups)| fixture.issue_group_selection(marker, groups));
             for (owner, row) in receiving.selected.iter() {
                 let other = &incoming.selected[owner];
                 assert_eq!(row.interface().0, other.interface().0);
                 assert_eq!(row.original().unwrap().0, other.original().unwrap().0);
-                assert!(!Arc::ptr_eq(
-                    &row.original().unwrap().1,
-                    &other.original().unwrap().1,
-                ));
+                assert_eq!(
+                    Arc::ptr_eq(&row.original().unwrap().1, &other.original().unwrap().1),
+                    matches!(relation, FixtureRelation::SameIssuance),
+                );
             }
             // Incoming offers add a different genuine contribution while the
             // receiver keeps its exact Original roles and root decisions.
