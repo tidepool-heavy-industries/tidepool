@@ -927,22 +927,13 @@ async fn checked_terminal_reply_history(child_source: &'static str, has_prefix: 
                 let reused = host
                     .while_host_running(dispatch_haskell_script(
                         installed.policy.as_ref(),
-                        "display (replyPrefix == T.pack \"terminal-prefix-ok\")",
+                        "if replyPrefix == T.pack \"terminal-prefix-ok\" then pure () else error (\"published prefix mismatch\" :: Text)",
                     ))
                     .await
                     .unwrap();
-                assert_eq!(
-                    retained_committed_display_text(
-                        &host.runtime.store(),
-                        &actor_output_origin(
-                            host.runtime.run_identity(),
-                            installed.actor.identity()
-                        ),
-                        &reused,
-                    ),
-                    "True",
-                    "a later notebook consumer reads the actually published prefix"
-                );
+                assert_eq!(reused["status"], "committed", "{reused}");
+                assert_eq!(reused["nextIndex"], 1, "{reused}");
+                assert_eq!(reused["total"], 1, "{reused}");
             }
         })
     })
