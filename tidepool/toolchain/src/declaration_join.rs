@@ -3237,15 +3237,20 @@ mod authored_tests {
             std::fs::read_to_string(root.path().join("PrefixUnrelatedSupport.hs")).unwrap(),
             include_str!("../tests/fixtures/checked-prefix-publication/PrefixUnrelatedSupport.hs")
         );
-        let error = crate::artifacts::test_support::certify_authored_declaration_in_context(
+        let error = match crate::artifacts::test_support::certify_authored_declaration_in_context(
             module,
             &path,
             source,
             &[root.path().to_path_buf()],
             root.path(),
             context.clone(),
-        )
-        .expect_err("the authored probe cannot replay a retained owner as newly selected SOURCE");
+        ) {
+            Err(error) => error,
+            Ok(authored) => panic!(
+                "the authored probe replayed a retained owner as newly selected SOURCE: {}",
+                authored.product.owner().module,
+            ),
+        };
         let CompileError::InputRejected(diagnostics) = error else {
             panic!("retained SOURCE replay must be an input refusal: {error:?}");
         };
