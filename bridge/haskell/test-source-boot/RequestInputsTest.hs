@@ -3158,6 +3158,11 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 [if line == "{{CELL_IMPORTS}}"
                   then "import qualified " ++ operandModule ++ " as FixtureOperand\n" ++ line
                   else line | line <- lines template]
+              -- GHC's diagnostic renderer chooses typographic or ASCII quotes.
+              -- Match the complete requested module at the diagnostic head.
+              missingOperand diagnostic = any (`isPrefixOf` dMessage diagnostic)
+                ["Could not find module ‘" ++ operandModule ++ "’"
+                ,"Could not find module `" ++ operandModule ++ "'"]
           forM_ [("cold-missing-operand",Nothing,False)
                 ,("cold-foreign-operand",Just foreignOperand,False)
                 ,("matching-operand",Just matching,True)
@@ -3182,7 +3187,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 (False,Right _) -> fail (label ++ " borrowed another operand's lexical authority")
                 (False,Left failure)
                   | Just sourceErrors <- sourceFailureDiagnostics failure
-                  , any (("Could not find module ‘" ++ operandModule ++ "’") `isInfixOf`) (map dMessage sourceErrors) ->
+                  , any missingOperand sourceErrors ->
                       hPutStrLn stderr (label ++ ": native declaration lacks its selected operand interface")
                   | otherwise -> hPutStrLn stderr diagnostics >> fail (label ++ ": " ++ show failure)
               scopedRunGhc compiler $ do
