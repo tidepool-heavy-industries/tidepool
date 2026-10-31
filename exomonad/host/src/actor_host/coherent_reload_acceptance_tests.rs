@@ -665,7 +665,7 @@ async fn authored_cell(
         )
         .await
         .unwrap();
-    if matches!(id, "use-b" | "execute-frozen-b") {
+    if matches!(id, "use-b" | "execute-frozen-b" | "use-b-after-reload") {
         assert_use_b_with_constituents(host, &next.settled_output(id));
     } else {
         assert_true_page(host, &next.settled_output(id));
