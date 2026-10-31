@@ -849,8 +849,10 @@ fn retired_checked_returns_preserve_results_and_discard_unpublished_captures() {
             successor_before
         );
     }
-    completed_observation_before_retired_return(false);
-    completed_observation_before_retired_return(true);
+    for capture_prior in [false, true] {
+        completed_prefix_before_retired_return(false, capture_prior);
+        completed_prefix_before_retired_return(true, capture_prior);
+    }
     completed_observations_without_authored_writes();
 }
 
@@ -877,7 +879,7 @@ fn completed_observations_without_authored_writes() {
         ));
     }
     assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 2);
-    assert_eq!(execution.completed_values.lock().len(), 2);
+    assert!(execution.completed_values.lock().is_empty());
     assert_eq!(
         execution.checked_progress(),
         PrivateCheckedItemProgress::Completed
@@ -906,7 +908,7 @@ fn completed_observations_without_authored_writes() {
     );
 }
 
-fn completed_observation_before_retired_return(unrun_tail: bool) {
+fn completed_prefix_before_retired_return(unrun_tail: bool, capture_prior: bool) {
     let (_root, recipe, mut resident) =
         session_with_effects(1951 + u64::from(unrun_tail), &[tidepool_mcp::sleep_decl()]);
     let execution = begin_fixture_execution(&mut resident);
@@ -916,18 +918,29 @@ fn completed_observation_before_retired_return(unrun_tail: bool) {
             ..resident.public_context()
         })
         .unwrap();
-    let source = if unrun_tail {
-        "(40 :: Int)\nsleep (milliseconds 1) >> pure (41 :: Int)\nlet forbiddenTail = 9 :: Int"
-    } else {
-        "(40 :: Int)\nsleep (milliseconds 1) >> pure (41 :: Int)"
-    };
-    let checked = check_fixture_cell(&mut resident, &recipe, source, execution.clone(), 0);
+    let source = format!(
+        "{}\nsleep (milliseconds 1) >> pure (41 :: Int){}",
+        if capture_prior {
+            "priorValue <- pure (40 :: Int)"
+        } else {
+            "(40 :: Int)"
+        },
+        if unrun_tail {
+            "\nlet forbiddenTail = 9 :: Int"
+        } else {
+            ""
+        },
+    );
+    let checked = check_fixture_cell(&mut resident, &recipe, &source, execution.clone(), 0);
     assert!(matches!(
         run_return_item(&mut resident, &checked, 0),
         ResidentOutcome::Completed { .. }
     ));
     assert_eq!(checked.prefix.snapshot().compiler_prefix().next_item(), 1);
-    assert_eq!(execution.completed_values.lock().len(), 1);
+    assert_eq!(
+        execution.completed_values.lock().len(),
+        usize::from(capture_prior)
+    );
     let hole = suspended(run_return_item(&mut resident, &checked, 1));
     let before = resident.public_visibility_snapshot_in(resident.public_scope());
     let owner = execution
@@ -946,27 +959,30 @@ fn completed_observation_before_retired_return(unrun_tail: bool) {
     let settled = resident
         .settle_superseded_private_execution(&execution, &proof)
         .unwrap();
-    match settled {
+    let retirement = match settled {
         SupersededPrivateExecution::Empty { retirement } => {
             assert!(
-                !unrun_tail,
-                "unrun suffix was classified as a complete program"
+                !unrun_tail && !capture_prior,
+                "an unrun suffix or captured binding cannot settle empty"
             );
-            assert_eq!(retirement.scopes_retired, 1);
-            assert!(
-                retirement.roots_released > 0,
-                "prior observation root was retained"
-            );
+            retirement
         }
-        SupersededPrivateExecution::Discarded { writes, .. } => {
+        SupersededPrivateExecution::Discarded { writes, retirement } => {
             assert!(
-                writes.bindings.is_empty(),
-                "observation became an authored write: {:?}",
-                writes.bindings
-            );
-            assert!(
-                unrun_tail,
+                unrun_tail || capture_prior,
                 "completed bindingless program was classified as discarded"
+            );
+            assert_eq!(
+                writes
+                    .bindings
+                    .iter()
+                    .map(|binding| binding.name.as_str())
+                    .collect::<Vec<_>>(),
+                if capture_prior {
+                    vec!["priorValue"]
+                } else {
+                    vec![]
+                }
             );
             assert!(!writes.declarations);
             assert_eq!(writes.accepted_host_mounts, 0);
@@ -974,7 +990,15 @@ fn completed_observation_before_retired_return(unrun_tail: bool) {
                 writes.compiler_progress,
                 SupersededCompilerProgress::Incomplete
             );
+            retirement
         }
+    };
+    assert_eq!(retirement.scopes_retired, 1);
+    if capture_prior {
+        assert!(
+            retirement.roots_released > 0,
+            "prior binding root was retained"
+        );
     }
     assert!(execution.completed_values.lock().is_empty());
     assert!(!resident
