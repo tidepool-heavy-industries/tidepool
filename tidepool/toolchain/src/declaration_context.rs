@@ -5132,6 +5132,10 @@ impl NativeInputSelection {
         normalized: RequestNativeAvailability,
         offers: &[crate::artifact_inventory::IssuedNativeOffer],
     ) -> Result<Self, CompileError> {
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::NativeCandidateIndexConstruction,
+            1,
+        );
         normalized.validate_compiler_inputs(roles, projection, artifacts)?;
         let mut candidates = imbl::OrdMap::<ExactModuleIdentity, imbl::OrdSet<ArtifactId>>::new();
         for row in normalized.rows() {

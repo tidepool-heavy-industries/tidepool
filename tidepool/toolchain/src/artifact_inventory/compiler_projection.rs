@@ -3776,6 +3776,10 @@ impl CompilerSourceSupport {
         selection: &crate::certified_products::CertifiedSourceSelection,
         artifacts: &ArtifactView,
     ) -> Result<Self, CompileError> {
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::CompilerOutputSupportConstruction,
+            1,
+        );
         if selection.has_unissued_current_native_products() {
             return Err(failure(
                 "current native products lack physical cohort issuance",
