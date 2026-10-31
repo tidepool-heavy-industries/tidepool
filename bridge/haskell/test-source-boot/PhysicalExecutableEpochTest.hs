@@ -86,7 +86,8 @@ ordinaryPhaseMismatchDiagnostics = withOrdinaryPhaseAllocations $ \selected orig
     pure ()
   unless (null (events "phase.bind_reread" positive)
       && case events "phase.bind_details" positive of
-        [line] -> all (`isInfixOf` line) ["\"same_home\":true","\"same_details\":true"]
+        [line] -> all (`isInfixOf` line)
+          ["\"same_home\":true","\"same_details\":true","\"owner_permitted\":true"]
         _ -> False)
     (fail "same-owner positive lacked its same-bind identity observation or reread details")
   (refused,diagnostics) <- withLog "trace" $ captureDiagnostics $
@@ -106,11 +107,17 @@ ordinaryPhaseMismatchDiagnostics = withOrdinaryPhaseAllocations $ \selected orig
   (disabled,quiet) <- withLog "off" $ captureDiagnostics $
     try (bindHydratedInterfacePhase selected receiving)
   requireOrdinaryAllocationRefusal disabled
-  unless (not ("tidepool.compiler.phase_home" `isInfixOf` quiet))
-    (fail "trace-disabled ordinary refusal emitted phase observations")
+  unless (all (\event -> null (events event quiet))
+      ["phase.bind_begin","phase.bind_details","phase.bind_reread","phase.selection","phase.selection_home"]
+      && case events "phase.bind_owner_comparison" quiet of
+        [line] -> all (`isInfixOf` line)
+          ["\"level\":\"warn\"","\"same_home\":false","\"same_details\":false"
+          ,"\"owner_permitted\":false","\"module\":\"OrdinaryPhaseAllocation\""]
+        _ -> False)
+    (fail "trace-disabled ordinary refusal lost its one bounded owner comparison or emitted full trace events")
   _ <- bindHydratedInterfacePhase selected original
   _ <- bindHydratedInterfacePhase replacement receiving
-  putStrLn "ordinary mismatch diagnostics: correlated genuine competing owners; A=C, B=D, C/=D; original refusal and trace-off behavior preserved"
+  putStrLn "ordinary mismatch diagnostics: correlated genuine competing owners; A=C, B=D, C/=D; typed refusal and bounded trace-off observation preserved"
 
 requireOrdinaryAllocationRefusal :: Either InterfaceInputFailure HydratedExactInterfaces -> IO ()
 requireOrdinaryAllocationRefusal refused = case refused of

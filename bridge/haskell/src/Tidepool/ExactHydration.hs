@@ -162,7 +162,7 @@ import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Exts (keepAlive#)
 import GHC.IO (IO(..))
 import Tidepool.ExtractUtil (trySynchronous)
-import Tidepool.Logging (Logger, LogLevel(LogTrace), LogValue(..), loggerEnabled, readLogger, logTrace)
+import Tidepool.Logging (Logger, LogLevel(LogTrace, LogWarn), LogValue(..), loggerEnabled, readLogger, newLogger, logEvent, logTrace)
 import Tidepool.TurnSource (preambleImportMarker, ImportOrigin(..), ImportRendering, importRenderingSource, importRenderingOrigins)
 import Tidepool.ImportSyntax
   ( ImportDescriptor, describeImport, CapturedImportSyntax, captureImportSyntax
@@ -1842,33 +1842,45 @@ rereadHomeDetails home = evaluate (hm_details home)
 detailsRereadBudgetMicros :: Int
 detailsRereadBudgetMicros = 100000
 
-checkBoundDetails :: HasCallStack => Maybe PhaseBindObservation -> (String,String)
+-- The selected immutable HMI is the ordinary phase owner. Preserve both
+-- details-field evaluations, then recognize that exact owner or the exact
+-- details allocation shared by a different header/linkable view. Matching
+-- interface metadata alone cannot establish either identity.
+checkBoundOrdinaryHome :: HasCallStack => Maybe PhaseBindObservation -> (String,String)
   -> HomeModInfo -> HomeModInfo -> IO ()
-checkBoundDetails Nothing key expected present = do
+checkBoundOrdinaryHome Nothing key expected present = do
   expectedDetails <- evaluate (hm_details expected) >>= makeStableName
   presentDetails <- evaluate (hm_details present) >>= makeStableName
-  unless (expectedDetails == presentDetails) (refuseBoundDetails key)
-checkBoundDetails (Just observation@(PhaseBindObservation logger _ _ sampled)) key expected present = do
   expectedHome <- evaluate expected >>= makeStableName
   presentHome <- evaluate present >>= makeStableName
+  let sameHome = expectedHome == presentHome
+      sameDetails = expectedDetails == presentDetails
+  unless sameDetails (observeBoundOwnerComparison key sameHome)
+  unless (sameHome || sameDetails) (refuseBoundDetails key)
+checkBoundOrdinaryHome (Just observation@(PhaseBindObservation logger _ _ sampled)) key expected present = do
   valueA <- evaluate (hm_details expected)
   withLiveObservation valueA $ do
     nameA <- makeStableName valueA
     valueB <- evaluate (hm_details present)
     withLiveObservation valueB $ do
       nameB <- makeStableName valueB
-      let sameDetails = nameA == nameB
+      expectedHome <- evaluate expected >>= makeStableName
+      presentHome <- evaluate present >>= makeStableName
+      let sameHome = expectedHome == presentHome
+          sameDetails = nameA == nameB
           fields = phaseBindFields observation ++
             [("unit",LogText (fst key)),("module",LogText (snd key))
-            ,("selection",LogText "ordinary"),("same_home",LogBool (expectedHome == presentHome))
+            ,("selection",LogText "ordinary"),("same_home",LogBool sameHome)
             ,("same_details",LogBool sameDetails)
+            ,("owner_permitted",LogBool (sameHome || sameDetails))
             ,("selected_details_hint",LogInteger (fromIntegral (hashStableName nameA)))
             ,("current_details_hint",LogInteger (fromIntegral (hashStableName nameB)))
             ,("site",LogText (prettyCallStack callStack))]
       when (key `Set.member` sampled || not sameDetails) $
         logTrace logger "phase.bind_details" fields
-      unless sameDetails $ do
-        -- The original refusal is fixed before these bounded rereads. Their
+      unless sameDetails (observeBoundOwnerComparison key sameHome)
+      unless (sameHome || sameDetails) $ do
+        -- The owner refusal is fixed before these bounded rereads. Their
         -- outcome cannot admit the environment or replace its typed conflict.
         outcome <- trySynchronous $ timeout detailsRereadBudgetMicros $ do
           valueC <- rereadHomeDetails expected
@@ -1890,6 +1902,16 @@ checkBoundDetails (Just observation@(PhaseBindObservation logger _ _ sampled)) k
             (fields ++ [("budget_microseconds",LogInteger (fromIntegral detailsRereadBudgetMicros))])
           Right (Just ()) -> pure ()
         refuseBoundDetails key
+
+-- Record unequal evaluated details and the exact owner decision with bounded
+-- diagnostics even when full tracing is disabled.
+observeBoundOwnerComparison :: HasCallStack => (String,String) -> Bool -> IO ()
+observeBoundOwnerComparison key sameHome = do
+  thread <- show <$> myThreadId
+  logEvent (newLogger "tidepool.compiler.phase_home" LogWarn) LogWarn "phase.bind_owner_comparison"
+    [("unit",LogText (fst key)),("module",LogText (snd key)),("thread",LogText thread)
+    ,("same_home",LogBool sameHome),("same_details",LogBool False)
+    ,("owner_permitted",LogBool sameHome),("site",LogText (prettyCallStack callStack))]
 
 traceBootDetails :: HasCallStack => PhaseBindObservation -> (String,String)
   -> StableName ModDetails -> StableName ModDetails -> IO ()
@@ -2183,7 +2205,7 @@ bindHydratedInterfacePhase previous@HydratedExactInterfaces {heiClosure=closure@
         case owner of
           SessionHomeInterface _ -> checkInstalledInterfaceAllocation BindHydratedPhase key owner present
           _ -> do
-            checkBoundDetails observation key expected present
+            checkBoundOrdinaryHome observation key expected present
         pure (artifact,HydratedSelectedHome present)) rows
   pure HydratedExactInterfaces {heiEnvironment=environment,heiClosure=closure,heiPhaseHomes=selected}
 
