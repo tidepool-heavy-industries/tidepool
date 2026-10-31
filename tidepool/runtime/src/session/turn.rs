@@ -6108,9 +6108,24 @@ mod tests {
                                 .is_some_and(|span| span.file == "<cell>" && span.start_line == 1)),
                     "{diagnostics:?}"
                 );
+                let after = state.public_visibility_snapshot_in(source.scope()).unwrap();
                 assert_eq!(
-                    state.public_visibility_snapshot_in(source.scope()).unwrap(),
-                    before,
+                    (
+                        after.scope,
+                        after.epoch,
+                        after.declaration_tip,
+                        after.bindings,
+                        after.source_instances,
+                        after.source_selection
+                    ),
+                    (
+                        before.scope,
+                        before.epoch,
+                        before.declaration_tip,
+                        before.bindings,
+                        before.source_instances,
+                        before.source_selection
+                    ),
                     "rejected preparation cannot publish notebook state"
                 );
             }
@@ -6192,10 +6207,27 @@ mod tests {
                     "{diagnostics:?}"
                 );
             }
+            // Preparation may initialize a machine. Its public bindings,
+            // declarations and source selections still cannot advance.
+            let after = state.public_visibility_snapshot_in(source.scope()).unwrap();
             assert_eq!(
-                state.public_visibility_snapshot_in(source.scope()).unwrap(),
-                before,
-                "preparation does not execute the undefined target, request, or display"
+                (
+                    after.scope,
+                    after.epoch,
+                    after.declaration_tip,
+                    after.bindings,
+                    after.source_instances,
+                    after.source_selection
+                ),
+                (
+                    before.scope,
+                    before.epoch,
+                    before.declaration_tip,
+                    before.bindings,
+                    before.source_instances,
+                    before.source_selection
+                ),
+                "preparation cannot publish request bindings or declarations"
             );
         }
     }
