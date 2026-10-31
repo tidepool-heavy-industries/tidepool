@@ -862,10 +862,29 @@ async fn checked_terminal_reply_history(child_source: &'static str, has_prefix: 
                 panic!("one actual child installation");
             };
             let retained = installed.policy.retained_operation(child_context).unwrap();
+            let finalization = host
+                .while_host_running(tokio::time::timeout(
+                    COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
+                    async {
+                        loop {
+                            let observed = retained.finalization();
+                            if matches!(
+                                observed,
+                                exomonad_actor::HostedOperationFinalization::Settled(_)
+                            ) {
+                                break observed;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    },
+                ))
+                .await
+                .unwrap()
+                .expect("the exact child provider finalization settles");
             // Reply transfer publishes the native prefix while aborting
             // invocation-local context edits.
             assert_eq!(
-                retained.finalization(),
+                finalization,
                 exomonad_actor::HostedOperationFinalization::Settled(Ok(
                     exomonad_actor::ProviderFinalizationKind::Aborted
                 ))
