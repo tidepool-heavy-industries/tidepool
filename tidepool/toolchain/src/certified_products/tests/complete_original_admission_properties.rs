@@ -298,8 +298,9 @@ fn replay(count: usize, explicit_dependency: bool, tail: &[Operation]) {
     }
     let (last_inventory, last) = recover(&current);
     drop(current);
-    // Completed availability retains immutable proof custody, not live views.
-    assert_eq!(inventory.node_count(), 0);
+    // The completed selection carries its sealed compiler prefix, including
+    // that prefix's artifact custody, until the final selection owner drops.
+    assert!(inventory.node_count() > 0);
     assert!(completion.upgrade().is_some());
     assert!(selection.permits_native_group(authored_id, authored.owner(), ORDINALS[0]));
     drop(selection);
