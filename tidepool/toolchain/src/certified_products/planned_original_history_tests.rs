@@ -1274,6 +1274,44 @@ fn completed_output_support_is_built_once_and_reused_by_authored_closure() {
             "the owner closure carries support without reconstructing it"
         );
     }
+    let produced = issued
+        .certified
+        .source_selection()
+        .native_selections()
+        .find(|native| native.owner.module == module.module_name())
+        .unwrap();
+    let ReceiptNativeState::CompletedCurrent { receipt, .. } = &produced.state else {
+        panic!("the physical fixture must own a completed current product");
+    };
+    let publication_work = HostWorkObservation::new();
+    let publication = publication_work
+        .scope(|| {
+            issued
+                .completed_output()
+                .produced_authored_original_publication(
+                    &crate::declaration_join::ExactModuleIdentity {
+                        unit: "main".into(),
+                        module: module.module_name(),
+                    },
+                )
+        })
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        publication.produced_availability().unwrap(),
+        receipt
+    ));
+    assert!(publication.contains_original(original));
+    for counter in [
+        HostWorkCounter::CompilerOutputSupportConstruction,
+        HostWorkCounter::NativeCandidateIndexConstruction,
+    ] {
+        assert_eq!(
+            publication_work.snapshot().get(counter),
+            0,
+            "the publication subset borrows the completed support owner"
+        );
+    }
+    drop(publication);
     drop(issued);
     closure
         .validate_with(&mut crate::recovery_artifacts::PackageInterfaceValidation::default())
