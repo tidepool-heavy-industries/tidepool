@@ -156,6 +156,7 @@ import System.Directory (canonicalizePath)
 import GHC.Fingerprint.Type (Fingerprint)
 import System.IO (fixIO)
 import System.Mem.StableName (StableName, makeStableName, hashStableName)
+import System.Timeout (timeout)
 import GHC.Stack (HasCallStack, callStack, prettyCallStack)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Exts (keepAlive#)
@@ -1836,6 +1837,11 @@ rereadHomeDetails :: HomeModInfo -> IO ModDetails
 rereadHomeDetails home = evaluate (hm_details home)
 {-# NOINLINE rereadHomeDetails #-}
 
+-- A refused compilation must not wait on a contended lazy field merely to
+-- improve its diagnostics. This is an observation budget, not a work limit.
+detailsRereadBudgetMicros :: Int
+detailsRereadBudgetMicros = 100000
+
 checkBoundDetails :: HasCallStack => Maybe PhaseBindObservation -> (String,String)
   -> HomeModInfo -> HomeModInfo -> IO ()
 checkBoundDetails Nothing key expected present = do
@@ -1864,7 +1870,7 @@ checkBoundDetails (Just observation@(PhaseBindObservation logger _ _ sampled)) k
       unless sameDetails $ do
         -- The original refusal is fixed before these bounded rereads. Their
         -- outcome cannot admit the environment or replace its typed conflict.
-        outcome <- trySynchronous $ do
+        outcome <- trySynchronous $ timeout detailsRereadBudgetMicros $ do
           valueC <- rereadHomeDetails expected
           withLiveObservation valueC $ do
             nameC <- makeStableName valueC
@@ -1880,7 +1886,9 @@ checkBoundDetails (Just observation@(PhaseBindObservation logger _ _ sampled)) k
         case outcome of
           Left failure -> logTrace logger "phase.bind_reread_failed"
             (fields ++ [("detail",LogText (show failure))])
-          Right () -> pure ()
+          Right Nothing -> logTrace logger "phase.bind_reread_timeout"
+            (fields ++ [("budget_microseconds",LogInteger (fromIntegral detailsRereadBudgetMicros))])
+          Right (Just ()) -> pure ()
         refuseBoundDetails key
 
 traceBootDetails :: HasCallStack => PhaseBindObservation -> (String,String)
