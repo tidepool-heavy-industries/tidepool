@@ -6601,6 +6601,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         )
     })
     .unwrap();
+    drop(snapshot);
     let published_binding = mounted.binding();
     assert!(!before_binding_ids.contains(&published_binding));
     let view = resident
@@ -6687,6 +6688,7 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
         .current_decl_heads_in(public)
         .iter()
         .any(|(name, _)| name == "privateIncrement"));
+    drop(intent);
     assert!(matches!(
         fixture.resume_activation(&mut resident, activation),
         ResidentOutcome::Completed { .. }
