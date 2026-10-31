@@ -3535,6 +3535,42 @@ impl CheckedReturnGrant<'_> {
 }
 
 impl PrivateExecutionAdmission {
+    /// Authenticate an unchecked parked return without selecting a checked item.
+    pub(super) fn validate_unchecked_return(
+        &self,
+        session: &PersistentSession,
+        scope: ScopeId,
+    ) -> Result<(), SessionError> {
+        if !Arc::ptr_eq(&self.owner, session.admission_owner())
+            || self.owner_epoch != session.admission_owner().epoch()
+            || !session.has_lib()
+            || self.session != session.lib().session_id()
+            || self.library != session.lib().compile_view_identity
+            || scope != self.private_scope
+        {
+            return Err(super::SessionTransitionReason::OwnerChanged.into());
+        }
+        let state = self.state.lock();
+        if state.phase != PrivateExecutionPhase::Open
+            || self.frozen_intent().is_some()
+            || !matches!(state.authored, PrivateAuthoredProgram::Ready(_))
+        {
+            return Err(super::SessionTransitionReason::WrongPhase.into());
+        }
+        session.validate_lexical_scope_lease(scope, &self.scope_lease)?;
+        RuntimeOriginalSource::with_sources_and_targets(
+            [self.original_source()?],
+            [self.scope_lease.clone()],
+            |sources, _| {
+                super::RuntimeSourceAdmission::with_open_admissions(
+                    sources.iter().map(|source| source.source_admission()),
+                    || (),
+                )
+            },
+        )?;
+        Ok(())
+    }
+
     /// Select the exact active item; a nested callback hole is not its owner.
     pub fn capture_checked_return_owner(
         self: &Arc<Self>,

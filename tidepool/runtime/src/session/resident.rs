@@ -10469,13 +10469,14 @@ where
             .map_err(ResidentResumeError::into_inner)
     }
 
-    /// Select the root return belonging to this exact parked requester before
-    /// fencing its source. A stale child cannot select a later active item.
+    /// Select the checked return belonging to this exact parked requester before
+    /// fencing its source. An authenticated unchecked entry has no checked return;
+    /// a stale checked child cannot select a later active item.
     pub fn capture_checked_return_owner(
         &self,
         private: &Arc<super::PrivateExecutionAdmission>,
         hole: &ResidentHole,
-    ) -> Result<super::RuntimeCheckedReturnOwner, ResidentError> {
+    ) -> Result<Option<super::RuntimeCheckedReturnOwner>, ResidentError> {
         let entry = self
             .parked
             .iter()
@@ -10495,21 +10496,24 @@ where
             }
             HoleCheckedAuthority::BorrowedChild(child) => {
                 self.validate_child_callback(child)?;
-                child
-                    .checked
-                    .clone()
-                    .ok_or(super::SessionTransitionReason::WrongPhase)
-                    .map_err(SessionError::from)?
+                match child.checked.clone() {
+                    Some(borrow) => borrow,
+                    None => {
+                        private.validate_unchecked_return(&self.state, entry.seed.lexical_scope)?;
+                        return Ok(None);
+                    }
+                }
             }
             HoleCheckedAuthority::None => {
-                return Err(SessionError::from(super::SessionTransitionReason::WrongPhase).into());
+                private.validate_unchecked_return(&self.state, entry.seed.lexical_scope)?;
+                return Ok(None);
             }
         };
         let selected = private.capture_checked_return_owner(&self.state)?;
         if !selected.matches_borrow(&borrow) {
             return Err(SessionError::from(super::SessionTransitionReason::OwnerChanged).into());
         }
-        Ok(selected)
+        Ok(Some(selected))
     }
 
     /// [`Self::resume`] with authoritative pre-consume versus post-consume

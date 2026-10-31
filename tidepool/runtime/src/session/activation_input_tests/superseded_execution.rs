@@ -1012,10 +1012,12 @@ fn retired_checked_return_refuses_sibling_and_unknown_holes_without_consuming() 
     let parked = resident.state.parked_ids();
     resident
         .capture_checked_return_owner(&first, &first_hole)
-        .unwrap();
+        .unwrap()
+        .expect("the first checked root retains its return owner");
     resident
         .capture_checked_return_owner(&sibling, &sibling_hole)
-        .unwrap();
+        .unwrap()
+        .expect("the sibling checked root retains its return owner");
     for (execution, hole) in [(&first, &sibling_hole), (&sibling, &first_hole)] {
         let error = resident
             .capture_checked_return_owner(execution, hole)
@@ -1298,6 +1300,173 @@ fn child_hole(resident: &TestSession, outcome: ResidentOutcome, constructor: &st
     hole
 }
 
+fn unchecked_scope_entry(resident: &mut TestSession, recipe: &InputRecipe) -> RootCustody {
+    let source = format!(
+        "let uncheckedEntry :: Int -> Eff {} Int\n    uncheckedEntry _ =\n{}",
+        recipe.row,
+        include_str!("../fixtures/checked-child-scope.hs")
+            .lines()
+            .map(|line| format!("      {line}\n"))
+            .collect::<String>(),
+    );
+    let execution = begin_fixture_execution(resident);
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: execution.private_scope(),
+            ..resident.public_context()
+        })
+        .unwrap();
+    let (binders, compiled, admission) =
+        compile_checked_binding(resident, recipe, &source, execution.clone());
+    assert_eq!(binders.len(), 1);
+    assert!(matches!(
+        source_action(resident, |resident, settlement| resident
+            .run_bind_with_sites(
+                "uncheckedEntry",
+                compiled.code(),
+                &binders[0],
+                admission.value_generation().unwrap(),
+                settlement,
+            ))
+        .unwrap(),
+        ResidentOutcome::Completed { .. }
+    ));
+    publish_checked_fixture(resident, &execution, 1);
+    resident.set_run_context(resident.public_context()).unwrap();
+    resident.retire_scope(execution.private_scope());
+    resident
+        .retain_visible_binding_custody("uncheckedEntry")
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn unchecked_return_selection_authenticates_private_owner_and_callback_parent() {
+    let (_root, recipe, mut resident) = child_session(1952);
+    let entry = unchecked_scope_entry(&mut resident, &recipe);
+    let execution = begin_fixture_execution(&mut resident);
+    let sibling = begin_fixture_execution(&mut resident);
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: execution.private_scope(),
+            ..resident.public_context()
+        })
+        .unwrap();
+    let outcome = source_action(&mut resident, |resident, settlement| {
+        resident.run_protocol_entry_borrowed(&entry, 0, RealmId::ROOT, None, settlement)
+    })
+    .unwrap();
+    let parent = child_hole(&resident, outcome, "ScopeRunWith");
+    let parked = resident.state.parked_ids();
+    assert!(resident
+        .capture_checked_return_owner(&execution, &parent)
+        .unwrap()
+        .is_none());
+    for (owner, hole) in [
+        (&sibling, parent.clone()),
+        (&execution, ResidentHole::plain("unissued-unchecked-return")),
+    ] {
+        assert!(resident.capture_checked_return_owner(owner, &hole).is_err());
+        assert_eq!(resident.state.parked_ids(), parked);
+    }
+    let callback = resident
+        .capture_child_callback(&parent, RealmId::ROOT, ChildBorrowKind::SynchronousScope)
+        .unwrap()
+        .unwrap();
+    let realm = RealmId::fresh();
+    let outcome = resident
+        .run_scoped_child_entry(callback, 17, realm, &mut |_| {})
+        .unwrap();
+    let child = child_hole(&resident, outcome, "SleepWith");
+    assert!(resident
+        .capture_checked_return_owner(&execution, &child)
+        .unwrap()
+        .is_none());
+    assert!(resident.abort_continuation(parent.cont_id()).is_ok());
+    let parked = resident.state.parked_ids();
+    assert!(matches!(
+        resident.capture_checked_return_owner(&execution, &child),
+        Err(ResidentError::Session(SessionError::TransitionRefused(
+            crate::session::SessionTransitionReason::WrongPhase
+        )))
+    ));
+    assert_eq!(resident.state.parked_ids(), parked);
+    assert!(resident
+        .public_source
+        .original_source()
+        .admit_source()
+        .is_ok());
+    assert!(resident.abort_continuation(child.cont_id()).is_ok());
+    resident.close_realm(realm);
+    let outcome = source_action(&mut resident, |resident, settlement| {
+        resident.run_protocol_entry_borrowed(&entry, 0, RealmId::ROOT, None, settlement)
+    })
+    .unwrap();
+    let parent = child_hole(&resident, outcome, "ScopeRunWith");
+    assert!(resident
+        .capture_checked_return_owner(&execution, &parent)
+        .unwrap()
+        .is_none());
+    let proof = retire(&resident);
+    let parked = resident.state.parked_ids();
+    assert!(resident
+        .capture_checked_return_owner(&execution, &parent)
+        .is_err());
+    assert_eq!(resident.state.parked_ids(), parked);
+    assert!(resident.abort_continuation(parent.cont_id()).is_ok());
+    for execution in [execution, sibling] {
+        assert!(matches!(
+            resident
+                .settle_superseded_private_execution(&execution, &proof)
+                .unwrap(),
+            SupersededPrivateExecution::Empty { .. }
+        ));
+    }
+}
+
+#[test]
+fn unchecked_return_selection_refuses_frozen_execution_and_stale_epoch() {
+    let (_root, recipe, mut resident) = child_session(1953);
+    let entry = unchecked_scope_entry(&mut resident, &recipe);
+    let execution = begin_fixture_execution(&mut resident);
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: execution.private_scope(),
+            ..resident.public_context()
+        })
+        .unwrap();
+    let outcome = source_action(&mut resident, |resident, settlement| {
+        resident.run_protocol_entry_borrowed(&entry, 0, RealmId::ROOT, None, settlement)
+    })
+    .unwrap();
+    let parent = child_hole(&resident, outcome, "ScopeRunWith");
+    assert!(resident
+        .capture_checked_return_owner(&execution, &parent)
+        .unwrap()
+        .is_none());
+    let parked = resident.state.parked_ids();
+    let _frozen = resident.freeze_private_execution(&execution).unwrap();
+    assert!(resident
+        .capture_checked_return_owner(&execution, &parent)
+        .is_err());
+    assert_eq!(resident.state.parked_ids(), parked);
+    let next = resident
+        .state
+        .prepare_execution_admission_epoch_advance()
+        .unwrap();
+    resident
+        .state
+        .invalidate_execution_admissions_after_owner_transfer(next);
+    assert!(matches!(
+        resident.capture_checked_return_owner(&execution, &parent),
+        Err(ResidentError::Session(SessionError::TransitionRefused(
+            crate::session::SessionTransitionReason::OwnerChanged
+        )))
+    ));
+    assert_eq!(resident.state.parked_ids(), parked);
+    assert!(resident.abort_continuation(parent.cont_id()).is_ok());
+}
+
 #[test]
 fn scope_child_reentry_preserves_root_and_resuspends_after_retirement() {
     let (_root, recipe, mut resident) = child_session(1940);
@@ -1335,7 +1504,8 @@ fn scope_child_reentry_preserves_root_and_resuspends_after_retirement() {
     assert!(resident.parked_realm(&parent).is_some());
     let owner = resident
         .capture_checked_return_owner(&execution, &first)
-        .unwrap();
+        .unwrap()
+        .expect("the checked scope child selects its root return");
     let proof = retire_return(&resident, owner);
     let outcome = resident.resume_classified(first, (), &mut |_| {}).unwrap();
     let second = child_hole(&resident, outcome, "SleepWith");
@@ -1430,7 +1600,8 @@ fn green_child_runs_in_completed_parent_window_but_cannot_capture_reload() {
             .unwrap();
         let selected = resident
             .capture_checked_return_owner(&execution, &parent)
-            .unwrap();
+            .unwrap()
+            .expect("the checked parent selects its return");
         assert!(matches!(
             source_action(&mut resident, |resident, settlement| resident
                 .resume_classified(parent, 73_i64, settlement))
@@ -1527,7 +1698,8 @@ fn green_spawn_await_retired_return_keeps_root_parked_through_child_completion()
     let first = child_hole(&resident, outcome, "SleepWith");
     let owner = resident
         .capture_checked_return_owner(&execution, &first)
-        .unwrap();
+        .unwrap()
+        .expect("the checked green child selects its parked root return");
     let proof = retire_return(&resident, owner);
     let outcome = resident.resume_classified(first, (), &mut |_| {}).unwrap();
     let second = child_hole(&resident, outcome, "SleepWith");
@@ -1868,7 +2040,8 @@ fn stale_green_requester_cannot_capture_a_later_parked_root() {
     );
     let _current = resident
         .capture_checked_return_owner(&execution, &later)
-        .expect("the exact later root remains capturable");
+        .expect("the exact later root remains capturable")
+        .expect("the exact later root has a checked return");
     source_action(&mut resident, |resident, settlement| {
         resident.resume_classified(later, (), settlement)
     })

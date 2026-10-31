@@ -735,6 +735,87 @@ async fn standard_reload_retains_complete_large_source_receipts_after_publicatio
         let round = host.while_host_running(
             next_hosted_script_round(&mut requests, &mut pending, &root),
         ).await.unwrap();
+        let round = authored_cell(
+            host,
+            &mut requests,
+            &mut pending,
+            &root,
+            round,
+            "bind-before-unchanged",
+            include_str!("fixtures/coherent_reload_bind_a.hs"),
+        )
+        .await;
+        let generation_before_unchanged = selected_root_generation(host).await;
+        let unchanged_operation = round.operation("unchanged-reload");
+        let unchanged_context = super::embedded_harness::embedded_invocation_context(
+            &round.host_identity(),
+            &unchanged_operation,
+        )
+        .unwrap();
+        let unchanged_installation = host
+            .context
+            .observer
+            .installation(host.context.actor.identity())
+            .await;
+        let unchanged_instructions = round.request.instructions.clone();
+        let round = authored_reload(
+            host,
+            &mut requests,
+            &mut pending,
+            &root,
+            round,
+            "unchanged-reload",
+            "apply_draft",
+            serde_json::json!({
+                "accept_cache_invalidation":false, "also_check":["Project.Work"], "force":false,
+            }),
+        )
+        .await;
+        let unchanged = round.settled_output("unchanged-reload");
+        assert_eq!(unchanged["status"], "committed", "{unchanged}");
+        assert_reload_disposition(
+            &unchanged,
+            tidepool_runtime::session::WorkbenchOperationDisposition::Read,
+        );
+        assert!(unchanged["items"][0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("Configuration unchanged; notebook bindings preserved."));
+        assert_eq!(
+            selected_root_generation(host).await,
+            generation_before_unchanged
+        );
+        assert_eq!(round.request.instructions, unchanged_instructions);
+        let retained_unchanged = unchanged_installation
+            .policy
+            .retained_operation(unchanged_context)
+            .unwrap();
+        assert_eq!(
+            retained_unchanged.finalization(),
+            exomonad_actor::HostedOperationFinalization::Settled(Ok(
+                exomonad_actor::ProviderFinalizationKind::Completed
+            ))
+        );
+        let unchanged_reply = retained_unchanged.reply().unwrap().unwrap();
+        assert_eq!(
+            unchanged_reply.items[0].value.as_ref().unwrap()["Right"]["tag"],
+            "ReloadUnchanged"
+        );
+        let round = authored_cell(
+            host,
+            &mut requests,
+            &mut pending,
+            &root,
+            round,
+            "names-survive-unchanged",
+            "display (aOnly == 7 && aClosure 1 == 2)",
+        )
+        .await;
+        assert_eq!(
+            stages.staged.load(Ordering::SeqCst),
+            1,
+            "the unchanged named invocation prepared exactly once"
+        );
         let operation = round.operation("large-reload");
         let context = super::embedded_harness::embedded_invocation_context(
             &round.host_identity(), &operation,
@@ -748,7 +829,9 @@ async fn standard_reload_retains_complete_large_source_receipts_after_publicatio
             include_str!("fixtures/coherent_reload_work_b.hs")).unwrap();
         std::fs::write(authored.join("prompts/agent.md"),
             include_str!("fixtures/coherent_reload_prompt_b.md")).unwrap();
-        round.function("large-reload", "apply_draft", serde_json::json!({}));
+        round.function("large-reload", "apply_draft", serde_json::json!({
+            "accept_cache_invalidation":false, "also_check":["Project.Work"], "force":false,
+        }));
         let round = host.while_operation_succeeds(&operation,
             next_hosted_script_round(&mut requests, &mut pending, &root)).await.unwrap();
         let model = round.settled_output("large-reload");
@@ -801,12 +884,14 @@ async fn standard_reload_retains_complete_large_source_receipts_after_publicatio
         let retry = host.while_host_running(installation_a.policy.dispatch_boxed(
             exomonad_tool::ToolInvocation {
                 context: Some(context.clone()), name: "apply_draft".into(),
-                arguments: exomonad_tool::ToolArguments::Structured(serde_json::json!({})),
+                arguments: exomonad_tool::ToolArguments::Structured(serde_json::json!({
+                    "accept_cache_invalidation":false, "also_check":["Project.Work"], "force":false,
+                })),
             },
         )).await.unwrap().unwrap().into_json().unwrap();
         assert_eq!(retry, retained_reply, "the exact invocation reuses its original terminal");
         assert_eq!(selected_root_generation(host).await, generation_b);
-        assert_eq!(stages.staged.load(Ordering::SeqCst), 1,
+        assert_eq!(stages.staged.load(Ordering::SeqCst), 2,
             "exact terminal replay cannot prepare another reload");
         assert_eq!(authored_tool_names(&round.request), tools_a);
         assert_ne!(round.request.instructions, instructions_a);

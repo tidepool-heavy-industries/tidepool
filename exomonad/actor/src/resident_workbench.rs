@@ -15913,7 +15913,6 @@ where
             .with_machine(context, move |session, _, _| {
                 session
                     .capture_checked_return_owner(&execution.admission, &hole)
-                    .map(Some)
                     .map_err(ResidentActorWorkbenchError::Resident)
             })
             .await
