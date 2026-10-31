@@ -950,92 +950,102 @@ fn issued_offer_retention_preserves_historical_canonical_custody() {
 
 #[test]
 fn issued_offer_retention_preserves_materialization_parent_precedence() {
-    let offer_operation = std::sync::Arc::new(
-        tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-    );
-    let mut offer_validation =
-        crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
-    use crate::artifact_inventory::NativeOriginalRequirement;
-    let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER);
-    let inventory = ArtifactInventory::default();
-    let entry = Arc::new(
-        ArtifactEntry::original(producer.sha256(), product("RetentionFiles", 94)).unwrap(),
-    );
-    let source = inventory
-        .admit_shared(&inventory.empty_view(), vec![entry.clone()])
-        .unwrap();
-    let projection = CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap();
-    let context = ExactDeclarationContext::from_facts(DeclarationContextFacts {
-        producer: producer.sha256(),
-        compiler_support: recover_fixture_compiler_support(
-            projection.clone(),
-            source.clone(),
-            [],
-            &mut offer_validation,
-        )
-        .unwrap(),
-        lexical: Default::default(),
-        source_scope: Default::default(),
-        template_imports: None,
-    });
-    let proof = NativeOriginalRequirement::from_selected_view(entry.descriptor.id, &source)
-        .unwrap()
-        .unwrap();
-    let mut offers = Vec::new();
-    let mut eager_custody = Vec::new();
-    let mut completed = Vec::new();
-    for _ in 0..4 {
-        let issuer = source
-            .select_issued(
-                vec![],
-                &crate::artifact_inventory::ExactArtifactSelection::capture(&source),
-            )
-            .unwrap();
-        let metadata = projection
-            .project_metadata(issuer.metadata_snapshot())
-            .unwrap();
-        let owner = issuer
-            .retain_materialization(&metadata, |parents| {
-                context.materialize_retained_artifacts(
-                    &issuer,
-                    &metadata,
-                    parents,
-                    tempfile::tempdir().unwrap(),
-                    &RequestInputTransport::OwnedArena,
-                    None,
-                )
-            })
-            .unwrap();
-        let offer = fixture_compiler_support(
-            CompilerInputProjection::from_issued_entries(&[Arc::clone(&entry)]).unwrap(),
-            ArtifactView::clone(&issuer),
-            &mut offer_validation,
-        )
-        .issue_native_offer(
-            &entry.descriptor.owner,
-            Some(proof.clone()),
-            &mut offer_validation,
-        )
-        .unwrap();
-        eager_custody.push(eager_artifact_custody_reference(&issuer, &offer));
-        offers.push(offer);
-        completed.push(owner);
-    }
-    let observe_parents = |view: &ArtifactView| {
-        let metadata = projection
-            .project_metadata(view.metadata_snapshot())
-            .unwrap();
-        let mut observed = None;
-        let result = view.retain_materialization(&metadata, |parents| {
-            observed = Some(parents);
-            Err(failure(
-                "observe inherited materialization owners without publishing a result",
-            ))
-        });
-        assert!(result.is_err());
-        observed.expect("new merge has no completed local materialization")
-    };
     for order in [vec![0, 1, 2, 3], vec![3, 2, 1, 0], vec![1, 0, 1, 3, 2, 0]] {
+        let offer_operation = std::sync::Arc::new(
+            tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
+        );
+        let mut offer_validation =
+            crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
+        use crate::artifact_inventory::NativeOriginalRequirement;
+        let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER);
+        let inventory = ArtifactInventory::default();
+        let entry = Arc::new(
+            ArtifactEntry::original(producer.sha256(), product("RetentionFiles", 94)).unwrap(),
+        );
+        let source = inventory
+            .admit_shared(&inventory.empty_view(), vec![entry.clone()])
+            .unwrap();
+        let projection = CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap();
+        let context = ExactDeclarationContext::from_facts(DeclarationContextFacts {
+            producer: producer.sha256(),
+            compiler_support: recover_fixture_compiler_support(
+                projection.clone(),
+                source.clone(),
+                [],
+                &mut offer_validation,
+            )
+            .unwrap(),
+            lexical: Default::default(),
+            source_scope: Default::default(),
+            template_imports: None,
+        });
+        let proof = NativeOriginalRequirement::from_selected_view(entry.descriptor.id, &source)
+            .unwrap()
+            .unwrap();
+        let mut offers = Vec::new();
+        let mut eager_custody = Vec::new();
+        let mut completed = Vec::new();
+        let mut native_rows = Vec::new();
+        for _ in 0..4 {
+            let issuer = source
+                .select_issued(
+                    vec![],
+                    &crate::artifact_inventory::ExactArtifactSelection::capture(&source),
+                )
+                .unwrap();
+            let support =
+                fixture_compiler_support(projection.clone(), issuer, &mut offer_validation);
+            let issuer = support.artifacts();
+            let metadata = projection
+                .project_metadata(issuer.metadata_snapshot())
+                .unwrap();
+            let groups = issuer
+                .selected_native_binding_rows()
+                .1
+                .into_iter()
+                .collect();
+            let rows = support
+                .native_availability()
+                .issued_group_rows(&groups, &offer_validation.inventory)
+                .unwrap();
+            let owner = issuer
+                .retain_materialization(&metadata, |parents| {
+                    context.materialize_retained_artifacts(
+                        issuer,
+                        &metadata,
+                        parents,
+                        tempfile::tempdir().unwrap(),
+                        &RequestInputTransport::OwnedArena,
+                        Some(&rows),
+                    )
+                })
+                .unwrap();
+            native_rows.push(rows);
+            let offer = support
+                .issue_native_offer(
+                    &entry.descriptor.owner,
+                    Some(proof.clone()),
+                    &mut offer_validation,
+                )
+                .unwrap();
+            eager_custody.push(eager_artifact_custody_reference(&issuer, &offer));
+            offers.push(offer);
+            completed.push(owner);
+        }
+        let observe_parents = |view: &ArtifactView| {
+            let metadata = projection
+                .project_metadata(view.metadata_snapshot())
+                .unwrap();
+            let mut observed = None;
+            let result = view.retain_materialization(&metadata, |parents| {
+                observed = Some(parents);
+                Err(failure(
+                    "observe inherited materialization owners without publishing a result",
+                ))
+            });
+            assert!(result.is_err());
+            observed.expect("new merge has no completed local materialization")
+        };
         let selected = order
             .iter()
             .map(|index| offers[*index].clone())
@@ -1050,16 +1060,159 @@ fn issued_offer_retention_preserves_materialization_parent_precedence() {
             .unwrap();
         let expected_parents = observe_parents(&expected);
         let actual_parents = observe_parents(&actual);
-        assert_eq!(actual_parents.len(), expected_parents.len());
-        assert_eq!(actual_parents.len(), completed.len());
-        for (actual, expected) in actual_parents.iter().zip(&expected_parents) {
-            assert!(
-                Arc::ptr_eq(actual, expected),
-                "exact completed file owner and precedence must match the ordered fold"
-            );
-            assert!(actual.directory().path().exists());
+        let metadata = projection
+            .project_metadata(actual.metadata_snapshot())
+            .unwrap();
+        let groups = actual
+            .selected_native_binding_rows()
+            .1
+            .into_iter()
+            .collect();
+        for (index, offer) in offers.iter().enumerate() {
+            assert!(offers[index + 1..]
+                .iter()
+                .all(|other| !offer.same_issuance(other)));
         }
+        // Repeated references acquire no second custody owner. Physical file
+        // precedence follows the last distinct acquisition, not its last mention.
+        let mut acquired = BTreeSet::new();
+        let winner = order
+            .iter()
+            .copied()
+            .filter(|index| acquired.insert(*index))
+            .last()
+            .unwrap();
+        // Artifact caches retain files independently of opaque native rows.
+        // The fold and actual producer independently constrain file precedence.
+        let (files, _, _) = RetainedArtifactMaterialization::assert_same_custody_input_owners(
+            &actual_parents,
+            &expected_parents,
+            &metadata.retained,
+            &BTreeSet::new(),
+        );
+        assert!(files > 0);
+        let (rows, _, _) = RetainedArtifactMaterialization::assert_same_custody_input_owners(
+            &actual_parents,
+            &[completed[winner].clone()],
+            &metadata.retained,
+            &BTreeSet::new(),
+        );
+        assert!(rows > 0, "the history must retain physical file owners");
         assert_retention_result_matches(Ok(expected), Ok(actual));
+
+        let files = completed[winner]
+            .rows
+            .values()
+            .flat_map(|row| {
+                let mut files = vec![row.interface.path.clone()];
+                if let RetainedArtifactPayload::Native {
+                    product,
+                    certification_path,
+                    ..
+                } = &row.payload
+                {
+                    files.extend([product.path.clone(), certification_path.clone()]);
+                }
+                files
+            })
+            .map(|path| {
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect::<Vec<_>>();
+        let directory_owners = completed
+            .iter()
+            .map(|owner| {
+                (
+                    Arc::downgrade(owner._directory.as_ref().unwrap()),
+                    owner.directory().path().to_path_buf(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let retained_offers = context
+            .compiler_source_support()
+            .retain_offers(selected.iter().cloned())
+            .unwrap();
+        let metadata = projection
+            .project_metadata(retained_offers.artifacts().metadata_snapshot())
+            .unwrap();
+        let availability = RequestNativeAvailability::issue_checked(
+            retained_offers.compiler_roles(),
+            &metadata,
+            retained_offers.artifacts(),
+            &selected,
+        )
+        .unwrap();
+        let retained = retained_offers
+            .retain_normalized_availability(&availability)
+            .unwrap();
+        drop(retained_offers);
+        retained
+            .native_availability()
+            .validate_role_coverage(retained.compiler_roles())
+            .unwrap();
+        let retained_context = Arc::new(ExactDeclarationContext::from_facts(
+            DeclarationContextFacts {
+                producer: producer.sha256(),
+                compiler_support: retained.clone(),
+                lexical: Default::default(),
+                source_scope: Default::default(),
+                template_imports: None,
+            },
+        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let request = retained_context
+            .prepare_compilation(scratch.path(), PRODUCER)
+            .unwrap();
+        let original_native = &native_rows[winner];
+        assert!(
+            !original_native.is_empty(),
+            "the history must consume actual offered native rows"
+        );
+        assert_eq!(
+            original_native.keys().copied().collect::<BTreeSet<_>>(),
+            groups
+        );
+        for (binding, row) in original_native {
+            assert!(
+                Arc::ptr_eq(request.groups.issued_row(*binding).unwrap(), row),
+                "the request must consume the exact opaque native row issuer"
+            );
+        }
+        drop(actual_parents);
+        drop(expected_parents);
+        drop(selected_custody);
+        drop(selected);
+        drop(availability);
+        drop(eager_custody);
+        drop(offers);
+        drop(native_rows);
+        drop(completed);
+        drop(retained);
+        drop(retained_context);
+        drop(context);
+        drop(source);
+        let (selected_directory, selected_path) = &directory_owners[winner];
+        assert!(
+            selected_directory.upgrade().is_some() && selected_path.is_dir(),
+            "the request retains its selected input files after external custody drops"
+        );
+        request.validate_artifacts().unwrap();
+        assert!(!request.input_transport_files().is_empty());
+        for (path, bytes) in &files {
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                *bytes,
+                "the retained request owns usable original compiler inputs"
+            );
+        }
+        drop(request);
+        assert!(
+            directory_owners
+                .iter()
+                .all(|(owner, path)| owner.upgrade().is_none() && !path.exists()),
+            "last request custody releases every materialized directory"
+        );
     }
 }
 
