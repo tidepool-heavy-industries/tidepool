@@ -19030,7 +19030,7 @@ impl CertifiedArtifactGroupBindings {
         let (stamp, selected_bindings) = view.selected_native_binding_rows();
         let mut groups: Vec<PendingCertifiedGroup> = Vec::new();
         let mut positions = BTreeMap::<NativeGroupKey, usize>::new();
-        let mut selected = BTreeMap::new();
+        let mut selected = BTreeMap::<_, CertifiedGroupBindingEntry>::new();
         for binding in selected_bindings {
             let row = rows
                 .get(&binding)
@@ -19041,6 +19041,26 @@ impl CertifiedArtifactGroupBindings {
             };
             let index = if let Some(index) = positions.get(&key).copied() {
                 if !groups[index].same_issuance(row.product()) {
+                    if tracing::enabled!(target: "tidepool_toolchain::artifacts", tracing::Level::WARN)
+                    {
+                        let previous_binding = selected.iter().find_map(|(binding, entry)| {
+                            (entry.physical_index == index).then_some(binding)
+                        });
+                        let comparison = groups[index].compare_issuance(row.product());
+                        tracing::warn!(target: "tidepool_toolchain::artifacts",
+                            phase = "native_physical_issuer_conflict", ?key,
+                            ?previous_binding,
+                            previous_origin = ?NativeGroupRowOrigin::MaterializedRequest,
+                            incoming_binding = ?binding,
+                            incoming_origin = ?NativeGroupRowOrigin::MaterializedRequest,
+                            same_origin = comparison.same_origin,
+                            same_owner = comparison.same_owner,
+                            same_group_allocation = comparison.same_group_allocation,
+                            same_pending_imports_allocation = comparison.same_pending_imports_allocation,
+                            groups_equal = comparison.groups_equal,
+                            pending_imports_equal = comparison.pending_imports_equal,
+                            "materialized request has competing issued physical owners");
+                    }
                     return Err(failure(
                         "scoped aliases have competing physical row issuers",
                     ));
@@ -19182,6 +19202,7 @@ enum NativeGroupBaselineScope {
 /// The owner supplying a row at the selected physical-group join.
 #[derive(Clone, Copy, Debug)]
 enum NativeGroupRowOrigin {
+    MaterializedRequest,
     DemandBaseline,
     TargetBaseline,
     WorldStageBaseline,
@@ -19269,9 +19290,11 @@ fn certify_artifact_view_groups(
         if let Some(position) = current_positions.get(&key) {
             let candidate: &PendingCertifiedGroup = &current[*position];
             if !candidate.same_issuance(group) {
-                let (previous_binding, previous_origin) = &inherited_origins[&key];
-                let comparison = candidate.compare_issuance(group);
-                tracing::warn!(target: "tidepool_toolchain::artifacts",
+                if tracing::enabled!(target: "tidepool_toolchain::artifacts", tracing::Level::WARN)
+                {
+                    let (previous_binding, previous_origin) = &inherited_origins[&key];
+                    let comparison = candidate.compare_issuance(group);
+                    tracing::warn!(target: "tidepool_toolchain::artifacts",
                         phase = "native_physical_issuer_conflict", ?key,
                         ?previous_binding, ?previous_origin,
                         incoming_binding = ?binding, incoming_origin = ?origin,
@@ -19282,6 +19305,7 @@ fn certify_artifact_view_groups(
                         groups_equal = comparison.groups_equal,
                         pending_imports_equal = comparison.pending_imports_equal,
                         "selected physical group has competing issued owners");
+                }
                 return Err(failure(
                     "scoped aliases have competing physical row issuers",
                 ));
