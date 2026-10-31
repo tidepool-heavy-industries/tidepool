@@ -10045,7 +10045,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_equivalent_wrapper_replacement_closes_all_views() {
+    fn narrowing_keeps_selected_acquisitions_across_equivalent_payload_wrappers() {
         let offer_operation = std::sync::Arc::new(
             tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
         );
@@ -10086,20 +10086,25 @@ mod tests {
                 source.native_offers.iter().cloned(),
             )
             .unwrap();
-        for (_, row) in rebuilt.selected.iter() {
-            for (binding, entry) in row.bindings() {
-                assert!(
-                    Arc::ptr_eq(
-                        entry,
-                        rebuilt
-                            .artifacts
-                            .lease
-                            .payloads
-                            .get(&binding.artifact)
-                            .expect("final acquired wrapper")
-                    ),
-                    "closed support rows reference the final acquired wrappers"
-                );
+        let retained_graph = rebuilt.artifacts.capture_graph_selection();
+        for (owner, row) in rebuilt.selected.iter() {
+            let selected = &source.selected[owner];
+            for ((binding, entry), (selected_binding, selected_entry)) in
+                row.bindings().zip(selected.bindings())
+            {
+                assert_eq!(binding, selected_binding);
+                assert!(Arc::ptr_eq(entry, selected_entry));
+                assert!(retained_graph.bindings.contains(binding));
+                let payload = rebuilt
+                    .artifacts
+                    .lease
+                    .payloads
+                    .get(&binding.artifact)
+                    .expect("retained payload wrapper");
+                // The payload representative can change its outer allocation;
+                // selection keeps the exact issued owner and graph binding.
+                assert!(entry.same_issued_facts(payload));
+                assert!(entry.same_issuing_authority(payload));
             }
         }
         // The maintained facts are exactly the maps of the closed views; a

@@ -14605,18 +14605,26 @@ pub(crate) fn assert_world_foreign_output_refusal(
         .unwrap()
         .typed_entry()
         .unwrap();
-    // Each admission binds a fresh reservation into the segment digest, even
-    // when the two compiles produce the same nominal entry facts.
+    // Fresh reservations change both the segment digest and its generated
+    // scaffold module. The two admissions retain the same named entry shape.
     assert_ne!(foreign_entry.plan_digest(), actual_entry.plan_digest());
-    assert_eq!(foreign_entry.origin(), actual_entry.origin());
-    assert_eq!(foreign_entry.entry(), actual_entry.entry());
+    for (foreign, actual) in [
+        (foreign_entry.origin(), actual_entry.origin()),
+        (foreign_entry.entry(), actual_entry.entry()),
+    ] {
+        assert_ne!(foreign.module, actual.module);
+        assert_eq!(foreign.unit, actual.unit);
+        assert_eq!(foreign.namespace, actual.namespace);
+        assert_eq!(foreign.occurrence, actual.occurrence);
+        assert_eq!(foreign.record_parent, actual.record_parent);
+    }
     assert_eq!(
         foreign_entry.original_ordinal(),
         actual_entry.original_ordinal()
     );
     assert!(
         !foreign.belongs_to_world_item(program, 0),
-        "shared entry facts do not change the distinct admission issuer"
+        "the same entry shape does not change the distinct admission issuer"
     );
     let error = pending
         .admit_item(program, foreign.clone(), &produced)
