@@ -717,8 +717,8 @@ fn retire_return(
 
 #[test]
 fn retired_checked_returns_preserve_results_and_discard_unpublished_captures() {
-    // The ordinary observation owner retains its value for later presentation.
-    // Its immediate result is an opaque capture marker, not a forced Int.
+    // An authored binding retains its value for later presentation. Its
+    // immediate result is an opaque capture marker, not a forced Int.
     let ordinary_result = {
         let (_root, recipe, mut resident) =
             session_with_effects(1908, &[tidepool_mcp::sleep_decl()]);
@@ -727,7 +727,7 @@ fn retired_checked_returns_preserve_results_and_discard_unpublished_captures() {
             &mut resident,
             &recipe,
             execution.clone(),
-            "sleep (milliseconds 1) >> pure (41 :: Int)",
+            "ordinaryResult <- sleep (milliseconds 1) >> pure (41 :: Int)",
         );
         let outcome = source_action(&mut resident, |resident, settlement| {
             resident.resume_classified(hole, (), settlement)
@@ -744,7 +744,7 @@ fn retired_checked_returns_preserve_results_and_discard_unpublished_captures() {
         result
     };
     let cases = [
-        ("sleep (milliseconds 1) >> pure (41 :: Int)", vec![]),
+        ("returnedObservation <- sleep (milliseconds 1) >> pure (41 :: Int)", vec!["returnedObservation"]),
         ("returnedValue <- sleep (milliseconds 1) >> pure (41 :: Int)", vec!["returnedValue"]),
         ("(returnedLeft, returnedRight) <- sleep (milliseconds 1) >> pure (41 :: Int, 42 :: Int)", vec!["returnedLeft", "returnedRight"]),
         ("_ <- sleep (milliseconds 1)", vec![]),
