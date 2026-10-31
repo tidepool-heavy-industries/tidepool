@@ -4605,6 +4605,104 @@ mod authored_tests {
 
     #[test]
     #[ignore = "requires the matched Haskell worker and frontend"]
+    fn authored_output_in_recovered_context_retains_originals_after_request_release() {
+        let fixture = owned_join_recovery_fixture();
+        let context = Arc::new(fixture.recovered.clone());
+        let original_root = fixture.original_root;
+        let request_root = tempfile::tempdir().unwrap();
+        let module = SessionModule::lib(Generation(3));
+        let source = include_str!("../tests/fixtures/owned-declaration/G3.hs");
+        let path = request_root.path().join(module.relative_hs_path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, source).unwrap();
+        let authored = Arc::new(
+            crate::artifacts::test_support::certify_authored_declaration_in_context(
+                module,
+                &path,
+                source,
+                &[request_root.path().to_path_buf()],
+                request_root.path(),
+                context.clone(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            authored.product().module_interface().origin(),
+            crate::certified_products::CanonicalOrigin::NativeAuthoredDeclaration { generation: 3 }
+        );
+        assert_eq!(
+            authored.toolchain_identity_sha256(),
+            context.toolchain_identity_sha256()
+        );
+        let owner = ExactModuleIdentity {
+            unit: authored.product().owner().unit.clone(),
+            module: module.module_name(),
+        };
+        let joined = ExactModuleIdentity {
+            unit: owner.unit.clone(),
+            module: SessionModule::lib(Generation(2)).module_name(),
+        };
+        assert!(authored
+            .original_home_imports()
+            .any(|(actual, imports)| actual == &owner && imports == [joined.clone()]));
+        let retained = ExactDeclarationContext::new(
+            &[authored.clone()],
+            &[],
+            vec![
+                ExactLexicalNode {
+                    owner: joined.clone(),
+                    imports: Vec::new(),
+                },
+                ExactLexicalNode {
+                    owner,
+                    imports: vec![joined],
+                },
+            ],
+        )
+        .unwrap();
+        let fresh_root = retained.authored_native_root(3).unwrap();
+        assert_ne!(fresh_root, original_root);
+        assert_eq!(retained.authored_native_root(1).unwrap(), original_root);
+        let inherited = context
+            .recovery_products()
+            .into_iter()
+            .map(|product| {
+                (
+                    product.owner().clone(),
+                    product.product_bytes().to_vec(),
+                    product.interface_bytes().to_vec(),
+                )
+            })
+            .collect::<Vec<_>>();
+        drop(authored);
+        drop(context);
+        drop(fixture);
+        drop(request_root);
+        for (owner, product_bytes, interface_bytes) in inherited {
+            let products = retained.recovery_products();
+            let actual = products
+                .iter()
+                .find(|product| product.owner() == &owner)
+                .unwrap();
+            assert_eq!(actual.product_bytes(), product_bytes);
+            assert_eq!(actual.interface_bytes(), interface_bytes);
+        }
+        let durable = tempfile::tempdir().unwrap();
+        let payloads = retained
+            .materialize_recovery_artifacts(
+                durable.path(),
+                &BTreeSet::from([original_root, fresh_root]),
+            )
+            .unwrap();
+        assert_eq!(
+            payloads.len(),
+            2,
+            "both exact original payloads survive request release"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the matched Haskell worker and frontend"]
     fn owned_join_retains_original_products_and_recovers_after_all_request_scratch_is_deleted() {
         let fixture = owned_join_recovery_fixture();
         assert_interface_only_recovery(&fixture);
