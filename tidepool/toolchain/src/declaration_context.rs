@@ -24382,6 +24382,13 @@ mod tests {
             .unwrap();
             issue_fixture_compiler_support(projection.clone(), artifacts, &mut validation)
                 .unwrap()
+                .retain_normalized_availability(
+                    output
+                        .compiler_inputs()
+                        .compiler_source_support()
+                        .native_availability(),
+                )
+                .unwrap()
                 .retain_offers(output.compiler_inputs().native_offers().iter().cloned())
                 .unwrap()
         };
@@ -24404,6 +24411,28 @@ mod tests {
         let empty_demand = context_for_support(&support_for_demand(
             crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
         ));
+        let empty_support = empty_demand.compiler_source_support();
+        let original_id = ArtifactEntry::original(issuer.owner.facts.producer, consumer.clone())
+            .unwrap()
+            .descriptor
+            .id;
+        assert!(
+            matches!(empty_support.checked_native_input_decision(original_id, ArtifactEntry::canonical_artifact_id(consumer.module_interface()), consumer.owner()).unwrap(), crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
+        );
+        assert_eq!(
+            empty_support
+                .native_availability()
+                .permits(original_id, consumer.owner(), 7),
+            Some(true)
+        );
+        assert!(empty_support
+            .native_offers()
+            .iter()
+            .any(|offer| offer.original() == original_id && offer.is_full()));
+        assert!(empty_support
+            .artifacts()
+            .entries_for_artifacts(&BTreeSet::from([original_id]))
+            .is_ok());
         let context = context_for_support(&support_for_demand(
             crate::artifact_inventory::NativeArtifactDemand::AllGroups,
         ));
@@ -24448,6 +24477,10 @@ mod tests {
                 Vec::new(),
                 &mut validation,
             )?;
+            assert!(physical
+                .physical_cohort()
+                .producer_certificates()
+                .is_empty());
             let observed =
                 AuthenticatedTargetImports::issue(&prepared, &accepted, &validation.inventory)
                     .map_err(compiler_evidence_failure)?;
@@ -30996,10 +31029,10 @@ mod tests {
                         .all(|produced| produced.descriptor.owner == entry.descriptor.owner),
                     "inherited TYPE inputs are not newly produced values"
                 );
-                issue_fixture_compiler_support(projection.clone(), artifacts, &mut validation)
-                    .unwrap()
-                    .retain_offers(output.compiler_inputs().native_offers().iter().cloned())
-                    .unwrap()
+                crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
+                    output.compiler_inputs(),
+                )
+                .unwrap()
             };
             Arc::new(
                 context
@@ -31680,10 +31713,10 @@ mod tests {
                     .all(|produced| produced.descriptor.owner == entry.descriptor.owner),
                 "inherited TYPE inputs are not newly produced values"
             );
-            issue_fixture_compiler_support(projection.clone(), artifacts, &mut validation)
-                .unwrap()
-                .retain_offers(output.compiler_inputs().native_offers().iter().cloned())
-                .unwrap()
+            crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
+                output.compiler_inputs(),
+            )
+            .unwrap()
         };
         let context = Arc::new(
             initial

@@ -1795,6 +1795,11 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                                     &continued,
                                     &mut validation,
                                 )?;
+                                assert!(stage
+                                    .captured_stage()
+                                    .physical_cohort()
+                                    .producer_certificates()
+                                    .is_empty());
                                 let targets = ORDINALS
                                     .iter()
                                     .map(|ordinal| {
@@ -1845,12 +1850,32 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                                 ),
                             )
                             .unwrap()
+                            .retain_normalized_availability(full.native_availability())
+                            .unwrap()
                             .retain_offers(full.native_offers().iter().cloned())
                             .unwrap();
                         assert!(
                             matches!(empty_support.checked_native_input_decision(root_id, canonical, product.owner()).unwrap(),
                             InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
                         );
+                        for ordinal in ORDINALS {
+                            assert_eq!(
+                                empty_support.native_availability().permits(
+                                    root_id,
+                                    product.owner(),
+                                    ordinal
+                                ),
+                                Some(true)
+                            );
+                        }
+                        assert!(empty_support
+                            .native_offers()
+                            .iter()
+                            .any(|offer| offer.original() == root_id && offer.is_full()));
+                        assert!(empty_support
+                            .artifacts()
+                            .entries_for_artifacts(&BTreeSet::from([root_id]))
+                            .is_ok());
                         let empty = receive(
                             crate::declaration_context::OriginalCompilerInputs::from_issued_support(
                                 &empty_support,
@@ -1867,7 +1892,7 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                                 error.native_refusal,
                                 Some(NativeAdmissionRefusal::RootChoiceExplicitEmpty { .. })
                             ),
-                            "the empty continuation must keep its typed root-choice refusal"
+                            "the empty continuation must keep its typed root-choice refusal: {error:?}"
                         );
                         let private =
                             crate::declaration_context::OriginalCompilerInputs::from_issued_support(

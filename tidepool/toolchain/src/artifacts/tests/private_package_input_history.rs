@@ -425,12 +425,28 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         &mut PackageInterfaceValidation::default(),
     )
     .unwrap()
+    .retain_normalized_availability(full_support.native_availability())
+    .unwrap()
     .retain_offers(full_support.native_offers().iter().cloned())
     .unwrap();
     assert!(
         matches!(empty_support.checked_native_input_decision(original_id, canonical, original.owner()).unwrap(),
         crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
     );
+    assert_eq!(
+        empty_support
+            .native_availability()
+            .permits(original_id, original.owner(), ORDINAL),
+        Some(true)
+    );
+    assert!(empty_support
+        .native_offers()
+        .iter()
+        .any(|offer| offer.original() == original_id && offer.is_full()));
+    assert!(empty_support
+        .artifacts()
+        .entries_for_artifacts(&BTreeSet::from([original_id]))
+        .is_ok());
     let empty_request = public
         .prepare_compilation_with_private_input(
             &directory.path().join("empty-private-inputs"),
@@ -453,6 +469,11 @@ fn private_original_package_witness_survives_sparse_literal_target() {
             &mut target_validation,
         )
         .unwrap();
+    assert!(empty_fixed
+        .captured_stage()
+        .physical_cohort()
+        .producer_certificates()
+        .is_empty());
     let observed = certified_products::AuthenticatedTargetImports::issue(
         &target,
         &accepted,
@@ -470,8 +491,11 @@ fn private_original_package_witness_survives_sparse_literal_target() {
             &mut target_validation,
         )
         .unwrap_err();
-    assert!(matches!(refusal, CompileError::ArtifactInventory(error)
-        if matches!(error.native_refusal, Some(crate::artifact_inventory::NativeAdmissionRefusal::RootChoiceExplicitEmpty { .. }))));
+    assert!(
+        matches!(&refusal, CompileError::ArtifactInventory(error)
+        if matches!(error.native_refusal, Some(crate::artifact_inventory::NativeAdmissionRefusal::RootChoiceExplicitEmpty { .. }))),
+        "{refusal:?}"
+    );
     let request = public
         .prepare_compilation_with_private_input(
             &directory.path().join("private-inputs"),

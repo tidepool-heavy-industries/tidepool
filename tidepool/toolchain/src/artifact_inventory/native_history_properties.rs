@@ -1911,8 +1911,32 @@ fn complete_output_and_support_merge_keep_issued_custody_distinct_from_demand() 
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
         )
         .unwrap()
+        .retain_normalized_availability(merged.native_availability())
+        .unwrap()
         .retain_offers(merged.native_offers().iter().cloned())
         .unwrap();
+        let root_entry = &catalog.originals[0];
+        let ArtifactPayload::Original(root_product) = &root_entry.payload else {
+            unreachable!()
+        };
+        let root_id = root_entry.descriptor.id;
+        assert!(
+            matches!(empty_choices.checked_native_input_decision(root_id, ArtifactEntry::canonical_artifact_id(root_product.module_interface()), root_product.owner()).unwrap(), super::InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
+        );
+        assert_eq!(
+            empty_choices
+                .native_availability()
+                .permits(root_id, root_product.owner(), 3),
+            Some(true)
+        );
+        assert!(empty_choices
+            .native_offers()
+            .iter()
+            .any(|offer| offer.original() == root_id && offer.is_full()));
+        assert!(empty_choices
+            .artifacts()
+            .entries_for_artifacts(&BTreeSet::from([root_id]))
+            .is_ok());
         let full_empty = empty_choices
             .close_request(
                 None,
@@ -1956,6 +1980,11 @@ fn complete_output_and_support_merge_keep_issued_custody_distinct_from_demand() 
             let physical = receiving_inventory
                 .bind_segment(inputs.artifacts(), vec![], &continuation, &mut validation)
                 .unwrap();
+            assert!(physical
+                .captured_stage()
+                .physical_cohort()
+                .producer_certificates()
+                .is_empty());
             let root_entry = catalog.originals.first().expect("actual history root");
             let (prepared, accepted) =
                 super::tests::source_target_data(&[(root_entry.as_ref(), 3)]);
