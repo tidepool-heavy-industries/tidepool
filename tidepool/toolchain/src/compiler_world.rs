@@ -6334,16 +6334,23 @@ impl WorldCellPreparationObservation {
             truncated |= prefix.len() != text.len();
             prefix.to_owned()
         };
-        let stderr = capture(String::from_utf8_lossy(response.stderr()).trim());
         let total = response.diagnostics.len();
         let mut diagnostics = Vec::new();
+        // Structured compiler explanations are primary. A large stderr stream
+        // cannot consume their allowance before the message and span arrive.
         for mut diagnostic in response.diagnostics.into_iter().take(16) {
+            diagnostic.message = capture(&diagnostic.message);
             if let Some(span) = &mut diagnostic.span {
                 span.file = capture(&span.file);
+                if span.file.is_empty() {
+                    diagnostic.span = None;
+                }
             }
-            diagnostic.message = capture(&diagnostic.message);
-            diagnostics.push(diagnostic);
+            if !diagnostic.message.is_empty() || diagnostic.span.is_some() {
+                diagnostics.push(diagnostic);
+            }
         }
+        let stderr = capture(String::from_utf8_lossy(&response.stderr).trim());
         truncated |= diagnostics.len() != total;
         Self {
             stderr,
@@ -10786,24 +10793,52 @@ mod answer_tests {
                 "first acquisition failure"
             );
         }
+        let mut competing = (0..32)
+            .map(|_| crate::diag::ExtractDiag {
+                span: None,
+                severity: crate::diag::DiagnosticSeverity::Error,
+                message: "additional compiler explanation".to_owned(),
+            })
+            .collect::<Vec<_>>();
+        competing[0] = crate::diag::ExtractDiag {
+            span: Some(crate::diag::DiagSpan {
+                file: "Authored.hs".to_owned(),
+                start_line: 2,
+                start_col: 3,
+                end_line: 2,
+                end_col: 12,
+            }),
+            severity: crate::diag::DiagnosticSeverity::Error,
+            message: "primary compiler explanation".to_owned(),
+        };
         let large = WorldCellPreparationObservation::capture(WorldCellCompilerObservation {
             stderr: Arc::from("界😀".repeat(4096).into_bytes()),
-            diagnostics: (0..32)
-                .map(|_| crate::diag::ExtractDiag {
-                    span: None,
-                    severity: crate::diag::DiagnosticSeverity::Error,
-                    message: "unretained tail".to_owned(),
-                })
-                .collect(),
+            diagnostics: competing,
         });
         assert!(large.truncated);
         assert_eq!(large.diagnostics.len(), 16);
-        assert!(large.stderr.len() <= 4096);
+        assert!(large.stderr.len() < 4096);
         assert!(!large.stderr.contains('\u{fffd}'));
+        assert_eq!(large.diagnostics[0].message, "primary compiler explanation");
+        assert_eq!(
+            large.diagnostics[0].span.as_ref().unwrap().file,
+            "Authored.hs"
+        );
         assert!(large
             .diagnostics
             .iter()
-            .all(|diagnostic| diagnostic.message.is_empty()));
+            .all(|diagnostic| !diagnostic.message.is_empty()));
+        let empty = WorldCellPreparationObservation::capture(WorldCellCompilerObservation {
+            stderr: Arc::from(&b"refusal reason"[..]),
+            diagnostics: vec![crate::diag::ExtractDiag {
+                span: None,
+                severity: crate::diag::DiagnosticSeverity::Error,
+                message: String::new(),
+            }],
+        });
+        assert!(empty.diagnostics.is_empty());
+        assert!(empty.truncated);
+        assert_eq!(empty.stderr, "refusal reason");
     }
 
     #[test]
