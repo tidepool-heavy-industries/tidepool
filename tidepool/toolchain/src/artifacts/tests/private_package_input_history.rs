@@ -419,12 +419,13 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         matches!(full_support.checked_native_input_decision(original_id, canonical, original.owner()).unwrap(),
         crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) if choices.contains_key(&ORDINAL))
     );
-    let empty_support = crate::declaration_context::recover_fixture_compiler_support(
+    let empty_support = crate::declaration_context::issue_fixture_compiler_support(
         full_support.projection().clone(),
         full_support.artifacts().clone(),
-        full_support.native_offers().iter().cloned(),
         &mut PackageInterfaceValidation::default(),
     )
+    .unwrap()
+    .retain_offers(full_support.native_offers().iter().cloned())
     .unwrap();
     assert!(
         matches!(empty_support.checked_native_input_decision(original_id, canonical, original.owner()).unwrap(),

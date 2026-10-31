@@ -1838,13 +1838,14 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             InputNativeDecision::IssuedChoices(choices) if choices.len() == ORDINALS.len())
                         );
                         let empty_support =
-                            crate::declaration_context::recover_fixture_compiler_support(
+                            crate::declaration_context::issue_fixture_compiler_support(
                                 full.projection().clone(),
                                 full.artifacts().clone(),
-                                full.native_offers().iter().cloned(),
                                 &mut crate::recovery_artifacts::PackageInterfaceValidation::default(
                                 ),
                             )
+                            .unwrap()
+                            .retain_offers(full.native_offers().iter().cloned())
                             .unwrap();
                         assert!(
                             matches!(empty_support.checked_native_input_decision(root_id, canonical, product.owner()).unwrap(),

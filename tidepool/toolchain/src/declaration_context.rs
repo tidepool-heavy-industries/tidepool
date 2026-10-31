@@ -24380,10 +24380,10 @@ mod tests {
                 &mut validation,
             )
             .unwrap();
-            crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
-                output.compiler_inputs(),
-            )
-            .unwrap()
+            issue_fixture_compiler_support(projection.clone(), artifacts, &mut validation)
+                .unwrap()
+                .retain_offers(output.compiler_inputs().native_offers().iter().cloned())
+                .unwrap()
         };
         let context_for_support = |support: &crate::artifact_inventory::CompilerSourceSupport| {
             let mut context = publication
@@ -30996,10 +30996,10 @@ mod tests {
                         .all(|produced| produced.descriptor.owner == entry.descriptor.owner),
                     "inherited TYPE inputs are not newly produced values"
                 );
-                crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
-                    output.compiler_inputs(),
-                )
-                .unwrap()
+                issue_fixture_compiler_support(projection.clone(), artifacts, &mut validation)
+                    .unwrap()
+                    .retain_offers(output.compiler_inputs().native_offers().iter().cloned())
+                    .unwrap()
             };
             Arc::new(
                 context
@@ -31680,10 +31680,10 @@ mod tests {
                     .all(|produced| produced.descriptor.owner == entry.descriptor.owner),
                 "inherited TYPE inputs are not newly produced values"
             );
-            crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
-                output.compiler_inputs(),
-            )
-            .unwrap()
+            issue_fixture_compiler_support(projection.clone(), artifacts, &mut validation)
+                .unwrap()
+                .retain_offers(output.compiler_inputs().native_offers().iter().cloned())
+                .unwrap()
         };
         let context = Arc::new(
             initial

@@ -1903,9 +1903,17 @@ fn complete_output_and_support_merge_keep_issued_custody_distinct_from_demand() 
         )
         .unwrap();
         assert!(merged.artifacts().selected_native_groups().is_empty());
-        // Full availability alone retains an explicit empty input choice.
-        // Only the same finished producer's selected closure opts into bodies.
-        let full_empty = merged
+        // Checked input acquisition records the empty native choice independently
+        // of retained Full offers; the producer closure opts into bodies.
+        let empty_choices = crate::declaration_context::issue_fixture_compiler_support(
+            merged.projection().clone(),
+            merged.artifacts().clone(),
+            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+        )
+        .unwrap()
+        .retain_offers(merged.native_offers().iter().cloned())
+        .unwrap();
+        let full_empty = empty_choices
             .close_request(
                 None,
                 &crate::declaration_context::ProtectedScaffoldRequirements::default(),
