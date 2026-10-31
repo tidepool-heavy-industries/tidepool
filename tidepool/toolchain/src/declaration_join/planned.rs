@@ -916,8 +916,12 @@ mod tests {
             )
             .unwrap();
         let stage = crate::declaration_context::CapturedCompilerStage::issue(
-            selection, &compiled, compiled_originals.clone(), &mut offer_validation,
-        ).unwrap();
+            selection,
+            &compiled,
+            compiled_originals.clone(),
+            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+        )
+        .unwrap();
         let originals = stage.output().selected_original_closure().unwrap();
         let original_graph = originals.native_closure().capture_graph_selection();
         let available = compiled_originals
@@ -1028,7 +1032,10 @@ mod tests {
             .all(|edge| view.binding_dependencies().contains(edge)));
     }
 
-    fn issued_originals(
+    // Emit one synthetic compiler cohort from the declared product list.
+    // Decoded certificate witnesses are valid fixture bytes; this does not
+    // restore a compiler input selection or turn retained roles into output.
+    fn issue_fixture_original_closure(
         products: &[CertifiedRecoveryProduct],
     ) -> Result<crate::certified_products::SelectedOriginalClosure, CompileError> {
         let view = crate::declaration_context::certified_product_artifact_view(
@@ -1057,10 +1064,14 @@ mod tests {
             )
             .map_err(|error| contract(error.to_string()))?;
         let stage = crate::declaration_context::CapturedCompilerStage::issue(
-            selection, &view, entries,
+            selection,
+            &view,
+            entries,
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
         )?;
-        stage.output().selected_original_closure()
+        stage
+            .output()
+            .selected_original_closure()
             .map_err(|error| contract(error.to_string()))
     }
 
@@ -1591,7 +1602,7 @@ mod tests {
             module: "A".into(),
         };
         let admit = |selected: &[CertifiedRecoveryProduct]| {
-            let originals = issued_originals(selected)?;
+            let originals = issue_fixture_original_closure(selected)?;
             let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
             ValidatedAuthoredClosure::admit(
                 &originals,
@@ -1606,7 +1617,7 @@ mod tests {
             .materialize()
         };
         let before = ORIGINAL_PRODUCT_DECODES.with(std::cell::Cell::get);
-        let originals = issued_originals(&products).unwrap();
+        let originals = issue_fixture_original_closure(&products).unwrap();
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
         let ((interfaces, facts_work), (_, facts_copied)) =
             crate::recovery_artifacts::observe_native_materialization(|| {
@@ -1751,7 +1762,7 @@ mod tests {
             admit(&products[..1]).is_err(),
             "selected source closure must be complete"
         );
-        let repeated = issued_originals(&[
+        let repeated = issue_fixture_original_closure(&[
             products[0].clone(),
             products[0].clone(),
             products[1].clone(),
@@ -1781,7 +1792,7 @@ mod tests {
         );
         assert!(admit(&[products[0].clone(), wrong_version]).is_err());
         let cold_before = ORIGINAL_PRODUCT_DECODES.with(std::cell::Cell::get);
-        let finalized = issued_originals(&certified).unwrap();
+        let finalized = issue_fixture_original_closure(&certified).unwrap();
         assert_eq!(finalized.products().len(), certified.len());
         assert!(finalized
             .products()
@@ -1892,7 +1903,7 @@ mod tests {
         let empty = recovered_witness_fixtures(&[fixture_finalized_product(empty, [1; 32])])
             .remove(0)
             .product;
-        issued_originals(std::slice::from_ref(&empty)).unwrap();
+        issue_fixture_original_closure(std::slice::from_ref(&empty)).unwrap();
         let products = vec![consumer, empty];
         let evidence = products
             .iter()
@@ -1910,7 +1921,7 @@ mod tests {
             module: "Consumer".into(),
         };
         let admit = |selected: &[CertifiedRecoveryProduct]| {
-            let originals = issued_originals(selected)?;
+            let originals = issue_fixture_original_closure(selected)?;
             let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
             ValidatedAuthoredClosure::admit(
                 &originals,
@@ -1929,7 +1940,7 @@ mod tests {
             admit(&products).is_err(),
             "zero-group home cannot be treated as a package"
         );
-        let originals = issued_originals(&products[..1]).unwrap();
+        let originals = issue_fixture_original_closure(&products[..1]).unwrap();
         let captured = originals.products()[0]
             .original_native()
             .package_interfaces()
