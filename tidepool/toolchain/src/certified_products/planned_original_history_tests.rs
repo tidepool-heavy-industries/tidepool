@@ -1209,3 +1209,73 @@ fn selected_planned_original_matches_generated_issue_and_retention_history() {
         panic!("planned original history property failed: {error}");
     }
 }
+
+#[test]
+fn completed_output_support_is_built_once_and_reused_by_authored_closure() {
+    use crate::host_work::{HostWorkCounter, HostWorkObservation};
+
+    let root = tempfile::tempdir().unwrap();
+    let producer = [0x35; 32];
+    let module = SessionModule::lib(Generation(7));
+    let include = [root.path().to_path_buf()];
+    let pending =
+        issue_planned_original_with_source_value(root.path(), module, &producer, &include, 1, 1, 3);
+    let stage_work = HostWorkObservation::new();
+    let issued = stage_work.scope(|| pending.complete_native_availability(&producer));
+    assert_eq!(
+        stage_work
+            .snapshot()
+            .get(HostWorkCounter::CompilerOutputSupportConstruction),
+        1,
+        "the physical output issues one support owner",
+    );
+    assert_eq!(
+        stage_work
+            .snapshot()
+            .get(HostWorkCounter::NativeCandidateIndexConstruction),
+        0,
+        "output normalization has no request candidate consumer",
+    );
+    let original = crate::artifact_inventory::ArtifactEntry::original_artifact_id(
+        CanonicalProducerIdentity::from_producer_bytes(&producer).sha256(),
+        &issued.certified.data().recovery_products[0],
+    );
+    let closure_work = HostWorkObservation::new();
+    let closure = closure_work
+        .scope(|| {
+            issued
+                .completed_output()
+                .selected_authored_original_closure("main", &module.module_name())
+        })
+        .unwrap();
+    assert_eq!(closure.products().len(), 1);
+    assert_eq!(closure.products()[0].owner().module, module.module_name());
+    assert!(closure.contains_original(original));
+    assert_eq!(
+        closure.native_closure().selected_native_groups(),
+        [7, 11]
+            .into_iter()
+            .map(
+                |original_ordinal| crate::artifact_inventory::NativeGroupKey {
+                    artifact: original,
+                    original_ordinal,
+                }
+            )
+            .collect(),
+        "the authored consumer selects the actual complete two-group product",
+    );
+    for counter in [
+        HostWorkCounter::CompilerOutputSupportConstruction,
+        HostWorkCounter::NativeCandidateIndexConstruction,
+    ] {
+        assert_eq!(
+            closure_work.snapshot().get(counter),
+            0,
+            "the owner closure carries support without reconstructing it"
+        );
+    }
+    drop(issued);
+    closure
+        .validate_with(&mut crate::recovery_artifacts::PackageInterfaceValidation::default())
+        .unwrap();
+}
