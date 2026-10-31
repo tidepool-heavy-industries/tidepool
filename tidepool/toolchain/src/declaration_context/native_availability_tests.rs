@@ -6944,8 +6944,13 @@ fn native_availability_preserves_ambiguity_and_explicit_selection_refuses_confli
             &validation.inventory,
         )
         .unwrap();
-    let stage =
-        CapturedCompilerStage::issue(selection_b, &physical, Vec::new(), &mut validation).unwrap();
+    let stage = CapturedCompilerStage::issue(
+        selection_b,
+        &output_inventory.empty_view(),
+        vec![entries[1].clone()],
+        &mut validation,
+    )
+    .unwrap();
     let explicit_b = stage.compiler_inputs().as_ref().clone();
     assert!(matches!(ExactCompileContext::new(Arc::new(ambiguous))
         .prepare_compilation_with_private_input(&root.path().join("selected-b"), PRODUCER, None, Some(explicit_b)),

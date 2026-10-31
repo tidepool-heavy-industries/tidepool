@@ -755,10 +755,29 @@ fn raw_original_rebinding_refuses_each_exact_unearned_group() {
             .into_iter()
             .all(|group| transferred_groups.contains(&group)));
 
-        assert_eq!(
-            transferred.artifacts().selected_native_binding_rows().1,
-            admitted.selected_native_binding_rows().1
-        );
+        for id in &selected.selected {
+            let entry = admitted
+                .entries()
+                .into_iter()
+                .find(|entry| entry.descriptor.id == *id)
+                .unwrap();
+            let recorded = transferred
+                .recorded_rows()
+                .get(&entry.descriptor.owner)
+                .unwrap();
+            let Some(crate::exact_context::RecordedNativeChoices::Issued { groups }) =
+                recorded.native_choices()
+            else {
+                panic!("the transferred Original retains its issued exact group choices");
+            };
+            let expected = admitted
+                .selected_native_binding_rows()
+                .1
+                .into_iter()
+                .filter(|group| group.binding.artifact() == *id)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(groups.values().copied().collect::<BTreeSet<_>>(), expected);
+        }
 
         assert_eq!(selected.products().len(), 1);
         assert_eq!(selected.products()[0].owner(), product.owner());
@@ -953,10 +972,29 @@ fn selected_planned_original_survives_multiversion_custody_at_consumer_boundary(
             .into_iter()
             .all(|group| transferred_groups.contains(&group)));
 
-        assert_eq!(
-            transferred.artifacts().selected_native_binding_rows().1,
-            admitted.selected_native_binding_rows().1
-        );
+        for id in &originals.selected {
+            let entry = admitted
+                .entries()
+                .into_iter()
+                .find(|entry| entry.descriptor.id == *id)
+                .unwrap();
+            let recorded = transferred
+                .recorded_rows()
+                .get(&entry.descriptor.owner)
+                .unwrap();
+            let Some(crate::exact_context::RecordedNativeChoices::Issued { groups }) =
+                recorded.native_choices()
+            else {
+                panic!("the transferred Original retains its issued exact group choices");
+            };
+            let expected = admitted
+                .selected_native_binding_rows()
+                .1
+                .into_iter()
+                .filter(|group| group.binding.artifact() == *id)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(groups.values().copied().collect::<BTreeSet<_>>(), expected);
+        }
 
         assert_eq!(originals.products().len(), 1);
         assert_eq!(originals.products()[0].owner(), &selected_owner);
@@ -1179,10 +1217,29 @@ fn selected_planned_original_matches_generated_issue_and_retention_history() {
                 .into_iter()
                 .all(|group| transferred_groups.contains(&group)));
 
-            assert_eq!(
-                transferred.artifacts().selected_native_binding_rows().1,
-                admitted.selected_native_binding_rows().1
-            );
+            for id in &selected.selected {
+                let entry = admitted
+                    .entries()
+                    .into_iter()
+                    .find(|entry| entry.descriptor.id == *id)
+                    .unwrap();
+                let recorded = transferred
+                    .recorded_rows()
+                    .get(&entry.descriptor.owner)
+                    .unwrap();
+                let Some(crate::exact_context::RecordedNativeChoices::Issued { groups }) =
+                    recorded.native_choices()
+                else {
+                    panic!("the transferred Original retains its issued exact group choices");
+                };
+                let expected = admitted
+                    .selected_native_binding_rows()
+                    .1
+                    .into_iter()
+                    .filter(|group| group.binding.artifact() == *id)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(groups.values().copied().collect::<BTreeSet<_>>(), expected);
+            }
 
             prop_assert_eq!(selected.products().len(), 1);
             prop_assert_eq!(selected.products()[0].owner(), &selected_owner);
