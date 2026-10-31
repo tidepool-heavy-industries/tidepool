@@ -1089,7 +1089,7 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
                     &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
                 )
                 .unwrap();
-            let inherited = OriginalCompilerInputs::from_issued_support(types.clone());
+            let inherited = OriginalCompilerInputs::from_issued_support(&types);
             fresh_selection.seal_compiler_prefix(&inherited);
             let fresh_stage = crate::declaration_context::CapturedCompilerStage::issue(
                 fresh_selection,
