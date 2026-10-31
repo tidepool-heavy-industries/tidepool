@@ -3707,6 +3707,31 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
 }
 
 #[test]
+fn activation_ownerless_heap_text_mounts_and_reads_through_issued_interface() {
+    let fixture = InputFixture::compile_with_imports(
+        include_str!("fixtures/activation-input-heap-text.hs"),
+        false,
+        SessionId(1851),
+        &["qualified Data.Text as Text", "qualified GHC.Exts as Exts"],
+    );
+    let mut resident = fixture.fresh();
+    let reservation = fixture.start(&mut resident);
+    let (submission, activation) = fixture.deliver(&mut resident, reservation, 1);
+    let site = parked_site(&mut resident, &activation);
+    let realm = resident.parked_realm(&activation).unwrap();
+    let input = resident.capture_activation_input(&activation, realm, site).unwrap();
+    let engine = resident.state.prepared_mut().unwrap();
+    let handle = engine.prepared_handle_of(input.custody.handle.unwrap()).unwrap();
+    assert!(engine.owner_of_handle(handle).is_none(), "fixture must be an evaluated heap constructor without a descriptor owner");
+    let (owner, interface) = issued_captured_input(&mut resident, input, fixture.recipe.clone());
+    let mounted = mount_original(&mut resident, owner, interface);
+    original_value_probe(&mut resident, &fixture.recipe, "read (Text.unpack sessionInput) :: Int", 42);
+    drop(mounted);
+    assert!(matches!(fixture.resume_activation(&mut resident, activation), ResidentOutcome::Completed { .. }));
+    assert!(matches!(settle_request_submission(&mut resident, submission), ResidentOutcome::Completed { .. }));
+}
+
+#[test]
 fn activation_function_input_preserves_value_across_repeated_checked_mounts() {
     let fixture = InputFixture::compile(
         include_str!("fixtures/activation-input-function.hs"),
