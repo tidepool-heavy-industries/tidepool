@@ -51,7 +51,7 @@ import Tidepool.ExactHydration
   , serializeOriginalInterface, readExactIfaceArtifacts, hydrateExactScope, exactInterfaceSummary
   , captureCompletedInterfaceInputs, emptyHydratedInterfaceClosure, retainInstalledInterfaceInputs
   , readVerifiedExactIfaceClosure, hydrateInterfaceInputs, hydratedExactEnvironment
-  , hydratedInterfaceProduct, bindHydratedInterfacePhase
+  , hydratedInterfaceProduct, bindHydratedInterfacePhase, hydratedClosureAsCapturedInputs, hydratedExactInterfaces
   , HydratedExactInterfaces
   , InterfaceInputFailure(..), PhaseHomeConflictReason(..), PhaseHomeOperation(..) )
 import Tidepool.DeclarationJoin
@@ -139,6 +139,19 @@ withOrdinaryPhaseAllocations use = withTiming $ withScratch $ \work -> do
     BS.writeFile interfacePath bytes
     let artifact = ExactIfaceArtifact "main" "OrdinaryPhaseAllocation" interfacePath (digest bytes) []
         absent = hscUpdateHPT (\table -> delFromHpt table name) original
+    completedInputs <- either throwIO pure (hydratedClosureAsCapturedInputs closure)
+    headerView <- hydrateInterfaceInputs absent completedInputs
+    header <- case hydratedExactInterfaces headerView of
+      [(_,actual)] -> pure actual
+      _ -> fail "ordinary header view lost its unique issued home"
+    originalHome <- evaluate home >>= makeStableName
+    headerHome <- evaluate header >>= makeStableName
+    originalDetails <- evaluate (hm_details home) >>= makeStableName
+    headerDetails <- evaluate (hm_details header) >>= makeStableName
+    unless (originalHome /= headerHome && originalDetails == headerDetails)
+      (fail "completed acquisition did not issue a distinct header view of the same details owner")
+    _ <- bindHydratedInterfacePhase selected (hydratedExactEnvironment headerView)
+    _ <- bindHydratedInterfacePhase headerView (hydratedExactEnvironment headerView)
     captured <- readVerifiedExactIfaceClosure absent [artifact] >>= either fail pure
     replacement <- hydrateInterfaceInputs absent captured
     let receiving = hydratedExactEnvironment replacement
