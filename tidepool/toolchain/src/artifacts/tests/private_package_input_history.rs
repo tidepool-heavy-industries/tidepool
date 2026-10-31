@@ -433,12 +433,12 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         matches!(empty_support.checked_native_input_decision(original_id, canonical, original.owner()).unwrap(),
         crate::artifact_inventory::InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
     );
-    assert_eq!(
-        empty_support
-            .native_availability()
-            .permits(original_id, original.owner(), ORDINAL),
-        Some(true)
-    );
+    let availability = empty_support
+        .native_availability()
+        .issued_row(original_id)
+        .unwrap();
+    assert_eq!(availability.original_owner(), original.owner());
+    assert!(availability.permits(ORDINAL));
     assert!(empty_support
         .native_offers()
         .iter()

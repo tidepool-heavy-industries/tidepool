@@ -1923,12 +1923,12 @@ fn complete_output_and_support_merge_keep_issued_custody_distinct_from_demand() 
         assert!(
             matches!(empty_choices.checked_native_input_decision(root_id, ArtifactEntry::canonical_artifact_id(root_product.module_interface()), root_product.owner()).unwrap(), super::InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
         );
-        assert_eq!(
-            empty_choices
-                .native_availability()
-                .permits(root_id, root_product.owner(), 3),
-            Some(true)
-        );
+        let availability = empty_choices
+            .native_availability()
+            .issued_row(root_id)
+            .unwrap();
+        assert_eq!(availability.original_owner(), root_product.owner());
+        assert!(availability.permits(3));
         assert!(empty_choices
             .native_offers()
             .iter()

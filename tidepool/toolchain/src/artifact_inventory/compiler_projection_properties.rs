@@ -1855,14 +1855,12 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             InputNativeDecision::IssuedChoices(choices) if choices.is_empty())
                         );
                         for ordinal in ORDINALS {
-                            assert_eq!(
-                                empty_support.native_availability().permits(
-                                    root_id,
-                                    product.owner(),
-                                    ordinal
-                                ),
-                                Some(true)
-                            );
+                            let availability = empty_support
+                                .native_availability()
+                                .issued_row(root_id)
+                                .unwrap();
+                            assert_eq!(availability.original_owner(), product.owner());
+                            assert!(availability.permits(ordinal));
                         }
                         assert!(empty_support
                             .native_offers()
