@@ -32024,7 +32024,8 @@ mod tests {
                 None,
                 &acquired,
             )
-            .unwrap_err();
+            .err()
+            .expect("HiddenNative must remain outside the selected source graph");
         assert!(
             matches!(&cold_refusal, CompileError::ExactImportWitness(error)
             if error.import == identity("fixture", "HiddenNative")
@@ -32100,7 +32101,8 @@ mod tests {
                 None,
                 &next,
             )
-            .unwrap_err();
+            .err()
+            .expect("HiddenNative must remain outside the selected source graph");
         assert!(
             matches!(&retained_refusal, CompileError::ExactImportWitness(error)
             if error.import == identity("fixture", "HiddenNative")

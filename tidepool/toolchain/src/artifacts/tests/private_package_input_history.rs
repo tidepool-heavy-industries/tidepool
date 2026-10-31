@@ -563,6 +563,17 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         if binder == &reader())
     );
 
+    let selected_groups =
+        crate::declaration_context::certify_issued_artifact_view_groups_with_validation(
+            admitted.artifacts(),
+            &fixed.data().groups,
+            None,
+            &mut target_validation,
+        )
+        .unwrap();
+    let admitted = admitted
+        .with_certified_groups(Arc::new(selected_groups))
+        .unwrap();
     let resolved = admitted.resolve_sources().unwrap();
     assert_eq!(resolved.groups(), &BTreeSet::from([initial_binding]));
     assert!(matches!(
