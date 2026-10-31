@@ -191,7 +191,7 @@ import Tidepool.PreparedFacts (PreparedFacts(..), extractPreparedFacts)
 import GHC.Types.Name (nameModule_maybe)
 import GHC.Types.Var (varName)
 import Tidepool.CompileInput (writeCompileInputProof)
-import Tidepool.DiagJson (InputRejection(..), DependencyLoadFailure(..), Diag(..), DiagSeverity(..), diagsFromSourceError)
+import Tidepool.DiagJson (SourceRejection(..), InputRejection(..), DependencyLoadFailure(..), Diag(..), DiagSeverity(..), diagsFromSourceError)
 import Tidepool.ExecutionSchema
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencyModule(..), DependencyImport(..)
@@ -2303,8 +2303,11 @@ sourceFailureDiagnostics :: IO a -> IO (Either [Diag] a)
 sourceFailureDiagnostics action = (Right <$> action) `catches`
   [ Handler (pure . Left . diagsFromSourceError)
   , Handler dependencyFailure
+  , Handler structuredFailure
   ]
   where
+    structuredFailure (SourceDiagnostics diagnostics) = pure (Left diagnostics)
+    structuredFailure failure = throwIO failure
     dependencyFailure (DependencySourceFailure diagnostics) = pure (Left diagnostics)
     dependencyFailure failure = throwIO failure
 

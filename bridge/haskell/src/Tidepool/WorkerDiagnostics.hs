@@ -54,7 +54,9 @@ sourceFailureDiagnostics exception = case fromException exception of
   Just (sourceError :: SourceError) -> Just (diagsFromSourceError sourceError)
   Nothing -> case fromException exception of
     Just (DependencySourceFailure diagnostics) -> Just diagnostics
-    _ -> Nothing
+    _ -> case fromException exception of
+      Just (SourceDiagnostics diagnostics) -> Just diagnostics
+      _ -> Nothing
 
 renderInspectionDiagnostics :: [Diag] -> String
 renderInspectionDiagnostics = intercalate "\n" . map render
@@ -108,6 +110,7 @@ failureDiagnostics e =
             Nothing -> case fromException e of
               Just (SourceRejection message) ->
                 (ReportSourceFailure, [Diag Nothing DiagError message])
+              Just (SourceDiagnostics diagnostics) -> (ReportSourceFailure, diagnostics)
               Nothing -> case fromException e of
                 Just (LocatedCellRejection (CellSourceSpan sl sc el ec) message) ->
                   (ReportSourceFailure,

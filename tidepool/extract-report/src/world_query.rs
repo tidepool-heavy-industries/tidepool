@@ -30,7 +30,8 @@ pub struct ClosedModuleAbsence {
     pub source_domain: [u8; 32],
     pub package_profile: [u8; 32],
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WorldQueryRejection {
     Unsupported,
     Unavailable,

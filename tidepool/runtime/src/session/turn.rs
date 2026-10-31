@@ -6026,6 +6026,181 @@ mod tests {
     }
 
     #[test]
+    fn held_world_agent_spec_names_fail_as_source_diagnostics_before_publication() {
+        use crate::session::world_cell_test_support::{
+            begin_state_fixture_execution, fixture_cell_recipe,
+            plan_state_fixture_specification_for, InputRecipe,
+        };
+        use crate::session::{ModuleEnv, PersistentSession, SessionLib, SourceImports};
+        use tidepool_testing::effect_surface::TestEffectSurface;
+        tidepool_testing::eval_harness::require_extract();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("PersonaEffects.hs"),
+            "{-# LANGUAGE DataKinds #-}\nmodule PersonaEffects where\nimport Tidepool.Effects.Core (Console)\ntype PersonaEffects = '[Console]\n").unwrap();
+        let effects = TestEffectSurface::minimal(&[tidepool_mcp::console_decl()]).unwrap();
+        let mut includes = effects.include_paths().to_vec();
+        includes.insert(0, root.path().to_owned());
+        let preamble = insert_preamble_imports(
+            effects.preamble(),
+            "qualified PersonaEffects as Spec\nTidepool.Inspection (display)",
+        );
+        let recipe = InputRecipe::capture(preamble, effects.row().to_owned(), includes);
+        let exact = "p6 :: AgentSpec tools Spec.PersonaEffects -> AgentSpec tools Spec.PersonaEffects\np6 = id\ndisplay \"AgentSpec sig ok\"";
+        for (index, (source_text, accepted)) in [
+            (exact.to_owned(), false),
+            (
+                format!("import Tidepool.Agent.Contract (AgentSpec)\n{exact}"),
+                true,
+            ),
+            (
+                format!(
+                    "import qualified Tidepool.Agent.Contract as Contract\n{}",
+                    exact.replace("AgentSpec tools", "Contract.AgentSpec tools")
+                ),
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session = tempfile::tempdir().unwrap();
+            let lib = SessionLib::open(
+                tidepool_repr::SessionId(1050 + index as u64),
+                session.path(),
+                ModuleEnv::standalone_default(),
+            )
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
+            let mut state = PersistentSession::new(Some(lib), 1024 * 1024);
+            let source = state.mint_notebook_scope_with_lease(None).unwrap();
+            let execution = begin_state_fixture_execution(&mut state, &source, &recipe);
+            let before = state.public_visibility_snapshot_in(source.scope()).unwrap();
+            let specification =
+                fixture_cell_recipe(&recipe, &source_text, &SourceImports::default());
+            let admission =
+                plan_state_fixture_specification_for(&mut state, execution, specification).unwrap();
+            let result = tidepool_testing::with_settlement(|settlement| {
+                compile_cell_program_admitted(admission, settlement)
+            });
+            if accepted {
+                let (checked, _) = result.unwrap();
+                assert_eq!(
+                    checked.items.len(),
+                    2,
+                    "declaration and display are checked together"
+                );
+            } else {
+                let failure = result
+                    .err()
+                    .expect("missing type import must fail before execution");
+                let CellCheckCause::Compiler(CompileError::Diagnostics(diagnostics)) =
+                    failure.cause
+                else {
+                    panic!("missing AgentSpec must be ordinary source diagnostics: {failure:?}");
+                };
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.message.contains("AgentSpec")
+                            && diagnostic
+                                .span
+                                .as_ref()
+                                .is_some_and(|span| span.file == "<cell>" && span.start_line == 1)),
+                    "{diagnostics:?}"
+                );
+                assert_eq!(
+                    state.public_visibility_snapshot_in(source.scope()).unwrap(),
+                    before,
+                    "rejected preparation cannot publish notebook state"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn held_world_request_progress_types_require_concrete_annotations_before_effects() {
+        use crate::session::world_cell_test_support::{
+            begin_state_fixture_execution, fixture_cell_recipe,
+            plan_state_fixture_specification_for, InputRecipe,
+        };
+        use crate::session::{ModuleEnv, PersistentSession, SessionLib, SourceImports};
+        use tidepool_testing::effect_surface::TestEffectSurface;
+        tidepool_testing::eval_harness::require_extract();
+        let effects = TestEffectSurface::minimal(&[tidepool_mcp::console_decl()]).unwrap();
+        let mut includes = effects.include_paths().to_vec();
+        includes.push(tidepool_testing::eval_harness::actor_sources_path());
+        let preamble = insert_preamble_imports(effects.preamble(),
+            "Tidepool.Agent.Reply (Replies)\nTidepool.Actors.Internal.Agent (requestWithProgress, defaultRequestOptions, AgentRef)\nTidepool.Inspection (display)");
+        let recipe = InputRecipe::capture(preamble, "'[Replies, Console]".to_owned(), includes);
+        for (index, (applications, binding, accepted)) in [
+            ("", "Right (req, prog)", false),
+            ("@Text", "Right (req, prog)", false),
+            ("@Text @Text", "Right (req, prog)", true),
+            ("@Text @Text", "response", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session = tempfile::tempdir().unwrap();
+            let lib = SessionLib::open(
+                tidepool_repr::SessionId(1060 + index as u64),
+                session.path(),
+                ModuleEnv::standalone_default(),
+            )
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
+            let mut state = PersistentSession::new(Some(lib), 1024 * 1024);
+            let source = state.mint_notebook_scope_with_lease(None).unwrap();
+            let execution = begin_state_fixture_execution(&mut state, &source, &recipe);
+            let before = state.public_visibility_snapshot_in(source.scope()).unwrap();
+            let source_text = format!("{binding} <- requestWithProgress {applications} (undefined :: AgentRef) (\"probe\" :: Text) defaultRequestOptions\ndisplay (\"compiled\" :: Text)");
+            let specification =
+                fixture_cell_recipe(&recipe, &source_text, &SourceImports::default());
+            let admission =
+                plan_state_fixture_specification_for(&mut state, execution, specification).unwrap();
+            let result = tidepool_testing::with_settlement(|settlement| {
+                compile_cell_program_admitted(admission, settlement)
+            });
+            if accepted {
+                assert!(
+                    result.is_ok(),
+                    "explicit types must accept both binding forms: {:?}",
+                    result.err()
+                );
+            } else {
+                let failure = result
+                    .err()
+                    .expect("unconstrained request types must fail before execution");
+                let CellCheckCause::Compiler(CompileError::Diagnostics(diagnostics)) =
+                    failure.cause
+                else {
+                    panic!(
+                        "unresolved authored request type must be a source diagnostic: {failure:?}"
+                    );
+                };
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.message.contains("unresolved")
+                            && diagnostic
+                                .message
+                                .contains("requestWithProgress @Text @Text")
+                            && diagnostic
+                                .span
+                                .as_ref()
+                                .is_some_and(|span| span.file == "<cell>" && span.start_line == 1)),
+                    "{diagnostics:?}"
+                );
+            }
+            assert_eq!(
+                state.public_visibility_snapshot_in(source.scope()).unwrap(),
+                before,
+                "preparation does not execute the undefined target, request, or display"
+            );
+        }
+    }
+
+    #[test]
     fn dependency_load_errors_keep_source_spans_and_allow_a_valid_retry() {
         use crate::session::world_cell_test_support::{
             begin_state_fixture_execution, fixture_cell_recipe,

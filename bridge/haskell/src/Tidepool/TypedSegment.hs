@@ -18,7 +18,8 @@ module Tidepool.TypedSegment
   ) where
 
 import Tidepool.TypedSegment.Types
-import Control.Exception (throwIO)
+import Control.Exception (throwIO, catch)
+import Tidepool.DiagJson (Diag(..), DiagSeverity(..), SourceRejection(..), spanOf)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Data (Data, Typeable, cast, gmapQ)
@@ -45,6 +46,7 @@ import GHC.Core.Utils (exprType)
 import GHC.Iface.Env (allocateGlobalBinder)
 import GHC.Types.Name.Occurrence (mkVarOcc)
 import GHC.Types.SrcLoc (noSrcSpan)
+import GHC.Parser.Annotation (getLocA)
 import GHC.Types.Unique.Set (elementOfUniqSet, nonDetEltsUniqSet)
 import GHC.Types.Basic (Boxity(..))
 import GHC.Builtin.Types (zonkAnyTyCon, unitTy, unitDataCon, manyDataConTy, intDataCon)
@@ -70,7 +72,7 @@ import GHC.Types.Id (Id, idName, idType, isLocalId, mkExportedVanillaId, setIdTy
 import GHC.Core.Class (className)
 import GHC.Core.InstEnv (instanceDFunId)
 import GHC.Core.ConLike (ConLike(..))
-import GHC.Types.Name (nameModule_maybe, nameOccName)
+import GHC.Types.Name (nameModule_maybe, nameOccName, nameSrcSpan)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.PkgQual (PkgQual(OtherPkg))
 import GHC.Types.TypeEnv (typeEnvIds)
@@ -278,8 +280,8 @@ captureTypedSegment plan environment checked = do
         ++ " exported_unique=" ++ show (varUnique actual)
         ++ " module_top=" ++ show (actual `elem` tops)
         ++ " type_env=" ++ show (identifier `elem` typeEnvIds (tcg_type_env checked))
-    mapM_ (checkClosedType ordinal . idType) inputs
-    checkClosedType ordinal (exprType core)
+    mapM_ (checkAuthoredItemType environment item . idType) inputs
+    checkAuthoredItemType environment item (exprType core)
     let payloadType = exprType (mkCoreTup (map Var captures))
     case splitTyConApp_maybe (exprType action) of
       Just (constructor, [actionRow, payload])
@@ -287,7 +289,7 @@ captureTypedSegment plan environment checked = do
         , eqType payload payloadType -> pure ()
       _ -> throwIO (UnprovedItemPayload ordinal)
     descriptors <- forM captures $ \identifier -> do
-      checkClosedType ordinal (idType identifier)
+      checkAuthoredItemType environment item (idType identifier)
       origin <- case plannedItemBody itemPlan of
             LetItem{} -> pure AuthoredLet
             ActionItem{} -> pure ActionOccurrence
@@ -556,6 +558,27 @@ checkClosedType ordinal ty = do
   let free = nonDetEltsUniqSet (tyCoVarsOfType ty)
   unless (null free) (throwIO (OpenCaptureType ordinal (map occurrence free)))
 
+-- The closedness check remains the invariant. Authored occurrences add their
+-- actual source location and checked type before the worker renders failure.
+checkAuthoredItemType :: HscEnv -> RetainedItem -> Type -> IO ()
+checkAuthoredItemType environment item ty = checkClosedType ordinal ty `catch` \failure ->
+  case failure of
+    UnresolvedItemType index | index >= 0 -> throwIO (SourceDiagnostics
+      [Diag (spanOf sourceSpan) DiagError
+        ("The type of notebook item " ++ show index ++ " is unresolved: "
+          ++ showSDoc (hsc_dflags environment) (ppr ty)
+          ++ "\nAdd a concrete type annotation or visible type applications for unconstrained result and progress types. "
+          ++ "For example, `requestWithProgress @Text @Text ...` selects Text progress and result types.")])
+    _ -> throwIO (failure :: TypedSegmentFailure)
+  where
+    ordinal = plannedItemOrdinal (retainedPlan item)
+    sourceSpan = case retainedBody item of
+      RetainedAction _ _ argument _ _ -> getLocA argument
+      RetainedObservation _ argument -> getLocA argument
+      RetainedLet _ -> case retainedCaptures item of
+        identifier:_ -> nameSrcSpan (idName identifier)
+        [] -> noSrcSpan
+
 checkItemCore :: HscEnv -> Int -> [Id] -> CoreExpr -> IO ()
 checkItemCore environment ordinal known core = do
   let remaining = [variable | variable <- nonDetEltsUniqSet (exprFreeVars core)
@@ -703,13 +726,13 @@ lowerItem operations row item environment checked = do
     RetainedObservation probe argument -> do
       value <- dsLExpr argument
       let occurrenceType = idType probe
-      liftIO (checkClosedType ordinal occurrenceType)
+      liftIO (checkAuthoredItemType environment item occurrenceType)
       (liftKind, resultType) <- case splitTyConApp_maybe occurrenceType of
         Just (constructor, [actualRow, payload]) | constructor == segmentEffConstructor operations -> do
           unless (eqType actualRow row) (liftIO (throwIO (WrongObservationEffectRow ordinal)))
           pure (EffectfulObservation, payload)
         _ -> pure (PureObservation, occurrenceType)
-      liftIO (checkClosedType ordinal resultType)
+      liftIO (checkAuthoredItemType environment item resultType)
       observed <- newSysLocalDs (Scaled manyDataConTy resultType)
       let unit = mkCoreTup []
           discarded = case liftKind of

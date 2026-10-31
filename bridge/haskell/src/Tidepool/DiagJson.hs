@@ -9,7 +9,7 @@ module Tidepool.DiagJson
   , DiagSeverity(..)
   , Diag(..)
   , SourceRejection(..), InputRejection(..), DependencyLoadFailure(..)
-  , diagsFromSourceError
+  , diagsFromSourceError, diagsFromMessages
   , dependencyDiagnostic
   , diagFromException
   , renderDiagsJson
@@ -26,7 +26,7 @@ import qualified Data.List.NonEmpty as NE
 import GHC (SrcSpan(..), srcSpanFile, srcSpanStartLine, srcSpanStartCol, srcSpanEndLine, srcSpanEndCol)
 import GHC.Types.Error
   ( MsgEnvelope(..), Severity(..), Diagnostic(..), UnknownDiagnostic
-  , mkUnknownDiagnostic, mkSimpleDecorated, getMessages, NoDiagnosticOpts(..) )
+  , mkUnknownDiagnostic, mkSimpleDecorated, getMessages, Messages, NoDiagnosticOpts(..) )
 import GHC.Types.SourceError (SourceError, srcErrorMessages)
 import GHC.Driver.Errors.Types (GhcMessage(..), GhcMessageOpts(..), DriverMessageOpts(..))
 import GHC.Tc.Errors.Types (TcRnMessage(..), TcRnMessageDetailed(..), TcRnMessageOpts(..))
@@ -61,9 +61,9 @@ data InputRejection
   deriving Show
 instance Exception InputRejection
 
--- | A source contract rejected during extraction, after GHC typechecking.
+-- | A source rejection during compiler checking or extraction.
 -- Distinct from unexpected worker exceptions; the report keeps that distinction.
-newtype SourceRejection = SourceRejection String deriving Show
+data SourceRejection = SourceRejection String | SourceDiagnostics [Diag] deriving Show
 instance Exception SourceRejection
 
 -- GHC's dependency loader can return Failed after reporting diagnostics only
@@ -91,7 +91,11 @@ data Diag = Diag
 -- | Every diagnostic (errors + warnings) carried by a caught 'SourceError',
 -- in the order GHC collected them.
 diagsFromSourceError :: SourceError -> [Diag]
-diagsFromSourceError se = map envelopeToDiag (toList (getMessages (srcErrorMessages se)))
+diagsFromSourceError = diagsFromMessages . srcErrorMessages
+
+-- Demand renaming and ordinary compilation preserve the same GHC envelopes.
+diagsFromMessages :: Messages GhcMessage -> [Diag]
+diagsFromMessages = map envelopeToDiag . toList . getMessages
 
 envelopeToDiag :: MsgEnvelope GhcMessage -> Diag
 envelopeToDiag env = Diag

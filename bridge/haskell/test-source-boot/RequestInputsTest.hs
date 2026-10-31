@@ -3181,9 +3181,8 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 (True,Left failure) -> hPutStrLn stderr diagnostics >> fail (label ++ ": " ++ show (failure :: SomeException))
                 (False,Right _) -> fail (label ++ " borrowed another operand's lexical authority")
                 (False,Left failure)
-                  | fromException failure == Just WorldCellUnsupported
-                      && "world input acquisition rejected: world cell demand" `isInfixOf` diagnostics
-                      && ("Could not find module ‘" ++ operandModule ++ "’") `isInfixOf` diagnostics ->
+                  | Just sourceErrors <- sourceFailureDiagnostics failure
+                  , any (("Could not find module ‘" ++ operandModule ++ "’") `isInfixOf`) (map dMessage sourceErrors) ->
                       hPutStrLn stderr (label ++ ": native declaration lacks its selected operand interface")
                   | otherwise -> hPutStrLn stderr diagnostics >> fail (label ++ ": " ++ show failure)
               scopedRunGhc compiler $ do

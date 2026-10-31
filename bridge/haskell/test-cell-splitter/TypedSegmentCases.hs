@@ -7,7 +7,7 @@ import Control.Exception (SomeException, bracket, evaluate, fromException, try)
 import Control.Concurrent.MVar (readMVar)
 import Control.Monad (forM, forM_, unless, void, when)
 import Control.Monad.IO.Class (liftIO)
-import Data.List (intercalate, isPrefixOf)
+import Data.List (intercalate, isPrefixOf, isInfixOf)
 import Data.Maybe (isJust)
 import qualified Data.Text as Text
 import qualified Data.Set as Set
@@ -53,7 +53,7 @@ import System.IO (hClose, openTempFile)
 import Tidepool.Binders
 import Tidepool.ExtractUtil (getLibdir, shaHex)
 import Tidepool.FinalizedModule (finalizedHomeModInfo)
-import Tidepool.DiagJson (diagsFromSourceError)
+import Tidepool.DiagJson (Diag(..), SourceRejection(..), diagsFromSourceError)
 import Tidepool.GhcPipeline
 import Tidepool.PreparedStg (pmModule, pmBindings, pmOriginalTopNames)
 import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..))
@@ -284,6 +284,11 @@ typedSegmentNativePreparation = bracket temporary removeDirectoryRecursive $ \ro
                 (fail "numeric let lost its genuine dictionary-taking value sigma")
             _ -> pure ()
         (PrepareTypedRefusal, Left exception)
+          | Just (SourceDiagnostics diagnostics) <- fromException exception ->
+              unless (any (\diagnostic -> isJust (dFile diagnostic)
+                  && "unresolved" `isInfixOf` dMessage diagnostic
+                  && "concrete type annotation" `isInfixOf` dMessage diagnostic) diagnostics)
+                (fail (name ++ ": unresolved authored type lost its location or guidance"))
           | Just failure <- fromException exception, captureRefusal failure -> pure ()
         (PrepareSourceRefusal, Left exception)
           | Just sourceError <- fromException exception ->

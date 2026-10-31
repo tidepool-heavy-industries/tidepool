@@ -725,7 +725,7 @@ programOriginalImportsCompilation = bracket temporary removeDirectoryRecursive $
         (whole,demand) <- liftIO (capturedDemand (ms_hspp_opts summary) target "ProgramOriginalConsumer" rawSource)
         demandScope <- liftIO (newSegmentDemandScope environment (Map.singleton "b" ()))
         rawQuery <- liftIO (moduleInputOccurrences environment demandScope demand)
-        unless (case rawQuery of Left (InputDemandRenameRejected message) -> "Ambiguous occurrence" `isInfixOf` message; _ -> False)
+        unless (case rawQuery of Left (InputDemandRenameRejected diagnostics) -> any (("Ambiguous occurrence" `isInfixOf`) . dMessage) diagnostics; _ -> False)
           (fail "demand composition control omitted its raw conflicting declaration imports")
         projectedDemand <- liftIO (projectRefinedDemandImports whole driver (nativeImportSyntax repeated) demand)
         let qualifierName NoRawPkgQual = Nothing

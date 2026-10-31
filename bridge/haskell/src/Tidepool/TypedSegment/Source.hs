@@ -21,6 +21,8 @@ import qualified Data.Set as Set
 import GHC (ParsedSource, ParsedModule(..), ModSummary(..), ModLocation(..), ms_mod_name)
 import GHC.Data.Strict qualified as Strict
 import GHC.Driver.Session (DynFlags, GeneralFlag(Opt_HelpfulErrors,Opt_DeferOutOfScopeVariables), gopt_set, gopt_unset, xopt)
+import GHC.Driver.Errors.Types (GhcMessage(GhcTcRnMessage))
+import Tidepool.DiagJson (diagsFromMessages)
 import GHC.Driver.Env (HscEnv, hsc_NC, hscUpdateFlags)
 import GHC.Iface.Env (allocateGlobalBinder)
 import GHC.LanguageExtensions.Type qualified as LangExt
@@ -384,7 +386,7 @@ renameDemandProbe environment (SegmentDemandScope aliases bindings) flags author
       (_,result) <- rnSrcDecls group
       pure result
   pure $ case renamed of
-    Nothing -> Left (InputDemandRenameRejected (showPpr probeFlags diagnostics))
+    Nothing -> Left (InputDemandRenameRejected (diagsFromMessages (fmap GhcTcRnMessage diagnostics)))
     Just result ->
       let sites = everything (++) (mkQ [] (quoteReference markers)) result
           expected = case authority of

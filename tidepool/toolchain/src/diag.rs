@@ -101,7 +101,7 @@ fn without_machine_lines(stderr: &str) -> String {
         .join("\n")
 }
 
-fn truncate_head(s: &str, max: usize) -> &str {
+pub(crate) fn truncate_head(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
     }

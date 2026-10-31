@@ -70,6 +70,9 @@ captures retain the original local finalization and canonical proof without
 claiming native readiness. Each operation keeps its own source-resolution evidence.
 
 World demand renaming and final checking share declaration-import refinement.
+GHC demand-renaming failures retain their structured source diagnostics and
+authored spans through worker rendering. Unsupported source policy and missing
+input authority keep their separate typed refusal route.
 Source qualification still consumes immutable captured imports. The demand view
 borrows only refined imports from its matched driver, preserving its captured
 source, parsing policy, original declarations and no-execution proof. Completed

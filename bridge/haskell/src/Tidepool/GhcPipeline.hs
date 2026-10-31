@@ -4157,15 +4157,13 @@ acquireWorldCellInputs :: ExactInputOwner -> WorldInputFacts -> IORef HydratedIn
 acquireWorldCellInputs owner facts accumulated path consumer sourceOwners authority admitted capturedInterfaces scope parsedDemand mode = do
   let environment = phaEnvironment authority
   demand <- moduleInputOccurrencesWithBash environment admitted capturedInterfaces scope parsedDemand
-  demanded <- either (\failure -> do
-    emitWorldAcquisitionRejection "world cell demand" path (case failure of
-      InputDemandRenameRejected diagnostic -> diagnostic
-      _ -> show failure)
-    case mode of
-      WorldCellInputDemand -> throwIO WorldCellUnsupported
-      WorldObservationInputDemand -> throwIO (SourceRejection (case failure of
-        InputDemandRenameRejected diagnostic -> diagnostic
-        _ -> show failure))) pure demand
+  demanded <- either (\failure -> case failure of
+    InputDemandRenameRejected diagnostics -> throwIO (SourceDiagnostics diagnostics)
+    _ -> do
+      emitWorldAcquisitionRejection "world cell demand" path (show failure)
+      case mode of
+        WorldCellInputDemand -> throwIO WorldCellUnsupported
+        WorldObservationInputDemand -> throwIO (SourceRejection (show failure))) pure demand
   let reject :: String -> IO value
       reject reason = emitWorldAcquisitionRejection "world value import" path reason >> throwIO WorldCellCorrupt
   readback <- readWorldBindingInputs owner environment facts [name | (name,WorldBaseBinding _) <- demanded]

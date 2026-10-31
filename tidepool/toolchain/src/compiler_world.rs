@@ -6297,6 +6297,7 @@ impl CheckedWorldCellItem {
 
 /// Diagnostics from the same physical World preparation response. These
 /// observations grant no execution or native-product authority.
+#[derive(Debug)]
 pub struct WorldCellCompilerObservation {
     stderr: Arc<[u8]>,
     diagnostics: Vec<crate::diag::ExtractDiag>,
@@ -6307,6 +6308,90 @@ impl WorldCellCompilerObservation {
     }
     pub fn diagnostics(&self) -> &[crate::diag::ExtractDiag] {
         &self.diagnostics
+    }
+}
+
+/// A bounded explanatory projection retained in the native failure receipt.
+/// It grants no compiler-input, checked-product or execution authority.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldCellPreparationObservation {
+    pub stderr: String,
+    pub diagnostics: Vec<crate::diag::ExtractDiag>,
+    pub truncated: bool,
+}
+impl WorldCellPreparationObservation {
+    fn capture(response: WorldCellCompilerObservation) -> Self {
+        // Reporting allowances, independent of source admission: at most 4 KiB
+        // of UTF-8 text and sixteen diagnostic records. Empty records therefore
+        // cannot create an unbounded serialized list. The worker transport
+        // separately bounds the full input before this projection.
+        let mut remaining = 4096;
+        let mut truncated = false;
+        let mut capture = |text: &str| {
+            let prefix = crate::diag::truncate_head(text, remaining);
+            remaining -= prefix.len();
+            truncated |= prefix.len() != text.len();
+            prefix.to_owned()
+        };
+        let stderr = capture(String::from_utf8_lossy(response.stderr()).trim());
+        let total = response.diagnostics.len();
+        let mut diagnostics = Vec::new();
+        for mut diagnostic in response.diagnostics.into_iter().take(16) {
+            if let Some(span) = &mut diagnostic.span {
+                span.file = capture(&span.file);
+            }
+            diagnostic.message = capture(&diagnostic.message);
+            diagnostics.push(diagnostic);
+        }
+        truncated |= diagnostics.len() != total;
+        Self {
+            stderr,
+            diagnostics,
+            truncated,
+        }
+    }
+}
+
+/// A genuine refusal issued from one authenticated physical preparation reply.
+#[derive(Debug)]
+pub struct WorldCellPreparationRefusal {
+    reason: WorldQueryRejection,
+    request_correlation: String,
+    observation: WorldCellPreparationObservation,
+}
+impl WorldCellPreparationRefusal {
+    pub fn reason(&self) -> WorldQueryRejection {
+        self.reason
+    }
+    pub fn request_correlation(&self) -> &str {
+        &self.request_correlation
+    }
+    pub fn observation(&self) -> &WorldCellPreparationObservation {
+        &self.observation
+    }
+}
+impl std::fmt::Display for WorldCellPreparationRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{:?} (compiler request {})",
+            self.reason, self.request_correlation
+        )?;
+        if !self.observation.stderr.is_empty() {
+            write!(
+                formatter,
+                "\ncompiler worker stderr:\n{}",
+                self.observation.stderr
+            )?;
+        }
+        for diagnostic in &self.observation.diagnostics {
+            write!(formatter, "\n{}", diagnostic.message)?;
+        }
+        if self.observation.truncated {
+            write!(formatter, "\n[diagnostic truncated]")?;
+        }
+        Ok(())
     }
 }
 
@@ -6883,7 +6968,7 @@ fn frame_world_stage_selection<'a>(
 }
 
 /// Prepare and issue the SAME-certified checked World CellProgram. Preparation
-/// refusal remains the typed `WorldQueryRejection`; a decoded completion or a
+/// refusal retains its typed reason and compiler observation; a decoded completion or a
 /// caller-built reservation cannot enter this owner.
 // boundary: see CELL-PREPARATION-BOUNDARY.md
 pub fn admit_world_cell_program(
@@ -6892,7 +6977,7 @@ pub fn admit_world_cell_program(
     original: WorldSourceSelection,
     target: WorldSourceSelection,
     origin: &tidepool_extract_cmd::CompilerTransactionOrigin,
-) -> Result<Result<Arc<CheckedWorldCellProgram>, WorldQueryRejection>, CompileError> {
+) -> Result<Result<Arc<CheckedWorldCellProgram>, WorldCellPreparationRefusal>, CompileError> {
     let producer_identity = *endpoint.identity().producer_bytes();
     match prepare_world_cell_outputs(endpoint, reservation)? {
         Ok(output) => {
@@ -6992,7 +7077,7 @@ fn world_native_request(
 fn prepare_world_cell_outputs(
     endpoint: &crate::toolchain::AdmittedCompilerEndpoint,
     reservation: Arc<crate::cell_plan::CompilerWorldCellReservation>,
-) -> Result<Result<WorldCellOutputAdmission, WorldQueryRejection>, CompileError> {
+) -> Result<Result<WorldCellOutputAdmission, WorldCellPreparationRefusal>, CompileError> {
     scoped_world_action(|| {
         let origin = tidepool_extract_cmd::CompilerTransactionOrigin::current()
             .ok_or_else(|| source_failure("world cell preparation requires its compiler scope"))?;
@@ -7779,7 +7864,7 @@ fn admit_world_preparation_response(
     compiler_observation: WorldCellCompilerObservation,
     mut validation: crate::recovery_artifacts::PackageInterfaceValidation,
     mut native_demands: native_demand::WorldDependencyObservations,
-) -> Result<Result<WorldCellOutputAdmission, WorldQueryRejection>, CompileError> {
+) -> Result<Result<WorldCellOutputAdmission, WorldCellPreparationRefusal>, CompileError> {
     if !Arc::ptr_eq(&reservation, &native_demands.reservation)
         || !Arc::ptr_eq(&validation.inventory, &native_demands.operation)
     {
@@ -7813,11 +7898,16 @@ fn admit_world_preparation_response(
         {
             return Err(world_response_error(CompilerResponseRejection::Malformed));
         }
-        return Ok(Err(match answer_u64(&outcome[1])? {
+        let reason = match answer_u64(&outcome[1])? {
             0 => WorldQueryRejection::Unsupported,
             1 => WorldQueryRejection::Unavailable,
             2 => WorldQueryRejection::Corrupt,
             _ => return Err(world_response_error(CompilerResponseRejection::Malformed)),
+        };
+        return Ok(Err(WorldCellPreparationRefusal {
+            reason,
+            request_correlation,
+            observation: WorldCellPreparationObservation::capture(compiler_observation),
         }));
     }
     if answer_text(&outcome[0])? != "prepared" {
@@ -10641,6 +10731,79 @@ mod answer_tests {
                 .iter()
                 .any(|block| &block.as_array().unwrap()[0] == root));
         }
+    }
+
+    #[test]
+    fn preparation_refusal_preserves_diagnostics_and_classifies_its_typed_reason() {
+        use crate::failclass::{classify_compile, CompileFailureCause, FailureClass};
+        for (reason, class) in [
+            (
+                WorldQueryRejection::Unsupported,
+                FailureClass::InputRejected,
+            ),
+            (WorldQueryRejection::Unavailable, FailureClass::Infra),
+            (WorldQueryRejection::Corrupt, FailureClass::VersionSkew),
+        ] {
+            let diagnostic = crate::diag::ExtractDiag {
+                span: None,
+                severity: crate::diag::DiagnosticSeverity::Error,
+                message: "actual response diagnostic".to_owned(),
+            };
+            let observation =
+                WorldCellPreparationObservation::capture(WorldCellCompilerObservation {
+                    stderr: Arc::from(&b"first acquisition failure"[..]),
+                    diagnostics: vec![diagnostic.clone()],
+                });
+            assert_eq!(observation.diagnostics, [diagnostic]);
+            assert!(!observation.truncated);
+            let refusal = WorldCellPreparationRefusal {
+                reason,
+                request_correlation: "c8abbee68d4cb55f".to_owned(),
+                observation: observation.clone(),
+            };
+            let error = CompileError::WorldCellPreparationRefused(refusal);
+            let classified = classify_compile(&error);
+            assert_eq!(classified.class, class);
+            assert_eq!(
+                classified.cause,
+                Some(CompileFailureCause::WorldCellPreparation {
+                    reason,
+                    request_correlation: "c8abbee68d4cb55f".to_owned(),
+                    observation,
+                })
+            );
+            assert!(classified.message.contains("first acquisition failure"));
+            assert!(classified.message.contains("actual response diagnostic"));
+            let json = serde_json::to_value(&classified).unwrap();
+            assert_eq!(json["cause"]["kind"], "world_cell_preparation");
+            assert_eq!(json["cause"]["request_correlation"], "c8abbee68d4cb55f");
+            assert_eq!(
+                json["cause"]["observation"]["diagnostics"][0]["message"],
+                "actual response diagnostic"
+            );
+            assert_eq!(
+                json["cause"]["observation"]["stderr"],
+                "first acquisition failure"
+            );
+        }
+        let large = WorldCellPreparationObservation::capture(WorldCellCompilerObservation {
+            stderr: Arc::from("界😀".repeat(4096).into_bytes()),
+            diagnostics: (0..32)
+                .map(|_| crate::diag::ExtractDiag {
+                    span: None,
+                    severity: crate::diag::DiagnosticSeverity::Error,
+                    message: "unretained tail".to_owned(),
+                })
+                .collect(),
+        });
+        assert!(large.truncated);
+        assert_eq!(large.diagnostics.len(), 16);
+        assert!(large.stderr.len() <= 4096);
+        assert!(!large.stderr.contains('\u{fffd}'));
+        assert!(large
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.message.is_empty()));
     }
 
     #[test]

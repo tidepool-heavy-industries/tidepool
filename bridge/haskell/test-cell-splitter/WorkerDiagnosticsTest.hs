@@ -70,6 +70,8 @@ runWorkerDiagnosticsTests = withScratch $ \root -> do
         , (toException familyError, ReportSourceFailure,
             [Diag Nothing DiagError (renderFamilyConsistencyRejection familyError)],
             "Error: " ++ show familyError ++ "\n")
+        , (toException (SourceDiagnostics [diagnostic]), ReportSourceFailure,
+            [diagnostic], "Error: " ++ show (SourceDiagnostics [diagnostic]) ++ "\n")
         , (toException (SourceRejection "rejected"), ReportSourceFailure,
             [Diag Nothing DiagError "rejected"], "Error: SourceRejection \"rejected\"\n")
         , (toException (LocatedCellRejection (CellSourceSpan 2 3 5 6) "cell"), ReportSourceFailure,
@@ -91,6 +93,7 @@ runWorkerDiagnosticsTests = withScratch $ \root -> do
 
   unless (sourceFailureDiagnostics (toException (DependencySourceFailure [diagnostic])) == Just [diagnostic]
       && sourceFailureDiagnostics (toException sourceError) == Just []
+      && sourceFailureDiagnostics (toException (SourceDiagnostics [diagnostic])) == Just [diagnostic]
       && all ((== Nothing) . sourceFailureDiagnostics)
         [toException DependencyWorkerFailure, toException InvalidCellPlanRequest,
          toException (SourceRejection "contract"), toException familyError, toException ThreadKilled])

@@ -131,6 +131,11 @@ pub enum CompileFailureCause {
     CompilerCloseUnconfirmed,
     CompilerActionRetired,
     ExtractorContract,
+    WorldCellPreparation {
+        reason: crate::compiler_world::WorldQueryRejection,
+        request_correlation: String,
+        observation: crate::compiler_world::WorldCellPreparationObservation,
+    },
     IncompleteOriginalExecution {
         target: crate::declaration_join::ExactModuleIdentity,
         missing_owners: Vec<crate::declaration_join::ExactModuleIdentity>,
@@ -172,6 +177,7 @@ impl CompileFailureCause {
             Self::CompilerCloseUnconfirmed => "compiler_close_unconfirmed",
             Self::CompilerActionRetired => "compiler_action_retired",
             Self::ExtractorContract => "extractor_contract",
+            Self::WorldCellPreparation { .. } => "world_cell_preparation",
             Self::IncompleteOriginalExecution { .. } => "incomplete_original_execution",
             Self::LexicalGraph { .. } => "lexical_graph",
             Self::InputRejected => "input_rejected",
@@ -470,11 +476,19 @@ pub fn classify_compile(err: &CompileError) -> FailureEnvelope {
             };
             FailureEnvelope::new(class, Phase::Compile, err.to_string())
         }
+        CompileError::WorldCellPreparationRefused(refusal) => {
+            use crate::compiler_world::WorldQueryRejection;
+            let class = match refusal.reason() {
+                WorldQueryRejection::Unsupported => FailureClass::InputRejected,
+                WorldQueryRejection::Unavailable => FailureClass::Infra,
+                WorldQueryRejection::Corrupt => FailureClass::VersionSkew,
+            };
+            FailureEnvelope::new(class, Phase::Compile, err.to_string())
+        }
         // Real GHC rejections carry `Diagnostics`. This arm is reserved for a
         // malformed extractor artifact or impossible internal request shape.
         CompileError::SessionValueSelection(_)
         | CompileError::ExtractFailed(_)
-        | CompileError::WorldCellPreparationRefused(_)
         | CompileError::LexicalGraph(_)
         | CompileError::IncompleteOriginalExecution(_)
         | CompileError::SourceAdmission(_)
@@ -629,9 +643,15 @@ fn compile_failure_cause(err: &CompileError) -> CompileFailureCause {
         }
         CompileError::SessionValueSelection(_)
         | CompileError::ExtractFailed(_)
-        | CompileError::WorldCellPreparationRefused(_)
         | CompileError::SourceAdmission(_)
         | CompileError::ExactImportWitness(_) => CompileFailureCause::ExtractorContract,
+        CompileError::WorldCellPreparationRefused(refusal) => {
+            CompileFailureCause::WorldCellPreparation {
+                reason: refusal.reason(),
+                request_correlation: refusal.request_correlation().to_owned(),
+                observation: refusal.observation().clone(),
+            }
+        }
         CompileError::IncompleteOriginalExecution(error) => {
             CompileFailureCause::IncompleteOriginalExecution {
                 target: error.target().clone(),

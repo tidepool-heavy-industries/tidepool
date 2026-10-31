@@ -27624,10 +27624,8 @@ let private = Arc::new(private);
         assert!(matches!(
             failure.cause,
             tidepool_runtime::session::CellCheckCause::Compiler(
-                CompileError::WorldCellPreparationRefused(
-                    tidepool_toolchain::compiler_world::WorldQueryRejection::Unsupported
-                )
-            )
+                CompileError::WorldCellPreparationRefused(ref refusal)
+            ) if refusal.reason() == tidepool_toolchain::compiler_world::WorldQueryRejection::Unsupported
         ));
     }
 

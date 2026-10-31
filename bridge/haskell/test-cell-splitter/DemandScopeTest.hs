@@ -143,7 +143,7 @@ demandScopeChecks = do
               case (expected,demanded) of
                 (Bindings names,Right selected) | map fst selected == names -> pure ()
                 (RenameRefusal,Left (InputDemandRenameRejected diagnostic))
-                  | not (null diagnostic) -> putStrLn (name ++ ": " ++ diagnostic)
+                  | not (null diagnostic) -> putStrLn (name ++ ": " ++ show diagnostic)
                 _ -> fail (name ++ ": wrong demand or refusal phase: " ++ show demanded)
               case demanded of
                 Right selected | name == "SameLabelOperand" ->

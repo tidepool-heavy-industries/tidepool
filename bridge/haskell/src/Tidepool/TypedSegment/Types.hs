@@ -1,6 +1,7 @@
 module Tidepool.TypedSegment.Types where
 
 import Control.Exception (Exception)
+import Tidepool.DiagJson (Diag)
 import qualified Crypto.Hash.SHA256 as SHA256
 import qualified Data.ByteString as BS
 import Data.Char (isHexDigit)
@@ -175,7 +176,7 @@ data TypedSegmentFailure
   | ModuleDemandParseRejected FilePath String
   | ModuleDemandQuasiQuoteRejected FilePath [String]
   | ModuleDemandImportSourceMismatch
-  | InputDemandRenameRejected String
+  | InputDemandRenameRejected [Diag]
   | UnprovedRootContinuation
   | UnprovedItemSequence Int
   | MissingLetBinder Int String

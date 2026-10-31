@@ -24,7 +24,7 @@ pub enum ExtractOutcome {
 }
 
 /// Severity assigned by GHC (or by the worker for an unspanned exception).
-#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DiagnosticSeverity {
     Error,
@@ -41,7 +41,7 @@ impl std::fmt::Display for DiagnosticSeverity {
 }
 
 /// A concrete source span attached to a worker diagnostic.
-#[derive(Clone, Debug, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DiagnosticSpan {
     pub file: String,
@@ -56,7 +56,7 @@ pub struct DiagnosticSpan {
 }
 
 /// One structured compiler-worker diagnostic.
-#[derive(Clone, Debug, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExtractDiagnostic {
     /// `None` when GHC supplied an `UnhelpfulSpan`, or for worker failures.
