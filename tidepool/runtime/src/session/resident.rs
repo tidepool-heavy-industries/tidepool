@@ -13073,6 +13073,11 @@ mod authored_publication_tests {
             "native retirement already committed"
         );
         assert_eq!(fixture.resident.residency().unwrap().parked, 0);
+        assert_eq!(
+            fixture.execution.checked_progress(),
+            tidepool_toolchain::compiler_world::PrivateCheckedItemProgress::Started,
+            "a source fence cannot mask an incorrectly installed ready frontier"
+        );
         assert!(fixture
             .resident
             .freeze_private_execution(&fixture.execution)
