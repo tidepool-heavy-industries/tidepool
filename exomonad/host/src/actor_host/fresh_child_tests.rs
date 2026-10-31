@@ -825,10 +825,10 @@ async fn checked_terminal_reply_history(child_source: &'static str, has_prefix: 
                 .unwrap()
                 .unwrap();
             let child_identity = child.host_identity();
-            assert_ne!(
-                child_identity.actor, root,
-                "parent settled before any actual child provider call"
-            );
+            if child_identity.actor == root {
+                let result = child.settled_output("terminal-parent");
+                panic!("parent settled before an actual child provider call: {result}");
+            }
             let child_operation = child.operation("terminal-child");
             let child_context = super::embedded_harness::embedded_invocation_context(
                 &child_identity,
