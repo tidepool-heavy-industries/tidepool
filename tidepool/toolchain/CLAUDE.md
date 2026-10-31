@@ -143,6 +143,14 @@ admitted prefix and executable demand; item admission stages support and value
 results before advancing both. Compiler receipt, binder, table and target checks
 belong to `PreparedCellProgram`. Contextual sealing consumes those observations
 after physical compiler close and preserves independent host cancellation.
+`IssuedOriginalOutput` owns completed-output closure construction from its sealed
+selection and inputs. Publication preserves the producer's offered subset;
+authored certification demands its complete original. Neither operation accepts
+an independently supplied artifact view. Retained graph admission and context
+recovery keep their own authenticated owners; they do not manufacture a physical
+output. `AuthoredCompilation` carries its required output, producer and completed
+source evidence directly from successful assembly, with typed revalidation
+failures retained by the compiler transaction.
 World certificate selection comes from the stage's checked import authority,
 which includes the operation's actual input even when unused. Item projection
 preserves those certified input interfaces; only same-request produced interfaces
