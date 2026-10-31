@@ -2355,6 +2355,17 @@ impl RequestNativeAvailability {
         CompileError,
     > {
         let mut rows: BTreeMap<_, Arc<IssuedSelectedNativeGroup>> = BTreeMap::new();
+        let trace_enabled =
+            tracing::enabled!(target: "tidepool_toolchain::artifacts", tracing::Level::WARN);
+        let mut traced_conflict = false;
+        let mut observed = BTreeMap::<
+            NativeGroupKey,
+            (
+                crate::artifact_inventory::NativeGroupBinding,
+                &Arc<crate::artifact_inventory::NativeOfferContribution>,
+                &Arc<IssuedSelectedNativeGroup>,
+            ),
+        >::new();
         for binding in bindings {
             crate::host_work::checkpoint()?;
             operation
@@ -2371,6 +2382,42 @@ impl RequestNativeAvailability {
                     continue;
                 }
                 let row = contribution.issued_group(*binding)?;
+                if trace_enabled && !traced_conflict {
+                    let key = NativeGroupKey {
+                        artifact: binding.binding.artifact(),
+                        original_ordinal: binding.original_ordinal,
+                    };
+                    if let Some((previous_binding, previous_contribution, previous_row)) =
+                        observed.get(&key)
+                    {
+                        if !previous_row.product().same_issuance(row.product()) {
+                            let comparison = previous_row.product().compare_issuance(row.product());
+                            tracing::warn!(target: "tidepool_toolchain::artifacts",
+                                phase = "native_input_offer_issuer_conflict", ?key,
+                                ?previous_binding, incoming_binding = ?binding,
+                                source = ?NativeGroupRowOrigin::OfferedInput,
+                                same_offer_issuance = previous_contribution.offer().same_issuance(contribution.offer()),
+                                same_contribution_acquisition = previous_contribution.same_acquisition(contribution),
+                                same_group_allocation = comparison.same_group_allocation,
+                                same_pending_imports_allocation = comparison.same_pending_imports_allocation,
+                                groups_equal = comparison.groups_equal,
+                                pending_imports_equal = comparison.pending_imports_equal,
+                                selected_imports_equal = previous_row.imports() == row.imports(),
+                                "observed different physical issuers in selected input offers");
+                            traced_conflict = true;
+                        }
+                    } else {
+                        operation
+                            .reserve::<(
+                                NativeGroupKey,
+                                crate::artifact_inventory::NativeGroupBinding,
+                                usize,
+                                usize,
+                            )>(1)
+                            .map_err(|error| compiler_evidence_failure(error.into()))?;
+                        observed.insert(key, (*binding, contribution, row));
+                    }
+                }
                 if let Some(prior) = rows.get(binding) {
                     if !prior.same_selected_issuance(row) {
                         return Err(failure(

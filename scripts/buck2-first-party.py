@@ -1237,12 +1237,21 @@ def unit_families(package, target):
             resources=["//build/package:compiler_service_deployment", "//bridge/haskell:facade_embedded_sources"],
             haskell_worker=True,
         )
+        activation_renderer_cases = ["artifacts::module_product_tests::activation_renderer_preserves_ordinary_input_group_issuers"]
+        activation_renderer_inputs = rooted_runtime_inputs(base)
+        activation_renderer_inputs.resource_env.update({
+            "TIDEPOOL_EFFECTS_SOURCE_ROOT": "$(location //bridge/mcp:effects_generated)",
+            "TIDEPOOL_HASKELL_ACTORS_DIR": "$(location //bridge/haskell:facade_embedded_sources)/actors",
+        })
+        activation_renderer_inputs.resources.append("//bridge/mcp:effects_generated")
         active_only = "artifacts::world_value_selection_tests::active_only"
         active_inputs = rooted_runtime_inputs(base)
         active_inputs.env["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"] = "0"
         return {
             "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base),
-                                {"modules": owned_modules, "exclude_modules": [*helpers, *manual, active_only, packet_helpers]}),
+                                {"modules": owned_modules, "exclude_exact": activation_renderer_cases, "exclude_modules": [*helpers, *manual, active_only, packet_helpers]}),
+            "activation_renderer": TestFamily(CompilerOwnership.OWNED_ROOTED, activation_renderer_inputs,
+                                               {"exact": activation_renderer_cases}),
             "active_only": TestFamily(CompilerOwnership.OWNED_ROOTED, active_inputs, {"modules": [active_only]}),
             "process_helpers": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": helpers}, FamilyDisposition.SUPPORT),
             "packet_helpers": TestFamily(CompilerOwnership.OWNED_ROOTED, packet_inputs, {"modules": [packet_helpers]}, FamilyDisposition.SUPPORT),

@@ -4301,6 +4301,35 @@
       "contract": {
         "binary": "//tidepool/toolchain:tidepool_toolchain_unit_tests_binary",
         "families": {
+          "activation_renderer": {
+            "compiler": "owned-rooted",
+            "disposition": "ordinary",
+            "env": {
+              "TIDEPOOL_KEEP_TEST_LOGS": "1"
+            },
+            "isolation": "process",
+            "members": {
+              "exact": [
+                "artifacts::module_product_tests::activation_renderer_preserves_ordinary_input_group_issuers"
+              ],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": []
+            },
+            "resource_env": [
+              "TIDEPOOL_CATALOG_QUALIFICATION_SCRIPT",
+              "TIDEPOOL_CATALOG_TEST_PYTHON",
+              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
+              "TIDEPOOL_EFFECTS_SOURCE_ROOT",
+              "TIDEPOOL_EXTRACT",
+              "TIDEPOOL_EXTRACT_WORKER",
+              "TIDEPOOL_HASKELL_ACTORS_DIR",
+              "TIDEPOOL_PRELUDE_DIR",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
           "active_only": {
             "compiler": "owned-rooted",
             "disposition": "ordinary",
@@ -4338,7 +4367,9 @@
             "isolation": "process",
             "members": {
               "exact": [],
-              "exclude_exact": [],
+              "exclude_exact": [
+                "artifacts::module_product_tests::activation_renderer_preserves_ordinary_input_group_issuers"
+              ],
               "exclude_modules": [
                 "module_candidates::fixture_packets::process_helpers",
                 "module_candidates::fixture_packets::codec",
@@ -4463,6 +4494,10 @@
         "schema": 1
       },
       "targets": {
+        "activation_renderer": {
+          "disposition": "ordinary",
+          "target": "//tidepool/toolchain:tidepool_toolchain_activation_renderer_tests"
+        },
         "active_only": {
           "disposition": "ordinary",
           "target": "//tidepool/toolchain:tidepool_toolchain_active_only_tests"

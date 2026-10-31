@@ -7152,6 +7152,128 @@ mod module_product_tests {
             .is_empty());
     }
 
+    #[test]
+    #[ignore = "requires the declared rooted compiler service"]
+    fn activation_renderer_preserves_ordinary_input_group_issuers() {
+        struct ConflictTrace;
+        impl tracing::Subscriber for ConflictTrace {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target() == "tidepool_toolchain::artifacts"
+                    && *metadata.level() == tracing::Level::WARN
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct Fields;
+                impl tracing::field::Visit for Fields {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        eprintln!("native issuer conflict {}={value:?}", field.name());
+                    }
+                }
+                event.record(&mut Fields);
+            }
+        }
+        let _trace = tracing::subscriber::set_default(ConflictTrace);
+        let directory = test_support::compiler_input_directory().unwrap();
+        let sources = directory.path().join("sources");
+        std::fs::create_dir(&sources).unwrap();
+        let wrapper = sources.join("ActivationIssuer.hs");
+        std::fs::write(
+            &wrapper,
+            include_str!("../tests/fixtures/activation-issuer/ActivationIssuer.hs"),
+        )
+        .unwrap();
+        let prelude = PathBuf::from(
+            std::env::var_os("TIDEPOOL_PRELUDE_DIR").expect("declared renderer library source"),
+        );
+        let actors = PathBuf::from(
+            std::env::var_os("TIDEPOOL_HASKELL_ACTORS_DIR").expect("declared actor source"),
+        );
+        let effects = PathBuf::from(
+            std::env::var_os("TIDEPOOL_EFFECTS_SOURCE_ROOT").expect("declared generated effects"),
+        );
+        let includes = vec![sources, effects, prelude, actors];
+        let frozen = FrozenEntrySources::capture(&includes, &wrapper).unwrap();
+        let entry = test_support::prepare_frozen_production_entry(
+            &frozen,
+            directory.path(),
+            &directory.path().join("entry"),
+        )
+        .expect("ordinary source issues actual request input type and native support");
+        let witness = entry
+            .yield_sites()
+            .iter()
+            .find_map(|site| site.request_input_layout().ok())
+            .expect("ordinary request owns its canonical input witness")
+            .input()
+            .clone();
+        let execution = entry.products().original_execution_evidence().unwrap();
+        let interfaces = Arc::new(
+            execution
+                .context()
+                .select_original_type_interfaces(&[&witness], &[])
+                .unwrap(),
+        );
+        let prototype = crate::checked_cell::ExactHostBindingPrototype::from_original_input(
+            witness, interfaces,
+        )
+        .unwrap();
+        let display = crate::activation_preview::OriginalDisplayContext::issue(
+            &prototype,
+            execution.completed().unwrap(),
+        )
+        .unwrap();
+        let template = include_str!("../tests/fixtures/activation-issuer/Renderer.hs");
+        // Repeated consumers prepare their own exact request and run output
+        // target certification; a linked worker output alone is insufficient.
+        for consumer in ["cold", "warm"] {
+            let scratch = directory.path().join(consumer);
+            std::fs::create_dir(&scratch).unwrap();
+            let input = scratch.join("Input.hs");
+            std::fs::write(&input, template).unwrap();
+            test_support::with_settlement(|settlement| -> Result<(), CompileError> {
+                let mut command = ExtractCmd::new().map_err(|error| CompileError::Io(error.into()))?;
+                command.input(&input).turn().activation_preview()
+                    .turn_out(scratch.join("turn.cbor"))
+                    .output_dir(&scratch).includes(&includes);
+                let endpoint = crate::toolchain::AdmittedCompilerEndpoint::from_bound(
+                    command.bind().map_err(CompileError::CompilerEndpoint)?,
+                ).map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
+                let offer = ModuleCandidateOffer::select_activation_preview(
+                    &endpoint, &includes, &scratch, display.clone(), prototype.clone(),
+                    crate::activation_preview::ActivationPreviewSpecification {
+                        original_context_digest: display.identity(), budget: 4096,
+                        template_source: template.into(),
+                    },
+                )?;
+                let applied = offer.prepare_admitted_turn(command, &scratch)?;
+                let completed = applied.execute_admitted_turn(endpoint, settlement)?;
+                let output = completed.compiler_output();
+                crate::diag::decode_extract_result(output.status.success(), &output.stdout, &output.stderr)?;
+                assert!(!applied.activation_preview_unavailable(completed.directory())?,
+                    "ordinary original must issue available display evidence");
+                let native = completed.native_output().expect("renderer completed native target admission");
+                let products = native.products().unwrap();
+                let Some(CheckedNativeProof::ActivationPreview(preview)) = &products.checked else {
+                    panic!("renderer must retain its checked activation proof")
+                };
+                assert_eq!(preview.disposition(), crate::activation_preview::ActivationPreviewDisposition::Rendered);
+                assert!(products.certified_groups.iter().any(|group| group.owner().module == "ActivationIssuer"),
+                    "renderer executes the original source-defined display instance");
+                Ok(())
+            }).unwrap_or_else(|error| panic!("{consumer} renderer must retain original physical issuers: {error:?}"));
+        }
+    }
+
     /// Compiler evidence only: runtime source leases and executable admission
     /// remain the responsibility of the runtime's joined two-cell history.
     #[test]
