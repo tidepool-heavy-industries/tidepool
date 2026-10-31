@@ -1084,11 +1084,6 @@ mod tests {
 
     #[test]
     fn authored_source_closure_preserves_issued_native_roles_and_refuses_other_versions() {
-        let offer_operation = std::sync::Arc::new(
-            tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-        );
-        let mut offer_validation =
-            crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
         use crate::artifact_inventory::{ArtifactPayload, CompilerInputProjection};
         use crate::certified_products::{
             fixture_finalized_product, fixture_finalized_product_with_requirements,
@@ -1148,11 +1143,19 @@ mod tests {
             (view, projection)
         };
         for reverse in [false, true] {
+            let mut offer_validation =
+                crate::recovery_artifacts::PackageInterfaceValidation::default();
             let mut ordered = products.to_vec();
             if reverse {
                 ordered.reverse();
             }
             let (full, issued) = issued_view(&ordered);
+            let namespace = full
+                .capture_graph_selection()
+                .namespace
+                .iter()
+                .map(|binding| (binding.artifact, *binding))
+                .collect::<BTreeMap<_, _>>();
             let support = crate::declaration_context::recover_fixture_compiler_support(
                 issued.clone(),
                 full.clone(),
@@ -1176,7 +1179,15 @@ mod tests {
                     &crate::artifact_inventory::ExactArtifactSelection::capture(&projected),
                 )
                 .unwrap();
-            let view = interfaces.retain_custody(&full).unwrap();
+            let view = interfaces
+                .retain_custody(&full)
+                .unwrap()
+                .select_acquired_compiler_bindings(
+                    &namespace,
+                    std::iter::empty(),
+                    &offer_validation.inventory,
+                )
+                .unwrap();
             assert!(view.selected_native_groups().is_empty());
             for dependency in ["NativeA", "NativeB"] {
                 let root = module("Authored");
@@ -1279,7 +1290,18 @@ mod tests {
                         }]),
                     )
                     .unwrap();
-                let first = first.retain_custody(&first).unwrap();
+                let first_groups = first.selected_native_binding_rows().1;
+                assert_eq!(first_groups.len(), 1);
+                assert_eq!(first_groups[0].binding.artifact(), native.descriptor.id);
+                assert_eq!(first_groups[0].original_ordinal, 7);
+                let first = first
+                    .select_acquired_compiler_bindings(
+                        &namespace,
+                        first_groups.iter().copied(),
+                        &offer_validation.inventory,
+                    )
+                    .unwrap();
+                assert_eq!(first.selected_native_binding_rows().1, first_groups);
                 let support = crate::declaration_context::recover_fixture_compiler_support(
                     issued.clone(),
                     first.clone(),
@@ -1333,7 +1355,7 @@ mod tests {
                             conflict_selection.clone(),
                             conflicting.clone(),
                             [],
-                            &mut offer_validation
+                            &mut crate::recovery_artifacts::PackageInterfaceValidation::default()
                         )
                         .unwrap(),
                         [dependency.clone()],

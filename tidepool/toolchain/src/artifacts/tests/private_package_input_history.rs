@@ -699,22 +699,41 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         "already captured package custody survives removal of its original path"
     );
     std::fs::write(&witness.selected_path, package_bytes).unwrap();
+    let alias_path = directory.path().join("Alias.hi");
+    std::fs::write(&alias_path, package_bytes).unwrap();
+    let alias = BTreeMap::from([(
+        (PACKAGE_UNIT.into(), PACKAGE_MODULE.into()),
+        PackageInterfaceWitness {
+            selected_path: alias_path,
+            sha256: witness.sha256,
+        },
+    )]);
+    assert_eq!(
+        selected_package_closure(
+            &alias,
+            &issued,
+            admitted.certified_groups().as_ref(),
+            &mut PackageInterfaceValidation::default()
+        )
+        .unwrap(),
+        inherited,
+        "equal authenticated package bytes at another path reuse inherited custody"
+    );
     let conflicting_path = directory.path().join("Conflicting.hi");
-    std::fs::write(&conflicting_path, package_bytes).unwrap();
+    let conflicting_bytes = b"a genuinely different package interface";
+    std::fs::write(&conflicting_path, conflicting_bytes).unwrap();
     let conflicting = BTreeMap::from([(
         (PACKAGE_UNIT.into(), PACKAGE_MODULE.into()),
         PackageInterfaceWitness {
             selected_path: conflicting_path,
-            sha256: witness.sha256,
+            sha256: digest(conflicting_bytes),
         },
     )]);
-    assert!(selected_package_closure(
-        &conflicting,
-        &issued,
-        admitted.certified_groups().as_ref(),
-        &mut PackageInterfaceValidation::default(),
-    )
-    .is_err());
+    assert!(matches!(selected_package_closure(
+        &conflicting, &issued, admitted.certified_groups().as_ref(),
+        &mut PackageInterfaceValidation::default()),
+        Err(CompileError::CompilerEvidence(error)) if matches!(error.as_ref(),
+            certified_products::CertificationError::Mismatch("exact inherited package selection differs from current target"))));
     let current = BTreeMap::from([(
         (PACKAGE_UNIT.into(), PACKAGE_MODULE.into()),
         witness.clone(),

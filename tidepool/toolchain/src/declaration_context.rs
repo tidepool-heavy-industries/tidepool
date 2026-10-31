@@ -24997,17 +24997,21 @@ mod tests {
         let remaining = restored.remove(0);
         assert_consumer(&remaining);
         let born_row = {
-            let selections = remaining.published_source_original_selections().unwrap();
-            let born = selections[0].context();
-            let row = born
+            let born = remaining
                 .compiler_source_support()
+                .publication_birth_support(&root)
+                .unwrap();
+            let row = born
                 .native_availability()
                 .rows()
                 .find(|row| row.original.descriptor.id == original)
                 .unwrap();
-            let expected_row = publication
+            let expected_birth = publication
                 .context()
                 .compiler_source_support()
+                .publication_birth_support(&root)
+                .unwrap();
+            let expected_row = expected_birth
                 .native_availability()
                 .rows()
                 .find(|row| row.original.descriptor.id == original)
