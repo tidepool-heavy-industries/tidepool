@@ -5547,6 +5547,14 @@ impl NativeCompilerTransport {
         let context = inputs.context();
         let view = inputs.compiler().artifacts();
         let producer = CanonicalProducerIdentity::from_producer_bytes(producer);
+        let offered = inputs
+            .compiler()
+            .native_selection
+            .availability
+            .issued_group_rows(
+                &view.selected_native_binding_rows().1.into_iter().collect(),
+                &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
+            )?;
         let admitted_empty = authorization.is_some()
             && context.owner.facts.producer == [0; 32]
             && metadata.entries.is_empty()
@@ -5604,8 +5612,14 @@ impl NativeCompilerTransport {
                 };
                 (directory, packet_root)
             };
-            let result = context
-                .materialize_retained_artifacts(view, &metadata, parents, directory, &delivery);
+            let result = context.materialize_retained_artifacts(
+                view,
+                &metadata,
+                parents,
+                directory,
+                &delivery,
+                Some(&offered),
+            );
             #[cfg(test)]
             if result.is_err() {
                 if let Some(path) = packet_root {
@@ -18308,6 +18322,12 @@ impl ExactDeclarationContext {
         parents: Vec<Arc<RetainedArtifactMaterialization>>,
         directory: tempfile::TempDir,
         transport: &RequestInputTransport,
+        issued_rows: Option<
+            &BTreeMap<
+                crate::artifact_inventory::NativeGroupBinding,
+                Arc<IssuedSelectedNativeGroup>,
+            >,
+        >,
     ) -> Result<RetainedArtifactMaterialization, CompileError> {
         crate::host_work::checkpoint()?;
         let directory = Arc::new(directory);
@@ -18478,7 +18498,7 @@ impl ExactDeclarationContext {
             None,
             Some(CertifiedNativeGroupBaseline::Rows(&inherited_groups)),
             &mut validation,
-            None,
+            issued_rows,
             NativeGroupBaselineScope::EntirePrefix,
         )?;
         crate::timing::record_stage(
@@ -18617,6 +18637,22 @@ impl PreparedNativeCompilerTransport {
             [retained.as_ref()],
             &selected_bindings,
         )?;
+        // A payload-key cache hit may borrow backing bytes, but cannot replace
+        // a request's exact issued native rows with equal independent facts.
+        let offered = compiler
+            .native_selection
+            .availability
+            .issued_group_rows(&selected_bindings, &operation)?;
+        for (binding, row) in &offered {
+            if group_rows
+                .get(binding)
+                .is_none_or(|retained| !retained.same_selected_issuance(row))
+            {
+                return Err(failure(
+                    "materialized compiler input changed its offered native row issuer",
+                ));
+            }
+        }
         let groups = Arc::new(CertifiedArtifactGroupBindings::from_issued_rows(
             compiler.artifacts(),
             &group_rows,
@@ -29265,6 +29301,7 @@ mod tests {
                 vec![],
                 directory,
                 &RequestInputTransport::OwnedArena,
+                None,
             )
         }));
         // SAFETY: restore the previously observed soft limit before assertions or cleanup.
@@ -29298,6 +29335,7 @@ mod tests {
                 vec![],
                 tempfile::tempdir_in(root.path()).unwrap(),
                 &RequestInputTransport::OwnedArena,
+                None,
             )
             .unwrap();
     }
@@ -29372,6 +29410,7 @@ mod tests {
                     parents,
                     tempfile::tempdir().unwrap(),
                     &RequestInputTransport::OwnedArena,
+                    None,
                 )
             })
             .unwrap();
@@ -29606,6 +29645,7 @@ mod tests {
                             parents,
                             directory,
                             &RequestInputTransport::OwnedArena,
+                            None,
                         )?;
                         // The immutable private result has passed its final validation.
                         cancellation.cancel();
@@ -30071,6 +30111,7 @@ mod tests {
                     parents,
                     tempfile::tempdir().unwrap(),
                     &RequestInputTransport::OwnedArena,
+                    None,
                 )
             })
             .unwrap()
@@ -30160,6 +30201,7 @@ mod tests {
                     vec![],
                     tempfile::tempdir().unwrap(),
                     &RequestInputTransport::OwnedArena,
+                    None,
                 )
                 .unwrap(),
         );
@@ -30185,6 +30227,7 @@ mod tests {
                     parents.clone(),
                     tempfile::tempdir().unwrap(),
                     &RequestInputTransport::OwnedArena,
+                    None,
                 )
                 .is_err());
             // Unrequested alternatives impose no native-row uniqueness rule.
@@ -30249,6 +30292,7 @@ mod tests {
                     parents,
                     tempfile::tempdir().unwrap(),
                     &RequestInputTransport::OwnedArena,
+                    None,
                 )
                 .err()
                 .expect("independent physical issuers cannot become one native row");
@@ -30265,6 +30309,7 @@ mod tests {
                     vec![first_owner.clone()],
                     tempfile::tempdir().unwrap(),
                     &RequestInputTransport::OwnedArena,
+                    None,
                 )
                 .unwrap(),
         );
@@ -30337,6 +30382,7 @@ mod tests {
                     parents,
                     tempfile::tempdir().unwrap(),
                     &RequestInputTransport::OwnedArena,
+                    None,
                 )
                 .unwrap();
             let rows = RetainedArtifactMaterialization::selected_group_refs([&retained], &aliases)
@@ -30425,11 +30471,22 @@ mod tests {
         );
         let scaffold = ProtectedScaffoldRequirements::default();
         let inputs = scaffold.compiler_inputs(&context, None).unwrap();
-        let offered = inputs.private_native_availability().issued_group_rows(
-            &inputs.artifacts().selected_native_binding_rows().1.into_iter().collect(),
-            &PackageInterfaceValidation::default().inventory,
-        ).unwrap();
-        assert!(!offered.is_empty(), "the request must carry actual issued native rows");
+        let offered = inputs
+            .private_native_availability()
+            .issued_group_rows(
+                &inputs
+                    .artifacts()
+                    .selected_native_binding_rows()
+                    .1
+                    .into_iter()
+                    .collect(),
+                &PackageInterfaceValidation::default().inventory,
+            )
+            .unwrap();
+        assert!(
+            !offered.is_empty(),
+            "the request must carry actual issued native rows"
+        );
         let scratch = tempfile::tempdir().unwrap();
         let mut prepared = NativeCompilerTransport::lower(ExactRequestInputs::issue(
             context.clone(),
@@ -30445,6 +30502,8 @@ mod tests {
             RequestInputTransport::OwnedArena,
         )
         .unwrap();
+        let request_inputs = Arc::clone(&prepared.inputs);
+        let cold_owner = Arc::clone(&prepared.retained);
         let view = prepared.inputs.compiler().artifacts();
         let bindings = view.selected_native_binding_rows().1.into_iter().collect();
         let issued = RetainedArtifactMaterialization::selected_group_refs(
@@ -30517,6 +30576,7 @@ mod tests {
                     vec![detached],
                     tempfile::tempdir().unwrap(),
                     &RequestInputTransport::OwnedArena,
+                    None,
                 )
                 .unwrap(),
         );
@@ -30529,20 +30589,91 @@ mod tests {
             ));
         }
         assert_eq!(request.groups.imports(parent).unwrap(), expected);
-        // Consume the original request offer together with its materialized
-        // baseline through the same selected-row join used by target admission.
-        let target = certify_artifact_view_groups(
-            request.compiler_inputs().artifacts(),
-            None,
-            Some(CertifiedNativeGroupBaseline::Target(&request.groups)),
-            &mut PackageInterfaceValidation::default(),
-            Some(&offered),
-            NativeGroupBaselineScope::SelectedBindings,
-        ).expect("target admission preserves the original offered physical issuer");
+        let check_target = |phase: &str, request: &ExactCompilationRequest| {
+            // Consume the original request offer together with its materialized
+            // baseline through the selected-row join used by target admission.
+            let target = certify_artifact_view_groups(
+                request.compiler_inputs().artifacts(),
+                None,
+                Some(CertifiedNativeGroupBaseline::Target(&request.groups)),
+                &mut PackageInterfaceValidation::default(),
+                Some(&offered),
+                NativeGroupBaselineScope::SelectedBindings,
+            )
+            .unwrap_or_else(|error| {
+                panic!("{phase} target preserves its offered native issuer: {error:?}")
+            });
+            for (binding, row) in &offered {
+                assert!(
+                    target.get(*binding).unwrap().same_issuance(row.product()),
+                    "{phase}"
+                );
+                assert!(
+                    Arc::ptr_eq(request.groups.issued_row(*binding).unwrap(), row),
+                    "{phase}"
+                );
+            }
+        };
+        check_target("cold inherited", &request);
+        let prepare = |phase: &str| {
+            NativeCompilerTransport::lower(Arc::clone(&request_inputs))
+                .unwrap()
+                .prepare(
+                    &scratch.path().join(phase),
+                    PROGRAM_TEST_PRODUCER,
+                    None,
+                    RequestInputTransport::OwnedArena,
+                )
+                .unwrap()
+        };
+        let cached = prepare("cached");
+        assert!(
+            Arc::ptr_eq(&cold_owner, &cached.retained),
+            "the control must hit the existing backing owner"
+        );
+        check_target("cached", &cached.into_request().unwrap());
+        let private = OriginalCompilerInputs::from_issued_support(cold.compiler_source_support());
+        let private_request = context
+            .prepare_compilation_with_private_input(
+                &scratch.path().join("private"),
+                PROGRAM_TEST_PRODUCER,
+                None,
+                Some(private),
+            )
+            .unwrap();
+        check_target("private", &private_request);
+
+        // A cache return carrying independently issued equal rows must refuse
+        // before request issuance. The ordinary writer supplies the wrong owner;
+        // no test creates or edits native certificate authority.
+        let mut incompatible = prepare("incompatible");
+        assert!(Arc::ptr_eq(&cold_owner, &incompatible.retained));
+        let independent = Arc::new(
+            context
+                .materialize_retained_artifacts(
+                    request.compiler_inputs().artifacts(),
+                    &request.transport_metadata,
+                    vec![],
+                    tempfile::tempdir().unwrap(),
+                    &RequestInputTransport::OwnedArena,
+                    None,
+                )
+                .unwrap(),
+        );
+        let independent_rows =
+            RetainedArtifactMaterialization::selected_group_refs([independent.as_ref()], &bindings)
+                .unwrap();
         for (binding, row) in &offered {
-            assert!(target.get(*binding).unwrap().same_issuance(row.product()));
-            assert!(Arc::ptr_eq(request.groups.issued_row(*binding).unwrap(), row));
+            let other = independent_rows[binding];
+            let comparison = row.product().compare_issuance(other.product());
+            assert!(comparison.same_group_allocation && comparison.pending_imports_equal);
+            assert!(!comparison.same_pending_imports_allocation);
         }
+        incompatible.retained = independent;
+        assert!(
+            incompatible.into_request().is_err(),
+            "equal cached bytes cannot replace the offered native issuer"
+        );
     }
 
     #[test]
