@@ -978,11 +978,6 @@ fn retained_composition_histories(sparse: bool, interface_adapter_only: bool) {
 #[test]
 #[ignore = "requires the declared rooted compiler service"]
 fn authored_certifier_preserves_published_policy_with_complete_demand() {
-    let offer_operation = std::sync::Arc::new(
-        tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-    );
-    let mut offer_validation =
-        crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
     let fixture = compiled_publication_fixture();
     let producer = crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(
         &fixture.producer_bytes,
@@ -1103,12 +1098,7 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
                 .as_ref()
                 .clone()
                 .extend_issued_compiler_support(
-                    &crate::declaration_context::issue_fixture_compiler_support(
-                        fresh_projection,
-                        fresh_view,
-                        &mut offer_validation,
-                    )
-                    .unwrap(),
+                    fresh_stage.compiler_inputs().compiler_source_support(),
                 )
                 .unwrap();
             assert!(
