@@ -2225,6 +2225,7 @@ fn original_value_probe(
     source: &str,
     value: i64,
 ) {
+    resident.bootstrap_world(recipe);
     let previous_context = resident.run_context();
     let original_bindings = resident.binding_names_in(resident.public_scope());
     let execution = begin_fixture_execution(resident);
@@ -3714,6 +3715,26 @@ fn activation_ownerless_heap_text_mounts_and_reads_through_issued_interface() {
         SessionId(1851),
         &["qualified Data.Text as Text", "qualified GHC.Exts as Exts"],
     );
+    {
+        let mut control = fixture.fresh();
+        let public = control.public_scope();
+        let initial = control.value_handle_count();
+        control.retire_scope(public);
+        let remaining = control
+            .state
+            .bindings()
+            .iter_live()
+            .map(|entry| {
+                (
+                    entry.name.0.clone(),
+                    entry.id,
+                    entry.scope,
+                    entry.value.handle.raw(),
+                )
+            })
+            .collect::<Vec<_>>();
+        eprintln!("OWNERLESS_FRESH_CENSUS before={initial} after={} bindings={remaining:?} residency={:?}", control.value_handle_count(), control.residency());
+    }
     let mut resident = fixture.fresh();
     let reservation = fixture.start(&mut resident);
     let (submission, activation) = fixture.deliver(&mut resident, reservation, 1);
@@ -3744,7 +3765,6 @@ fn activation_ownerless_heap_text_mounts_and_reads_through_issued_interface() {
     let collections = engine.heap_stats().gc_count;
     engine.quiesce_and_collect_now().unwrap();
     assert_eq!(engine.heap_stats().gc_count, collections + 1);
-    resident.bootstrap_world(&fixture.recipe);
     original_value_probe(
         &mut resident,
         &fixture.recipe,
@@ -3774,10 +3794,27 @@ fn retire_ownerless_input_fixture(resident: &mut TestSession, mounted: MountedAc
     assert!(resident.parked_holes().is_empty());
     assert!(resident.state.parked_ids().is_empty());
     assert_eq!(resident.outstanding_custody(), 0);
+    let remaining = resident
+        .state
+        .bindings()
+        .iter_live()
+        .map(|entry| {
+            (
+                entry.name.0.clone(),
+                entry.id,
+                entry.scope,
+                entry.value.handle.raw(),
+            )
+        })
+        .collect::<Vec<_>>();
+    eprintln!(
+        "OWNERLESS_CLEANUP_CENSUS bindings={remaining:?} residency={:?}",
+        resident.residency()
+    );
     assert_eq!(
         resident.value_handle_count(),
         0,
-        "the retired fixture leaves no input, receiver, or temporary value root"
+        "the retired fixture leaves no input, receiver, or temporary value root: {remaining:?}"
     );
 }
 
@@ -3827,7 +3864,6 @@ fn activation_ownerless_constructor_retains_nested_closure_after_callers_and_col
     let collections = engine.heap_stats().gc_count;
     engine.quiesce_and_collect_now().unwrap();
     assert_eq!(engine.heap_stats().gc_count, collections + 1);
-    resident.bootstrap_world(&recipe);
     original_value_probe(
         &mut resident,
         &recipe,
