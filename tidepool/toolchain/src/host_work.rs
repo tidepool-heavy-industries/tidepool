@@ -78,6 +78,7 @@ pub enum HostWorkCounter {
     CellStageVisit,
     ValueCapture,
     SupportClose,
+    DeclarationContextFinish,
     CompletionCustodyFold,
     /// Input bytes submitted to verification, including unsupported CID refusals;
     /// this is not a count of bytes actually hashed.
@@ -167,6 +168,7 @@ impl HostWorkCounter {
         Self::CellStageVisit,
         Self::ValueCapture,
         Self::SupportClose,
+        Self::DeclarationContextFinish,
         Self::CompletionCustodyFold,
         Self::FrontierVerificationInputByte,
         Self::FrontierDecodeInputByte,

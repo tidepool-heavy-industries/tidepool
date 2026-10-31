@@ -11607,193 +11607,208 @@ impl<'a> ExactProductAdmission<'a> {
         &self,
         issued: &crate::artifacts::AdmittedNativeTargetProducts,
     ) -> Result<Arc<OriginalExecutionEvidence>, CompileError> {
-        self.prepare_execution_context(issued.output().compiler_inputs())?
-            .finalize_native_target(issued)
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "exact.original_execution.issue",
+            "prepare_execution_context",
+        );
+        let result = (|| {
+            let draft = self.prepare_execution_context(issued.output().compiler_inputs())?;
+            timing.advance("finalize_native_target");
+            draft.finalize_native_target(issued)
+        })();
+        timing.finish(result.is_ok());
+        result
     }
 
     fn prepare_execution_context(
         &self,
         inputs: &OriginalCompilerInputs,
     ) -> Result<OriginalExecutionDraft, CompileError> {
-        let support = crate::artifact_inventory::CompilerSourceSupport::from_original_output(
-            self.facts.compiler.compiler_source_support(),
-            self.facts.context.compiler_source_support(),
-            inputs,
-        )?;
-        let artifacts = support.artifacts();
-        let projection = support.projection();
-        let imports = self.source.consumed_home_adjacency();
-        let inherited = self.context().as_ref();
-        let consumed = imports
-            .keys()
-            .chain(imports.values().flatten())
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        // Terminal output owns a narrower compiler surface. Actual consumed
-        // owners remain census obligations even if their output rows are missing.
-        let inherited_lexical = inherited
-            .lexical_graph()
-            .iter()
-            .filter(|node| {
-                projection.snapshot_roles().contains_key(&node.owner)
-                    || consumed.contains(&node.owner)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for (owner, original) in &self.source.selected_originals {
-            if self
-                .compiler_inputs()
-                .metadata
-                .entries
-                .get(owner)
-                .and_then(|entry| canonical_source_interface(entry))
-                != Some(original.interface())
-            {
-                return Err(failure(
-                    "original instance source differs from selected canonical owner",
-                ));
-            }
-        }
-        let source_scope = self.bind_output_source_scope(&support)?;
-        let exact_roots = self
-            .source
-            .exact_imports
-            .values()
-            .flatten()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let mut scaffold = Vec::new();
-        if let Some(support) = self.facts.program_support {
-            let roots = support
-                .compiler_support
-                .artifacts()
-                .root_entries()
-                .iter()
-                .map(|entry| entry.descriptor.owner.clone())
+        let mut timing = crate::timing::InvocationTiming::start_scoped(
+            "exact.original_execution.prepare",
+            "support_composition",
+        );
+        let result = (|| {
+            let support = crate::artifact_inventory::CompilerSourceSupport::from_original_output(
+                self.facts.compiler.compiler_source_support(),
+                self.facts.context.compiler_source_support(),
+                inputs,
+            )?;
+            timing.advance("source_lexical_census");
+            let artifacts = support.artifacts();
+            let projection = support.projection();
+            let imports = self.source.consumed_home_adjacency();
+            let inherited = self.context().as_ref();
+            let consumed = imports
+                .keys()
+                .chain(imports.values().flatten())
+                .cloned()
                 .collect::<BTreeSet<_>>();
-            let inherited_owners = inherited_lexical
+            // Terminal output owns a narrower compiler surface. Actual consumed
+            // owners remain census obligations even if their output rows are missing.
+            let inherited_lexical = inherited
+                .lexical_graph()
                 .iter()
-                .map(|node| &node.owner)
-                .collect::<BTreeSet<_>>();
-            let mut pending = exact_roots
-                .intersection(&roots)
+                .filter(|node| {
+                    projection.snapshot_roles().contains_key(&node.owner)
+                        || consumed.contains(&node.owner)
+                })
                 .cloned()
                 .collect::<Vec<_>>();
-            let mut seen = BTreeSet::new();
-            while let Some(owner) = pending.pop() {
-                if !seen.insert(owner.clone())
-                    || imports.contains_key(&owner)
-                    || inherited_owners.contains(&owner)
+            for (owner, original) in &self.source.selected_originals {
+                if self
+                    .compiler_inputs()
+                    .metadata
+                    .entries
+                    .get(owner)
+                    .and_then(|entry| canonical_source_interface(entry))
+                    != Some(original.interface())
                 {
-                    continue;
-                }
-                // A missing row remains missing original evidence. Never
-                // replace its unknown home imports with an empty leaf.
-                if let Some(row) = support.imports.get(&owner) {
-                    pending.extend(row.imports.iter().cloned());
-                    scaffold.push(ExactLexicalNode {
-                        owner,
-                        imports: row.imports.clone(),
-                    });
-                }
-            }
-        }
-        for (index, authority) in self.facts.scaffold_imports.iter().enumerate() {
-            let graph = authority
-                .original_instance_graph()
-                .into_iter()
-                .map(|node| (node.owner.clone(), node))
-                .collect::<BTreeMap<_, _>>();
-            let mut pending = self
-                .source
-                .scaffold_roots
-                .get(&index)
-                .into_iter()
-                .flatten()
-                .cloned()
-                .collect::<Vec<_>>();
-            let mut seen = BTreeSet::new();
-            while let Some(owner) = pending.pop() {
-                if !seen.insert(owner.clone()) || imports.contains_key(&owner) {
-                    continue;
-                }
-                let node = graph
-                    .get(&owner)
-                    .ok_or_else(|| failure("protected scaffold instance graph is incomplete"))?;
-                pending.extend(node.imports.iter().cloned());
-                // A real consumed source row owns its actual adjacency; native
-                // protected scaffold leaves apply only to source-less owners.
-                scaffold.push(node.clone());
-            }
-        }
-        self.facts.checked_values.validate()?;
-        let retained_interfaces = projection
-            .project_metadata(artifacts.metadata_snapshot())?
-            .entries;
-        for (unit, module) in self.facts.checked_values.owners() {
-            let owner = identity(unit, module);
-            if imports.contains_key(&owner) {
-                continue;
-            }
-            let entry = retained_interfaces.get(&owner).ok_or_else(|| {
-                failure("checked value instance evidence lacks its selected interface")
-            })?;
-            match &entry.payload {
-                ArtifactPayload::Interface(interface, JoinedInterfaceRole::ValueInterface)
-                    if self.facts.checked_values.matches_interface(interface) =>
-                {
-                    // This preparation's checked inputs authorize these thin
-                    // interfaces independently of SOURCE imports. They define
-                    // no instances; nominal requirements remain TYPE edges.
-                    scaffold.push(ExactLexicalNode {
-                        owner,
-                        imports: Vec::new(),
-                    });
-                }
-                _ => {
                     return Err(failure(
-                        "checked value instance evidence differs from its exact interface authority",
+                        "original instance source differs from selected canonical owner",
                     ));
                 }
             }
-        }
-        // Selected-original receipts authenticate complete compiler adjacency.
-        // Their shared lexical rows omit mounted session interfaces and cannot
-        // stand in for that original instance graph.
-        let lexical = compose_lexical_nodes(
-            inherited_lexical
-                .iter()
-                .filter(|node| !self.source.selected_originals.contains_key(&node.owner))
+            let source_scope = self.bind_output_source_scope(&support)?;
+            let exact_roots = self
+                .source
+                .exact_imports
+                .values()
+                .flatten()
                 .cloned()
-                .chain(scaffold.iter().cloned())
-                .chain(imports.iter().map(|(owner, imports)| ExactLexicalNode {
-                    owner: owner.clone(),
-                    imports: imports.clone(),
-                }))
-                .collect::<Vec<_>>()
-                .iter(),
-        )?;
-        // Retained requests carry no predecessor completion census. This new
-        // output derives its requirements from actual request/receipt facts;
-        // World continuation transfers native custody without output completion.
-        let required = imports
-            .keys()
-            .cloned()
-            .chain(scaffold.iter().map(|node| node.owner.clone()))
-            .chain(inherited_lexical.iter().map(|node| node.owner.clone()))
-            .collect::<BTreeSet<_>>();
-        let mut draft = ExactDeclarationContext::prepare_execution_from_authenticated_support(
-            self.facts.producer,
-            support,
-            lexical,
-            self.source.generated_source_owner(),
-            &required.into_iter().collect::<Vec<_>>(),
-        )?;
-        draft.context = draft
-            .context
-            .rebuild(|facts| facts.source_scope = source_scope)
-            .finish()?;
-        Ok(draft)
+                .collect::<BTreeSet<_>>();
+            let mut scaffold = Vec::new();
+            if let Some(support) = self.facts.program_support {
+                let roots = support
+                    .compiler_support
+                    .artifacts()
+                    .root_entries()
+                    .iter()
+                    .map(|entry| entry.descriptor.owner.clone())
+                    .collect::<BTreeSet<_>>();
+                let inherited_owners = inherited_lexical
+                    .iter()
+                    .map(|node| &node.owner)
+                    .collect::<BTreeSet<_>>();
+                let mut pending = exact_roots
+                    .intersection(&roots)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut seen = BTreeSet::new();
+                while let Some(owner) = pending.pop() {
+                    if !seen.insert(owner.clone())
+                        || imports.contains_key(&owner)
+                        || inherited_owners.contains(&owner)
+                    {
+                        continue;
+                    }
+                    // A missing row remains missing original evidence. Never
+                    // replace its unknown home imports with an empty leaf.
+                    if let Some(row) = support.imports.get(&owner) {
+                        pending.extend(row.imports.iter().cloned());
+                        scaffold.push(ExactLexicalNode {
+                            owner,
+                            imports: row.imports.clone(),
+                        });
+                    }
+                }
+            }
+            for (index, authority) in self.facts.scaffold_imports.iter().enumerate() {
+                let graph = authority
+                    .original_instance_graph()
+                    .into_iter()
+                    .map(|node| (node.owner.clone(), node))
+                    .collect::<BTreeMap<_, _>>();
+                let mut pending = self
+                    .source
+                    .scaffold_roots
+                    .get(&index)
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut seen = BTreeSet::new();
+                while let Some(owner) = pending.pop() {
+                    if !seen.insert(owner.clone()) || imports.contains_key(&owner) {
+                        continue;
+                    }
+                    let node = graph.get(&owner).ok_or_else(|| {
+                        failure("protected scaffold instance graph is incomplete")
+                    })?;
+                    pending.extend(node.imports.iter().cloned());
+                    // A real consumed source row owns its actual adjacency; native
+                    // protected scaffold leaves apply only to source-less owners.
+                    scaffold.push(node.clone());
+                }
+            }
+            self.facts.checked_values.validate()?;
+            let retained_interfaces = projection
+                .project_metadata(artifacts.metadata_snapshot())?
+                .entries;
+            for (unit, module) in self.facts.checked_values.owners() {
+                let owner = identity(unit, module);
+                if imports.contains_key(&owner) {
+                    continue;
+                }
+                let entry = retained_interfaces.get(&owner).ok_or_else(|| {
+                    failure("checked value instance evidence lacks its selected interface")
+                })?;
+                match &entry.payload {
+                    ArtifactPayload::Interface(interface, JoinedInterfaceRole::ValueInterface)
+                        if self.facts.checked_values.matches_interface(interface) =>
+                    {
+                        // This preparation's checked inputs authorize these thin
+                        // interfaces independently of SOURCE imports. They define
+                        // no instances; nominal requirements remain TYPE edges.
+                        scaffold.push(ExactLexicalNode {
+                            owner,
+                            imports: Vec::new(),
+                        });
+                    }
+                    _ => {
+                        return Err(failure(
+                            "checked value instance evidence differs from its exact interface authority",
+                        ));
+                    }
+                }
+            }
+            // Selected-original receipts authenticate complete compiler adjacency.
+            // Their shared lexical rows omit mounted session interfaces and cannot
+            // stand in for that original instance graph.
+            let lexical = compose_lexical_nodes(
+                inherited_lexical
+                    .iter()
+                    .filter(|node| !self.source.selected_originals.contains_key(&node.owner))
+                    .cloned()
+                    .chain(scaffold.iter().cloned())
+                    .chain(imports.iter().map(|(owner, imports)| ExactLexicalNode {
+                        owner: owner.clone(),
+                        imports: imports.clone(),
+                    }))
+                    .collect::<Vec<_>>()
+                    .iter(),
+            )?;
+            // Retained requests carry no predecessor completion census. This new
+            // output derives its requirements from actual request/receipt facts;
+            // World continuation transfers native custody without output completion.
+            let required = imports
+                .keys()
+                .cloned()
+                .chain(scaffold.iter().map(|node| node.owner.clone()))
+                .chain(inherited_lexical.iter().map(|node| node.owner.clone()))
+                .collect::<BTreeSet<_>>();
+            timing.advance("context_construction_and_normalization");
+            ExactDeclarationContext::prepare_execution_from_authenticated_support(
+                self.facts.producer,
+                support,
+                source_scope,
+                lexical,
+                self.source.generated_source_owner(),
+                &required.into_iter().collect::<Vec<_>>(),
+            )
+        })();
+        timing.finish(result.is_ok());
+        result
     }
 }
 
@@ -16261,18 +16276,14 @@ impl ExactDeclarationContext {
         let scope = SourceLexicalScope::default().append_admitted(lexical.iter().cloned())?;
         scope.validate_support(&support)?;
         scope.validate_ordinary_observation(evidence, &support)?;
-        let mut draft = Self::prepare_execution_from_authenticated_support(
+        Self::prepare_execution_from_authenticated_support(
             producer,
             support,
+            scope,
             lexical,
             target,
             required_instance_owners,
-        )?;
-        draft.context = draft
-            .context
-            .rebuild(|facts| facts.source_scope = scope)
-            .finish()?;
-        Ok(draft)
+        )
     }
 
     #[cfg(test)]
@@ -16312,6 +16323,7 @@ impl ExactDeclarationContext {
         Ok(Self::prepare_execution_from_authenticated_support(
             producer,
             support,
+            SourceLexicalScope::default(),
             lexical,
             target,
             required_instance_owners,
@@ -16322,6 +16334,7 @@ impl ExactDeclarationContext {
     fn prepare_execution_from_authenticated_support(
         producer: [u8; 32],
         support: crate::artifact_inventory::CompilerSourceSupport,
+        source_scope: SourceLexicalScope,
         lexical: Vec<ExactLexicalNode>,
         target: ExactModuleIdentity,
         required_instance_owners: &[ExactModuleIdentity],
@@ -16331,7 +16344,10 @@ impl ExactDeclarationContext {
         for descriptor in support.artifacts().descriptors() {
             context = context.admit_producer(descriptor.producer_sha256)?;
         }
-        context = context.rebuild(|facts| facts.compiler_support = support);
+        context = context.rebuild(|facts| {
+            facts.compiler_support = support;
+            facts.source_scope = source_scope;
+        });
         context
             .owner
             .facts
@@ -17715,6 +17731,10 @@ impl ExactDeclarationContext {
     /// Finalize a context at its issuing boundary. Historical custody remains
     /// complete; the compiler namespace contains exactly the issued roles.
     fn finish(mut self) -> Result<Self, CompileError> {
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::DeclarationContextFinish,
+            1,
+        );
         let updated = self.owner.facts.compiler_support.finalize_namespace()?;
         self = self.rebuild(|facts| facts.compiler_support = updated);
         self.normalize()?;
@@ -22721,7 +22741,7 @@ mod tests {
                 )
                 .collect::<Vec<_>>();
             let projection = CompilerInputProjection::from_issued_entries(&issued_entries).unwrap();
-            let lexical = std::iter::once(ExactLexicalNode {
+            let lexical: Vec<_> = std::iter::once(ExactLexicalNode {
                 owner: target.clone(),
                 imports: dependencies.clone(),
             })
@@ -22730,19 +22750,73 @@ mod tests {
                 imports: Vec::new(),
             }))
             .collect();
-            let draft = ExactDeclarationContext::prepare_execution_from_authenticated_support(
-                producer,
-                issue_fixture_compiler_support(
-                    projection.clone(),
-                    view.clone(),
-                    &mut offer_validation,
-                )
-                .unwrap(),
-                lexical,
-                target.clone(),
-                &dependencies,
+            let support = issue_fixture_compiler_support(
+                projection.clone(),
+                view.clone(),
+                &mut offer_validation,
             )
             .unwrap();
+            let selected_owners = issued_entries
+                .iter()
+                .map(|entry| entry.descriptor.owner.clone())
+                .collect::<BTreeSet<_>>();
+            let source_rows = lexical
+                .iter()
+                .filter(|node| selected_owners.contains(&node.owner))
+                .cloned()
+                .map(|mut node| {
+                    node.imports.retain(|owner| selected_owners.contains(owner));
+                    node
+                })
+                .collect::<Vec<_>>();
+            let source_scope = SourceLexicalScope::default()
+                .append_admitted(source_rows.clone())
+                .unwrap();
+            let work = crate::host_work::HostWorkObservation::new();
+            let draft = work
+                .scope(|| {
+                    ExactDeclarationContext::prepare_execution_from_authenticated_support(
+                        producer,
+                        support.clone(),
+                        source_scope,
+                        lexical.clone(),
+                        target.clone(),
+                        &dependencies,
+                    )
+                })
+                .unwrap();
+            assert_eq!(
+                work.snapshot()
+                    .get(crate::host_work::HostWorkCounter::DeclarationContextFinish),
+                1,
+            );
+            let graph = |rows: &[ExactLexicalNode]| {
+                rows.iter()
+                    .map(|row| (row.owner.clone(), row.imports.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            assert_eq!(
+                graph(draft.context.source_scope().rows()),
+                graph(&source_rows)
+            );
+            assert_eq!(graph(&draft.context.lexical_graph()), graph(&source_rows));
+            if mask != 7 {
+                let unavailable_source = SourceLexicalScope::default()
+                    .append_admitted(lexical.clone())
+                    .unwrap();
+                assert!(
+                    ExactDeclarationContext::prepare_execution_from_authenticated_support(
+                        producer,
+                        support,
+                        unavailable_source,
+                        lexical,
+                        target.clone(),
+                        &dependencies,
+                    )
+                    .is_err(),
+                    "source scope must not be pruned to conceal missing authority"
+                );
+            }
             let context = &draft.context;
             assert_eq!(context.compiler_input_roles(), projection.roles());
             assert_eq!(context.artifact_view().artifact_ids(), view.artifact_ids());
@@ -34742,10 +34816,17 @@ let mut selection = crate::certified_products::CertifiedSourceSelection::from_co
                 .compiler_inputs()
                 .compiler_source_support(),
         );
-        let original = product_admission
-            .prepare_execution_context(&issued)
+        let work = crate::host_work::HostWorkObservation::new();
+        let original = work
+            .scope(|| product_admission.prepare_execution_context(&issued))
             .unwrap()
             .context;
+        assert_eq!(
+            work.snapshot()
+                .get(crate::host_work::HostWorkCounter::DeclarationContextFinish),
+            1,
+            "the production caller finalizes its complete source scope once",
+        );
         for role in roles
             .iter()
             .filter(|role| role.is_published_source_original())
