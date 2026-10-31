@@ -8025,21 +8025,16 @@ mod tests {
                     left.same_issued_facts(right),
                     !matches!(relation, FixtureRelation::IndependentEqualRecords)
                 );
-                assert_eq!(
-                    left.same_issuing_authority(right),
-                    !matches!(relation, FixtureRelation::IndependentEqualRecords)
-                );
+                // Independently recovered facts have no fresh source admission.
+                // Their allocation relation does not create a physical issuer.
+                assert!(left.same_issuing_authority(right));
                 let (ArtifactPayload::Original(left), ArtifactPayload::Original(right)) =
                     (&left.payload, &right.payload)
                 else {
                     unreachable!("affinity Originals")
                 };
-                assert_eq!(
-                    left.source_admission().map(|source| source.source_sha256()),
-                    right
-                        .source_admission()
-                        .map(|source| source.source_sha256())
-                );
+                assert!(left.source_admission().is_none());
+                assert!(right.source_admission().is_none());
                 assert_eq!(
                     Arc::ptr_eq(left.original_native(), right.original_native()),
                     !matches!(relation, FixtureRelation::IndependentEqualRecords)

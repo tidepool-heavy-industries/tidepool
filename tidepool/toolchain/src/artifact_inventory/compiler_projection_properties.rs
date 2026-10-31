@@ -234,7 +234,19 @@ impl Catalog {
                 matches!(relation, FixtureRelation::SameIssuance)
             );
             assert_eq!(
-                original.same_issuing_authority(related),
+                original.same_issued_facts(related),
+                !matches!(relation, FixtureRelation::IndependentEqualRecords)
+            );
+            assert!(original.same_issuing_authority(related));
+            let (ArtifactPayload::Original(original), ArtifactPayload::Original(related)) =
+                (&original.payload, &related.payload)
+            else {
+                unreachable!("catalog Originals")
+            };
+            assert!(original.source_admission().is_none());
+            assert!(related.source_admission().is_none());
+            assert_eq!(
+                Arc::ptr_eq(original.original_native(), related.original_native()),
                 !matches!(relation, FixtureRelation::IndependentEqualRecords)
             );
         }
@@ -1350,14 +1362,17 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                     let before_scope = SelectedOriginalGroupScope::selected(previous);
                     let after_scope = SelectedOriginalGroupScope::selected(&next);
                     for binding in bindings {
+                        let before = before_scope.group_payload(binding).unwrap();
+                        let after = after_scope.group_payload(binding).unwrap();
+                        assert!(before.same_issuing_authority(after));
+                        let (ArtifactPayload::Original(before), ArtifactPayload::Original(after)) =
+                            (&before.payload, &after.payload)
+                        else {
+                            unreachable!("selected group Original carriers")
+                        };
                         assert!(
-                            before_scope
-                                .group_payload(binding)
-                                .unwrap()
-                                .same_issuing_authority(
-                                    after_scope.group_payload(binding).unwrap()
-                                ),
-                            "selected group keeps its physical issuer across equivalent custody"
+                            Arc::ptr_eq(before.original_native(), after.original_native()),
+                            "selected group keeps its acquired native witness across equivalent custody"
                         );
                     }
                     segments[domain] = Some(next);
