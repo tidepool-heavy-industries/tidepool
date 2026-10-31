@@ -8155,13 +8155,14 @@ mod tests {
         use crate::host_work::{HostWorkCounter, HostWorkObservation};
 
         let mut support = CompilerSourceSupport::empty();
+        let mut held = Vec::new();
         for owner in owners {
             let mut incoming = CompilerSourceSupport::empty().reopen();
             incoming
                 .append_acquired_closures(&AcquiredNativeClosures::one(Arc::clone(owner)).unwrap())
                 .unwrap();
             let incoming = incoming.close().unwrap();
-            let was_held = support.native_closures.contains_owner(owner);
+            let was_held = held.iter().any(|prior| Arc::ptr_eq(prior, owner));
             let append_work = HostWorkObservation::new();
             let appended = append_work
                 .scope(|| support.with_acquired_native_closures_from(&incoming))
@@ -8213,6 +8214,9 @@ mod tests {
                 assert!(actual.native_closures.contains_owner(owner));
             }
             support = merged;
+            if !was_held {
+                held.push(Arc::clone(owner));
+            }
         }
         let repeated_work = HostWorkObservation::new();
         let repeated = repeated_work.scope(|| {
