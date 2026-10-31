@@ -27121,13 +27121,16 @@ pub(crate) mod tests {
                 NativeArtifactDemand::AllGroups,
             )
             .unwrap();
-        let g_interface = Arc::new(ArtifactEntry::canonical(g.module_interface().clone()));
-        let projection =
-            CompilerInputProjection::from_issued_entries(&[r_entry.clone(), g_interface]).unwrap();
+        let projection = CompilerInputProjection::from_issued_entries(&[
+            g_entry.clone(),
+            r_entry.clone(),
+            values_old.clone(),
+        ])
+        .unwrap();
         let mut validation = PackageInterfaceValidation::default();
         let requirements =
             NativeOriginalRequirement::for_projection(&projection, &physical, &[]).unwrap();
-        assert_eq!(requirements.len(), 1);
+        assert_eq!(requirements.len(), 2);
         let mut original = CertifiedSourceSelection::from_compiler_projection(
             &projection,
             &physical.metadata_snapshot(),
@@ -27139,41 +27142,22 @@ pub(crate) mod tests {
             .unwrap();
         let output = crate::declaration_context::CapturedCompilerStage::issue(
             original,
-            &physical,
-            vec![r_entry.clone()],
-            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+            &inventory.empty_view(),
+            vec![g_entry.clone(), r_entry.clone(), values_old.clone()],
+            &mut validation,
         )
         .unwrap();
-        let closure = output.output().selected_original_closure().unwrap();
-        eprintln!(
-            "initial completed native rows: R={:?} G={:?}; R={} G={}",
-            r_entry.descriptor.id,
-            g_entry.descriptor.id,
-            output
-                .compiler_inputs()
-                .native_availability()
-                .issued_row(r_entry.descriptor.id)
-                .is_some(),
-            output
-                .compiler_inputs()
-                .native_availability()
-                .issued_row(g_entry.descriptor.id)
-                .is_some(),
-        );
-        let completed =
-            CompilerSourceSupport::close_complete_output(output.compiler_inputs()).unwrap();
-        let support = completed.certify_original_closure(&closure).unwrap_or_else(|error| {
-            panic!(
-                "initial closure transfer: {error:?}; R={:?} G={:?} Rcanonical={:?} Gcanonical={:?}; roles={:?}; receiving_groups={:?}; closure_groups={:?}",
-                r_entry.descriptor.id,
-                g_entry.descriptor.id,
-                ArtifactEntry::canonical_artifact_id(r.module_interface()),
-                ArtifactEntry::canonical_artifact_id(g.module_interface()),
-                completed.projection().snapshot_roles(),
-                completed.artifacts().capture_graph_selection().native_groups,
-                closure.native_closure().capture_graph_selection().native_groups,
-            )
-        });
+        let closure = output
+            .output()
+            .selected_authored_original_closure(&r.owner().unit, &r.owner().module)
+            .unwrap();
+        assert_eq!(closure.products().len(), 1);
+        assert_eq!(closure.products()[0].owner(), r.owner());
+        let completed = CompilerSourceSupport::close_complete_output(output.compiler_inputs())
+            .unwrap()
+            .source_support(&BTreeSet::from([r_entry.descriptor.owner.clone()]))
+            .unwrap();
+        let support = completed.certify_original_closure(&closure).unwrap();
         let old_groups = support.artifacts().capture_graph_selection().native_groups;
         assert_eq!(old_groups.len(), 2);
         let old_g = *old_groups
