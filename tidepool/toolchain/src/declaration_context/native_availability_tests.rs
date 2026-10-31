@@ -3096,12 +3096,11 @@ fn custody_only_native_offer_keeps_materialized_inputs_after_issuer_release() {
             unreachable!()
         };
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-        let selection =
-            crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
-                inputs,
-                &validation.inventory,
-            )
-            .unwrap();
+        let selection = crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
+            inputs,
+            &validation.inventory,
+        )
+        .unwrap();
         let physical = crate::declaration_context::CapturedCompilerStage::issue(
             selection,
             inputs.artifacts(),
@@ -6577,16 +6576,12 @@ fn selected_authored_availability_refuses_source_original_spelling_with_full_gro
                     &validation.inventory,
                 )
                 .unwrap();
-            let output = CapturedCompilerStage::issue(
-                selection,
-                &artifacts,
-                Vec::new(),
-                &mut validation,
-            )
-            .unwrap()
-            .compiler_inputs()
-            .as_ref()
-            .clone();
+            let output =
+                CapturedCompilerStage::issue(selection, &artifacts, Vec::new(), &mut validation)
+                    .unwrap()
+                    .compiler_inputs()
+                    .as_ref()
+                    .clone();
             crate::artifact_inventory::CompilerSourceSupport::close_complete_output(&output)
                 .unwrap()
         })
@@ -6950,8 +6945,7 @@ fn native_availability_preserves_ambiguity_and_explicit_selection_refuses_confli
         )
         .unwrap();
     let stage =
-        CapturedCompilerStage::issue(selection_b, &physical, Vec::new(), &mut validation)
-            .unwrap();
+        CapturedCompilerStage::issue(selection_b, &physical, Vec::new(), &mut validation).unwrap();
     let explicit_b = stage.compiler_inputs().as_ref().clone();
     assert!(matches!(ExactCompileContext::new(Arc::new(ambiguous))
         .prepare_compilation_with_private_input(&root.path().join("selected-b"), PRODUCER, None, Some(explicit_b)),
@@ -7274,13 +7268,9 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
                 &validation.inventory,
             )
             .unwrap();
-        let stage = CapturedCompilerStage::issue(
-            selection_a,
-            &physical_a,
-            Vec::new(),
-            &mut validation,
-        )
-        .unwrap();
+        let stage =
+            CapturedCompilerStage::issue(selection_a, &physical_a, Vec::new(), &mut validation)
+                .unwrap();
         let selected_a = stage.compiler_inputs().as_ref().clone();
         let support_a =
             crate::artifact_inventory::CompilerSourceSupport::close_complete_output(&selected_a)
@@ -7337,13 +7327,9 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
                 &validation.inventory,
             )
             .unwrap();
-        let stage = CapturedCompilerStage::issue(
-            selection_b,
-            &physical_b,
-            Vec::new(),
-            &mut validation,
-        )
-        .unwrap();
+        let stage =
+            CapturedCompilerStage::issue(selection_b, &physical_b, Vec::new(), &mut validation)
+                .unwrap();
         let other = stage.compiler_inputs().as_ref().clone();
         let conflict_root = tempfile::tempdir().unwrap();
         assert!(matches!(ExactCompileContext::new(Arc::new(context.clone()))
@@ -8515,12 +8501,11 @@ fn request_subset_and_empty_availability_cannot_borrow_custody_during_target_adm
             .unwrap();
         let inputs = request.compiler_inputs();
         let mut validation = PackageInterfaceValidation::default();
-        let selection =
-            crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
-                inputs,
-                &validation.inventory,
-            )
-            .unwrap();
+        let selection = crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
+            inputs,
+            &validation.inventory,
+        )
+        .unwrap();
         let permissions = [7, 9001].map(|ordinal| {
             selection.permits_native_group(entry.descriptor.id, native.owner(), ordinal)
         });
@@ -10457,8 +10442,7 @@ fn historical_canonical_offer_histories_preserve_selected_request_and_recovery()
                             &mut validation,
                         )
                         .unwrap();
-                        let originals = fresh_stage.output().selected_original_closure()
-                            .unwrap();
+                        let originals = fresh_stage.output().selected_original_closure().unwrap();
                         let fresh_support = crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
                             fresh_stage.compiler_inputs(),
                         ).unwrap();

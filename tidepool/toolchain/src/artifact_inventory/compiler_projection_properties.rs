@@ -783,9 +783,7 @@ fn exact_group_availability_survives_projection_clone_and_cross_inventory_merge(
                 }
             }
         }
-        let closure = output.output()
-            .selected_original_closure()
-            .unwrap();
+        let closure = output.output().selected_original_closure().unwrap();
         let support = empty.certify_original_closure(&closure).unwrap();
         // Compiler roles and Full availability retain every fixture body without
         // selecting executable roots. The actual target below selects its closure.
@@ -1622,10 +1620,15 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             );
                         };
                     assert!(
-                        available.inventory().admit_certified_with_demand(
-                            available, vec![Arc::clone(catalog.original(module, version))],
-                            NativeArtifactDemand::AllGroups, &selection,
-                        ).is_err(),
+                        available
+                            .inventory()
+                            .admit_certified_with_demand(
+                                available,
+                                vec![Arc::clone(catalog.original(module, version))],
+                                NativeArtifactDemand::AllGroups,
+                                &selection,
+                            )
+                            .is_err(),
                         "logical group demand cannot replace an issued compiler-input owner"
                     );
 
@@ -1730,7 +1733,8 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                             expected_carriers.values().collect::<BTreeSet<_>>().len(),
                             "each issuing carrier records its canonical binding"
                         );
-                        let selected = private.output()
+                        let selected = private
+                            .output()
                             .selected_authored_original_closure(
                                 &owner(module).unit,
                                 &owner(module).module,
@@ -1766,10 +1770,16 @@ fn replay(catalog: &Catalog, operations: &[Op]) -> ([usize; 14], [usize; 14], [u
                                 let continued = crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
                             inputs, &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
                         ).unwrap();
-                                inputs.artifacts().inventory().admit_certified_with_demand(
-                                    inputs.artifacts(), vec![Arc::clone(catalog.original(module, version))],
-                                    NativeArtifactDemand::AllGroups, &continued,
-                                ).and_then(|view| view.select_admission_roots(vec![root_id]))
+                                inputs
+                                    .artifacts()
+                                    .inventory()
+                                    .admit_certified_with_demand(
+                                        inputs.artifacts(),
+                                        vec![Arc::clone(catalog.original(module, version))],
+                                        NativeArtifactDemand::AllGroups,
+                                        &continued,
+                                    )
+                                    .and_then(|view| view.select_admission_roots(vec![root_id]))
                             };
                         let rooted =
                             CompilerSourceSupport::close_complete_output(private.compiler_inputs())

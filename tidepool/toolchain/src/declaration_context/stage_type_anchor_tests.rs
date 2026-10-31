@@ -491,9 +491,9 @@ pub(super) fn assert_completed_current_stage_ceiling(
                             "completed target must refuse at the actual stage ceiling: {error:?}");
                         };
                     refuse_shortcut();
-                    let publication = physical_inputs.output().produced_authored_original_publication(
-                            owner,
-                        )
+                    let publication = physical_inputs
+                        .output()
+                        .produced_authored_original_publication(owner)
                         .expect("dormant produced body can publish its existing future permission");
                     assert!(Arc::ptr_eq(
                         publication.produced_availability().unwrap(),

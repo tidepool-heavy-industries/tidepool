@@ -582,7 +582,8 @@ fn raw_original_rebinding_refuses_each_exact_unearned_group() {
                 .collect::<Vec<_>>(),
             vec![original_ordinal]
         );
-        let selected = issued.completed_output()
+        let selected = issued
+            .completed_output()
             .selected_original_closure()
             .unwrap();
         assert_eq!(selected.products().len(), 1);
@@ -660,7 +661,11 @@ fn raw_original_rebinding_refuses_each_exact_unearned_group() {
         );
         let result = raw.inventory().admit_certified_with_demand(
             &raw,
-            vec![raw.entries().into_iter().find(|entry| entry.descriptor.id == expected_original).unwrap()],
+            vec![raw
+                .entries()
+                .into_iter()
+                .find(|entry| entry.descriptor.id == expected_original)
+                .unwrap()],
             crate::artifact_inventory::NativeArtifactDemand::AllGroups,
             selection,
         );
@@ -683,19 +688,59 @@ fn raw_original_rebinding_refuses_each_exact_unearned_group() {
             .artifacts()
             .retain_custody(&raw)
             .unwrap();
-        assert_eq!(retained.capture_graph_selection().namespace, issued.completed_output().artifacts().capture_graph_selection().namespace);
-        let selected = issued.completed_output().selected_original_closure().unwrap();
-        let admitted = retained.inventory().admit_certified_with_demand(
-            &retained,
-            retained.entries().into_iter().filter(|entry| selected.selected.contains(&entry.descriptor.id)).collect(),
-            crate::artifact_inventory::NativeArtifactDemand::AllGroups,
-            issued.certified.source_selection(),
-        ).unwrap().select_admission_roots(selected.selected.clone()).unwrap();
-        assert_eq!(admitted.capture_graph_selection().native_groups, selected.native_closure().capture_graph_selection().native_groups);
-        assert_eq!(admitted.binding_dependencies(), selected.native_closure().binding_dependencies());
-        let transferred = issued.completed_output().compiler_inputs().compiler_source_support()
-            .retain_custody(&retained).unwrap().certify_original_closure(&selected).unwrap();
-        assert_eq!(transferred.artifacts().capture_graph_selection().native_groups, admitted.capture_graph_selection().native_groups);
+        assert_eq!(
+            retained.capture_graph_selection().namespace,
+            issued
+                .completed_output()
+                .artifacts()
+                .capture_graph_selection()
+                .namespace
+        );
+        let selected = issued
+            .completed_output()
+            .selected_original_closure()
+            .unwrap();
+        let admitted = retained
+            .inventory()
+            .admit_certified_with_demand(
+                &retained,
+                retained
+                    .entries()
+                    .into_iter()
+                    .filter(|entry| selected.selected.contains(&entry.descriptor.id))
+                    .collect(),
+                crate::artifact_inventory::NativeArtifactDemand::AllGroups,
+                issued.certified.source_selection(),
+            )
+            .unwrap()
+            .select_admission_roots(selected.selected.clone())
+            .unwrap();
+        assert_eq!(
+            admitted.capture_graph_selection().native_groups,
+            selected
+                .native_closure()
+                .capture_graph_selection()
+                .native_groups
+        );
+        assert_eq!(
+            admitted.binding_dependencies(),
+            selected.native_closure().binding_dependencies()
+        );
+        let transferred = issued
+            .completed_output()
+            .compiler_inputs()
+            .compiler_source_support()
+            .retain_custody(&retained)
+            .unwrap()
+            .certify_original_closure(&selected)
+            .unwrap();
+        assert_eq!(
+            transferred
+                .artifacts()
+                .capture_graph_selection()
+                .native_groups,
+            admitted.capture_graph_selection().native_groups
+        );
 
         assert_eq!(selected.products().len(), 1);
         assert_eq!(selected.products()[0].owner(), product.owner());
@@ -790,7 +835,11 @@ fn selected_planned_original_survives_multiversion_custody_at_consumer_boundary(
     }
     let rebound_result = rebound.inventory().admit_certified_with_demand(
         &rebound,
-        vec![rebound.entries().into_iter().find(|entry| entry.descriptor.id == artifact).unwrap()],
+        vec![rebound
+            .entries()
+            .into_iter()
+            .find(|entry| entry.descriptor.id == artifact)
+            .unwrap()],
         crate::artifact_inventory::NativeArtifactDemand::AllGroups,
         current.certified.source_selection(),
     );
@@ -828,19 +877,50 @@ fn selected_planned_original_survives_multiversion_custody_at_consumer_boundary(
                 .flat_map(|version| version.completed_output().artifacts().artifact_ids())
                 .collect()
         );
-        let originals = current.completed_output().selected_original_closure()
+        let originals = current
+            .completed_output()
+            .selected_original_closure()
             .unwrap();
-        let admitted = view.inventory().admit_certified_with_demand(
-            &view,
-            view.entries().into_iter().filter(|entry| originals.selected.contains(&entry.descriptor.id)).collect(),
-            crate::artifact_inventory::NativeArtifactDemand::AllGroups,
-            current.certified.source_selection(),
-        ).unwrap().select_admission_roots(originals.selected.clone()).unwrap();
-        assert_eq!(admitted.capture_graph_selection().native_groups, originals.native_closure().capture_graph_selection().native_groups);
-        assert_eq!(admitted.binding_dependencies(), originals.native_closure().binding_dependencies());
-        let transferred = current.completed_output().compiler_inputs().compiler_source_support()
-            .retain_custody(&view).unwrap().certify_original_closure(&originals).unwrap();
-        assert_eq!(transferred.artifacts().capture_graph_selection().native_groups, admitted.capture_graph_selection().native_groups);
+        let admitted = view
+            .inventory()
+            .admit_certified_with_demand(
+                &view,
+                view.entries()
+                    .into_iter()
+                    .filter(|entry| originals.selected.contains(&entry.descriptor.id))
+                    .collect(),
+                crate::artifact_inventory::NativeArtifactDemand::AllGroups,
+                current.certified.source_selection(),
+            )
+            .unwrap()
+            .select_admission_roots(originals.selected.clone())
+            .unwrap();
+        assert_eq!(
+            admitted.capture_graph_selection().native_groups,
+            originals
+                .native_closure()
+                .capture_graph_selection()
+                .native_groups
+        );
+        assert_eq!(
+            admitted.binding_dependencies(),
+            originals.native_closure().binding_dependencies()
+        );
+        let transferred = current
+            .completed_output()
+            .compiler_inputs()
+            .compiler_source_support()
+            .retain_custody(&view)
+            .unwrap()
+            .certify_original_closure(&originals)
+            .unwrap();
+        assert_eq!(
+            transferred
+                .artifacts()
+                .capture_graph_selection()
+                .native_groups,
+            admitted.capture_graph_selection().native_groups
+        );
 
         assert_eq!(originals.products().len(), 1);
         assert_eq!(originals.products()[0].owner(), &selected_owner);
@@ -1005,19 +1085,50 @@ fn selected_planned_original_matches_generated_issue_and_retention_history() {
                     .flat_map(|version| version.completed_output().artifacts().artifact_ids())
                     .collect()
             );
-            let selected = selected_issue.completed_output().selected_original_closure()
+            let selected = selected_issue
+                .completed_output()
+                .selected_original_closure()
                 .unwrap();
-            let admitted = view.inventory().admit_certified_with_demand(
-                &view,
-                view.entries().into_iter().filter(|entry| selected.selected.contains(&entry.descriptor.id)).collect(),
-                crate::artifact_inventory::NativeArtifactDemand::AllGroups,
-                selected_issue.certified.source_selection(),
-            ).unwrap().select_admission_roots(selected.selected.clone()).unwrap();
-            assert_eq!(admitted.capture_graph_selection().native_groups, selected.native_closure().capture_graph_selection().native_groups);
-            assert_eq!(admitted.binding_dependencies(), selected.native_closure().binding_dependencies());
-            let transferred = selected_issue.completed_output().compiler_inputs().compiler_source_support()
-                .retain_custody(&view).unwrap().certify_original_closure(&selected).unwrap();
-            assert_eq!(transferred.artifacts().capture_graph_selection().native_groups, admitted.capture_graph_selection().native_groups);
+            let admitted = view
+                .inventory()
+                .admit_certified_with_demand(
+                    &view,
+                    view.entries()
+                        .into_iter()
+                        .filter(|entry| selected.selected.contains(&entry.descriptor.id))
+                        .collect(),
+                    crate::artifact_inventory::NativeArtifactDemand::AllGroups,
+                    selected_issue.certified.source_selection(),
+                )
+                .unwrap()
+                .select_admission_roots(selected.selected.clone())
+                .unwrap();
+            assert_eq!(
+                admitted.capture_graph_selection().native_groups,
+                selected
+                    .native_closure()
+                    .capture_graph_selection()
+                    .native_groups
+            );
+            assert_eq!(
+                admitted.binding_dependencies(),
+                selected.native_closure().binding_dependencies()
+            );
+            let transferred = selected_issue
+                .completed_output()
+                .compiler_inputs()
+                .compiler_source_support()
+                .retain_custody(&view)
+                .unwrap()
+                .certify_original_closure(&selected)
+                .unwrap();
+            assert_eq!(
+                transferred
+                    .artifacts()
+                    .capture_graph_selection()
+                    .native_groups,
+                admitted.capture_graph_selection().native_groups
+            );
 
             prop_assert_eq!(selected.products().len(), 1);
             prop_assert_eq!(selected.products()[0].owner(), &selected_owner);

@@ -24372,13 +24372,9 @@ mod tests {
                     &validation.inventory,
                 )
                 .unwrap();
-            let output = CapturedCompilerStage::issue(
-                selected,
-                &artifacts,
-                Vec::new(),
-                &mut validation,
-            )
-            .unwrap();
+            let output =
+                CapturedCompilerStage::issue(selected, &artifacts, Vec::new(), &mut validation)
+                    .unwrap();
             crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
                 output.compiler_inputs(),
             )
@@ -30978,13 +30974,9 @@ mod tests {
                         &validation.inventory,
                     )
                     .unwrap();
-                let output = CapturedCompilerStage::issue(
-                    selected,
-                    &artifacts,
-                    Vec::new(),
-                    &mut validation,
-                )
-                .unwrap();
+                let output =
+                    CapturedCompilerStage::issue(selected, &artifacts, Vec::new(), &mut validation)
+                        .unwrap();
                 crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
                     output.compiler_inputs(),
                 )
@@ -31652,13 +31644,9 @@ mod tests {
                         &validation.inventory,
                     )
                     .unwrap();
-                let output = CapturedCompilerStage::issue(
-                    selected,
-                    &artifacts,
-                    Vec::new(),
-                    &mut validation,
-                )
-                .unwrap();
+                let output =
+                    CapturedCompilerStage::issue(selected, &artifacts, Vec::new(), &mut validation)
+                        .unwrap();
                 crate::artifact_inventory::CompilerSourceSupport::close_complete_output(
                     output.compiler_inputs(),
                 )
@@ -36586,12 +36574,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             panic!("the selected compiler role remains the issued Original");
         };
         let mut validation = PackageInterfaceValidation::default();
-        let selection =
-            crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
-                inputs,
-                &validation.inventory,
-            )
-            .unwrap();
+        let selection = crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
+            inputs,
+            &validation.inventory,
+        )
+        .unwrap();
         let physical = crate::declaration_context::CapturedCompilerStage::issue(
             selection,
             inputs.artifacts(),

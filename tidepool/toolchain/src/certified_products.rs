@@ -20160,7 +20160,9 @@ pub(crate) mod tests {
             .descriptor
             .owner
             .clone();
-        let publication = issued.output().produced_authored_original_publication( &produced_owner)
+        let publication = issued
+            .output()
+            .produced_authored_original_publication(&produced_owner)
             .unwrap();
         let receipt = fresh_selection
             .produced_source_receipt(&produced_owner, issued.issued_artifacts())
@@ -20302,9 +20304,15 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(carried
-            .produced_source_receipt(&produced_owner, carried_request.compiler_inputs().artifacts())
-            .unwrap().is_none());
-        assert!(output.output().produced_authored_original_publication( &produced_owner,)
+            .produced_source_receipt(
+                &produced_owner,
+                carried_request.compiler_inputs().artifacts()
+            )
+            .unwrap()
+            .is_none());
+        assert!(output
+            .output()
+            .produced_authored_original_publication(&produced_owner,)
             .is_err());
 
         let empty_product = fixture_finalized_product(
@@ -20348,7 +20356,9 @@ pub(crate) mod tests {
             &mut PackageInterfaceValidation::with_inventory(Arc::clone(&operation)),
         )
         .unwrap();
-        let empty_publication = empty_output.output().produced_authored_original_publication( &empty_owner)
+        let empty_publication = empty_output
+            .output()
+            .produced_authored_original_publication(&empty_owner)
             .unwrap();
         assert!(empty_publication
             .native_closure()
@@ -27134,8 +27144,7 @@ pub(crate) mod tests {
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
         )
         .unwrap();
-        let closure = output.output().selected_original_closure()
-            .unwrap();
+        let closure = output.output().selected_original_closure().unwrap();
         eprintln!(
             "initial completed native rows: R={:?} G={:?}; R={} G={}",
             r_entry.descriptor.id,
@@ -27446,7 +27455,11 @@ pub(crate) mod tests {
         let complete =
             CompilerSourceSupport::close_complete_output(finished.compiler_inputs()).unwrap();
         let closure = finished.output().selected_original_closure().unwrap();
-        let selected = complete.retain_custody(&target).unwrap().certify_original_closure(&closure).unwrap();
+        let selected = complete
+            .retain_custody(&target)
+            .unwrap()
+            .certify_original_closure(&closure)
+            .unwrap();
         let context = ExactDeclarationContext::new(&[], &[], vec![])
             .unwrap()
             .extend_issued_compiler_support(&selected)
@@ -28895,10 +28908,9 @@ pub(crate) mod tests {
                             assert_eq!(completed.is_ok(), expected);
                             if let Ok(completed) = completed {
                                 let closure = completed
-                                    .captured_stage().output().selected_authored_original_closure(
-                                        "fixture",
-                                        "AuthoredTypes",
-                                    )
+                                    .captured_stage()
+                                    .output()
+                                    .selected_authored_original_closure("fixture", "AuthoredTypes")
                                     .unwrap();
                                 assert_eq!(closure.products(), &[authored.clone()]);
                                 let groups = closure.native_closure.selected_native_groups();
@@ -28909,7 +28921,9 @@ pub(crate) mod tests {
                             assert_eq!(
                                 initial.as_ref().is_ok_and(|completed| {
                                     completed
-                                        .captured_stage().output().selected_authored_original_closure(
+                                        .captured_stage()
+                                        .output()
+                                        .selected_authored_original_closure(
                                             "fixture",
                                             "AuthoredTypes",
                                         )
@@ -28962,9 +28976,14 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(
-            inventory.admit_certified_with_demand(
-                &early, entries.clone(), NativeArtifactDemand::AllGroups, &selection,
-            ).is_err(),
+            inventory
+                .admit_certified_with_demand(
+                    &early,
+                    entries.clone(),
+                    NativeArtifactDemand::AllGroups,
+                    &selection,
+                )
+                .is_err(),
             "partial recovered graph custody cannot authorize an unavailable whole original"
         );
         assert!(
@@ -29047,10 +29066,9 @@ pub(crate) mod tests {
                 .bind_segment(&available, entries, &selection, &mut validation)
                 .unwrap();
             let result = completed
-                .captured_stage().output().selected_original_closure_excluding_module(
-                    "fixture",
-                    probe_name,
-                );
+                .captured_stage()
+                .output()
+                .selected_original_closure_excluding_module("fixture", probe_name);
             if allowed {
                 let selected = result.unwrap();
                 assert_eq!(selected.products(), &[product]);
@@ -34780,16 +34798,35 @@ None,
             }),
             "the new G7 declaration imports the existing A original"
         );
-        let selected = planned.completed_output().selected_original_closure()
+        let selected = planned
+            .completed_output()
+            .selected_original_closure()
             .unwrap();
-        let admitted = view.inventory().admit_certified_with_demand(
-            &view,
-            view.entries().into_iter().filter(|entry| selected.selected.contains(&entry.descriptor.id)).collect(),
-            crate::artifact_inventory::NativeArtifactDemand::AllGroups,
-            planned.certified.source_selection(),
-        ).unwrap().select_admission_roots(selected.selected.clone()).unwrap();
-        assert_eq!(admitted.capture_graph_selection().native_groups, selected.native_closure().capture_graph_selection().native_groups);
-        assert_eq!(admitted.binding_dependencies(), selected.native_closure().binding_dependencies());
+        let admitted = view
+            .inventory()
+            .admit_certified_with_demand(
+                &view,
+                view.entries()
+                    .into_iter()
+                    .filter(|entry| selected.selected.contains(&entry.descriptor.id))
+                    .collect(),
+                crate::artifact_inventory::NativeArtifactDemand::AllGroups,
+                planned.certified.source_selection(),
+            )
+            .unwrap()
+            .select_admission_roots(selected.selected.clone())
+            .unwrap();
+        assert_eq!(
+            admitted.capture_graph_selection().native_groups,
+            selected
+                .native_closure()
+                .capture_graph_selection()
+                .native_groups
+        );
+        assert_eq!(
+            admitted.binding_dependencies(),
+            selected.native_closure().binding_dependencies()
+        );
 
         let selected_fresh = selected
             .products()

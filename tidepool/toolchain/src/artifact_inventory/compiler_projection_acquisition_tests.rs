@@ -1194,13 +1194,12 @@ fn assert_current_producer_excludes_historical_original(
     assert_eq!(canonical(current), canonical(historical));
     let projection = CompilerInputProjection::from_issued_entries(&[Arc::clone(current)]).unwrap();
     let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-    let pending =
-        crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
-            &projection,
-            &source.issued_artifacts().metadata_snapshot(),
-            &validation.inventory,
-        )
-        .unwrap();
+    let pending = crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
+        &projection,
+        &source.issued_artifacts().metadata_snapshot(),
+        &validation.inventory,
+    )
+    .unwrap();
     assert!(pending.has_unissued_current_native_products());
     let captured = crate::declaration_context::CapturedCompilerStage::issue(
         pending,

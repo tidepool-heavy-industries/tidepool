@@ -877,13 +877,12 @@ fn preview_reuses_selected_original_with_issued_group_custody() {
     let projection =
         CompilerInputProjection::from_issued_entries(&[fixture.original.clone()]).unwrap();
     let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-    let selection =
-        crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
-            &projection,
-            &artifacts.metadata_snapshot(),
-            &validation.inventory,
-        )
-        .unwrap();
+    let selection = crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
+        &projection,
+        &artifacts.metadata_snapshot(),
+        &validation.inventory,
+    )
+    .unwrap();
     let candidate = crate::declaration_context::CapturedCompilerStage::issue(
         selection,
         &artifacts,

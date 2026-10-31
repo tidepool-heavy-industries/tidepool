@@ -13596,8 +13596,7 @@ mod tests {
                 let output = issued;
                 let completed =
                     CompilerSourceSupport::close_complete_output(output.compiler_inputs()).unwrap();
-                let closure = output.output().selected_original_closure()
-                    .unwrap();
+                let closure = output.output().selected_original_closure().unwrap();
                 supports.push(completed.certify_original_closure(&closure).unwrap());
                 closures.push(closure);
             }
@@ -13808,8 +13807,7 @@ mod tests {
                 .iter()
                 .all(|offer| offer.is_full()));
 
-            let closure = issued.output().selected_original_closure()
-                .unwrap();
+            let closure = issued.output().selected_original_closure().unwrap();
             let expected = closure
                 .native_closure()
                 .capture_graph_selection()
@@ -14032,8 +14030,7 @@ mod tests {
             let output = issued;
             let completed =
                 CompilerSourceSupport::close_complete_output(output.compiler_inputs()).unwrap();
-            let closure = output.output().selected_original_closure()
-                .unwrap();
+            let closure = output.output().selected_original_closure().unwrap();
             let selected = completed.certify_original_closure(&closure).unwrap();
             let groups = selected.artifacts().capture_graph_selection().native_groups;
             assert_eq!(groups.len(), 1);
@@ -18848,10 +18845,16 @@ mod tests {
                         &validation.inventory,
                     )
                     .unwrap();
-                owning.admit_certified_with_demand(
-                    &parent, vec![Arc::new(native.clone())],
-                    NativeArtifactDemand::AllGroups, &receipt,
-                ).unwrap().select_admission_roots(vec![native.descriptor.id]).unwrap();
+                owning
+                    .admit_certified_with_demand(
+                        &parent,
+                        vec![Arc::new(native.clone())],
+                        NativeArtifactDemand::AllGroups,
+                        &receipt,
+                    )
+                    .unwrap()
+                    .select_admission_roots(vec![native.descriptor.id])
+                    .unwrap();
                 let state = owning.0.lock().unwrap();
                 let after_nodes = state.live_nodes();
                 let warm_plans = state.selection_plans.len();

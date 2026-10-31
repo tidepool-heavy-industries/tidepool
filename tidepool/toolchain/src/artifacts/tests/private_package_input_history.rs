@@ -394,7 +394,8 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         [initial_binding]
     );
     let closure = issued
-        .captured_stage().output()
+        .captured_stage()
+        .output()
         .selected_original_closure()
         .unwrap();
     let published =

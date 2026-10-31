@@ -4882,7 +4882,8 @@ mod normalized_dependency_tests {
         };
         let root_pair = raw_pair(expected_root);
         let hidden_pair = raw_pair(expected_hidden);
-        let root_originals = inputs.output()
+        let root_originals = inputs
+            .output()
             .selected_authored_original_closure(
                 &products[1].owner().unit,
                 &products[1].owner().module,
