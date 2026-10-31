@@ -27142,7 +27142,7 @@ pub(crate) mod tests {
             .unwrap();
         let output = crate::declaration_context::CapturedCompilerStage::issue(
             original,
-            &inventory.empty_view(),
+            &physical,
             vec![g_entry.clone(), r_entry.clone(), values_old.clone()],
             &mut validation,
         )
