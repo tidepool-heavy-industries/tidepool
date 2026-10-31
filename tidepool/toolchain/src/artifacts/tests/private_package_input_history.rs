@@ -564,9 +564,8 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     );
 
     let selected_groups =
-        crate::declaration_context::certify_issued_artifact_view_groups_with_validation(
+        crate::declaration_context::certify_selected_artifact_view_groups_with_validation(
             admitted.artifacts(),
-            &fixed.data().groups,
             None,
             &mut target_validation,
         )
@@ -656,7 +655,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     let inherited = selected_package_closure(
         &BTreeMap::new(),
         &issued,
-        request.groups.as_ref(),
+        admitted.certified_groups().as_ref(),
         &mut PackageInterfaceValidation::default(),
     )
     .unwrap();
@@ -675,7 +674,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         selected_package_closure(
             &BTreeMap::new(),
             &issued,
-            request.groups.as_ref(),
+            admitted.certified_groups().as_ref(),
             &mut PackageInterfaceValidation::default(),
         )
         .unwrap(),
@@ -692,7 +691,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         selected_package_closure(
             &BTreeMap::new(),
             &issued,
-            request.groups.as_ref(),
+            admitted.certified_groups().as_ref(),
             &mut PackageInterfaceValidation::default(),
         )
         .unwrap(),
@@ -712,7 +711,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     assert!(selected_package_closure(
         &conflicting,
         &issued,
-        request.groups.as_ref(),
+        admitted.certified_groups().as_ref(),
         &mut PackageInterfaceValidation::default(),
     )
     .is_err());
@@ -723,7 +722,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     let current = selected_package_closure(
         &current,
         &issued,
-        request.groups.as_ref(),
+        admitted.certified_groups().as_ref(),
         &mut PackageInterfaceValidation::default(),
     )
     .unwrap();
@@ -893,7 +892,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     let late_groups =
         crate::declaration_context::certify_selected_artifact_view_groups_with_validation(
             late_admitted.artifacts(),
-            Some(&request.groups),
+            Some(admitted.certified_groups()),
             &mut PackageInterfaceValidation::default(),
         )
         .unwrap();
@@ -973,7 +972,7 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     let inherited = selected_package_closure(
         &BTreeMap::new(),
         &issued,
-        request.groups.as_ref(),
+        admitted.certified_groups().as_ref(),
         &mut PackageInterfaceValidation::default(),
     )
     .unwrap();
