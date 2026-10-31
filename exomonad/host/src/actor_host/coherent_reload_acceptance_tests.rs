@@ -735,6 +735,52 @@ async fn standard_reload_retains_complete_large_source_receipts_after_publicatio
         let round = host.while_host_running(
             next_hosted_script_round(&mut requests, &mut pending, &root),
         ).await.unwrap();
+        let round = {
+            // Helper seeds begin as unpublished drafts. Publish them before
+            // installing bindings whose survival an unchanged reload checks.
+            let operation = round.operation("publish-initial-helpers");
+            let context = super::embedded_harness::embedded_invocation_context(
+                &round.host_identity(), &operation,
+            ).unwrap();
+            let installation = host.context.observer
+                .installation(host.context.actor.identity()).await;
+            let round = authored_reload(
+                host, &mut requests, &mut pending, &root, round,
+                "publish-initial-helpers", "apply_draft",
+                serde_json::json!({
+                    "accept_cache_invalidation":false,
+                    "also_check":["Project.Work"], "force":false,
+                }),
+            ).await;
+            let retained = installation.policy.retained_operation(context).unwrap();
+            assert_eq!(retained.finalization(),
+                exomonad_actor::HostedOperationFinalization::Settled(Ok(
+                    exomonad_actor::ProviderFinalizationKind::Completed)));
+            let reply = retained.reply().unwrap().unwrap();
+            let value = reply.items[0].value.as_ref().unwrap();
+            assert_eq!(value["Right"]["tag"], "ReloadRetirement");
+            let receipt = &value["Right"]["contents"];
+            assert_eq!(receipt["reloadRetirementState"]["tag"], "ReloadBPublished");
+            assert_eq!(receipt["reloadOperationalSettlement"]["tag"], "ReloadOperationalSettled");
+            assert!(receipt["reloadBlockers"].as_array().unwrap().is_empty());
+            let modules = |revision: &Value| {
+                revision["revisionModules"].as_array().unwrap().iter().map(|module| {
+                    (module["sourceModuleName"].as_str().unwrap().to_owned(),
+                     module["sourceModuleDigest"].as_str().unwrap().to_owned())
+                }).collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let previous = modules(&receipt["reloadPrevious"]);
+            let candidate = modules(&receipt["reloadCandidate"]);
+            let added = candidate.keys().filter(|name| !previous.contains_key(*name))
+                .map(String::as_str).collect::<Vec<_>>();
+            assert_eq!(added, ["SessionHelpers", "SessionHelpers.TestEvidence"]);
+            let changed = previous.iter().filter(|(name, digest)| candidate.get(*name) != Some(*digest))
+                .map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+            assert_eq!(changed, ["Exomonad.Source.Revision"]);
+            assert_eq!(previous.get("Project.Work"), candidate.get("Project.Work"));
+            assert_eq!(previous.get("AgentSpec"), candidate.get("AgentSpec"));
+            round
+        };
         let round = authored_cell(
             host,
             &mut requests,
@@ -813,8 +859,8 @@ async fn standard_reload_retains_complete_large_source_receipts_after_publicatio
         .await;
         assert_eq!(
             stages.staged.load(Ordering::SeqCst),
-            1,
-            "the unchanged named invocation prepared exactly once"
+            2,
+            "initial helper publication and unchanged reload each prepare once"
         );
         let operation = round.operation("large-reload");
         let context = super::embedded_harness::embedded_invocation_context(
@@ -891,7 +937,7 @@ async fn standard_reload_retains_complete_large_source_receipts_after_publicatio
         )).await.unwrap().unwrap().into_json().unwrap();
         assert_eq!(retry, retained_reply, "the exact invocation reuses its original terminal");
         assert_eq!(selected_root_generation(host).await, generation_b);
-        assert_eq!(stages.staged.load(Ordering::SeqCst), 2,
+        assert_eq!(stages.staged.load(Ordering::SeqCst), 3,
             "exact terminal replay cannot prepare another reload");
         assert_eq!(authored_tool_names(&round.request), tools_a);
         assert_ne!(round.request.instructions, instructions_a);
