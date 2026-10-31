@@ -3647,14 +3647,14 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
     }];
     let observed =
         AuthenticatedTargetImports::issue(&prepared, &accepted, &validation.inventory).unwrap();
-    let mut expected_keys = acquired_physical
+    let acquired_before = acquired_physical
         .physical_cohort()
         .artifacts()
-        .selected_native_groups();
-    expected_keys.insert(NativeGroupKey {
+        .capture_graph_selection();
+    let expected_keys = BTreeSet::from([NativeGroupKey {
         artifact: entry.descriptor.id,
         original_ordinal: 9001,
-    });
+    }]);
     let demanded = acquisition_inputs
         .artifacts()
         .inventory()
@@ -3671,10 +3671,19 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
     assert_eq!(
         demanded.artifacts().selected_native_groups(),
         expected_keys,
-        "target preserves its actual inherited choices and selects ordinal 9001"
+        "target selects only its demanded ordinal 9001"
     );
-    // The retained artifact view keeps inherited roots; resolution contains
-    // only this target's exact demanded group and its dependency closure.
+    assert_eq!(
+        acquired_physical
+            .physical_cohort()
+            .artifacts()
+            .capture_graph_selection(),
+        acquired_before,
+        "target selection preserves its input issuer's exact custody"
+    );
+    assert!(offer.issued_group_carriers().unwrap().keys().any(|group| {
+        group.binding.artifact() == entry.descriptor.id && group.original_ordinal == 7
+    }));
     let groups = demanded.resolve().unwrap().groups().clone();
     let expected = offer
         .issued_group_carriers()
@@ -7642,9 +7651,9 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
             competing = competing.rebuild(|facts| facts.compiler_support = updated);
             let error = OriginalCompilerInputs::reuse_selected_authored(&competing).unwrap_err();
             assert!(
-                matches!(error, CompileError::ArtifactInventory(error)
+                matches!(&error, CompileError::ArtifactInventory(error)
                 if matches!(error.failure, crate::artifact_inventory::ArtifactInventoryFailure::CompilerOriginalOfferConflict { .. })),
-                "competing eligible issued products refuse in either offer order"
+                "competing eligible issued products refuse in either offer order: {error:?}"
             );
         }
         let different = fixture_finalized_product(
@@ -7788,10 +7797,14 @@ fn availability_refuses_wrong_external_group_before_advertising_binders() {
         let selected = CapturedCompilerStage::issue(selection, &physical, entries, &mut validation)
             .map(|stage| stage.compiler_inputs().as_ref().clone());
         if wrong_ordinal {
-            assert!(matches!(selected,
-                Err(CompileError::ArtifactInventory(error)) if matches!(error.failure,
+            let failure = selected.as_ref().err();
+            assert!(
+                matches!(failure,
+                Some(CompileError::ArtifactInventory(error)) if matches!(error.failure,
                     ArtifactInventoryFailure::NativeGroupUnavailable { artifact, original_ordinal: 999 }
-                        if artifact == required_id)));
+                        if artifact == required_id)),
+                "wrong external ordinal refusal: {failure:?}"
+            );
         } else {
             let root = tempfile::tempdir().unwrap();
             let request = ExactCompileContext::new(context.clone())
@@ -10044,11 +10057,6 @@ fn public_bound_recovery_preserves_selected_full_offer_after_execution_withdrawa
 
 #[test]
 fn historical_canonical_offer_histories_preserve_selected_request_and_recovery() {
-    let offer_operation = std::sync::Arc::new(
-        tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-    );
-    let mut offer_validation =
-        crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
     use crate::artifact_inventory::NativeOriginalRequirement;
     use crate::exact_context::{hydrate_context, Materializer};
     use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
@@ -10065,6 +10073,7 @@ fn historical_canonical_offer_histories_preserve_selected_request_and_recovery()
             for mode in 0..3 {
                 for reverse in [false, true] {
                     for duplicate in [false, true] {
+                        let mut offer_validation = PackageInterfaceValidation::default();
                         let old = product("HistoricalCanonical", 91);
                         let new = fixture_finalized_product(
                             original_groups_fixture_with_interface(
@@ -10287,18 +10296,19 @@ fn historical_canonical_offer_histories_preserve_selected_request_and_recovery()
                             offers.push(offer.clone());
                         }
                         // A covered prefix followed by another authenticated scope.
+                        let mut auxiliary_validation = PackageInterfaceValidation::default();
                         let auxiliary = fixture_compiler_support(
                             CompilerInputProjection::from_issued_entries(&[Arc::clone(
                                 &entries[1],
                             )])
                             .unwrap(),
                             ArtifactView::clone(&sources[1]),
-                            &mut offer_validation,
+                            &mut auxiliary_validation,
                         )
                         .issue_native_offer(
                             &entries[1].descriptor.owner,
                             None,
-                            &mut offer_validation,
+                            &mut auxiliary_validation,
                         )
                         .unwrap();
                         if reverse {
@@ -12450,7 +12460,23 @@ fn candidate_custody_preserves_issued_availability_without_selecting_execution()
             .is_err(),
         "the selected carrier view cannot reissue the historical Full proof"
     );
-    let carrier_support = restore_fixture_support_in_view(&context, carriers).unwrap();
+    let invalid_restore = restore_fixture_support_in_view(&context, carriers.clone());
+    assert!(
+        matches!(&invalid_restore, Err(CompileError::ExtractFailed(detail))
+        if detail == "artifact inventory: recovered native offer scope is outside acquisition custody"),
+        "stripped recorded custody cannot restore the retained Full proof: {invalid_restore:?}"
+    );
+    let carrier_support = context
+        .compiler_source_support()
+        .select_support_roots(
+            carriers
+                .capture_graph_selection()
+                .namespace
+                .iter()
+                .map(|binding| binding.artifact)
+                .collect(),
+        )
+        .unwrap();
     assert_eq!(
         carrier_support.recorded_input_decisions(),
         context.compiler_source_support().recorded_input_decisions()
