@@ -65,7 +65,7 @@ import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, artifactByte
 import Tidepool.Timing (readTimingEnabled, emitCount, timeDetailPhase)
 import Tidepool.TypedSegment.Types (GeneratedSegmentOperations, generatedSegmentQualifier)
 import Tidepool.Session (SessionModule(..), SessionModuleKind(..), parseSessionModule, sessionModuleString, CapturedSessionInterface, capturedSessionInterfaceBody, capturedSessionInterface, capturedSessionInterfaceEvidence, capturedSessionInterfaceEvidenceBodies, capturedSessionCompilerProduct, sameCapturedSessionInterfaceOwner, captureHydratedSessionInterface)
-import Control.Monad (forM, forM_, unless, foldM)
+import Control.Monad (forM, forM_, unless, foldM, when)
 import Control.Concurrent.MVar (MVar, newMVar, modifyMVar, modifyMVarMasked)
 import GHC.Types.Name.Cache (NameCache(nsNames,nsUniqChar), OrigNameCache)
 import Control.Monad.IO.Class (liftIO)
@@ -153,7 +153,9 @@ import Numeric (showHex)
 import System.Directory (canonicalizePath)
 import GHC.Fingerprint.Type (Fingerprint)
 import System.IO (fixIO)
-import System.Mem.StableName (StableName, makeStableName)
+import System.Mem.StableName (StableName, makeStableName, hashStableName)
+import GHC.Stack (HasCallStack, callStack, prettyCallStack)
+import Tidepool.Logging (Logger, LogLevel(LogTrace), LogValue(..), loggerEnabled, readLogger, logTrace)
 import Tidepool.TurnSource (preambleImportMarker, ImportOrigin(..), ImportRendering, importRenderingSource, importRenderingOrigins)
 import Tidepool.ImportSyntax
   ( ImportDescriptor, describeImport, CapturedImportSyntax, captureImportSyntax
@@ -1760,6 +1762,61 @@ data HydratedExactInterfaces = HydratedExactInterfaces
   , heiPhaseHomes :: !(Map.Map (String,String) (ExactIfaceArtifact,HydratedPhaseHome))
   }
 
+-- Allocation observations never select a home. HMI identities are diagnostic
+-- hints (their hashes may collide); details equality remains the bind guard.
+-- In particular, observing a boundary must not force its lazy details knot.
+tracePhaseSelection :: HasCallStack => String -> Maybe PhaseHomeAuthority
+  -> HydratedExactInterfaces -> HscEnv -> IO ()
+tracePhaseSelection operation authority selected environment = do
+  logger <- readLogger "tidepool.compiler.phase_home"
+  tracePhaseSelectionWith logger operation authority selected environment
+
+tracePhaseSelectionWith :: HasCallStack => Logger -> String -> Maybe PhaseHomeAuthority
+  -> HydratedExactInterfaces -> HscEnv -> IO ()
+tracePhaseSelectionWith logger operation authority selected environment =
+  when (loggerEnabled logger LogTrace) $ do
+    let rows = Map.toAscList (heiPhaseHomes selected)
+        count = Map.size (heiPhaseHomes selected)
+        limit = 64
+    logTrace logger "phase.selection" [("operation",LogText operation)
+      ,("rows",LogInteger (fromIntegral count))
+      ,("shown",LogInteger (fromIntegral (min limit count)))
+      ,("truncated",LogBool (count > limit))
+      ,("site",LogText (prettyCallStack callStack))]
+    forM_ (take limit rows) $ \(key,(_,state)) -> do
+      let expected = case state of
+            HydratedSelectedHome home -> home
+            HydratedBootShadowed home -> home
+          roster = authority >>= Map.lookup (moduleName (mi_module (hm_iface expected))) . phaModuleHomes
+      expectedIdentity <- evaluate expected >>= makeStableName
+      present <- case lookupHpt (hsc_HPT environment) (moduleName (mi_module (hm_iface expected))) of
+        Nothing -> pure [("present",LogBool False)]
+        Just home -> do
+          identity <- evaluate home >>= makeStableName
+          pure [("present",LogBool True),("same_home",LogBool (expectedIdentity == identity))
+            ,("current_home_hint",LogInteger (fromIntegral (hashStableName identity)))
+            ,("same_metadata",LogBool (sameInterfaceMetadata expected home))]
+      logTrace logger "phase.selection_home" ([("operation",LogText operation)
+        ,("unit",LogText (fst key)),("module",LogText (snd key))
+        ,("selection",LogText (case state of HydratedSelectedHome _ -> "ordinary"; HydratedBootShadowed _ -> "boot_shadowed"))
+        ,("roster",LogText (case (authority,roster) of
+            (Nothing,_) -> "not_observed"
+            (Just _,Nothing) -> "unlisted"
+            (_,Just (PhaseBootHome _)) -> "boot"
+            (_,Just (PhaseInstalledOrdinaryHome _)) -> "installed"
+            (_,Just (PhaseAvailableOrdinaryHome _)) -> "available"))
+        ,("selected_home_hint",LogInteger (fromIntegral (hashStableName expectedIdentity)))] ++ present)
+
+traceBoundDetails :: HasCallStack => Logger -> (String,String) -> String -> Bool
+  -> StableName ModDetails -> StableName ModDetails -> IO ()
+traceBoundDetails logger key state sampled expected present =
+  when (sampled || expected /= present) $
+    logTrace logger "phase.bind_details" [("unit",LogText (fst key)),("module",LogText (snd key))
+      ,("selection",LogText state),("same_details",LogBool (expected == present))
+      ,("selected_details_hint",LogInteger (fromIntegral (hashStableName expected)))
+      ,("current_details_hint",LogInteger (fromIntegral (hashStableName present)))
+      ,("site",LogText (prettyCallStack callStack))]
+
 hydratedExactEnvironment :: HydratedExactInterfaces -> HscEnv
 hydratedExactEnvironment = heiEnvironment
 
@@ -1891,7 +1948,7 @@ hydrateInterfaceInputs = hydrateInterfaceInputsMaybe Nothing
 hydrateInterfaceInputsForPhase :: PhaseHomeAuthority -> CapturedInterfaceInputs -> IO HydratedExactInterfaces
 hydrateInterfaceInputsForPhase authority = hydrateInterfaceInputsMaybe (Just authority) (phaEnvironment authority)
 
-hydrateInterfaceInputsMaybe :: Maybe PhaseHomeAuthority -> HscEnv -> CapturedInterfaceInputs -> IO HydratedExactInterfaces
+hydrateInterfaceInputsMaybe :: HasCallStack => Maybe PhaseHomeAuthority -> HscEnv -> CapturedInterfaceInputs -> IO HydratedExactInterfaces
 hydrateInterfaceInputsMaybe authority env inputs@(CapturedInterfaceInputs rows) = do
   let verified = verifiedInterfaceProducts inputs
   forM_ verified $ \(VerifiedExactInterface _ _ _ issuer) ->
@@ -1927,11 +1984,13 @@ hydrateInterfaceInputsMaybe authority env inputs@(CapturedInterfaceInputs rows) 
       DecodedTypeInterface _ | mi_iface_hash (mi_final_exts iface) == fingerprint0 -> pure (UnownedThinHomeInterface home)
       DecodedTypeInterface _ -> OwnedHomeInterface <$> makeHydratedOriginalInterface home
     pure ((VerifiedHydratedInterface artifact compiler body issuer,aliases),(artifact,HydratedSelectedHome home))) rows
-  pure HydratedExactInterfaces
-    { heiEnvironment = completed
-    , heiClosure = HydratedInterfaceClosure (Map.map fst hydrated)
-    , heiPhaseHomes = Map.map snd hydrated
-    }
+  let selected = HydratedExactInterfaces
+        { heiEnvironment = completed
+        , heiClosure = HydratedInterfaceClosure (Map.map fst hydrated)
+        , heiPhaseHomes = Map.map snd hydrated
+        }
+  tracePhaseSelection "hydrate.completed" authority selected completed
+  pure selected
 
 -- Completion assembly is retain-only: no decoded product may enter this route.
 completedInputsAsHydratedClosure :: HscEnv -> CapturedInterfaceInputs -> IO HydratedInterfaceClosure
@@ -1953,6 +2012,7 @@ installCompletedInterfaceInputsForPhase authority closure = do
 restoreHydratedInterfacePhase :: PhaseHomeAuthority -> HydratedExactInterfaces -> IO HydratedExactInterfaces
 restoreHydratedInterfacePhase authority previous = do
   requireSameHydrationIssuer (heiEnvironment previous) (phaEnvironment authority)
+  tracePhaseSelection "restore.before" (Just authority) previous (phaEnvironment authority)
   restoreCompletedInterfaceInputsForPhase authority (heiClosure previous)
 
 restoreCompletedInterfaceInputsForPhase :: PhaseHomeAuthority -> HydratedInterfaceClosure -> IO HydratedExactInterfaces
@@ -1962,7 +2022,9 @@ restoreCompletedInterfaceInputsForPhase authority closure@(HydratedInterfaceClos
     unless (issuer == (nsUniqChar (hsc_NC target),nsNames (hsc_NC target)))
       (throwIO InterfaceNameCacheMismatch)
   (environment,homes) <- foldM select (target,Map.empty) (Map.toAscList rows)
-  pure HydratedExactInterfaces {heiEnvironment=environment,heiClosure=closure,heiPhaseHomes=homes}
+  let selected = HydratedExactInterfaces {heiEnvironment=environment,heiClosure=closure,heiPhaseHomes=homes}
+  tracePhaseSelection "restore.completed" (Just authority) selected environment
+  pure selected
   where
     select (current,homes) (key,(VerifiedHydratedInterface artifact compiler body issuer,_)) = do
       owner <- case compiler of
@@ -1987,9 +2049,13 @@ restoreCompletedInterfaceInputsForPhase authority closure@(HydratedInterfaceClos
 
 -- Binding observes a settled environment against the selected handle, rather
 -- than comparing an ordinary phase retie to immutable product custody.
-bindHydratedInterfacePhase :: HydratedExactInterfaces -> HscEnv -> IO HydratedExactInterfaces
+bindHydratedInterfacePhase :: HasCallStack => HydratedExactInterfaces -> HscEnv -> IO HydratedExactInterfaces
 bindHydratedInterfacePhase previous@HydratedExactInterfaces {heiClosure=closure@(HydratedInterfaceClosure rows),heiPhaseHomes=homes} environment = do
   requireSameHydrationIssuer (heiEnvironment previous) environment
+  logger <- readLogger "tidepool.compiler.phase_home"
+  tracePhaseSelectionWith logger "bind.before" Nothing previous environment
+  let traceEnabled = loggerEnabled logger LogTrace
+  let sampled = Set.fromList (take 64 (Map.keys rows))
   selected <- Map.traverseWithKey (\key (VerifiedHydratedInterface artifact compiler _ _,_) -> do
     state <- maybe (throwIO (InterfaceHydratedHomeMissing key)) (pure . snd) (Map.lookup key homes)
     case state of
@@ -2004,6 +2070,7 @@ bindHydratedInterfacePhase previous@HydratedExactInterfaces {heiClosure=closure@
           (throwIO (InterfacePhaseHomeConflict key (PhaseHomeZeroFingerprint BindHydratedPhase)))
         expectedDetails <- evaluate (hm_details boot) >>= makeStableName
         presentDetails <- evaluate (hm_details present) >>= makeStableName
+        when traceEnabled (traceBoundDetails logger key "boot_shadowed" (key `Set.member` sampled) expectedDetails presentDetails)
         unless (sameInterfaceMetadata boot present)
           (throwIO (InterfacePhaseHomeConflict key (PhaseHomeMetadataMismatch BindHydratedPhase
             (phaseHomeMetadata boot) (phaseHomeMetadata present))))
@@ -2024,6 +2091,7 @@ bindHydratedInterfacePhase previous@HydratedExactInterfaces {heiClosure=closure@
           _ -> do
             expectedDetails <- evaluate (hm_details expected) >>= makeStableName
             presentDetails <- evaluate (hm_details present) >>= makeStableName
+            when traceEnabled (traceBoundDetails logger key "ordinary" (key `Set.member` sampled) expectedDetails presentDetails)
             unless (expectedDetails == presentDetails)
               (throwIO (InterfacePhaseHomeConflict key (PhaseHomeDetailsAllocationChanged BindHydratedPhase)))
         pure (artifact,HydratedSelectedHome present)) rows
@@ -2032,7 +2100,7 @@ bindHydratedInterfacePhase previous@HydratedExactInterfaces {heiClosure=closure@
 -- Compose only already-issued selections in one settled environment. Custody
 -- aliases merge through their existing authenticator; selection comes from the
 -- bound handles rather than a fresh projection from the HPT.
-mergeHydratedInterfacePhases :: HscEnv -> [HydratedExactInterfaces] -> IO HydratedExactInterfaces
+mergeHydratedInterfacePhases :: HasCallStack => HscEnv -> [HydratedExactInterfaces] -> IO HydratedExactInterfaces
 mergeHydratedInterfacePhases environment selections = do
   bound <- mapM (`bindHydratedInterfacePhase` environment) selections
   closure@(HydratedInterfaceClosure rows) <- either throwIO pure
@@ -2100,10 +2168,13 @@ requireSameHydrationIssuer original next =
 -- or module spelling.
 advancePhaseHomeAuthority :: PhaseHomeAuthority -> HydratedExactInterfaces -> IO PhaseHomeAuthority
 advancePhaseHomeAuthority authority selected = do
+  tracePhaseSelection "authority.before" (Just authority) selected (phaEnvironment authority)
   ordinary <- hydratedOrdinaryInterfaces (phaEnvironment authority) selected
   let admitted = foldr (\(_,home) -> Map.insert (moduleName (mi_module (hm_iface home)))
         (PhaseInstalledOrdinaryHome home)) (phaModuleHomes authority) ordinary
-  pure authority {phaEnvironment=heiEnvironment selected,phaModuleHomes=admitted}
+  let advanced = authority {phaEnvironment=heiEnvironment selected,phaModuleHomes=admitted}
+  tracePhaseSelection "authority.completed" (Just advanced) selected (phaEnvironment advanced)
+  pure advanced
 
 -- A read-only projection of typed ordinary selections. This issues no phase
 -- preference: the compiler owner must admit a completed roster under its own

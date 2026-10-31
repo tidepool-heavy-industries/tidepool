@@ -6130,6 +6130,7 @@ runCompileCycle
 runCompileCycle selection cycleState retained incarnation timing requestIdentity sessionT0 setupResources variant path =
   reifyGhc $ \session -> withCompilerTiming CompileCycle $ \workTiming ->
   reflectGhc (withCycleHooks $ withCompilerViewDirectory $ \interfaceViews -> do
+    phaseHomeLogger <- liftIO (readLogger "tidepool.compiler.phase_home")
     phaseWorkRef <- liftIO (newIORef (PhasePreparationWork 0 0 0 0 0))
     let recordPhaseWork update = atomicModifyIORef' phaseWorkRef (\work -> (update work, ()))
         measureGhc :: CompilerTimingPhase -> Ghc a -> Ghc a
@@ -7387,6 +7388,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 AfterLoadBarrier -> Set.empty
           pure (PhaseHomeAuthority settled selectedHomes imports)
         beforeModule phase summary = measureGhc PhasePreparation $ do
+          let fields = [("cycle",LogText (show requestIdentity))
+                ,("phase",LogText (phaseLabel (phase summary)))
+                ,("unit",LogText (unitString (moduleUnit (ms_mod summary))))
+                ,("module",LogText (moduleNameString (ms_mod_name summary)))
+                ,("target",LogBool (ms_mod_name summary == targetName))]
+          logTrace phaseHomeLogger "phase.prepare_begin" fields
           liftIO $ recordPhaseWork $ \work -> case phase summary of
             CheckedModuleFrontend _ -> work
               { checkedPhasePreparations=checkedPhasePreparations work + 1
@@ -7402,6 +7409,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           setSession currentPhase
           beforeModulePhaseEnvironment (pepRegime plan)
             (Map.union completed memoPhaseProducts) selectedCanonicalInterfaces authority summary
+          logTrace phaseHomeLogger "phase.prepare_end" fields
         originalPhaseHook = runPhaseHook (hsc_hooks beforeLoad)
         publishLoadedFinalization loaded = do
           let name = ms_mod_name (loadedSummary loaded)
