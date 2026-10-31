@@ -992,14 +992,6 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
     let published = fixture.publication.context();
     let before = published.artifact_view().capture_graph_selection();
     let before_sha = published.semantic_sha256();
-    let originals = fixture
-        .entry
-        .products()
-        .planned_original_output()
-        .unwrap()
-        .selected_original_closure()
-        .unwrap();
-    let original_graph = originals.native_closure().capture_graph_selection();
     let role =
         published.compiler_input_projection().snapshot_roles()[&root.descriptor.owner].clone();
     let policy =
@@ -1010,19 +1002,17 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
         .native_groups
         .iter()
         .any(|group| group.binding.artifact() == root.descriptor.id));
-    let support = certified_artifact_view(&originals, published).unwrap();
-    let demanded = (**published)
-        .clone()
-        .rebuild(|facts| facts.compiler_support = support.clone());
-    let extended = demanded
+    // The ordinary publication carries its own completed support. It is not an
+    // exact authored output from which this test may reconstruct a new closure.
+    let extended = (**published)
         .clone()
         .extend_type_interfaces(&SelectedTypeInterfaces {
-            support: demanded
+            support: published
                 .compiler_source_support()
                 .selected_interfaces()
                 .unwrap()
                 .type_interfaces_for_owners(
-                    demanded
+                    published
                         .compiler_input_projection()
                         .snapshot_roles()
                         .keys()
@@ -1030,87 +1020,18 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
                         .collect(),
                 )
                 .unwrap(),
-            producer: demanded.toolchain_identity_sha256(),
+            producer: published.toolchain_identity_sha256(),
             identity: OnceLock::new(),
         })
         .unwrap();
     assert_eq!(
         extended.artifact_view().capture_graph_selection().roots,
-        demanded.artifact_view().capture_graph_selection().roots,
-        "type evidence must preserve the existing complete demand independently of published policy"
+        before.roots,
+        "type evidence preserves the publication's selected demand"
     );
-
     assert_eq!(
-        support.projection().snapshot_roles()[&root.descriptor.owner],
+        extended.compiler_input_projection().snapshot_roles()[&root.descriptor.owner],
         role
-    );
-    let selected_originals = published
-        .compiler_input_roles()
-        .iter()
-        .filter_map(CompilerInputRole::original)
-        .collect::<BTreeSet<_>>();
-    let expected_groups = original_graph
-        .roots
-        .iter()
-        .filter_map(|node| match node {
-            crate::artifact_inventory::ArtifactBindingNode::Group(group)
-                if selected_originals.contains(&group.binding.artifact()) =>
-            {
-                Some(*group)
-            }
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    assert!(!expected_groups.is_empty());
-    let certified_graph = support.artifacts().capture_graph_selection();
-    assert_eq!(support.projection(), published.compiler_input_projection());
-    assert_eq!(certified_graph.namespace, before.namespace);
-    assert_eq!(
-        certified_graph
-            .roots
-            .iter()
-            .filter_map(|node| match node {
-                crate::artifact_inventory::ArtifactBindingNode::Group(group) => Some(*group),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>(),
-        expected_groups,
-        "certification retains complete demand for the selected compiler originals"
-    );
-    let private_groups = original_graph
-        .roots
-        .iter()
-        .filter_map(|node| match node {
-            crate::artifact_inventory::ArtifactBindingNode::Group(group)
-                if !selected_originals.contains(&group.binding.artifact()) =>
-            {
-                Some(*group)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        !private_groups.is_empty(),
-        "the completed output also holds the private executable wrapper"
-    );
-    assert!(
-        private_groups.iter().all(|group| support
-            .artifacts()
-            .capture_graph_selection()
-            .native_groups
-            .contains(&*group)),
-        "unselected completed bodies retain their exact issued custody"
-    );
-    assert!(originals
-        .native_closure()
-        .binding_dependencies()
-        .iter()
-        .all(|edge| support.artifacts().binding_dependencies().contains(edge)));
-    assert_eq!(published.artifact_view().capture_graph_selection(), before);
-    assert_eq!(
-        published.semantic_sha256(),
-        before_sha,
-        "joining custody must not mutate the immutable publication"
     );
     for shared_type in [false, true] {
         for fresh_group_count in [1, 2, 3] {
@@ -1161,13 +1082,15 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
                     .admit_role(owner.clone(), role.clone())
                     .unwrap();
             }
-            let fresh_selection =
+            let mut fresh_selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
                     &fresh_projection,
                     &fresh_view.metadata_snapshot(),
                     &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
                 )
                 .unwrap();
+            let inherited = OriginalCompilerInputs::from_issued_support(types.clone());
+            fresh_selection.seal_compiler_prefix(&inherited);
             let fresh_stage = crate::declaration_context::CapturedCompilerStage::issue(
                 fresh_selection,
                 types.artifacts(),
@@ -1197,6 +1120,17 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
                 "within_view must not silently erase missing published policy"
             );
             let certified = certified_artifact_view(&fresh_originals, &baseline).unwrap();
+            assert_eq!(certified.projection(), baseline.compiler_input_projection());
+            assert_eq!(
+                certified.artifacts().capture_graph_selection().namespace,
+                baseline.artifact_view().capture_graph_selection().namespace
+            );
+            assert!(fresh_originals
+                .native_closure()
+                .binding_dependencies()
+                .iter()
+                .chain(published.artifact_view().binding_dependencies().iter())
+                .all(|edge| certified.artifacts().binding_dependencies().contains(edge)));
             assert_eq!(
                 certified.artifacts().selected_native_groups().len(),
                 fresh_group_count as usize
@@ -1221,6 +1155,12 @@ fn authored_certifier_preserves_published_policy_with_complete_demand() {
             );
         }
     }
+    assert_eq!(published.artifact_view().capture_graph_selection(), before);
+    assert_eq!(
+        published.semantic_sha256(),
+        before_sha,
+        "certifying fresh outputs must not mutate the immutable publication"
+    );
 }
 
 #[test]
