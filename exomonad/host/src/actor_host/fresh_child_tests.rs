@@ -875,10 +875,21 @@ async fn checked_terminal_reply_history(child_source: &'static str, has_prefix: 
                 response.status,
                 tidepool_runtime::session::WorkbenchRunStatus::Replied
             );
+            assert_eq!(response.next_index, if has_prefix { 2 } else { 1 });
+            assert_eq!(response.total, if has_prefix { 4 } else { 1 });
+            assert_eq!(response.items.len(), response.total);
+            let (executed, suffix) = response.items.split_at(response.next_index);
+            assert!(executed.iter().all(
+                |item| item.status == tidepool_runtime::session::WorkbenchItemStatus::Committed
+            ));
             assert_eq!(
-                response.items.last().unwrap().terminal_transfer,
+                executed.last().unwrap().terminal_transfer,
                 Some(tidepool_runtime::session::WorkbenchTerminalTransfer::ReplyAccepted)
             );
+            assert!(suffix.iter().all(|item| item.status
+                == tidepool_runtime::session::WorkbenchItemStatus::NotRun
+                && item.operations.is_empty()
+                && item.installed_bindings.is_empty()));
             let Some(tidepool_runtime::session::WorkbenchPublicationOutcome::Published {
                 bindings,
             }) = &response.publication
@@ -886,12 +897,13 @@ async fn checked_terminal_reply_history(child_source: &'static str, has_prefix: 
                 panic!("accepted reply must publish its checked prefix: {response:?}");
             };
             assert_eq!(
-                bindings.iter().any(|name| name == "replyPrefix"),
-                has_prefix
+                bindings.iter().map(String::as_str).collect::<Vec<_>>(),
+                if has_prefix {
+                    vec!["replyPrefix"]
+                } else {
+                    vec![]
+                }
             );
-            assert!(!bindings.iter().any(|name| name == "replySuffix"));
-            assert_eq!(response.next_index, if has_prefix { 2 } else { 1 });
-            assert_eq!(response.total, if has_prefix { 4 } else { 1 });
             if has_prefix {
                 let reused = host
                     .while_host_running(dispatch_haskell_script(
