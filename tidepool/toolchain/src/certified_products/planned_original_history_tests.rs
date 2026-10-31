@@ -734,6 +734,27 @@ fn raw_original_rebinding_refuses_each_exact_unearned_group() {
             .unwrap()
             .certify_original_closure(&selected)
             .unwrap();
+        let transferred_ids = transferred
+            .artifacts()
+            .artifact_ids()
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assert!(retained
+            .artifact_ids()
+            .into_iter()
+            .all(|id| transferred_ids.contains(&id)));
+        let transferred_groups = transferred
+            .artifacts()
+            .capture_graph_selection()
+            .native_groups
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assert!(retained
+            .capture_graph_selection()
+            .native_groups
+            .into_iter()
+            .all(|group| transferred_groups.contains(&group)));
+
         assert_eq!(
             transferred.artifacts().selected_native_binding_rows().1,
             admitted.selected_native_binding_rows().1
@@ -911,6 +932,27 @@ fn selected_planned_original_survives_multiversion_custody_at_consumer_boundary(
             .unwrap()
             .certify_original_closure(&originals)
             .unwrap();
+        let transferred_ids = transferred
+            .artifacts()
+            .artifact_ids()
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assert!(view
+            .artifact_ids()
+            .into_iter()
+            .all(|id| transferred_ids.contains(&id)));
+        let transferred_groups = transferred
+            .artifacts()
+            .capture_graph_selection()
+            .native_groups
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assert!(view
+            .capture_graph_selection()
+            .native_groups
+            .into_iter()
+            .all(|group| transferred_groups.contains(&group)));
+
         assert_eq!(
             transferred.artifacts().selected_native_binding_rows().1,
             admitted.selected_native_binding_rows().1
@@ -1116,9 +1158,30 @@ fn selected_planned_original_matches_generated_issue_and_retention_history() {
                 .unwrap()
                 .certify_original_closure(&selected)
                 .unwrap();
+            let transferred_ids = transferred
+                .artifacts()
+                .artifact_ids()
+                .into_iter()
+                .collect::<BTreeSet<_>>();
+            assert!(view
+                .artifact_ids()
+                .into_iter()
+                .all(|id| transferred_ids.contains(&id)));
+            let transferred_groups = transferred
+                .artifacts()
+                .capture_graph_selection()
+                .native_groups
+                .into_iter()
+                .collect::<BTreeSet<_>>();
+            assert!(view
+                .capture_graph_selection()
+                .native_groups
+                .into_iter()
+                .all(|group| transferred_groups.contains(&group)));
+
             assert_eq!(
                 transferred.artifacts().selected_native_binding_rows().1,
-            admitted.selected_native_binding_rows().1
+                admitted.selected_native_binding_rows().1
             );
 
             prop_assert_eq!(selected.products().len(), 1);
