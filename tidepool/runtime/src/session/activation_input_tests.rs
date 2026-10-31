@@ -3771,7 +3771,13 @@ fn retire_ownerless_input_fixture(resident: &mut TestSession, mounted: MountedAc
     assert!(resident.state.binding_provenance(binding.raw()).is_none());
     assert_eq!(resident.retire_scope(scope), ScopeRetirement::default());
     assert!(resident.parked_holes().is_empty());
+    assert!(resident.state.parked_ids().is_empty());
     assert_eq!(resident.outstanding_custody(), 0);
+    assert_eq!(
+        resident.value_handle_count(),
+        0,
+        "the retired fixture leaves no input, receiver, or temporary value root"
+    );
 }
 
 #[test]
