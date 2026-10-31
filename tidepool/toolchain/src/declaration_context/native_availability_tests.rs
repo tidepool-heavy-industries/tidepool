@@ -7650,9 +7650,12 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
                 .unwrap();
             competing = competing.rebuild(|facts| facts.compiler_support = updated);
             let error = OriginalCompilerInputs::reuse_selected_authored(&competing).unwrap_err();
+            // Fallback chooses an exact carrier; merging selected Originals
+            // above has its separate compiler-owner conflict.
             assert!(
                 matches!(&error, CompileError::ArtifactInventory(error)
-                if matches!(error.failure, crate::artifact_inventory::ArtifactInventoryFailure::CompilerOriginalOfferConflict { .. })),
+                if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact }
+                    if artifact == current_native || artifact == competing_native)),
                 "competing eligible issued products refuse in either offer order: {error:?}"
             );
         }
@@ -7759,7 +7762,16 @@ fn availability_refuses_wrong_external_group_before_advertising_binders() {
         &mut PackageInterfaceValidation::default(),
     )
     .unwrap();
-    let context = type_context(&[wrong.clone(), required.clone()]);
+    let context = native_context(&required);
+    let inputs = ProtectedScaffoldRequirements::default()
+        .compiler_inputs(&context, None)
+        .unwrap();
+    let required_id = inputs
+        .projection()
+        .roles()
+        .iter()
+        .find_map(CompilerInputRole::original)
+        .unwrap();
     let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER);
     let valid = dependent_product(
         "DependentNative",
@@ -7772,30 +7784,14 @@ fn availability_refuses_wrong_external_group_before_advertising_binders() {
         .unwrap()
         .product;
     for (index, output, wrong_ordinal) in [(0, valid, false), (1, wrong, true)] {
-        let entries = [output, required.clone()]
-            .into_iter()
-            .map(|product| Arc::new(ArtifactEntry::original(producer.sha256(), product).unwrap()))
-            .collect::<Vec<_>>();
-        let required_id = entries[1].descriptor.id;
-        let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
-        let inventory = ArtifactInventory::default();
-        let physical = inventory
-            .admit_shared_with_demand(
-                &inventory.empty_view(),
-                entries.clone(),
-                crate::artifact_inventory::NativeArtifactDemand::ScopeInterfaces,
-            )
-            .unwrap();
+        let entry = Arc::new(ArtifactEntry::original(producer.sha256(), output).unwrap());
         let mut validation = PackageInterfaceValidation::default();
-        let selection =
-            crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
-                &projection,
-                &physical.metadata_snapshot(),
-                &validation.inventory,
-            )
-            .unwrap();
-        let selected = CapturedCompilerStage::issue(selection, &physical, entries, &mut validation)
-            .map(|stage| stage.compiler_inputs().as_ref().clone());
+        let selected = crate::certified_products::tests::issue_retained_core_consumer_fixture(
+            &inputs,
+            entry,
+            &mut validation,
+        )
+        .map(|stage| stage.compiler_inputs().as_ref().clone());
         if wrong_ordinal {
             let failure = selected.as_ref().err();
             assert!(
