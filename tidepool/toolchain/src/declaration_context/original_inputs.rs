@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::CompileError;
 use ciborium::value::Value;
@@ -37,6 +37,74 @@ impl OriginalInputKind {
             Self::Graph | Self::Native => 64 * 1024 * 1024,
             _ => 32 * 1024 * 1024,
         }
+    }
+}
+
+/// Physical transport for one immutable TYPE issuer. The memo does not keep
+/// files alive; receiving Worlds and in-flight transactions own their leases.
+#[derive(Debug, Default)]
+pub(crate) struct TypeInputTransportMemo {
+    slices: Mutex<
+        Vec<(
+            OriginalInputKind,
+            crate::owned_input_arena::WeakOwnedInputSlice,
+        )>,
+    >,
+}
+
+impl TypeInputTransportMemo {
+    pub(crate) fn acquire(
+        &self,
+        parts: &[(OriginalInputKind, &[u8])],
+        max_bytes: u64,
+    ) -> Result<
+        Vec<(OriginalInputKind, crate::owned_input_arena::OwnedInputSlice)>,
+        crate::owned_input_arena::ArenaError,
+    > {
+        use crate::owned_input_arena::{ArenaError, OwnedInputArenaBuilder};
+        if max_bytes > i64::MAX as u64 {
+            return Err(ArenaError::InvalidLimit);
+        }
+        let length = parts.iter().try_fold(0u64, |total, (_, bytes)| {
+            total
+                .checked_add(bytes.len() as u64)
+                .ok_or(ArenaError::RangeOverflow)
+        })?;
+        if length > max_bytes {
+            return Err(ArenaError::RangeOutsideArena);
+        }
+        // Hold through construction so concurrent cold captures share one
+        // generation. Failed construction leaves the memo retryable.
+        // An unwind can only leave the previous sealed memo or no memo: the
+        // replacement is published after construction completes in full.
+        let mut memo = self
+            .slices
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !memo.is_empty() {
+            if let Some(slices) = memo
+                .iter()
+                .map(|(kind, slice)| slice.upgrade().map(|slice| (*kind, slice)))
+                .collect::<Option<Vec<_>>>()
+            {
+                return Ok(slices);
+            }
+        }
+        let mut builder = OwnedInputArenaBuilder::new(max_bytes)?;
+        let pending = parts
+            .iter()
+            .map(|(kind, bytes)| builder.append(bytes).map(|slice| (*kind, slice)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let arena = builder.finish()?;
+        let slices = pending
+            .into_iter()
+            .map(|(kind, pending)| arena.issue_slice(pending).map(|slice| (kind, slice)))
+            .collect::<Result<Vec<_>, _>>()?;
+        *memo = slices
+            .iter()
+            .map(|(kind, slice)| (*kind, slice.downgrade()))
+            .collect();
+        Ok(slices)
     }
 }
 
@@ -237,6 +305,62 @@ pub(crate) fn encode_image(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn type_transport_memo_serializes_misses_and_releases_last_lease() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        let memo = Arc::new(TypeInputTransportMemo::default());
+        let parts = [
+            (OriginalInputKind::Interface, b"interface".as_slice()),
+            (OriginalInputKind::Packages, b"packages".as_slice()),
+        ];
+        assert!(matches!(
+            memo.acquire(&[(OriginalInputKind::Interface, b"".as_slice())], 17),
+            Err(crate::owned_input_arena::ArenaError::EmptyPart)
+        ));
+        for _ in 0..3 {
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let threads = (0..8)
+                .map(|_| {
+                    let memo = Arc::clone(&memo);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        memo.acquire(&parts, 17).unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            let batches = threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>();
+            let file = batches[0][0].1.compiler_file_lease();
+            let inode = file.metadata().unwrap().ino();
+            assert!(batches.iter().flatten().all(|(_, slice)| {
+                let other = slice.compiler_file_lease();
+                Arc::ptr_eq(&file, &other) && other.metadata().unwrap().ino() == inode
+            }));
+            assert!(
+                matches!(
+                    memo.acquire(&parts, 16),
+                    Err(crate::owned_input_arena::ArenaError::RangeOutsideArena)
+                ),
+                "reuse preserves caller byte admission"
+            );
+            let weak = Arc::downgrade(&file);
+            drop(batches);
+            // A transaction may retain only the exported file, not arena metadata.
+            let reused = memo.acquire(&parts, 17).unwrap();
+            assert!(Arc::ptr_eq(&file, &reused[0].1.compiler_file_lease()));
+            let mut bytes = [0; 17];
+            file.read_exact_at(&mut bytes, 0).unwrap();
+            assert_eq!(&bytes, b"interfacepackages");
+            drop(reused);
+            drop(file);
+            assert!(weak.upgrade().is_none());
+        }
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]

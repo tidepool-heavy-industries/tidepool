@@ -543,6 +543,7 @@ pub(crate) struct CertifiedModuleInterface {
 /// Complete immutable compiler facts. Admission custody belongs to the facade.
 #[derive(Clone, Debug)]
 pub(crate) struct CanonicalFacts {
+    type_transport: Arc<crate::declaration_context::original_inputs::TypeInputTransportMemo>,
     producer_sha256: [u8; 32],
     receipt: Arc<FinalizedModuleReceipt>,
     home_units: Arc<BTreeSet<String>>,
@@ -616,6 +617,28 @@ impl PartialEq for CertifiedModuleInterface {
 impl Eq for CertifiedModuleInterface {}
 
 impl CertifiedModuleInterface {
+    pub(crate) fn compiler_type_transport(
+        &self,
+        max_bytes: u64,
+    ) -> Result<
+        Vec<(
+            crate::declaration_context::original_inputs::OriginalInputKind,
+            crate::owned_input_arena::OwnedInputSlice,
+        )>,
+        crate::owned_input_arena::ArenaError,
+    > {
+        use crate::declaration_context::original_inputs::OriginalInputKind as K;
+        let mut parts = vec![
+            (K::Interface, self.interface_bytes()),
+            (K::Packages, self.package_imports_bytes()),
+            (K::Certificate, self.certificate_bytes()),
+        ];
+        if let Some(core) = self.core_bytes() {
+            parts.push((K::Core, core));
+        }
+        self.type_transport.acquire(&parts, max_bytes)
+    }
+
     pub(crate) fn facts(&self) -> &Arc<CanonicalFacts> {
         &self.facts
     }
@@ -1190,6 +1213,7 @@ pub(super) fn issue_interfaces(
         }
         issued.push(CertifiedModuleInterface {
             facts: Arc::new(CanonicalFacts {
+                type_transport: Arc::default(),
                 producer_sha256: producer,
                 receipt: Arc::new(module.clone()),
                 home_units: Arc::clone(&home_units),
@@ -1327,6 +1351,7 @@ pub(super) fn recover_interface(
         .reserve::<(FinalizedModuleReceipt, [usize; 2])>(1)?;
     Ok(CertifiedModuleInterface {
         facts: Arc::new(CanonicalFacts {
+            type_transport: Arc::default(),
             producer_sha256: producer,
             receipt: Arc::new(receipt),
             home_units: Arc::new(canonical_envelope.home_units),
@@ -2053,6 +2078,7 @@ mod tests {
     }
     #[test]
     fn canonical_interface_clones_share_all_finalized_receipt_facts() {
+        let independent = interface(Some(b"tidy-core".to_vec()));
         let interface = interface(Some(b"tidy-core".to_vec()));
         let copy = interface.clone();
         assert!(Arc::ptr_eq(&interface.receipt, &copy.receipt));
@@ -2068,6 +2094,27 @@ mod tests {
             copy.core.as_ref().unwrap()
         ));
         assert_eq!(interface, copy);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(independent, interface);
+            assert!(!Arc::ptr_eq(independent.facts(), interface.facts()));
+            let first = interface
+                .compiler_type_transport(u64::from(u32::MAX))
+                .unwrap();
+            let first_file = first[0].1.compiler_file_lease();
+            let adopted = independent.with_facts(Arc::clone(interface.facts()));
+            let second = adopted
+                .compiler_type_transport(u64::from(u32::MAX))
+                .unwrap();
+            assert!(
+                Arc::ptr_eq(&first_file, &second[0].1.compiler_file_lease()),
+                "canonical owner adoption shares physical transport, not only semantic facts"
+            );
+            assert_eq!(
+                interface, adopted,
+                "transport memo is absent from semantic equality"
+            );
+        }
     }
 
     #[test]

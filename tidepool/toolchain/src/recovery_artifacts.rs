@@ -499,6 +499,7 @@ impl OriginalDraft {
 #[derive(Clone, Debug)]
 pub struct CertifiedJoinedInterface {
     facts: Arc<JoinedInterfaceBytes>,
+    type_transport: Arc<crate::declaration_context::original_inputs::TypeInputTransportMemo>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JoinedInterfaceBytes {
@@ -524,6 +525,26 @@ impl std::ops::Deref for CertifiedJoinedInterface {
     }
 }
 impl CertifiedJoinedInterface {
+    pub(crate) fn compiler_type_transport(
+        &self,
+        max_bytes: u64,
+    ) -> Result<
+        Vec<(
+            crate::declaration_context::original_inputs::OriginalInputKind,
+            crate::owned_input_arena::OwnedInputSlice,
+        )>,
+        crate::owned_input_arena::ArenaError,
+    > {
+        use crate::declaration_context::original_inputs::OriginalInputKind as K;
+        self.type_transport.acquire(
+            &[
+                (K::Interface, self.interface_bytes()),
+                (K::Packages, self.package_imports_bytes()),
+            ],
+            max_bytes,
+        )
+    }
+
     pub(crate) fn from_certification(
         producer: [u8; 32],
         unit: String,
@@ -579,6 +600,7 @@ impl CertifiedJoinedInterface {
         let value_descriptor =
             make_descriptor(crate::artifact_inventory::ArtifactKind::ValueInterface);
         Ok(Self {
+            type_transport: Arc::default(),
             facts: Arc::new(JoinedInterfaceBytes {
                 toolchain_identity_sha256: producer,
                 unit,

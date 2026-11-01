@@ -4141,6 +4141,7 @@ fn materialize_primary_type_row<BS: fvm_ipld_blockstore::Blockstore>(
     materializer: &mut Materializer<'_, BS>,
     remaining_raw: &mut u64,
 ) -> Result<(ciborium::value::Value, cid::Cid), CompileError> {
+    use crate::artifact_inventory::ArtifactPayload;
     use crate::declaration_context::original_inputs::{OriginalInputKind as K, OriginalInputPart};
     let owner = selected.owner();
     let entry = selected.entry();
@@ -4157,9 +4158,6 @@ fn materialize_primary_type_row<BS: fvm_ipld_blockstore::Blockstore>(
         .checked_sub(estimate)
         .ok_or_else(|| binding_capture_refusal(estimate, *remaining_raw))?;
     let root = directory.join(format!("primary-{ordinal}"));
-    let mut builder = crate::owned_input_arena::OwnedInputArenaBuilder::new(capture_allowance()?)
-        .map_err(CompileError::from)?;
-    let mut pending = Vec::new();
     for (kind, bytes) in crate::declaration_context::original_inputs::entry_payloads(entry) {
         if matches!(kind, K::Native | K::Census | K::Graph) {
             continue;
@@ -4170,13 +4168,29 @@ fn materialize_primary_type_row<BS: fvm_ipld_blockstore::Blockstore>(
         *remaining_raw = remaining_raw
             .checked_sub(bytes.len() as u64)
             .ok_or_else(source_size_failure)?;
-        pending.push((kind, builder.append(bytes).map_err(CompileError::from)?));
     }
-    let arena = builder.finish().map_err(CompileError::from)?;
-    let parts = pending
+    // Admission and logical byte charges apply to every receiving World, even
+    // when its immutable issuer lends an already-live physical transport.
+    let transport = match &entry.payload {
+        ArtifactPayload::Original(product) => product
+            .module_interface()
+            .compiler_type_transport(capture_allowance()?),
+        ArtifactPayload::Canonical(interface) => {
+            interface.compiler_type_transport(capture_allowance()?)
+        }
+        ArtifactPayload::Interface(interface, _) => {
+            interface.compiler_type_transport(capture_allowance()?)
+        }
+        ArtifactPayload::PackageCode(_) => {
+            return Err(source_failure(
+                "package product is not a primary TYPE input",
+            ))
+        }
+    }
+    .map_err(CompileError::from)?;
+    let parts = transport
         .into_iter()
-        .map(|(kind, pending)| {
-            let transport = arena.issue_slice(pending).map_err(CompileError::from)?;
+        .map(|(kind, transport)| {
             Ok(OriginalInputPart {
                 kind,
                 path: root.join(kind.wire_tag()),
@@ -10311,31 +10325,46 @@ mod answer_tests {
         use crate::artifact_inventory::{
             ArtifactInventory, ArtifactPayload, CompilerInputProjection,
         };
-        let (value, _) =
-            crate::artifacts::test_support::prepare_checked_value_dependency_pair_fixture(601, 602);
-        let producer = value.world_issuer().0;
-        let entries = value
-            .type_product()
-            .dependencies()
-            .values()
-            .filter(|row| matches!(row.entry().payload, ArtifactPayload::Canonical(_)))
-            .map(|row| row.entry().clone())
-            .collect::<Vec<_>>();
-        assert!(
-            !entries.is_empty(),
-            "actual checked value must retain canonical TYPE dependencies"
-        );
-        let inventory = ArtifactInventory::default();
-        let view = inventory
-            .admit_shared(&inventory.empty_view(), entries.clone())
+        let context_for = |generation| {
+            let (value, _) =
+                crate::artifacts::test_support::prepare_checked_value_dependency_pair_fixture(
+                    generation,
+                    generation + 1,
+                );
+            let producer = value.world_issuer().0;
+            let entries = value
+                .type_product()
+                .dependencies()
+                .values()
+                .filter(|row| matches!(row.entry().payload, ArtifactPayload::Canonical(_)))
+                .map(|row| row.entry().clone())
+                .collect::<Vec<_>>();
+            assert!(
+                !entries.is_empty(),
+                "actual value retains canonical TYPE dependencies"
+            );
+            let inventory = ArtifactInventory::default();
+            let view = inventory
+                .admit_shared(&inventory.empty_view(), entries.clone())
+                .unwrap();
+            let context = ExactDeclarationContext::from_authenticated_interfaces(
+                producer,
+                &view,
+                CompilerInputProjection::from_issued_entries(&entries).unwrap(),
+            )
             .unwrap();
-        let context = ExactDeclarationContext::from_authenticated_interfaces(
-            producer,
-            &view,
-            CompilerInputProjection::from_issued_entries(&entries).unwrap(),
-        )
-        .unwrap();
+            (producer, context)
+        };
+        let (producer, context) = context_for(601);
+        let (other_producer, other_context) = context_for(603);
+        assert_eq!(producer, other_producer);
         let selected = context
+            .compiler_source_support()
+            .compiler_primary_inputs()
+            .next()
+            .unwrap()
+            .unwrap();
+        let distinct = other_context
             .compiler_source_support()
             .compiler_primary_inputs()
             .next()
@@ -10352,19 +10381,62 @@ mod answer_tests {
             arenas: Default::default(),
             diagnostics: None,
         };
-        let mut rows = new_rows();
-        let mut remaining = capture_allowance().unwrap();
-        // Establish that this issued input reaches the real successful writer.
-        materialize_primary_type_row(
-            &selected,
-            &producer,
-            directory.path(),
-            0,
-            &mut rows,
-            &mut materializer,
-            &mut remaining,
-        )
-        .unwrap();
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        let mut retained = Vec::new();
+        let mut semantic = None;
+        let mut expected_charge = None;
+        for ordinal in 0..32 {
+            let mut rows = new_rows();
+            let mut remaining = capture_allowance().unwrap();
+            let (row, _) = materialize_primary_type_row(
+                &selected,
+                &producer,
+                directory.path(),
+                ordinal,
+                &mut rows,
+                &mut materializer,
+                &mut remaining,
+            )
+            .unwrap();
+            let actual = world_semantic_row(&row, &producer).unwrap();
+            assert_eq!(semantic.get_or_insert(actual.clone()), &actual);
+            assert_eq!(
+                *expected_charge.get_or_insert(remaining),
+                remaining,
+                "shared physical bytes do not bypass per-World logical charges"
+            );
+            retained.push(rows);
+        }
+        let files = retained
+            .iter()
+            .flat_map(|rows| rows.files.values())
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 32);
+        let file = files[0];
+        let inode = file.metadata().unwrap().ino();
+        assert!(
+            files
+                .iter()
+                .all(|other| Arc::ptr_eq(file, other) && other.metadata().unwrap().ino() == inode),
+            "retained overlapping Worlds share the actual sealed file allocation"
+        );
+        let weak = Arc::downgrade(file);
+        let mut expected_bytes = vec![0; file.metadata().unwrap().len() as usize];
+        file.read_exact_at(&mut expected_bytes, 0).unwrap();
+        assert_eq!(
+            expected_bytes,
+            crate::declaration_context::original_inputs::entry_payloads(selected.entry())
+                .into_iter()
+                .filter(|(kind, _)| !matches!(
+                    kind,
+                    crate::declaration_context::original_inputs::OriginalInputKind::Native
+                        | crate::declaration_context::original_inputs::OriginalInputKind::Census
+                        | crate::declaration_context::original_inputs::OriginalInputKind::Graph
+                ))
+                .flat_map(|(_, bytes)| bytes.iter().copied())
+                .collect::<Vec<_>>()
+        );
+        drop(files);
         let mut old = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -10400,26 +10472,42 @@ mod answer_tests {
                     Err(error) => break error,
                 }
             };
-            // Zero free descriptors refuses memfd_create; one permits creation and
-            // append/sealing, then refuses the mandatory /proc endpoint reopen.
+            // A still-live issuer is reusable without creating or reopening a
+            // descriptor. A distinct cold issuer still exercises true creation
+            // and mandatory endpoint-open failures at zero/one free descriptor.
             for _ in 0..free_descriptors {
                 drop(fillers.pop());
             }
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let reused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 materialize_primary_type_row(
                     &selected,
                     &producer,
                     directory.path(),
-                    1,
+                    40,
                     &mut rows,
                     &mut materializer,
                     &mut remaining,
+                )
+            }));
+            let mut cold_rows = new_rows();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                materialize_primary_type_row(
+                    &distinct,
+                    &producer,
+                    directory.path(),
+                    41,
+                    &mut cold_rows,
+                    &mut materializer,
+                    &mut capture_allowance().unwrap(),
                 )
             }));
             // SAFETY: restore before assertions and before fixtures or directories are released.
             let restored = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &old) };
             drop(fillers);
             assert_eq!(restored, 0);
+            reused
+                .unwrap()
+                .expect("live TYPE transport requires no new descriptor");
             assert_eq!(exhausted.raw_os_error(), Some(libc::EMFILE));
             let error = result.unwrap().unwrap_err();
             assert!(
@@ -10439,11 +10527,39 @@ mod answer_tests {
                 Some(crate::failclass::CompileFailureCause::Io)
             );
         }
+        drop(retained);
+        assert!(
+            weak.upgrade().is_none(),
+            "the semantic issuer must not pin transport after its final consumer"
+        );
+        let mut restored = new_rows();
         materialize_primary_type_row(
             &selected,
             &producer,
             directory.path(),
-            2,
+            42,
+            &mut restored,
+            &mut materializer,
+            &mut capture_allowance().unwrap(),
+        )
+        .unwrap();
+        let mut restored_bytes = vec![0; expected_bytes.len()];
+        restored
+            .files
+            .values()
+            .next()
+            .unwrap()
+            .read_exact_at(&mut restored_bytes, 0)
+            .unwrap();
+        assert_eq!(
+            restored_bytes, expected_bytes,
+            "expired transport is reissued from the exact immutable owner"
+        );
+        materialize_primary_type_row(
+            &distinct,
+            &producer,
+            directory.path(),
+            43,
             &mut new_rows(),
             &mut materializer,
             &mut capture_allowance().unwrap(),
