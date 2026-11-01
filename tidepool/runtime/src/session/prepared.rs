@@ -291,6 +291,36 @@ impl Default for PackageOwnerDiagnosticLimits {
     }
 }
 
+/// Diagnostic facts from the exact selected occurrence whose source is absent.
+/// Counts and one site identify the refusal without retaining a whole site table.
+#[derive(Debug)]
+pub struct MissingHistoricalNativeSource {
+    pub acquired: tidepool_toolchain::linked_native::NativeOccurrenceId,
+    pub code: tidepool_repr::native_code::NativeCodeId,
+    pub owner: Option<CachedHomeOwner>,
+    pub site_count: usize,
+    pub first_site: Option<u64>,
+}
+
+#[derive(Debug)]
+pub enum CertifiedTargetOwnershipRefusal {
+    Unspecified,
+    MissingHistoricalSource(Box<MissingHistoricalNativeSource>),
+}
+
+impl std::fmt::Display for CertifiedTargetOwnershipRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unspecified => Ok(()),
+            Self::MissingHistoricalSource(detail) => write!(
+                f,
+                ": missing historical source; acquired={:?}; code={:?}; owner={:?}; site_count={}; first_site={:?}",
+                detail.acquired, detail.code, detail.owner, detail.site_count, detail.first_site
+            ),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PreparedRuntimeError {
     #[error(transparent)]
@@ -347,9 +377,10 @@ pub enum PreparedRuntimeError {
         identity: SymbolIdentity,
         generation: u64,
     },
-    #[error("certified target ownership refused at {site}")]
+    #[error("certified target ownership refused at {site}{reason}")]
     CertifiedTargetOwners {
         site: &'static std::panic::Location<'static>,
+        reason: CertifiedTargetOwnershipRefusal,
     },
     #[error("certified programs disagree on the resident Settled constructor identities")]
     ConflictingSettledConstructors,
@@ -555,6 +586,28 @@ impl PreparedRuntimeError {
     pub(in crate::session) fn certified_target_owners() -> Self {
         Self::CertifiedTargetOwners {
             site: std::panic::Location::caller(),
+            reason: CertifiedTargetOwnershipRefusal::Unspecified,
+        }
+    }
+
+    #[track_caller]
+    fn missing_historical_source(
+        acquired: tidepool_toolchain::linked_native::NativeOccurrenceId,
+        code: tidepool_repr::native_code::NativeCodeId,
+        owner: Option<CachedHomeOwner>,
+        sites: &[SiteRow],
+    ) -> Self {
+        Self::CertifiedTargetOwners {
+            site: std::panic::Location::caller(),
+            reason: CertifiedTargetOwnershipRefusal::MissingHistoricalSource(Box::new(
+                MissingHistoricalNativeSource {
+                    acquired,
+                    code,
+                    owner,
+                    site_count: sites.len(),
+                    first_site: sites.first().map(|site| site.site),
+                },
+            )),
         }
     }
 
@@ -6122,6 +6175,75 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(session.residency().unwrap().programs, 0);
         assert_eq!(session.persistent_roots_count(), 0);
+    }
+
+    #[test]
+    fn missing_historical_source_retains_occurrence_owner_and_install_classification() {
+        use tidepool_toolchain::linked_native::NativeOccurrenceId;
+
+        // Decoded coordinates are diagnostic observations, never installation grants.
+        let binding = serde_json::from_value(serde_json::json!({
+            "binding": { "artifact": vec![1u8; 32], "selection": vec![2u8; 32] },
+            "original_ordinal": 17
+        }))
+        .unwrap();
+        let acquired = NativeOccurrenceId::Home(binding);
+        let code = tidepool_repr::native_code::NativeCodeId::from_bytes([3; 32]);
+        let sites = [
+            SiteRow {
+                site: 44,
+                origin: "diagnostic".into(),
+                ordinal: 0,
+                delivery: SiteDelivery::HostAnswer,
+                wire: TypeNodeId(0),
+                inputs: vec![],
+            },
+            SiteRow {
+                site: 45,
+                origin: "diagnostic".into(),
+                ordinal: 1,
+                delivery: SiteDelivery::HostAnswer,
+                wire: TypeNodeId(0),
+                inputs: vec![],
+            },
+        ];
+        for module in ["Tidepool.Session.Lib.G31", "Tidepool.Core"] {
+            let owner = CachedHomeOwner {
+                unit: "main".into(),
+                module: module.into(),
+                module_version: tidepool_repr::execution_schema::ModuleVersion([19; 32]),
+                skinny_iface_sha256: [4; 32],
+                product_sha256: [5; 32],
+            };
+            let error = PreparedRuntimeError::missing_historical_source(
+                acquired,
+                code,
+                Some(owner.clone()),
+                &sites,
+            );
+            assert_eq!(error.stage(), PreparedFailureStage::Install);
+            assert_eq!(error.kind(), PreparedFailureKind::Rejected);
+            let PreparedRuntimeError::CertifiedTargetOwners {
+                reason: CertifiedTargetOwnershipRefusal::MissingHistoricalSource(detail),
+                ..
+            } = &error
+            else {
+                panic!("missing-source refusal lost its typed detail")
+            };
+            assert_eq!(detail.acquired, acquired);
+            assert_eq!(detail.code, code);
+            assert_eq!(detail.owner.as_ref(), Some(&owner));
+            assert_eq!(detail.site_count, 2);
+            assert_eq!(detail.first_site, Some(44));
+            let rendered = error.to_string();
+            assert!(rendered.contains("missing historical source"));
+            assert!(rendered.contains(module));
+            assert!(rendered.contains("original_ordinal: 17"));
+            assert!(rendered.contains("site_count=2; first_site=Some(44)"));
+        }
+        assert!(!PreparedRuntimeError::certified_target_owners()
+            .to_string()
+            .contains("missing historical source"));
     }
 
     #[test]

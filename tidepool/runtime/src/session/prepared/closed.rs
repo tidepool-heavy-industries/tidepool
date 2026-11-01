@@ -1092,7 +1092,25 @@ impl PreparedEngine {
                     match &sources.programs[acquired] {
                         Some(current) => merged.merge(current),
                         None if program.code().body().definitions().sites().is_empty() => {}
-                        None => return Err(PreparedRuntimeError::certified_target_owners()),
+                        None => {
+                            let owner = plan.linked.acquired().find_map(|selected| {
+                                if selected.occurrence() != *acquired {
+                                    return None;
+                                }
+                                match selected.grant() {
+                                    NativeCodeGrant::Home { product, .. } => {
+                                        Some(product.owner().clone())
+                                    }
+                                    NativeCodeGrant::Package { .. } => None,
+                                }
+                            });
+                            return Err(PreparedRuntimeError::missing_historical_source(
+                                *acquired,
+                                occurrence.program,
+                                owner,
+                                program.code().body().definitions().sites(),
+                            ));
+                        }
                     }
                 }
                 Ok((*occurrence, merged))

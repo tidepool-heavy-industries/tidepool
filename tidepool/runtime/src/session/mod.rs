@@ -179,9 +179,10 @@ pub use planned_cell::{
     RuntimePlannedCellSlot,
 };
 pub use prepared::{
-    CancelHandle, PreparedEngine, PreparedFailureKind, PreparedFailureStage, PreparedRuntimeError,
-    PreparedSettlement, PreparedSourceEntry, RealmId, RequestCompileAnnotations,
-    RuntimeCompileInputs, SiteTypeEvidence,
+    CancelHandle, CertifiedTargetOwnershipRefusal, MissingHistoricalNativeSource, PreparedEngine,
+    PreparedFailureKind, PreparedFailureStage, PreparedRuntimeError, PreparedSettlement,
+    PreparedSourceEntry, RealmId, RequestCompileAnnotations, RuntimeCompileInputs,
+    SiteTypeEvidence,
 };
 pub use publication::{
     PublicationCancellation, PublicationClaim, PublicationDecision, PublicationPhase,
