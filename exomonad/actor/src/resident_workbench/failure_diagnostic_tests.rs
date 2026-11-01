@@ -118,9 +118,8 @@ fn parser_failure_routes_source_only_and_preserves_non_source_classes() {
         severity: DiagnosticSeverity::Error,
         message: "parse error λ".into(),
     };
-    let source = cell_check_error(
+    let source = ResidentActorWorkbenchError::CellCheck(
         CompileError::Diagnostics(vec![diagnostic.clone()]).into(),
-        ":}",
     );
     let ResidentActorWorkbenchError::CellCheck(source) = source else {
         panic!("authored parse failure must use source-aware rejection")
@@ -144,7 +143,7 @@ fn parser_failure_routes_source_only_and_preserves_non_source_classes() {
         CompileError::MalformedDiagnostics("controlled wire failure".into()),
     ] {
         let expected = classify_compile(&error);
-        let mapped = cell_check_error(error.into(), ":}");
+        let mapped = ResidentActorWorkbenchError::CellCheck(error.into());
         assert!(matches!(mapped, ResidentActorWorkbenchError::CellCheck(_)));
         let actual = mapped
             .failure_facts()
@@ -159,7 +158,7 @@ fn parser_failure_routes_source_only_and_preserves_non_source_classes() {
 #[test]
 fn preflight_infrastructure_failure_keeps_compiler_class_and_cause() {
     let failure = CompileError::MissingOutput(std::path::PathBuf::from("missing-output")).into();
-    let error = cell_check_error(failure, "authored cell");
+    let error = ResidentActorWorkbenchError::CellCheck(failure);
     let diagnostic = error
         .failure_facts()
         .diagnostic

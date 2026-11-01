@@ -507,60 +507,6 @@ fn cell_module_preamble(
     }
 }
 
-/// The same cell-check failure mapping every `prepare_cell` exit uses:
-/// a genuine Haskell error becomes a rejectable [`CellCheck`] failure the
-/// caller can present, anything else is infrastructure trouble.
-/// When a cell GHC has already rejected has a declaration reaching for a name
-/// an earlier statement binds, say so beside GHC's own diagnostics.
-///
-/// The scan that finds this shape is lexical and cannot see every way Haskell
-/// binds a name (a case alternative, a record field, an operator containing
-/// `<-`), so it explains a failure and never causes one: a cell GHC accepts is
-/// never refused on its word. It speaks only when GHC's diagnostics name the
-/// same binder, which keeps it quiet on failures it has nothing to do with.
-fn explain_source_order(
-    failure: &mut tidepool_runtime::session::CellCheckFailure,
-    cell_source: &str,
-) {
-    let tidepool_runtime::session::CellCheckCause::Compiler(CompileError::Diagnostics(diagnostics)) =
-        &mut failure.cause
-    else {
-        return;
-    };
-    let Some(collision) =
-        tidepool_runtime::session::detect_hoisted_declaration_collision(cell_source)
-    else {
-        return;
-    };
-    if !diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.message.contains(&collision.binder_name))
-    {
-        return;
-    }
-    let line = u32::try_from(collision.declaration_line).unwrap_or(u32::MAX);
-    diagnostics.push(tidepool_toolchain::diag::ExtractDiag {
-        span: Some(tidepool_toolchain::diag::DiagSpan {
-            file: "<cell>".to_string(),
-            start_line: line,
-            start_col: 1,
-            end_line: line,
-            end_col: 1,
-        }),
-        severity: tidepool_toolchain::diag::DiagnosticSeverity::Warning,
-        message: collision.message(),
-    });
-}
-
-fn cell_check_error(
-    failure: tidepool_runtime::session::CellCheckFailure,
-    cell_source: &str,
-) -> ResidentActorWorkbenchError {
-    let mut failure = failure;
-    explain_source_order(&mut failure, cell_source);
-    ResidentActorWorkbenchError::CellCheck(failure)
-}
-
 #[cfg(test)]
 mod failure_diagnostic_tests;
 
@@ -11951,7 +11897,7 @@ where
                 );
                 let prepared = prepared.map_err(ResidentActorWorkbenchError::from)?;
                 tidepool_runtime::session::turn::finish_cell_program_admitted(prepared)
-                    .map_err(|failure| cell_check_error(failure, &check_specification.source))
+                    .map_err(ResidentActorWorkbenchError::CellCheck)
             }))
             .await
             .map_err(ResidentActorWorkbenchError::Join)??;
@@ -38375,6 +38321,94 @@ let execution = Arc::new(execution);
             }).await.unwrap();
             assert_eq!(before, after);
         }).await;
+    }
+
+    #[tokio::test]
+    async fn staged_declaration_uses_prior_statement_and_preserves_type_errors() {
+        with_test_compiler_owner(|preparation_client| async move {
+            let (machines, context, source, _root) = actor_registry_fixture();
+            let (workbench, context, _cleanup) = ResidentActorWorkbench::new(
+                machines,
+                source.bind_preparation(preparation_client),
+                None,
+            )
+            .admit_private_cell_for_test(context)
+            .await
+            .unwrap();
+            let error = match workbench
+                .prepare_cell(
+                    context.clone(),
+                    "x <- pure (41 :: Int)\ny = x ++ \"bad\"\ndisplay y".into(),
+                )
+                .await
+            {
+                Err(error) => error,
+                Ok(_) => panic!("the declaration's genuine type error must be rejected"),
+            };
+            assert_eq!(
+                error.failure_facts().diagnostic.unwrap().class,
+                FailureClass::UserHaskell
+            );
+            let ResidentActorWorkbenchError::CellCheck(failure) = error else {
+                panic!("authored type error must retain its cell-check failure");
+            };
+            let tidepool_runtime::session::CellCheckCause::Compiler(CompileError::Diagnostics(
+                diagnostics,
+            )) = failure.cause
+            else {
+                panic!("authored type error must retain GHC diagnostics");
+            };
+            assert!(diagnostics.iter().any(|diagnostic| diagnostic.severity
+                == tidepool_toolchain::diag::DiagnosticSeverity::Error));
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|diagnostic| !diagnostic.message.contains("hoist")),
+                "{diagnostics:?}"
+            );
+
+            let (checked, prepared) = workbench
+                .prepare_cell(
+                    context.clone(),
+                    "x <- pure (41 :: Int)\ny = x + 1\ndisplay y".into(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(checked.items.len(), 3);
+            let PreparedCell {
+                items,
+                dependencies,
+            } = prepared;
+            let mut displayed = String::new();
+            for (index, item) in items.into_iter().enumerate() {
+                let step = workbench
+                    .begin_prepared_cell_item(
+                        context.clone(),
+                        ParsedBlock {
+                            ordinal: index + 1,
+                            total: 3,
+                            source: checked.items[index].source.clone(),
+                        },
+                        item,
+                    )
+                    .await
+                    .unwrap();
+                let step = match step {
+                    ResidentWorkbenchStep::Running { fragment, outcome } => workbench
+                        .settle_item(context.clone(), *fragment, (*outcome).into())
+                        .await
+                        .unwrap(),
+                    other => other,
+                };
+                let ResidentWorkbenchStep::Committed { output, .. } = step else {
+                    panic!("each staged item must commit");
+                };
+                displayed.push_str(&output);
+            }
+            assert!(displayed.contains("42"), "{displayed}");
+            drop(dependencies);
+        })
+        .await;
     }
 
     #[tokio::test]

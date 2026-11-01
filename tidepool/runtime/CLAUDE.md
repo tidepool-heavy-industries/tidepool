@@ -115,6 +115,9 @@ Private authored and public joined recovery records retain full-body live-bindin
 custody requirements independently of selected executable groups. An interface-only
 lexical projection does not discharge the retained original body's lifetime needs.
 
+Notebook items advance in source order: a later declaration can use a binding
+introduced by an earlier statement in the same cell. GHC owns name resolution and
+type diagnostics; frontends must not infer a second declaration order from source text.
 Notebook compilation first admits physical targets and checked-item receipts,
 then prepares existing cumulative declaration projections under one compiler
 ticket. The ticket closes normally before contextual item sealing, prefix
