@@ -3117,37 +3117,6 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
         .resolve("sessionInput")
         .is_none());
 
-    // Withdrawing one output's authentication must not let composition borrow
-    // the other output's context for the same genuinely installed site.
-    let mut withdrawn = (*receiver_original).clone();
-    assert!(withdrawn.authenticated_inputs.remove(&demanded).is_some());
-    assert!(withdrawn.native_sites.ids().any(|site| site == demanded));
-    let parked_index = destination
-        .parked
-        .iter()
-        .position(|entry| entry.name == activation.cont_id())
-        .unwrap();
-    let genuine = destination.parked[parked_index].provenance.clone();
-    for reverse in [false, true] {
-        let (mut incomplete, incoming) = if reverse {
-            ((*original).clone(), &withdrawn)
-        } else {
-            (withdrawn.clone(), original.as_ref())
-        };
-        incomplete.merge(incoming).unwrap();
-        destination.parked[parked_index].provenance = Arc::new(incomplete);
-        assert!(matches!(
-            destination.request_result_type_witness(demanded, &activation),
-            Err(ResidentError::UnauthenticatedActivationInputWitness { site })
-                if site == demanded
-        ));
-        assert!(matches!(
-            destination.capture_activation_input(&activation, realm, demanded),
-            Err(ResidentError::UnauthenticatedActivationInputWitness { site })
-                if site == demanded
-        ));
-    }
-    destination.parked[parked_index].provenance = genuine;
     assert!(matches!(
         fixture.resume_activation(&mut destination, activation),
         ResidentOutcome::Completed { .. }
@@ -8614,12 +8583,35 @@ fn owned_callable_result_authenticates_joint_capture_and_survives_source_retirem
         .unwrap();
     let genuine = source.parked[row].provenance.clone();
     let mut withdrawn = (*genuine).clone();
-    withdrawn.authenticated_inputs.remove(&site);
-    source.parked[row].provenance = Arc::new(withdrawn);
+    assert!(withdrawn.authenticated_inputs.remove(&site).is_some());
+    assert!(withdrawn.sites.contains_key(&site));
+    source.parked[row].provenance = Arc::new(withdrawn.clone());
     assert!(matches!(
         source.capture_result_publication(&publication, site, RealmId::ROOT),
         Err(ResidentError::UnauthenticatedActivationInputWitness { .. })
     ));
+    // An output participating in this site cannot borrow missing proof from
+    // another output, even when both retain the same exact TYPE acquisition.
+    for metadata_only in [false, true] {
+        for reverse in [false, true] {
+            let (mut composed, incoming) = if reverse {
+                ((*genuine).clone(), &withdrawn)
+            } else {
+                (withdrawn.clone(), genuine.as_ref())
+            };
+            if metadata_only {
+                composed.merge_metadata(incoming).unwrap();
+            } else {
+                composed.merge(incoming).unwrap();
+            }
+            source.parked[row].provenance = Arc::new(composed);
+            assert!(matches!(
+                source.capture_result_publication(&publication, site, RealmId::ROOT),
+                Err(ResidentError::UnauthenticatedActivationInputWitness { site: refused })
+                    if refused == site
+            ), "composition cannot repair a participant's withdrawn proof (metadata_only={metadata_only}, reverse={reverse})");
+        }
+    }
     let mut missing = (*genuine).clone();
     missing.sites.remove(&site);
     source.parked[row].provenance = Arc::new(missing);
