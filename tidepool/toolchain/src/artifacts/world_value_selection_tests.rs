@@ -1990,13 +1990,26 @@ fn same_stage_home_package_history_is_coherent_for_later_demand() {
             [b"same-stage native completion history".to_vec()],
         )?;
         use crate::cell_plan::WorldCellReservationRequest as Request;
+        let bind = |generation, name: &str| Request::Bind {
+            value: generation,
+            bindings: vec![(
+                name.into(),
+                tidepool_repr::SessionVarId::from_extract(
+                    tidepool_codegen::prepared_program::session_var_id(
+                        &tidepool_repr::SessionModule::val(tidepool_repr::Generation(generation))
+                            .module_name(),
+                        name,
+                    ),
+                ),
+            )],
+        };
         let reservation = plan.reserve(plan.issue_admission_token(
             subject,
             vec![
-                Request::Expression,
-                Request::Expression,
-                Request::Declaration { declaration: 81 },
-                Request::Expression,
+                bind(81, "firstResult"),
+                bind(82, "secondResult"),
+                Request::Declaration { declaration: 83 },
+                bind(84, "laterResult"),
             ],
         )?)?;
         let checked = crate::compiler_world::admit_world_cell_program(
