@@ -109,6 +109,10 @@ supplied groups.
 
 Result/progress observers need exact type evidence; activation rendering also
 needs its actual compiler output's instance and negative-evidence context.
+A composed output participating in a site must retain its own authentication;
+a genuinely absent site is neutral. Incomplete participation remains incomplete
+through later joins while preserving known contexts for conflict validation.
+The actual parked-site consumer refuses incomplete evidence before capture.
 Existing imported-site controls deliberately retain distinct execution contexts
 for two compiled outputs containing the same stable helper site. Do not infer a
 single definition-time display owner from the helper's name or native identity.
@@ -119,6 +123,24 @@ runtime source custody keeps its actual defining source and epoch. Verify these
 routes against later instance changes, exact source fencing and ambiguous-context
 refusal. No declaration-time execution snapshot or second metadata registry is
 needed.
+
+Resolve the retained-display HOME membership boundary before release. The exact
+preview request carries the private native Original, but `ValidatedHomeContracts`
+currently runs before the target's authenticated import selection and accepts
+only current, prior-program and compiler-role input membership. Reorder these
+existing owners so each annotation is authenticated against its own target's
+exact selected physical group and ordered package links. The selection key must
+include the target; a module-wide scan of available private Originals cannot
+supply this authority. Preserve validation of unused supplied annotations, exact
+versions and ordinals, ambiguity refusal and failure atomicity. First review the
+existing target-closure selector's use at this earlier boundary; no new wire
+format or parallel selection owner is yet justified.
+
+Finish the historical helper controls through actual declaration publication:
+each monomorphic or effect-polymorphic declaration needs its own checked-item
+completion. Repair the available-versus-selected test premise using real retained
+custody rather than demanding unrelated groups in a target's executable selection.
+Keep the original failures separate from the repaired fixture evidence.
 
 Build one matched production runtime after these repairs. In a fresh workspace,
 run the prepared request/await history through actual child execution and parent
