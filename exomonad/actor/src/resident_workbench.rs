@@ -38337,7 +38337,7 @@ let execution = Arc::new(execution);
             let error = match workbench
                 .prepare_cell(
                     context.clone(),
-                    "x <- pure (41 :: Int)\ny = x ++ \"bad\"\ndisplay y".into(),
+                    "x <- pure (41 :: Int)\ny = x ++ \"bad\"\nobservedY <- pure y".into(),
                 )
                 .await
             {
@@ -38373,7 +38373,7 @@ let execution = Arc::new(execution);
             let (checked, prepared) = workbench
                 .prepare_cell(
                     context.clone(),
-                    "x <- pure (41 :: Int)\ny = x + 1\ndisplay y".into(),
+                    "x <- pure (41 :: Int)\ny = x + 1\nobservedY <- pure y".into(),
                 )
                 .await
                 .unwrap();
@@ -38382,7 +38382,6 @@ let execution = Arc::new(execution);
                 items,
                 dependencies,
             } = prepared;
-            let mut displayed = String::new();
             for (index, item) in items.into_iter().enumerate() {
                 let step = workbench
                     .begin_prepared_cell_item(
@@ -38403,15 +38402,35 @@ let execution = Arc::new(execution);
                         .unwrap(),
                     other => other,
                 };
-                let ResidentWorkbenchStep::Committed { output, .. } = step else {
+                let ResidentWorkbenchStep::Committed { .. } = step else {
                     panic!("each staged item must commit");
                 };
-                displayed.push_str(&output);
             }
-            assert!(
-                displayed.lines().any(|line| line.trim() == "42"),
-                "{displayed}"
-            );
+            workbench
+                .access
+                .with_machine(context.clone(), |session, context, _| {
+                    let scope = context.placement.lexical_scope;
+                    let visible = session.public_visibility_snapshot_in(scope).unwrap();
+                    for (name, expected) in [("x", "41"), ("observedY", "42")] {
+                        let id = visible
+                            .bindings
+                            .iter()
+                            .find_map(|(binding, id)| (binding == name).then_some(*id))
+                            .expect("executed binding");
+                        let custody = session
+                            .retain_binding_custody_in(scope, name, id)
+                            .unwrap()
+                            .expect("exact binding custody");
+                        assert_eq!(
+                            session.render_retained_preview(&custody, 64).as_deref(),
+                            Some(expected),
+                            "binding {name}"
+                        );
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
             drop(dependencies);
         })
         .await;
