@@ -739,10 +739,21 @@ async fn public_replace_spec_pins_admitted_handler_and_refuses_changed_surface()
                     exomonad_tool::ToolImplementation::HaskellCell
                 );
                 assert_eq!(notebook.scheduling(), scheduling);
+                let expected_effects = match scheduling {
+                    exomonad_tool::ToolScheduling::Concurrent => handler.effect_keys().to_vec(),
+                    exomonad_tool::ToolScheduling::ContextOrdered => {
+                        exomonad_tool::ToolEffectKey::ALL
+                            .iter()
+                            .copied()
+                            .filter(|effect| effect.is_invocation_only())
+                            .chain(handler.effect_keys().iter().copied())
+                            .collect()
+                    }
+                };
                 assert_eq!(
                     notebook.effect_keys(),
-                    handler.effect_keys(),
-                    "notebook scheduling preserves the explicitly declared effect row"
+                    expected_effects,
+                    "{name}: installed notebook authority follows spec admission"
                 );
             }
             let old_call =
