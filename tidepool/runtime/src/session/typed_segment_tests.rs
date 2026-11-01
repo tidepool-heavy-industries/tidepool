@@ -1541,6 +1541,11 @@ fn inherited_prior_stage_capture_preserves_effect_metadata_without_replay() {
         .unwrap();
     assert_eq!(session.observed(), [11, 23, 23]);
     session.assert_no_compiler_since_last_effect();
+    session
+        .execute("first_historical_effect_demand", "unreachedEffectAction", 0)
+        .unwrap();
+    assert_eq!(session.observed(), [11, 23, 23, 997]);
+    session.assert_no_compiler_since_last_effect();
 }
 
 #[test]
