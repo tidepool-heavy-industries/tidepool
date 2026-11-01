@@ -16407,7 +16407,7 @@ mod authored_publication_tests {
             prepared_images,
             "fresh installations consume the entry's held native images"
         );
-        {
+        let sites = {
             let facts = entry.entry.provenance.original_sources.collect_facts(None);
             assert!(
                 !facts.is_empty(),
@@ -16416,7 +16416,8 @@ mod authored_publication_tests {
             for (site, origin) in &facts {
                 assert!(Arc::ptr_eq(&origin.require_unique(*site).unwrap(), &source));
             }
-        }
+            facts.len()
+        };
         let captured_a = session
             .retain_lexical_scope(prior_entry.installation_scope.scope())
             .unwrap();
