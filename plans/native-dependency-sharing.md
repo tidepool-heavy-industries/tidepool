@@ -103,16 +103,18 @@ after checking their native census; legacy siteful records must not gain
 fabricated witnesses. Preserve their existing refusal unless a separate migration
 explicitly requires recompilation.
 
-Resolve activation ownership before releasing that transport as a general fix.
 Result/progress observers need exact type evidence; activation rendering also
 needs its actual compiler output's instance and negative-evidence context.
 Existing imported-site controls deliberately retain distinct execution contexts
 for two compiled outputs containing the same stable helper site. Do not infer a
 single definition-time display owner from the helper's name or native identity.
-Distinguish a newly compiled output's selected historical HOME metadata from
-already retained value provenance: the latter keeps its original execution owner.
-Verify both routes against later instance changes, exact source fencing and
-ambiguous-context refusal before changing their composition.
+A newly compiled output authenticates selected historical HOME metadata against
+its exact type interfaces and uses its own execution evidence. Already retained
+value provenance keeps its original execution owner. Independently, historical
+runtime source custody keeps its actual defining source and epoch. Verify these
+routes against later instance changes, exact source fencing and ambiguous-context
+refusal. No declaration-time execution snapshot or second metadata registry is
+needed.
 
 Build one matched production runtime after these repairs. In a fresh workspace,
 run the prepared request/await history through actual child execution and parent
