@@ -459,7 +459,10 @@ allocations stay outside the run slice and outside its 24 GiB accounting.
 Diagnostic hosts do not automatically restart after any failure. Before the
 compiler starts, the run registers a process-free systemd failure target. Either
 leaf's failure activates this target, which stops the exact run slice and its
-host/compiler leaves; each leaf uses `OOMPolicy=kill` and a two-second stop grace.
+host/compiler leaves; each leaf uses `OOMPolicy=kill` and inherits the manager's
+normal bounded stop grace (90 seconds on the qualified host). Intentional host
+shutdown must finish before the compiler owner closes; the diagnostic profile
+does not shorten that graceful-shutdown budget.
 The host also binds to the exact once-only compiler scope, so a compiler lost
 between readiness verification and host launch cannot be restarted by that
 launch. The once-only scope is the launch gate; the failure target is a stop

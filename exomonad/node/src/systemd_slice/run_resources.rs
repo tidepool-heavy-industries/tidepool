@@ -159,6 +159,9 @@ impl RunResourceSelection {
             .iter()
             .position(|arg| arg == "--")
             .expect("owned systemd invocation");
+        // Keep the manager's normal bounded stop grace: actor/application
+        // shutdown and process exit must finish before canonical compiler close.
+        // A diagnostic sub-budget here can turn intentional stop into OnFailure.
         // Binding to the exact once-only compiler scope closes the readiness-to-
         // host-start race: the manager refuses a lost scope and stops a host
         // that loses it. A failed scope is never recreated by this dependency.
@@ -166,7 +169,6 @@ impl RunResourceSelection {
             format!("OnFailure={}", self.failure_name()),
             format!("BindsTo=exomonad-compiler-{}.scope", self.run_id),
             format!("After=exomonad-compiler-{}.scope", self.run_id),
-            "TimeoutStopSec=2s".into(),
         ] {
             command
                 .args
@@ -181,7 +183,6 @@ impl RunResourceSelection {
                 format!("--unit=exomonad-compiler-{}.scope", self.run_id),
                 "--property=OOMPolicy=kill".into(),
                 format!("--property=OnFailure={}", self.failure_name()),
-                "--property=TimeoutStopSec=2s".into(),
             ],
         );
         invocation.args.retain(|arg| arg != "--collect");
@@ -839,19 +840,38 @@ mod tests {
     // leaf processes exercising the same private manager/controller operations.
     #[tokio::test]
     async fn tiny_aggregate_budget_stops_both_leaves_without_restarting_or_stopping_sibling() {
-        exercise_tiny_budget(true).await;
+        exercise_tiny_budget(TinyScenario::OomWithHost).await;
     }
 
     #[tokio::test]
     async fn compiler_failure_before_host_stops_its_run_without_starting_host() {
-        exercise_tiny_budget(false).await;
+        exercise_tiny_budget(TinyScenario::OomBeforeHost).await;
+    }
+
+    #[tokio::test]
+    async fn graceful_host_stop_preserves_compiler_scope_for_its_owner() {
+        exercise_tiny_budget(TinyScenario::GracefulHostStop).await;
+    }
+
+    #[tokio::test]
+    async fn host_failure_still_stops_compiler_scope_without_restarting() {
+        exercise_tiny_budget(TinyScenario::HostFailure).await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum TinyScenario {
+        OomWithHost,
+        OomBeforeHost,
+        GracefulHostStop,
+        HostFailure,
     }
 
     #[allow(
         clippy::disallowed_methods,
         reason = "owned bounded systemd acceptance fixtures with explicit manager cleanup"
     )]
-    async fn exercise_tiny_budget(launch_host: bool) {
+    async fn exercise_tiny_budget(scenario: TinyScenario) {
+        let launch_host = !matches!(scenario, TinyScenario::OomBeforeHost);
         let parent: SystemdSlice = "tidepool-completion-build.slice"
             .to_owned()
             .try_into()
@@ -881,6 +901,22 @@ mod tests {
                     "--nocapture".into(),
                 ],
             };
+            let environment = BTreeMap::from([
+                (
+                    "EXOMONAD_BUDGET_TEST_DIRECTORY".into(),
+                    directory.path().display().to_string(),
+                ),
+                ("EXOMONAD_BUDGET_TEST_ROLE".into(), role.into()),
+                (
+                    "EXOMONAD_BUDGET_TEST_GRACEFUL_MS".into(),
+                    if role == "host" && matches!(scenario, TinyScenario::GracefulHostStop) {
+                        "3000"
+                    } else {
+                        "0"
+                    }
+                    .into(),
+                ),
+            ]);
             let mut launch = if role == "compiler" {
                 selection.compiler_scope(command)
             } else {
@@ -897,13 +933,7 @@ mod tests {
                 slice.supervised_service(
                     unit,
                     command,
-                    &BTreeMap::from([
-                        (
-                            "EXOMONAD_BUDGET_TEST_DIRECTORY".into(),
-                            directory.path().display().to_string(),
-                        ),
-                        ("EXOMONAD_BUDGET_TEST_ROLE".into(), role.into()),
-                    ]),
+                    &environment,
                     &Default::default(),
                     &Default::default(),
                     HostFailurePolicy::Stop,
@@ -916,7 +946,7 @@ mod tests {
             launch
                 .args
                 .insert(boundary, "--property=RuntimeMaxSec=20s".into());
-            launch
+            (launch, environment)
         };
         let roles: &[&str] = if launch_host {
             &["compiler", "host", "sibling"]
@@ -927,10 +957,9 @@ mod tests {
         let outcome: io::Result<()> = async {
             owner.admit().await?;
             for &role in roles {
-                let launch = helper(role);
+                let (launch, environment) = helper(role);
                 let child = tokio::process::Command::new(std::env::var_os("TIDEPOOL_TEST_SYSTEMD_RUN").ok_or_else(|| invalid("declared systemd-run required"))?)
-                    .args(launch.args).env("EXOMONAD_BUDGET_TEST_DIRECTORY", directory.path())
-                    .env("EXOMONAD_BUDGET_TEST_ROLE", role).spawn()?;
+                    .args(launch.args).envs(environment).spawn()?;
                 children.push(child);
                 if role == "compiler" {
                     let ready_by = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -959,11 +988,46 @@ mod tests {
             let before = owner.observe().await?;
             let compiler_epoch = systemctl(&["show", &compiler_unit, "--property=InvocationID"]).await?;
             let sibling_before = std::fs::read_to_string(directory.path().join("sibling.heartbeat"))?;
-            std::fs::write(directory.path().join("allocate"), b"go")?;
+            if matches!(scenario, TinyScenario::GracefulHostStop) {
+                let started = tokio::time::Instant::now();
+                systemctl(&["stop", &host_unit]).await?;
+                let elapsed = started.elapsed();
+                let host = systemctl(&["show", &host_unit, "--property=ActiveState,Result,NRestarts"]).await?;
+                let compiler = systemctl(&["show", &compiler_unit, "--property=ActiveState,Result,InvocationID,TimeoutStopUSec"]).await?;
+                let target = systemctl(&["show", selection.failure_name(), "--property=ActiveState"]).await?;
+                let verified = owner.verify_process(processes["compiler"].0).await;
+                eprintln!("graceful_host_stop {}", serde_json::json!({"run":run,"elapsed_ms":elapsed.as_millis(),"host":host,"compiler_before_owner_close":compiler,"compiler_epoch":compiler_epoch,"target":target,"compiler_verified":verified.is_ok()}));
+                if elapsed < Duration::from_secs(3) || fields(&host).get("ActiveState") != Some(&"inactive")
+                    || fields(&host).get("Result") != Some(&"success") || fields(&host).get("NRestarts") != Some(&"0")
+                    || fields(&target).get("ActiveState") != Some(&"inactive")
+                    || fields(&compiler).get("InvocationID") != fields(&compiler_epoch).get("InvocationID") {
+                    return Err(invalid("intentional graceful host stop triggered failure coupling or changed compiler epoch"));
+                }
+                verified?;
+                // This is the fixture process's own close protocol, not a
+                // manufactured native compiler retirement certificate.
+                std::fs::write(directory.path().join("compiler.close"), b"close")?;
+                loop {
+                    let state = systemctl(&["show", &compiler_unit, "--property=ActiveState,Result"]).await?;
+                    if fields(&state).get("ActiveState") == Some(&"inactive") && fields(&state).get("Result") == Some(&"success") { break; }
+                    if tokio::time::Instant::now() >= deadline { return Err(invalid("fixture compiler owner close did not settle")); }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let sibling_after = std::fs::read_to_string(directory.path().join("sibling.heartbeat"))?;
+                if sibling_before.parse::<u64>().map_err(|_| invalid("invalid heartbeat"))? >= sibling_after.parse::<u64>().map_err(|_| invalid("invalid heartbeat"))? { return Err(invalid("unrelated sibling made no progress")); }
+                return Ok(());
+            }
+            if matches!(scenario, TinyScenario::HostFailure) {
+                std::fs::write(directory.path().join("host.fail"), b"fail")?;
+            } else {
+                std::fs::write(directory.path().join("allocate"), b"go")?;
+            }
             loop {
                 let host = systemctl(&["show", &host_unit, "--property=ActiveState,Result"]).await?;
                 let compiler = systemctl(&["show", &compiler_unit, "--property=ActiveState,Result"]).await?;
-                if fields(&host).get("Result") == Some(&"oom-kill") || fields(&compiler).get("Result") == Some(&"oom-kill") { break; }
+                if matches!(scenario, TinyScenario::HostFailure) {
+                    if fields(&host).get("Result") == Some(&"exit-code") { break; }
+                } else if fields(&host).get("Result") == Some(&"oom-kill") || fields(&compiler).get("Result") == Some(&"oom-kill") { break; }
                 if tokio::time::Instant::now() >= deadline { return Err(invalid("bounded allocation did not produce manager-confirmed OOM")); }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -994,9 +1058,9 @@ mod tests {
                 }
             }
             if !launch_host {
-                let launch = helper("host");
+                let (launch, environment) = helper("host");
                 let result = tokio::time::timeout(Duration::from_secs(5), tokio::process::Command::new(std::env::var_os("TIDEPOOL_TEST_SYSTEMD_RUN").ok_or_else(|| invalid("declared systemd-run required"))?)
-                    .args(launch.args).output()).await.map_err(|_| invalid("late host refusal was not bounded"))??;
+                    .args(launch.args).envs(environment).output()).await.map_err(|_| invalid("late host refusal was not bounded"))??;
                 let current_epoch = systemctl(&["show", &compiler_unit, "--property=InvocationID"]).await?;
                 let host_execution = systemctl(&["show", &host_unit, "--property=LoadState,ActiveState,ExecMainPID,ExecMainStartTimestampMonotonic"]).await?;
                 eprintln!("late_host_refusal {}", serde_json::json!({"run":run,"client_success":result.status.success(),"stderr":String::from_utf8_lossy(&result.stderr),"compiler_epoch_before":compiler_epoch,"compiler_epoch_after":current_epoch,"host_execution":host_execution}));
@@ -1045,6 +1109,12 @@ mod tests {
 
     mod process_helpers {
         use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static TERMINATING: AtomicBool = AtomicBool::new(false);
+
+        extern "C" fn request_termination(_: libc::c_int) {
+            TERMINATING.store(true, Ordering::Relaxed);
+        }
         #[test]
         #[ignore = "support process invoked only by the bounded resource owner"]
         fn resource_leaf() {
@@ -1054,15 +1124,33 @@ mod tests {
             );
             let role = std::env::var("EXOMONAD_BUDGET_TEST_ROLE").unwrap();
             assert!(["host", "compiler", "sibling"].contains(&role.as_str()));
+            let graceful_ms = std::env::var("EXOMONAD_BUDGET_TEST_GRACEFUL_MS")
+                .unwrap_or_else(|_| "0".into())
+                .parse::<u64>()
+                .unwrap();
+            assert!(graceful_ms == 0 || (role == "host" && graceful_ms == 3000));
+            if graceful_ms != 0 {
+                // SAFETY: this isolated helper installs a C-ABI handler which
+                // only sets a lock-free flag; all waiting happens in its loop.
+                assert_ne!(
+                    unsafe {
+                        libc::signal(
+                            libc::SIGTERM,
+                            request_termination as *const () as libc::sighandler_t,
+                        )
+                    },
+                    libc::SIG_ERR
+                );
+            }
             let cgroup = std::fs::read_to_string("/proc/self/cgroup")
                 .unwrap()
                 .lines()
                 .find_map(|line| line.strip_prefix("0::"))
                 .unwrap()
                 .to_owned();
-            std::fs::write(
-                directory.join(format!("{role}.json")),
-                serde_json::to_vec(&serde_json::json!({"pid":std::process::id(),"cgroup":cgroup}))
+            tidepool_atomic_write::write_best_effort(
+                &directory.join(format!("{role}.json")),
+                &serde_json::to_vec(&serde_json::json!({"pid":std::process::id(),"cgroup":cgroup}))
                     .unwrap(),
             )
             .unwrap();
@@ -1070,6 +1158,16 @@ mod tests {
             let mut chunks = Vec::new();
             let mut heartbeat = 0_u64;
             while std::time::Instant::now() < deadline {
+                if TERMINATING.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(graceful_ms));
+                    return;
+                }
+                if role == "compiler" && directory.join("compiler.close").exists() {
+                    return;
+                }
+                if role == "host" && directory.join("host.fail").exists() {
+                    std::process::exit(42);
+                }
                 if role == "compiler" && directory.join("allocate").exists() {
                     for _ in 0..128 {
                         let mut chunk = vec![0_u8; 1024 * 1024];
