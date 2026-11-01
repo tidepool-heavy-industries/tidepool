@@ -8599,17 +8599,43 @@ fn owned_callable_result_authenticates_joint_capture_and_survives_source_retirem
             } else {
                 (withdrawn.clone(), genuine.as_ref())
             };
-            if metadata_only {
-                composed.merge_metadata(incoming).unwrap();
-            } else {
-                composed.merge(incoming).unwrap();
-            }
+            let merge = |target: &mut ProgramProvenance, incoming: &ProgramProvenance| {
+                if metadata_only {
+                    target.merge_metadata(incoming)
+                } else {
+                    target.merge(incoming)
+                }
+            };
+            merge(&mut composed, incoming).unwrap();
+            merge(&mut composed, &genuine).unwrap();
+            let held = &composed.authenticated_inputs[&site];
+            assert!(held
+                .types
+                .same_authenticated_interfaces(&genuine.authenticated_inputs[&site].types));
+            assert_eq!(
+                held.execution.contexts().count(),
+                genuine.authenticated_inputs[&site]
+                    .execution
+                    .contexts()
+                    .count()
+            );
             source.parked[row].provenance = Arc::new(composed);
             assert!(matches!(
                 source.capture_result_publication(&publication, site, RealmId::ROOT),
                 Err(ResidentError::UnauthenticatedActivationInputWitness { site: refused })
                     if refused == site
             ), "composition cannot repair a participant's withdrawn proof (metadata_only={metadata_only}, reverse={reverse})");
+
+            let mut neutral = ProgramProvenance::default();
+            merge(&mut neutral, &genuine).unwrap();
+            merge(&mut neutral, &ProgramProvenance::default()).unwrap();
+            source.parked[row].provenance = Arc::new(neutral);
+            let captured = source
+                .capture_result_publication(&publication, site, RealmId::ROOT)
+                .unwrap();
+            assert_eq!(&expected, captured.type_witness());
+            drop(captured);
+            source.settle_dropped_custody();
         }
     }
     let mut missing = (*genuine).clone();

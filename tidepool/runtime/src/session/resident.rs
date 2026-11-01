@@ -711,6 +711,7 @@ impl AuthenticatedInputContext {
 enum OriginalExecutionContexts {
     Unique(Arc<OriginalExecutionContext>),
     Ambiguous(BTreeMap<[u8; 32], Vec<Arc<OriginalExecutionContext>>>),
+    Incomplete(BTreeMap<[u8; 32], Vec<Arc<OriginalExecutionContext>>>),
 }
 
 #[derive(Debug)]
@@ -862,7 +863,8 @@ impl OriginalExecutionContext {
 
 impl OriginalExecutionContexts {
     fn same_authenticated_execution(&self, other: &Self) -> bool {
-        self.contexts().count() == other.contexts().count()
+        self.is_complete() == other.is_complete()
+            && self.contexts().count() == other.contexts().count()
             && self.contexts().all(|context| {
                 other
                     .contexts()
@@ -875,7 +877,7 @@ impl OriginalExecutionContexts {
     fn contexts(&self) -> impl Iterator<Item = &Arc<OriginalExecutionContext>> {
         let (unique, ambiguous) = match self {
             Self::Unique(context) => (Some(context), None),
-            Self::Ambiguous(contexts) => (None, Some(contexts)),
+            Self::Ambiguous(contexts) | Self::Incomplete(contexts) => (None, Some(contexts)),
         };
         unique.into_iter().chain(
             ambiguous
@@ -884,7 +886,33 @@ impl OriginalExecutionContexts {
         )
     }
 
+    fn is_complete(&self) -> bool {
+        !matches!(self, Self::Incomplete(_))
+    }
+
+    fn mark_incomplete(&mut self) {
+        let contexts = match self {
+            Self::Unique(context) => {
+                BTreeMap::from([(context.evidence.identity(), vec![context.clone()])])
+            }
+            Self::Ambiguous(contexts) => std::mem::take(contexts),
+            Self::Incomplete(_) => return,
+        };
+        *self = Self::Incomplete(contexts);
+    }
+
+    fn require_complete(&self, site: u64) -> Result<(), ResidentError> {
+        if self.is_complete() {
+            Ok(())
+        } else {
+            Err(ResidentError::UnauthenticatedActivationInputWitness { site })
+        }
+    }
+
     fn merge(&mut self, other: &Self) {
+        if !other.is_complete() {
+            self.mark_incomplete();
+        }
         for context in other.contexts() {
             match self {
                 Self::Unique(previous) if previous.same_authenticated_execution(context) => {}
@@ -900,7 +928,7 @@ impl OriginalExecutionContexts {
                         .push(context.clone());
                     *self = Self::Ambiguous(contexts);
                 }
-                Self::Ambiguous(contexts) => {
+                Self::Ambiguous(contexts) | Self::Incomplete(contexts) => {
                     let bucket = contexts.entry(context.evidence.identity()).or_default();
                     if !bucket
                         .iter()
@@ -916,6 +944,9 @@ impl OriginalExecutionContexts {
     fn require_unique(&self, site: u64) -> Result<Arc<OriginalExecutionContext>, ResidentError> {
         match self {
             Self::Unique(context) => Ok(Arc::clone(context)),
+            Self::Incomplete(_) => {
+                Err(ResidentError::UnauthenticatedActivationInputWitness { site })
+            }
             Self::Ambiguous(contexts) => {
                 Err(ResidentError::AmbiguousActivationInputOriginalContext {
                     site,
@@ -1077,6 +1108,21 @@ impl ProgramProvenance {
                 });
             }
         }
+        // Each participating output must carry its own typed authentication.
+        // Missing sites are neutral; missing proof for a present site cannot be
+        // repaired by merging a different output's context. Retain known
+        // contexts so later compositions still check all conflicting evidence.
+        let incomplete_inputs: std::collections::BTreeSet<_> = [self as &Self, other]
+            .into_iter()
+            .flat_map(|provenance| {
+                provenance
+                    .sites
+                    .keys()
+                    .copied()
+                    .chain(provenance.native_sites.ids())
+                    .filter(|site| !provenance.authenticated_inputs.contains_key(site))
+            })
+            .collect();
         if matches!(mode, ProvenanceMerge::WithRuntimeSources) {
             // Missing metadata evidence becomes Unknown at this owner boundary,
             // after checking each operand's complete root rather than its leaves.
@@ -1099,6 +1145,11 @@ impl ProgramProvenance {
                 .entry(*site)
                 .and_modify(|previous| previous.execution.merge(&interfaces.execution))
                 .or_insert_with(|| interfaces.clone());
+        }
+        for site in incomplete_inputs {
+            if let Some(interfaces) = self.authenticated_inputs.get_mut(&site) {
+                interfaces.execution.mark_incomplete();
+            }
         }
         for source in &other.source_originals {
             if !self
@@ -6741,6 +6792,7 @@ where
             .authenticated_inputs
             .get(&site)
             .ok_or(ResidentError::UnauthenticatedActivationInputWitness { site })?;
+        interfaces.execution.require_complete(site)?;
         let metadata =
             entry
                 .provenance
