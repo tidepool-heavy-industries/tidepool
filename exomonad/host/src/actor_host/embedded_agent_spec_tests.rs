@@ -1079,6 +1079,7 @@ async fn full_source_reload_refuses_fresh_calls_through_retired_snapshot() {
                     call_id,
                 },
             );
+            let original_invocation = invocation.clone();
             let refusal = host.while_host_running(async {
                 let result = old_request.dispatch_boxed(exomonad_tool::ToolInvocation {
                     context: Some(invocation),
@@ -1087,6 +1088,11 @@ async fn full_source_reload_refuses_fresh_calls_through_retired_snapshot() {
                         serde_json::json!({"topic": "anything"}),
                     ),
                 }).await;
+                let retained = old_request.retained_operation(original_invocation).unwrap();
+                assert_eq!(retained.finalization(),
+                    exomonad_actor::HostedOperationFinalization::Settled(Ok(
+                        exomonad_actor::ProviderFinalizationKind::NotAdmitted,
+                    )), "source refusal has no native finalizer to await");
                 old_request.complete_boxed(completion).await.unwrap();
                 result
             }).await.unwrap().expect_err("retained facts cannot admit fresh work in a retired scope");

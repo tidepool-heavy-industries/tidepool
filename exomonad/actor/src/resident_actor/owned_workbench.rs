@@ -916,13 +916,14 @@ where
         invocation: crate::ActorWorkbenchInvocation,
         control: Option<Arc<crate::WorkbenchExecutionControl>>,
     ) -> WorkbenchDispatch<Self> {
-        let admitted = match self.preflight_workbench(kernel.identity(), invocation, control) {
-            Ok(WorkbenchPreflight::Admitted(admitted)) => admitted,
-            Ok(WorkbenchPreflight::Retained(reply)) => {
-                return terminal_task(reply.map(KernelStep::Continue));
-            }
-            Err(error) => return terminal_task(Err(error)),
-        };
+        let admitted =
+            match self.preflight_workbench(kernel.identity(), invocation, control.clone()) {
+                Ok(WorkbenchPreflight::Admitted(admitted)) => admitted,
+                Ok(WorkbenchPreflight::Retained(reply)) => {
+                    return terminal_task(reply.map(KernelStep::Continue));
+                }
+                Err(error) => return not_admitted_task(control.as_deref(), error),
+            };
         let WorkbenchAdmission {
             current_builtin,
             issued_snapshot,
@@ -948,20 +949,26 @@ where
             crate::status_tool::parse(arguments)
         });
         if inspection.is_none() && compilation_authority.is_none() {
-            return terminal_task(Err(KernelInvocationFailure::Rejected {
-                receipts: Vec::new(),
-                actor: context.actor,
-                detail: "authored execution has no compilation authority".into(),
-                diagnostic: None,
-            }));
+            return not_admitted_task(
+                control.as_deref(),
+                KernelInvocationFailure::Rejected {
+                    receipts: Vec::new(),
+                    actor: context.actor,
+                    detail: "authored execution has no compilation authority".into(),
+                    diagnostic: None,
+                },
+            );
         }
         let Some(workbench) = self.active_workbench() else {
-            return terminal_task(Err(KernelInvocationFailure::Rejected {
-                receipts: Vec::new(),
-                actor: context.actor,
-                detail: "actor application has no active Haskell workbench".into(),
-                diagnostic: None,
-            }));
+            return not_admitted_task(
+                control.as_deref(),
+                KernelInvocationFailure::Rejected {
+                    receipts: Vec::new(),
+                    actor: context.actor,
+                    detail: "actor application has no active Haskell workbench".into(),
+                    diagnostic: None,
+                },
+            );
         };
         let workbench = match &compilation_authority {
             Some(authority) => workbench.with_compilation_authority(authority.clone()),
@@ -1029,10 +1036,13 @@ where
             ) {
                 Ok(work) => work,
                 Err(error) => {
-                    return terminal_task(Err(Self::tool_invocation_failure(
-                        context.actor,
-                        ResidentActorWorkbenchError::SourceAdmission(error),
-                    )));
+                    return not_admitted_task(
+                        control.as_deref(),
+                        Self::tool_invocation_failure(
+                            context.actor,
+                            ResidentActorWorkbenchError::SourceAdmission(error),
+                        ),
+                    );
                 }
             }
         };
@@ -2885,6 +2895,19 @@ fn private_publication_failure(
             ..failure
         },
     }
+}
+
+// These refusals precede native journal enrollment. Their issued provider
+// control must acknowledge that no native finalizer or cleanup owner will run.
+fn not_admitted_task<B: 'static>(
+    control: Option<&crate::WorkbenchExecutionControl>,
+    error: KernelInvocationFailure,
+) -> WorkbenchDispatch<B> {
+    let reply = match control {
+        Some(control) => control.settle_not_admitted(Err(error)),
+        None => Err(error),
+    };
+    terminal_task(reply.map(KernelStep::Continue))
 }
 
 fn terminal_task<B: 'static>(
