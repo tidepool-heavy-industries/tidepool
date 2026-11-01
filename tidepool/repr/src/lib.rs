@@ -10,6 +10,7 @@ pub mod jsonl;
 pub mod native_code;
 pub mod serial;
 pub mod session_ids;
+pub mod shared_union;
 pub mod tree;
 pub mod type_graph;
 pub mod types;
