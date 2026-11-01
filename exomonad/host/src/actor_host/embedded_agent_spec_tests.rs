@@ -951,7 +951,7 @@ async fn probe(policy: &dyn exomonad_actor::ResidentToolEndpoint) -> String {
 }
 
 #[tokio::test]
-async fn issued_tool_snapshot_keeps_old_handler_after_spec_reload() {
+async fn full_source_reload_refuses_fresh_calls_through_retired_snapshot() {
     let before_install = tidepool_extract_cmd::extract_spawn_count();
     let files = tempfile::tempdir().unwrap();
     let settings = hosted_test_settings(&files, 1);
@@ -984,6 +984,15 @@ async fn issued_tool_snapshot_keeps_old_handler_after_spec_reload() {
                 .installation(host.context.actor.identity())
                 .await;
             let policy = installed.policy.clone();
+            let original_placement = host.context.forest
+                .root_recovery_placement(host.context.actor.identity())
+                .await.unwrap();
+            let read_generation = || tidepool_runtime::session::RunRecoveryStore::read_notebook_generation_at(
+                host.context.recovery_store.path(),
+                tidepool_runtime::session::RecoveryDomainId::Root,
+                original_placement.owner(),
+            ).unwrap().expect("the installed root has a durable selected generation").generation();
+            let original_generation = read_generation();
             let old_request = policy
                 .snapshot_for_request()
                 .expect("initial installed spec");
@@ -1058,14 +1067,39 @@ async fn issued_tool_snapshot_keeps_old_handler_after_spec_reload() {
                 "same-surface reload must submit compiler work before publishing its dispatcher"
             );
 
-            let old_result = host
-                .while_host_running(probe(old_request.as_ref()))
-                .await
-                .unwrap();
-            assert!(old_result.contains("old-handler"), "{old_result}");
-            assert!(old_result.contains("old slot"), "{old_result}");
-            assert!(!old_result.contains("new-handler"), "{old_result}");
-            assert!(!old_result.contains("new slot"), "{old_result}");
+            let successor = read_generation();
+            assert_ne!(successor, original_generation);
+            let call_id = uuid::Uuid::new_v4().to_string();
+            let (invocation, completion) = super::test_campaign::original_tool_call(
+                exomonad_tool::OriginalOperation {
+                    origin: exomonad_tool::ConversationOrigin::External {
+                        thread_id: "retired-snapshot".into(),
+                    },
+                    request_id: call_id.clone(),
+                    call_id,
+                },
+            );
+            let refusal = host.while_host_running(async {
+                let result = old_request.dispatch_boxed(exomonad_tool::ToolInvocation {
+                    context: Some(invocation),
+                    name: "probe".into(),
+                    arguments: exomonad_tool::ToolArguments::Structured(
+                        serde_json::json!({"topic": "anything"}),
+                    ),
+                }).await;
+                old_request.complete_boxed(completion).await.unwrap();
+                result
+            }).await.unwrap().expect_err("retained facts cannot admit fresh work in a retired scope");
+            let exomonad_actor::ResidentToolError::Invocation(
+                exomonad_actor::KernelInvocationFailure::Failed { actor, detail, receipts, .. }
+            ) = refusal else { panic!("expected source-admission failure: {refusal:?}"); };
+            assert_eq!(actor, host.context.actor.identity());
+            assert!(receipts.is_empty(), "refusal must precede handler and hook execution");
+            let expected = tidepool_runtime::session::SourceAdmissionError::Closed {
+                scope: original_placement.placement().lexical_scope,
+                phase: tidepool_runtime::session::SourceAdmissionPhase::Retired { successor },
+            };
+            assert_eq!(detail, expected.to_string());
             let new_result = host
                 .while_host_running(probe(new_request.as_ref()))
                 .await
@@ -1089,7 +1123,7 @@ async fn issued_tool_snapshot_keeps_old_handler_after_spec_reload() {
             assert_eq!(
         tidepool_extract_cmd::extract_spawn_count(),
         after_reload,
-        "first and repeated calls through both retained generations must issue no compiler requests"
+        "retired-snapshot refusal and first and repeated new-generation calls issue no compiler requests"
     );
         })
     })

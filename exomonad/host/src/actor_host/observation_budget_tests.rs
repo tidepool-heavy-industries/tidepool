@@ -428,18 +428,22 @@ async fn named_tool_semantics_survive_throwing_and_oversized_presenters_without_
             let expected_semantic = if name == "wide" { serde_json::json!(vec![expected.clone(); 10001]) } else { serde_json::json!(expected) };
             std::fs::write(host.context.config.workspace.join("sources.txt"), &expected).unwrap();
             let running = tokio::spawn(async move {
-                let response = policy.dispatch_json_boxed(invocation).await.unwrap();
+                let response = policy.dispatch_boxed(invocation).await.unwrap();
                 policy.complete_boxed(completion).await.unwrap();
                 response
             });
             let response = host.while_host_running(running).await.unwrap().unwrap();
+            let exomonad_actor::ResidentToolResponse::Workbench(receipt) = &response else {
+                panic!("named tool must retain its typed workbench receipt: {response:?}");
+            };
+            assert!(receipt.items[0].installed_bindings.is_empty(),
+                "command observation must not install a HOST binding: {receipt:?}");
+            let response = response.into_json().unwrap();
             assert_eq!(executions(), ordinal + 1, "the handler executes one real command: {response}");
             assert_eq!(response["status"], "committed", "{response}");
             assert_eq!(response["items"][0]["value"], expected_semantic);
             assert_eq!(response["items"][0]["presentation"]["status"], if matches!(name, "wide" | "pruned" | "budgeted" | "late") { "published" } else { "failed" });
             let presentation = response["items"][0]["output"].as_str().unwrap();
-            let bindings = response["items"][0]["installedBindings"].as_array().unwrap();
-            assert!(bindings.is_empty(), "command observation must not install a HOST binding: {response}");
             let authored = presentation;
             if name == "budgeted" {
                 assert!(presentation.len() <= 64 * 1024, "combined output exceeds the aggregate budget");
