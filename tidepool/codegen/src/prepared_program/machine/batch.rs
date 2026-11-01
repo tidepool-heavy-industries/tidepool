@@ -31,6 +31,18 @@ pub struct BatchProgram {
     pub imports: Vec<BatchImport>,
 }
 
+struct BatchClosureSummary {
+    imports: usize,
+    source_edges: usize,
+    site_slots: usize,
+    site_tokens: usize,
+    max_site_tokens: usize,
+    causal_members: usize,
+    max_causal_members: usize,
+    closure_elapsed: std::time::Duration,
+    installation_started: std::time::Instant,
+}
+
 impl BatchProgram {
     /// Validate a closed code-only recipe without allocating machine state.
     /// Captured live values must use the separate installation boundary.
@@ -504,6 +516,9 @@ impl PreparedMachine<'_> {
         batch: Vec<BatchProgram>,
         requests: Vec<BatchLeaseRequest>,
     ) -> Result<BatchInstallReceipt, ExecutionError> {
+        let observation =
+            tracing::enabled!(target: "tidepool_codegen::image_install", tracing::Level::DEBUG)
+                .then(std::time::Instant::now);
         if batch.is_empty() {
             return if requests.is_empty() {
                 Ok(BatchInstallReceipt {
@@ -711,10 +726,15 @@ impl PreparedMachine<'_> {
                 .ok_or(ExecutionError::UnknownPreparedHandle)?;
             candidates[index].sites.insert(slot, entry.sites.clone());
         }
+        let closure_started = observation.map(|_| std::time::Instant::now());
+        let mut closure_rounds = 0usize;
         let mut causal_members: Vec<BTreeSet<usize>> = (0..candidates.len())
             .map(|index| BTreeSet::from([index]))
             .collect();
         loop {
+            if observation.is_some() {
+                closure_rounds += 1;
+            }
             let previous_members = causal_members.clone();
             let previous = candidates
                 .iter()
@@ -749,6 +769,45 @@ impl PreparedMachine<'_> {
                 break;
             }
         }
+
+        // Count existing containers only; diagnostics neither copy token sets
+        // nor retain candidate or source owners after installation.
+        let closure_summary = closure_started.map(|started| {
+            let closure_elapsed = started.elapsed();
+            let mut imports = 0usize;
+            let mut source_edges = 0usize;
+            let mut site_slots = 0usize;
+            let mut site_tokens = 0usize;
+            let mut max_site_tokens = 0usize;
+            for candidate in &candidates {
+                imports += candidate.imports.len();
+                source_edges += candidate
+                    .image
+                    .import_slots
+                    .iter()
+                    .zip(&candidate.imports)
+                    .filter(|(slot, origin)| {
+                        slot.literal.is_none() && matches!(origin, BatchImport::Source { .. })
+                    })
+                    .count();
+                site_slots += candidate.sites.len();
+                for sites in candidate.sites.values() {
+                    site_tokens += sites.len();
+                    max_site_tokens = max_site_tokens.max(sites.len());
+                }
+            }
+            BatchClosureSummary {
+                imports,
+                source_edges,
+                site_slots,
+                site_tokens,
+                max_site_tokens,
+                causal_members: causal_members.iter().map(BTreeSet::len).sum(),
+                max_causal_members: causal_members.iter().map(BTreeSet::len).max().unwrap_or(0),
+                closure_elapsed,
+                installation_started: std::time::Instant::now(),
+            }
+        });
 
         let heap_reserve = candidates.iter().try_fold(0usize, |total, candidate| {
             total
@@ -879,6 +938,20 @@ impl PreparedMachine<'_> {
                 lease
             })
             .collect();
+        if let (Some(started), Some(summary)) = (observation, closure_summary) {
+            tracing::debug!(target: "tidepool_codegen::image_install",
+                candidates = ids.len(), imports = summary.imports,
+                source_edges = summary.source_edges, closure_rounds,
+                causal_members_sum = summary.causal_members,
+                causal_members_max = summary.max_causal_members,
+                site_import_slots = summary.site_slots,
+                site_tokens_sum = summary.site_tokens,
+                site_tokens_max = summary.max_site_tokens,
+                closure_ns = summary.closure_elapsed.as_nanos() as u64,
+                post_closure_install_ns = summary.installation_started.elapsed().as_nanos() as u64,
+                batch_total_ns = started.elapsed().as_nanos() as u64,
+                "native batch closure summary");
+        }
         Ok(BatchInstallReceipt {
             programs: ids,
             causal_members,
@@ -1572,6 +1645,26 @@ mod tests {
 
     #[test]
     fn batch_causal_members_exclude_unrelated_instances_and_close_cycles() {
+        #[derive(Clone)]
+        struct TraceBytes(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for TraceBytes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let trace = TraceBytes(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let writer = trace.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_env_filter("tidepool_codegen::image_install=debug")
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
         let a = group("a", 2, "b");
         let b = group("b", 7, "a");
         let c = group("c", 9, "c");
@@ -1619,6 +1712,43 @@ mod tests {
         assert_eq!(second.causal_members, expected);
         for (first, second) in first.programs.iter().zip(&second.programs) {
             assert_ne!(first, second);
+        }
+        drop(guard);
+        let output = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
+        let summaries = output
+            .lines()
+            .filter(|line| line.contains("native batch closure summary"))
+            .collect::<Vec<_>>();
+        assert_eq!(summaries.len(), 2, "one summary per actual batch");
+        for summary in summaries {
+            for field in [
+                "candidates=3",
+                "imports=3",
+                "source_edges=3",
+                "closure_rounds=2",
+                "causal_members_sum=5",
+                "causal_members_max=2",
+                "site_import_slots=3",
+                "site_tokens_sum=0",
+                "site_tokens_max=0",
+            ] {
+                assert!(
+                    summary.split_whitespace().any(|token| token == field),
+                    "missing exact {field}: {summary}"
+                );
+            }
+            let nanos = |field: &str| {
+                summary
+                    .split_whitespace()
+                    .filter_map(|token| token.split_once('='))
+                    .find_map(|(key, value)| (key == field).then_some(value))
+                    .unwrap_or_else(|| panic!("missing {field}: {summary}"))
+                    .parse::<u64>()
+                    .expect("numeric nanosecond duration")
+            };
+            assert!(
+                nanos("closure_ns") + nanos("post_closure_install_ns") <= nanos("batch_total_ns")
+            );
         }
     }
 
