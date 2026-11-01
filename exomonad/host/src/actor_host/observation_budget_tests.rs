@@ -382,22 +382,32 @@ async fn named_tool_semantics_survive_throwing_and_oversized_presenters_without_
     let files = tempfile::tempdir().unwrap();
     let settings = hosted_test_settings(&files, 1);
     let (provider, _requests) = hosted_script_provider();
-    let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
-        super::test_campaign::configure_command_path(config);
-        std::fs::write(config.workspace.join("command-executions"), "").unwrap();
-        let authored = config.workspace.join(".exomonad");
-        std::fs::create_dir_all(&authored).unwrap();
-        std::fs::write(
-            authored.join("AgentSpec.hs"),
-            include_str!("result_retention_agent_spec.hs"),
-        )
-        .unwrap();
-        crate::exomonad::write_fixture_project_config(&authored, "test-model", |project| {
-            project.haskell.source_roots = vec![".".into()];
-            project.haskell.modules = vec!["AgentSpec".into()];
-            project.haskell.spec = Some("AgentSpec.agentSpec".into());
-        });
-    })
+    let host = HostedTestRuntime::start_configured_with_command_resources(
+        &settings,
+        &provider,
+        exomonad_node::command_resources::CommandResourcePolicy {
+            general_bytes: 512 * 1024 * 1024,
+            protected_bytes: 0,
+            swap_max_bytes: 0,
+            ..Default::default()
+        },
+        |config| {
+            super::test_campaign::configure_command_path(config);
+            std::fs::write(config.workspace.join("command-executions"), "").unwrap();
+            let authored = config.workspace.join(".exomonad");
+            std::fs::create_dir_all(&authored).unwrap();
+            std::fs::write(
+                authored.join("AgentSpec.hs"),
+                include_str!("result_retention_agent_spec.hs"),
+            )
+            .unwrap();
+            crate::exomonad::write_fixture_project_config(&authored, "test-model", |project| {
+                project.haskell.source_roots = vec![".".into()];
+                project.haskell.modules = vec!["AgentSpec".into()];
+                project.haskell.spec = Some("AgentSpec.agentSpec".into());
+            });
+        },
+    )
     .await
     .unwrap();
     host.run_scenario(|host| Box::pin(async move {
@@ -423,7 +433,7 @@ async fn named_tool_semantics_survive_throwing_and_oversized_presenters_without_
                 response
             });
             let response = host.while_host_running(running).await.unwrap().unwrap();
-            assert_eq!(executions(), ordinal + 1, "the handler executes one real command");
+            assert_eq!(executions(), ordinal + 1, "the handler executes one real command: {response}");
             assert_eq!(response["status"], "committed", "{response}");
             assert_eq!(response["items"][0]["value"], expected_semantic);
             assert_eq!(response["items"][0]["presentation"]["status"], if matches!(name, "wide" | "pruned" | "budgeted" | "late") { "published" } else { "failed" });

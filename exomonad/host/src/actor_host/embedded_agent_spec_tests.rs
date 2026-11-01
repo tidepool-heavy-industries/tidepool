@@ -1032,7 +1032,23 @@ async fn issued_tool_snapshot_keeps_old_handler_after_spec_reload() {
                 ))
                 .await
                 .unwrap();
-            assert_eq!(receipt["status"], "committed", "{receipt}");
+            // Publication retires the original generation before the trailing
+            // notebook unit can inspect its now-discarded outcome binding.
+            assert_eq!(receipt["status"], "rejected", "{receipt}");
+            assert_eq!(receipt["publication"]["status"], "rejected", "{receipt}");
+            assert_eq!(receipt["items"].as_array().unwrap().len(), 2);
+            assert_eq!(receipt["items"][0]["status"], "committed", "{receipt}");
+            let operations = receipt["items"][0]["operations"].as_array().unwrap();
+            assert_eq!(operations.len(), 1, "{receipt}");
+            assert_eq!(operations[0]["effect"], "reloadSource", "{receipt}");
+            assert_eq!(operations[0]["disposition"], "committed", "{receipt}");
+            assert_eq!(
+                receipt["items"][0]["afterTool"]["annotation"],
+                serde_json::json!({"kind": "skipped", "reason": "generationSuperseded"}),
+                "{receipt}"
+            );
+            assert_eq!(receipt["items"][1]["status"], "notRun", "{receipt}");
+            assert_eq!(receipt["nextIndex"], 1, "{receipt}");
             let new_request = policy
                 .snapshot_for_request()
                 .expect("reloaded installed spec");

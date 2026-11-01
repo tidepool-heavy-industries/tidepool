@@ -35,7 +35,7 @@ answer _ = do
   say "explicit handler output"
   job <- Cmd.run (Cmd.argv ["sh", "-c", "printf x >> command-executions; cat sources.txt"])
   _ <- Cmd.observe (Cmd.Observation Cmd.UntilFinished 8192) (Cmd.completedJob job)
-  pure (either (const "") id (Cmd.stdout job))
+  pure (either (error . show) id (Cmd.stdout job))
 
 agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Member Cmd.Commands effects, Member Watches effects, Member Console effects)
   => AgentSpec (RetentionTools effects) effects
