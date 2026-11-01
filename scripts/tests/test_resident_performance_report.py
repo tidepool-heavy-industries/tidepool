@@ -1006,7 +1006,7 @@ class ResidentPerformanceReport(unittest.TestCase):
         _, events, manifest = self.fixture()
         manifest["runners"]["actor_workload"] = dict(manifest["runners"]["warm_cell"])
         rows = []
-        gauges = ("native_functions", "native_code_bytes", "live_old_bytes", "major_collections", "programs", "block_words", "persistent_roots", "handles", "code_exports", "parked", "static_regions", "descriptor_rows", "callable_rows", "enter_rows")
+        gauges = ("native_functions", "native_code_bytes", "current_old_bytes", "last_major_live_old_bytes", "major_collections", "programs", "block_words", "persistent_roots", "handles", "parked", "static_regions", "descriptor_rows", "callable_rows", "enter_rows")
         for actor in range(8):
             for sequence in range(10):
                 correlation = f"actor-{actor}-{sequence}"
@@ -1016,7 +1016,7 @@ class ResidentPerformanceReport(unittest.TestCase):
                 events.append({"fields":{"message":"compiler request started","daemon_epoch":"0",**invocation}})
                 events.append({"fields":{"message":"compiler request finished","daemon_epoch":"0",**invocation,"worker_pid":300,"daemon_pid":200,"transport":"daemon","exit_code":0}})
                 source = f"({sequence} + 42 :: Int)"
-                rows.append({"schema":1,"composition":"engine-store-eight-actor","runner_id":"actor_workload","actor_index":actor,"sequence":sequence,"operation_id":{"origin":{"kind":"embedded","run":"run","actor":f"/root/a{actor}_i1","incarnation":"1"},"request":f"request-{actor}-{sequence}","call":f"reused-call-{sequence}"},"source":source,"source_digest":hashlib.sha256(source.encode()).hexdigest(),"elapsed_ns":100,"completed":True,"displayed":True,"typed_reply_confirmed":True,"owner_cleanup_confirmed":True,"daemon_epoch":"0","compiler_requests":[invocation],"machine_owner":{"actor":{"id":actor+1,"incarnation":1},"session":"shared-session"},"machine":{field:1 for field in gauges},"counter_scope":"exact-session-gauges-at-display-wave"})
+                rows.append({"schema":2,"composition":"engine-store-eight-actor","runner_id":"actor_workload","actor_index":actor,"sequence":sequence,"operation_id":{"origin":{"kind":"embedded","run":"run","actor":f"/root/a{actor}_i1","incarnation":"1"},"request":f"request-{actor}-{sequence}","call":f"reused-call-{sequence}"},"source":source,"source_digest":hashlib.sha256(source.encode()).hexdigest(),"elapsed_ns":100,"completed":True,"displayed":True,"typed_reply_confirmed":True,"owner_cleanup_confirmed":True,"daemon_epoch":"0","compiler_requests":[invocation],"machine_owner":{"actor":{"id":actor+1,"incarnation":1},"session":"shared-session"},"machine":{field:1 for field in gauges},"counter_scope":"exact-session-gauges-at-display-wave"})
         return rows, events, manifest
 
     def test_eight_real_actor_matrix_is_separate_and_exact(self):
@@ -1025,6 +1025,24 @@ class ResidentPerformanceReport(unittest.TestCase):
         self.assertEqual(REPORT.analyze_actors(rows, events, manifest)["status"], "measured")
         self.assertEqual(REPORT.analyze_actors(rows[:-1], events, manifest)["status"], "invalid")
         rows[-1]["operation_id"]["origin"] = rows[0]["operation_id"]["origin"]
+        self.assertEqual(REPORT.analyze_actors(rows, events, manifest)["status"], "invalid")
+
+    def test_heap_gauges_distinguish_no_collection_from_zero_live_bytes(self):
+        rows, events, manifest = self.actor_fixture()
+        machine = rows[0]["machine"]
+        machine["major_collections"] = 0
+        machine["last_major_live_old_bytes"] = None
+        self.assertEqual(REPORT.analyze_actors(rows, events, manifest)["status"], "measured")
+        machine["last_major_live_old_bytes"] = 0
+        self.assertEqual(REPORT.analyze_actors(rows, events, manifest)["status"], "invalid")
+        machine["major_collections"] = 1
+        self.assertEqual(REPORT.analyze_actors(rows, events, manifest)["status"], "measured")
+        machine["last_major_live_old_bytes"] = None
+        self.assertEqual(REPORT.analyze_actors(rows, events, manifest)["status"], "invalid")
+
+    def test_legacy_heap_measurement_schema_requires_its_original_parser(self):
+        rows, events, manifest = self.actor_fixture()
+        rows[0]["schema"] = 1
         self.assertEqual(REPORT.analyze_actors(rows, events, manifest)["status"], "invalid")
 
     def test_eight_actor_attribution_refuses_shared_request_and_unavailable_gauges(self):

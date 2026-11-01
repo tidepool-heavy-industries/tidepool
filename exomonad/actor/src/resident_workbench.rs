@@ -5551,7 +5551,9 @@ impl<H, O> ActorMachineRegistry<H, O> {
 pub struct ResidentMachineMeasurement {
     pub native_functions: Option<u64>,
     pub native_code_bytes: Option<u64>,
-    pub live_old_bytes: Option<usize>,
+    pub current_old_bytes: Option<usize>,
+    /// Absent until the first successful major collection, even after bootstrap.
+    pub last_major_live_old_bytes: Option<usize>,
     pub major_collections: Option<u64>,
     pub programs: Option<usize>,
     pub block_words: Option<usize>,
@@ -5576,7 +5578,10 @@ impl ResidentMachineMeasurement {
         Self {
             native_functions: codegen.map(|(functions, _)| functions),
             native_code_bytes: codegen.map(|(_, bytes)| bytes),
-            live_old_bytes: heap.map(|stats| stats.live_bytes),
+            current_old_bytes: session.current_old_bytes(),
+            last_major_live_old_bytes: heap
+                .filter(|stats| stats.gc_count > 0)
+                .map(|stats| stats.live_bytes),
             major_collections: heap.map(|stats| stats.gc_count),
             programs: residency.map(|counts| counts.programs),
             block_words: residency.map(|counts| counts.block_words),

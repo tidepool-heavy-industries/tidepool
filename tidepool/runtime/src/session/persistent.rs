@@ -1527,6 +1527,12 @@ impl PersistentSession {
         self.machine.as_ref().map(PreparedEngine::old_bytes)
     }
 
+    /// Current old-space allocation; `None` before bootstrap.
+    #[must_use]
+    pub fn current_old_bytes(&self) -> Option<usize> {
+        self.machine.as_ref().map(PreparedEngine::current_old_bytes)
+    }
+
     /// Read-only heap/GC snapshot; `None` before bootstrap.
     #[must_use]
     pub fn heap_stats(&self) -> Option<tidepool_codegen::machine::HeapStats> {

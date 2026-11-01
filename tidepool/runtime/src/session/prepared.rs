@@ -2584,6 +2584,15 @@ fn site_field(field: &HaskellValue, table: &DataConTable) -> Option<u64> {
 // PreparedEngine — the prepared half of a resident session's engine
 // ---------------------------------------------------------------------------
 
+/// The result of observing a between-turn collection opportunity.
+/// A skipped collection does not establish quiescence or reset its policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MajorCollectionOutcome {
+    NotDue,
+    NotQuiescent,
+    Collected,
+}
+
 /// The prepared-STG half of a resident session's engine: one machine shared
 /// by every program the session's turns install, plus what the session keeps
 /// about each program once the machine owns its code. Bindings, generations,
@@ -3533,7 +3542,7 @@ impl PreparedEngine {
                 "unpublished program retains its install pin"
             );
         }
-        self.quiesce_and_collect_now()
+        self.quiesce_and_collect_now().map(|_| ())
     }
 
     /// Run `program`'s settled scaffold under `realm` and read its one
@@ -4893,18 +4902,18 @@ impl PreparedEngine {
     }
 
     /// The between-turn quiescent point, gated by [`Self::major_collection_due`]:
-    /// when the policy is not due, this returns `Ok(())` without proving
+    /// when the policy is not due, this returns `NotDue` without proving
     /// quiescence or touching the machine at all -- most turns pay nothing
     /// here. When it is due, this proves the machine is quiescent and, if
     /// so, runs a major collection exactly as [`Self::quiesce_and_collect_now`]
     /// does. A `quiesce` refusal ([`ExecutionError::NotQuiescent`]: the
     /// machine is mid-call, holds temporary roots, or an observation borrows
-    /// old space) is not reported: the caller is simply not at a quiescent
+    /// old space) returns `NotQuiescent`: the caller is not at a quiescent
     /// point yet, the policy's counters are left exactly as they are, and
     /// the next eligible turn retries.
-    pub fn quiesce_and_collect(&mut self) -> Result<(), PreparedRuntimeError> {
+    pub fn quiesce_and_collect(&mut self) -> Result<MajorCollectionOutcome, PreparedRuntimeError> {
         if !self.major_collection_due() {
-            return Ok(());
+            return Ok(MajorCollectionOutcome::NotDue);
         }
         self.quiesce_and_collect_now()
     }
@@ -4915,7 +4924,7 @@ impl PreparedEngine {
     /// drain its retirement receipt -- removing each retired program's
     /// [`ProgramFacts`] and re-homing or dropping the site witnesses it
     /// canonically owned ([`Self::retire_site_witnesses`]). A `quiesce`
-    /// refusal ([`ExecutionError::NotQuiescent`]) is not reported and resets
+    /// refusal ([`ExecutionError::NotQuiescent`]) returns `NotQuiescent` and resets
     /// nothing (see [`Self::quiesce_and_collect`]'s doc); every other
     /// failure of the gate or the collection is returned. On a successful
     /// collection, [`Self::installs_since_major`] resets to `0` and
@@ -4924,15 +4933,17 @@ impl PreparedEngine {
     /// leases nothing per program, so there are no leases to release here
     /// (see the S4/G2 test module doc below). Used directly by tests and by
     /// any explicit session-level "collect now" entry point.
-    pub fn quiesce_and_collect_now(&mut self) -> Result<(), PreparedRuntimeError> {
+    pub fn quiesce_and_collect_now(
+        &mut self,
+    ) -> Result<MajorCollectionOutcome, PreparedRuntimeError> {
         let token = match self.machine.quiesce() {
             Ok(token) => token,
-            Err(ExecutionError::NotQuiescent) => return Ok(()),
+            Err(ExecutionError::NotQuiescent) => return Ok(MajorCollectionOutcome::NotQuiescent),
             Err(error) => return Err(PreparedRuntimeError::Run(error)),
         };
         let receipt = match self.machine.collect_major(token) {
             Ok(receipt) => receipt,
-            Err(ExecutionError::NotQuiescent) => return Ok(()),
+            Err(ExecutionError::NotQuiescent) => return Ok(MajorCollectionOutcome::NotQuiescent),
             Err(error) => return Err(PreparedRuntimeError::Run(error)),
         };
         self.old_bytes = receipt.old_bytes;
@@ -4945,7 +4956,14 @@ impl PreparedEngine {
         self.installs_since_major = 0;
         self.old_bytes_at_last_major = self.machine.old_bytes_live();
         self.major_collections += 1;
-        Ok(())
+        Ok(MajorCollectionOutcome::Collected)
+    }
+
+    /// Current old-space allocation, including objects not yet reclaimed by a
+    /// major collection. This does not establish that every byte is reachable.
+    #[must_use]
+    pub fn current_old_bytes(&self) -> usize {
+        self.machine.old_bytes_live()
     }
 
     /// Read-only heap/GC snapshot. Field mapping onto the prepared machine's
@@ -6298,6 +6316,49 @@ pub(super) mod tests {
     /// then an updated indirection to an evaluated constructor.
     fn producer_program() -> PreparedProgram {
         testing::prepare(producer_wire()).expect("producer fixture")
+    }
+
+    #[test]
+    fn current_heap_observation_distinguishes_uncollected_growth_and_collection() {
+        let (mut engine, program) = PreparedEngine::bootstrap(producer_program()).unwrap();
+        assert_eq!(engine.current_old_bytes(), 0);
+        assert_eq!(engine.heap_stats().gc_count, 0);
+        assert_eq!(
+            engine.quiesce_and_collect().unwrap(),
+            MajorCollectionOutcome::NotDue
+        );
+        let handle = engine
+            .machine
+            .managed_builder(|mut builder| {
+                let root = builder.constructor(
+                    DataConId(980),
+                    [ManagedField::Scalar(99_u128.to_le_bytes())],
+                )?;
+                builder.finish(RealmId::ROOT, root)
+            })
+            .unwrap();
+        assert!(engine.current_old_bytes() > 0);
+        assert_eq!(
+            engine.old_bytes(),
+            0,
+            "no collection has measured reachability yet"
+        );
+        assert_eq!(engine.heap_stats().gc_count, 0);
+        assert_eq!(
+            engine.quiesce_and_collect_now().unwrap(),
+            MajorCollectionOutcome::Collected
+        );
+        assert_eq!(engine.current_old_bytes(), engine.old_bytes());
+        assert_eq!(engine.heap_stats().gc_count, 1);
+        assert!(engine.release(handle));
+        assert!(engine.unpin(program));
+        assert_eq!(
+            engine.quiesce_and_collect_now().unwrap(),
+            MajorCollectionOutcome::Collected
+        );
+        assert_eq!(engine.current_old_bytes(), 0);
+        assert_eq!(engine.old_bytes(), 0);
+        assert_eq!(engine.heap_stats().gc_count, 2);
     }
 
     fn producer_wire() -> tidepool_repr::execution_schema::WireProgram {

@@ -4,6 +4,15 @@ This crate owns the high-level Haskell compile/run facade, resident sessions,
 session checkout, turn supervision, and classification of runtime/session
 failures.
 
+Native diagnostics separate resolution, provenance, installation, execution,
+capture and collection under the existing invocation timing owner. Nested
+sequences are inclusive, not additive. Current old-space allocation includes
+uncollected objects; last-major live bytes establish reachability only at that
+collection and are unavailable before the first collection. `NotDue` and
+`NotQuiescent` preserve collection policy state and are not successful collections.
+The eight-actor measurement format uses schema 2 for these distinct heap gauges;
+historical schema 1 reports require their original producer/parser revision.
+
 Toolchain discovery, validation, fingerprinting, diagnostics, timing, and the
 native module-candidate reuse belong to `tidepool-toolchain`. The corresponding
 modules re-exported here are compatibility surfaces, not policy boundaries.

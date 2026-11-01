@@ -6258,6 +6258,34 @@ where
         self.state.old_bytes()
     }
 
+    /// Current old-space allocation, not the last collection's live-byte count.
+    #[must_use]
+    pub fn current_old_bytes(&self) -> Option<usize> {
+        self.state.current_old_bytes()
+    }
+
+    /// Bounded entry observations survive a process loss inside the next phase.
+    /// These are heap/code gauges, not process RSS or a traversal of native facts.
+    fn observe_native_phase(&self, phase: &'static str) {
+        if !tracing::enabled!(target: "exomonad_harness::timing", tracing::Level::DEBUG) {
+            return;
+        }
+        let heap = self.state.heap_stats();
+        let residency = self.state.residency();
+        let codegen = self.state.codegen_totals();
+        tracing::debug!(target: "exomonad_harness::timing",
+            timing_kind = "native_phase_snapshot", schema = 1_u64, phase,
+            pid = std::process::id(),
+            current_old_bytes = self.state.current_old_bytes(),
+            last_major_live_old_bytes = heap.filter(|stats| stats.gc_count > 0).map(|stats| stats.live_bytes),
+            major_collections = heap.map(|stats| stats.gc_count),
+            native_code_bytes = codegen.map(|(_, bytes)| bytes),
+            programs = residency.map(|counts| counts.programs),
+            block_words = residency.map(|counts| counts.block_words),
+            persistent_roots = residency.map(|counts| counts.persistent_roots),
+            "native phase snapshot");
+    }
+
     /// Mint a [`ValueHandle`] over the declared live payload of the frame
     /// parked on `hole` (the payload never bridges to a
     /// data `HaskellValue`; the `Send` handle is how it is passed around and
@@ -9170,13 +9198,18 @@ where
         argument: Option<PreparedHandle>,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
+        self.observe_native_phase("before_resolve");
+        let mut measurement =
+            timing::InvocationTiming::start_diagnostic_summary("runtime.native_turn", "resolve");
         self.state.validate_new_binding_ids(binding_ids_of(&mode))?;
         let admission = self.admit_turn_code_in(
             self.run_context.lexical_scope,
             code,
             TurnInstallationAdmission::Compilation,
         )?;
+        measurement.advance("provenance");
         let provenance = self.provenance_for(&admission)?;
+        measurement.advance("checked_start");
         let checked = checked_turn_plan(
             admission.code.certification.as_ref(),
             admission.code.prepared(),
@@ -9187,14 +9220,17 @@ where
         let checked = checked
             .map(|checked| checked.start(&self.state, lexical_scope))
             .transpose()?;
-        self.run_prepared_for_purpose(
+        measurement.advance("install_execute_complete");
+        let result = self.run_prepared_for_purpose(
             admission,
             mode,
             argument,
             PreparedExecutionPurpose::Authored(checked),
             provenance,
             settlement,
-        )
+        );
+        measurement.finish(result.is_ok());
+        result
     }
 
     fn run_prepared_for_purpose(
@@ -9206,6 +9242,10 @@ where
         provenance: PreparedProgramProvenance,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
+        let mut measurement = timing::InvocationTiming::start_diagnostic_summary(
+            "runtime.native_execution",
+            "admit_purpose",
+        );
         let (checked, lexical_scope, _execution_scope_lease, retained_images) = match purpose {
             PreparedExecutionPurpose::Authored(checked) => {
                 if admission.scope != self.run_context.lexical_scope {
@@ -9229,6 +9269,8 @@ where
         // Preview source instances belong to its detached authority, so dropping
         // that lease releases them without changing the public source plane.
         let install_prepared_started = std::time::Instant::now();
+        measurement.advance("install");
+        self.observe_native_phase("before_install");
         let InstalledAdmittedTurn {
             program,
             source_keys,
@@ -9258,6 +9300,8 @@ where
             live_payload: self.state.live_payload_policy(),
         };
         let run_exec_started = std::time::Instant::now();
+        measurement.advance("execute");
+        self.observe_native_phase("before_execute");
         let ran = self.on_eval_thread(move |engine, table, handlers, captured| {
             Ok(settle_prepared(
                 engine, program, realm, argument, plan, park, table, handlers, captured,
@@ -9270,6 +9314,7 @@ where
             run_exec_started.elapsed(),
             0,
         );
+        measurement.advance("settle_run");
         // The install-to-first-run gap this turn's `install_prepared` pinned
         // against is closed here, whatever `ran` turned out to be: a
         // completed or parked outcome is protected from here on by the
@@ -9289,6 +9334,7 @@ where
                 return Err(error);
             }
         };
+        measurement.advance("complete");
         let completed = self.complete_prepared(
             run,
             mode,
@@ -9307,6 +9353,7 @@ where
                 ticket.handoff();
             }
         }
+        measurement.finish(completed.is_ok());
         completed
     }
 
@@ -9648,6 +9695,11 @@ where
         checked: HoleCheckedAuthority,
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<ResidentOutcome, ResidentError> {
+        self.observe_native_phase("before_capture_or_park");
+        let mut measurement = timing::InvocationTiming::start_diagnostic_summary(
+            "runtime.native_completion",
+            "capture_or_park",
+        );
         let seed = hole_seed_of(&mode, lexical_scope, checked.clone());
         if let HoleCheckedAuthority::BorrowedChild(child) = &checked {
             #[cfg(test)]
@@ -9810,13 +9862,25 @@ where
         // quiesce over, and the next successful turn drains instead. A
         // collection failure (anything but "not quiescent yet") is this
         // turn's failure.
+        measurement.advance("collection");
+        self.observe_native_phase("before_collection");
         if let Some(engine) = self.state.prepared_mut() {
             if engine.disposition() == tidepool_codegen::machine::MachineDisposition::Reusable {
-                if let Err(error) = engine.quiesce_and_collect() {
+                let result = engine.quiesce_and_collect();
+                tracing::debug!(target: "exomonad_harness::timing",
+                    timing_kind = "native_collection", outcome = ?result.as_ref().ok(),
+                    failed = result.is_err(), current_old_bytes = engine.current_old_bytes(),
+                    last_major_live_old_bytes = (engine.heap_stats().gc_count > 0).then(|| engine.old_bytes()),
+                    major_collections = engine.heap_stats().gc_count,
+                    "native collection observation");
+                if let Err(error) = result {
+                    measurement.finish(false);
                     return Err(ResidentError::turn_finalization(outcome, error.into()));
                 }
             }
         }
+        self.observe_native_phase("after_collection");
+        measurement.advance("capture_settlement");
         if matches!(
             &outcome,
             ResidentOutcome::Completed { .. } | ResidentOutcome::BindingsCommitted { .. }
@@ -9831,6 +9895,7 @@ where
                 };
                 if let super::admission::CheckedCaptureSettlement::Discarded(bindings) = settled {
                     self.settle_dropped_custody();
+                    measurement.finish(true);
                     return Ok(match outcome {
                         ResidentOutcome::Completed { output, result } => {
                             ResidentOutcome::SupersededReturn {
@@ -9851,6 +9916,7 @@ where
                 }
             }
         }
+        measurement.finish(true);
         Ok(outcome)
     }
 

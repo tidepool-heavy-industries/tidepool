@@ -520,9 +520,9 @@ def analyze_actors(rows, events, manifest):
                 target = request_starts if row.get("message") == "compiler request started" else request_terminals
                 target.setdefault(identity, []).append(row)
     cells, operations, correlations, actors, workers = set(), set(), set(), {}, {}
-    gauge_fields = ("native_functions", "native_code_bytes", "live_old_bytes", "major_collections", "programs", "block_words", "persistent_roots", "handles", "code_exports", "parked", "static_regions", "descriptor_rows", "callable_rows", "enter_rows")
+    gauge_fields = ("native_functions", "native_code_bytes", "current_old_bytes", "major_collections", "programs", "block_words", "persistent_roots", "handles", "parked", "static_regions", "descriptor_rows", "callable_rows", "enter_rows")
     for row in rows:
-        if row.get("schema") != 1 or row.get("composition") != "engine-store-eight-actor" or row.get("runner_id") != "actor_workload":
+        if row.get("schema") != 2 or row.get("composition") != "engine-store-eight-actor" or row.get("runner_id") != "actor_workload":
             problems.append("unsupported eight-actor sample or runner")
         actor, sequence = row.get("actor_index"), row.get("sequence")
         if type(actor) is not int or type(sequence) is not int or actor not in range(8) or sequence not in range(10):
@@ -550,6 +550,14 @@ def analyze_actors(rows, events, manifest):
             problems.append(f"actor cell {key} lacks exact machine counter ownership")
         if not isinstance(machine, dict) or any(type(machine.get(field)) is not int or machine[field] < 0 for field in gauge_fields):
             problems.append(f"actor cell {key} has unavailable native gauges")
+        if isinstance(machine, dict):
+            collected_bytes = machine.get("last_major_live_old_bytes")
+            if (machine.get("major_collections") == 0 and collected_bytes is not None) or (
+                type(machine.get("major_collections")) is int
+                and machine["major_collections"] > 0
+                and (type(collected_bytes) is not int or collected_bytes < 0)
+            ):
+                problems.append(f"actor cell {key} has inconsistent last-collection evidence")
         epoch = row.get("daemon_epoch")
         startup = ready.get(epoch)
         if not startup or startup.get("producer") != manifest.get("compiler_producer"):
