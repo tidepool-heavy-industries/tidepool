@@ -69,6 +69,8 @@ pub struct CleanupEvidence {
     pub compiler_retired: bool,
     pub tmux_removed: bool,
     pub compiler_owner: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_slice_retired: Option<exomonad_node::systemd_slice::SystemdSlice>,
 }
 impl CleanupEvidence {
     pub(super) fn complete(compiler_owner: &Path) -> Self {
@@ -78,7 +80,15 @@ impl CleanupEvidence {
             compiler_retired: true,
             tmux_removed: true,
             compiler_owner: compiler_owner.into(),
+            run_slice_retired: None,
         }
+    }
+    pub(super) fn with_run_slice(
+        mut self,
+        slice: Option<exomonad_node::systemd_slice::SystemdSlice>,
+    ) -> Self {
+        self.run_slice_retired = slice;
+        self
     }
 }
 

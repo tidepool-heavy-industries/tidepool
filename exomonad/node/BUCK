@@ -46,6 +46,7 @@ rust_filegroup(
         "src/process_scope_tests.rs": "exomonad/node/src/process_scope_tests.rs",
         "src/process_supervisor.rs": "exomonad/node/src/process_supervisor.rs",
         "src/systemd_slice.rs": "exomonad/node/src/systemd_slice.rs",
+        "src/systemd_slice/run_resources.rs": "exomonad/node/src/systemd_slice/run_resources.rs",
         "src/tmux.rs": "exomonad/node/src/tmux.rs",
         "src/view_command.rs": "exomonad/node/src/view_command.rs",
         "tests/fixtures/overlay_worker.sh": "exomonad/node/tests/fixtures/overlay_worker.sh",
@@ -111,6 +112,7 @@ rust_filegroup(
         "src/process_scope_tests.rs": "exomonad/node/src/process_scope_tests.rs",
         "src/process_supervisor.rs": "exomonad/node/src/process_supervisor.rs",
         "src/systemd_slice.rs": "exomonad/node/src/systemd_slice.rs",
+        "src/systemd_slice/run_resources.rs": "exomonad/node/src/systemd_slice/run_resources.rs",
         "src/tmux.rs": "exomonad/node/src/tmux.rs",
         "src/view_command.rs": "exomonad/node/src/view_command.rs",
         "tests/fixtures/overlay_worker.sh": "exomonad/node/tests/fixtures/overlay_worker.sh",
@@ -297,7 +299,7 @@ test_execution_contract(
 
 test_execution_contract(
     name = "exomonad_node_unit_tests_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//exomonad/node:exomonad_node_unit_tests_binary\", \"families\": {\"measurements\": {\"compiler\": \"none\", \"disposition\": \"manual_measurement\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"host_command::tests::measurements\", \"command_resources::tests::measurements\"]}, \"resource_env\": [\"EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [\"host_command::tests::measurements\", \"command_resources::tests::measurements\"], \"modules\": [\"copy_admission\", \"host_command\", \"inbox\", \"mount_namespace\", \"network\", \"process_boundary\", \"process_supervisor\", \"systemd_slice\", \"tmux\", \"command_resources\"]}, \"resource_env\": [\"EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//exomonad/node:exomonad_node_unit_tests_binary\", \"families\": {\"measurements\": {\"compiler\": \"none\", \"disposition\": \"manual_measurement\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"host_command::tests::measurements\", \"command_resources::tests::measurements\"]}, \"resource_env\": [\"EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [\"host_command::tests::measurements\", \"command_resources::tests::measurements\", \"systemd_slice::run_resources::tests::process_helpers\"], \"modules\": [\"copy_admission\", \"host_command\", \"inbox\", \"mount_namespace\", \"network\", \"process_boundary\", \"process_supervisor\", \"systemd_slice\", \"tmux\", \"command_resources\"]}, \"resource_env\": [\"EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}, \"process_helpers\": {\"compiler\": \"none\", \"disposition\": \"support_process\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"exact\": [], \"exclude_exact\": [], \"exclude_modules\": [], \"modules\": [\"systemd_slice::run_resources::tests::process_helpers\"]}, \"resource_env\": [\"EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
     visibility = ["PUBLIC"],
 )
 
@@ -306,6 +308,23 @@ tidepool_rust_test_cases(
     binary = ":exomonad_node_unit_tests_binary",
     execution_contract = ":exomonad_node_unit_tests_binary_execution_contract",
     execution_family = "ordinary",
+    resources = [
+        ":inbox_directory_fault_shared",
+    ],
+    resource_env = {
+        "EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY": "$(location :inbox_directory_fault_shared)",
+    },
+    jobs = 1,
+    timeout = 600,
+    test_rule_timeout_ms = 14400000,
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_test_cases(
+    name = "exomonad_node_process_helpers_tests",
+    binary = ":exomonad_node_unit_tests_binary",
+    execution_contract = ":exomonad_node_unit_tests_binary_execution_contract",
+    execution_family = "process_helpers",
     resources = [
         ":inbox_directory_fault_shared",
     ],
@@ -417,6 +436,7 @@ filegroup(
         "exomonad/node/src/process_scope_tests.rs": "src/process_scope_tests.rs",
         "exomonad/node/src/process_supervisor.rs": "src/process_supervisor.rs",
         "exomonad/node/src/systemd_slice.rs": "src/systemd_slice.rs",
+        "exomonad/node/src/systemd_slice/run_resources.rs": "src/systemd_slice/run_resources.rs",
         "exomonad/node/src/tmux.rs": "src/tmux.rs",
         "exomonad/node/src/view_command.rs": "src/view_command.rs",
         "exomonad/node/tests/command_resources.rs": "tests/command_resources.rs",

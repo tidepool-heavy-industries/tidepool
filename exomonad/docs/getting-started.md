@@ -439,6 +439,39 @@ selection, including with `--fresh`. Use the current socket to create a workbenc
 or submit ordinary input to the exact resumed model actor; see
 [operator attachment](operator-http.md).
 
+A fresh diagnostic run can select the bounded fail-stop profile explicitly:
+
+```toml
+[launch]
+run_resource_profile = "diagnostic"
+```
+
+This profile admits one run slice before starting its compiler. The host and
+owned compiler share a 24 GiB aggregate cgroup limit, with `MemoryHigh` equal to
+`MemoryMax`, zero swap and a four-CPU quota. There is no lower soft-throttling
+band; the kernel may still reclaim memory at the hard boundary. The profile
+refuses missing or mismatched controls and never silently raises the limit.
+Compiler worker rotation remains separate; the default is one worker, and
+`[compiler] foreground_jobs = 2` is appropriate for this diagnostic CPU budget.
+The shared command-resource service and its independently granted command
+allocations stay outside the run slice and outside its 24 GiB accounting.
+
+Diagnostic hosts do not automatically restart after any failure. Before the
+compiler starts, the run registers a process-free systemd failure target. Either
+leaf's failure activates this target, which stops the exact run slice and its
+host/compiler leaves; each leaf uses `OOMPolicy=kill` and a two-second stop grace.
+The aggregate hard limit remains enforced throughout. This is manager-owned
+fail-stop, not atomic kernel OOM grouping across sibling units. Killing the
+compiler owner can leave retirement unconfirmed. Same-run diagnostic restart is
+conservatively refused; retain cleanup evidence and start a fresh run after
+explicit recovery instead of replaying previously accepted requests. A SIGKILL alone is not classified as OOM. Inspect the retained systemd
+journal, selected `launch.json`, and immutable `run-resource-observations/`
+records; `run-resource-observation.json` points to the latest observation.
+A missing or inaccessible observation is retained as unavailable, never as
+confirmed cleanup. The ordinary profile retains its existing restart policy.
+These settings apply only to the new run's runtime-configured child slice;
+they do not change infrastructure slices or an existing run's selection.
+
 Use `exomonad stop --run-id <run>` for intentional shutdown. It stops the supervised host, observes physical host lease release, requests STOP for the exact selected compiler epoch, and waits for worker and socket retirement, daemon reap and source settlement before removing tmux. An incomplete cleanup retains the remaining processes and owner evidence. Compiler epoch evidence is selected by `compiler-owner.json` under the run and retained in a fresh `compiler-owners/<UUID>` directory outside the immutable runtime input inventory.
 
 Stopping only tmux leaves the supervised host running. A host failure restarts

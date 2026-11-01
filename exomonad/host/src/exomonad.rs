@@ -95,6 +95,8 @@ struct RunLaunchCoordinates {
     workspace: PathBuf,
     session: String,
     agent: ExomonadAgentDefaults,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_resources: Option<exomonad_node::systemd_slice::RunResourceSelection>,
 }
 
 struct AdmittedHost {
@@ -104,6 +106,7 @@ struct AdmittedHost {
     run_root: PathBuf,
     status_path: PathBuf,
     agent: ExomonadAgentDefaults,
+    run_resources: Option<exomonad_node::systemd_slice::RunResourceSelection>,
 }
 
 const RUN_LAUNCH_VERSION: u32 = 2;
@@ -142,6 +145,9 @@ impl RunLaunchCoordinates {
             ));
         }
         TmuxSession::new(value.session.clone())?;
+        if let Some(resources) = &value.run_resources {
+            resources.validate_record(&value.run_id, root)?;
+        }
         Ok(value)
     }
     fn publish(&self, root: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -165,6 +171,7 @@ impl RunLaunchCoordinates {
             status_path: run_root.join("status.json"),
             run_root,
             agent: self.agent,
+            run_resources: self.run_resources,
         }
     }
 }
@@ -244,6 +251,7 @@ pub enum RunCleanupStage {
     HostRelease,
     CompilerRetirement,
     TmuxRemoval,
+    RunSliceRetirement,
 }
 
 impl std::fmt::Display for RunCleanupStage {
@@ -253,6 +261,7 @@ impl std::fmt::Display for RunCleanupStage {
             Self::HostRelease => "physical host release",
             Self::CompilerRetirement => "compiler retirement",
             Self::TmuxRemoval => "tmux removal",
+            Self::RunSliceRetirement => "run slice retirement",
         })
     }
 }
@@ -629,6 +638,7 @@ impl Default for CompilerConfig {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct LaunchConfig {
     pub(crate) systemd_slice: exomonad_node::systemd_slice::SystemdSlice,
+    pub(crate) run_resource_profile: exomonad_node::systemd_slice::RunResourceProfile,
     pub(crate) host_filesystem: exomonad_node::systemd_slice::HostFilesystemPolicy,
     pub(crate) source_exclude: Vec<String>,
     pub(crate) source: SourceImportPolicy,
@@ -1373,7 +1383,6 @@ async fn init_outcome(
         workspace,
         configuration,
     } = prepared;
-    let selected_backend = configuration.launch.backend;
     let (state_boundary, state_relative) = durable_state_scope()?;
     let slice = configuration.launch.systemd_slice;
     if options.preflight != PreflightMode::Skip {
@@ -1450,6 +1459,10 @@ async fn init_outcome(
         tidepool_toolchain::toolchain::CompilerDeploymentConfiguration::Configured(authority);
     let selected_environment = inputs.environment();
     let coordinates = RunLaunchCoordinates {
+        run_resources: configuration
+            .launch
+            .run_resource_profile
+            .select(&slice, &run_id, &run_root)?,
         version: RUN_LAUNCH_VERSION,
         run_id: run_id.clone(),
         workspace: workspace.clone(),
@@ -1457,6 +1470,17 @@ async fn init_outcome(
         agent: agent.clone(),
     };
     admit_run_launch(&run_root, &coordinates).await?;
+    if let Some(resources) = &coordinates.run_resources {
+        let observation = resources
+            .admit()
+            .await
+            .map_err(|error| boot_stage_refusal("run resource admission", error))?;
+        retain_run_resource_observation(&run_root, Ok(observation.into()))?;
+    }
+    let workload_slice = coordinates
+        .run_resources
+        .as_ref()
+        .map_or(&slice, |resources| resources.slice());
     if options.recreate {
         let previous_run = std::fs::read_to_string(session_root.join("run-id")).map_err(|error| {
             runtime_error(format!(
@@ -1514,13 +1538,17 @@ async fn init_outcome(
         &selected_environment,
     )
     .await?;
-    let scoped_compiler = slice.scope(slice.verified_command(
+    let compiler_command = workload_slice.verified_command(
         &executable,
         exomonad_node::ProcessInvocation {
             program: compiler_launch.program,
             args: compiler_launch.args,
         },
-    ));
+    );
+    let scoped_compiler = match &coordinates.run_resources {
+        Some(resources) => resources.compiler_scope(compiler_command),
+        None => slice.scope(compiler_command),
+    };
     compiler_launch.program = scoped_compiler.program;
     compiler_launch.args = scoped_compiler.args;
     if let Err(error) = tmux.create(&compiler_launch).await {
@@ -1540,6 +1568,21 @@ async fn init_outcome(
             HostCommandError::other(error),
         )
         .await);
+    }
+    if let Some(resources) = &coordinates.run_resources {
+        let observation = match compiler_service.verify_run_resources(resources).await {
+            Ok(observation) => observation,
+            Err(error) => {
+                return Err(settle_startup_failure(
+                    &run_root,
+                    &coordinates,
+                    &compiler_service,
+                    HostCommandError::other(error),
+                )
+                .await)
+            }
+        };
+        retain_run_resource_observation(&run_root, Ok(observation))?;
     }
     let host_pane = match launch_host_window(
         &coordinates,
@@ -1637,12 +1680,20 @@ async fn admit_run_launch(
     coordinates: &RunLaunchCoordinates,
 ) -> Result<(), Box<dyn std::error::Error>> {
     runtime_inputs::RunRuntimeInputs::reopen(root).await?;
-    run_admission::RunSourceAdmission::fresh(
+    let admission = run_admission::RunSourceAdmission::fresh(
         tidepool_atomic_write::DirectoryAnchor::open_existing(root)?,
         coordinates.workspace.clone(),
         coordinates.run_id.clone(),
     )
     .await?;
+    let frozen = admission.frozen().config()?;
+    validate_run_resource_selection(
+        &coordinates.run_resources,
+        &frozen.launch.systemd_slice,
+        &coordinates.run_id,
+        frozen.launch.run_resource_profile,
+        root,
+    )?;
     coordinates.publish(root)
 }
 
@@ -1664,6 +1715,14 @@ async fn prepare_restart(run_id: &str) -> Result<PreparedRestart, HostCommandErr
     let frozen = workspace::FrozenWorkspace::reopen(&run_root).map_err(boot_refusal)?;
     let configuration = frozen.config().map_err(boot_refusal)?;
     enter_workspace_budget(&configuration.launch.systemd_slice).await?;
+    validate_run_resource_selection(
+        &coordinates.run_resources,
+        &configuration.launch.systemd_slice,
+        run_id,
+        configuration.launch.run_resource_profile,
+        &run_root,
+    )
+    .map_err(boot_refusal)?;
     Ok(PreparedRestart {
         run_root,
         coordinates,
@@ -1687,6 +1746,9 @@ async fn restart_outcome(
         configuration,
     } = prepared;
     let run_id = coordinates.run_id.as_str();
+    if let Some(resources) = &coordinates.run_resources {
+        retain_run_resource_observation(&run_root, resources.observe().await.map(Into::into))?;
+    }
     source::SourceLayer::new(&run_root)
         .reopen_active()
         .map_err(boot_refusal)?;
@@ -1709,6 +1771,21 @@ async fn restart_outcome(
     let compiler_ready = compiler_service
         .can_reuse(&deployment)
         .map_err(boot_refusal)?;
+    if let Some(resources) = &coordinates.run_resources {
+        if compiler_ready {
+            compiler_service
+                .verify_run_resources(resources)
+                .await
+                .map_err(boot_refusal)?;
+        } else {
+            let observation = resources.admit().await.map_err(boot_refusal)?;
+            retain_run_resource_observation(&run_root, Ok(observation.into()))?;
+        }
+    }
+    let workload_slice = coordinates
+        .run_resources
+        .as_ref()
+        .map_or(slice, |resources| resources.slice());
     stop_host_unit(
         Path::new("systemctl"),
         &format!("exomonad-host-{run_id}.service"),
@@ -1736,13 +1813,17 @@ async fn restart_outcome(
             &selected_environment,
         )
         .await?;
-        let scoped = slice.scope(slice.verified_command(
+        let compiler_command = workload_slice.verified_command(
             &executable,
             exomonad_node::ProcessInvocation {
                 program: launch.program,
                 args: launch.args,
             },
-        ));
+        );
+        let scoped = match &coordinates.run_resources {
+            Some(resources) => resources.compiler_scope(compiler_command),
+            None => slice.scope(compiler_command),
+        };
         launch.program = scoped.program;
         launch.args = scoped.args;
         let launched = match tmux.exists().await {
@@ -1768,6 +1849,21 @@ async fn restart_outcome(
             )
             .await);
         }
+    }
+    if let Some(resources) = &coordinates.run_resources {
+        let observation = match compiler_service.verify_run_resources(resources).await {
+            Ok(observation) => observation,
+            Err(error) => {
+                return Err(settle_startup_failure(
+                    &run_root,
+                    &coordinates,
+                    &compiler_service,
+                    HostCommandError::other(error),
+                )
+                .await)
+            }
+        };
+        retain_run_resource_observation(&run_root, Ok(observation))?;
     }
     let host_pane = match launch_host_window(
         &coordinates,
@@ -1831,9 +1927,17 @@ async fn launch_host_window(
     environment.extend(credentials);
     let mut unset_environment = deployment_environment_unsets(&environment);
     unset_environment.extend(absent_credentials);
-    let command = slice.supervised_service(
+    let workload_slice = coordinates
+        .run_resources
+        .as_ref()
+        .map_or(slice, |resources| resources.slice());
+    let failure_policy = coordinates.run_resources.as_ref().map_or(
+        exomonad_node::systemd_slice::HostFailurePolicy::Automatic,
+        |resources| resources.host_failure_policy(),
+    );
+    let command = workload_slice.supervised_service(
         &format!("exomonad-host-{}", coordinates.run_id),
-        slice.verified_command(
+        workload_slice.verified_command(
             executable,
             exomonad_node::ProcessInvocation {
                 program: executable.display().to_string(),
@@ -1849,6 +1953,11 @@ async fn launch_host_window(
         &environment,
         &unset_environment,
         filesystem,
+        failure_policy,
+    );
+    let command = coordinates.run_resources.as_ref().map_or_else(
+        || command.clone(),
+        |resources| resources.failure_coupled_host(command.clone()),
     );
     tracing::info!(present = ?environment.keys().collect::<Vec<_>>(), absent = ?unset_environment, "host startup environment names");
     let launch = TmuxLaunch {
@@ -1897,6 +2006,97 @@ pub fn init_run_host_tracing(
     init_host_tracing(&coordinates.workspace, run_id).map_err(HostCommandError::other)
 }
 
+fn validate_run_resource_selection(
+    selection: &Option<exomonad_node::systemd_slice::RunResourceSelection>,
+    parent: &exomonad_node::systemd_slice::SystemdSlice,
+    run_id: &str,
+    profile: exomonad_node::systemd_slice::RunResourceProfile,
+    run_root: &Path,
+) -> std::io::Result<()> {
+    match selection {
+        Some(selection) => selection.validate(parent, run_id, profile, run_root),
+        None if profile == exomonad_node::systemd_slice::RunResourceProfile::Ordinary => Ok(()),
+        None => Err(std::io::Error::other(
+            "diagnostic launch lacks its issued run resource selection",
+        )),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+enum RunResourceSubject {
+    Budget {
+        observation: exomonad_node::systemd_slice::RunResourceObservation,
+    },
+    Host {
+        process: exomonad_node::systemd_slice::RunProcessObservation,
+    },
+    Compiler {
+        process: exomonad_node::systemd_slice::RunProcessObservation,
+        owner: PathBuf,
+        endpoint: String,
+    },
+}
+
+impl From<exomonad_node::systemd_slice::RunResourceObservation> for RunResourceSubject {
+    fn from(observation: exomonad_node::systemd_slice::RunResourceObservation) -> Self {
+        Self::Budget { observation }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum RunResourceEvidence {
+    Observed {
+        subject: RunResourceSubject,
+    },
+    Unavailable {
+        kind: RunResourceObservationFailure,
+        message: String,
+    },
+}
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RunResourceObservationFailure {
+    Missing,
+    Inaccessible,
+    Other,
+}
+
+fn retain_run_resource_observation(
+    root: &Path,
+    observation: std::io::Result<RunResourceSubject>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // The CLI can publish this observation after host death. Observation failure
+    // remains explicit and never certifies compiler or native retirement.
+    let evidence = match observation {
+        Ok(subject) => RunResourceEvidence::Observed { subject },
+        Err(error) => RunResourceEvidence::Unavailable {
+            kind: match error.kind() {
+                std::io::ErrorKind::NotFound => RunResourceObservationFailure::Missing,
+                std::io::ErrorKind::PermissionDenied => RunResourceObservationFailure::Inaccessible,
+                _ => RunResourceObservationFailure::Other,
+            },
+            message: error.to_string(),
+        },
+    };
+    let directory = tidepool_atomic_write::DirectoryAnchor::open_existing(root)?
+        .child("run-resource-observations")?;
+    let name = format!("{}.json", uuid::Uuid::new_v4());
+    let path = directory.path().join(&name);
+    if !tidepool_atomic_write::write_durable_new(&path, &serde_json::to_vec_pretty(&evidence)?)? {
+        return Err(HostCommandError::other("resource observation identity already exists").into());
+    }
+    // A late failed observation cannot erase earlier peak/OOM evidence.
+    tidepool_atomic_write::write_durable(
+        &root.join("run-resource-observation.json"),
+        &serde_json::to_vec_pretty(
+            &serde_json::json!({"path":Path::new("run-resource-observations").join(name)}),
+        )?,
+    )?;
+    Ok(())
+}
+
 pub async fn stop(run_id: &str) -> Result<(), HostCommandError> {
     stop_outcome(run_id).await.map(|_| ())
 }
@@ -1925,12 +2125,20 @@ async fn stop_admitted_run_outcome(
     coordinates: &RunLaunchCoordinates,
 ) -> Result<lifecycle_outcome::Success, HostCommandError> {
     let _administration = crate::actor_host::HostRunLock::administrative(root)?;
+    if let Some(resources) = &coordinates.run_resources {
+        retain_run_resource_observation(root, resources.observe().await.map(Into::into))?;
+    }
     let compiler = compiler_service::CompilerService::read(root)?;
     stop_run_resources(root, coordinates, &compiler).await?;
     Ok(lifecycle_outcome::Success::Stopped {
         run_id: coordinates.run_id.clone(),
         run_root: root.into(),
-        cleanup: lifecycle_outcome::CleanupEvidence::complete(compiler.owner()),
+        cleanup: lifecycle_outcome::CleanupEvidence::complete(compiler.owner()).with_run_slice(
+            coordinates
+                .run_resources
+                .as_ref()
+                .map(|resources| resources.slice().clone()),
+        ),
     })
 }
 
@@ -1975,6 +2183,16 @@ async fn stop_run_resources(
     let tmux = TmuxSession::new(coordinates.session.clone()).map_err(tmux_failure)?;
     if tmux.exists().await.map_err(tmux_failure)? {
         tmux.kill().await.map_err(tmux_failure)?;
+    }
+    confirmed_stages.push(RunCleanupStage::TmuxRemoval);
+    if let Some(resources) = &coordinates.run_resources {
+        resources.stop().await.map_err(|source| {
+            failure(
+                RunCleanupStage::RunSliceRetirement,
+                source.into(),
+                &confirmed_stages,
+            )
+        })?;
     }
     Ok(())
 }
@@ -2378,8 +2596,32 @@ async fn run_host(
         .validate()
         .map_err(boot_refusal)?;
     let slice = configuration.launch.systemd_slice;
+    validate_run_resource_selection(
+        &options.run_resources,
+        &slice,
+        &options.run_id,
+        configuration.launch.run_resource_profile,
+        &options.run_root,
+    )
+    .map_err(boot_refusal)?;
+    if let Some(resources) = &options.run_resources {
+        let observation = resources
+            .verify_process(std::process::id())
+            .await
+            .map_err(boot_refusal)?;
+        retain_run_resource_observation(
+            &options.run_root,
+            Ok(RunResourceSubject::Host {
+                process: observation,
+            }),
+        )?;
+    }
     slice.current_membership()?;
-    let limits = slice.inspect().await?;
+    let parent_limits = slice.inspect().await?;
+    let limits = match &options.run_resources {
+        Some(resources) => resources.slice().inspect().await?,
+        None => parent_limits,
+    };
     tidepool_atomic_write::write_best_effort(
         &options.run_root.join("resource-budget.json"),
         &serde_json::to_vec_pretty(&limits).map_err(HostCommandError::other)?,
@@ -5497,6 +5739,7 @@ mod tests {
         .unwrap();
         fixture.status(&run_id, 0, RunPhase::Starting);
         let coordinates = RunLaunchCoordinates {
+            run_resources: None,
             version: RUN_LAUNCH_VERSION,
             run_id,
             workspace: root.into(),
@@ -5545,6 +5788,7 @@ mod tests {
         let selection = std::fs::read(root.join("compiler-owner.json")).unwrap();
         fixture.status(&run_id, 0, RunPhase::Starting);
         let coordinates = RunLaunchCoordinates {
+            run_resources: None,
             version: RUN_LAUNCH_VERSION,
             run_id,
             workspace: root.into(),
@@ -5622,6 +5866,7 @@ mod tests {
             .unwrap();
             let primary = if permanent {
                 let coordinates = RunLaunchCoordinates {
+                    run_resources: None,
                     version: RUN_LAUNCH_VERSION,
                     run_id: "run-1".into(),
                     workspace: directory.path().to_path_buf(),
@@ -6496,6 +6741,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         assert!(RunLaunchCoordinates::read(root.path(), "run").is_err());
         let selected = RunLaunchCoordinates {
+            run_resources: None,
             version: RUN_LAUNCH_VERSION,
             run_id: "run".into(),
             workspace: PathBuf::from("/workspace"),
@@ -6531,11 +6777,124 @@ mod tests {
             Reasoning::OpenAIReasoning(exomonad_actor::OpenAIReasoning::OpenAIHigh)
         );
         assert_ne!(retained.agent, ExomonadAgentDefaults::deepseek_default());
+        assert!(
+            retained.run_resources.is_none(),
+            "historical launches remain ordinary"
+        );
         assert_eq!(
             std::fs::read(root.path().join("launch.json")).unwrap(),
             bytes
         );
         assert!(retained.publish(root.path()).is_err());
+    }
+
+    #[test]
+    fn resource_observation_failure_keeps_prior_evidence_and_failure_distinctions() {
+        let root = tempfile::tempdir().unwrap();
+        retain_run_resource_observation(
+            root.path(),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing cgroup",
+            )),
+        )
+        .unwrap();
+        let first: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.path().join("run-resource-observation.json")).unwrap(),
+        )
+        .unwrap();
+        let first_path = root.path().join(first["path"].as_str().unwrap());
+        let first_bytes = std::fs::read(&first_path).unwrap();
+        let first_evidence: serde_json::Value = serde_json::from_slice(&first_bytes).unwrap();
+        assert_eq!(first_evidence["outcome"], "unavailable");
+        assert_eq!(first_evidence["kind"], "missing");
+        retain_run_resource_observation(
+            root.path(),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "inaccessible cgroup",
+            )),
+        )
+        .unwrap();
+        let second: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.path().join("run-resource-observation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes);
+        let evidence: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.path().join(second["path"].as_str().unwrap())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(evidence["kind"], "inaccessible");
+    }
+
+    #[test]
+    fn diagnostic_run_selection_is_recorded_and_historical_absence_is_ordinary() {
+        use exomonad_node::systemd_slice::{RunResourceProfile, SystemdSlice};
+        let parent: SystemdSlice = "tidepool-completion-build.slice"
+            .to_owned()
+            .try_into()
+            .unwrap();
+        let normal: LaunchConfig = toml::from_str("").unwrap();
+        assert_eq!(normal.run_resource_profile, RunResourceProfile::Ordinary);
+        let diagnostic: LaunchConfig =
+            toml::from_str("run_resource_profile = \"diagnostic\"").unwrap();
+        assert_eq!(
+            diagnostic.run_resource_profile,
+            RunResourceProfile::Diagnostic
+        );
+        let run = "01234567-89ab-4cde-8123-456789abcdef";
+        let root = tempfile::tempdir().unwrap();
+        let selected = RunLaunchCoordinates {
+            version: RUN_LAUNCH_VERSION,
+            run_id: run.into(),
+            workspace: PathBuf::from("/workspace"),
+            session: "diagnostic".into(),
+            agent: ExomonadAgentDefaults::deepseek_default(),
+            run_resources: RunResourceProfile::Diagnostic
+                .select(&parent, run, root.path())
+                .unwrap(),
+        };
+        validate_run_resource_selection(
+            &selected.run_resources,
+            &parent,
+            run,
+            diagnostic.run_resource_profile,
+            root.path(),
+        )
+        .unwrap();
+        assert!(validate_run_resource_selection(
+            &None,
+            &parent,
+            run,
+            diagnostic.run_resource_profile,
+            root.path(),
+        )
+        .is_err());
+        assert!(validate_run_resource_selection(
+            &selected.run_resources,
+            &parent,
+            run,
+            normal.run_resource_profile,
+            root.path(),
+        )
+        .is_err());
+        selected.publish(root.path()).unwrap();
+        assert_eq!(
+            RunLaunchCoordinates::read(root.path(), run).unwrap(),
+            selected
+        );
+        let mut wire = serde_json::to_value(&selected).unwrap();
+        wire.as_object_mut().unwrap().remove("run_resources");
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        std::fs::write(root.path().join("launch.json"), &bytes).unwrap();
+        let historical = RunLaunchCoordinates::read(root.path(), run).unwrap();
+        assert!(historical.run_resources.is_none());
+        assert_eq!(
+            std::fs::read(root.path().join("launch.json")).unwrap(),
+            bytes
+        );
     }
 
     #[test]
@@ -6572,6 +6931,7 @@ mod tests {
     async fn launch_admission_refuses_missing_products_without_publishing_coordinates() {
         let root = tempfile::tempdir().unwrap();
         let coordinates = RunLaunchCoordinates {
+            run_resources: None,
             version: RUN_LAUNCH_VERSION,
             run_id: "run".into(),
             workspace: PathBuf::from("/workspace"),

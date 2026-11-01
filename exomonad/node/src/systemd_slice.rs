@@ -6,6 +6,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::ProcessInvocation;
 
+mod run_resources;
+pub use run_resources::{
+    RunProcessObservation, RunResourceObservation, RunResourceProfile, RunResourceSelection,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostFailurePolicy {
+    #[default]
+    Automatic,
+    Stop,
+}
+
 /// EX_CONFIG: deterministic host admission refusal requires operator action.
 pub const HOST_BOOT_REFUSAL_EXIT: i32 = 78;
 
@@ -133,25 +145,13 @@ impl SystemdSlice {
 
     /// Require explicit machine configuration rather than an unlimited implicit slice.
     pub async fn inspect(&self) -> std::io::Result<SliceLimits> {
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "short synchronous probe of systemd slice properties, not a long-lived child"
-        )]
-        let output = tokio::process::Command::new("systemctl")
-            .args([
-                "--user",
-                "show",
-                self.as_str(),
-                "--property=LoadState,ControlGroup,MemoryHigh,MemoryMax,MemorySwapMax",
-            ])
-            .output()
-            .await?;
-        if !output.status.success() {
-            return Err(std::io::Error::other(
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-            ));
-        }
-        SliceLimits::parse(&String::from_utf8_lossy(&output.stdout))
+        let output = run_resources::systemctl(&[
+            "show",
+            self.as_str(),
+            "--property=LoadState,ControlGroup,MemoryHigh,MemoryMax,MemorySwapMax",
+        ])
+        .await?;
+        SliceLimits::parse(&output)
     }
 
     /// Keep arguments separate through the tmux launcher and process exec.
@@ -176,6 +176,7 @@ impl SystemdSlice {
         environment: &BTreeMap<String, String>,
         unset_environment: &std::collections::BTreeSet<String>,
         filesystem: &HostFilesystemPolicy,
+        failure: HostFailurePolicy,
     ) -> ProcessInvocation {
         let mut args = vec![
             "--user".into(),
@@ -186,14 +187,26 @@ impl SystemdSlice {
             "--expand-environment=no".into(),
             format!("--slice={}", self.as_str()),
             "--property=Delegate=yes".into(),
-            "--property=KillMode=process".into(),
-            "--property=Restart=on-failure".into(),
-            format!("--property=RestartPreventExitStatus={HOST_BOOT_REFUSAL_EXIT}"),
-            "--property=RestartSec=2s".into(),
-            "--property=StartLimitIntervalSec=60s".into(),
-            "--property=StartLimitBurst=5".into(),
-            format!("--unit={unit}"),
         ];
+        match failure {
+            HostFailurePolicy::Automatic => args.extend([
+                "--property=KillMode=process".into(),
+                "--property=Restart=on-failure".into(),
+                format!("--property=RestartPreventExitStatus={HOST_BOOT_REFUSAL_EXIT}"),
+                "--property=RestartSec=2s".into(),
+                "--property=StartLimitIntervalSec=60s".into(),
+                "--property=StartLimitBurst=5".into(),
+            ]),
+            HostFailurePolicy::Stop => args.extend([
+                "--property=KillMode=control-group".into(),
+                "--property=OOMPolicy=kill".into(),
+                "--property=Restart=no".into(),
+            ]),
+        }
+        if failure == HostFailurePolicy::Stop {
+            args.retain(|arg| arg != "--collect");
+        }
+        args.push(format!("--unit={unit}"));
         if !unset_environment.is_empty() {
             args.push(format!(
                 "--property=UnsetEnvironment={}",
@@ -343,6 +356,7 @@ mod tests {
             &environment,
             &std::collections::BTreeSet::from(["TAVILY_API_KEY".into()]),
             &HostFilesystemPolicy::default(),
+            HostFailurePolicy::Automatic,
         );
         assert_eq!(wrapped.program, "systemd-run");
         assert!(wrapped
@@ -395,6 +409,7 @@ mod tests {
                 &BTreeMap::new(),
                 &std::collections::BTreeSet::new(),
                 policy,
+                HostFailurePolicy::Automatic,
             )
         };
         let default_policy = HostFilesystemPolicy::default();

@@ -1211,8 +1211,10 @@ def unit_families(package, target):
     if package == "exomonad-node":
         manual = ["host_command::tests::measurements", "command_resources::tests::measurements"]
         modules = ["copy_admission", "host_command", "inbox", "mount_namespace", "network", "process_boundary", "process_supervisor", "systemd_slice", "tmux", "command_resources"]
+        helpers = ["systemd_slice::run_resources::tests::process_helpers"]
         return {
-            "ordinary": TestFamily(CompilerOwnership.NONE, base, {"modules": modules, "exclude_modules": manual}),
+            "ordinary": TestFamily(CompilerOwnership.NONE, base, {"modules": modules, "exclude_modules": manual + helpers}),
+            "process_helpers": TestFamily(CompilerOwnership.NONE, base, {"modules": helpers}, FamilyDisposition.SUPPORT),
             "measurements": TestFamily(CompilerOwnership.NONE, base, {"modules": manual}, FamilyDisposition.MANUAL),
         }
     if package == "tidepool-testing":

@@ -414,6 +414,11 @@ pub struct OwnedCompilerServiceReport {
 }
 
 impl OwnedCompilerServiceReport {
+    /// Process observation only; pair it with exact service/epoch readiness.
+    pub fn daemon_pid(&self) -> Option<u32> {
+        self.report.daemon_pid
+    }
+
     fn acquisition_succeeded(&self) -> bool {
         match &self.report.acquisition {
             AcquisitionObservation::NotConfigured => true,

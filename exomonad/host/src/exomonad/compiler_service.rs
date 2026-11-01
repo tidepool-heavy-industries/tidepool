@@ -262,6 +262,37 @@ impl CompilerService {
         }
     }
 
+    pub(super) async fn verify_run_resources(
+        &self,
+        resources: &exomonad_node::systemd_slice::RunResourceSelection,
+    ) -> Result<super::RunResourceSubject> {
+        let selected = self.report()?;
+        if !selected.is_ready() {
+            return Err(self.refusal("compiler readiness is unconfirmed"));
+        }
+        let actual = tidepool_extract_cmd::preflight_compiler_daemon(&self.socket)?;
+        if !selected.matches_endpoint(&actual) {
+            return Err(self.refusal("compiler endpoint changed before resource verification"));
+        }
+        let pid = selected
+            .daemon_pid()
+            .ok_or_else(|| self.refusal("compiler owner lacks its process observation"))?;
+        let observation = resources.verify_process(pid).await?;
+        let current = self.report()?;
+        let actual = tidepool_extract_cmd::preflight_compiler_daemon(&self.socket)?;
+        if !selected.same_service_as(&current)
+            || !current.is_ready()
+            || !current.matches_endpoint(&actual)
+        {
+            return Err(self.refusal("compiler service changed during resource verification"));
+        }
+        Ok(super::RunResourceSubject::Compiler {
+            process: observation,
+            owner: self.owner.clone(),
+            endpoint: actual.to_hex(),
+        })
+    }
+
     pub(super) async fn stop(&self) -> Result<()> {
         let selected = self.report()?;
         if selected.is_retired_successfully() {
