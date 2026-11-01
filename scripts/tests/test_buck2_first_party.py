@@ -385,6 +385,21 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.assertIn("retained_core_receive_tests", families["owned"]["members"]["modules"])
         self.assertEqual(families["fresh_process"]["compiler"], "rooted")
         self.assertEqual(families["process_helpers"]["disposition"], "support_process")
+        spec = importlib.util.spec_from_file_location(
+            'recovery_family_contract', GENERATOR.parent.parent / 'build/rust/execution-contract.py')
+        contract = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(contract)
+        for case in ('successor_transfer_retains_only_the_sealed_live_bootstrap_dependencies',
+                     'successor_initialization_refuses_changed_or_released_native_dependencies'):
+            name = 'session::resident::authored_publication_tests::' + case
+            owners = [key for key, family in families.items() if contract.family_matches(family, name)]
+            self.assertEqual(owners, ['owned'])
+            self.assertEqual(families[owners[0]]['compiler'], 'owned-rooted')
+        fresh = 'session::resident::exact_recovery_acceptance_tests::'
+        self.assertTrue(contract.family_matches(families['fresh_process'], fresh +
+            'exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadows_and_raw_retraction_refusal'))
+        self.assertTrue(contract.family_matches(families['process_helpers'], fresh +
+            'process_helpers::exact_recovery_fresh_process_child'))
 
     def test_missing_contract_and_old_override_are_refused_by_macro_owner(self):
         namespace, _ = profile_rules("fast-dev")

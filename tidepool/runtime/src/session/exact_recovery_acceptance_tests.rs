@@ -6,7 +6,7 @@ use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
 use tidepool_repr::ActorPath;
 use tidepool_testing::effect_surface::TestEffectSurface;
 
-fn owner(incarnation: u64) -> RecoveryPublicOwner {
+pub(super) fn owner(incarnation: u64) -> RecoveryPublicOwner {
     RecoveryPublicOwner::new(&ActorPath::parse("root/recovered").unwrap(), incarnation).unwrap()
 }
 
@@ -223,10 +223,10 @@ fn assert_durable_recovery_admission(
     source
 }
 
-struct TestSuccessor {
-    run: Arc<TestRunOwner>,
-    session: SessionId,
-    target: ScopeId,
+pub(super) struct TestSuccessor {
+    pub(super) run: Arc<TestRunOwner>,
+    pub(super) session: SessionId,
+    pub(super) target: ScopeId,
 }
 impl RecoverySuccessorAuthority for TestSuccessor {
     fn validate_successor(
@@ -1399,7 +1399,7 @@ fn assert_same_content(
     assert!(current.content_revision.0 >= before.0.content_revision.0);
 }
 
-fn persist_empty_public(recovery: &RecoveryFixture, id: u64) {
+pub(super) fn persist_empty_public(recovery: &RecoveryFixture, id: u64) {
     let mut session = PersistentSession::new(Some(library(id, recovery, &[])), 1024);
     let public = session.mint_isolated_scope();
     assert!(matches!(
@@ -1534,141 +1534,6 @@ fn successor_transfer_fences_old_admissions_after_commit_or_commit_error() {
                 2
             );
         }
-    }
-}
-
-#[test]
-fn successor_transfer_retains_only_the_sealed_live_bootstrap_dependencies() {
-    {
-        let durable = tempfile::tempdir().unwrap();
-        let recovery = RecoveryFixture::create(durable.path());
-        persist_empty_public(&recovery, 4440);
-        let run = recovery.owner.clone();
-        let mut lib = SessionLib::open(
-            SessionId(4441),
-            recovery.store.path().parent().unwrap().join("compiler"),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap();
-        tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
-            .unwrap();
-        let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let target = session.mint_isolated_scope();
-        let (_, keys, _placement) =
-            prepared::tests::install_source_publication_fixture(&mut session, target);
-        assert!(!keys.is_empty());
-        let snapshot = session.public_visibility_snapshot_in(target).unwrap();
-        assert_eq!(snapshot.declaration_tip, Generation(0));
-        assert!(snapshot.bindings.is_empty());
-        let before = domain_state(session.lib());
-        let transfer = |session: &mut PersistentSession, scope| {
-            session.transfer_recovered_public_owner(
-                &owner(1),
-                owner(2),
-                scope,
-                Arc::new(TestSuccessor {
-                    run: run.clone(),
-                    session: SessionId(4441),
-                    target: scope,
-                }),
-            )
-        };
-        assert!(matches!(
-            transfer(&mut session, target),
-            Err(SessionError::InvalidRecoveryInitialization {
-                reason: RecoveryInitializationFailure::MissingSeal,
-                ..
-            })
-        ));
-        assert_eq!(domain_state(session.lib()), before);
-        session.seal_recovery_initialization_scope(target).unwrap();
-        session.seal_recovery_initialization_scope(target).unwrap();
-        let foreign = session.mint_isolated_scope();
-        assert!(matches!(
-            transfer(&mut session, foreign),
-            Err(SessionError::InvalidRecoveryInitialization {
-                reason: RecoveryInitializationFailure::ForeignSeal,
-                ..
-            })
-        ));
-        assert_eq!(domain_state(session.lib()), before);
-        let outcome = transfer(&mut session, target).unwrap();
-        assert!(matches!(outcome, PublicManifestCommit::Durable));
-        let transferred = session.public_visibility_snapshot_in(target).unwrap();
-        assert_eq!(transferred.source_instances, snapshot.source_instances);
-        assert_eq!(
-            transferred.machine_incarnation,
-            snapshot.machine_incarnation
-        );
-        assert!(transferred.bindings.is_empty());
-        assert_eq!(transferred.epoch, 2);
-        let persisted = graph(session.lib());
-        assert!(persisted
-            .surface(&owner(2))
-            .unwrap()
-            .unwrap()
-            .source_instances
-            .is_empty());
-        for lease in session
-            .bindings()
-            .source_instances_in(session.scope_tree(), target)
-        {
-            assert_eq!(
-                session
-                    .prepared()
-                    .unwrap()
-                    .prepared_handle_of(lease.handle().raw()),
-                Some(lease.handle())
-            );
-        }
-    }
-}
-
-#[test]
-fn successor_initialization_refuses_changed_or_released_native_dependencies() {
-    for released in [false, true] {
-        let durable = tempfile::tempdir().unwrap();
-        let recovery = RecoveryFixture::create(durable.path());
-        persist_empty_public(&recovery, 4442);
-        let run = recovery.owner.clone();
-        let mut lib = SessionLib::open(
-            SessionId(4443),
-            recovery.store.path().parent().unwrap().join("compiler"),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap();
-        tidepool_testing::with_settlement(|settlement| recovery.attach_root(&mut lib, settlement))
-            .unwrap();
-        let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let target = session.mint_isolated_scope();
-        let (_, keys, _placement) =
-            prepared::tests::install_source_publication_fixture(&mut session, target);
-        session.seal_recovery_initialization_scope(target).unwrap();
-        let reason = if released {
-            let lease = session
-                .bindings()
-                .source_instances_in(session.scope_tree(), target)[0]
-                .clone();
-            assert!(session.prepared_mut().unwrap().release(lease.handle()));
-            RecoveryInitializationFailure::UnavailableNativeDependency
-        } else {
-            assert!(session.retire_fixture_source_subset(target, &keys[..1]));
-            RecoveryInitializationFailure::ChangedNativeDependencies
-        };
-        let before = recovery.state();
-        assert!(matches!(
-            session.transfer_recovered_public_owner(
-                &owner(1), owner(2), target,
-                Arc::new(TestSuccessor { run, session: SessionId(4443), target }),
-            ),
-            Err(SessionError::InvalidRecoveryInitialization { reason: actual, .. }) if actual == reason
-        ));
-        assert_eq!(recovery.state(), before);
-        assert!(session.lib().durable_public_scopes.is_empty());
-        assert_eq!(
-            session.public_visibility_snapshot_in(target).unwrap().epoch,
-            0
-        );
     }
 }
 
