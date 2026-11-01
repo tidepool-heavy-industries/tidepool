@@ -1,4 +1,4 @@
-firstResult <- pure (Module.leaf "first")
-secondResult <- pure (Module.parent "second")
+let firstResult = Module.leaf "first"
+let secondResult = Module.parent "second"
 data StageBoundary = StageBoundary
-laterResult <- pure (Module.parent "later")
+let laterResult = Module.parent "later"
