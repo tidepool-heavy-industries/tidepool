@@ -1953,6 +1953,122 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
     );
 }
 
+#[test]
+#[ignore = "requires the declared rooted compiler service"]
+fn same_stage_home_package_history_is_coherent_for_later_demand() {
+    let (prepared, admission) = settle(|| {
+        let (endpoint, world, source) = open_world_with_primary_and_module(
+            None,
+            include_bytes!("../../tests/fixtures/world-native/SameStagePackageHome.hs"),
+            Some(capture_declared_scaffold_sources()?),
+        )?;
+        let template = include_str!("../../tests/fixtures/world-native/CellTemplate.hs").replace(
+            "{{CELL_IMPORTS}}",
+            "import qualified Module\n{{CELL_IMPORTS}}",
+        );
+        let plan = crate::compiler_world::plan_cell(
+            &endpoint,
+            &world,
+            Arc::new(tidepool_extract_cmd::WorldCellRecipe {
+                source: include_str!(
+                    "../../tests/fixtures/world-native/SameStagePackageDemands.hs"
+                )
+                .into(),
+                template,
+                turn_templates: Vec::new(),
+            }),
+            None,
+        )?;
+        assert_eq!(plan.items().len(), 4);
+        let origin = CompilerTransactionOrigin::current().unwrap();
+        let subject = WorldCellAdmissionSubject::for_source_transaction(
+            &origin,
+            [23; 16],
+            0,
+            1,
+            1,
+            [b"same-stage native completion history".to_vec()],
+        )?;
+        use crate::cell_plan::WorldCellReservationRequest as Request;
+        let reservation = plan.reserve(plan.issue_admission_token(
+            subject,
+            vec![
+                Request::Expression,
+                Request::Expression,
+                Request::Declaration { declaration: 81 },
+                Request::Expression,
+            ],
+        )?)?;
+        let checked = crate::compiler_world::admit_world_cell_program(
+            &endpoint,
+            reservation,
+            source.clone(),
+            source,
+            &origin,
+        )?
+        .map_err(|refusal| {
+            CompileError::ExtractFailed(format!("World history refused: {refusal:?}"))
+        })?;
+        assert_eq!(checked.stages().len(), 3);
+        assert_eq!(checked.stages()[0].ordinals(), &[0, 1]);
+        assert_eq!(checked.stages()[1].ordinals(), &[2]);
+        assert_eq!(checked.stages()[2].ordinals(), &[3]);
+        assert!(checked.runtime_binding_demand().existing().is_empty());
+        assert!(checked.runtime_binding_demand().prior_stage().is_empty());
+        prepare_world_cell_program(checked)
+    });
+    let program = prepared
+        .seal(&admission)
+        .expect("later demand keeps exact native history");
+    let targets = [0, 1, 3].map(|index| {
+        program.items()[index]
+            .native_products()
+            .unwrap()
+            .linked_native_target()
+            .unwrap()
+    });
+    let mut shared_package_homes = 0;
+    for first in targets[0].acquired() {
+        let NativeCodeGrant::Home { binding, product } = first.grant() else {
+            continue;
+        };
+        if product.owner().module != "Module" || package_children(&first).is_empty() {
+            continue;
+        }
+        shared_package_homes += 1;
+        for target in &targets[1..] {
+            let next = target
+                .closure()
+                .home(binding)
+                .expect("parent retains the shared leaf");
+            assert_eq!(first.code(), next.code());
+            let NativeCodeGrant::Home {
+                product: next_product,
+                ..
+            } = next.grant()
+            else {
+                unreachable!()
+            };
+            assert!(product.same_issuance(next_product));
+            let before = package_children(&first);
+            let after = package_children(&next);
+            assert_eq!(before.len(), after.len());
+            for (before, after) in before.iter().zip(&after) {
+                assert_eq!(
+                    before.occurrence(),
+                    after.occurrence(),
+                    "preserve the actual package acquisition"
+                );
+                assert_eq!(before.code(), after.code());
+            }
+        }
+    }
+    assert!(
+        shared_package_homes > 0,
+        "the real HOME leaf must carry package imports"
+    );
+}
+
 fn open_empty_world() -> Result<
     (
         AdmittedCompilerEndpoint,
