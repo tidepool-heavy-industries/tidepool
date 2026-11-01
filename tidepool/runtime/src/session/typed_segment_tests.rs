@@ -1583,7 +1583,7 @@ fn first_historical_result_site_demand_preserves_original_source() {
         "waiting <- pure (unreachedAwait (Reply.Request (Reply.RequestId 17) (Ref.internalAgentRef 17 1))); segmentRecord (997 :: Int)",
         CellDeclarationExpectation::Total(0),
         SemanticChecks::None,
-        &SourceImports::new(),
+        &imports,
         None,
         move |program| {
             for item in program.items() {
