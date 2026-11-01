@@ -32,6 +32,7 @@ use tidepool_heap::execution_descriptor::{DescriptorTraceError, ObjectDescriptor
 use tidepool_heap::external_storage::ExternalStorageKind;
 use tidepool_heap::gc::evacuate::{export_reachable, MachineSpaces, NurseryView};
 use tidepool_repr::execution_schema::{ConstructorDecl, RuntimeRep, SymbolIdentity};
+use tidepool_repr::shared_union::{SharedUnion, SharedUnionVisitor};
 
 /// Admit static roots carried by a parcel until their owning
 /// instances install. A failed import must not leave ownerless regions in the
@@ -147,6 +148,7 @@ pub struct ParcelConstructor {
 
 /// A previously issued declaring-row dependency bound to the parcel's exact
 /// instance manifest. Its old machine-local owner is never used on import.
+#[derive(Clone, Copy, Debug)]
 struct ParcelSiteDependency {
     image: usize,
     site: SiteDependency,
@@ -161,7 +163,7 @@ pub struct Parcel {
     root_reps: Vec<ParcelRootRep>,
     images: Vec<ParcelImage>,
     constructors: Vec<ParcelConstructor>,
-    sites: Vec<Vec<ParcelSiteDependency>>,
+    sites: Vec<SharedUnion<Vec<ParcelSiteDependency>>>,
 }
 
 /// Successful import of a value and its exact native instance owners. The
@@ -227,11 +229,23 @@ impl PreparedMachine<'_> {
         let mut images = Vec::new();
         let mut constructors = Vec::new();
         let mut image_ids = HashMap::new();
-        let mut image_work = sites[0].iter().map(|site| site.owner()).collect::<Vec<_>>();
+        let mut image_work = Vec::new();
         let mut constructor_headers = HashSet::new();
         let mut capacity = 0usize;
         {
             let heap = self.observation_heap()?;
+            let mut site_visitor = SharedUnionVisitor::new();
+            site_visitor.visit_many(
+                [self
+                    .handles
+                    .handle(handle.raw())
+                    .ok_or(ExecutionError::UnknownPreparedHandle)?
+                    .sites
+                    .graph()],
+                |leaf| {
+                    image_work.extend(leaf.iter().map(|site| site.owner()));
+                },
+            );
             let mut work = vec![value.word];
             let mut visited = HashSet::new();
             while !work.is_empty() || !image_work.is_empty() {
@@ -326,8 +340,15 @@ impl PreparedMachine<'_> {
                         work.push(root.word);
                         index
                     });
-                    image_work.extend(retained_sites.iter().map(|site| site.owner()));
-                    sites[index].extend(retained_sites);
+                    site_visitor.visit_many(
+                        retained_sites.into_iter().map(SiteDependencies::graph),
+                        |leaf| {
+                            image_work.extend(leaf.iter().map(|site| site.owner()));
+                        },
+                    );
+                    if let Some(retained_sites) = retained_sites {
+                        sites[index].merge(retained_sites);
+                    }
                     imports.push((identity, index));
                 }
                 images.push(ParcelImage {
@@ -337,12 +358,10 @@ impl PreparedMachine<'_> {
                 });
             }
         }
-        let sites = sites
-            .into_iter()
-            .map(|sites| {
-                sites
-                    .into_iter()
-                    .map(|site| {
+        let sites =
+            SharedUnion::try_map_roots(sites.iter().map(SiteDependencies::graph), |leaf| {
+                leaf.iter()
+                    .map(|&site| {
                         let image =
                             *image_ids
                                 .get(&site.owner())
@@ -363,8 +382,7 @@ impl PreparedMachine<'_> {
                         Ok(ParcelSiteDependency { image, site })
                     })
                     .collect::<Result<Vec<_>, ExecutionError>>()
-            })
-            .collect::<Result<Vec<_>, ExecutionError>>()?;
+            })?;
         let words: Vec<_> = roots.iter().map(|root| root.word).collect();
         let heap = self.export_roots(&words, capacity)?;
         Ok(Parcel {
@@ -494,24 +512,31 @@ impl PreparedMachine<'_> {
                 "import_parcel: root dependency count differs",
             ));
         }
-        for dependency in sites.iter().flatten() {
-            let image = images
-                .get(dependency.image)
-                .ok_or(ExecutionError::Invariant(
-                    "import_parcel: declaring site image is absent",
-                ))?;
-            if image
-                .image
-                .definition_facts()
-                .sites
-                .get(dependency.site.row())
-                .is_none()
-            {
-                return Err(ExecutionError::Invariant(
-                    "import_parcel: declaring site row is absent",
-                ));
+        let mut checked_sites = Ok(());
+        SharedUnion::visit_leaves_many(sites.iter(), |leaf| {
+            if checked_sites.is_ok() {
+                checked_sites = leaf.iter().try_for_each(|dependency| {
+                    let image = images
+                        .get(dependency.image)
+                        .ok_or(ExecutionError::Invariant(
+                            "import_parcel: declaring site image is absent",
+                        ))?;
+                    if image
+                        .image
+                        .definition_facts()
+                        .sites
+                        .get(dependency.site.row())
+                        .is_none()
+                    {
+                        return Err(ExecutionError::Invariant(
+                            "import_parcel: declaring site row is absent",
+                        ));
+                    }
+                    Ok(())
+                });
             }
-        }
+        });
+        checked_sites?;
         let missing = self.missing_parcel_images(&images);
         // Check the complete admission, including ownerless constructors and
         // conflicts between different incoming images, before any registration.
@@ -803,15 +828,21 @@ impl PreparedMachine<'_> {
                         .expect("installed parcel instance")
                 })
                 .collect::<Vec<_>>();
-            let mapped_sites = sites
-                .iter()
-                .map(|sites| {
-                    sites
-                        .iter()
-                        .map(|dependency| dependency.site.remap(image_programs[dependency.image]))
-                        .collect::<SiteDependencies>()
-                })
-                .collect::<Vec<_>>();
+            let mapped_sites = SharedUnion::try_map_roots(sites.iter(), |leaf| {
+                leaf.iter()
+                    .map(|dependency| {
+                        let program = image_programs.get(dependency.image).ok_or(
+                            ExecutionError::Invariant(
+                                "import_parcel: declaring site image is absent",
+                            ),
+                        )?;
+                        Ok(dependency.site.remap(*program))
+                    })
+                    .collect::<Result<std::collections::BTreeSet<_>, ExecutionError>>()
+            })?
+            .into_iter()
+            .map(SiteDependencies::from_graph)
+            .collect::<Vec<_>>();
             for (handle, sites) in handles.iter().zip(&mapped_sites) {
                 self.handles
                     .extend_handle_sites(handle.raw(), sites.clone());

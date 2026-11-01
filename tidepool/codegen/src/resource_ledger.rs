@@ -107,7 +107,68 @@ impl SiteDependency {
     }
 }
 
-pub(crate) type SiteDependencies = BTreeSet<SiteDependency>;
+/// Reachable issued declaring rows. Composition shares immutable dependency
+/// nodes; consumers traverse one operation's roots with a shared visitor.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SiteDependencies {
+    graph: tidepool_repr::shared_union::SharedUnion<BTreeSet<SiteDependency>>,
+}
+
+impl SiteDependencies {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.graph.is_empty()
+    }
+
+    pub(crate) fn graph(
+        &self,
+    ) -> &tidepool_repr::shared_union::SharedUnion<BTreeSet<SiteDependency>> {
+        &self.graph
+    }
+
+    pub(crate) fn from_graph(
+        graph: tidepool_repr::shared_union::SharedUnion<BTreeSet<SiteDependency>>,
+    ) -> Self {
+        Self { graph }
+    }
+
+    pub(crate) fn union_many<'a>(roots: impl IntoIterator<Item = &'a Self>) -> Self {
+        Self {
+            graph: tidepool_repr::shared_union::SharedUnion::union_many(
+                roots.into_iter().map(|root| &root.graph),
+            ),
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        *self = Self::union_many([&*self, other]);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_set(&self) -> BTreeSet<SiteDependency> {
+        let mut result = BTreeSet::new();
+        tidepool_repr::shared_union::SharedUnion::visit_leaves_many([&self.graph], |leaf| {
+            result.extend(leaf)
+        });
+        result
+    }
+}
+
+impl FromIterator<SiteDependency> for SiteDependencies {
+    fn from_iter<T: IntoIterator<Item = SiteDependency>>(values: T) -> Self {
+        let values: BTreeSet<_> = values.into_iter().collect();
+        if values.is_empty() {
+            Self::new()
+        } else {
+            Self {
+                graph: tidepool_repr::shared_union::SharedUnion::from_leaf(values),
+            }
+        }
+    }
+}
 
 pub(crate) type FrameEvidence = PreparedFrameEvidence;
 
@@ -416,18 +477,14 @@ impl ResourceLedger {
         self.handles.insert(slot, realm, rep, sites)
     }
 
-    pub(crate) fn site_dependencies(&self) -> impl Iterator<Item = SiteDependency> + '_ {
+    pub(crate) fn site_dependency_roots(&self) -> impl Iterator<Item = &SiteDependencies> + '_ {
         self.handles
             .handles
             .values()
-            .flat_map(|entry| entry.sites.iter().copied())
+            .map(|entry| &entry.sites)
             .chain(self.continuations.values().flat_map(|frame| {
-                frame.sites.iter().copied().chain(
-                    frame
-                        .live_payload_root
-                        .iter()
-                        .flat_map(|root| root.sites.iter().copied()),
-                )
+                std::iter::once(&frame.sites)
+                    .chain(frame.live_payload_root.iter().map(|root| &root.sites))
             }))
     }
 
@@ -463,7 +520,7 @@ impl ResourceLedger {
             .get_mut(&handle.0)
             .expect("owned import handle")
             .sites
-            .extend(sites);
+            .merge(&sites);
     }
 
     pub(crate) fn take_handle(&mut self, handle: ValueHandle) -> Option<HandleEntry> {

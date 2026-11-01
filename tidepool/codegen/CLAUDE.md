@@ -6,15 +6,23 @@ This crate validates prepared execution programs, lowers them to Cranelift, and 
 
 Enable `tidepool_codegen::image_install=debug` through the existing tracing
 filter for one `native batch closure summary` per successful nonempty batch.
-It reports candidate/import counts, nonliteral source edges, closure rounds
-(including the final stable pass), sum/max causal membership, and sum/max site
-tokens per tracked import slot. Token counts include repeated references;
-they are not unique facts or bytes. Timings separate closure propagation and
+It reports candidate/import counts, nonliteral source edges, dependency
+components and their direct edges, and the physical shared site graph's nodes,
+edges, leaves and leaf token entries. Leaf entries are not globally unique
+facts or bytes. Timings separate component construction and
 post-closure installation from total batch time. The remaining time includes
 pre-closure validation/preparation and the diagnostic counting traversal.
 The batch ends before the runtime's subsequent native source-custody unions;
 these are not included in any batch duration. Counting traversals and clocks
 are disabled with the event. No source names or payloads are reported.
+
+Native batch receipts carry dependency-first SCCs of the admitted nonliteral
+source edges. Do not reconstruct an all-pairs reachability matrix. Each import
+slot retains its target component's site evidence, while constructor and export
+roots compose their actual inputs. Site evidence is a reachable-only immutable
+union graph: GC visits all roots under one operation-scoped visitor, and parcel
+transfer remaps shared nodes once across all roots after exact instance and row
+validation. Flattening belongs only in bounded independent test oracles.
 
 The `tidepool_codegen::constructor_custody` tracing target retains the complete
 request constructor declaration and descriptor address at native installation,

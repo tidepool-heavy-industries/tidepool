@@ -85,7 +85,8 @@ pub use native_slots::{PreparedWorldNativeSlots, WorldNativeInstanceWitness};
 #[cfg(test)]
 mod literal_manifest_tests;
 pub use batch::{
-    BatchImport, BatchInstallReceipt, BatchLeaseRequest, BatchProgram, NativeExportRequest,
+    BatchDependencyComponent, BatchDependencyGraph, BatchImport, BatchInstallReceipt,
+    BatchLeaseRequest, BatchProgram, NativeExportRequest,
 };
 
 /// A compiled program and its custody. Deliberately !Send: code custody, its
@@ -479,17 +480,17 @@ impl<'build, 'machine, 'code> ManagedBuilder<'build, 'machine, 'code> {
                 match field {
                     ManagedField::Node(node) => {
                         if let Some(retained) = self.sites.get(&node.node) {
-                            sites.extend(retained);
+                            sites.merge(retained);
                         }
                     }
                     ManagedField::Borrow(node) => {
                         if let Some(retained) = self.sites.get(&node.node) {
-                            sites.extend(retained);
+                            sites.merge(retained);
                         }
                     }
                     ManagedField::Handle(handle) => {
                         if let Some(entry) = handles.handle(handle.raw) {
-                            sites.extend(&entry.sites);
+                            sites.merge(&entry.sites);
                         }
                     }
                     ManagedField::Scalar(_) => {}
@@ -1042,7 +1043,7 @@ impl<'code> PreparedMachine<'code> {
             Vec<(
                 SymbolIdentity,
                 super::evacuation::ParcelRoot,
-                SiteDependencies,
+                Option<&SiteDependencies>,
             )>,
         ),
         ExecutionError,
@@ -1066,11 +1067,7 @@ impl<'code> PreparedMachine<'code> {
                 .read(slot.slot)
                 .map_err(|cause| runtime_error(&self.machine, cause))?;
             let root = super::evacuation::ParcelRoot::new(word as usize, slot.rep)?;
-            imports.push((
-                slot.identity.clone(),
-                root,
-                installed.sites.get(&slot.slot).cloned().unwrap_or_default(),
-            ));
+            imports.push((slot.identity.clone(), root, installed.sites.get(&slot.slot)));
         }
         Ok((image, Arc::clone(&installed.instance), imports))
     }
@@ -1856,9 +1853,17 @@ impl<'code> PreparedMachine<'code> {
         for id in self.handles.native_instance_programs() {
             mark_program(id, &mut live, &mut program_work);
         }
-        for site in self.handles.site_dependencies() {
-            mark_program(site.owner(), &mut live, &mut program_work);
-        }
+        let mut site_visitor = tidepool_repr::shared_union::SharedUnionVisitor::new();
+        site_visitor.visit_many(
+            self.handles
+                .site_dependency_roots()
+                .map(SiteDependencies::graph),
+            |sites| {
+                for site in sites {
+                    mark_program(site.owner(), &mut live, &mut program_work);
+                }
+            },
+        );
         let mut work: Vec<usize> = self
             .handles
             .handle_slots()
@@ -1888,9 +1893,14 @@ impl<'code> PreparedMachine<'code> {
         loop {
             if let Some(id) = program_work.pop() {
                 if let Some(installed) = self.programs.get(&id) {
-                    for site in installed.sites.values().flatten() {
-                        mark_program(site.owner(), &mut live, &mut program_work);
-                    }
+                    site_visitor.visit_many(
+                        installed.sites.values().map(SiteDependencies::graph),
+                        |sites| {
+                            for site in sites {
+                                mark_program(site.owner(), &mut live, &mut program_work);
+                            }
+                        },
+                    );
                     let block = installed.roots.snapshot();
                     work.extend(installed.reference_slots().map(|slot| block[slot] as usize));
                 }
@@ -2265,7 +2275,11 @@ impl<'code> PreparedMachine<'code> {
             return Err(ExecutionError::UnknownPreparedHandle);
         };
         let mut sites = entry.sites;
-        sites.extend(SiteDependency::from_reply(evidence.reply));
+        sites.merge(
+            &SiteDependency::from_reply(evidence.reply)
+                .into_iter()
+                .collect(),
+        );
         let mut slot = entry.slot;
         slot.stow()
             .map_err(|cause| runtime_error(&self.machine, cause))?;
@@ -2422,8 +2436,11 @@ impl<'code> PreparedMachine<'code> {
             .live_payload_root
             .take()
             .expect("the checked payload remains owned until transfer");
-        root.sites
-            .extend(SiteDependency::from_reply(frame.evidence.reply));
+        root.sites.merge(
+            &SiteDependency::from_reply(frame.evidence.reply)
+                .into_iter()
+                .collect(),
+        );
         let (slot, rep, sites) = root.into_parts();
         let handle = self
             .handles
@@ -2741,12 +2758,7 @@ impl<'code> PreparedMachine<'code> {
             .programs
             .get(&id)
             .ok_or(ExecutionError::UnknownProgram(id))?;
-        let sites = installed
-            .sites
-            .values()
-            .flatten()
-            .copied()
-            .collect::<SiteDependencies>();
+        let sites = SiteDependencies::union_many(installed.sites.values());
         let compiled = installed.program.get();
         if compiled.byte_tops.contains_key(&value) {
             return Err(ExecutionError::MissingEntry(value));
@@ -3314,16 +3326,11 @@ impl<'code> InstalledProgram<'code> {
                 actual: arguments.len(),
             });
         }
-        let mut sites = self
-            .sites
-            .values()
-            .flatten()
-            .copied()
-            .collect::<SiteDependencies>();
+        let mut sites = SiteDependencies::union_many(self.sites.values());
         for argument in arguments {
             if let PreparedInput::Managed(handle) = argument {
                 if let Some(entry) = handles.handle(handle.raw) {
-                    sites.extend(&entry.sites);
+                    sites.merge(&entry.sites);
                 }
             }
         }
@@ -10565,6 +10572,7 @@ mod tests {
             .handle(resumed.raw())
             .unwrap()
             .sites
+            .to_set()
             .iter()
             .any(|site| site.owner() == issuer));
         assert!(machine.release(resumed));
@@ -10633,6 +10641,7 @@ mod tests {
                 .handle(imported.value.raw())
                 .unwrap()
                 .sites
+                .to_set()
                 .iter()
                 .next()
                 .unwrap();
@@ -10763,6 +10772,7 @@ mod tests {
             .handle(result.raw())
             .unwrap()
             .sites
+            .to_set()
             .iter()
             .all(|site| site.owner() == issuer));
         assert!(machine.release(*result));
@@ -10989,6 +10999,7 @@ mod tests {
                         .handle(value.raw())
                         .unwrap()
                         .sites
+                        .to_set()
                         .iter()
                         .map(|site| {
                             machine.programs[&site.owner()]

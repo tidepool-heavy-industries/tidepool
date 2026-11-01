@@ -35,10 +35,11 @@ struct BatchClosureSummary {
     imports: usize,
     source_edges: usize,
     site_slots: usize,
-    site_tokens: usize,
-    max_site_tokens: usize,
-    causal_members: usize,
-    max_causal_members: usize,
+    components: usize,
+    component_edges: usize,
+    largest_component: usize,
+    site_graph: tidepool_repr::shared_union::SharedUnionStats,
+    site_leaf_tokens: usize,
     closure_elapsed: std::time::Duration,
     installation_started: std::time::Instant,
 }
@@ -331,12 +332,143 @@ impl BatchLeaseRequest {
 
 pub struct BatchInstallReceipt {
     pub programs: Vec<ProgramId>,
-    /// For each installed program, the exact current-batch programs whose
-    /// executable imports it transitively consumes, including itself. Indices
-    /// refer to the same ordered `programs` receipt.
-    pub causal_members: Vec<BTreeSet<usize>>,
+    /// Exact executable dependency components, issued by this installation.
+    pub dependencies: BatchDependencyGraph,
     pub leases: Vec<NativeInstanceLease>,
     pub source_attachments: Vec<super::super::NativeInstanceAttachment>,
+}
+
+/// A dependency-first condensation of the admitted nonliteral source imports.
+/// Members index the receipt's programs; dependencies index earlier components.
+/// This carries direct edges, never an expanded transitive membership matrix.
+#[derive(Debug)]
+pub struct BatchDependencyGraph {
+    components: Vec<BatchDependencyComponent>,
+    component_for_program: Vec<usize>,
+}
+
+#[derive(Debug)]
+pub struct BatchDependencyComponent {
+    members: Vec<usize>,
+    dependencies: Vec<usize>,
+}
+
+impl BatchDependencyComponent {
+    pub fn members(&self) -> &[usize] {
+        &self.members
+    }
+
+    pub fn dependencies(&self) -> &[usize] {
+        &self.dependencies
+    }
+}
+
+impl BatchDependencyGraph {
+    pub fn components(&self) -> &[BatchDependencyComponent] {
+        &self.components
+    }
+
+    fn from_candidates(candidates: &[Candidate]) -> Self {
+        Self::from_edges(
+            candidates
+                .iter()
+                .map(|candidate| {
+                    candidate
+                        .image
+                        .import_slots
+                        .iter()
+                        .zip(&candidate.imports)
+                        .filter_map(|(slot, import)| match import {
+                            BatchImport::Source { group, .. } if slot.literal.is_none() => {
+                                Some(*group)
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+
+    // Iterative Kosaraju traversal: both discovery and component construction
+    // are stack bounded even for a long chain of admitted groups.
+    fn from_edges(edges: Vec<Vec<usize>>) -> Self {
+        let mut reverse = vec![Vec::new(); edges.len()];
+        for (source, targets) in edges.iter().enumerate() {
+            for &target in targets {
+                reverse[target].push(source);
+            }
+        }
+        let mut visited = vec![false; edges.len()];
+        let mut finished = Vec::with_capacity(edges.len());
+        for root in 0..edges.len() {
+            if visited[root] {
+                continue;
+            }
+            visited[root] = true;
+            let mut work = vec![(root, 0)];
+            while let Some((node, next)) = work.last_mut() {
+                if let Some(&child) = edges[*node].get(*next) {
+                    *next += 1;
+                    if !visited[child] {
+                        visited[child] = true;
+                        work.push((child, 0));
+                    }
+                } else {
+                    finished.push(*node);
+                    work.pop();
+                }
+            }
+        }
+        visited.fill(false);
+        let mut components = Vec::new();
+        for root in finished.into_iter().rev() {
+            if visited[root] {
+                continue;
+            }
+            visited[root] = true;
+            let mut work = vec![root];
+            let mut members = Vec::new();
+            while let Some(node) = work.pop() {
+                members.push(node);
+                for &parent in &reverse[node] {
+                    if !visited[parent] {
+                        visited[parent] = true;
+                        work.push(parent);
+                    }
+                }
+            }
+            members.sort_unstable();
+            components.push(BatchDependencyComponent {
+                members,
+                dependencies: Vec::new(),
+            });
+        }
+        components.reverse();
+        let mut component_for_program = vec![0; edges.len()];
+        for (component, members) in components.iter().enumerate() {
+            for &program in &members.members {
+                component_for_program[program] = component;
+            }
+        }
+        for (index, component) in components.iter_mut().enumerate() {
+            let mut dependencies = BTreeSet::new();
+            for &member in &component.members {
+                for &target in &edges[member] {
+                    let dependency = component_for_program[target];
+                    if dependency != index {
+                        debug_assert!(dependency < index);
+                        dependencies.insert(dependency);
+                    }
+                }
+            }
+            component.dependencies = dependencies.into_iter().collect();
+        }
+        Self {
+            components,
+            component_for_program,
+        }
+    }
 }
 
 struct Candidate {
@@ -523,7 +655,7 @@ impl PreparedMachine<'_> {
             return if requests.is_empty() {
                 Ok(BatchInstallReceipt {
                     programs: Vec::new(),
-                    causal_members: Vec::new(),
+                    dependencies: BatchDependencyGraph::from_edges(Vec::new()),
                     leases: Vec::new(),
                     source_attachments: Vec::new(),
                 })
@@ -727,83 +859,84 @@ impl PreparedMachine<'_> {
             candidates[index].sites.insert(slot, entry.sites.clone());
         }
         let closure_started = observation.map(|_| std::time::Instant::now());
-        let mut closure_rounds = 0usize;
-        let mut causal_members: Vec<BTreeSet<usize>> = (0..candidates.len())
-            .map(|index| BTreeSet::from([index]))
-            .collect();
-        loop {
-            if observation.is_some() {
-                closure_rounds += 1;
-            }
-            let previous_members = causal_members.clone();
-            let previous = candidates
+        let dependencies = BatchDependencyGraph::from_candidates(&candidates);
+        let mut component_sites =
+            Vec::<SiteDependencies>::with_capacity(dependencies.components.len());
+        for component in &dependencies.components {
+            let roots = component
+                .members
                 .iter()
-                .map(|candidate| {
-                    candidate
-                        .sites
-                        .values()
-                        .flatten()
-                        .copied()
-                        .collect::<SiteDependencies>()
-                })
-                .collect::<Vec<_>>();
-            let mut changed = false;
-            for (index, candidate) in candidates.iter_mut().enumerate() {
-                for (slot, origin) in candidate.image.import_slots.iter().zip(&candidate.imports) {
-                    if slot.literal.is_some() {
-                        continue;
-                    }
-                    if let BatchImport::Source { group, .. } = origin {
-                        let members = &mut causal_members[index];
-                        let before = members.len();
-                        members.extend(&previous_members[*group]);
-                        changed |= before != members.len();
-                        let sites = candidate.sites.entry(slot.slot).or_default();
-                        let before = sites.len();
-                        sites.extend(&previous[*group]);
-                        changed |= before != sites.len();
+                .flat_map(|&member| candidates[member].sites.values())
+                .chain(
+                    component
+                        .dependencies
+                        .iter()
+                        .map(|&dependency| &component_sites[dependency]),
+                );
+            component_sites.push(SiteDependencies::union_many(roots));
+        }
+        for candidate in &mut candidates {
+            for (slot, import) in candidate.image.import_slots.iter().zip(&candidate.imports) {
+                if let BatchImport::Source { group, .. } = import {
+                    if slot.literal.is_none() {
+                        // A slot keeps its target component's evidence, not the
+                        // broader aggregate of the importing component.
+                        candidate.sites.insert(
+                            slot.slot,
+                            component_sites[dependencies.component_for_program[*group]].clone(),
+                        );
                     }
                 }
-            }
-            if !changed {
-                break;
             }
         }
 
-        // Count existing containers only; diagnostics neither copy token sets
-        // nor retain candidate or source owners after installation.
+        // Count the physical shared graph once. Never expand reachability or
+        // enumerate repeated facts merely to report diagnostic totals.
         let closure_summary = closure_started.map(|started| {
             let closure_elapsed = started.elapsed();
-            let mut imports = 0usize;
-            let mut source_edges = 0usize;
-            let mut site_slots = 0usize;
-            let mut site_tokens = 0usize;
-            let mut max_site_tokens = 0usize;
-            for candidate in &candidates {
-                imports += candidate.imports.len();
-                source_edges += candidate
-                    .image
-                    .import_slots
-                    .iter()
-                    .zip(&candidate.imports)
-                    .filter(|(slot, origin)| {
-                        slot.literal.is_none() && matches!(origin, BatchImport::Source { .. })
-                    })
-                    .count();
-                site_slots += candidate.sites.len();
-                for sites in candidate.sites.values() {
-                    site_tokens += sites.len();
-                    max_site_tokens = max_site_tokens.max(sites.len());
-                }
-            }
+            let mut site_leaf_tokens = 0;
+            let site_graph = tidepool_repr::shared_union::SharedUnion::visit_leaves_many(
+                component_sites.iter().map(SiteDependencies::graph),
+                |leaf| site_leaf_tokens += leaf.len(),
+            );
             BatchClosureSummary {
-                imports,
-                source_edges,
-                site_slots,
-                site_tokens,
-                max_site_tokens,
-                causal_members: causal_members.iter().map(BTreeSet::len).sum(),
-                max_causal_members: causal_members.iter().map(BTreeSet::len).max().unwrap_or(0),
+                imports: candidates
+                    .iter()
+                    .map(|candidate| candidate.imports.len())
+                    .sum(),
+                source_edges: candidates
+                    .iter()
+                    .map(|candidate| {
+                        candidate
+                            .image
+                            .import_slots
+                            .iter()
+                            .zip(&candidate.imports)
+                            .filter(|(slot, import)| {
+                                slot.literal.is_none()
+                                    && matches!(import, BatchImport::Source { .. })
+                            })
+                            .count()
+                    })
+                    .sum(),
+                site_slots: candidates
+                    .iter()
+                    .map(|candidate| candidate.sites.len())
+                    .sum(),
+                components: dependencies.components.len(),
+                component_edges: dependencies
+                    .components
+                    .iter()
+                    .map(|component| component.dependencies.len())
+                    .sum(),
+                largest_component: dependencies
+                    .components
+                    .iter()
+                    .map(|component| component.members.len())
+                    .max()
+                    .unwrap_or(0),
+                site_graph,
+                site_leaf_tokens,
                 closure_elapsed,
                 installation_started: std::time::Instant::now(),
             }
@@ -941,12 +1074,14 @@ impl PreparedMachine<'_> {
         if let (Some(started), Some(summary)) = (observation, closure_summary) {
             tracing::debug!(target: "tidepool_codegen::image_install",
                 candidates = ids.len(), imports = summary.imports,
-                source_edges = summary.source_edges, closure_rounds,
-                causal_members_sum = summary.causal_members,
-                causal_members_max = summary.max_causal_members,
+                source_edges = summary.source_edges,
+                components = summary.components, component_edges = summary.component_edges,
+                largest_component = summary.largest_component,
                 site_import_slots = summary.site_slots,
-                site_tokens_sum = summary.site_tokens,
-                site_tokens_max = summary.max_site_tokens,
+                site_graph_nodes = summary.site_graph.nodes,
+                site_graph_edges = summary.site_graph.edges,
+                site_graph_leaves = summary.site_graph.leaves,
+                site_leaf_tokens = summary.site_leaf_tokens,
                 closure_ns = summary.closure_elapsed.as_nanos() as u64,
                 post_closure_install_ns = summary.installation_started.elapsed().as_nanos() as u64,
                 batch_total_ns = started.elapsed().as_nanos() as u64,
@@ -954,7 +1089,7 @@ impl PreparedMachine<'_> {
         }
         Ok(BatchInstallReceipt {
             programs: ids,
-            causal_members,
+            dependencies,
             leases,
             source_attachments,
         })
@@ -981,7 +1116,7 @@ impl PreparedMachine<'_> {
             // before commit or rollback, and rollback releases this root.
             let root = crate::old_space::OwnedRootCell::new(&self.machine, word as *mut u8)
                 .map_err(|cause| runtime_error(&self.machine, cause))?;
-            let sites = candidate.sites.values().flatten().copied().collect();
+            let sites = SiteDependencies::union_many(candidate.sites.values());
             let raw = self
                 .handles
                 .insert_handle_with_sites(root, RealmId::ROOT, export.rep, sites);
@@ -1185,6 +1320,58 @@ mod tests {
         ConstructorId, ExprFrame, FieldLayout, GlobalDecl, GlobalId, Group, HeapBinding, HeapRhs,
         ImportOwner, ModuleVersion, Signature, SignatureId, TopBinding, UpdatePolicy, ValueRef,
     };
+
+    // Independent worklist oracle used only by bounded test graphs.
+    fn reachable(edges: &[Vec<usize>], root: usize) -> BTreeSet<usize> {
+        let mut result = BTreeSet::new();
+        let mut work = vec![root];
+        while let Some(node) = work.pop() {
+            if result.insert(node) {
+                work.extend(&edges[node]);
+            }
+        }
+        result
+    }
+
+    fn receipt_reachability(graph: &BatchDependencyGraph) -> Vec<BTreeSet<usize>> {
+        let edges = graph
+            .components
+            .iter()
+            .map(|component| component.dependencies.clone())
+            .collect::<Vec<_>>();
+        graph
+            .component_for_program
+            .iter()
+            .map(|&component| {
+                reachable(&edges, component)
+                    .into_iter()
+                    .flat_map(|index| graph.components[index].members.iter().copied())
+                    .collect()
+            })
+            .collect()
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn dependency_components_match_independent_graph_reachability(
+            n in 1usize..12,
+            input in proptest::collection::vec((0usize..24, 0usize..24), 0..80),
+        ) {
+            let mut edges = vec![Vec::new(); n];
+            for (from, to) in input { edges[from % n].push(to % n); }
+            let expected = (0..n).map(|root| reachable(&edges, root)).collect::<Vec<_>>();
+            let graph = BatchDependencyGraph::from_edges(edges);
+            proptest::prop_assert_eq!(receipt_reachability(&graph), expected.clone());
+            proptest::prop_assert_eq!(graph.components.iter().map(|component| component.members.len()).sum::<usize>(), n);
+            for (index, component) in graph.components.iter().enumerate() {
+                proptest::prop_assert!(component.dependencies.iter().all(|dependency| *dependency < index));
+            }
+            for a in 0..n { for b in 0..n {
+                proptest::prop_assert_eq!(graph.component_for_program[a] == graph.component_for_program[b],
+                    expected[a].contains(&b) && expected[b].contains(&a));
+            }}
+        }
+    }
 
     fn linked_home(
         code: tidepool_repr::execution_schema::CertifiedGroupCode,
@@ -1572,7 +1759,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            receipt.causal_members,
+            receipt_reachability(&receipt.dependencies),
             vec![
                 BTreeSet::from([0]),
                 BTreeSet::from([0, 1]),
@@ -1583,7 +1770,7 @@ mod tests {
         let retained = machine.retain_top(programs[1], ValueId(0)).unwrap();
         let sibling = machine.retain_top(programs[2], ValueId(0)).unwrap();
         for handle in [retained, sibling] {
-            let sites = &machine.handles.handle(handle.raw()).unwrap().sites;
+            let sites = machine.handles.handle(handle.raw()).unwrap().sites.to_set();
             assert_eq!(sites.len(), 1);
             assert_eq!(sites.iter().next().unwrap().owner(), issuer);
         }
@@ -1615,6 +1802,7 @@ mod tests {
                 .handle(returned.raw())
                 .unwrap()
                 .sites
+                .to_set()
                 .iter()
                 .next()
                 .unwrap()
@@ -1644,7 +1832,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_causal_members_exclude_unrelated_instances_and_close_cycles() {
+    fn batch_dependency_components_exclude_unrelated_instances_and_close_cycles() {
         #[derive(Clone)]
         struct TraceBytes(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for TraceBytes {
@@ -1708,8 +1896,8 @@ mod tests {
             BTreeSet::from([0, 1]),
             BTreeSet::from([2]),
         ];
-        assert_eq!(first.causal_members, expected);
-        assert_eq!(second.causal_members, expected);
+        assert_eq!(receipt_reachability(&first.dependencies), expected);
+        assert_eq!(receipt_reachability(&second.dependencies), expected);
         for (first, second) in first.programs.iter().zip(&second.programs) {
             assert_ne!(first, second);
         }
@@ -1725,12 +1913,14 @@ mod tests {
                 "candidates=3",
                 "imports=3",
                 "source_edges=3",
-                "closure_rounds=2",
-                "causal_members_sum=5",
-                "causal_members_max=2",
+                "components=2",
+                "component_edges=0",
+                "largest_component=2",
                 "site_import_slots=3",
-                "site_tokens_sum=0",
-                "site_tokens_max=0",
+                "site_graph_nodes=0",
+                "site_graph_edges=0",
+                "site_graph_leaves=0",
+                "site_leaf_tokens=0",
             ] {
                 assert!(
                     summary.split_whitespace().any(|token| token == field),
