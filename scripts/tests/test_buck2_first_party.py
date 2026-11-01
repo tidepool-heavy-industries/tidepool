@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from scripts.tests.test_buck2_profiles import resolve as profile_rules
 
 
@@ -1255,14 +1256,40 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.write('exomonad/actor/src/lib.rs', '#[test] fn discovery() {}\n')
         result = self.generate('--package', 'exomonad-actor')
         self.assertEqual(result.returncode, 0, result.stderr)
-        group = self.rule('exomonad/actor', 'exomonad_actor_owned_tests', 'tidepool_rust_test_cases')
-        self.assertEqual(group['resource_env']['EXOMONAD_WORKSPACE_GITLINK'],
-                         '$(location //build/rust:workspace_gitlink)')
-        self.assertEqual(group['resource_env']['EXOMONAD_WORKSPACE_GIT_BUNDLE'],
-                         '$(location //build/rust:workspace_git_bundle)')
-        self.assertEqual(group['resource_env']['TIDEPOOL_WORKSPACE_TEST_GIT'],
-                         '$(location toolchains//:exomonad_runtime_tools)/bin/git')
-        self.assertNotIn('//exomonad/examples/workspace:shipped_skills', group['resources'])
+        for name in ('exomonad_actor_owned_tests', 'exomonad_actor_pure_tests'):
+            group = self.rule('exomonad/actor', name, 'tidepool_rust_test_cases')
+            self.assertEqual(group['resource_env']['EXOMONAD_WORKSPACE_GITLINK'],
+                             '$(location //build/rust:workspace_gitlink)')
+            self.assertEqual(group['resource_env']['EXOMONAD_WORKSPACE_GIT_BUNDLE'],
+                             '$(location //build/rust:workspace_git_bundle)')
+            self.assertEqual(group['resource_env']['TIDEPOOL_WORKSPACE_TEST_GIT'],
+                             '$(location toolchains//:exomonad_runtime_tools)/bin/git')
+            self.assertNotIn('//exomonad/examples/workspace:shipped_skills', group['resources'])
+        group = self.rule('exomonad/actor', 'exomonad_actor_pure_tests', 'tidepool_rust_test_cases')
+        required = {'EXOMONAD_WORKSPACE_GITLINK', 'EXOMONAD_WORKSPACE_GIT_BUNDLE',
+                    'TIDEPOOL_WORKSPACE_TEST_GIT'}
+        self.assertEqual(set(group['resource_env']), required)
+        self.assertEqual(set(group['resources']), {'//build/rust:workspace_gitlink',
+                         '//build/rust:workspace_git_bundle', 'toolchains//:exomonad_runtime_tools'})
+        contract = self.family_contract('exomonad/actor', 'exomonad_actor_unit_tests')
+        family = contract['families']['pure']
+        self.assertEqual(family['compiler'], 'none')
+        self.assertEqual(set(family['resource_env']), required |
+                         {'TIDEPOOL_TEST_SYSTEMCTL', 'TIDEPOOL_TEST_SYSTEMD_RUN'})
+        # Exercise the consumer projection with the actual generated family:
+        # declaration in the unit owner alone does not retain a child's inputs.
+        spec = importlib.util.spec_from_file_location(
+            'catalog_projection_runner', GENERATOR.parent.parent / 'build/rust/isolated-libtest.py')
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        selected = {key: '/declared/' + key for key in required}
+        unselected = {'TIDEPOOL_EXTRACT': '/compiler', 'TIDEPOOL_GHC': '/ghc',
+                      'TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT': '/deployment',
+                      'TIDEPOOL_BROWSER_DRIVER': '/browser'}
+        declared = selected | unselected
+        with patch.dict(os.environ, declared, clear=True):
+            projected = runner.project_family_environment(family, declared)
+        self.assertEqual(projected, selected)
 
 
 

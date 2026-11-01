@@ -751,6 +751,14 @@ class RuntimeInputs:
     companion_executables: dict[str, str] = field(default_factory=dict)
 
 
+def workspace_git_inputs():
+    return RuntimeInputs(resource_env={
+        "EXOMONAD_WORKSPACE_GITLINK": "$(location //build/rust:workspace_gitlink)",
+        "EXOMONAD_WORKSPACE_GIT_BUNDLE": "$(location //build/rust:workspace_git_bundle)",
+        "TIDEPOOL_WORKSPACE_TEST_GIT": "$(location toolchains//:exomonad_runtime_tools)/bin/git",
+    }, resources=["//build/rust:workspace_gitlink", "//build/rust:workspace_git_bundle", "toolchains//:exomonad_runtime_tools"])
+
+
 def test_runtime_inputs(package_name, target_name, unit=False):
     inputs = RuntimeInputs()
     env = inputs.env
@@ -873,10 +881,9 @@ def test_runtime_inputs(package_name, target_name, unit=False):
         resources.append("toolchains//:jev_sources")
         resource_env["TIDEPOOL_JEV_WORKSPACE_DIR"] = "$(location //exomonad/examples/workspace:facade_test_sources)/.exomonad"
         resources.append("//exomonad/examples/workspace:facade_test_sources")
-        resource_env["EXOMONAD_WORKSPACE_GITLINK"] = "$(location //build/rust:workspace_gitlink)"
-        resource_env["EXOMONAD_WORKSPACE_GIT_BUNDLE"] = "$(location //build/rust:workspace_git_bundle)"
-        resource_env["TIDEPOOL_WORKSPACE_TEST_GIT"] = "$(location toolchains//:exomonad_runtime_tools)/bin/git"
-        resources.extend(["//build/rust:workspace_gitlink", "//build/rust:workspace_git_bundle", "toolchains//:exomonad_runtime_tools"])
+        workspace = workspace_git_inputs()
+        resource_env.update(workspace.resource_env)
+        resources.extend(workspace.resources)
     if package_name == "exomonad-worktree" and not unit and target_name == "worktree":
         for variable, name in (
             ("EXOMONAD_BINDING_DIRECTORY_FAULT_LIBRARY", "binding_directory_fault"),
@@ -1178,7 +1185,7 @@ def unit_families(package, target):
             "resident_actor::owned_workbench::model_tests::closed_notebook_realm_cleanup_preserves_forward_and_entry_fences",
         ]
         return {
-            "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": pure, "exact": pure_cases}),
+            "pure": TestFamily(CompilerOwnership.NONE, workspace_git_inputs(), {"modules": pure, "exact": pure_cases}),
             "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": owned, "exclude_exact": pure_cases, "exclude_modules": ["resident_actor::commands::render::tests"]}, delegated=True),
         }
     if package == "tidepool-extract-cmd":

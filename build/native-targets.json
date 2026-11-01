@@ -837,8 +837,11 @@
               ]
             },
             "resource_env": [
+              "EXOMONAD_WORKSPACE_GITLINK",
+              "EXOMONAD_WORKSPACE_GIT_BUNDLE",
               "TIDEPOOL_TEST_SYSTEMCTL",
-              "TIDEPOOL_TEST_SYSTEMD_RUN"
+              "TIDEPOOL_TEST_SYSTEMD_RUN",
+              "TIDEPOOL_WORKSPACE_TEST_GIT"
             ]
           }
         },
