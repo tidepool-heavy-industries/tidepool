@@ -2948,7 +2948,7 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
         assert_eq!(left.type_identity, right.type_identity);
         assert!(
             left.types.same_authenticated_interfaces(&right.types),
-            "shared sites consume the producer's exact published TYPE acquisition"
+            "composition requires identical authenticated TYPE acquisitions"
         );
         assert!(
             !left
