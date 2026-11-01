@@ -460,7 +460,12 @@ Diagnostic hosts do not automatically restart after any failure. Before the
 compiler starts, the run registers a process-free systemd failure target. Either
 leaf's failure activates this target, which stops the exact run slice and its
 host/compiler leaves; each leaf uses `OOMPolicy=kill` and a two-second stop grace.
-The aggregate hard limit remains enforced throughout. This is manager-owned
+The host also binds to the exact once-only compiler scope, so a compiler lost
+between readiness verification and host launch cannot be restarted by that
+launch. The once-only scope is the launch gate; the failure target is a stop
+signal, not a permanent latch against empty-slice activation. Forward process
+verification also requires the same active scope invocation. The aggregate hard
+limit remains enforced throughout. This is manager-owned
 fail-stop, not atomic kernel OOM grouping across sibling units. Killing the
 compiler owner can leave retirement unconfirmed. Same-run diagnostic restart is
 conservatively refused; retain cleanup evidence and start a fresh run after

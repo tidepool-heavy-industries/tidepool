@@ -159,13 +159,19 @@ impl RunResourceSelection {
             .iter()
             .position(|arg| arg == "--")
             .expect("owned systemd invocation");
-        command.args.insert(
-            boundary,
-            format!("--property=OnFailure={}", self.failure_name()),
-        );
-        command
-            .args
-            .insert(boundary, "--property=TimeoutStopSec=2s".into());
+        // Binding to the exact once-only compiler scope closes the readiness-to-
+        // host-start race: the manager refuses a lost scope and stops a host
+        // that loses it. A failed scope is never recreated by this dependency.
+        for property in [
+            format!("OnFailure={}", self.failure_name()),
+            format!("BindsTo=exomonad-compiler-{}.scope", self.run_id),
+            format!("After=exomonad-compiler-{}.scope", self.run_id),
+            "TimeoutStopSec=2s".into(),
+        ] {
+            command
+                .args
+                .insert(boundary, format!("--property={property}"));
+        }
         command
     }
     pub fn compiler_scope(&self, command: ProcessInvocation) -> ProcessInvocation {
@@ -316,12 +322,10 @@ impl RunSliceControls<'_> {
     }
 
     fn matches_failure_fragment(&self, fragment: &Path) -> bool {
-        if fragment == self.failure_unit {
-            return true;
-        }
-        self.runtime_failure_link()
-            .is_ok_and(|expected| fragment == expected)
-            && std::fs::read_link(fragment).is_ok_and(|target| target == self.failure_unit)
+        self.runtime_failure_link().is_ok_and(|link| {
+            std::fs::read_link(&link).is_ok_and(|target| target == self.failure_unit)
+                && (fragment == self.failure_unit || fragment == link)
+        })
     }
 
     async fn verify_failure_retired(&self) -> io::Result<()> {
@@ -433,8 +437,43 @@ impl RunSliceControls<'_> {
         Ok(group)
     }
 
+    async fn compiler_scope_state(&self) -> io::Result<String> {
+        systemctl(&[
+            "show",
+            &format!("exomonad-compiler-{}.scope", self.run_id),
+            "--property=LoadState,ActiveState,InvocationID,Result",
+        ])
+        .await
+    }
+
+    async fn running_compiler_epoch(&self) -> io::Result<String> {
+        let observed = self.compiler_scope_state().await?;
+        let values = fields(&observed);
+        if values.get("ActiveState") != Some(&"active")
+            || !values.get("InvocationID").is_some_and(|id| !id.is_empty())
+        {
+            return Err(invalid(format!(
+                "exact run compiler scope is not active: {observed}"
+            )));
+        }
+        Ok(values["InvocationID"].to_owned())
+    }
+
     pub async fn observe(&self) -> io::Result<RunResourceObservation> {
         self.verify_failure_target().await?;
+        // An initial empty budget legitimately precedes scope creation. A
+        // retained terminal scope cannot become available through a later
+        // empty-slice start; the once-only scope is the host's manager gate.
+        let scope = self.compiler_scope_state().await?;
+        let state = fields(&scope);
+        if state.get("ActiveState") == Some(&"failed")
+            || (state.get("InvocationID").is_some_and(|id| !id.is_empty())
+                && state.get("ActiveState") != Some(&"active"))
+        {
+            return Err(invalid(format!(
+                "run compiler scope already terminated: {scope}"
+            )));
+        }
         let state = systemctl(&["show", self.failure_name(), "--property=ActiveState"]).await?;
         if fields(&state).get("ActiveState") != Some(&"inactive") {
             return Err(invalid(format!("diagnostic run failure boundary already triggered; manual recovery required: {state}")));
@@ -475,6 +514,7 @@ impl RunSliceControls<'_> {
 
     /// PID membership is an observation, not an owner/epoch credential.
     pub async fn verify_process(&self, pid: u32) -> io::Result<RunProcessObservation> {
+        let compiler_epoch = self.running_compiler_epoch().await?;
         let start_ticks = process_start_ticks(pid)?;
         let group = self.observe().await?;
         let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
@@ -491,7 +531,10 @@ impl RunSliceControls<'_> {
             return Err(invalid(format!("selected run process pid={pid} is outside issued budget {:?}; observed_membership={path:?}", group.cgroup)));
         }
         let current_membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
-        if process_start_ticks(pid)? != start_ticks || current_membership != membership {
+        if process_start_ticks(pid)? != start_ticks
+            || current_membership != membership
+            || self.running_compiler_epoch().await? != compiler_epoch
+        {
             return Err(invalid(format!(
                 "process identity or membership changed during verification for pid={pid}"
             )));
@@ -724,6 +767,33 @@ mod tests {
             .unwrap();
         let observation = selection.admit().await.unwrap();
         let result = async {
+            let link = selection.controls()?.runtime_failure_link()?;
+            if std::fs::read_link(&link)? != selection.failure_unit {
+                return Err(invalid("fixture link was not issued by selected owner"));
+            }
+            let foreign = directory.path().join("foreign.target");
+            std::fs::write(&foreign, b"[Unit]\nDescription=Foreign fixture artifact\n")?;
+            std::fs::remove_file(&link)?;
+            std::os::unix::fs::symlink(&foreign, &link)?;
+            let fragment_rejected = !selection
+                .controls()?
+                .matches_failure_fragment(&selection.failure_unit);
+            let refused = selection.stop().await;
+            let preserved = std::fs::read_link(&link).ok();
+            if preserved.as_ref() == Some(&foreign) {
+                std::fs::remove_file(&link)?;
+            } else if std::fs::symlink_metadata(&link).is_ok() {
+                return Err(invalid("fixture link has an unknown replacement"));
+            }
+            systemctl(&[
+                "link",
+                "--runtime",
+                selection.failure_unit.to_str().unwrap(),
+            ])
+            .await?;
+            if !fragment_rejected || refused.is_ok() || preserved.as_ref() != Some(&foreign) {
+                return Err(invalid("foreign runtime link was accepted or mutated"));
+            }
             systemctl(&[
                 "set-property",
                 "--runtime",
@@ -849,7 +919,7 @@ mod tests {
             launch
         };
         let roles: &[&str] = if launch_host {
-            &["host", "compiler", "sibling"]
+            &["compiler", "host", "sibling"]
         } else {
             &["compiler", "sibling"]
         };
@@ -862,12 +932,19 @@ mod tests {
                     .args(launch.args).env("EXOMONAD_BUDGET_TEST_DIRECTORY", directory.path())
                     .env("EXOMONAD_BUDGET_TEST_ROLE", role).spawn()?;
                 children.push(child);
+                if role == "compiler" {
+                    let ready_by = tokio::time::Instant::now() + Duration::from_secs(5);
+                    while !directory.path().join("compiler.json").exists() {
+                        if tokio::time::Instant::now() >= ready_by { return Err(invalid("compiler scope did not enter before host launch")); }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
             }
             let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
             let mut processes = BTreeMap::new();
             for &role in roles {
                 let path = directory.path().join(format!("{role}.json"));
-                while !path.exists() {
+                while !path.exists() || !directory.path().join(format!("{role}.heartbeat")).exists() {
                     if tokio::time::Instant::now() >= deadline { return Err(invalid("fixture did not enter its actual unit")); }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -880,6 +957,7 @@ mod tests {
                 }
             }
             let before = owner.observe().await?;
+            let compiler_epoch = systemctl(&["show", &compiler_unit, "--property=InvocationID"]).await?;
             let sibling_before = std::fs::read_to_string(directory.path().join("sibling.heartbeat"))?;
             std::fs::write(directory.path().join("allocate"), b"go")?;
             loop {
@@ -913,6 +991,28 @@ mod tests {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {},
                     Ok(current) if current != ticks => {},
                     other => return Err(invalid(format!("original {role} process termination unconfirmed: {other:?}"))),
+                }
+            }
+            if !launch_host {
+                let launch = helper("host");
+                let result = tokio::time::timeout(Duration::from_secs(5), tokio::process::Command::new(std::env::var_os("TIDEPOOL_TEST_SYSTEMD_RUN").ok_or_else(|| invalid("declared systemd-run required"))?)
+                    .args(launch.args).output()).await.map_err(|_| invalid("late host refusal was not bounded"))??;
+                let current_epoch = systemctl(&["show", &compiler_unit, "--property=InvocationID"]).await?;
+                let host_execution = systemctl(&["show", &host_unit, "--property=LoadState,ActiveState,ExecMainPID,ExecMainStartTimestampMonotonic"]).await?;
+                eprintln!("late_host_refusal {}", serde_json::json!({"run":run,"client_success":result.status.success(),"stderr":String::from_utf8_lossy(&result.stderr),"compiler_epoch_before":compiler_epoch,"compiler_epoch_after":current_epoch,"host_execution":host_execution}));
+                // systemd-run --wait can return0 after a dependency job fails.
+                // The manager's execution fields and independent helper entry
+                // establish whether the requested process actually ran.
+                if directory.path().join("host.json").exists() || compiler_epoch != current_epoch
+                    || !fields(&compiler_epoch).get("InvocationID").is_some_and(|id| !id.is_empty())
+                    || fields(&host_execution).get("ExecMainPID") != Some(&"0")
+                    || fields(&host_execution).get("ExecMainStartTimestampMonotonic") != Some(&"0") {
+                    return Err(invalid("late host executed or changed the selected compiler epoch"));
+                }
+                let scope = owner.compiler_scope_state().await?;
+                if fields(&scope).get("ActiveState") != Some(&"failed") || fields(&scope).get("Result") != Some(&"oom-kill")
+                    || owner.observe().await.is_ok() || owner.verify_process(processes["compiler"].0).await.is_ok() {
+                    return Err(invalid(format!("terminal compiler scope became available after late host attempt: {scope}")));
                 }
             }
             let (sibling_pid, sibling_ticks) = processes["sibling"];
