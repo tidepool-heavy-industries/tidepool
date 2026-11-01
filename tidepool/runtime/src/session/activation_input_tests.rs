@@ -10160,7 +10160,7 @@ fn historical_response_poll_retains_authenticated_result_type() {
     let (root, recipe) = InputFixture::source_recipe_with_imports(
         false,
         &[
-            "Control.Monad.Freer (Eff)",
+            "Control.Monad.Freer (Eff, Member)",
             "qualified Tidepool.Agent.Reply.Internal as Reply",
             "qualified Data.Text as Text",
         ],
@@ -10174,6 +10174,7 @@ fn historical_response_poll_retains_authenticated_result_type() {
     );
     // The internal Request is only a typed carrier to reach the actual parked
     // observation site. No actor request or reply authority is exercised.
+    let mut expected = None;
     for (label, source) in [
         (
             "direct",
@@ -10183,6 +10184,7 @@ fn historical_response_poll_retains_authenticated_result_type() {
             "historical",
             include_str!("fixtures/historical-response-poll-demand.hs"),
         ),
+        ("historical_polymorphic_effects", "observed <- historicalPollPoly (Reply.Request (Reply.RequestId 17) (Ref.internalAgentRef 17 1))"),
     ] {
         let previous = resident.public_context();
         let execution = begin_fixture_execution(&mut resident);
@@ -10243,9 +10245,9 @@ fn historical_response_poll_retains_authenticated_result_type() {
         assert!(resident.abort_continuation(hole.cont_id()).is_ok());
         resident.set_run_context(previous).unwrap();
         resident.retire_scope(execution.private_scope());
-        assert!(
-            result.is_ok(),
-            "{label} original result type must authenticate: {result:?}"
-        );
+        let result = result.unwrap_or_else(|error| panic!("{label} original result type must authenticate: {error}"));
+        assert_eq!(result.signature().presentation(), "ResponseResult Text");
+        if let Some(expected) = &expected { assert_eq!(&result, expected); }
+        else { expected = Some(result); }
     }
 }

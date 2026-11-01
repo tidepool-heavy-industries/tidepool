@@ -1071,7 +1071,7 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
             captured <- listDirectory (work </> "package-interfaces")
             unless (not (null captured)) (fail "native writer omitted captured package interfaces")
             (packageRows,packageLinks) <- case deserialiseFromBytes decodeTerm (BL.fromStrict certificate) of
-              Right (rest,TList [TString "TPCERT",TInt 13,TList
+              Right (rest,TList [TString "TPCERT",TInt 14,TList
                 [TString "ordinary",_,_,TList rows,_,_,_,_,_,links]]) | BL.null rest -> pure (rows,links)
               _ -> fail "native writer emitted a malformed package witness table"
             ordinaryStageId <- case packageLinks of
@@ -1118,7 +1118,7 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                 void (publishStagedOriginalProducts prepared staged)
                 stageCertificate <- BS.readFile (segmentDirectory </> "certified-products.cbor")
                 case deserialiseFromBytes decodeTerm (BL.fromStrict stageCertificate) of
-                  Right (rest,TList [TString "TPCERT",TInt 13,TList
+                  Right (rest,TList [TString "TPCERT",TInt 14,TList
                     [TString "segment-originals",TList modules,_,TList witnesses,_,_,_,_,_]])
                     | BL.null rest -> do
                       let references = Set.fromList
@@ -1137,7 +1137,7 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                     (fail "source-only item acquired retained value inputs")
                 itemCertificate <- BS.readFile (itemDirectory </> "certified-products.cbor")
                 case deserialiseFromBytes decodeTerm (BL.fromStrict itemCertificate) of
-                  Right (rest,TList [TString "TPCERT",TInt 13,TList
+                  Right (rest,TList [TString "TPCERT",TInt 14,TList
                     [TString "segment-item",_,_,TList
                       [TInt 2,TBytes stageId,TBytes programSha,TString target,TList _,TList _,TList []]]])
                     | BL.null rest

@@ -2725,9 +2725,48 @@ pub struct SelectedNativeSites {
     sites: BTreeMap<u64, IssuedNativeSite>,
 }
 
+#[derive(Clone)]
+enum IssuedSiteMetadata {
+    Unavailable,
+    Complete(Arc<crate::YieldSite>),
+    Incomplete(Arc<crate::YieldSite>),
+}
+
+impl std::fmt::Debug for IssuedSiteMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("Unavailable"),
+            Self::Complete(site) => f.debug_tuple("Complete").field(&site.site).finish(),
+            Self::Incomplete(site) => f.debug_tuple("Incomplete").field(&site.site).finish(),
+        }
+    }
+}
+
+impl IssuedSiteMetadata {
+    fn known(&self) -> Option<&Arc<crate::YieldSite>> {
+        match self {
+            Self::Unavailable => None,
+            Self::Complete(site) | Self::Incomplete(site) => Some(site),
+        }
+    }
+    fn complete(&self) -> bool {
+        matches!(self, Self::Complete(_))
+    }
+    // Callers validate known metadata agreement before this infallible join.
+    fn merge(&mut self, other: &Self) {
+        let complete = self.complete() && other.complete();
+        let known = self.known().or_else(|| other.known()).cloned();
+        *self = match (complete, known) {
+            (true, Some(site)) => Self::Complete(site),
+            (false, Some(site)) => Self::Incomplete(site),
+            (_, None) => Self::Unavailable,
+        };
+    }
+}
+
 #[derive(Clone, Debug)]
 struct IssuedNativeSite {
-    metadata: Option<Arc<crate::YieldSite>>,
+    metadata: IssuedSiteMetadata,
     row: tidepool_repr::execution_schema::SiteRow,
     types: Arc<tidepool_repr::type_graph::TypeGraph>,
 }
@@ -2736,7 +2775,8 @@ impl IssuedNativeSite {
     fn same_selected_acquisitions(&self, other: &Self) -> bool {
         self.row == other.row
             && Arc::ptr_eq(&self.types, &other.types)
-            && match (&self.metadata, &other.metadata) {
+            && self.metadata.complete() == other.metadata.complete()
+            && match (self.metadata.known(), other.metadata.known()) {
                 (Some(left), Some(right)) => left.same_metadata(right),
                 (None, None) => true,
                 _ => false,
@@ -2746,7 +2786,7 @@ impl IssuedNativeSite {
 
 impl IssuedNativeSite {
     fn matches(&self, other: &Self) -> Result<bool, CompileError> {
-        if let (Some(left), Some(right)) = (&self.metadata, &other.metadata) {
+        if let (Some(left), Some(right)) = (self.metadata.known(), other.metadata.known()) {
             if !left.same_metadata(right) {
                 return Ok(false);
             }
@@ -2807,7 +2847,10 @@ impl SelectedNativeSites {
         let incoming = IssuedNativeSite {
             row,
             types,
-            metadata,
+            metadata: metadata.map_or(
+                IssuedSiteMetadata::Unavailable,
+                IssuedSiteMetadata::Complete,
+            ),
         };
         if let Some(previous) = self.sites.get_mut(&incoming.row.site) {
             if !previous.matches(&incoming)? {
@@ -2816,9 +2859,7 @@ impl SelectedNativeSites {
                     incoming.row.site
                 )));
             }
-            if incoming.metadata.is_none() {
-                previous.metadata = None;
-            }
+            previous.metadata.merge(&incoming.metadata);
         } else {
             self.sites.insert(incoming.row.site, incoming);
         }
@@ -2826,9 +2867,10 @@ impl SelectedNativeSites {
     }
 
     pub fn observations(&self) -> impl Iterator<Item = &crate::YieldSite> {
-        self.sites
-            .values()
-            .filter_map(|site| site.metadata.as_deref())
+        self.sites.values().filter_map(|site| match &site.metadata {
+            IssuedSiteMetadata::Complete(metadata) => Some(metadata.as_ref()),
+            _ => None,
+        })
     }
 
     /// Retain issued authority atomically when live programs are composed.
@@ -2846,9 +2888,7 @@ impl SelectedNativeSites {
             self.sites
                 .entry(*id)
                 .and_modify(|held| {
-                    if incoming.metadata.is_none() {
-                        held.metadata = None;
-                    }
+                    held.metadata.merge(&incoming.metadata);
                 })
                 .or_insert_with(|| incoming.clone());
         }
@@ -2873,7 +2913,7 @@ impl SelectedNativeSites {
             if let Some(issued) = self.sites.get(&observed.site) {
                 if issued
                     .metadata
-                    .as_ref()
+                    .known()
                     .is_some_and(|metadata| !metadata.same_metadata(observed))
                 {
                     return Err(failure(format!(
@@ -4742,6 +4782,89 @@ fn failure(error: impl std::fmt::Display) -> CompileError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_site_composition_preserves_conflicts_through_legacy_participation() {
+        use tidepool_repr::execution_schema::{testing, SiteDelivery, SiteRow, TypeNodeId};
+        let graph = testing::closed_type_graph(
+            testing::identity("Fixture", "Completion"),
+            tidepool_repr::type_graph::DeclarationForm::Data,
+        );
+        let row = SiteRow {
+            site: 17,
+            origin: "Fixture.helper".into(),
+            ordinal: 0,
+            delivery: SiteDelivery::HostAnswer,
+            wire: TypeNodeId(0),
+            inputs: vec![],
+        };
+        let metadata = |ty: &str| {
+            Arc::new(crate::YieldSite {
+                site: 17,
+                origin: row.origin.clone(),
+                ordinal: 0,
+                ty: ty.into(),
+                modules: vec![],
+                heads: vec![],
+                inputs: vec![],
+                input_type_witnesses: vec![],
+                reply_declaration: None,
+                request_type_signatures: None,
+            })
+        };
+        let make = |metadata| {
+            let mut sites = SelectedNativeSites::default();
+            sites
+                .insert_issued_with_metadata(row.clone(), graph.clone(), metadata)
+                .unwrap();
+            sites
+        };
+        let a = make(Some(metadata("A")));
+        let legacy = make(None);
+        let b = make(Some(metadata("B")));
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let inputs = [&a, &legacy, &b];
+            let mut actual = SelectedNativeSites::default();
+            let mut refused = false;
+            for index in order {
+                let before = actual.clone();
+                if actual.merge(inputs[index]).is_err() {
+                    assert!(
+                        actual.same_selected_acquisitions(&before),
+                        "refusal is atomic"
+                    );
+                    refused = true;
+                    break;
+                }
+            }
+            assert!(
+                refused,
+                "known conflicting metadata cannot disappear through a legacy input"
+            );
+        }
+        for inputs in [[&a, &legacy, &a], [&legacy, &a, &a], [&a, &a, &legacy]] {
+            let mut actual = SelectedNativeSites::default();
+            for input in inputs {
+                actual.merge(input).unwrap();
+            }
+            assert_eq!(actual.ids().collect::<Vec<_>>(), [17]);
+            assert_eq!(
+                actual.observations().count(),
+                0,
+                "legacy participation grants no typed observation"
+            );
+            let before = actual.clone();
+            assert!(actual.merge(&b).is_err());
+            assert!(actual.same_selected_acquisitions(&before));
+        }
+    }
+
     #[test]
     fn selected_native_sites_compose_semantically_and_refuse_conflicts_atomically() {
         use super::*;

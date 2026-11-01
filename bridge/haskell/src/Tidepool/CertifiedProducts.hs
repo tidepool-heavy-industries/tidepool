@@ -1254,6 +1254,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
       case failures of
         first : _ -> pure (Left first)
         [] -> do
+          metadataIndex <- either fail (pure . Map.fromList) moduleSiteMetadata
           let targetRowsReady =
                 [(target, witnesses) | (target, Right witnesses) <- targetRows]
           targetRootsFromWitnesses <- Map.fromList <$> forM targetRowsReady (\(target,witnesses) -> do
@@ -1291,12 +1292,12 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                 (canonicalIndices Map.! provisional)
               (moduleReferenceRows, targetReferenceRows) =
                 splitAt (length moduleRows) referenceRows
-              byModule = Map.map reverse $ Map.fromListWith (++)
-                [ ((productUnit product, productModule product),
-                   [(candidateGroupOrdinal group, map encodeReference referenceIndices,
-                     Map.findWithDefault Nothing (productUnit product,productModule product,candidateGroupOrdinal group)
-                       (Map.fromList (either (const []) id moduleSiteMetadata)))])
-                | ((product, group, _), referenceIndices) <- zip moduleRows moduleReferenceRows ]
+          moduleRowsWithMetadata <- forM (zip moduleRows moduleReferenceRows) $ \((product,group,_),references) -> do
+            let key = (productUnit product,productModule product,candidateGroupOrdinal group)
+            metadata <- maybe (fail "original group metadata census is incomplete") pure (Map.lookup key metadataIndex)
+            pure ((productUnit product,productModule product),
+              [(candidateGroupOrdinal group,map encodeReference references,metadata)])
+          let byModule = Map.map reverse (Map.fromListWith (++) moduleRowsWithMetadata)
               encodedModules =
                 [ encodeModule withTypedSites product (Map.findWithDefault []
                     (productUnit product, productModule product) byModule)

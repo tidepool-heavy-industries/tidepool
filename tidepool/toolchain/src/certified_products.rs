@@ -179,12 +179,27 @@ impl AuthenticatedTargetImports {
 
 /// Compiler-sealed typed observations paired with one exact original group.
 /// Unavailable legacy metadata is represented by None at the owning group.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 pub struct TypedSiteCompanion {
     bytes: Arc<[u8]>,
     sites: Arc<[Arc<crate::YieldSite>]>,
     positions: BTreeMap<u64, usize>,
 }
+
+impl std::fmt::Debug for TypedSiteCompanion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypedSiteCompanion")
+            .field("bytes", &self.bytes.len())
+            .field("sites", &self.sites.len())
+            .finish()
+    }
+}
+impl PartialEq for TypedSiteCompanion {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.bytes, &other.bytes) || self.bytes == other.bytes
+    }
+}
+impl Eq for TypedSiteCompanion {}
 
 impl TypedSiteCompanion {
     fn decode(bytes: &[u8], operation: &InventoryOperation) -> CertResult<Arc<Self>> {
@@ -3449,7 +3464,7 @@ fn validate_global_witness(
     Ok(selected.owner.clone())
 }
 
-/// Decode the worker's bounded ordinary `TPCERT13` tuple with exact owner rows shared
+/// Decode the worker's bounded ordinary `TPCERT14` tuple with exact owner rows shared
 /// through an immutable dictionary. Older ownership formats are refused.
 /// Original groups and executable targets preserve their ordered witnesses.
 pub fn decode_receipt(bytes: &[u8]) -> CertResult<CertifiedReceipt> {
@@ -13156,6 +13171,9 @@ fn validate_inherited_group_headers(
         ));
     }
     for (group, (ordinal, binders, globals)) in product.groups.iter().zip(&witness.groups) {
+        if let Some(metadata) = witness.site_metadata.get(ordinal) {
+            metadata.validate_for(group)?;
+        }
         if group.original_ordinal() != *ordinal
             || group.binders() != binders
             || group.globals().len() != globals.len()
@@ -15436,6 +15454,192 @@ pub(crate) mod tests {
                     .expect("actual segment HOME contracts"),
             ));
         }
+    }
+
+    fn typed_site_companion_fixture(
+        site: u64,
+        origin: &str,
+        input: bool,
+    ) -> Arc<TypedSiteCompanion> {
+        let values = value_array([value_array([
+            Value::Integer(site.into()),
+            value_text(origin),
+            Value::Integer(0.into()),
+            value_text("Completion"),
+            value_array([]),
+            value_array([]),
+            value_array(if input {
+                vec![value_array([
+                    value_text("Completion"),
+                    value_array([]),
+                    value_array([]),
+                ])]
+            } else {
+                vec![]
+            }),
+            Value::Null,
+            value_array(if input { vec![Value::Null] } else { vec![] }),
+            Value::Null,
+        ])]);
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&values, &mut bytes).unwrap();
+        TypedSiteCompanion::decode(&bytes, &InventoryOperation::new(Default::default())).unwrap()
+    }
+
+    #[test]
+    fn typed_site_home_codec_preserves_legacy_absence_and_issued_empty_census() {
+        let owner = inherited_owner("TypedCodec");
+        let mut group = inherited_group(
+            &owner,
+            PendingImportOwner::Retained {
+                identity: testing::identity("Value", "x"),
+                generation: 1,
+            },
+        );
+        let legacy = encode_home_certification(&owner, &[group.clone()], &BTreeMap::new()).unwrap();
+        let empty =
+            TypedSiteCompanion::decode(&[0x80], &InventoryOperation::new(Default::default()))
+                .unwrap();
+        group.site_metadata = Some(empty.clone());
+        let issued = encode_home_certification(&owner, &[group.clone()], &BTreeMap::new()).unwrap();
+        assert_ne!(sha(&legacy), sha(&issued));
+        let parsed = decode_home_witness(&issued).unwrap();
+        assert_eq!(parsed.site_metadata.get(&7), Some(&empty));
+        assert_eq!(encode_home_witness(&parsed).unwrap(), issued);
+        let mut value: Value = ciborium::de::from_reader(legacy.as_slice()).unwrap();
+        let Value::Array(fields) = &mut value else {
+            unreachable!()
+        };
+        fields[1] = Value::Integer(6.into());
+        let Value::Array(groups) = &mut fields[3] else {
+            unreachable!()
+        };
+        for group in groups {
+            let Value::Array(row) = group else {
+                unreachable!()
+            };
+            row.pop();
+        }
+        let mut legacy6 = Vec::new();
+        ciborium::ser::into_writer(&value, &mut legacy6).unwrap();
+        assert!(decode_home_witness(&legacy6)
+            .unwrap()
+            .site_metadata
+            .is_empty());
+        let raw = RawModuleProduct {
+            unit: owner.unit.clone(),
+            module: owner.module.clone(),
+            interface: vec![],
+            groups: vec![group.group().clone()],
+        };
+        validate_inherited_group_headers(&raw, &parsed).unwrap();
+        let mut wrong = parsed;
+        wrong
+            .site_metadata
+            .insert(7, typed_site_companion_fixture(99, "Foreign.helper", false));
+        assert!(
+            validate_inherited_group_headers(&raw, &wrong).is_err(),
+            "unused crossed metadata refuses before pending issuance"
+        );
+    }
+
+    #[test]
+    fn typed_site_companion_survives_original_recovery_and_exact_group_selection() {
+        use crate::artifact_inventory::{ArtifactEntry, ArtifactInventory, NativeGroupKey};
+        use tidepool_repr::execution_schema::{SiteDelivery, SiteRow, TypeNodeId};
+        let site = |site, name: &str| SiteRow {
+            site,
+            origin: name.into(),
+            ordinal: 0,
+            delivery: SiteDelivery::HostAnswer,
+            wire: TypeNodeId(0),
+            inputs: vec![TypeNodeId(0)],
+        };
+        let draft = original_groups_fixture_in_unit_with_sites(
+            "main",
+            "TypedRecovery",
+            vec![(7, vec![]), (11, vec![])],
+            1,
+            &BTreeMap::new(),
+            b"TypedRecovery interface".to_vec(),
+            &BTreeMap::from([
+                (7, vec![site(17, "TypedRecovery.first")]),
+                (11, vec![site(19, "TypedRecovery.second")]),
+            ]),
+            &[],
+        );
+        let legacy = fixture_finalized_product(draft, [1; 32]);
+        let mut witness = decode_home_witness(legacy.certification_bytes()).unwrap();
+        witness.site_metadata.insert(
+            7,
+            typed_site_companion_fixture(17, "TypedRecovery.first", true),
+        );
+        witness.site_metadata.insert(
+            11,
+            typed_site_companion_fixture(19, "TypedRecovery.second", true),
+        );
+        let binding = validate_module_binding(
+            &witness,
+            legacy.module_interface(),
+            legacy.interface_bytes(),
+            legacy.package_imports_bytes(),
+            None,
+        )
+        .unwrap();
+        let bytes = encode_home_witness(&witness).unwrap();
+        let issued = certify_original_draft_with_validation(
+            crate::recovery_artifacts::OriginalDraft::from_finalized_certification(
+                legacy.owner().clone(),
+                legacy.product_bytes().to_vec(),
+                bytes,
+                binding,
+            ),
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap();
+        let recovered = recovered_witness_fixtures(&[issued.clone()]);
+        let product = &recovered[0].product;
+        assert_eq!(product.certification_bytes(), issued.certification_bytes());
+        assert!(product
+            .original_native()
+            .group(7)
+            .unwrap()
+            .site_metadata
+            .is_some());
+        let entry = Arc::new(ArtifactEntry::original([1; 32], product.clone()).unwrap());
+        let legacy_entry = ArtifactEntry::original([1; 32], legacy).unwrap();
+        assert_ne!(entry.descriptor.id, legacy_entry.descriptor.id);
+        let inventory = ArtifactInventory::default();
+        let root = NativeGroupKey {
+            artifact: entry.descriptor.id,
+            original_ordinal: 7,
+        };
+        let view = inventory
+            .admit_recovery_selection(
+                &inventory.empty_view(),
+                vec![entry],
+                &BTreeSet::from([root]),
+            )
+            .unwrap();
+        let selected = view
+            .capture_graph_selection()
+            .native_groups
+            .into_iter()
+            .filter(|group| group.original_ordinal == 7)
+            .collect();
+        let sites = view.native_sites_for_groups(&selected).unwrap();
+        assert_eq!(sites.ids().collect::<Vec<_>>(), [17]);
+        assert_eq!(
+            sites
+                .observations()
+                .map(|site| site.site)
+                .collect::<Vec<_>>(),
+            [17]
+        );
+        assert_eq!(
+            sites.observations().next().unwrap().input_type_witnesses,
+            [None]
+        );
     }
 
     #[test]
@@ -36820,7 +37024,7 @@ None,
             Err(CertificationError::UnsupportedVersion {
                 format: CertificationFormat::ProductReceipt,
                 found: 9,
-                expected: 13
+                expected: 14
             })
         ));
         let mut trailing = encoded;
@@ -38239,7 +38443,7 @@ None,
             Err(CertificationError::UnsupportedVersion {
                 format: CertificationFormat::HomeOwners,
                 found: 5,
-                expected: 6
+                expected: 7
             })
         ));
     }
@@ -39091,7 +39295,7 @@ None,
                 decode_receipt(&receipt_bytes(&receipt)),
                 Err(CertificationError::UnsupportedVersion {
                     format: CertificationFormat::ProductReceipt,
-                    expected: 13,
+                    expected: 14,
                     ..
                 })
             ));
@@ -39108,7 +39312,7 @@ None,
                 decode_home_witness(&receipt_bytes(&Value::Array(rows.clone()))),
                 Err(CertificationError::UnsupportedVersion {
                     format: CertificationFormat::HomeOwners,
-                    expected: 6,
+                    expected: 7,
                     ..
                 })
             ));

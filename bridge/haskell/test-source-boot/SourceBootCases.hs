@@ -3416,10 +3416,10 @@ originalNativeCensusRoundTripChecks environment scope owner available = do
   nativeBytes <- BS.readFile descriptorPath
   nativeTerm <- decode nativeBytes
   case nativeTerm of
-    TList [TString "TPHOMEOWNERS",TInt 6,_,_,_,_,_,_,_] -> pure ()
-    _ -> fail "native census control lacks an actual HOME v6 certificate"
+    TList [TString "TPHOMEOWNERS",TInt 7,_,_,_,_,_,_,_] -> pure ()
+    _ -> fail "native census control lacks an actual HOME v7 certificate"
   unless (digest nativeBytes == descriptorSha && encode nativeTerm == nativeBytes) $
-    fail "actual HOME v6 bytes did not retain their canonical roundtrip and SHA"
+    fail "actual HOME v7 bytes did not retain their canonical roundtrip and SHA"
   indexed <- readOriginalNativeCensus descriptorPath descriptorSha
   let groups = nativeCensusExactGroups indexed
       ordinals = map originalOrdinal groups
@@ -3473,7 +3473,7 @@ originalNativeCensusRoundTripChecks environment scope owner available = do
             Just (_,rest) -> T.cons '0' rest
             Nothing -> T.replicate 64 "0"
       in pure (TList [magic,version,nativeOwner,groups,sources,packages,execution,requirements,TString changed])
-    _ -> fail "actual HOME v6 certificate lacks its bound canonical owner"
+    _ -> fail "actual HOME v7 certificate lacks its bound canonical owner"
   rejectCertificate "canonical-owner" changedCanonical
   (BS.writeFile descriptorPath (BS.snoc nativeBytes 0) >> readExactScope (scopeManifestPath scope) >>= \case
       Left _ -> pure ()
@@ -3510,6 +3510,23 @@ nativeOriginalBindingCensusDecoding = do
           Left _ -> pure ()
           Right _ -> fail "malformed original binding census was accepted"
   census <- decode owner
+  oldFields <- case deserialiseFromBytes decodeTerm (BSL.fromStrict (certificate owner)) of
+    Right (remaining,TList fields) | BSL.null remaining -> pure fields
+    _ -> fail "legacy census fixture did not decode"
+  let version7 magic = encodeTerm $ TList
+        [case (index,field) of
+          (0,_) -> TString magic
+          (1,_) -> TInt 7
+          (3,TList groups) -> TList [TList (row ++ [TNull]) | TList row <- groups]
+          _ -> field | (index,field) <- zip [0::Int ..] oldFields]
+      decode7 magic = let bytes = toStrictByteString (version7 magic) in
+        Native.decodeOriginalNativeCensusBody (digest bytes) (captureArtifactBytes bytes)
+  current <- decode7 "TPHOMEOWNERS"
+  unless (observed current == observed census) (fail "Home7 unavailable companion changed native observations")
+  wrongMagic <- try (decode7 "NOT_HOME_OWNERS") :: IO (Either IOException Native.OriginalNativeCensus)
+  case wrongMagic of
+    Left _ -> pure ()
+    Right _ -> fail "wrong magic with Home7 version was accepted"
   unless (observed census == [Native.NativeOriginalBindingImport "main" "Decl.J"
       (BS.replicate 32 1,BS.replicate 32 2) (BS.replicate 32 3,BS.replicate 32 4)]) $
     fail "native original binding decoder discarded an artifact or selection"
