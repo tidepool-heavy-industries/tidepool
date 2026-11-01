@@ -1573,12 +1573,7 @@ fn first_historical_result_site_demand_preserves_original_source() {
     assert_eq!(session.observed(), [11]);
     let installed = session
         .resident
-        .state
-        .bindings()
-        .source_instances_in(session.resident.state.scope_tree(), session.public)
-        .into_iter()
-        .map(|lease| lease.binding_key())
-        .collect::<BTreeSet<_>>();
+        .native_source_codes_in_for_test(session.public);
     let selected = Arc::new(CaptureMutex::new(Vec::new()));
     let observed = selected.clone();
     // This Request is only a typed value carrier for the pure result projection.

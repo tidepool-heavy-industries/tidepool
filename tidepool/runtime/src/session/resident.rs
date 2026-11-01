@@ -6203,6 +6203,19 @@ where
     }
 
     #[cfg(test)]
+    pub(in crate::session) fn native_source_codes_in_for_test(
+        &self,
+        scope: ScopeId,
+    ) -> std::collections::BTreeSet<tidepool_repr::native_code::NativeCodeId> {
+        self.state
+            .bindings()
+            .source_instances_in(self.state.scope_tree(), scope)
+            .into_iter()
+            .map(|lease| lease.binding_key())
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(super) fn assert_checked_native_source_selection(
         &mut self,
         code: &TurnCode<'_>,
