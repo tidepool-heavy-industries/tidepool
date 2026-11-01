@@ -6448,6 +6448,19 @@ pub(super) mod tests {
         binding
     }
 
+    pub(in crate::session) fn retain_fixture_top(
+        state: &mut super::super::PersistentSession,
+        program: ProgramId,
+        top: ValueId,
+    ) -> PreparedHandle {
+        state
+            .require_prepared()
+            .unwrap()
+            .machine
+            .retain_top(program, top)
+            .unwrap()
+    }
+
     pub(in crate::session) fn rooted_program_fixture(
         state: &mut super::super::PersistentSession,
         name: &str,

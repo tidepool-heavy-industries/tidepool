@@ -15425,13 +15425,11 @@ mod authored_publication_tests {
                         None,
                     )
                     .unwrap();
-                let handle = source
-                    .state
-                    .require_prepared()
-                    .unwrap()
-                    .machine
-                    .retain_top(installed.program, top)
-                    .unwrap();
+                let handle = crate::session::prepared::tests::retain_fixture_top(
+                    &mut source.state,
+                    installed.program,
+                    top,
+                );
                 // Keep the original thunk and its complete import graph unforced.
                 source
                     .bind_prepared(
