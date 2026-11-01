@@ -861,8 +861,6 @@ async fn named_reload_skips_only_its_superseded_hook_before_provider_delivery() 
             round = authored_reload(host, &mut requests, &mut pending, &root, round,
                 id, name, serde_json::json!({})).await;
             let retained = installation.policy.retained_operation(context).unwrap();
-            assert_eq!(retained.finalization(), exomonad_actor::HostedOperationFinalization::Settled(Ok(
-                exomonad_actor::ProviderFinalizationKind::Completed)));
             let reply = retained.reply().unwrap().unwrap();
             assert_eq!(reply.items.len(), 1);
             let item = &reply.items[0];
@@ -907,6 +905,20 @@ async fn named_reload_skips_only_its_superseded_hook_before_provider_delivery() 
             }
             assert_eq!(std::fs::read_to_string(host.context.config.workspace.join(".exomonad/state/reload-hook-entries.txt")).unwrap(), entries,
                 "the next provider request observes hook settlement; skipped hook executes neither A nor B");
+            let finalization = host.while_host_running(tokio::time::timeout(
+                super::test_campaign::COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
+                async {
+                    loop {
+                        let observed = retained.finalization();
+                        if matches!(observed, exomonad_actor::HostedOperationFinalization::Settled(_)) {
+                            break observed;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                },
+            )).await.unwrap().expect("the exact original provider finalization settles");
+            assert_eq!(finalization, exomonad_actor::HostedOperationFinalization::Settled(Ok(
+                exomonad_actor::ProviderFinalizationKind::Completed)));
             previous_hook = Some(hook.clone());
         }
         round.finish();
