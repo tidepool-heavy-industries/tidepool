@@ -662,14 +662,20 @@ fn cold_world_preserves_issued_authored_original_selection() {
     let offered = OriginalCompilerInputs::reuse_selected_authored(&original)
         .unwrap()
         .expect("fixture carries an issued authored native offer");
-    let expected = offered
-        .compiler_source_support()
-        .compiler_primary_input(&owner)
-        .unwrap()
-        .unwrap();
     let expected_original = offered
         .compiler_roles()
         .original_acquisition(&owner)
+        .unwrap()
+        .clone();
+    let directory = tempfile::tempdir().unwrap();
+    let ordinary = ExactCompileContext::new(original.clone())
+        .prepare_compilation_with_private_input(directory.path(), PRODUCER, None, Some(offered))
+        .unwrap();
+    let expected = ordinary
+        .compiler_inputs()
+        .compiler_source_support()
+        .compiler_primary_input(&owner)
+        .unwrap()
         .unwrap();
     let producer = original.toolchain_identity_sha256();
     let primary = original.capture_world_primary_inputs(producer).unwrap();
@@ -685,7 +691,7 @@ fn cold_world_preserves_issued_authored_original_selection() {
                 .compiler_roles()
                 .original_acquisition(&owner)
                 .unwrap()
-                .same_issuing_authority(expected_original)
+                .same_issuing_authority(&expected_original)
         );
     }
     assert_eq!(primary.context().lexical_graph(), original.lexical_graph());
