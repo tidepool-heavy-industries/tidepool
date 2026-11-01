@@ -20,6 +20,7 @@ use tidepool_codegen::prepared_program::{
 use tidepool_repr::execution_schema::{
     JsonLayout, PreparedProgram, RuntimeRep, SymbolIdentity, TypeIdentity,
 };
+use tidepool_repr::shared_union::{SharedUnion, SharedUnionStats};
 
 pub use super::admission::ChildBorrowKind;
 use super::admission::{
@@ -100,23 +101,6 @@ impl RuntimeSourceOrigin {
         }
     }
 
-    fn merge(&mut self, other: &Self) {
-        let unknown = matches!(self, Self::Unknown(_)) || matches!(other, Self::Unknown(_));
-        let mut sources = self.known().to_vec();
-        for source in other.known() {
-            if !sources.iter().any(|held| Arc::ptr_eq(held, source)) {
-                sources.push(source.clone());
-            }
-        }
-        *self = if unknown {
-            Self::Unknown(sources)
-        } else if sources.len() == 1 {
-            Self::Known(sources.pop().expect("one source"))
-        } else {
-            Self::Ambiguous(sources)
-        };
-    }
-
     fn require_unique(
         &self,
         site: u64,
@@ -131,6 +115,35 @@ impl RuntimeSourceOrigin {
                 site,
                 known_origins: sources.len(),
             }),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RuntimeSourceAccumulator {
+    unknown: bool,
+    // Identities are operation-local; each address remains backed by its Arc.
+    sources: BTreeMap<usize, Arc<super::RuntimeOriginalSource>>,
+}
+
+impl RuntimeSourceAccumulator {
+    fn observe(&mut self, origin: &RuntimeSourceOrigin) {
+        self.unknown |= matches!(origin, RuntimeSourceOrigin::Unknown(_));
+        for source in origin.known() {
+            self.sources
+                .entry(Arc::as_ptr(source) as usize)
+                .or_insert_with(|| source.clone());
+        }
+    }
+
+    fn finish(self) -> RuntimeSourceOrigin {
+        let mut sources = self.sources.into_values().collect::<Vec<_>>();
+        if self.unknown {
+            RuntimeSourceOrigin::Unknown(sources)
+        } else if sources.len() == 1 {
+            RuntimeSourceOrigin::Known(sources.pop().expect("one source"))
+        } else {
+            RuntimeSourceOrigin::Ambiguous(sources)
         }
     }
 }
@@ -166,58 +179,50 @@ impl CapturedSourceOrigin {
         &self,
         definition: super::prepared::ClosedNativeDefinition<'_>,
     ) -> NativeSourceCustody {
-        NativeSourceCustody {
-            sites: Arc::new(
-                definition
-                    .sites()
-                    .iter()
-                    .map(|site| (site.site, RuntimeSourceOrigin::Known(self.0.clone())))
-                    .collect(),
-            ),
-        }
+        NativeSourceCustody::from_facts(
+            definition
+                .sites()
+                .iter()
+                .map(|site| (site.site, RuntimeSourceOrigin::Known(self.0.clone())))
+                .collect(),
+        )
     }
 
     pub(super) fn for_closed_package_definition(
         &self,
         definition: super::prepared::ClosedPackageDefinition<'_>,
     ) -> NativeSourceCustody {
-        NativeSourceCustody {
-            sites: Arc::new(
-                definition
-                    .sites()
-                    .iter()
-                    .map(|site| (site.site, RuntimeSourceOrigin::Known(self.0.clone())))
-                    .collect(),
-            ),
-        }
+        NativeSourceCustody::from_facts(
+            definition
+                .sites()
+                .iter()
+                .map(|site| (site.site, RuntimeSourceOrigin::Known(self.0.clone())))
+                .collect(),
+        )
     }
 
     pub(super) fn for_current_target(
         &self,
         target: tidepool_toolchain::artifacts::PhysicalCurrentNativeTarget<'_>,
     ) -> NativeSourceCustody {
-        NativeSourceCustody {
-            sites: Arc::new(
-                target
-                    .sites()
-                    .map(|site| (site, RuntimeSourceOrigin::Known(self.0.clone())))
-                    .collect(),
-            ),
-        }
+        NativeSourceCustody::from_facts(
+            target
+                .sites()
+                .map(|site| (site, RuntimeSourceOrigin::Known(self.0.clone())))
+                .collect(),
+        )
     }
 
     pub(super) fn for_current_group(
         &self,
         group: tidepool_toolchain::artifacts::PhysicalCurrentNativeGroup<'_>,
     ) -> NativeSourceCustody {
-        NativeSourceCustody {
-            sites: Arc::new(
-                group
-                    .sites()
-                    .map(|site| (site, RuntimeSourceOrigin::Known(self.0.clone())))
-                    .collect(),
-            ),
-        }
+        NativeSourceCustody::from_facts(
+            group
+                .sites()
+                .map(|site| (site, RuntimeSourceOrigin::Known(self.0.clone())))
+                .collect(),
+        )
     }
 }
 
@@ -337,13 +342,13 @@ impl HistoricalNativeSourceChoice {
         if self.sites.is_empty() {
             return Ok(Some(NativeSourceCustody::default()));
         }
-        Ok(self.original()?.map(|source| NativeSourceCustody {
-            sites: Arc::new(
+        Ok(self.original()?.map(|source| {
+            NativeSourceCustody::from_facts(
                 self.sites
                     .iter()
                     .map(|site| (*site, RuntimeSourceOrigin::Known(source.clone())))
                     .collect(),
-            ),
+            )
         }))
     }
 }
@@ -352,15 +357,123 @@ impl HistoricalNativeSourceChoice {
 /// It retains no lexical roots, compiled turn, renderer or mutable session state.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NativeSourceCustody {
-    sites: Arc<BTreeMap<u64, RuntimeSourceOrigin>>,
+    facts: SharedUnion<BTreeMap<u64, RuntimeSourceOrigin>>,
 }
 
 impl NativeSourceCustody {
+    fn from_facts(facts: BTreeMap<u64, RuntimeSourceOrigin>) -> Self {
+        Self {
+            facts: if facts.is_empty() {
+                SharedUnion::empty()
+            } else {
+                SharedUnion::from_leaf(facts)
+            },
+        }
+    }
+
+    pub(super) fn union_many<'a>(sources: impl IntoIterator<Item = &'a Self>) -> Self {
+        Self {
+            facts: SharedUnion::union_many(sources.into_iter().map(|source| &source.facts)),
+        }
+    }
+
+    fn collect_facts(
+        &self,
+        wanted: Option<&std::collections::BTreeSet<u64>>,
+    ) -> BTreeMap<u64, RuntimeSourceOrigin> {
+        let mut collected = BTreeMap::<u64, RuntimeSourceAccumulator>::new();
+        SharedUnion::visit_leaves_many([&self.facts], |leaf| {
+            let mut observe = |site, origin: &RuntimeSourceOrigin| {
+                collected.entry(site).or_default().observe(origin);
+            };
+            if let Some(wanted) = wanted.filter(|wanted| wanted.len() < leaf.len()) {
+                for site in wanted {
+                    if let Some(origin) = leaf.get(site) {
+                        observe(*site, origin);
+                    }
+                }
+            } else {
+                for (site, origin) in leaf {
+                    if wanted.is_none_or(|wanted| wanted.contains(site)) {
+                        observe(*site, origin);
+                    }
+                }
+            }
+        });
+        collected
+            .into_iter()
+            .map(|(site, origins)| (site, origins.finish()))
+            .collect()
+    }
+
+    fn lookup(&self, sites: impl IntoIterator<Item = u64>) -> BTreeMap<u64, RuntimeSourceOrigin> {
+        let wanted = sites.into_iter().collect::<std::collections::BTreeSet<_>>();
+        if wanted.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut found = self.collect_facts(Some(&wanted));
+        for site in wanted {
+            found
+                .entry(site)
+                .or_insert_with(|| RuntimeSourceOrigin::Unknown(Vec::new()));
+        }
+        found
+    }
+
+    fn complete_keys(&mut self, sites: impl IntoIterator<Item = u64>) {
+        let wanted = sites.into_iter().collect::<std::collections::BTreeSet<_>>();
+        if wanted.is_empty() {
+            return;
+        }
+        let mut present = std::collections::BTreeSet::new();
+        SharedUnion::visit_leaves_many([&self.facts], |leaf| {
+            if wanted.len() < leaf.len() {
+                present.extend(
+                    wanted
+                        .iter()
+                        .filter(|site| leaf.contains_key(site))
+                        .copied(),
+                );
+            } else {
+                present.extend(leaf.keys().filter(|site| wanted.contains(site)).copied());
+            }
+        });
+        let missing = wanted
+            .difference(&present)
+            .map(|site| (*site, RuntimeSourceOrigin::Unknown(Vec::new())))
+            .collect();
+        self.merge(&Self::from_facts(missing));
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.facts.is_empty()
+    }
+
+    #[cfg(test)]
+    fn replace_origin(&mut self, site: u64, origin: RuntimeSourceOrigin) {
+        let mut facts = self.collect_facts(None);
+        facts.insert(site, origin);
+        *self = Self::from_facts(facts);
+    }
+
+    pub(super) fn structural_stats_many<'a>(
+        sources: impl IntoIterator<Item = &'a Self>,
+    ) -> (SharedUnionStats, usize) {
+        let mut site_facts = 0;
+        let stats = SharedUnion::visit_leaves_many(
+            sources.into_iter().map(|source| &source.facts),
+            |leaf| site_facts += leaf.len(),
+        );
+        (stats, site_facts)
+    }
+
     pub(super) fn same_selected_acquisitions(&self, other: &Self) -> bool {
-        self.sites.len() == other.sites.len()
-            && self.sites.iter().all(|(site, source)| {
-                other
-                    .sites
+        let left = self.collect_facts(None);
+        let right = other.collect_facts(None);
+        left.len() == right.len()
+            && left.iter().all(|(site, source)| {
+                right
                     .get(site)
                     .is_some_and(|held| source.same_selected_acquisitions(held))
             })
@@ -372,47 +485,23 @@ impl NativeSourceCustody {
 
     fn complete(
         sites: impl IntoIterator<Item = u64>,
-        mut pending: BTreeMap<u64, RuntimeSourceOrigin>,
+        pending: BTreeMap<u64, RuntimeSourceOrigin>,
     ) -> Self {
-        for site in sites {
-            pending
-                .entry(site)
-                .or_insert_with(|| RuntimeSourceOrigin::Unknown(Vec::new()));
-        }
-        Self {
-            sites: Arc::new(pending),
-        }
+        let mut sources = Self::from_facts(pending);
+        sources.complete_keys(sites);
+        sources
     }
 
     pub(super) fn select(&self, sites: impl IntoIterator<Item = u64>) -> Self {
-        Self {
-            sites: Arc::new(
-                sites
-                    .into_iter()
-                    .map(|site| (site, self.source(site)))
-                    .collect(),
-            ),
-        }
+        Self::from_facts(self.lookup(sites))
     }
 
     pub(super) fn merge(&mut self, other: &Self) {
-        if Arc::ptr_eq(&self.sites, &other.sites) {
-            return;
-        }
-        let sites = Arc::make_mut(&mut self.sites);
-        for (site, source) in other.sites.iter() {
-            sites
-                .entry(*site)
-                .and_modify(|held| held.merge(source))
-                .or_insert_with(|| source.clone());
-        }
+        *self = Self::union_many([&*self, other]);
     }
 
     fn source(&self, site: u64) -> RuntimeSourceOrigin {
-        self.sites
-            .get(&site)
-            .cloned()
-            .unwrap_or_else(|| RuntimeSourceOrigin::Unknown(Vec::new()))
+        self.lookup([site]).remove(&site).expect("requested site")
     }
 
     pub(super) fn require_unique(
@@ -425,12 +514,19 @@ impl NativeSourceCustody {
 
 impl RuntimeSourceOrigin {
     fn same_selected_acquisitions(&self, other: &Self) -> bool {
-        std::mem::discriminant(self) == std::mem::discriminant(other)
-            && self.known().len() == other.known().len()
-            && self
-                .known()
-                .iter()
-                .all(|source| other.known().iter().any(|held| Arc::ptr_eq(source, held)))
+        if std::mem::discriminant(self) != std::mem::discriminant(other)
+            || self.known().len() != other.known().len()
+        {
+            return false;
+        }
+        let owners = other
+            .known()
+            .iter()
+            .map(Arc::as_ptr)
+            .collect::<HashSet<_>>();
+        self.known()
+            .iter()
+            .all(|source| owners.contains(&Arc::as_ptr(source)))
     }
 }
 
@@ -903,9 +999,11 @@ impl ProgramProvenance {
     }
 
     fn extend(&mut self, sites: &[YieldSite]) -> Result<(), ProgramProvenanceError> {
+        let mut completed = Vec::with_capacity(sites.len());
         for site in sites {
             if let Some(previous) = self.sites.get(&site.site) {
                 if !previous.same_metadata(site) {
+                    self.original_sources.complete_keys(completed);
                     return Err(YieldSiteCollision {
                         site: site.site,
                         first: Box::new(previous.clone()),
@@ -916,22 +1014,15 @@ impl ProgramProvenance {
             } else {
                 self.sites.insert(site.site, site.clone());
             }
-            if !self.original_sources.sites.contains_key(&site.site) {
-                Arc::make_mut(&mut self.original_sources.sites)
-                    .insert(site.site, RuntimeSourceOrigin::Unknown(Vec::new()));
-            }
+            completed.push(site.site);
         }
+        self.original_sources.complete_keys(completed);
         Ok(())
     }
 
     pub(super) fn source_custody(&self) -> NativeSourceCustody {
         let mut sources = self.original_sources.clone();
-        for site in self.sites.keys().copied().chain(self.native_sites.ids()) {
-            if !sources.sites.contains_key(&site) {
-                Arc::make_mut(&mut sources.sites)
-                    .insert(site, RuntimeSourceOrigin::Unknown(Vec::new()));
-            }
-        }
+        sources.complete_keys(self.sites.keys().copied().chain(self.native_sites.ids()));
         sources
     }
 
@@ -986,33 +1077,22 @@ impl ProgramProvenance {
                 });
             }
         }
-        for site in other.sites.values() {
-            if matches!(mode, ProvenanceMerge::WithRuntimeSources) {
-                let existing = self.sites.contains_key(&site.site)
-                    || self.original_sources.sites.contains_key(&site.site);
-                let incoming = other.original_sources.source(site.site);
-                let sources = Arc::make_mut(&mut self.original_sources.sites);
-                if existing {
-                    sources
-                        .entry(site.site)
-                        .or_insert_with(|| RuntimeSourceOrigin::Unknown(Vec::new()))
-                        .merge(&incoming);
-                } else {
-                    sources.insert(site.site, incoming);
-                }
-            }
-            self.sites.entry(site.site).or_insert_with(|| site.clone());
-        }
         if matches!(mode, ProvenanceMerge::WithRuntimeSources) {
-            // Raw effect origins do not require typed yield metadata.
-            for (site, incoming) in other.original_sources.sites.iter() {
-                if !other.sites.contains_key(site) {
-                    Arc::make_mut(&mut self.original_sources.sites)
-                        .entry(*site)
-                        .and_modify(|held| held.merge(incoming))
-                        .or_insert_with(|| incoming.clone());
-                }
-            }
+            // Missing metadata evidence becomes Unknown at this owner boundary,
+            // after checking each operand's complete root rather than its leaves.
+            self.original_sources.complete_keys(
+                other
+                    .sites
+                    .keys()
+                    .filter(|site| self.sites.contains_key(site))
+                    .copied(),
+            );
+            let mut incoming = other.original_sources.clone();
+            incoming.complete_keys(other.sites.keys().copied());
+            self.original_sources.merge(&incoming);
+        }
+        for site in other.sites.values() {
+            self.sites.entry(site.site).or_insert_with(|| site.clone());
         }
         for (site, interfaces) in &other.authenticated_inputs {
             self.authenticated_inputs
@@ -9588,12 +9668,9 @@ where
         let mut provenance = provenance.metadata;
         let sealed = Arc::make_mut(&mut provenance);
         sealed.original_sources = native_sources;
-        for site in sealed.sites.keys() {
-            if !sealed.original_sources.sites.contains_key(site) {
-                Arc::make_mut(&mut sealed.original_sources.sites)
-                    .insert(*site, RuntimeSourceOrigin::Unknown(Vec::new()));
-            }
-        }
+        sealed
+            .original_sources
+            .complete_keys(sealed.sites.keys().copied());
         Ok(InstalledAdmittedTurn {
             program,
             source_keys,
@@ -11805,8 +11882,9 @@ mod custody_release_tests {
             let source = lexical.original_source().clone();
             let released_source = Arc::downgrade(&source);
             let mut provenance = ProgramProvenance::default();
-            Arc::make_mut(&mut provenance.original_sources.sites)
-                .insert(17, RuntimeSourceOrigin::Known(source));
+            provenance
+                .original_sources
+                .replace_origin(17, RuntimeSourceOrigin::Known(source));
             let provenance = Arc::new(provenance);
             drop(lexical);
             session.state.reap_admission_leases();
@@ -14901,8 +14979,9 @@ mod authored_publication_tests {
             let source = lexical.original_source().clone();
             let released_source = Arc::downgrade(&source);
             let action: Box<dyn FnOnce() + Send> = if mode == 0 {
-                Arc::make_mut(&mut Arc::make_mut(&mut entry.provenance).original_sources.sites)
-                    .insert(17, RuntimeSourceOrigin::Known(source));
+                Arc::make_mut(&mut entry.provenance)
+                    .original_sources
+                    .replace_origin(17, RuntimeSourceOrigin::Known(source));
                 drop(lexical);
                 Box::new(move || drop(entry))
             } else {
@@ -16190,22 +16269,19 @@ mod authored_publication_tests {
             .into_outcome()
             .action
             .unwrap();
-        assert!(!prior_entry
-            .entry
-            .provenance
-            .original_sources
-            .sites
-            .is_empty());
-        for site in prior_entry.entry.provenance.original_sources.sites.keys() {
-            assert!(Arc::ptr_eq(
-                &prior_entry
-                    .entry
-                    .provenance
-                    .original_sources
-                    .require_unique(*site)
-                    .unwrap(),
-                prior.lease().original_source()
-            ));
+        {
+            let facts = prior_entry
+                .entry
+                .provenance
+                .original_sources
+                .collect_facts(None);
+            assert!(!facts.is_empty());
+            for (site, origin) in &facts {
+                assert!(Arc::ptr_eq(
+                    &origin.require_unique(*site).unwrap(),
+                    prior.lease().original_source()
+                ));
+            }
         }
         let candidate = session.mint_unpublished_notebook_scope(None).unwrap();
         let source = candidate.lease().original_source().clone();
@@ -16326,26 +16402,20 @@ mod authored_publication_tests {
         ));
         session.settle_dropped_custody();
         let entry = prepare(&mut session);
-        let sites = entry.entry.provenance.original_sources.sites.len();
         assert_eq!(
             CompiledProgram::successful_image_compilations(),
             prepared_images,
             "fresh installations consume the entry's held native images"
         );
-        assert!(
-            sites > 0,
-            "actual effect site must exercise closed-source origin issuance"
-        );
-        for site in entry.entry.provenance.original_sources.sites.keys() {
-            assert!(Arc::ptr_eq(
-                &entry
-                    .entry
-                    .provenance
-                    .original_sources
-                    .require_unique(*site)
-                    .unwrap(),
-                &source
-            ));
+        {
+            let facts = entry.entry.provenance.original_sources.collect_facts(None);
+            assert!(
+                !facts.is_empty(),
+                "actual effect site must exercise closed-source origin issuance"
+            );
+            for (site, origin) in &facts {
+                assert!(Arc::ptr_eq(&origin.require_unique(*site).unwrap(), &source));
+            }
         }
         let captured_a = session
             .retain_lexical_scope(prior_entry.installation_scope.scope())
@@ -16841,8 +16911,9 @@ mod source_origin_tests {
         source: &Arc<super::super::RuntimeOriginalSource>,
     ) -> ProgramProvenance {
         let mut provenance = ProgramProvenance::from_sites(&[site(site_id)]).unwrap();
-        Arc::make_mut(&mut provenance.original_sources.sites)
-            .insert(site_id, RuntimeSourceOrigin::Known(source.clone()));
+        provenance
+            .original_sources
+            .replace_origin(site_id, RuntimeSourceOrigin::Known(source.clone()));
         provenance
     }
 
@@ -16870,14 +16941,16 @@ mod source_origin_tests {
         source_a.validate_source_issuer().unwrap();
         source_b.validate_source_issuer().unwrap();
         assert!(Arc::ptr_eq(
-            &provenance.original_sources.sites[&17]
+            &provenance
+                .original_sources
+                .source(17)
                 .require_unique(17)
                 .unwrap(),
             &source_a
         ));
         provenance.merge(&issued(17, &source_b)).unwrap();
         assert!(matches!(
-            provenance.original_sources.sites[&17].require_unique(17),
+            provenance.original_sources.source(17).require_unique(17),
             Err(ResidentError::AmbiguousOriginalSource {
                 site: 17,
                 origins: 2
@@ -16894,7 +16967,9 @@ mod source_origin_tests {
         assert_ne!(source.scope(), ScopeId::ROOT);
         let known = issued(17, &source);
         let shared = known.original_sources.clone();
-        assert!(Arc::ptr_eq(&shared.sites, &known.original_sources.sites));
+        let (shared_stats, rows) =
+            NativeSourceCustody::structural_stats_many([&shared, &known.original_sources]);
+        assert_eq!((shared_stats.nodes, shared_stats.leaves, rows), (1, 1, 1));
         let mut selected = shared.select([17, 19]);
         selected.merge(&NativeSourceCustody::unknown([17]));
         assert!(matches!(
@@ -16916,14 +16991,14 @@ mod source_origin_tests {
         for (mut left, right) in [(known.clone(), unknown.clone()), (unknown, known)] {
             left.merge(&right).unwrap();
             assert!(matches!(
-                left.original_sources.sites[&17].require_unique(17),
+                left.original_sources.source(17).require_unique(17),
                 Err(ResidentError::MissingOriginalSource {
                     site: 17,
                     known_origins: 1
                 })
             ));
             assert!(Arc::ptr_eq(
-                &left.original_sources.sites[&17].known()[0],
+                &left.original_sources.source(17).known()[0],
                 &source
             ));
         }
@@ -16944,13 +17019,17 @@ mod source_origin_tests {
         let mut provenance = issued(23, &source_b);
         provenance.merge(&issued(17, &source_a)).unwrap();
         assert!(Arc::ptr_eq(
-            &provenance.original_sources.sites[&17]
+            &provenance
+                .original_sources
+                .source(17)
                 .require_unique(17)
                 .unwrap(),
             &source_a
         ));
         assert!(Arc::ptr_eq(
-            &provenance.original_sources.sites[&23]
+            &provenance
+                .original_sources
+                .source(23)
                 .require_unique(23)
                 .unwrap(),
             &source_b
@@ -16970,9 +17049,167 @@ mod source_origin_tests {
         }
         assert_eq!(metadata.sites.keys().copied().collect::<Vec<_>>(), [17]);
         assert!(
-            metadata.original_sources.sites.is_empty(),
+            metadata.original_sources.is_empty(),
             "compiler metadata preflight does not select runtime sources"
         );
+    }
+
+    #[test]
+    fn bulk_selection_releases_unselected_actual_source_owners() {
+        let mut owner = PersistentSession::new(None, 1024);
+        let a = owner.mint_notebook_scope_with_lease(None).unwrap();
+        let b = owner.mint_notebook_scope_with_lease(None).unwrap();
+        let source_a = a.original_source().clone();
+        let source_b = b.original_source().clone();
+        source_a.validate_source_issuer().unwrap();
+        source_b.validate_source_issuer().unwrap();
+        let weak_a = Arc::downgrade(&source_a);
+        let weak_b = Arc::downgrade(&source_b);
+        let a_facts = NativeSourceCustody::from_facts(BTreeMap::from([(
+            17,
+            RuntimeSourceOrigin::Known(source_a.clone()),
+        )]));
+        let b_facts = NativeSourceCustody::from_facts(BTreeMap::from([(
+            23,
+            RuntimeSourceOrigin::Known(source_b.clone()),
+        )]));
+        let shared = NativeSourceCustody::union_many([&a_facts, &b_facts, &a_facts]);
+        let selected = shared.select([17, 19]);
+        assert!(Arc::ptr_eq(
+            &selected.require_unique(17).unwrap(),
+            &source_a
+        ));
+        assert!(matches!(
+            selected.require_unique(19),
+            Err(ResidentError::MissingOriginalSource {
+                known_origins: 0,
+                ..
+            })
+        ));
+        let (stats, rows) = NativeSourceCustody::structural_stats_many([&selected]);
+        assert_eq!((stats.nodes, stats.edges, stats.leaves, rows), (1, 0, 1, 2));
+        drop((a_facts, b_facts, shared, source_a, source_b, a, b));
+        owner.reap_admission_leases();
+        assert!(
+            weak_b.upgrade().is_none(),
+            "selected custody must not retain the unselected issuer"
+        );
+        let source = selected.require_unique(17).unwrap();
+        source.validate_source_issuer().unwrap();
+        source.with_open_source_admission(|| ()).unwrap();
+        drop(source);
+        assert!(weak_a.upgrade().is_some());
+        drop(selected);
+        assert!(
+            weak_a.upgrade().is_none(),
+            "the final selected root releases the actual issuer"
+        );
+        owner.reap_admission_leases();
+    }
+
+    #[test]
+    fn deep_source_custody_chain_stores_only_direct_facts_and_drops_iteratively() {
+        const COUNT: usize = 8192;
+        let mut owner = PersistentSession::new(None, 1024);
+        let lexical = owner.mint_notebook_scope_with_lease(None).unwrap();
+        let source = lexical.original_source().clone();
+        source.validate_source_issuer().unwrap();
+        let mut roots = Vec::with_capacity(COUNT);
+        let mut flat = BTreeMap::new();
+        for site in 0..COUNT as u64 {
+            let leaf = NativeSourceCustody::from_facts(BTreeMap::from([(
+                site,
+                RuntimeSourceOrigin::Known(source.clone()),
+            )]));
+            let root = match roots.last() {
+                Some(previous) => NativeSourceCustody::union_many([previous, &leaf]),
+                None => leaf,
+            };
+            roots.push(root);
+            flat.insert(site, RuntimeSourceOrigin::Known(source.clone()));
+        }
+        let (stats, rows) = NativeSourceCustody::structural_stats_many(roots.iter());
+        assert_eq!(
+            (stats.nodes, stats.edges, stats.leaves, rows),
+            (2 * COUNT - 1, 2 * (COUNT - 1), COUNT, COUNT)
+        );
+        let last = roots.last().unwrap();
+        assert!(last.same_selected_acquisitions(&NativeSourceCustody::from_facts(flat)));
+        let selected = last.select([0, COUNT as u64 - 1]);
+        for (site, origin) in selected.lookup([0, COUNT as u64 - 1]) {
+            assert!(Arc::ptr_eq(&origin.require_unique(site).unwrap(), &source));
+        }
+        let (selected_stats, rows) = NativeSourceCustody::structural_stats_many([&selected]);
+        assert_eq!(
+            (
+                selected_stats.nodes,
+                selected_stats.edges,
+                selected_stats.leaves,
+                rows
+            ),
+            (1, 0, 1, 2)
+        );
+        drop(roots);
+        drop(selected);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+        #[test]
+        fn shared_overlapping_graph_shapes_match_independent_flat_source_facts(
+            history in prop::collection::vec((0u64..7, 0usize..3, 0u8..3, any::<usize>(), any::<usize>()), 1..65),
+        ) {
+            let mut owner = PersistentSession::new(None, 1024);
+            let lexical = (0..3).map(|_| owner.mint_notebook_scope_with_lease(None).unwrap()).collect::<Vec<_>>();
+            let sources = lexical.iter().map(|lease| lease.original_source().clone()).collect::<Vec<_>>();
+            for source in &sources { source.validate_source_issuer().unwrap(); }
+            let mut roots = vec![NativeSourceCustody::default()];
+            let mut models = vec![BTreeMap::<u64, (BTreeSet<usize>, bool)>::new()];
+            for (site, source, kind, left, right) in &history {
+                let left = *left % roots.len();
+                let right = *right % roots.len();
+                let mut model = models[left].clone();
+                for (site, (known, unknown)) in &models[right] {
+                    let entry = model.entry(*site).or_default();
+                    entry.0.extend(known.iter().copied());
+                    entry.1 |= *unknown;
+                }
+                let entry = model.entry(*site).or_default();
+                if *kind != 2 { entry.0.insert(*source); }
+                entry.1 |= *kind != 0;
+                let origin = match *kind {
+                    0 => RuntimeSourceOrigin::Known(sources[*source].clone()),
+                    1 => RuntimeSourceOrigin::Unknown(vec![sources[*source].clone()]),
+                    _ => RuntimeSourceOrigin::Unknown(Vec::new()),
+                };
+                let leaf = NativeSourceCustody::from_facts(BTreeMap::from([(*site, origin)]));
+                let actual = NativeSourceCustody::union_many([&roots[left], &roots[right], &leaf, &roots[left]]);
+                let flat = model.iter().map(|(site, (owners, unknown))| {
+                    let known = owners.iter().map(|owner| sources[*owner].clone()).collect::<Vec<_>>();
+                    let origin = if *unknown { RuntimeSourceOrigin::Unknown(known) }
+                        else if known.len() == 1 { RuntimeSourceOrigin::Known(known[0].clone()) }
+                        else { RuntimeSourceOrigin::Ambiguous(known) };
+                    (*site, origin)
+                }).collect();
+                prop_assert!(actual.same_selected_acquisitions(&NativeSourceCustody::from_facts(flat)));
+                let observed = actual.collect_facts(None);
+                prop_assert_eq!(observed.keys().collect::<Vec<_>>(), model.keys().collect::<Vec<_>>());
+                for (site, (owners, unknown)) in &model {
+                    let fact = &observed[site];
+                    let actual_owners = fact.known().iter().map(|held| sources.iter().position(|issued| Arc::ptr_eq(held, issued)).unwrap()).collect::<BTreeSet<_>>();
+                    prop_assert_eq!(&actual_owners, owners);
+                    prop_assert_eq!(matches!(fact, RuntimeSourceOrigin::Unknown(_)), *unknown);
+                    prop_assert_eq!(fact.known().len(), owners.len());
+                }
+                roots.push(actual);
+                models.push(model);
+            }
+            let (stats, rows) = NativeSourceCustody::structural_stats_many(roots.iter());
+            prop_assert_eq!(stats.leaves, history.len());
+            prop_assert_eq!(rows, history.len());
+            prop_assert!(stats.nodes <= 2 * history.len());
+            prop_assert!(stats.edges <= 3 * history.len());
+        }
     }
 
     #[test]
@@ -16983,11 +17220,11 @@ mod source_origin_tests {
         source.validate_source_issuer().unwrap();
         let known = issued(17, &source);
         let mut missing = known.clone();
-        Arc::make_mut(&mut missing.original_sources.sites).clear();
+        missing.original_sources = NativeSourceCustody::default();
         for (mut left, right) in [(missing.clone(), known.clone()), (known, missing.clone())] {
             left.merge(&right).unwrap();
             assert!(matches!(
-                left.original_sources.sites[&17].require_unique(17),
+                left.original_sources.source(17).require_unique(17),
                 Err(ResidentError::MissingOriginalSource {
                     site: 17,
                     known_origins: 1
@@ -17010,15 +17247,12 @@ mod source_origin_tests {
                 ..
             })
         ));
-        assert!(ProgramProvenance::default()
-            .source_custody()
-            .sites
-            .is_empty());
+        assert!(ProgramProvenance::default().source_custody().is_empty());
         let mut metadata_only = ProgramProvenance::default();
         metadata_only.sites.insert(17, site(17));
         metadata_only.extend(&[site(17)]).unwrap();
         assert!(matches!(
-            metadata_only.original_sources.sites[&17].require_unique(17),
+            metadata_only.original_sources.source(17).require_unique(17),
             Err(ResidentError::MissingOriginalSource {
                 known_origins: 0,
                 ..
@@ -17172,14 +17406,15 @@ mod source_origin_tests {
             for (site_id, source, missing) in history {
                 let mut contribution = issued(site_id, &sources[source]);
                 if missing {
-                    Arc::make_mut(&mut contribution.original_sources.sites).insert(site_id, RuntimeSourceOrigin::Unknown(vec![sources[source].clone()]));
+                    contribution.original_sources.replace_origin(site_id, RuntimeSourceOrigin::Unknown(vec![sources[source].clone()]));
                 }
                 actual.merge(&contribution).unwrap();
                 let expected = model.entry(site_id).or_default();
                 expected.0.insert(source);
                 expected.1 |= missing;
+                let observed = actual.original_sources.lookup(model.keys().copied());
                 for (site_id, (owners, unresolved)) in &model {
-                    let observed = &actual.original_sources.sites[site_id];
+                    let observed = &observed[site_id];
                     let actual_owners = observed.known().iter().map(|lease| {
                         sources.iter().position(|issued| Arc::ptr_eq(issued, lease)).unwrap()
                     }).collect::<BTreeSet<_>>();

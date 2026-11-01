@@ -15,6 +15,7 @@ use tidepool_toolchain::linked_native::{
     AcquiredNativeCode, AcquiredNativeImport, LinkedNativeTarget, LinkedNativeTargetImport,
     NativeCodeGrant, NativeOccurrenceId,
 };
+use tidepool_toolchain::timing::InvocationTiming;
 
 pub(in crate::session) struct RetainedNativeRequirement {
     leaf: NativeRetainedRequirement,
@@ -1159,6 +1160,8 @@ impl PreparedEngine {
         // this target installs equal code. Anchored occurrences are absent from
         // fresh and keep their original ProgramFacts; closed installation supplies
         // its own origin.
+        let source_selection =
+            InvocationTiming::start_scoped("runtime.native_source_custody", "source_selection");
         let program_sources = fresh
             .iter()
             .map(|occurrence| {
@@ -1180,7 +1183,9 @@ impl PreparedEngine {
                 }
                 Ok((*occurrence, merged))
             })
-            .collect::<Result<BTreeMap<_, _>, PreparedRuntimeError>>()?;
+            .collect::<Result<BTreeMap<_, _>, PreparedRuntimeError>>();
+        source_selection.finish(program_sources.is_ok());
+        let program_sources = program_sources?;
         let mut late_roots = Vec::<NativeInstanceLease>::new();
         let mut native_slots = Vec::with_capacity(instantiation.native_permits.len());
         let result = (|| {
@@ -1314,6 +1319,8 @@ impl PreparedEngine {
                     imports: slots,
                 });
             }
+            let source_assembly =
+                InvocationTiming::start_scoped("runtime.native_source_custody", "direct_facts");
             let make_facts = |occurrence: Option<NativeOccurrence>| -> Result<ProgramFacts, PreparedRuntimeError> {
                 let (mut facts, imports) = match occurrence {
                     Some(occurrence) => {
@@ -1367,25 +1374,59 @@ impl PreparedEngine {
                 .iter()
                 .map(|facts| facts.native_sources.clone())
                 .collect::<Vec<_>>();
+            source_assembly.finish(true);
             let admitted = self.plan_batch_evidence(facts)?;
             let installed = self
                 .machine
                 .install_shared_batch_with_leases(batch, requests)
                 .map_err(PreparedRuntimeError::Install)?;
             assert_eq!(installed.programs.len(), admitted.len());
-            assert_eq!(installed.causal_members.len(), admitted.len());
             let mut programs = installed
                 .programs
                 .into_iter()
                 .zip(admitted)
                 .map(|(program, admitted)| AdmittedInstalledProgram { program, admitted })
                 .collect::<Vec<_>>();
-            for (program, members) in programs.iter_mut().zip(&installed.causal_members) {
-                let mut sources = NativeSourceCustody::default();
-                for member in members {
-                    sources.merge(&direct[*member]);
+            let source_fold =
+                InvocationTiming::start_scoped("runtime.native_source_custody", "component_fold");
+            let mut component_sources = Vec::<NativeSourceCustody>::with_capacity(
+                installed.dependencies.components().len(),
+            );
+            for component in installed.dependencies.components() {
+                let sources = NativeSourceCustody::union_many(
+                    component
+                        .members()
+                        .iter()
+                        .map(|member| &direct[*member])
+                        .chain(
+                            component
+                                .dependencies()
+                                .iter()
+                                .map(|dependency| &component_sources[*dependency]),
+                        ),
+                );
+                for member in component.members() {
+                    programs[*member].admitted.facts.native_sources = sources.clone();
                 }
-                program.admitted.facts.native_sources = sources;
+                component_sources.push(sources);
+            }
+            source_fold.finish(true);
+            if tracing::enabled!(target: "exomonad_harness::timing", tracing::Level::DEBUG) {
+                let observation = InvocationTiming::start_scoped(
+                    "runtime.native_source_custody",
+                    "debug_structure",
+                );
+                let (structure, site_facts) = NativeSourceCustody::structural_stats_many(
+                    programs
+                        .iter()
+                        .map(|program| &program.admitted.facts.native_sources),
+                );
+                tracing::debug!(target: "exomonad_harness::timing",
+                    programs = programs.len(), components = component_sources.len(),
+                    nodes = structure.nodes, edges = structure.edges,
+                    leaves = structure.leaves, stored_site_facts = site_facts,
+                    "native source custody graph");
+                observation.finish(true);
             }
             for program in &programs {
                 self.machine
