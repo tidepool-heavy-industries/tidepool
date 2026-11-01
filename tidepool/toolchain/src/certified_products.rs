@@ -9628,8 +9628,15 @@ pub struct InheritedProductInput<'a> {
     pub artifact: &'a crate::recovery_artifacts::VerifiedRecoveryArtifact,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeWitnessVersion {
+    Legacy6,
+    Typed7,
+}
+
 #[derive(Debug)]
 pub(crate) struct HomeCertification {
+    version: HomeWitnessVersion,
     owner: CachedHomeOwner,
     execution_source_sha256: Option<[u8; 32]>,
     finalized_module_sha256: Option<[u8; 32]>,
@@ -9917,6 +9924,11 @@ fn encode_home_witness_with_operation(
     witness: &HomeCertification,
     operation: &InventoryOperation,
 ) -> CertResult<Vec<u8>> {
+    if witness.version == HomeWitnessVersion::Legacy6 && !witness.site_metadata.is_empty() {
+        return Err(CertificationError::Receipt(
+            "legacy home typed-site metadata",
+        ));
+    }
     operation.reserve::<Value>(32)?;
     for metadata in witness.site_metadata.values() {
         operation.charge(metadata.bytes.len())?;
@@ -9962,18 +9974,29 @@ fn encode_home_witness_with_operation(
     }
     let mut fields = vec![
         value_text("TPHOMEOWNERS"),
-        Value::Integer(7.into()),
+        Value::Integer(
+            match witness.version {
+                HomeWitnessVersion::Legacy6 => 6,
+                HomeWitnessVersion::Typed7 => 7,
+            }
+            .into(),
+        ),
         value_home(&witness.owner),
         value_array(witness.groups.iter().map(|(ordinal, binders, globals)| {
-            value_array([
+            let mut fields = vec![
                 Value::Integer((*ordinal).into()),
                 value_array(binders.iter().map(value_identity)),
                 value_array(globals.iter().map(value_global)),
-                witness
-                    .site_metadata
-                    .get(ordinal)
-                    .map_or(Value::Null, |sites| Value::Bytes(sites.bytes.to_vec())),
-            ])
+            ];
+            if witness.version == HomeWitnessVersion::Typed7 {
+                fields.push(
+                    witness
+                        .site_metadata
+                        .get(ordinal)
+                        .map_or(Value::Null, |sites| Value::Bytes(sites.bytes.to_vec())),
+                );
+            }
+            value_array(fields)
         })),
         value_array(witness.sources.values().map(value_home)),
         value_array(
@@ -10222,6 +10245,11 @@ fn decode_home_witness_with_operation(
         return Err(CertificationError::Receipt("unused owner witness"));
     }
     let witness = HomeCertification {
+        version: if version == 6 {
+            HomeWitnessVersion::Legacy6
+        } else {
+            HomeWitnessVersion::Typed7
+        },
         owner,
         execution_source_sha256,
         finalized_module_sha256,
@@ -11517,6 +11545,7 @@ fn issue_home_certification_with_validation(
     #[cfg(test)]
     HOME_CERTIFICATION_ISSUES.with(|count| count.set(count.get() + 1));
     let mut witness = HomeCertification {
+        version: HomeWitnessVersion::Typed7,
         owner: owner.clone(),
         execution_source_sha256,
         finalized_module_sha256,
@@ -15522,10 +15551,11 @@ pub(crate) mod tests {
         }
         let mut legacy6 = Vec::new();
         ciborium::ser::into_writer(&value, &mut legacy6).unwrap();
-        assert!(decode_home_witness(&legacy6)
-            .unwrap()
-            .site_metadata
-            .is_empty());
+        let mut parsed_legacy = decode_home_witness(&legacy6).unwrap();
+        assert!(parsed_legacy.site_metadata.is_empty());
+        assert_eq!(encode_home_witness(&parsed_legacy).unwrap(), legacy6);
+        parsed_legacy.site_metadata.insert(7, empty);
+        assert!(encode_home_witness(&parsed_legacy).is_err());
         let raw = RawModuleProduct {
             unit: owner.unit.clone(),
             module: owner.module.clone(),
