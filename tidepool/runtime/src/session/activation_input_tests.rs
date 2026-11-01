@@ -10176,6 +10176,12 @@ fn historical_response_poll_retains_authenticated_result_type() {
         include_str!("fixtures/historical-response-poll-helper.hs"),
         0,
     );
+    publish_fixture_declaration(
+        &mut resident,
+        &recipe,
+        include_str!("fixtures/historical-response-poll-poly-helper.hs"),
+        0,
+    );
     // The internal Request is only a typed carrier to reach the actual parked
     // observation site. No actor request or reply authority is exercised.
     let mut expected = None;
