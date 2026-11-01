@@ -93,6 +93,24 @@ exploration run:
   keep unresolved compiler close evidence intact after a timeout. The Sol
   systemd lane owns this independently of engine work.
 
+For historical sites, put sealed per-group companions in the existing compiler
+module receipt and durable home certificate, then retain them with
+`OriginalNativeWitness` and select through `SelectedNativeSites`. Reuse the
+existing asks codec and original canonical signature bytes. Keep executable
+TPMOD/TPGRP bytes unchanged. New-format records must distinguish missing metadata
+from an authenticated empty census. Legacy no-site Originals may remain valid
+after checking their native census; legacy siteful records must not gain
+fabricated witnesses. Preserve their existing refusal unless a separate migration
+explicitly requires recompilation.
+
+Resolve activation ownership before releasing that transport as a general fix.
+Result/progress observers need exact type evidence; activation rendering also
+needs the defining execution's instance and negative-evidence context. A receiving
+context with matching interface seals does not prove those contexts equivalent.
+Do not assign the receiving turn's execution owner to every historical site.
+The defining owner must be carried through its real issuance and recovery path,
+with a control that changes later instances while retaining the original helper.
+
 Build one matched production runtime after these repairs. In a fresh workspace,
 run the prepared request/await history through actual child execution and parent
 continuation, with admitted effects, output and cleanup checked. Then start
