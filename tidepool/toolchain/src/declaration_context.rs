@@ -8027,6 +8027,36 @@ impl CheckedValueTypeProduct {
     pub(crate) fn dependencies(&self) -> &imbl::OrdMap<ArtifactBinding, CheckedValueDependencyRow> {
         &self.dependencies
     }
+    /// Transfer one authenticated dependency's physical row without retaining
+    /// the value leaf, its other dependencies, or the producing materialization.
+    pub(crate) fn retain_dependency_custody(
+        &self,
+        binding: ArtifactBinding,
+        entry: &ArtifactEntry,
+    ) -> Result<Arc<RetainedArtifactMaterialization>, CompileError> {
+        let dependency = self
+            .dependencies
+            .get(&binding)
+            .ok_or_else(|| failure("checked value lacks the selected TYPE dependency binding"))?;
+        if binding.artifact != entry.descriptor.id || !dependency.matches(entry)? {
+            return Err(failure(
+                "checked value TYPE dependency differs from its selected issuer",
+            ));
+        }
+        Ok(Arc::new(RetainedArtifactMaterialization {
+            checked_value_product: None,
+            kind: MaterializationKind::Issued,
+            _directory: None,
+            _parents: Vec::new(),
+            rows: std::iter::once((binding.artifact, dependency.row.clone())).collect(),
+            package_rows: Default::default(),
+            groups: Default::default(),
+            execution_scope: None,
+            graph_paths: Arc::new(BTreeMap::new()),
+            #[cfg(test)]
+            payload_work: recovery_artifacts::RecoveryArtifactWork::default(),
+        }))
+    }
     pub(crate) fn matches_expected(
         &self,
         expected: &crate::artifact_inventory::ExpectedCheckedValueClosure,

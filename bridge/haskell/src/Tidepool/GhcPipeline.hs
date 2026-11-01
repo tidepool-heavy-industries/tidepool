@@ -78,7 +78,7 @@ import GHC.Driver.Pipeline (compileOne')
 import GHC.Driver.Pipeline.Execute (runPhase)
 import GHC.Driver.Pipeline.Phases (TPhase(..), PhaseHook(..))
 import GHC.Driver.Hooks (Hooks, hscCompileCoreExprHook, hscFrontendHook, runPhaseHook, runMetaHook)
-import GHC.Data.StringBuffer (stringToStringBuffer)
+import GHC.Data.StringBuffer (stringToStringBuffer, hGetStringBuffer)
 import qualified GHC.Data.Maybe as MaybeErr
 import GHC.Driver.Backend (backendGeneratesCode, backendWritesFiles, backendCanReuseLoadedCode)
 import GHC.Driver.Env (hscUpdateFlags, hscUpdateHPT, hsc_HPT, hsc_home_unit, runHsc')
@@ -115,7 +115,7 @@ import Codec.CBOR.Encoding qualified as WorldEncoding
 import Codec.CBOR.Write (toStrictByteString)
 import GHC.Iface.Tidy (mkBootModDetailsTc)
 import GHC.Types.SourceFile (HscSource(..))
-import GHC.Types.Error (MessageClass(..), mkLocMessage, getMessages, errMsgDiagnostic, unionMessages)
+import GHC.Types.Error (MessageClass(..), mkLocMessage, getMessages, mkMessages, errMsgDiagnostic, errMsgSeverity, unionMessages)
 import GHC.Types.SourceError (SourceError, srcErrorMessages)
 import GHC.Driver.Errors.Types (GhcMessage(..))
 import GHC.Tc.Errors.Types
@@ -132,7 +132,7 @@ import Tidepool.TypedSegment.Source
 import Tidepool.BashQuote
   ( BashQuoteProducerObservation, observeFreshBashQuoteInterface, observeAdmittedBashQuoteInterface
   , bashQuoteProducerDependencies, bashQuoteQuoterOwner, bashQuoteRequiredOwners )
-import Tidepool.DiagJson (Diag(..), DiagSeverity(..), SourceRejection(..), InputRejection(..), DependencyLoadFailure(..), dependencyDiagnostic, renderDiag, spanOf)
+import Tidepool.DiagJson (Diag(..), DiagSeverity(..), SourceRejection(..), InputRejection(..), DependencyLoadFailure(..), dependencyDiagnostic, diagsFromMessages, renderDiag, spanOf)
 import GHC.Data.FastString (unpackFS, mkFastString)
 import GHC.Fingerprint.Type (Fingerprint)
 import GHC.Utils.Fingerprint (fingerprintByteString, fingerprint0)
@@ -1417,7 +1417,8 @@ data PipelineVariant = PipelineVariant
   , pvPurpose :: CompilePurpose
     -- ^ Original request purpose, shared by all compile variants.
   , pvExactScope :: Maybe ExactScope
-  , pvWorldSourceLocations :: Map.Map FilePath WorldHomeSource
+  , pvCapturedSourcePaths :: Set.Set FilePath
+    -- ^ Exact World materialization members require their captured downsweep buffer.
   , pvWorldOnly :: Bool
   , pvWorldOriginalBindings :: Map.Map Name SymbolIdentity
   , pvWorldCompletedDependencies :: Maybe WorldPrivateCompletion
@@ -2732,25 +2733,48 @@ materializeWorldSourcesWithRelease release parent sources hints publish = mask $
       lease <- WorldBackingLease <$> newIORef (WorldBackingLive 1)
       evaluate (WorldMaterialization directory products (map fst roots) names paths hints copiedBytes nodes lease)
 
--- Only captured World sources receive logical parser coordinates. Finder and
--- source evidence continue to use the physical location and original byte hash.
--- GHC consumes the already captured buffer, so authored LINE pragmas retain
--- their lexer semantics without changing or prefixing the source bytes.
-stabilizeWorldSourceLocations :: Map.Map FilePath WorldHomeSource -> ModuleGraph -> Ghc ModuleGraph
-stabilizeWorldSourceLocations sources graph | Map.null sources = pure graph
-stabilizeWorldSourceLocations sources graph = do
+-- Parser coordinates enter generated error literals and therefore GHC's nominal
+-- type fingerprints. Fresh HOME parsing starts at unit/module-based coordinates,
+-- independently of physical custody and ordered search roots.
+-- Finder/source receipts remain physical; the actual preprocessed buffer keeps
+-- authored LINE pragmas and preprocessor-produced contents/line markers intact.
+-- Those explicit coordinates can still make literate/CPP source path-dependent.
+-- Captured World members must already own their downsweep buffer; only ordinary
+-- sources may acquire a missing buffer from the actual preprocessed file.
+stabilizeSourceLocations :: Set.Set FilePath -> ModuleGraph -> Ghc ModuleGraph
+stabilizeSourceLocations captured graph = do
   nodes <- forM (mgModSummaries' graph) $ \node -> case node of
-    ModuleNode edges summary -> case ml_hs_file (ms_location summary) >>= (`Map.lookup` sources) of
+    ModuleNode edges summary -> case ml_hs_file (ms_location summary) of
       Nothing -> pure node
-      Just (WorldHomeSource ordinal relative _ _) -> do
-        when (isNothing (ms_hspp_buf summary)) (liftIO (throwIO WorldCellCorrupt))
+      Just physical -> do
+        when (physical `Set.member` captured && isNothing (ms_hspp_buf summary))
+          (liftIO (throwIO WorldCellCorrupt))
+        buffer <- maybe (liftIO (hGetStringBuffer (ms_hspp_file summary))) pure (ms_hspp_buf summary)
+        let owner = ms_mod summary
+            logical = unitString (moduleUnit owner) </>
+              map (\c -> if c == '.' then pathSeparator else c) (moduleNameString (moduleName owner))
+                ++ takeExtension physical
         pure (ModuleNode edges summary
-          {ms_hspp_file=("root-" ++ show ordinal) </> relative,ms_parsed_mod=Nothing})
+          {ms_hspp_file=logical,ms_hspp_buf=Just buffer,ms_parsed_mod=Nothing})
     _ -> pure node
   let stable = mkModuleGraph nodes
+  _ <- liftIO (sourceLocationMap stable)
   current <- getSession
   setSession current {hsc_mod_graph=stable}
   pure stable
+
+-- This map is issued from the selected graph, not reconstructed from module
+-- names by diagnostic consumers. Distinct physical owners cannot share a key.
+sourceLocationMap :: ModuleGraph -> IO (Map.Map FilePath FilePath)
+sourceLocationMap graph = foldM add Map.empty
+  [summary | ModuleNode _ summary <- mgModSummaries' graph]
+  where
+    add locations summary = case ml_hs_file (ms_location summary) of
+      Nothing -> pure locations
+      Just physical -> case Map.lookup (ms_hspp_file summary) locations of
+        Just previous | previous /= physical -> throwIO (ExecutionSourceIncomplete
+          (unitString (moduleUnit (ms_mod summary)),moduleNameString (ms_mod_name summary)))
+        _ -> pure (Map.insert (ms_hspp_file summary) physical locations)
 
 -- This path starts from captured source selection, never the universe's most
 -- recent HPT or a raw-custody module inventory. The universe supplies only its
@@ -2801,7 +2825,8 @@ runWorldPublicModule producer universe baseEnv timing
                   (universeInterpreter universe) (universePackageFinder universe) interpreterAttempt
             CheckedPublicModuleResult target compiled evidence _ <- runCompileCycle
               (WithCompilerExecution grant executor CheckedPublicModule) cycle (retainedContext Set.empty)
-              Nothing timing identity start resources variant {pvCompilerProducer=producer,pvWorldSourceLocations=paths} physical
+              Nothing timing identity start resources variant
+                {pvCompilerProducer=producer,pvCapturedSourcePaths=Map.keysSet paths} physical
             selected <- liftIO (validateWorldHomeEvidence paths compiled evidence)
             let owner = mi_module (hm_iface target)
             unless (moduleNameString (moduleName owner) == requested
@@ -3402,7 +3427,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   let cycle = worldDependencyCycle timing dependencies universe attempt
       discoveryNames = Map.keysSet materializedNames `Set.intersection` Set.map mkModuleName sourceHints
       withAliases = variant
-        { pvCompilerProducer=producer,pvWorldOnly=True,pvWorldSourceLocations=paths
+        { pvCompilerProducer=producer,pvWorldOnly=True,pvCapturedSourcePaths=Map.keysSet paths
         , pvDownsweepExcludes=maybe [] (pure . mkModuleName . exactModule . worldCellOperandInterface) operand
             ++ [name | entry <- worldImportEntries importBasis
               ,let name=mkModuleName (exactModule (worldTypeEntryArtifact entry))
@@ -6226,15 +6251,16 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     typedSessionInterfacesRef <- liftIO (newIORef [])
     typedSessionEnvironmentRef <- liftIO (newIORef Nothing)
     loadFailureOwner <- liftIO (LoadFailureOwner <$> newIORef Nothing)
-    pushLogHookM (diagnosticCollectorHook PhysicalTargetCoordinates path warnRef errorRef)
+    pushLogHookM (diagnosticCollectorHook SourceErrors path warnRef errorRef)
     -- Downsweep may select the interpreter for splice dependencies and enable
     -- IgnoreInterfacePragmas. Canonical summaries restore the interface policy
     -- before any shared package interface is demanded. Package unfoldings and
     -- home type identities remain available without an EPS flush.
     previous <- getSession
-    physicalGraph <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ withWorldModulePreprocessing (checksPublicModule selection || pvWorldOnly variant) path $
+    physicalGraph <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ withSourcePreprocessing (checksPublicModule selection || pvWorldOnly variant) path (Just warnRef) $
       depanalSourceModules (pvDownsweepExcludes variant)
-    modGraphDownsweep <- timeDetailPhase timing "ghc_setup" "source_locations" $ stabilizeWorldSourceLocations (pvWorldSourceLocations variant) physicalGraph
+    modGraphDownsweep <- timeDetailPhase timing "ghc_setup" "source_locations" $
+      stabilizeSourceLocations (pvCapturedSourcePaths variant) physicalGraph
     targetOwner <- liftIO (targetModuleFor modGraphDownsweep path)
     targetSummary <- case [summary | ModuleNode _ summary <- mgModSummaries' modGraphDownsweep
         , ms_mod summary == targetOwner, ms_hsc_src summary == HsSrcFile] of
@@ -6243,7 +6269,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     when (checksPublicModule selection || pvWorldOnly variant) $ liftIO $
       requireWorldHeaderPolicy WorldDownsweepGraph (ms_hspp_file targetSummary)
         (hsc_dflags previous) (ms_hspp_opts targetSummary)
-    driverTarget <- timeDetailPhase timing "ghc_setup" "target_parse" $ parseModule (targetSummary {ms_hspp_opts=canonicalizeDFlags (ms_hspp_opts targetSummary)})
+    driverTarget <- timeDetailPhase timing "ghc_setup" "target_parse" $
+      withTargetWarningCollector path warnRef errorRef $
+        parseModule (targetSummary {ms_hspp_opts=canonicalizeDFlags (ms_hspp_opts targetSummary)})
     discoveryEnvironment <- getSession
     policyTarget <- if pvWorldOnly variant && isJust capturedTarget
       then pure (Just targetOwner)
@@ -7430,12 +7458,11 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         canonicalSummary summary = (restoreFreshSource summary)
           { ms_hspp_opts = canonicalizeDFlags (ms_hspp_opts (restoreFreshSource summary)) }
         canonicalEnvironment env summary = scopeRetainedSummaryHscEnv (canonicalSummary summary) env
-        -- Virtual LINE coordinates identify authored input only while the
-        -- actual World target's diagnostic phase is emitting them. An imported
-        -- module may use the same coordinates without becoming authored input.
+        -- The actual selected summary owns target warnings. Authored LINE
+        -- filenames cannot make an imported module impersonate that target.
         moduleDiagnosticLogger env summary
-          | ms_mod summary == targetOwner && closedWorldCellPurpose (pvPurpose completedVariant) =
-              pushLogHook (diagnosticCollectorHook AuthoredCellCoordinates path warnRef errorRef)
+          | ms_mod summary == targetOwner && ms_hsc_src summary == HsSrcFile =
+              pushLogHook (diagnosticCollectorHook TargetWarnings path warnRef errorRef)
                 (hsc_logger env)
           | otherwise = hsc_logger env
         validateCandidateInterface env name iface =
@@ -10838,46 +10865,42 @@ compileSearchPaths variant requested ordinaryBase = case pvExactScope variant >>
 -- prevents the barrier from losing the source diagnostic or treating it as a
 -- worker failure. Dependency errors retain their original paths and spans.
 --
--- The outer collector records only the exact physical target path. The local
--- World target logger separately records authored @<cell>@ LINE coordinates;
--- its caller establishes the actual module and closed World purpose. Only the
--- outer collector records errors, regardless of their source span.
+-- Only the outer collector records errors. Target warnings are collected at
+-- the actual target summary's diagnostic phase, never selected by filenames.
+-- Logical parser coordinates and authored LINE labels remain unchanged.
 -- Rendered with 'mkLocMessage', the same formatter GHC's default log action
 -- uses, so the text carries the familiar @Expr.hs:<line>:<col>: warning:
 -- ...@ shape callers already parse compile errors out of. Delegates to
 -- `fallback` unconditionally so normal stderr printing is unaffected — this
 -- only ADDS a capture, it never suppresses.
-data TargetWarningCoordinates = PhysicalTargetCoordinates | AuthoredCellCoordinates
+data DiagnosticCollection = SourceErrors | TargetWarnings deriving Eq
+
+-- This action is entered only after the target's actual summary is selected.
+-- Restore just the logger so parser/refinement session changes survive.
+withTargetWarningCollector :: FilePath -> IORef [(String,Diag)] -> IORef [Diag] -> Ghc value -> Ghc value
+withTargetWarningCollector targetPath warnings errors action = reifyGhc $ \session -> bracket
+  (reflectGhc (hsc_logger <$> getSession) session)
+  (\logger -> reflectGhc (getSession >>= \env -> setSession env {hsc_logger=logger}) session)
+  (const (reflectGhc (pushLogHookM (diagnosticCollectorHook TargetWarnings targetPath warnings errors) >> action) session))
 
 diagnosticCollectorHook
-  :: TargetWarningCoordinates -> FilePath -> IORef [(String, Diag)] -> IORef [Diag] -> LogAction -> LogAction
-diagnosticCollectorHook coordinates targetPath warningRef errorRef fallback flags msgClass srcSpan msg = do
+  :: DiagnosticCollection -> FilePath -> IORef [(String, Diag)] -> IORef [Diag] -> LogAction -> LogAction
+diagnosticCollectorHook collection targetPath warningRef errorRef fallback flags msgClass srcSpan msg = do
+  let renderedRaw = renderWithContext defaultSDocContext (mkLocMessage msgClass srcSpan msg)
+      rendered = Text.unpack $ Text.replace (Text.pack targetPath)
+        (Text.pack (takeFileName targetPath)) (Text.pack renderedRaw)
+      structured severity = Diag
+        { dFile = spanOf srcSpan
+        , dSeverity = severity
+        , dMessage = renderWithContext defaultSDocContext msg
+        }
   case msgClass of
-    MCDiagnostic SevWarning _ _ | inTarget srcSpan ->
+    MCDiagnostic SevWarning _ _ | collection == TargetWarnings ->
       atomicModifyIORef' warningRef (\warnings -> ((rendered, structured DiagWarning) : warnings, ()))
-    MCDiagnostic SevError _ _ -> case coordinates of
-      PhysicalTargetCoordinates -> atomicModifyIORef' errorRef (\errors -> (structured DiagError : errors, ()))
-      AuthoredCellCoordinates -> pure ()
+    MCDiagnostic SevError _ _ | collection == SourceErrors ->
+      atomicModifyIORef' errorRef (\errors -> (structured DiagError : errors, ()))
     _ -> pure ()
   fallback flags msgClass srcSpan msg
-  where
-    -- The target lives in a per-invocation temporary directory which is not
-    -- part of either content-addressed key. Normalize every occurrence before
-    -- metadata serialization so a cache hit cannot return another process's
-    -- deleted temp path, while retaining the useful module filename and exact
-    -- source coordinates.
-    rendered = Text.unpack $ Text.replace (Text.pack targetPath)
-      (Text.pack (takeFileName targetPath)) (Text.pack renderedRaw)
-    renderedRaw = renderWithContext defaultSDocContext (mkLocMessage msgClass srcSpan msg)
-    structured severity = Diag
-      { dFile = spanOf srcSpan
-      , dSeverity = severity
-      , dMessage = renderWithContext defaultSDocContext msg
-      }
-    inTarget (RealSrcSpan rss _) = unpackFS (srcSpanFile rss) == case coordinates of
-      PhysicalTargetCoordinates -> targetPath
-      AuthoredCellCoordinates -> "<cell>"
-    inTarget _ = False
 
 -- Boot establishes the package and x86_64-linux target policy before GHC unit
 -- initialization. Runtime primops use that target on every host. Do not mix
@@ -10985,7 +11008,7 @@ normalVariant purpose = do
    { pvLabel = "runPipeline"
    , pvPurpose = purpose
    , pvExactScope = Nothing
-   , pvWorldSourceLocations = Map.empty
+   , pvCapturedSourcePaths = Set.empty
    , pvWorldOnly = False
    , pvWorldOriginalBindings = Map.empty
    , pvWorldCompletedDependencies = Nothing
@@ -11127,19 +11150,30 @@ withCycleHooks action = reifyGhc $ \session -> bracket
 -- GHC's summary walk reaches this phase hook for every actually demanded
 -- source. FileArgs parses the module's real LANGUAGE/OPTIONS before either
 -- preprocessing phase can run; a frontend-only check would be too late.
-withWorldModulePreprocessing :: Bool -> FilePath -> Ghc a -> Ghc a
-withWorldModulePreprocessing enabled path action
-  | not enabled = action
-  | otherwise = reifyGhc $ \session -> bracket
-      (reflectGhc install session)
-      (\original -> reflectGhc (do
-        current <- getSession
-        setSession current {hsc_hooks=(hsc_hooks current) {runPhaseHook=original}}) session)
-      (const (reflectGhc action session))
+withSourcePreprocessing :: Bool -> FilePath -> Maybe (IORef [(String,Diag)]) -> Ghc a -> Ghc a
+withSourcePreprocessing enabled path warnings action
+  | not enabled && isNothing warnings = action
+  | otherwise = reifyGhc $ \session -> do
+      targetInputs <- newIORef (Set.singleton path)
+      targetWarnings <- newIORef []
+      result <- bracket
+        (reflectGhc (install targetInputs targetWarnings) session)
+        (\original -> reflectGhc (do
+          current <- getSession
+          setSession current {hsc_hooks=(hsc_hooks current) {runPhaseHook=original}}) session)
+        (const (reflectGhc action session))
+      -- GHC emits only the final FileArgs warnings after preprocessing. Keep
+      -- that actual result, without replaying its printing or fatal-warning
+      -- decision. A failed downsweep retains its original exception transport.
+      forM_ warnings $ \reference -> do
+        diagnostics <- readIORef targetWarnings
+        atomicModifyIORef' reference (\known ->
+          ([(renderDiag diagnostic,diagnostic) | diagnostic <- diagnostics] ++ known,()))
+      pure result
   where
-    install = do
+    install targetInputs targetWarnings = do
       env <- getSession
-      liftIO (observeWorldHeaderFailure WorldPreprocessingEntry path (hsc_dflags env) (hsc_dflags env)
+      when enabled $ liftIO (observeWorldHeaderFailure WorldPreprocessingEntry path (hsc_dflags env) (hsc_dflags env)
         (requireWorldModuleHeaderFlags path (hsc_dflags env)))
       let admitted = hsc_dflags env
           original = runPhaseHook (hsc_hooks env)
@@ -11149,19 +11183,33 @@ withWorldModulePreprocessing enabled path action
             Just (PhaseHook operation) -> operation phase
           guarded :: forall value. TPhase value -> IO value
           guarded phase = case phase of
-            T_Unlit _ _ source -> throwIO (WorldModulePolicyFailure source WorldLiterateSource)
-            T_Cpp _ _ source -> throwIO (WorldModulePolicyFailure source WorldPreprocessing)
-            T_HsPp _ _ source _ -> throwIO (WorldModulePolicyFailure source WorldPreprocessing)
+            T_Unlit _ _ source | enabled -> throwIO (WorldModulePolicyFailure source WorldLiterateSource)
+            T_Cpp _ _ source | enabled -> throwIO (WorldModulePolicyFailure source WorldPreprocessing)
+            T_HsPp _ _ source _ | enabled -> throwIO (WorldModulePolicyFailure source WorldPreprocessing)
+            T_Unlit _ _ source -> observeOutput source (delegate phase)
+            T_Cpp _ _ source -> observeOutput source (delegate phase)
+            T_HsPp _ _ _ source -> observeOutput source (delegate phase)
             T_FileArgs sourceEnv source -> do
-              requireWorldHeaderPolicy WorldBeforeFileArguments source admitted (hsc_dflags sourceEnv)
-              result@(effective,_,_) <- delegate phase
-              requireWorldHeaderPolicy WorldAfterFileArguments source admitted effective
+              when enabled (requireWorldHeaderPolicy WorldBeforeFileArguments source admitted (hsc_dflags sourceEnv))
+              result@(effective,parserWarnings,flagWarnings) <- delegate phase
+              when enabled (requireWorldHeaderPolicy WorldAfterFileArguments source admitted effective)
+              selected <- Set.member source <$> readIORef targetInputs
+              let messages = unionMessages (GhcPsMessage <$> parserWarnings) (GhcDriverMessage <$> flagWarnings)
+                  visible = mkMessages (listToBag [message | message <- toList (getMessages messages)
+                    , errMsgSeverity message == SevWarning])
+              when selected $ writeIORef targetWarnings (diagsFromMessages visible)
               pure result
             _ -> delegate phase
+          observeOutput :: FilePath -> IO FilePath -> IO FilePath
+          observeOutput source operation = do
+            output <- operation
+            selected <- Set.member source <$> readIORef targetInputs
+            when selected (modifyIORef' targetInputs (Set.insert output))
+            pure output
       -- Existing load admission already refuses arbitrary custom phase hooks.
       -- Refuse them before preprocessing too, rather than execute an opaque
       -- callback and only later discover that its effects were unsupported.
-      when (isJust original) (liftIO (throwIO CustomLoadPhaseHook))
+      when (enabled && isJust original) (liftIO (throwIO CustomLoadPhaseHook))
       setSession env {hsc_hooks=(hsc_hooks env) {runPhaseHook=Just (PhaseHook guarded)}}
       pure original
 
@@ -11601,7 +11649,11 @@ validateCanonicalSourceInputsWithViews interfaceViews
   -- only canonical roots here: its session/operand imports belong to the
   -- operation-local view, not to the canonical SOURCE closure.
   setTargets (if worldOnly then targets else hsc_targets initial ++ targets)
-  swept <- withWorldModulePreprocessing worldOnly "<canonical source qualification>" (depanalSourceModules excluded)
+  physicalGraph <- withSourcePreprocessing worldOnly "<canonical source qualification>" Nothing (depanalSourceModules excluded)
+  let capturedPaths = if worldOnly then Set.fromList
+        [physical | ModuleNode _ summary <- mgModSummaries' sourceGraph
+          , Just physical <- [ml_hs_file (ms_location summary)]] else Set.empty
+  swept <- stabilizeSourceLocations capturedPaths physicalGraph
   let summaries = Map.fromList [(ownerKey (ms_mod summary),summary)
         | ModuleNode _ summary <- mgModSummaries' swept, ms_hsc_src summary == HsSrcFile]
       callerSummaries = Map.fromList [(ownerKey (ms_mod summary),summary)
@@ -11611,17 +11663,7 @@ validateCanonicalSourceInputsWithViews interfaceViews
     nowPath <- liftIO (traverse canonicalizePath (ml_hs_file (ms_location now)))
     unless (ms_mod old == ms_mod now && oldPath == nowPath && ms_hs_hash old == ms_hs_hash now) $
       liftIO (throwIO (ExecutionSourceIncomplete key))
-    when (worldOnly && ms_hspp_file old /= ms_hspp_file now && isNothing (ms_hspp_buf now)) $
-      liftIO (throwIO (ExecutionSourceIncomplete key))
-  -- The caller already admitted logical parser coordinates for these exact
-  -- physical sources. Carry them across qualification's private downsweep only
-  -- after the source owner, physical path and raw hash checks above.
-  let located = if worldOnly then mapMG (\summary ->
-        case Map.lookup (ownerKey (ms_mod summary)) callerSummaries of
-          Just old | ms_hsc_src summary == HsSrcFile -> summary
-            {ms_hspp_file=ms_hspp_file old,ms_parsed_mod=Nothing}
-          _ -> summary) swept else swept
-  graph <- if worldOnly then admitWorldQuoteFreeModuleGraph False Nothing driverRoot located else pure located
+  graph <- if worldOnly then admitWorldQuoteFreeModuleGraph False Nothing driverRoot swept else pure swept
   when worldOnly $ forM_ [summary | ModuleNode _ summary <- mgModSummaries' graph] $ \summary -> liftIO $ do
     requireWorldHeaderPolicy WorldCanonicalGraph (ms_hspp_file summary) (hsc_dflags initial) (ms_hspp_opts summary)
   -- Canonical qualification checks only its own roots. The already-admitted
@@ -11857,7 +11899,7 @@ sessionVariant purpose scope = do
    { pvLabel = "runSessionPipeline"
    , pvPurpose = purpose
    , pvExactScope = exact
-   , pvWorldSourceLocations = Map.empty
+   , pvCapturedSourcePaths = Set.empty
    , pvWorldOnly = False
    , pvWorldOriginalBindings = Map.empty
    , pvWorldCompletedDependencies = Nothing

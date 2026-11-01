@@ -9550,6 +9550,10 @@ where
         }
 
         let task = spawn_blocking_in_span(move || {
+            let mut timing = tidepool_toolchain::timing::InvocationTiming::start_diagnostic_summary(
+                "runtime.resident_checkout",
+                "callback",
+            );
             // This owner also covers submission/unstarted-closure loss. Once
             // started, settlement is independent of the async waiter's lifetime.
             let mut operation_outcome = None;
@@ -9567,6 +9571,7 @@ where
                         .map_err(ResidentActorWorkbenchError::RetiredBeforeAdmission)
                 });
                 operation_outcome = Some(admission.and_then(|()| operation(session, &source, &mut claimed)));
+                timing.advance("settlement");
                 #[cfg(test)]
                 request_tests::post_operation_inspection_probe();
                 if session.compilation_failed() {
@@ -9651,7 +9656,9 @@ where
                     tracing::info!(actor = %actor, session = ?session_id,
                         held_ms = held_since.elapsed().as_millis(),
                         "resident machine checkout released");
-                    operation_outcome.expect("operation outcome retained through settlement")
+                    let result = operation_outcome.expect("operation outcome retained through settlement");
+                    timing.finish(result.is_ok());
+                    result
                 }
                 Err(payload) => {
                     let message = payload
@@ -12985,6 +12992,11 @@ where
     Ok(())
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static NOTEBOOK_NATIVE_SETTLEMENT_ENTERED: Arc<std::sync::atomic::AtomicBool>;
+}
+
 impl<H, O> ResidentActorRunner<H, O>
 where
     H: DispatchEffect<O> + Send + 'static,
@@ -12998,6 +13010,10 @@ where
         if native.is_confirmed() {
             return Ok(());
         }
+        #[cfg(test)]
+        let _ = NOTEBOOK_NATIVE_SETTLEMENT_ENTERED.try_with(|entered| {
+            entered.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
         self.access
             .with_host_machine_in_entry(
                 native.actor.to_string(),

@@ -85,7 +85,8 @@ use std::time::{Duration, Instant};
 
 #[doc(hidden)]
 pub use crate::host_work::{
-    record_host_work, HostWorkCounter, HostWorkObservation, HostWorkSnapshot,
+    has_observer as host_work_is_observed, record_host_work, HostWorkCounter, HostWorkObservation,
+    HostWorkSnapshot,
 };
 
 /// Sequential diagnostic intervals within one synchronous owning scope.
@@ -177,6 +178,24 @@ impl InvocationTiming {
         timing.observation = Some(observation);
         timing._work_scope = Some(scope);
         timing
+    }
+
+    /// Opt-in diagnostic aggregation at an existing synchronous runtime boundary.
+    /// An enclosing observation already owns aggregation; do not duplicate it.
+    pub fn start_diagnostic_summary(sequence: &'static str, phase: &'static str) -> Self {
+        if crate::host_work::has_observer() {
+            Self::start_scoped(sequence, phase)
+        } else if tracing::enabled!(target: "exomonad_harness::timing", tracing::Level::DEBUG) {
+            Self::start_summary(sequence, phase)
+        } else {
+            Self {
+                current: None,
+                summary: None,
+                observation: None,
+                _work_scope: None,
+                _same_thread: std::marker::PhantomData,
+            }
+        }
     }
 
     pub fn advance(&mut self, phase: &'static str) {
@@ -1049,6 +1068,40 @@ mod tests {
             let disabled = InvocationTiming::start_scoped("disabled", "unobserved");
             assert!(disabled.current.is_none());
             assert!(disabled.summary.is_none());
+        });
+    }
+
+    #[test]
+    fn diagnostic_summary_is_inactive_without_observation_and_reuses_existing_observer() {
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            let disabled =
+                InvocationTiming::start_diagnostic_summary("runtime.checkout", "operation");
+            assert!(
+                disabled.current.is_none(),
+                "inactive diagnostics must read no clocks"
+            );
+            assert!(disabled.summary.is_none());
+            assert!(disabled.observation.is_none());
+            drop(disabled);
+            let observation = HostWorkObservation::new();
+            observation.scope(|| {
+                let timing =
+                    InvocationTiming::start_diagnostic_summary("runtime.checkout", "operation");
+                assert!(
+                    timing.observation.is_none(),
+                    "the enclosing observer owns aggregation"
+                );
+                record_host_work(HostWorkCounter::SourceDagNode, 7);
+                timing.finish(true);
+            });
+            let (phases, work) = observation.summary_json();
+            let phases: serde_json::Value = serde_json::from_str(&phases).unwrap();
+            let work: serde_json::Value = serde_json::from_str(&work).unwrap();
+            assert_eq!(work["SourceDagNode"], 7);
+            assert_eq!(phases.as_array().unwrap().len(), 1);
+            assert_eq!(phases[0]["sequence"], "runtime.checkout");
+            assert_eq!(phases[0]["count"], 1);
+            assert_eq!(phases[0]["complete"], 1);
         });
     }
 

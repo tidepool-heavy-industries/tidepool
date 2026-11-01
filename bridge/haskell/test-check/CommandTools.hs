@@ -60,7 +60,10 @@ runCommands action =
       CommandCaptureReportWith key -> record (ReportCaptured key) >> pure (Left Cmd.CommandOutputPending)
       CommandRenderWith key view -> do
         record (Rendered key view)
-        pure (Right (case view of
+        pure (if key == "no-streams" then Left (Cmd.CommandStreamsUnavailable "start refused")
+          else if key == "pending-streams" then Left Cmd.CommandOutputPending
+          else if key == "unavailable-output" then Left (Cmd.CommandUnavailable "transport unavailable")
+          else Right (case view of
           Core.RenderCommandCompletion completed _ -> Core.RenderedObservation (Core.CommandObservationView key (Cmd.CommandFinished (Cmd.completionResult completed)) (Just 700000) (Just 90000) 2 False "native bounded display")
           Core.RenderCommandObservation _ _ -> Core.RenderedObservation (Core.CommandObservationView key Cmd.CommandRunning (Just 700000) (Just 90000) 2 False "native bounded display")
           Core.RenderCommandPage stream offset _ -> Core.RenderedPage (Core.CommandPageView key stream offset 27 27 8 90000 10 0 False 8 True 1 False "native bounded page")))
@@ -150,6 +153,20 @@ tests = testGroup "command tools"
        in check "cancellation acknowledgment lost" (case Tools.facts view of
             Tools.Cancellation "cancel-job" Tools.Accepted Nothing Nothing Nothing Nothing -> True
             _ -> False)
+  , testCase "permanently missing streams do not recommend another read" $
+      let (view, events) = runCommands (Tools.readRetained (Tools.ReadOutput "no-streams" Nothing Nothing (Just 1024)))
+       in check "terminal refusal recommended impossible output recovery"
+            (events == [Rendered "no-streams" (Core.RenderCommandPage Cmd.Stdout 0 1024)]
+             && "start refused" `T.isInfixOf` Tools.presentation view
+             && not ("read_output" `T.isInfixOf` Tools.presentation view))
+  , testCase "pending streams and unavailable transport retain different recovery" $
+      let read key = fst (runCommands (Tools.readRetained (Tools.ReadOutput key Nothing Nothing (Just 1024))))
+          pending = read "pending-streams"
+          unavailable = read "unavailable-output"
+       in check "recoverable output was declared permanently unavailable"
+            (case Tools.facts pending of { Tools.OutputPending{} -> True; _ -> False }
+             && "streams are starting" `T.isInfixOf` Tools.presentation pending
+             && "read_output" `T.isInfixOf` Tools.presentation unavailable)
   , testCase "closed facts omit display payload and retain schema" $
       let view = Tools.CommandToolResult nativeFacts "native bounded display"
        in check "display leaked into semantic facts" (toJSON view == toJSON nativeFacts

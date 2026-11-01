@@ -30,6 +30,70 @@ pub(super) use super::command_test_support::{
     backend_request, backend_request_while_live, raw_backend_request,
 };
 
+#[tokio::test]
+async fn real_bash_start_refusal_and_permanent_read_use_the_compiled_command_surface() {
+    use super::hosted_test_context::HostedTestRuntime;
+    use super::test_campaign::{hosted_script_provider, hosted_test_settings};
+    let files = tempfile::tempdir().unwrap();
+    let settings = hosted_test_settings(&files, 1);
+    let (provider, _requests) = hosted_script_provider();
+    let host = HostedTestRuntime::start_configured_with_command_resources(
+        &settings,
+        &provider,
+        exomonad_node::command_resources::CommandResourcePolicy {
+            general_bytes: 512 * 1024 * 1024,
+            protected_bytes: 0,
+            swap_max_bytes: 0,
+            ..Default::default()
+        },
+        |config| {
+            super::test_campaign::configure_command_path(config);
+            super::jev_tests::selected_shell_workspace(config);
+        },
+    )
+    .await
+    .unwrap();
+    host.run_scenario(|host| Box::pin(async move {
+        let installed = host.context.observer.installation(host.context.actor.identity()).await;
+        let policy = installed.policy.as_ref();
+        let refused = host.while_host_running(super::tests::dispatch_structured_tool(
+            policy, "bash", serde_json::json!({"cmd":"printf must-not-run", "workdir":"nonexistent-command-directory", "memory_mib":64}),
+        )).await.unwrap();
+        require_committed(&refused);
+        let facts = &refused["items"][0]["value"];
+        assert_eq!(facts["tag"], "ObservedCommand", "{refused}");
+        assert_eq!(facts["state"], "Finished", "{refused}");
+        assert_eq!(facts["outcome"]["tag"], "OutcomeFailed", "{refused}");
+        assert_eq!(facts["cleanup"], "CleanupClean", "{refused}");
+        assert_eq!(facts["successful"], false, "{refused}");
+        assert_eq!(facts["complete"], false, "{refused}");
+        assert!(facts["stdout_end"].is_null() && facts["stderr_end"].is_null(), "{refused}");
+        let text = refused["items"][0]["output"].as_str().unwrap();
+        assert!(text.contains("cannot resolve working directory"), "{refused}");
+        assert!(!text.contains("read_output"), "{refused}");
+        let job = command_session(&refused);
+        let read = host.while_host_running(super::tests::dispatch_structured_tool(
+            policy, "read_output", serde_json::json!({"session_id":job, "max_output_bytes":1024}),
+        )).await.unwrap();
+        require_committed(&read);
+        assert_eq!(read["items"][0]["value"]["tag"], "Rejected", "{read}");
+        assert_eq!(read["items"][0]["value"]["operation"], "OpReadOutput", "{read}");
+        assert_eq!(read["items"][0]["value"]["side_effect"], "NoSideEffect", "{read}");
+        let text = read["items"][0]["output"].as_str().unwrap();
+        assert!(text.contains("reading it again cannot recover output"), "{read}");
+        assert!(!text.contains("read_output"), "{read}");
+        assert!(read["items"][0]["operations"].as_array().unwrap().iter().any(|operation| operation["disposition"] == "rejected"), "{read}");
+        let recovered = host.while_host_running(super::tests::dispatch_structured_tool(
+            policy, "bash", serde_json::json!({"cmd":"printf recovered", "memory_mib":64}),
+        )).await.unwrap();
+        require_committed(&recovered);
+        assert_eq!(recovered["items"][0]["value"]["outcome"]["tag"], "OutcomeExited", "{recovered}");
+        assert_eq!(recovered["items"][0]["value"]["outcome"]["contents"], 0, "{recovered}");
+        assert_eq!(recovered["items"][0]["value"]["stdout_end"], 9, "{recovered}");
+        assert!(recovered["items"][0]["output"].as_str().unwrap().contains("recovered"), "{recovered}");
+    })).await;
+}
+
 #[test]
 fn cargo_report_preserves_nonzero_diagnostics_and_typed_parse_errors() {
     use std::collections::VecDeque;

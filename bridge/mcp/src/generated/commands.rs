@@ -48,7 +48,7 @@ pub fn commands_decl() -> crate::EffectDecl {
             "data CommandCompletion = CommandCompletion { completionJob :: Text, completionCommand :: [Text], completionSource :: Maybe CommandSource, completionResult :: CommandResult } deriving (Show, Eq)",
             "data CommandReport = CommandReport { reportCommand :: [Text], reportSource :: Maybe CommandSource, reportResult :: CommandResult, reportOutputComplete :: Bool, reportTail :: Text } deriving (Show, Eq)",
             "data CommandPresentation = CommandVisible Text Int | CommandCompleted CommandCompletion Int | CommandQuiet deriving (Show, Eq)",
-            "data CommandError = CommandUnavailable Text | CommandJobNotFound | CommandInvalid Text | CommandUnauthorized | CommandOutputPending | CommandInputRejected Text | CommandInputAcceptedCloseUnconfirmed Text deriving (Show, Eq)",
+            "data CommandError = CommandUnavailable Text | CommandJobNotFound | CommandInvalid Text | CommandUnauthorized | CommandOutputPending | CommandStreamsUnavailable Text | CommandInputRejected Text | CommandInputAcceptedCloseUnconfirmed Text deriving (Show, Eq)",
         ],
         extra_imports: &[
             "import qualified Tidepool.Command as Cmd",

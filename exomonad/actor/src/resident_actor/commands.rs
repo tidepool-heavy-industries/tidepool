@@ -53,7 +53,8 @@ pub(super) fn disposition<T>(result: &Result<T, CommandError>) -> WorkbenchOpera
         Err(
             CommandError::CommandInvalid(_)
             | CommandError::CommandUnauthorized
-            | CommandError::CommandInputRejected(_),
+            | CommandError::CommandInputRejected(_)
+            | CommandError::CommandStreamsUnavailable(_),
         ) => WorkbenchOperationDisposition::Rejected,
         Err(_) => WorkbenchOperationDisposition::Unknown,
     }
@@ -587,6 +588,26 @@ async fn wait_for_observation<'a, F: std::future::Future>(
 
 #[cfg(test)]
 mod retention_tests {
+    #[test]
+    fn permanently_unavailable_streams_are_a_refused_read_not_an_uncertain_effect() {
+        use tidepool_bridge_effects::CommandError;
+        assert_eq!(
+            super::disposition::<()>(&Err(CommandError::CommandStreamsUnavailable(
+                "never available".into()
+            ))),
+            WorkbenchOperationDisposition::Rejected
+        );
+        assert_eq!(
+            super::disposition::<()>(&Err(CommandError::CommandUnavailable(
+                "lost transport".into()
+            ))),
+            WorkbenchOperationDisposition::Unknown
+        );
+        assert_eq!(
+            super::disposition::<()>(&Err(CommandError::CommandOutputPending)),
+            WorkbenchOperationDisposition::Committed
+        );
+    }
     use super::*;
     use crate::resident_actor::invocation_work::tests::Fixture;
     use std::time::Duration;

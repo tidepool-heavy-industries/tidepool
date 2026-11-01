@@ -99,6 +99,20 @@ pub enum HostWorkCounter {
     /// Native map frontier blocks and bytes offered to the destination store.
     RecoveryNativeMapBlockOffer,
     RecoveryNativeMapByteOffer,
+    /// Admission graph counts summed across observed traversals, not standing size.
+    /// Edges connect prerequisites of the same kind; lexical originals are source roots.
+    SourceDagNode,
+    SourceDagEdge,
+    SourceDagDuplicate,
+    SourceDagMembershipComparison,
+    LexicalDagNode,
+    LexicalDagEdge,
+    LexicalDagDuplicate,
+    LexicalDagMembershipComparison,
+    GateDagNode,
+    GateDagEdge,
+    GateDagDuplicate,
+    GateDagMembershipComparison,
     /// Diagnostic budget: distinct phase aggregates omitted after 256 keys.
     PhaseAggregateOverflow,
 }
@@ -183,6 +197,18 @@ impl HostWorkCounter {
         Self::RecoveryNativeMapReceiptAdoption,
         Self::RecoveryNativeMapBlockOffer,
         Self::RecoveryNativeMapByteOffer,
+        Self::SourceDagNode,
+        Self::SourceDagEdge,
+        Self::SourceDagDuplicate,
+        Self::SourceDagMembershipComparison,
+        Self::LexicalDagNode,
+        Self::LexicalDagEdge,
+        Self::LexicalDagDuplicate,
+        Self::LexicalDagMembershipComparison,
+        Self::GateDagNode,
+        Self::GateDagEdge,
+        Self::GateDagDuplicate,
+        Self::GateDagMembershipComparison,
         Self::PhaseAggregateOverflow,
     ];
 }
@@ -279,7 +305,8 @@ struct HostPhaseAggregate {
     panic: u64,
 }
 
-pub(crate) fn has_observer() -> bool {
+#[doc(hidden)]
+pub fn has_observer() -> bool {
     HOST_WORK.with(|active| !active.borrow().is_empty())
 }
 

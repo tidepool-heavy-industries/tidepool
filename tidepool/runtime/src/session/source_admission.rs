@@ -139,22 +139,40 @@ impl RuntimeSourceAdmission {
     }
 
     fn ordered_admissions<'a>(admissions: impl IntoIterator<Item = &'a Self>) -> Vec<Self> {
-        fn collect(admission: &RuntimeSourceAdmission, gates: &mut Vec<RuntimeSourceAdmission>) {
-            if gates.iter().any(|gate| gate.same_owner(admission)) {
+        fn collect(
+            admission: &RuntimeSourceAdmission,
+            gates: &mut Vec<RuntimeSourceAdmission>,
+            metrics: &mut SourceTraversalMetrics,
+        ) {
+            if metrics.contains(gates, |gate| gate.same_owner(admission)) {
                 return;
             }
             if let Some(parent) = admission.prerequisite() {
-                collect(parent, gates);
+                metrics.edges(1);
+                collect(parent, gates, metrics);
             }
             gates.push(admission.clone());
+            metrics.node();
         }
+        use tidepool_toolchain::timing::{HostWorkCounter as Counter, InvocationTiming};
+        let timing = tidepool_toolchain::timing::host_work_is_observed()
+            .then(|| InvocationTiming::start_scoped("runtime.source_gates", "traversal"));
+        let mut metrics = SourceTraversalMetrics::new([
+            Counter::GateDagNode,
+            Counter::GateDagEdge,
+            Counter::GateDagDuplicate,
+            Counter::GateDagMembershipComparison,
+        ]);
         let mut gates = Vec::new();
         for admission in admissions {
-            collect(admission, &mut gates);
+            collect(admission, &mut gates, &mut metrics);
         }
         // A total order also covers two unrelated source/target chains. A
         // recursive ancestor-only lock order would invert on overlapping DAGs.
         gates.sort_unstable_by_key(|gate| Arc::as_ptr(&gate.0) as usize);
+        if let Some(timing) = timing {
+            timing.finish(true);
+        }
         gates
     }
 
@@ -353,6 +371,62 @@ impl Drop for RuntimeSourceClaim {
         if self.release_on_drop {
             self.owner.0.state.lock().claims -= 1;
             self.owner.0.settled.notify_waiters();
+        }
+    }
+}
+
+/// Local diagnostic counts, flushed once into the existing opt-in observer.
+/// Identity tests and traversal order are identical when observation is absent.
+pub(super) struct SourceTraversalMetrics {
+    observed: bool,
+    counters: [tidepool_toolchain::timing::HostWorkCounter; 4],
+    counts: [u64; 4],
+}
+
+impl SourceTraversalMetrics {
+    pub(super) fn new(counters: [tidepool_toolchain::timing::HostWorkCounter; 4]) -> Self {
+        Self {
+            observed: tidepool_toolchain::timing::host_work_is_observed(),
+            counters,
+            counts: [0; 4],
+        }
+    }
+
+    pub(super) fn contains<T>(
+        &mut self,
+        values: &[T],
+        mut matches: impl FnMut(&T) -> bool,
+    ) -> bool {
+        if !self.observed {
+            return values.iter().any(matches);
+        }
+        let found = values.iter().any(|value| {
+            self.counts[3] += 1;
+            matches(value)
+        });
+        self.counts[2] += u64::from(found);
+        found
+    }
+
+    pub(super) fn node(&mut self) {
+        if self.observed {
+            self.counts[0] += 1;
+        }
+    }
+
+    pub(super) fn edges(&mut self, count: usize) {
+        if self.observed {
+            self.counts[1] += count as u64;
+        }
+    }
+}
+
+impl Drop for SourceTraversalMetrics {
+    fn drop(&mut self) {
+        if self.observed {
+            for (counter, count) in self.counters.into_iter().zip(self.counts) {
+                tidepool_toolchain::timing::record_host_work(counter, count);
+            }
         }
     }
 }

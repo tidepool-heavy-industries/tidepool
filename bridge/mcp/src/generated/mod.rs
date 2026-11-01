@@ -422,6 +422,7 @@ pub(crate) const AUTHORED_HIDDEN_BY_EFFECT: &[(&str, &[&str])] = &[
             "CommandInvalid",
             "CommandUnauthorized",
             "CommandOutputPending",
+            "CommandStreamsUnavailable",
             "CommandInputRejected",
             "CommandInputAcceptedCloseUnconfirmed",
             "CommandStartWith",

@@ -1313,6 +1313,168 @@ impl NotebookLifecycleFixture {
     }
 }
 
+/// Exercise the invocation cleanup policy with a real parked notebook frame,
+/// after its public suspension observation has been discarded.
+async fn notebook_cleanup_behind_sibling_checkout(retiring: bool) {
+    crate::resident_workbench::with_test_compiler_owner(|preparation| async move {
+        let mut actor = invocation_work::tests::Fixture::start().await;
+        let (mut notebook, _abandoned) = NotebookLifecycleFixture::start(preparation).await;
+        assert_eq!(actor.actor.identity(), notebook.context.actor);
+        actor.environment.runner = notebook.runner.clone();
+        let registration = notebook.guard.as_ref().unwrap().registration();
+        let (checked, prepared) = registration
+            .scope(notebook.workbench.prepare_cell(
+                notebook.context.clone(),
+                include_str!("../../fixtures/scope-live-result.hs").into(),
+            ))
+            .await
+            .unwrap();
+        let crate::resident_workbench::PreparedCell {
+            mut items,
+            dependencies,
+        } = prepared;
+        assert_eq!(items.len(), 1);
+        let step = registration
+            .scope(notebook.workbench.begin_prepared_cell_item(
+                notebook.context.clone(),
+                ParsedBlock {
+                    ordinal: 1,
+                    total: 1,
+                    source: checked.items[0].source.clone(),
+                },
+                items.pop().unwrap(),
+            ))
+            .await
+            .unwrap();
+        let crate::resident_workbench::ResidentWorkbenchStep::Running { outcome, .. } = step else {
+            panic!("the actual scope request must park");
+        };
+        let outcome: tidepool_runtime::session::ResidentOutcome = (*outcome).into();
+        let hole = match &outcome {
+            tidepool_runtime::session::ResidentOutcome::Suspended { hole, .. } => {
+                hole.cont_id().to_owned()
+            }
+            _ => panic!("the actual scope request must suspend"),
+        };
+        // Decode failure can discard this observation before an actor boundary
+        // guard exists. The runtime frame retains its original notebook owner.
+        drop(outcome);
+        drop(dependencies);
+        assert!(notebook.private.decision.terminate());
+        let id = notebook.context.placement.session;
+        let mut sibling = notebook.machines.checkout_run(id).unwrap().detach();
+        assert!(sibling.machine().parked_holes().contains(&hole.as_str()));
+        let holes = sibling
+            .machine()
+            .parked_holes()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let admission = Arc::downgrade(&notebook.private.admission);
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tokio::time::pause();
+        if retiring {
+            let deadline = tokio::time::Instant::now() + crate::local_actor::SHUTDOWN_BUDGET;
+            let cleanup = crate::resident_workbench::NOTEBOOK_NATIVE_SETTLEMENT_ENTERED.scope(
+                entered.clone(),
+                invocation_work::cleanup_actor_invocations(
+                    vec![notebook.work.clone()],
+                    &actor.environment,
+                    &actor.kernel,
+                    deadline,
+                ),
+            );
+            tokio::pin!(cleanup);
+            assert!(futures_util::poll!(&mut cleanup).is_pending());
+            assert!(
+                entered.load(Ordering::SeqCst),
+                "native settlement must reach its exact checkout before the clock advances"
+            );
+            tokio::time::advance(crate::local_actor::SHUTDOWN_BUDGET).await;
+            let failures = cleanup.await;
+            assert_eq!(
+                failures,
+                vec![Some(
+                    "invocation cleanup remains pending at actor retirement".into()
+                )]
+            );
+            assert!(notebook
+                .runner
+                .has_unconfirmed_notebook_cleanup(notebook.context.actor));
+            assert!(
+                admission.upgrade().is_some(),
+                "deadline expiry retains exact native debt"
+            );
+            assert!(sibling.machine().parked_holes().contains(&hole.as_str()));
+            assert!(
+                notebook.work.cleanup_observation().is_none(),
+                "an interrupted observation cannot certify cleanup"
+            );
+            tokio::time::resume();
+            sibling.restore_suspended(holes);
+            let retry = notebook
+                .work
+                .cleanup(&actor.environment, &actor.kernel)
+                .await;
+            assert_eq!(retry.uncertainty(), None);
+        } else {
+            let cleanup = crate::resident_workbench::NOTEBOOK_NATIVE_SETTLEMENT_ENTERED.scope(
+                entered.clone(),
+                notebook.work.cleanup(&actor.environment, &actor.kernel),
+            );
+            tokio::pin!(cleanup);
+            assert!(futures_util::poll!(&mut cleanup).is_pending());
+            assert!(
+                entered.load(Ordering::SeqCst),
+                "native settlement must reach its exact checkout before the clock advances"
+            );
+            tokio::time::advance(RELEASE_WAIT + Duration::from_secs(1)).await;
+            assert!(
+                futures_util::poll!(&mut cleanup).is_pending(),
+                "ordinary shared checkout contention must not consume an external cleanup budget"
+            );
+            assert!(notebook
+                .runner
+                .has_unconfirmed_notebook_cleanup(notebook.context.actor));
+            assert!(actor.kernel.requested_shutdown().is_none());
+            tokio::time::resume();
+            sibling.restore_suspended(holes);
+            assert_eq!(cleanup.await.uncertainty(), None);
+        }
+        assert!(!notebook
+            .runner
+            .has_unconfirmed_notebook_cleanup(notebook.context.actor));
+        assert!(notebook
+            .machines
+            .peek(id, |session| session.parked_holes().is_empty())
+            .unwrap());
+        assert!(actor.kernel.requested_shutdown().is_none());
+        let child = actor.spawn_request_child().await;
+        assert!(
+            child.terminal().get().is_none(),
+            "ordinary actor admission remains open after confirmed cleanup"
+        );
+        notebook
+            .guard
+            .as_mut()
+            .unwrap()
+            .disarm_if_native_confirmed();
+        drop(notebook);
+        actor.finish().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn notebook_cleanup_waits_for_sibling_checkout_without_spending_external_budget() {
+    notebook_cleanup_behind_sibling_checkout(false).await;
+}
+
+#[tokio::test]
+async fn notebook_shutdown_deadline_retains_queued_native_debt_for_retry() {
+    notebook_cleanup_behind_sibling_checkout(true).await;
+}
+
 #[tokio::test]
 async fn notebook_lost_entry_retains_original_private_payload_and_preserves_successor() {
     crate::resident_workbench::with_test_compiler_owner(|preparation| async move {

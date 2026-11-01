@@ -175,23 +175,18 @@ identity and source selection. Native compiler and test actions declare the
 frontend, worker, GHC, stdlib sources and generated effects they consume.
 Test-only packages stay in the host test toolchain.
 
-For a hosted run, build `//build/package:native_runtime_bundle`, freeze its
-products at the final deployment path, and use its qualification descriptor.
-`build/package/qualification.py` supplies that bundle's compiler deployment
-manifest, stdlib, runtime libraries and browser assets to both acceptance and
-actual execution. The first native delivery uses source-backed stdlib inputs
-through the normal compiler; canonical catalog and durable module-cache
-acceptance remain separate obligations. See
-[the package guide](../../build/package/README.md) for freeze and qualification.
+For a hosted run, `just --set native_profile production exomonad-build` builds
+`//build/package:local_runtime`. Its local record owns the matched host, compiler,
+source-backed stdlib, assets and pinned starter resource. `just exomonad-run`
+and `just exomonad-init` consume that action through the existing
+`build/package/qualification.py` owner; there is no separate freeze or descriptor
+step. Run admission retains the selected inputs and issues compiler authority at
+their final run-local paths. Restart verifies that retained selection rather than
+following newer build products. See [the package guide](../../build/package/README.md)
+for the commands, retention contract and live qualification requirements.
 
-`just exomonad-run DESCRIPTOR REPORT ...` and
-`just exomonad-init DESCRIPTOR REPORT ...` select the verified artifact
-environment from the descriptor's sibling owner. `just doctor DESCRIPTOR`
-verifies and prints the selection.
-`scripts/redeploy.sh` delegates to the same freeze owner and preserves existing
-installations and live hosts. Standalone toolchain APIs retain their resolution
-contract in `tidepool/toolchain/src/toolchain.rs`; they do not issue deployment
-qualification.
+Standalone toolchain APIs retain their resolution contract in
+`tidepool/toolchain/src/toolchain.rs`; they do not establish hosted-run qualification.
 
 ## Exact-scope transport
 
@@ -433,6 +428,16 @@ All source downsweeps use `depanalSourceModules`. Exact interface summaries have
 no source path and belong to admitted instance/linker graphs; the source boundary
 preserves their home interfaces. CPP summaries require fresh preprocessing so
 changed include files cannot survive in a retained source summary.
+
+Fresh HOME parsers use unit/module coordinates with the selected source suffix,
+independent of physical custody and search-root position. Finder paths and source
+receipts remain physical. Generated error literals participate in GHC family
+fingerprints, so ordinary and World compilation share this coordinate issuer.
+Retained interfaces are never rewritten. The actual preprocessed buffer preserves
+authored LINE labels, CPP `__FILE__` values and preprocessing markers; relocation
+invariance is therefore qualified for plain source, not literate or CPP input.
+Warnings belong to the actual target summary and its preprocessing lineage,
+never to a filename match. Diagnostic labels are not remapped to physical paths.
 
 Installed packages belong to the matched pinned immutable compiler universe.
 Their exact resolution is checked in each consuming environment, with fresh

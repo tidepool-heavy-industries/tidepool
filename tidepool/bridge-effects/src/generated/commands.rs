@@ -260,6 +260,8 @@ pub enum CommandError {
     #[haskell(module = "Tidepool.Effects.Core")]
     CommandOutputPending,
     #[haskell(module = "Tidepool.Effects.Core")]
+    CommandStreamsUnavailable(String),
+    #[haskell(module = "Tidepool.Effects.Core")]
     CommandInputRejected(String),
     #[haskell(module = "Tidepool.Effects.Core")]
     CommandInputAcceptedCloseUnconfirmed(String),

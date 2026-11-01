@@ -3265,6 +3265,7 @@ impl ArtifactView {
         support: &CompilerSourceSupport,
         owner: &ExactModuleIdentity,
         binding: ArtifactBinding,
+        product: &crate::declaration_context::CheckedValueTypeProduct,
     ) -> Result<Self, CompileError> {
         let selected = support.selected_interfaces()?;
         let narrowed = selected.type_interfaces_for_owners(vec![owner.clone()])?;
@@ -3277,8 +3278,17 @@ impl ArtifactView {
                 "live TYPE candidate differs from its checked binding",
             ));
         }
+        let physical = product.retain_dependency_custody(binding, &row.interface().1)?;
         let retained = self.retain_custody(&narrowed.artifacts)?;
-        retained.append_type_interfaces(&[(narrowed.artifacts.clone(), row.clone())])
+        retained.append_admitted_custody(
+            [(
+                narrowed.artifacts.lease.as_ref(),
+                binding,
+                &row.interface().1,
+            )],
+            &[],
+            std::iter::once(physical).collect(),
+        )
     }
 
     /// Reuse the exact issued canonical rows and proof owners. This operation
@@ -8092,7 +8102,7 @@ mod tests {
     }
 
     #[test]
-    fn live_type_candidates_reuse_exact_binding_and_refuse_competing_issuers() {
+    fn type_interface_custody_reuses_exact_binding_and_refuses_competing_issuers() {
         let entry = Arc::new(ArtifactEntry::canonical(
             crate::certified_products::fixture_module_interface(
                 [2; 32],
@@ -8132,13 +8142,15 @@ mod tests {
             .interface();
         assert_eq!(first_binding.artifact, second_binding.artifact);
         assert_ne!(first_binding, second_binding);
+        let first_row = first.selected.get(owner).unwrap();
+        let second_row = second.selected.get(owner).unwrap();
         let empty = ArtifactInventory::default().empty_view();
         let retained = empty
-            .retain_type_issuance_candidate(&first, owner, first_binding)
+            .append_type_interfaces(&[(first.artifacts.clone(), first_row.clone())])
             .unwrap();
         assert!(retained.selected_native_groups().is_empty());
         let repeated = retained
-            .retain_type_issuance_candidate(&first, owner, first_binding)
+            .append_type_interfaces(&[(first.artifacts.clone(), first_row.clone())])
             .unwrap();
         assert_eq!(
             retained.capture_graph_selection(),
@@ -8153,7 +8165,7 @@ mod tests {
             Some(&first_binding)
         );
         let refusal = retained
-            .retain_type_issuance_candidate(&second, owner, second_binding)
+            .append_type_interfaces(&[(second.artifacts.clone(), second_row.clone())])
             .unwrap_err();
         assert!(
             matches!(refusal, CompileError::ArtifactInventory(ref failure)

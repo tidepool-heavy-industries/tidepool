@@ -189,7 +189,11 @@ fn observation(
     let output = match output {
         Ok(output) => output,
         Err(error) => {
-            let recovery = recovery(key, &CommandStream::Stdout, 0);
+            let recovery = if matches!(error, CommandError::CommandStreamsUnavailable(_)) {
+                String::new()
+            } else {
+                recovery(key, &CommandStream::Stdout, 0)
+            };
             let detail = format!("Output unavailable: {error:?}");
             let text = format!(
                 "{heading}{}{recovery}",
@@ -372,6 +376,28 @@ mod tests {
         assert_eq!(view.stdout_end, None);
         assert!(!view.complete);
         assert!(view.text.contains("read_output"));
+    }
+    #[test]
+    fn terminal_missing_streams_preserve_failure_without_impossible_recovery() {
+        let status = CommandStatus::CommandFinished(CommandResult {
+            outcome: CommandOutcome::CommandFailed("working directory does not exist".into()),
+            cleanup: CommandCleanup::CommandClean,
+        });
+        let RenderedCommand::RenderedObservation(view) = observation(
+            "job-issued",
+            &status,
+            Err(CommandError::CommandStreamsUnavailable(
+                "streams never opened".into(),
+            )),
+            1024,
+        ) else {
+            panic!("observation view")
+        };
+        assert_eq!(view.status, status);
+        assert_eq!((view.stdout_end, view.stderr_end), (None, None));
+        assert!(!view.complete);
+        assert!(view.text.contains("streams never opened"));
+        assert!(!view.text.contains("read_output"));
     }
     #[test]
     fn clipped_page_repeats_original_byte_cursor_instead_of_guessing_from_unicode() {
