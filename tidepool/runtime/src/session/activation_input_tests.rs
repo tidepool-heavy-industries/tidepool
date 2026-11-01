@@ -2918,12 +2918,18 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
     )
     .unwrap()
     .with_validation_include(fixture.recipe.include.clone());
+    let mut protocol_original = fixture.protocol_original_from("Tidepool.Agent.Reply.Internal");
+    protocol_original.response_result = Some(issued_fixture_constructors(
+        &fixture.producer,
+        "Tidepool.Agent.Reply.Internal",
+        "ResponseResult",
+    ));
     let mut destination = InputFixture::fresh_with_selected_receiver(
         library,
         &fixture.recipe,
         include_str!("fixtures/provenance-shared-request-receiver.hs"),
         3,
-        Some(fixture.protocol_original_from("ProvenanceSharedRequest")),
+        Some(protocol_original),
     );
     let receiver = destination
         .retain_visible_binding_custody("activationReceiver")
