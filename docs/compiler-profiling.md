@@ -54,6 +54,10 @@ prerequisites. Distinct lexical leases remain distinct even when sharing a gate.
 Callback time can contain nested admissions: its inclusive duration is not graph
 walking time. Refused or unwound callbacks preserve partial observations. These
 measurements do not count unconfirmed-custody recursion or establish leaked roots.
+The checkout observer does not propagate to standalone off-machine parser,
+World-acquisition or publication-certification wrappers. Work outside an
+observing owner needs its own explicit observation; absent counters there mean
+unmeasured work, not zero. Existing enclosing wrapper timings remain available.
 
 The Haskell worker's `tidepool-compiler-summary` records are enabled by
 `TIDEPOOL_TIMING_SUMMARY=1` or `TIDEPOOL_TIMING=1` and retained by the minimal
