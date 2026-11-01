@@ -175,23 +175,18 @@ identity and source selection. Native compiler and test actions declare the
 frontend, worker, GHC, stdlib sources and generated effects they consume.
 Test-only packages stay in the host test toolchain.
 
-For a hosted run, build `//build/package:native_runtime_bundle`, freeze its
-products at the final deployment path, and use its qualification descriptor.
-`build/package/qualification.py` supplies that bundle's compiler deployment
-manifest, stdlib, runtime libraries and browser assets to both acceptance and
-actual execution. The first native delivery uses source-backed stdlib inputs
-through the normal compiler; canonical catalog and durable module-cache
-acceptance remain separate obligations. See
-[the package guide](../../build/package/README.md) for freeze and qualification.
+For a hosted run, `just --set native_profile production exomonad-build` builds
+`//build/package:local_runtime`. Its local record owns the matched host, compiler,
+source-backed stdlib, assets and pinned starter resource. `just exomonad-run`
+and `just exomonad-init` consume that action through the existing
+`build/package/qualification.py` owner; there is no separate freeze or descriptor
+step. Run admission retains the selected inputs and issues compiler authority at
+their final run-local paths. Restart verifies that retained selection rather than
+following newer build products. See [the package guide](../../build/package/README.md)
+for the commands, retention contract and live qualification requirements.
 
-`just exomonad-run DESCRIPTOR REPORT ...` and
-`just exomonad-init DESCRIPTOR REPORT ...` select the verified artifact
-environment from the descriptor's sibling owner. `just doctor DESCRIPTOR`
-verifies and prints the selection.
-`scripts/redeploy.sh` delegates to the same freeze owner and preserves existing
-installations and live hosts. Standalone toolchain APIs retain their resolution
-contract in `tidepool/toolchain/src/toolchain.rs`; they do not issue deployment
-qualification.
+Standalone toolchain APIs retain their resolution contract in
+`tidepool/toolchain/src/toolchain.rs`; they do not establish hosted-run qualification.
 
 ## Exact-scope transport
 
