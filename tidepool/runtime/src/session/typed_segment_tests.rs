@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::session::resident::world_cell_test_support::{
-    bootstrap_world_for, fixture_cell_recipe, plan_fixture_specification_for,
-    source_action_with_original, InputRecipe,
+    bootstrap_world_for, bootstrap_world_from_original_for, fixture_cell_recipe,
+    plan_fixture_specification_for, source_action_with_original, InputRecipe,
 };
 use std::collections::BTreeSet;
 use tidepool_bridge_derive::FromHaskell;
@@ -325,6 +325,7 @@ impl SemanticSession {
         execute_semantic_cell(
             &mut self.resident,
             &self.public_source,
+            None,
             &self.recipe,
             self.recovery.as_ref().map(|_| semantic_recovery_owner()),
             label,
@@ -351,6 +352,7 @@ fn semantic_plan_error(error: crate::session::WorldInspectionError) -> ResidentE
 fn execute_semantic_cell(
     resident: &mut ProbeSession,
     public_source: &Arc<crate::session::RuntimeLexicalScopeLease>,
+    original_source: Option<Arc<crate::session::RuntimeOriginalSource>>,
     recipe: &InputRecipe,
     durable_owner: Option<RecoveryPublicOwner>,
     label: &str,
@@ -363,7 +365,7 @@ fn execute_semantic_cell(
 ) -> Result<(Duration, Vec<Arc<PreparedProgram>>), ResidentError> {
     let started = Instant::now();
     let public = public_source.scope();
-    let original = public_source.original_source().clone();
+    let original = original_source.unwrap_or_else(|| public_source.original_source().clone());
     let previous_context = resident.run_context();
     let execution = Arc::new(source_action_with_original(
         resident,
@@ -972,7 +974,7 @@ fn cancellation_after_real_effect_preserves_receipt_and_allows_new_intent() {
         .resident
         .with_invocation_cancel(cancel, |resident| {
             execute_semantic_cell(
-                resident, &session.public_source, &session.recipe, None,
+                resident, &session.public_source, None, &session.recipe, None,
                 "cancel_after_effect",
                 "cancelledValue <- segmentRecord 1 >> pure (2 :: Int); segmentRecord cancelledValue",
                 CellDeclarationExpectation::Total(0), SemanticChecks::None,
@@ -1559,18 +1561,61 @@ fn first_historical_result_site_demand_preserves_original_source() {
         "qualified Tidepool.Agent.Ref.Internal as Ref",
         "qualified Data.Text as T",
     ]);
-    session
-        .execute_observed(
-            "declare_unreached_result",
-            include_str!("fixtures/typed-segment-historical-result.hs"),
-            CellDeclarationExpectation::Total(1),
-            SemanticChecks::None,
-            &imports,
-            None,
-            |_| {},
-        )
+    let original_source = session.public_source.original_source().clone();
+    let source_scope = session.public;
+    let caller = session
+        .resident
+        .mint_notebook_scope_with_lease(None)
         .unwrap();
+    let caller_source = caller.original_source().clone();
+    assert!(!Arc::ptr_eq(&original_source, &caller_source));
+    assert!(!original_source
+        .source_admission()
+        .same_owner(caller_source.source_admission()));
+    assert!(!caller_source
+        .source_admission()
+        .depends_on(original_source.source_admission()));
+    session.public = caller.scope();
+    session.public_source = caller;
+    session
+        .resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: session.public,
+            ..SessionRunContext::ROOT
+        })
+        .unwrap();
+    bootstrap_world_from_original_for(
+        &mut session.resident,
+        &session.recipe,
+        &session.public_source,
+        &original_source,
+    );
+    execute_semantic_cell(
+        &mut session.resident,
+        &session.public_source,
+        Some(original_source.clone()),
+        &session.recipe,
+        None,
+        "declare_unreached_result",
+        include_str!("fixtures/typed-segment-historical-result.hs"),
+        CellDeclarationExpectation::Total(1),
+        SemanticChecks::None,
+        &imports,
+        None,
+        |_| {},
+    )
+    .unwrap();
     assert_eq!(session.observed(), [11]);
+    let producer_scope = session.public;
+    bootstrap_world_for(
+        &mut session.resident,
+        &session.recipe,
+        &session.public_source,
+    );
+    let source_records = session
+        .resident
+        .historical_source_records_in_for_test(session.public);
+    assert!(!source_records.is_empty());
     let installed = session
         .resident
         .native_source_codes_in_for_test(session.public);
@@ -1580,16 +1625,18 @@ fn first_historical_result_site_demand_preserves_original_source() {
     // No reply or request authority is exercised by this fixture.
     let outcome = session.execute_observed(
         "first_historical_result_demand",
-        "waiting <- pure (unreachedAwait (Reply.Request (Reply.RequestId 17) (Ref.internalAgentRef 17 1))); segmentRecord (997 :: Int)",
+        include_str!("fixtures/typed-segment-historical-result-demand.hs"),
         CellDeclarationExpectation::Total(0),
         SemanticChecks::None,
         &imports,
         None,
         move |program| {
+            let mut receiving_targets = Vec::new();
             for item in program.items() {
                 let Some(native) = item.native_products() else { continue };
                 let products = native.native_source_products().unwrap();
                 let linked = products.linked_native_target().unwrap();
+                let mut helper = None;
                 for row in products.groups() {
                     if !row.group().group().binders().iter().any(|binder| binder.occurrence.contains("unreachedAwait")) {
                         continue;
@@ -1600,9 +1647,22 @@ fn first_historical_result_site_demand_preserves_original_source() {
                     let acquired = linked.acquired().find(|acquired| matches!(acquired.grant(), NativeCodeGrant::Home { binding, .. } if binding == row.binding())).unwrap();
                     assert!(!installed.contains(&acquired.code().id()), "helper must not already have an anchor");
                     eprintln!("historical_result_precondition acquired={:?} code={:?} sites={}", acquired.occurrence(), acquired.code().id(), sites.len());
-                    observed.lock().push((acquired.occurrence(), acquired.code().id()));
+                    observed.lock().push((acquired.occurrence(), acquired.code().id(), sites[0].site));
+                    helper = Some(acquired);
                 }
+                if let Some(helper) = helper { receiving_targets.push((products, helper)); }
             }
+            assert!(receiving_targets.len() >= 2, "two genuine consumers select the helper");
+            let (first, first_group) = &receiving_targets[0];
+            let (second, second_group) = &receiving_targets[1];
+            let first_target = first.linked_native_target().unwrap();
+            let second_target = second.linked_native_target().unwrap();
+            assert!(!Arc::ptr_eq(first_target, second_target));
+            assert_eq!(first_group.code().id(), second_group.code().id());
+            first.physical_historical_for(first_target, first_group).unwrap();
+            second.physical_historical_for(second_target, second_group).unwrap();
+            assert!(first.physical_historical_for(second_target, second_group).is_err(), "equal code cannot replace the exact receiving source issuer");
+            assert!(second.physical_historical_for(first_target, first_group).is_err());
             assert!(!observed.lock().is_empty(), "selected historical helper must own protected result sites");
         },
     );
@@ -1612,12 +1672,114 @@ fn first_historical_result_site_demand_preserves_original_source() {
     })) = &outcome
     {
         assert!(
-            selected.lock().contains(&(detail.acquired, detail.code)),
+            selected
+                .lock()
+                .iter()
+                .any(|(acquired, code, _)| *acquired == detail.acquired && *code == detail.code),
             "refusal must name the selected helper"
         );
     }
     outcome.unwrap();
     assert_eq!(session.observed(), [11, 997]);
+    for (_, code, site) in selected.lock().iter() {
+        let sources = session
+            .resident
+            .native_source_for_site_for_test(*code, *site)
+            .unwrap();
+        assert!(
+            !sources.is_empty(),
+            "selected protected group remains installed"
+        );
+        assert!(
+            sources
+                .iter()
+                .all(|source| Arc::ptr_eq(source, &original_source)),
+            "installed facts retain producer A"
+        );
+        assert!(
+            sources
+                .iter()
+                .all(|source| !Arc::ptr_eq(source, &caller_source)),
+            "caller B cannot restamp historical sites"
+        );
+    }
+    let fence = original_source.source_admission().fence_if_idle().unwrap();
+    // B admits work while A is fenced: the negative case cannot be explained
+    // by an inherited source prerequisite or by an expired issuer object.
+    original_source.validate_source_issuer().unwrap();
+    let admitted_b = caller_source
+        .with_source_compiler_transaction(
+            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+            crate::CompilerTransactionCancellation::new(),
+            None,
+            |_| {},
+            |owner, _| owner.admit(None),
+        )
+        .unwrap();
+    assert!(admitted_b.close().resources_retired());
+    admitted_b.into_outcome().action.unwrap();
+    let before = session
+        .resident
+        .public_visibility_snapshot_in(session.public)
+        .unwrap();
+    let native_before = session
+        .resident
+        .native_source_codes_in_for_test(session.public);
+    let checked_int = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let int_observed = checked_int.clone();
+    let int_installed = native_before.clone();
+    let refused = session.execute_observed(
+        "fenced_historical_result_demand",
+        "blockedWaiting <- pure (unreachedIntAwait (Reply.Request (Reply.RequestId 18) (Ref.internalAgentRef 17 1))); segmentRecord (998 :: Int)",
+        CellDeclarationExpectation::Total(0), SemanticChecks::None, &imports, None,
+        move |program| {
+            for item in program.items() {
+                let Some(native) = item.native_products() else { continue };
+                let products = native.native_source_products().unwrap();
+                let linked = products.linked_native_target().unwrap();
+                for row in products.groups() {
+                    if row.group().group().binders().iter().any(|binder| binder.occurrence.contains("unreachedIntAwait"))
+                        && !row.group().group().definitions().sites().is_empty() {
+                        assert!(row.physical_current().is_none());
+                        let acquired = linked.acquired().find(|acquired| matches!(acquired.grant(), NativeCodeGrant::Home { binding, .. } if binding == row.binding())).unwrap();
+                        assert!(!int_installed.contains(&acquired.code().id()));
+                        int_observed.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+            assert!(int_observed.load(std::sync::atomic::Ordering::Acquire));
+        },
+    ).unwrap_err();
+    assert!(checked_int.load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        matches!(refused, ResidentError::Prepared(PreparedRuntimeError::SourceAdmission(
+        crate::session::SourceAdmissionError::Closed { scope, phase: crate::session::SourceAdmissionPhase::Fenced { .. } }
+    )) if scope == original_source.scope()),
+        "fresh native installation requires A's actual admission: {refused:?}"
+    );
+    assert_eq!(session.observed(), [11, 997]);
+    assert_eq!(
+        session
+            .resident
+            .public_visibility_snapshot_in(session.public)
+            .unwrap(),
+        before
+    );
+    assert_eq!(
+        session
+            .resident
+            .native_source_codes_in_for_test(session.public),
+        native_before
+    );
+    fence.reopen(&original_source).unwrap();
+    session.resident.retire_scope(producer_scope);
+    session.resident.retire_scope(source_scope);
+    assert!(
+        source_records
+            .iter()
+            .all(|record| record.upgrade().is_none()),
+        "retiring the producer and its last branch releases the runtime association records"
+    );
 }
 
 #[test]

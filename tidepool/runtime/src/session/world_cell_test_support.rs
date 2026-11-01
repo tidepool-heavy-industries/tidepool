@@ -310,11 +310,24 @@ where
     H: crate::DispatchEffect<O> + Send,
     O: OutputSink + Sync,
 {
+    bootstrap_world_from_original_for(resident, recipe, source, source.original_source())
+}
+
+pub(in crate::session) fn bootstrap_world_from_original_for<H, O>(
+    resident: &mut ResidentSession<H, O>,
+    recipe: &InputRecipe,
+    source: &Arc<crate::session::RuntimeLexicalScopeLease>,
+    original: &Arc<crate::session::RuntimeOriginalSource>,
+) -> Arc<tidepool_toolchain::compiler_world::CompilerWorld>
+where
+    H: crate::DispatchEffect<O> + Send,
+    O: OutputSink + Sync,
+{
     let scope = source.scope();
     let admitted = resident
-        .capture_inspection_world_in(scope, &recipe.reference, source.original_source())
+        .capture_inspection_world_in(scope, &recipe.reference, original)
         .unwrap();
-    let settled = source
+    let settled = original
         .with_source_compiler_transaction(
             tidepool_toolchain::artifacts::CompileWorkload::Foreground,
             crate::CompilerTransactionCancellation::new(),
@@ -329,11 +342,7 @@ where
         .unwrap();
     assert!(settled.close().resources_retired());
     let completed = crate::session::finish_admitted_compiler_world(settled).unwrap();
-    assert!(resident.install_compiler_world_if_current(
-        &completed,
-        &recipe.reference,
-        source.original_source()
-    ));
+    assert!(resident.install_compiler_world_if_current(&completed, &recipe.reference, original));
     completed.world().clone()
 }
 
