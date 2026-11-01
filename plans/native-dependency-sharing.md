@@ -73,20 +73,7 @@ retained graph size before proposing a different budget.
 
 ## Remaining acceptance and integration
 
-1. Repair the receiving-session parcel fixture's missing binding provenance
-   through the actual installation and binding owners, preserving its unforced
-   consumer closure and declared import graph. Do not weaken missing-source
-   refusal or synthesize default provenance. Run the three receiving controls
-   and the intentional unpaired-binding refusal. The engine's per-slot evidence,
-   physical alias classes, exact instance mapping, re-export and release must
-   remain covered independently.
-2. Finish containment qualification with tiny disposable units: two leaves share the cap,
-   an OOM failure stops both without restart, and an unrelated sibling survives.
-   Cover initial compiler failure before host creation as well as both units
-   running, a late host launch after compiler failure, and foreign runtime-link
-   refusal. Compile the affected host/extract consumers and run the CLI controls. Retain
-   exact commands, process/cgroup identities, limits, exits and cleanup evidence.
-3. Build one matched production runtime. In a fresh workspace, run the prepared
+Build one matched production runtime. In a fresh workspace, run the prepared
    request/await history through actual child execution and parent continuation,
    with admitted effects, output and cleanup checked. Then start natural DeepSeek
    exploration under the diagnostic profile. Component passes alone do not
