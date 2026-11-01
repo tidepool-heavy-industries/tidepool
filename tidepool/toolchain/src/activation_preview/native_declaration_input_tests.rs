@@ -626,7 +626,26 @@ fn retained_inputs_preserve_exact_canonical_implementation_dependencies() {
 fn cold_world_preserves_issued_authored_original_selection() {
     use ciborium::value::Value;
 
-    let original = original_context(&[(true, true, true)]);
+    let issued = original_context_with_roles(&[(true, true, true)], true);
+    // Publication can keep exact native offers after narrowing compiler roles.
+    // A TYPE-only fixture created without an earlier issuer cannot model this.
+    let support = issued
+        .compiler_source_support()
+        .for_source_owners(&BTreeSet::new())
+        .unwrap();
+    let original = Arc::new(
+        ExactDeclarationContext::retained_execution_support_fixture(
+            issued.toolchain_identity_sha256(),
+            support,
+            issued.lexical_graph().to_vec(),
+            ExactModuleIdentity {
+                unit: "main".into(),
+                module: "OriginalTarget".into(),
+            },
+            &[],
+        )
+        .unwrap(),
+    );
     let owner = ExactModuleIdentity {
         unit: "main".into(),
         module: "Tidepool.Session.Lib.G1".into(),
