@@ -15364,29 +15364,109 @@ mod authored_publication_tests {
             testing, Atom, ExprFrame, GlobalDecl, GlobalId, Group, HeapRhs, ResultContract,
             RuntimeRep, Signature, SignatureId, UpdatePolicy, ValueRef,
         };
+        fn bind_fixture(
+            source: &mut TestSession,
+            source_lease: &Arc<super::super::RuntimeLexicalScopeLease>,
+            name: &str,
+            generation: u64,
+            wire: tidepool_repr::execution_schema::WireProgram,
+        ) -> PreparedHandle {
+            let Group::NonRecursive(top) = &wire.bindings[0] else {
+                unreachable!()
+            };
+            let binder = BoundBinder {
+                name: name.into(),
+                var_id: session_var_id(&top.identity.module, name),
+                module: top.identity.module.clone(),
+                tier: ValueTier::RetainOpaque,
+                type_display: "Field".into(),
+                root_head: None,
+                host_authority: None,
+            };
+            let mut table = DataConTable::new();
+            for constructor in &wire.constructors {
+                table
+                    .insert_checked(tidepool_repr::DataCon {
+                        identity: constructor.identity.clone(),
+                        id: constructor.host_id,
+                        name: constructor.identity.symbol.occurrence.clone(),
+                        tag: constructor.tag,
+                        rep_arity: constructor.field_reps.len() as u32,
+                        field_bangs: vec![],
+                        qualified_name: Some(format!(
+                            "{}.{}",
+                            constructor.identity.symbol.module,
+                            constructor.identity.symbol.occurrence
+                        )),
+                        type_name: constructor.identity.family.symbol.occurrence.clone(),
+                    })
+                    .unwrap();
+            }
+            let prepared = testing::prepare(wire).unwrap();
+            let top = prepared.entry();
+            let code = crate::session::turn::CompiledTurn::from_prepared(
+                Arc::new(prepared),
+                table,
+                Default::default(),
+                Vec::new(),
+            )
+            .unwrap()
+            .into_code();
+            source_action(source, source_lease, |source, report| {
+                let admission = source
+                    .admit_turn_code_in(ScopeId::ROOT, code, TurnInstallationAdmission::Compilation)
+                    .unwrap();
+                let provenance = source.provenance_for(&admission).unwrap();
+                let installed = source
+                    .install_admitted_turn(
+                        admission,
+                        TurnImageAcquisition::Compile,
+                        provenance,
+                        None,
+                    )
+                    .unwrap();
+                let handle = source
+                    .state
+                    .require_prepared()
+                    .unwrap()
+                    .machine
+                    .retain_top(installed.program, top)
+                    .unwrap();
+                // Keep the original thunk and its complete import graph unforced.
+                source
+                    .bind_prepared(
+                        ScopeId::ROOT,
+                        Generation(generation),
+                        &[(&binder, handle)],
+                        PreparedBindingInstall::Turn(installed.program),
+                        &installed.provenance,
+                        report,
+                    )
+                    .unwrap();
+                assert!(source
+                    .state
+                    .require_prepared()
+                    .unwrap()
+                    .unpin(installed.program));
+                handle
+            })
+        }
+
         let mut source = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
         let source_lease = source.mint_isolated_scope_with_lease().unwrap();
         let mut identities = Vec::new();
         for (generation, name) in [(481, "first"), (482, "second")] {
-            let mut entry = source_action(&mut source, &source_lease, |source, _| {
-                crate::session::prepared::tests::rooted_publication_fixture(
-                    &mut source.state,
-                    name,
-                    generation,
-                )
-            });
-            entry.module = SessionModule::lib(Generation(generation));
-            entry.value.identity = testing::identity(&entry.module.module_name(), name);
-            entry.value.identity.unit = unit.into();
-            entry.id = SessionVarId::from_extract(session_var_id(
-                &entry.value.identity.module,
-                &entry.value.identity.occurrence,
-            ));
-            identities.push(entry.value.identity.clone());
-            source_action(&mut source, &source_lease, |source, _| {
-                source.state.bind(entry)
-            })
-            .unwrap();
+            let mut wire = crate::session::prepared::tests::producer_wire();
+            let Group::NonRecursive(top) = &mut wire.bindings[0] else {
+                unreachable!()
+            };
+            top.identity = testing::identity(
+                &SessionModule::lib(Generation(generation)).module_name(),
+                name,
+            );
+            top.identity.unit = unit.into();
+            identities.push(top.identity.clone());
+            bind_fixture(&mut source, &source_lease, name, generation, wire);
         }
         let mut wire = testing::wire_program();
         wire.signatures[0] = Signature {
@@ -15417,19 +15497,7 @@ mod authored_publication_tests {
             captures: Vec::new(),
             body: 0,
         };
-        let entry = source_action(&mut source, &source_lease, |source, _| {
-            crate::session::prepared::tests::rooted_program_fixture(
-                &mut source.state,
-                "payload",
-                483,
-                testing::prepare(wire).unwrap(),
-            )
-        });
-        let handle = entry.value.handle;
-        source_action(&mut source, &source_lease, |source, _| {
-            source.state.bind(entry)
-        })
-        .unwrap();
+        let handle = bind_fixture(&mut source, &source_lease, "payload", 483, wire);
         let custody = source.retain_binding_custody("payload").unwrap().unwrap();
         let parcel = source.export_shared(&custody).unwrap();
         (source, parcel, handle, identities)

@@ -6379,7 +6379,7 @@ pub(super) mod tests {
         assert_eq!(engine.heap_stats().gc_count, 2);
     }
 
-    fn producer_wire() -> tidepool_repr::execution_schema::WireProgram {
+    pub(in crate::session) fn producer_wire() -> tidepool_repr::execution_schema::WireProgram {
         let mut wire = testing::wire_program();
         wire.signatures[0].results = ResultContract::Returns(vec![RuntimeRep::LiftedRef]);
         wire.constructors.push(mount_constructor(
