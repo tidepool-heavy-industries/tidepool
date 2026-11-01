@@ -12985,6 +12985,11 @@ where
     Ok(())
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static NOTEBOOK_NATIVE_SETTLEMENT_ENTERED: Arc<std::sync::atomic::AtomicBool>;
+}
+
 impl<H, O> ResidentActorRunner<H, O>
 where
     H: DispatchEffect<O> + Send + 'static,
@@ -12998,6 +13003,10 @@ where
         if native.is_confirmed() {
             return Ok(());
         }
+        #[cfg(test)]
+        let _ = NOTEBOOK_NATIVE_SETTLEMENT_ENTERED.try_with(|entered| {
+            entered.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
         self.access
             .with_host_machine_in_entry(
                 native.actor.to_string(),

@@ -1627,15 +1627,13 @@ impl InvocationWork {
                     .request_cleanup_state(self.owner, request),
             })
             .collect();
+        // Native settlement waits for its existing machine checkout. Ordinary
+        // sibling contention is not cleanup failure; actor retirement supplies
+        // the enclosing deadline while these owners retain unresolved custody.
         let launch_placements = self.state.lock().launch_placements.clone();
         for (parent_session, placement) in launch_placements {
-            match tokio::time::timeout(
-                RELEASE_WAIT,
-                placement.cleanup(&environment.runner, parent_session),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
+            match placement.cleanup(&environment.runner, parent_session).await {
+                Ok(()) => {}
                 outcome => cleanup.failures.push(format!(
                     "launch placement cleanup remains unconfirmed: {outcome:?}"
                 )),
@@ -1643,20 +1641,14 @@ impl InvocationWork {
         }
         let realms = self.state.lock().realms.clone();
         for (context, realm) in realms {
-            match tokio::time::timeout(
-                RELEASE_WAIT,
-                environment.runner.close_realm(context.clone(), realm),
-            )
-            .await
-            {
-                Ok(Ok(())) => {
-                    self.state
-                        .lock()
-                        .realms
-                        .retain(|(pending_context, pending_realm)| {
-                            pending_context != &context || *pending_realm != realm
-                        })
-                }
+            match environment.runner.close_realm(context.clone(), realm).await {
+                Ok(()) => self
+                    .state
+                    .lock()
+                    .realms
+                    .retain(|(pending_context, pending_realm)| {
+                        pending_context != &context || *pending_realm != realm
+                    }),
                 outcome => cleanup.failures.push(format!(
                     "resource scope realm {realm:?} cleanup remains unconfirmed: {outcome:?}"
                 )),
@@ -1675,13 +1667,8 @@ impl InvocationWork {
         }
         let native = self.state.lock().native.clone();
         if let Some(native) = native {
-            match tokio::time::timeout(
-                RELEASE_WAIT,
-                environment.runner.settle_notebook_native(native),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
+            match environment.runner.settle_notebook_native(native).await {
+                Ok(()) => {}
                 outcome => cleanup.failures.push(format!(
                     "notebook native cleanup remains unconfirmed: {outcome:?}"
                 )),
