@@ -141,6 +141,15 @@ each monomorphic or effect-polymorphic declaration needs its own checked-item
 completion. Repair the available-versus-selected test premise using real retained
 custody rather than demanding unrelated groups in a target's executable selection.
 Keep the original failures separate from the repaired fixture evidence.
+Read cached immutable provenance through the existing `TurnCode.provenance`
+owner; do not re-admit completed checked items to observe metadata. Alias-scope
+negative controls need fresh, unconsumed checked authority before their one
+successful run. The distinct-original-context fixture must establish both shared
+TYPE acquisition and the actual runtime source custody through production
+issuance before testing rendering ambiguity; compiler publication alone cannot
+transfer historical source custody. Its earlier independent-compilation setup
+remains unqualified, and speculative publication-based setup changes are withdrawn
+pending this fixture design.
 
 Build one matched production runtime after these repairs. In a fresh workspace,
 run the prepared request/await history through actual child execution and parent
