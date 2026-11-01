@@ -601,8 +601,12 @@ mod readiness_tests {
         let listener = UnixListener::bind(&proxy_path).unwrap();
         let affected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = affected.clone();
-        let cancellation = Arc::new(parking_lot::Mutex::new(None));
-        let observed_cancellation = cancellation.clone();
+        let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_cancellations = cancellations.clone();
+        let handled = Arc::new(tokio::sync::Notify::new());
+        let observed_handled = handled.clone();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let mut released = Some(released);
         let proxy = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -618,26 +622,17 @@ mod readiness_tests {
                     .unwrap();
                 let mut response = String::new();
                 upstream.read_line(&mut response).await.unwrap();
-                let actual: serde_json::Value = serde_json::from_str(&response).unwrap();
                 if parsed["request"]["operation"] == operation {
-                    if operation == "started" {
-                        assert_eq!(actual["result"], "acknowledged", "{actual}");
-                    } else {
-                        assert_eq!(actual["result"], "status", "{actual}");
-                        assert!(
-                            matches!(
-                                actual["value"]["state"].as_str(),
-                                Some("queued" | "admitted")
-                            ),
-                            "{actual}"
-                        );
-                    }
                     seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(released) = released.take() {
+                        observed_handled.notify_one();
+                        let _ = released.await;
+                    }
                     // The real owner performed the operation; only its reply is lost.
                     response = "invalid resource acknowledgement\n".into();
                 }
                 if parsed["request"]["operation"] == "cancel" {
-                    *observed_cancellation.lock() = Some(actual);
+                    observed_cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if lose_cleanup {
                         response = "invalid cleanup acknowledgement\n".into();
                     }
@@ -649,18 +644,40 @@ mod readiness_tests {
                     .unwrap();
             }
         });
-        let resources = CommandResourceClient::connect(
-            proxy_path,
-            CommandRunIdentity::new("registration-loss".into(), 1).unwrap(),
-            owner.policy(),
-        )
-        .await
-        .unwrap();
-        let backend = test_backend(resources.clone(), directory.path());
+        let identity = CommandRunIdentity::new("registration-loss".into(), 1).unwrap();
+        let observer = CommandResourceClient::local(owner.clone(), identity.clone()).unwrap();
+        let resources = CommandResourceClient::connect(proxy_path, identity, owner.policy())
+            .await
+            .unwrap();
+        let backend = Arc::new(test_backend(resources.clone(), directory.path()));
         let (phase, _) = watch::channel(CommandStatus::CommandQueued);
-        let result = backend
-            .execute("registration-loss", test_spec(None), phase)
-            .await;
+        let executing = backend.clone();
+        let mut execution = tokio::spawn(async move {
+            executing
+                .execute("registration-loss", test_spec(None), phase)
+                .await
+        });
+        tokio::select! {
+            observed = tokio::time::timeout(std::time::Duration::from_secs(5), handled.notified()) => observed.expect("the selected operation reaches the resource owner"),
+            early = &mut execution => panic!("backend settled before the selected acknowledgement: {early:?}"),
+        }
+        // Observe the authoritative typed state through an independent client;
+        // the transport proxy does not interpret the private response envelope.
+        let state = observer
+            .status(&backend.actor, "registration-loss")
+            .await
+            .unwrap();
+        match operation {
+            "started" => assert_eq!(state, Resource::Running),
+            "wait" => assert!(matches!(state, Resource::Admitted { .. }), "{state:?}"),
+            "submit" => assert!(
+                matches!(state, Resource::Queued | Resource::Admitted { .. }),
+                "{state:?}"
+            ),
+            _ => panic!("unsupported fixture operation"),
+        }
+        release.send(()).unwrap();
+        let result = execution.await.unwrap();
         assert_eq!(
             affected.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -687,25 +704,27 @@ mod readiness_tests {
                 "{result:?}"
             );
         }
-        let cancellation = cancellation
-            .lock()
-            .clone()
-            .expect("cleanup contacted the actual resource owner");
-        assert_eq!(cancellation["result"], "status", "{cancellation}");
+        assert_eq!(
+            cancellations.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "cleanup contacts the actual owner"
+        );
         if lose_cleanup {
             assert!(
                 matches!(&result.cleanup, CommandCleanup::CommandCleanupUnknown(detail) if !detail.is_empty()),
                 "{result:?}"
             );
         } else {
-            match cancellation["value"]["state"].as_str().unwrap() {
-                "cancelled" | "cancelled_before_start" | "completed" | "resource_exhausted" => {
-                    assert_eq!(result.cleanup, CommandCleanup::CommandClean)
-                }
-                "running" | "admitted" | "queued" => {
-                    assert_eq!(result.cleanup, CommandCleanup::CommandRetained)
-                }
-                state => panic!("unexpected actual cancellation state {state}: {cancellation}"),
+            if operation == "started" {
+                assert!(
+                    matches!(
+                        result.cleanup,
+                        CommandCleanup::CommandClean | CommandCleanup::CommandRetained
+                    ),
+                    "{result:?}"
+                );
+            } else {
+                assert_eq!(result.cleanup, CommandCleanup::CommandClean);
             }
         }
         // A later physical observation may confirm cleanup without rewriting
@@ -717,6 +736,27 @@ mod readiness_tests {
         })
         .await
         .expect("the exact cancelled allocation drains");
+        let terminal = observer
+            .status(&backend.actor, "registration-loss")
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                terminal,
+                Resource::CancelledBeforeStart
+                    | Resource::Cancelled
+                    | Resource::Completed
+                    | Resource::ResourceExhausted
+            ),
+            "{terminal:?}"
+        );
+        let OutputReadiness::Finished(retained) = backend.ready.borrow().clone() else {
+            panic!("terminal readiness retained")
+        };
+        assert_eq!(
+            retained, result,
+            "later cleanup cannot rewrite the completion"
+        );
         assert_eq!(owner.observation().retained_allocations, 0);
         assert!(matches!(
             backend.output("registration-loss", 16).await,
@@ -726,6 +766,40 @@ mod readiness_tests {
         service_task.abort();
         assert!(proxy.await.unwrap_err().is_cancelled());
         assert!(service_task.await.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn cleanup_requires_owner_confirmation_for_active_retired_and_unknown_resources() {
+        for status in [
+            Resource::Queued,
+            Resource::Admitted {
+                cgroup: "/unobserved".into(),
+            },
+            Resource::Running,
+            Resource::Retired,
+        ] {
+            assert_eq!(
+                resource_cleanup(Ok(status)),
+                CommandCleanup::CommandRetained
+            );
+        }
+        for status in [
+            Resource::CancelledBeforeStart,
+            Resource::Cancelled,
+            Resource::Completed,
+            Resource::ResourceExhausted,
+        ] {
+            assert_eq!(resource_cleanup(Ok(status)), CommandCleanup::CommandClean);
+        }
+        assert_eq!(
+            resource_cleanup(Ok(Resource::CleanupUnconfirmed {
+                detail: "owner retains allocation".into()
+            })),
+            CommandCleanup::CommandCleanupUnknown("owner retains allocation".into())
+        );
+        assert!(
+            matches!(resource_cleanup(Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "owner connection lost"))), CommandCleanup::CommandCleanupUnknown(detail) if detail.contains("owner connection lost"))
+        );
     }
 
     #[tokio::test]
