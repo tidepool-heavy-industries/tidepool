@@ -378,7 +378,7 @@ fn project_workbench_items(
                             Some(format!("[after-tool] A selection of this result, not the whole of it (spec revision {}). The complete result is retained; use inspectResult with resultRef and item {}.\n{text}", metadata.revision, fields.get("index").unwrap_or(&Value::Null)))
                         } else { None }
                     }
-                    WorkbenchAfterToolAnnotation::Abstained { .. } | WorkbenchAfterToolAnnotation::Failed { .. } => None,
+                    WorkbenchAfterToolAnnotation::Abstained { .. } | WorkbenchAfterToolAnnotation::Failed { .. } | WorkbenchAfterToolAnnotation::Skipped { .. } => None,
                 };
                 if let Some(rendered) = rendered {
                     fields.insert("output".into(), Value::String(rendered));
@@ -901,6 +901,9 @@ mod tests {
             );
         }
         for annotation in [
+            Annotation::Skipped {
+                reason: tidepool_runtime::session::workbench::WorkbenchAfterToolSkipReason::GenerationSuperseded,
+            },
             Annotation::Failed {
                 reason: "hook failed".into(),
             },

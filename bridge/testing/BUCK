@@ -400,6 +400,7 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/record_model_first.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7265636f72645f6d6f64656c5f66697273742e6873",
         "exomonad/host/src/actor_host/fixtures/record_model_retire.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7265636f72645f6d6f64656c5f7265746972652e6873",
         "exomonad/host/src/actor_host/fixtures/record_model_second.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7265636f72645f6d6f64656c5f7365636f6e642e6873",
+        "exomonad/host/src/actor_host/fixtures/reload_after_tool_spec.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f72656c6f61645f61667465725f746f6f6c5f737065632e6873",
         "exomonad/host/src/actor_host/fixtures/reload_supersession_binding.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f72656c6f61645f737570657273657373696f6e5f62696e64696e672e6873",
         "exomonad/host/src/actor_host/fixtures/reload_supersession_bound_result.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f72656c6f61645f737570657273657373696f6e5f626f756e645f726573756c742e6873",
         "exomonad/host/src/actor_host/fixtures/reload_supersession_declaration.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f72656c6f61645f737570657273657373696f6e5f6465636c61726174696f6e2e6873",

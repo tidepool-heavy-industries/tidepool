@@ -3542,7 +3542,10 @@ struct WorkbenchCursor {
     after_tool: Option<WorkbenchAfterToolExecution>,
 }
 
-type WorkbenchAfterToolAnswer = Result<crate::after_tool::Annotation, ResidentActorWorkbenchError>;
+enum WorkbenchAfterToolAnswer {
+    Finished(Result<crate::after_tool::Annotation, ResidentActorWorkbenchError>),
+    Skipped(tidepool_runtime::session::workbench::WorkbenchAfterToolSkipReason),
+}
 
 struct WorkbenchAfterToolExecution {
     frame: after_tool_wait::AfterToolFrame,
@@ -10876,7 +10879,7 @@ where
                         .after_tool
                         .as_mut()
                         .expect("same completed slot frame");
-                    after_tool.answer = Some(answer);
+                    after_tool.answer = Some(WorkbenchAfterToolAnswer::Finished(answer));
                     return Ok(WorkbenchRunAdvance::ParkAfterToolFinish);
                 }
                 let mut step = None;
@@ -11206,10 +11209,9 @@ where
                                             .as_mut()
                                             .expect("actual hook frame")
                                             .answer =
-                                            Some(Err(ResidentActorWorkbenchError::ActorProtocol(
-                                                "generation retired before after-tool preparation"
-                                                    .into(),
-                                            )));
+                                            Some(WorkbenchAfterToolAnswer::Skipped(
+                                                tidepool_runtime::session::workbench::WorkbenchAfterToolSkipReason::GenerationSuperseded,
+                                            ));
                                         return Ok(WorkbenchRunAdvance::ParkAfterToolFinish);
                                     }
                                     return Ok(WorkbenchRunAdvance::ParkAfterToolStart);

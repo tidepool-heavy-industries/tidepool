@@ -62,6 +62,10 @@ servicing its ordinary effect continuations. It has no separate deadline,
 cancellation control, or replay path. A failed hook preserves the original
 committed output and semantic value, and records a diagnostic internally;
 runtime shutdown retains the invocation's existing cleanup ownership.
+An invocation that supersedes its own generation records the unstarted hook as
+skipped, retaining the original installation's provenance. It neither executes
+the retired hook nor substitutes the successor's hook. Other issued snapshots
+keep their existing hook selection, and actual hook failures remain failures.
 
 Shared source preparation belongs to the run's compiler preparation owner.
 `ActorWorkbenchSource` is configuration; native preparation requires a bound

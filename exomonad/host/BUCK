@@ -901,6 +901,7 @@ rust_filegroup(
         "src/actor_host/fixtures/record_model_first.hs": "exomonad/host/src/actor_host/fixtures/record_model_first.hs",
         "src/actor_host/fixtures/record_model_retire.hs": "exomonad/host/src/actor_host/fixtures/record_model_retire.hs",
         "src/actor_host/fixtures/record_model_second.hs": "exomonad/host/src/actor_host/fixtures/record_model_second.hs",
+        "src/actor_host/fixtures/reload_after_tool_spec.hs": "exomonad/host/src/actor_host/fixtures/reload_after_tool_spec.hs",
         "src/actor_host/fixtures/reload_supersession_binding.hs": "exomonad/host/src/actor_host/fixtures/reload_supersession_binding.hs",
         "src/actor_host/fixtures/reload_supersession_bound_result.hs": "exomonad/host/src/actor_host/fixtures/reload_supersession_bound_result.hs",
         "src/actor_host/fixtures/reload_supersession_declaration.hs": "exomonad/host/src/actor_host/fixtures/reload_supersession_declaration.hs",
@@ -4413,6 +4414,7 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/record_model_first.hs": "src/actor_host/fixtures/record_model_first.hs",
         "exomonad/host/src/actor_host/fixtures/record_model_retire.hs": "src/actor_host/fixtures/record_model_retire.hs",
         "exomonad/host/src/actor_host/fixtures/record_model_second.hs": "src/actor_host/fixtures/record_model_second.hs",
+        "exomonad/host/src/actor_host/fixtures/reload_after_tool_spec.hs": "src/actor_host/fixtures/reload_after_tool_spec.hs",
         "exomonad/host/src/actor_host/fixtures/reload_supersession_binding.hs": "src/actor_host/fixtures/reload_supersession_binding.hs",
         "exomonad/host/src/actor_host/fixtures/reload_supersession_bound_result.hs": "src/actor_host/fixtures/reload_supersession_bound_result.hs",
         "exomonad/host/src/actor_host/fixtures/reload_supersession_declaration.hs": "src/actor_host/fixtures/reload_supersession_declaration.hs",
@@ -5823,6 +5825,13 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7265636f72645f6d6f64656c5f7365636f6e642e6873",
     src = "src/actor_host/fixtures/record_model_second.hs",
     out = "record_model_second.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f72656c6f61645f61667465725f746f6f6c5f737065632e6873",
+    src = "src/actor_host/fixtures/reload_after_tool_spec.hs",
+    out = "reload_after_tool_spec.hs",
     visibility = ["PUBLIC"],
 )
 

@@ -1590,7 +1590,7 @@ where
                     .as_ref()
                     .expect("original admitted workbench");
                 Box::pin(async move {
-                    if matches!(&answer, Err(_)) {
+                    if matches!(&answer, WorkbenchAfterToolAnswer::Finished(Err(_))) {
                         let aborted = tokio::select! {
                             aborted = workbench.abort_notebook_continuations(context.clone(), registration) => aborted,
                             terminal = kernel.wait_requested_shutdown() => Err(ResidentActorWorkbenchError::ActorProtocol(
@@ -1647,45 +1647,56 @@ where
             )
         };
         let (annotation, disposition) = match answer {
-            Err(error) if error.failure_facts().fallback().is_observation_budget() => {
-                let reason = "tool result too large for the slot to relay through its own effects"
-                    .to_owned();
-                (
+            WorkbenchAfterToolAnswer::Skipped(reason) => (
+                Some(Retained::Skipped { reason }),
+                Disposition::Skipped(reason),
+            ),
+            WorkbenchAfterToolAnswer::Finished(answer) => match answer {
+                Err(error) if error.failure_facts().fallback().is_observation_budget() => {
+                    let reason =
+                        "tool result too large for the slot to relay through its own effects"
+                            .to_owned();
+                    (
+                        Some(Retained::Abstained {
+                            reason: reason.clone(),
+                        }),
+                        Disposition::Abstained(reason),
+                    )
+                }
+                Err(error) => failed(crate::after_tool::compact_reason(&error.to_string())),
+                Ok(_) if cleanup.is_err() => failed(crate::after_tool::compact_reason(
+                    &cleanup.unwrap_err().to_string(),
+                )),
+                Ok(Annotation::Nothing) => (None, Disposition::Silent),
+                Ok(Annotation::Abstained(reason)) => (
                     Some(Retained::Abstained {
                         reason: reason.clone(),
                     }),
                     Disposition::Abstained(reason),
-                )
-            }
-            Err(error) => failed(crate::after_tool::compact_reason(&error.to_string())),
-            Ok(_) if cleanup.is_err() => failed(crate::after_tool::compact_reason(
-                &cleanup.unwrap_err().to_string(),
-            )),
-            Ok(Annotation::Nothing) => (None, Disposition::Silent),
-            Ok(Annotation::Abstained(reason)) => (
-                Some(Retained::Abstained {
-                    reason: reason.clone(),
-                }),
-                Disposition::Abstained(reason),
-            ),
-            Ok(Annotation::Annotated(text)) => {
-                (Some(Retained::Annotated { text }), Disposition::Annotated)
-            }
-            Ok(Annotation::Pruned { text, handle }) if frame.accepts_handle(&handle) => (
-                Some(Retained::Pruned {
-                    text,
-                    handle: handle.clone(),
-                }),
-                Disposition::Pruned(handle),
-            ),
-            Ok(Annotation::Pruned { .. }) => {
-                failed("pruning requires the exact available result handle".into())
-            }
+                ),
+                Ok(Annotation::Annotated(text)) => {
+                    (Some(Retained::Annotated { text }), Disposition::Annotated)
+                }
+                Ok(Annotation::Pruned { text, handle }) if frame.accepts_handle(&handle) => (
+                    Some(Retained::Pruned {
+                        text,
+                        handle: handle.clone(),
+                    }),
+                    Disposition::Pruned(handle),
+                ),
+                Ok(Annotation::Pruned { .. }) => {
+                    failed("pruning requires the exact available result handle".into())
+                }
+            },
         };
         let elapsed = frame.entered().elapsed();
+        let event = match disposition {
+            Disposition::Skipped(_) => "after-tool slot skipped",
+            _ => "after-tool slot invoked",
+        };
         tracing::info!(actor = %frame.actor(), tool = %frame.call().name,
             ordinal = frame.ordinal(), elapsed_ms = elapsed.as_millis(),
-            disposition = ?disposition, "after-tool slot invoked");
+            disposition = ?disposition, "{event}");
         self.after_tool.record(Invocation {
             ordinal: frame.ordinal(),
             tool: frame.call().name.clone(),

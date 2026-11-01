@@ -11,6 +11,8 @@
 //!
 //! A failed hook leaves presentation unchanged and records its diagnostic.
 //! Tool success and presentation success are separate outcomes.
+//! An invocation that supersedes its own generation skips the unstarted hook;
+//! this runtime decision is distinct from an authored abstention or failure.
 
 use std::time::Duration;
 
@@ -79,6 +81,7 @@ pub(crate) enum Disposition {
     Annotated,
     Pruned(String),
     Failed(String),
+    Skipped(tidepool_runtime::session::workbench::WorkbenchAfterToolSkipReason),
 }
 
 impl Disposition {
@@ -89,6 +92,7 @@ impl Disposition {
             Self::Annotated => "annotated".to_owned(),
             Self::Pruned(handle) => format!("pruned, whole result retained at {handle}"),
             Self::Failed(reason) => format!("failed: {reason}"),
+            Self::Skipped(tidepool_runtime::session::workbench::WorkbenchAfterToolSkipReason::GenerationSuperseded) => "skipped: generation superseded".to_owned(),
         }
     }
 }
@@ -112,7 +116,7 @@ pub(crate) struct AfterToolLog {
 }
 
 impl AfterToolLog {
-    /// Claim an ordinal before invoking the retained hook.
+    /// Claim an ordinal before admitting the retained hook.
     pub(crate) fn begin(&mut self) -> u64 {
         self.next += 1;
         self.next
@@ -187,6 +191,10 @@ mod tests {
         );
         assert!(Annotation::decode("not json at all").is_err());
         assert!(Annotation::decode(r#"{"kind":"rewritten","text":"x"}"#).is_err());
+        assert!(
+            Annotation::decode(r#"{"kind":"skipped","reason":"generationSuperseded"}"#).is_err(),
+            "an authored hook cannot claim a runtime admission decision"
+        );
     }
 
     /// An abstention's reason reaches the log and nothing else; only the log

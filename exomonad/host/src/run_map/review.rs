@@ -1065,7 +1065,8 @@ fn rejections(events: &TraceEvents, window: TimeWindow) -> Vec<RepeatGroup> {
 fn nudges(events: &TraceEvents, window: TimeWindow) -> Vec<RepeatGroup> {
     let mut groups = BTreeMap::new();
     for invocation in events.slot_invocations.iter().filter(|invocation| {
-        invocation.disposition != "Abstained" && window.contains(invocation.at)
+        !matches!(invocation.disposition.as_str(), "Abstained" | "Skipped")
+            && window.contains(invocation.at)
     }) {
         group(
             &mut groups,
@@ -1417,6 +1418,39 @@ mod tests {
     use std::fs;
 
     const TRACE: &str = include_str!("fixtures/review-trace.jsonl");
+
+    #[test]
+    fn skipped_after_tool_is_retained_in_trace_without_becoming_an_authored_nudge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        fs::write(
+            &path,
+            lines(&[
+                json!({"timestamp":"2026-11-01T12:00:00Z",
+                "target":"exomonad_actor::resident_actor::owned_workbench",
+                "fields":{"message":"after-tool slot skipped", "actor":"1@1",
+                    "disposition":"Skipped(GenerationSuperseded)", "elapsed_ms":0}}),
+                json!({"timestamp":"2026-11-01T12:00:01Z",
+                "target":"exomonad_actor::resident_actor::owned_workbench",
+                "fields":{"message":"after-tool slot invoked", "actor":"1@1",
+                    "disposition":"Failed(\"actual hook failure\")", "elapsed_ms":7}}),
+            ]),
+        )
+        .unwrap();
+        let (trace, events) = super::super::trace::read_trace(
+            &path,
+            Limits::default(),
+            TimeWindow::default(),
+            &mut vec![],
+            &super::super::trace::TimelineFilter::default(),
+        );
+        assert_eq!(events.slot_invocations.len(), 2);
+        assert_eq!(events.slot_invocations[0].disposition, "Skipped");
+        assert_eq!(trace.timeline.len(), 2);
+        let authored = nudges(&events, TimeWindow::default());
+        assert_eq!(authored.len(), 1);
+        assert_eq!(authored[0].reason, "Failed");
+    }
 
     fn lines(rows: &[Value]) -> String {
         rows.iter().map(|row| format!("{row}\n")).collect()

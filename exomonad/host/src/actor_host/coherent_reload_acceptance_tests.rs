@@ -810,6 +810,110 @@ async fn reload_rejects_authored_error_in_additional_checked_module() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn named_reload_skips_only_its_superseded_hook_before_provider_delivery() {
+    use tidepool_runtime::session::workbench::{
+        WorkbenchAfterToolAnnotation as Annotation, WorkbenchAfterToolSkipReason,
+    };
+    let files = tempfile::tempdir().unwrap();
+    let settings = hosted_test_settings(&files, 1);
+    let (provider, mut requests) = hosted_script_provider();
+    let judgments = Arc::new(UnexpectedJudgment(AtomicUsize::new(0)));
+    let spec = include_str!("fixtures/reload_after_tool_spec.hs");
+    let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
+        configure_workshop(
+            config,
+            judgments.clone(),
+            Some(&spec.replace("HOOK_GENERATION", "A")),
+        );
+        std::fs::write(
+            config
+                .workspace
+                .join(".exomonad/state/reload-hook-entries.txt"),
+            "",
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    host.run_scenario(|host| Box::pin(async move {
+        let root = harness::model::AgentPath("/root".into());
+        let mut pending = VecDeque::new();
+        host.input("Retain each named result across hook settlement and source reload.").await.unwrap();
+        let mut round = host.while_host_running(next_hosted_script_round(&mut requests, &mut pending, &root)).await.unwrap();
+        let mut previous_hook = None;
+        let mut generation_a = None;
+        for (id, name, entries) in [
+            ("probe-a", "probe", "A:probe\n"),
+            ("publish-b", "apply_draft", "A:probe\n"),
+            ("unchanged-b", "apply_draft", "A:probe\nB:apply_draft\n"),
+            ("probe-b", "probe", "A:probe\nB:apply_draft\nB:probe\n"),
+            ("failure-b", "fail_probe", "A:probe\nB:apply_draft\nB:probe\nB:fail_probe\n"),
+        ] {
+            if id == "publish-b" {
+                std::fs::write(host.context.config.workspace.join(".exomonad/AgentSpec.hs"),
+                    spec.replace("HOOK_GENERATION", "B")).unwrap();
+                generation_a = Some(selected_root_generation(host).await);
+            }
+            let operation = round.operation(id);
+            let context = super::embedded_harness::embedded_invocation_context(
+                &round.host_identity(), &operation).unwrap();
+            let installation = host.context.observer.installation(host.context.actor.identity()).await;
+            round = authored_reload(host, &mut requests, &mut pending, &root, round,
+                id, name, serde_json::json!({})).await;
+            let retained = installation.policy.retained_operation(context).unwrap();
+            assert_eq!(retained.finalization(), exomonad_actor::HostedOperationFinalization::Settled(Ok(
+                exomonad_actor::ProviderFinalizationKind::Completed)));
+            let reply = retained.reply().unwrap().unwrap();
+            assert_eq!(reply.items.len(), 1);
+            let item = &reply.items[0];
+            let hook = item.after_tool.as_ref().expect("one retained hook disposition");
+            if let Some(previous) = &previous_hook {
+                let previous: &tidepool_runtime::session::workbench::WorkbenchAfterTool = previous;
+                assert_eq!(hook.ordinal, previous.ordinal + 1, "one settlement per tool result");
+                if id == "publish-b" {
+                    assert_eq!(hook.revision, previous.revision, "skip retains A's selected hook");
+                    assert_eq!(hook.provenance, previous.provenance);
+                }
+            }
+            let presented = round.settled_output(id);
+            assert_eq!(presented["status"], "committed");
+            assert!(presented["items"][0].get("afterTool").is_none(), "projection consumes metadata once");
+            match id {
+                "publish-b" => {
+                    assert_eq!(hook.annotation, Annotation::Skipped { reason: WorkbenchAfterToolSkipReason::GenerationSuperseded });
+                    let encoded = serde_json::to_value(&hook.annotation).unwrap();
+                    assert_eq!(encoded, serde_json::json!({"kind":"skipped", "reason":"generationSuperseded"}));
+                    assert_eq!(serde_json::from_value::<Annotation>(encoded).unwrap(), hook.annotation);
+                    let value = item.value.as_ref().unwrap();
+                    assert_eq!(value["Right"]["tag"], "ReloadRetirement");
+                    assert_eq!(value["Right"]["contents"]["reloadRetirementState"]["tag"], "ReloadBPublished");
+                    assert_eq!(value["Right"]["contents"]["reloadOperationalSettlement"]["tag"], "ReloadOperationalSettled");
+                    assert_ne!(Some(selected_root_generation(host).await), generation_a);
+                    assert_eq!(presented["items"][0]["output"], item.output);
+                }
+                "failure-b" => {
+                    assert!(matches!(&hook.annotation, Annotation::Failed { reason } if reason.contains("actual hook failure")), "{:?}", hook.annotation);
+                    assert_eq!(item.value.as_ref().unwrap(), "kept");
+                    assert_eq!(presented["items"][0]["output"], "kept");
+                }
+                _ => {
+                    let expected = if id == "probe-a" { "A hook" } else { "B hook" };
+                    assert_eq!(hook.annotation, Annotation::Annotated { text: expected.into() });
+                    assert!(presented["items"][0]["output"].as_str().unwrap().contains(expected));
+                    if id == "unchanged-b" {
+                        assert_eq!(item.value.as_ref().unwrap()["Right"]["tag"], "ReloadUnchanged");
+                    }
+                }
+            }
+            assert_eq!(std::fs::read_to_string(host.context.config.workspace.join(".exomonad/state/reload-hook-entries.txt")).unwrap(), entries,
+                "the next provider request observes hook settlement; skipped hook executes neither A nor B");
+            previous_hook = Some(hook.clone());
+        }
+        round.finish();
+    })).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn standard_reload_retains_complete_large_source_receipts_after_publication() {
     let files = tempfile::tempdir().unwrap();
     let settings = hosted_test_settings(&files, 1);

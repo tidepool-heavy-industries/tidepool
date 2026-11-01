@@ -289,10 +289,29 @@ pub struct WorkbenchAfterTool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum WorkbenchAfterToolAnnotation {
-    Annotated { text: String },
-    Pruned { text: String, handle: String },
-    Abstained { reason: String },
-    Failed { reason: String },
+    Annotated {
+        text: String,
+    },
+    Pruned {
+        text: String,
+        handle: String,
+    },
+    Abstained {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
+    /// Runtime admission ended before the authored hook began.
+    Skipped {
+        reason: WorkbenchAfterToolSkipReason,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkbenchAfterToolSkipReason {
+    GenerationSuperseded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]

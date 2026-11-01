@@ -283,6 +283,7 @@
     "exomonad/host/src/actor_host/fixtures/record_model_first.hs",
     "exomonad/host/src/actor_host/fixtures/record_model_retire.hs",
     "exomonad/host/src/actor_host/fixtures/record_model_second.hs",
+    "exomonad/host/src/actor_host/fixtures/reload_after_tool_spec.hs",
     "exomonad/host/src/actor_host/fixtures/reload_supersession_binding.hs",
     "exomonad/host/src/actor_host/fixtures/reload_supersession_bound_result.hs",
     "exomonad/host/src/actor_host/fixtures/reload_supersession_declaration.hs",

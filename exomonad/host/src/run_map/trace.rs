@@ -781,7 +781,7 @@ impl TraceEvents {
                     push_bounded(&mut self.notifications, &mut self.omitted, sent);
                 }
             }
-            "after-tool slot invoked" => {
+            "after-tool slot invoked" | "after-tool slot skipped" => {
                 if let (Some(actor), Some(disposition)) = (
                     actor_field(),
                     fields["disposition"].as_str().and_then(variant_name),
@@ -850,8 +850,13 @@ fn timeline_label(
         ("exomonad::content", "input unit receipt", _) => ("input unit receipt", "execution"),
         ("exomonad_actor::resident_actor", "effect settled", _) => ("effect settled", "execution"),
         ("exomonad_actor::resident_actor", "reply rejected", _) => ("reply rejected", "execution"),
-        ("exomonad_actor::resident_actor", "after-tool slot invoked", _) => {
-            ("after-tool slot invoked", "actor")
+        (
+            "exomonad_actor::resident_actor" | "exomonad_actor::resident_actor::owned_workbench",
+            "after-tool slot invoked",
+            _,
+        ) => ("after-tool slot invoked", "actor"),
+        ("exomonad_actor::resident_actor::owned_workbench", "after-tool slot skipped", _) => {
+            ("after-tool slot skipped", "actor")
         }
         ("tidepool::host_dynamic_tools", "hosted workbench cancellation", _) => {
             ("hosted workbench cancelled", "host_call")
@@ -1270,7 +1275,8 @@ pub(super) fn read_trace(
                             "prepared compile" => lenient_u64(&fields["total_ms"]),
                             "jev call answered"
                             | "compiler request finished"
-                            | "after-tool slot invoked" => lenient_u64(&fields["elapsed_ms"]),
+                            | "after-tool slot invoked"
+                            | "after-tool slot skipped" => lenient_u64(&fields["elapsed_ms"]),
                             _ => None,
                         };
                         // Only tracing's close records carry an end timestamp for
