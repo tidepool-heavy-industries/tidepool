@@ -56,8 +56,8 @@ history, both item orders and later-stage demand in joined qualification.
 Ordinary production launch behavior stays unchanged. The selected diagnostic
 profile admits one exact per-run child slice before initial compiler creation:
 24 GiB aggregate `MemoryHigh` and `MemoryMax`, zero swap, and four CPU equivalents.
-Both diagnostic units use `OOMPolicy=kill`, disable automatic restart, and
-route failure to one run-owned systemd target that stops the aggregate slice.
+Both diagnostic units inherit the manager's normal shutdown grace, use
+`OOMPolicy=kill`, disable automatic restart, and route failure to one run-owned systemd target that stops the aggregate slice.
 Register and verify that target before starting the initial compiler. This is
 manager-driven fail-stop after a service failure, not atomic kernel group kill.
 The failure target is a stop signal, not an irreversible latch: host launch
@@ -89,10 +89,6 @@ exploration run:
   evidence through publication and recovery; do not manufacture it from rendered
   names or authorize all available sites. Include progress and activation input
   consumers in the bounded transport audit.
-- Diagnostic normal shutdown must allow the canonical host-stop then compiler-
-  retirement protocol to finish. Test it alongside genuine failure propagation;
-  keep unresolved compiler close evidence intact after a timeout. The Sol
-  systemd lane owns this independently of engine work.
 
 For historical sites, put sealed per-group companions in the existing compiler
 module receipt and durable home certificate, then retain them with
