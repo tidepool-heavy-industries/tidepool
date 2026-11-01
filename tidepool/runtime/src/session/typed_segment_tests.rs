@@ -1549,6 +1549,83 @@ fn inherited_prior_stage_capture_preserves_effect_metadata_without_replay() {
 }
 
 #[test]
+fn first_historical_result_site_demand_preserves_original_source() {
+    use tidepool_toolchain::linked_native::NativeCodeGrant;
+
+    let mut session = SemanticSession::new();
+    let imports = SourceImports::from_specs([
+        "qualified Tidepool.Agent.Watch as Watch",
+        "qualified Tidepool.Agent.Reply.Internal as Reply",
+        "qualified Tidepool.Agent.Ref.Internal as Ref",
+        "qualified Data.Text as T",
+    ]);
+    session
+        .execute_observed(
+            "declare_unreached_result",
+            include_str!("fixtures/typed-segment-historical-result.hs"),
+            CellDeclarationExpectation::Total(1),
+            SemanticChecks::None,
+            &imports,
+            None,
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(session.observed(), [11]);
+    let installed = session
+        .resident
+        .state
+        .bindings()
+        .source_instances_in(session.resident.state.scope_tree(), session.public)
+        .into_iter()
+        .map(|lease| lease.binding_key())
+        .collect::<BTreeSet<_>>();
+    let selected = Arc::new(CaptureMutex::new(Vec::new()));
+    let observed = selected.clone();
+    // This Request is only a typed value carrier for the pure result projection.
+    // No reply or request authority is exercised by this fixture.
+    let outcome = session.execute_observed(
+        "first_historical_result_demand",
+        "waiting <- pure (unreachedAwait (Reply.Request (Reply.RequestId 17) (Ref.internalAgentRef 17 1))); segmentRecord (997 :: Int)",
+        CellDeclarationExpectation::Total(0),
+        SemanticChecks::None,
+        &SourceImports::new(),
+        None,
+        move |program| {
+            for item in program.items() {
+                let Some(native) = item.native_products() else { continue };
+                let products = native.native_source_products().unwrap();
+                let linked = products.linked_native_target().unwrap();
+                for row in products.groups() {
+                    if !row.group().group().binders().iter().any(|binder| binder.occurrence.contains("unreachedAwait")) {
+                        continue;
+                    }
+                    let sites = row.group().group().definitions().sites();
+                    if sites.is_empty() { continue; }
+                    assert!(row.physical_current().is_none(), "helper must be historical");
+                    let acquired = linked.acquired().find(|acquired| matches!(acquired.grant(), NativeCodeGrant::Home { binding, .. } if binding == row.binding())).unwrap();
+                    assert!(!installed.contains(&acquired.code().id()), "helper must not already have an anchor");
+                    eprintln!("historical_result_precondition acquired={:?} code={:?} sites={}", acquired.occurrence(), acquired.code().id(), sites.len());
+                    observed.lock().push((acquired.occurrence(), acquired.code().id()));
+                }
+            }
+            assert!(!observed.lock().is_empty(), "selected historical helper must own protected result sites");
+        },
+    );
+    if let Err(ResidentError::Prepared(PreparedRuntimeError::CertifiedTargetOwners {
+        reason: crate::session::CertifiedTargetOwnershipRefusal::MissingHistoricalSource(detail),
+        ..
+    })) = &outcome
+    {
+        assert!(
+            selected.lock().contains(&(detail.acquired, detail.code)),
+            "refusal must name the selected helper"
+        );
+    }
+    outcome.unwrap();
+    assert_eq!(session.observed(), [11, 997]);
+}
+
+#[test]
 fn transitive_prior_home_chain_preserves_historical_and_produced_captures() {
     use tidepool_toolchain::compiler_world::{DependencyTerminalOrigin, WorldCellInputOrigin};
 
