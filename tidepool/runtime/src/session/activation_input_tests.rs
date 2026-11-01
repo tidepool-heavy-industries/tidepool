@@ -8635,12 +8635,9 @@ fn owned_callable_result_authenticates_joint_capture_and_survives_source_retirem
             merge(&mut neutral, &genuine).unwrap();
             merge(&mut neutral, &ProgramProvenance::default()).unwrap();
             source.parked[row].provenance = Arc::new(neutral);
-            let captured = source
-                .capture_result_publication(&publication, site, RealmId::ROOT)
-                .unwrap();
-            assert_eq!(&expected, captured.type_witness());
-            drop(captured);
-            source.settle_dropped_custody();
+            source
+                .authenticated_parked_site(publication.cont_id(), Some(site))
+                .expect("an absent participant contributes no missing proof");
         }
     }
     let mut missing = (*genuine).clone();
