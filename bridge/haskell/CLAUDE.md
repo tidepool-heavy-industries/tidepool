@@ -68,6 +68,11 @@ writer certifies products before advancing that stage and seals selective late
 canonical recovery additions through the same pending dependency owner. Source
 captures retain the original local finalization and canonical proof without
 claiming native readiness. Each operation keeps its own source-resolution evidence.
+The successful compiled stage also issues its product identity context from the
+admitted World, plan, reservation, stage identity and producer. This is identity
+DATA, not an ExactScope. Fresh receipt rows retain an absent asserted version;
+their physical backing uses the independently derived version before a following
+stage can borrow it. Retained Core keeps its separate finite graph identity.
 
 World demand renaming and final checking share declaration-import refinement.
 GHC demand-renaming failures retain their structured source diagnostics and

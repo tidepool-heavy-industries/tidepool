@@ -1619,8 +1619,8 @@ finalizeNativeSourceSeals inherited emitted versions = foldM step inherited (Map
   where
     step known ((unit,name),(provisional,iface,native,_)) = do
       let version = maybe provisional T.pack (Map.lookup (T.unpack unit,T.unpack name) versions)
-      -- Non-exact fresh World products have no finalized version here. They
-      -- cannot become external native graph evidence through a guessed seal.
+      -- Only products with an issued identity context supply a fresh version.
+      -- Missing derivation facts cannot become external native graph evidence.
       if T.null version then Right known else
         mergeNativeSourceSeals known (Map.fromList
           [((unit,name,Nothing),(version,iface,native)),((unit,name,Just version),(version,iface,native))])

@@ -42,7 +42,7 @@ import System.IO (hPutStrLn, stderr, withBinaryFile, IOMode(WriteMode))
 import GHC (Ghc)
 import GHC.Conc (getNumCapabilities, setNumCapabilities)
 import GHC.Driver.Session (DynFlags)
-import Tidepool.GhcPipeline (PhasePreparationWork, pprPhasePreparationWork, pprNativeInputBasis)
+import Tidepool.GhcPipeline (PhasePreparationWork, pprPhasePreparationWork, pprNativeInputBasis, encodeWorldCellStageIdentity, worldProductStageIdentity)
 import Tidepool.CheckedAdmission (matchesInspectionAdmission)
 import Tidepool.CompilerExecution
   ( CompilerExecutionGrant, CompilerExecutor, compilerExecutionGrant
@@ -50,7 +50,7 @@ import Tidepool.CompilerExecution
 import Tidepool.CompilerProducts
   ( writeCertifiedSegmentItemProductsWithInputs
   , CertifiedOriginalProducts, writeCertifiedProductsKeepingWithOriginals, newPreparedOriginalInterfaceArtifacts
-  , CompletedWorldProducts, stageWorldProducts, pendingWorldNative
+  , CompletedWorldProducts, stageWorldProducts, pendingWorldNative, worldStageProductIdentity
   , completeWorldProducts
   , WorldStageInputs, exchangeWorldNativeDemand, bindWorldStageInputsWithNativeDemand, requireWorldStageInputs, withWorldStageBasis, worldStagePriorOriginals, withWorldStageBindings, withWorldStageCompilation, newPreparedWorldInterfaceArtifacts
   , stagedOriginalEntryOrdinal, stagedOriginalOutputFiles, publishStagedOriginalProducts
@@ -1462,7 +1462,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         -- Actual certification completes before exposing any private item table.
         -- Nothing here adopts a runtime value or updates an actor-current world.
         _ <- measureCompilerTimingPhase stageTiming ProductCertification (publishStagedOriginalProducts prepared staged)
-        let identity = encodeListLen 2 <> text "exec" <> text (typedSegmentPlanDigest typedPlan)
+        identity <- encodeWorldCellStageIdentity . worldProductStageIdentity <$> worldStageProductIdentity inputs
         finishStage stageTiming stageDirectory identity (map (plannedItemOrdinal . typedItemPlan) items)
           rendered (map fst preparedItemsWithInputs) [typedPlan] completion prepared pendingProducts
           (concatMap (paDependencyTerminals . worldCellItemArtifact) correlated)
@@ -1518,8 +1518,8 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         publicationInputs <- stagedDeclarationInputReferences prepared staged inventory >>= either (\reason -> do
           emitWorldAcquisitionRejection "world declaration native publication" stageDirectory reason
           throwIO WorldCellUnsupported) pure
-        let identity = encodeListLen 4 <> text kind <> encodeWord64 ordinal <> text unit <> text owner
-            description = toStrictByteString (encodeListLen 8 <> text "TPCWORIGINAL1"
+        identity <- encodeWorldCellStageIdentity . worldProductStageIdentity <$> worldStageProductIdentity inputs
+        let description = toStrictByteString (encodeListLen 8 <> text "TPCWORIGINAL1"
               <> encodeBytes base <> encodeBytes planDigest <> encodeBytes admission
               <> encodeWord64 ordinal <> encodeWord64 generation
               <> encodeBytes (heldWorldCellItemSourceDigest sourceItem)

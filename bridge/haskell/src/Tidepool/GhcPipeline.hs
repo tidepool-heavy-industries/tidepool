@@ -44,6 +44,8 @@ module Tidepool.GhcPipeline
   , HeldWorldCellStage, scopedPrepareWorldCellStage, heldWorldCellStagePlan, heldWorldCellStageItems, heldWorldCellStageOffset, heldWorldCellStagePath, heldWorldCellStageTypedSource, heldWorldCellStageOriginal
   , HeldWorldCellItem, heldWorldCellItemOrdinal, heldWorldCellItemSlot, heldWorldCellItemSourceDigest
   , WorldCellRefusal(..)
+  , WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest
+  , WorldProductIdentity, worldProductIdentityDigests, worldProductStageIdentity, compiledWorldProductIdentity
   , materializeWorldSources, worldMaterializationCharge, retainWorldMaterialization, releaseWorldMaterialization
   , worldMaterializationOwners, emitWorldAcquisitionRejection
   , CompletedCompilerResult, completedCompilerResult, completedCompilerRecovery, completedCompilerGuard
@@ -319,7 +321,7 @@ import Tidepool.ExecutionSchema (SymbolIdentity(..))
 import Tidepool.Identity (stableVarId, nameSymbolIdentity)
 import Tidepool.TurnSource (generatedScaffoldModuleName)
 import Tidepool.ExecutionEncode (encodeSymbol)
-import Tidepool.TypedSegment.Types (TypedItemPlan(..), TypedItemPlacement(..), plannedItemGeneration, typedSegmentPlanItems)
+import Tidepool.TypedSegment.Types (typedSegmentPlanDigest, TypedItemPlan(..), TypedItemPlacement(..), plannedItemGeneration, typedSegmentPlanItems)
 import Tidepool.RetainedUnfoldings
   ( RetainedContext, retainedContext, ModuleUnfoldingPolicy
   , extendRetainedContext, withNativeDeclarationBoundary, moduleUnfoldingPolicyFor
@@ -9784,7 +9786,64 @@ data CompiledWorldStage = CompiledWorldStage PreparedPipelineResult WorldCompile
   !WorldNativeCoordinates CompilerRecoveryCaches (IO ())
   (FinalizedSourceDependencies -> Map.Map Name FinalizedSourceDependencies -> Maybe JsonSourceOrigins -> IO ())
 
+-- Identity facts describe the successfully compiled stage. They grant neither
+-- an exact request nor permission to select native products.
+data WorldCellStageIdentity
+  = WorldExecutableStage !String
+  | WorldDeclarationStage !Word64 !String !String
+  | WorldPrologueStage !Word64 !String !String
+  deriving (Eq, Show)
+
+encodeWorldCellStageIdentity :: WorldCellStageIdentity -> WorldEncoding.Encoding
+encodeWorldCellStageIdentity identity = case identity of
+  WorldExecutableStage digest -> WorldEncoding.encodeListLen 2 <> text "exec" <> text digest
+  WorldDeclarationStage ordinal unit owner -> original "declaration" ordinal unit owner
+  WorldPrologueStage ordinal unit owner -> original "prologue" ordinal unit owner
+  where
+    text = WorldEncoding.encodeString . Text.pack
+    original kind ordinal unit owner = WorldEncoding.encodeListLen 4 <> text kind
+      <> WorldEncoding.encodeWord64 ordinal <> text unit <> text owner
+
+worldProductContextDigest :: BS.ByteString -> BS.ByteString -> BS.ByteString
+  -> WorldCellStageIdentity -> BS.ByteString -> BS.ByteString
+worldProductContextDigest world plan admission identity producer = SHA256.hash (BS.concat
+  [TextEncoding.encodeUtf8 (Text.pack "Tidepool world source compilation context v2\0")
+  ,world,plan,admission,toStrictByteString (encodeWorldCellStageIdentity identity),producer])
+
+data WorldProductIdentity = WorldProductIdentity !BS.ByteString !BS.ByteString !WorldCellStageIdentity
+
+worldProductIdentityDigests :: WorldProductIdentity -> (BS.ByteString,BS.ByteString)
+worldProductIdentityDigests (WorldProductIdentity producer context _) = (producer,context)
+
+worldProductStageIdentity :: WorldProductIdentity -> WorldCellStageIdentity
+worldProductStageIdentity (WorldProductIdentity _ _ identity) = identity
+
 data WorldNativeCoordinates = WorldNativeCoordinates !BS.ByteString !BS.ByteString !BS.ByteString !Word64
+  !WorldProductIdentity
+
+compiledWorldProductIdentity :: CompiledWorldStage -> IO WorldProductIdentity
+compiledWorldProductIdentity (CompiledWorldStage _ _ _ (WorldNativeCoordinates _ _ _ _ identity) _ guard _) =
+  guard >> pure identity
+
+issueWorldProductIdentity :: WorldInputFacts -> WorldCellPrepareRequest -> HeldWorldCellStage
+  -> WorldCompilerCompletion -> IO WorldProductIdentity
+issueWorldProductIdentity facts question stage completion = do
+  identity <- case (heldWorldCellStageTypedSource stage,worldCompilerCompletionPlannedDeclaration completion) of
+    (Just source,Nothing) -> pure (WorldExecutableStage
+      (typedSegmentPlanDigest (preparedTypedSegmentPlan source)))
+    (Nothing,Just (_,inventory)) -> case heldWorldCellStageItems stage of
+      [HeldWorldCellItem ordinal slot _] ->
+        let (unit,owner) = plannedOriginalOwner inventory
+        in case slot of
+          PlannedDeclaration _ -> pure (WorldDeclarationStage (fromIntegral ordinal) unit owner)
+          PlannedPrologue _ -> pure (WorldPrologueStage (fromIntegral ordinal) unit owner)
+          _ -> throwIO WorldCellCorrupt
+      _ -> throwIO WorldCellCorrupt
+    _ -> throwIO WorldCellCorrupt
+  let producer = worldInputsProducer facts
+      context = worldProductContextDigest (worldInputsIdentityBytes facts)
+        (SHA256.hash (worldCellPreparePlan question)) (worldCellPrepareAdmission question) identity producer
+  pure (WorldProductIdentity producer context identity)
 
 withCompiledWorldStage :: CompiledWorldStage -> (PreparedPipelineResult -> WorldCompilerCompletion -> IO a) -> IO a
 withCompiledWorldStage (CompiledWorldStage prepared completion _ _ _ guard _) use = guard >> use prepared completion
@@ -9801,7 +9860,7 @@ withCompiledWorldInputs (CompiledWorldStage _ _ facts _ _ guard _) use = guard >
 
 withCompiledWorldNativeCoordinates :: CompiledWorldStage
   -> (BS.ByteString -> BS.ByteString -> BS.ByteString -> Word64 -> IO a) -> IO a
-withCompiledWorldNativeCoordinates (CompiledWorldStage _ _ _ (WorldNativeCoordinates admission world inputs stage) _ guard _) use =
+withCompiledWorldNativeCoordinates (CompiledWorldStage _ _ _ (WorldNativeCoordinates admission world inputs stage _) _ guard _) use =
   guard >> use admission world inputs stage
 
 inheritCompiledWorldCanonicalRecovery :: CompiledWorldStage -> OriginalVersion -> IO ()
@@ -10318,9 +10377,10 @@ withResidentCompilerScopes baseIncludes useRequests = do
                                     _ -> throwIO CheckedPurposeMismatch
                             case result of
                               CompletedWorldCompilerResult value recovery fence owner _ -> do
+                                productIdentity <- issueWorldProductIdentity facts question stage completion
                                 let coordinates = WorldNativeCoordinates (worldCellPrepareAdmission question)
                                       (worldInputsIdentityBytes facts) (worldInputsCompilerIdentityBytes facts)
-                                      (fromIntegral (heldWorldCellStageOffset stage))
+                                      (fromIntegral (heldWorldCellStageOffset stage)) productIdentity
                                     compiled = CompiledWorldStage prepared completion facts coordinates recovery check
                                       (completeWorldCellStage admission prepared completion)
                                 pure (CompletedWorldCompilerResult value recovery fence owner (Just compiled))

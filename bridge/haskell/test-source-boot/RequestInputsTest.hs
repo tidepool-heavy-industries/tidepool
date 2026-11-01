@@ -2,9 +2,9 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
-import Tidepool.GhcPipeline (PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
+import Tidepool.GhcPipeline (WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
 import Tidepool.WorkerServer (runWorkerLoop, WorkerResponse(..), requireNativeDemandOwner)
 import Tidepool.DependencyPlan (newCompilerDependencyBasis, captureSourceDependencies, freezeDependencyBasis, frozenDependencyGenerations, NativePreparationFailure(..))
@@ -197,11 +197,11 @@ import Tidepool.Test.CandidateCodec (CandidateCodecCase(..), writeCandidateCodec
 import Tidepool.Test.FixturePacket (PacketProducer(..), completedPacketOutput, newPacketDirectory, runPacketProducer, issueCodecFixturePacket)
 import Tidepool.Timing (CompilerTimingOwner(..), CompilerTimingPhase(..), CompilerWorkCount(..), withCompilerTiming, measureCompilerTimingPhase, countCompilerWork, readSummaryTimingEnabled, withValidationTiming, TaskAttempt(..), newTimingRequestIdentity)
 import Tidepool.CompilerExecution (compilerExecutionGrant, withCompilerExecutor, runCompilerTasksWithAttempt)
-import Tidepool.CompilerProducts (prepareCompilerProjectionContext, prepareOriginalProductsWithCacheAndReuse, retainTypeInterfaceCaptures
+import Tidepool.CompilerProducts (productVersionFromDigests, prepareCompilerProjectionContext, prepareOriginalProductsWithCacheAndReuse, retainTypeInterfaceCaptures
   , newPreparedOriginalInterfaceArtifactsWithPrior, writeCertifiedSegmentProducts, withStagedOriginalBindings, StagedProductFailure(..)
   , bindWorldStageInputs, withWorldStageBindings, withWorldStageCompilation, newPreparedWorldInterfaceArtifacts
   , withWorldStageInputs, stageWorldProducts, pendingWorldNative, completeWorldProducts
-  , admitCurrentOriginalProducts, preparedCurrentOriginalInventory, currentOriginalGroupMetadata
+  , admitCurrentOriginalProducts, preparedCurrentOriginalInventory, currentNativeInventory, currentOriginalGroupMetadata
   , lookupStageGroupMetadata, selectStageGroupMetadata
   , stagedOriginalOutputFiles, publishStagedOriginalProducts, CertifiedOriginalProducts, certifiedOriginalProducts, certifiedSourceOriginals
   , stagedOriginalExternalDemand, stagedOriginalReference, stagedOriginalBinders, preparedProductInventory)
@@ -209,6 +209,7 @@ import Tidepool.OriginalProductRoots (PriorOriginalExternalDemand(..))
 import Tidepool.ExecutionProjection (ProjectionContext(..), ProjectionError(..), preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
 import Tidepool.ExecutionEncode (moduleProductInput)
 import Tidepool.StageNativeInventory (NativeInventoryError(..))
+import qualified Tidepool.StageNativeInventory.Internal as NativeInventory
 import Tidepool.ConstructorIdentity (issuedConstructorIdentity)
 import Tidepool.EffectSchema qualified as Effect
 import Tidepool.PreparedStg (newPreparedBodyCache, pmModule, pmIdentityResolver, filterPreparedBindings)
@@ -4589,10 +4590,13 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   certificate <- BS.readFile (directory </> "stage-0" </> "certified-products.cbor")
                   case deserialiseFromBytes decodeTerm (BL.fromStrict certificate) of
                     Right (remaining,TList [TString "TPCERT",TInt 13,TList
-                      [TString "segment-originals",_,_,_,_,TList
+                      [TString "segment-originals",TList modules,_,_,_,TList
                         [TString "world-unavailable",TBytes base,TBytes domain,TString "unsupported-source-recipe"],_,TList _,_]])
                       | BL.null remaining,base == worldInputsIdentityBytes facts
-                      , domain == worldSourceDomainSha256 (worldInputsSources facts) -> pure ()
+                      , domain == worldSourceDomainSha256 (worldInputsSources facts) -> do
+                          let freshVersions = [version | TList (TString "fresh":_:_:version:_) <- modules]
+                          unless (not (null freshVersions) && all (== TNull) freshVersions)
+                            (fail "fresh World receipt supplied a derived backing version as an asserted version")
                     _ -> fail "World native certificate lost its actual base/source-domain recipe provenance"
                   itemSha <- case deserialiseFromBytes decodeTerm (BL.fromStrict output) of
                     Right (remaining,TList [TString "TPCWPREP8",_,_,_
@@ -4867,6 +4871,12 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                 (withWorldStageInputs (Just inputs) rawProducts)
                               currentInventory <- maybe (fail "metadata control lost its admitted inventory") pure
                                 (preparedCurrentOriginalInventory admittedProducts)
+                              let freshModules = [value | value <- NativeInventory.inventoryEmittedModules
+                                      (currentNativeInventory currentInventory)
+                                    , NativeInventory.emittedModuleOrigin value == NativeInventory.CurrentHomeModule]
+                              unless (not (null freshModules) && all
+                                  (isJust . NativeInventory.emittedProvisionalVersion . NativeInventory.emittedModuleSeals) freshModules)
+                                (fail "fresh World products lack their issued backing identity")
                               let ownMetadata = currentOriginalGroupMetadata currentInventory
                                   metadataIdentity (constructors,sites) =
                                     (map issuedConstructorIdentity constructors,sites)
@@ -6956,3 +6966,45 @@ candidateNativeCensusTransport = withTiming $ withScratch $ \work -> do
     unless (map candidateOriginalIdentity offered == map candidateOriginalIdentity afterRemoval)
       (fail "continued census transport changed the offered native identities")
   putStrLn "candidate native census transport: genuine file capture, sealed-arena reader, descriptor/role/seal refusals and scratch removal passed; native admission remains separate"
+
+-- Fixed vectors use independent manual CBOR/framing, shared with the Rust
+-- admission tests. Mutations cover every input to the version context.
+worldProductIdentityVectors :: IO ()
+worldProductIdentityVectors = do
+  let world = BS.replicate 32 1
+      plan = BS.replicate 32 2
+      admission = BS.replicate 32 3
+      producer = SHA.hash "producer-vector"
+      executable = WorldExecutableStage (concat (replicate 32 "ab"))
+      declaration = WorldDeclarationStage 7 "main" "Fixture.Declaration"
+      prologue = WorldPrologueStage 7 "main" "Fixture.Declaration"
+      context = worldProductContextDigest world plan admission
+      version digest = productVersionFromDigests producer digest "main" "Fixture.Product"
+        (concat (replicate 32 "04")) "interface-vector" "native-vector" "packages-vector"
+      vectors =
+        [(executable,"3db9e69e7bd1d416676c91e3693141f83def0bb748bc9a5226dd947c306ba2f7"
+          ,"f10294ba3c36e7c36a75cb756bc9eddb84f8e963b8947eae671898a3ff0d5983")
+        ,(declaration,"71a5a90015f31d5fe71c71a8cafe7f4fe281a10b7bf72d7a332dcc1761909bec"
+          ,"55640ed75b3dcd8dd4ec77a75d3b835b8220f918d08edb52b4bbd6e763ff8749")
+        ,(prologue,"bc53c651eae97b81feea6a9f5e34361ac6e8f4ff913537719bfdaac661546f74"
+          ,"130be92d6ad1c80101b066788630cfcbf135732391889f89ad2f7634843033d0")]
+  forM_ vectors $ \(identity,expectedContext,expectedVersion) -> do
+    expected <- rawWorldHex expectedContext
+    unless (context identity producer == expected && version expected == expectedVersion)
+      (fail ("World product identity vector differs: " ++ show identity))
+  let original = context declaration producer
+      mutated =
+        [worldProductContextDigest (BS.replicate 32 9) plan admission declaration producer
+        ,worldProductContextDigest world (BS.replicate 32 9) admission declaration producer
+        ,worldProductContextDigest world plan (BS.replicate 32 9) declaration producer
+        ,context declaration (SHA.hash producer)
+        ,context (WorldDeclarationStage 8 "main" "Fixture.Declaration") producer
+        ,context (WorldDeclarationStage 7 "other-unit" "Fixture.Declaration") producer
+        ,context (WorldDeclarationStage 7 "main" "Fixture.Other") producer
+        ,context prologue producer,context executable producer]
+  unless (all (/= original) mutated && Set.size (Set.fromList mutated) == length mutated)
+    (fail "World product identity erased a context coordinate")
+  -- Digest text and unsigned ordinals are the existing receipt grammar.
+  expectedDeclaration <- rawWorldHex "846b6465636c61726174696f6e07646d61696e73466978747572652e4465636c61726174696f6e"
+  unless (toStrictByteString (encodeWorldCellStageIdentity declaration) == expectedDeclaration)
+    (fail "World stage identity changed its receipt encoding")

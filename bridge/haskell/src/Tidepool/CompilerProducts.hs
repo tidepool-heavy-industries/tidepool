@@ -9,7 +9,7 @@ module Tidepool.CompilerProducts
   , certifiedRetainedOriginals, PreparedProductContext, prepareOriginalProducts, prepareOriginalProductsWithExecutor
   , requireOriginalExecutableGlobals, retainPreparedPackageTargets
   , writeCertifiedProductsKeepingWithOriginals
-  , PendingWorldProducts, stageWorldProducts, pendingWorldNative
+  , PendingWorldProducts, stageWorldProducts, pendingWorldNative, worldStageProductIdentity
   , CompletedWorldProducts, completeWorldProducts, completedWorldNative, completedWorldPredecessor
   , WorldStageInputs, bindWorldStageInputs, bindWorldStageInputsWithNativeDemand, requireWorldStageInputs, exchangeWorldNativeDemand, worldStagePriorOriginals, withWorldStageBindings, withPreparedWorldStageInputs, withWorldStageCompilation, withWorldStageBasis, newPreparedWorldInterfaceArtifacts
   , StagedOriginalProducts, stagedOriginalEntryOrdinal, stagedFinalizedArtifacts, stagedOriginalOutputFiles
@@ -18,7 +18,7 @@ module Tidepool.CompilerProducts
   , writeCertifiedSegmentProducts, writeCertifiedSegmentItemProducts, writeCertifiedSegmentItemProductsWithInputs
   , stagedDeclarationInputReferences
   , publishStagedOriginalProducts
-  , prepareCompilerProjectionContext, prepareCompilerProjectionContextForEnvironment, exactProgramProductVersionFromDigest
+  , prepareCompilerProjectionContext, prepareCompilerProjectionContextForEnvironment, exactProgramProductVersionFromDigest, productVersionFromDigests
   , OriginalProjectionCollector, newOriginalProjectionCollector, observeOriginalProjection
   , prepareOriginalProductsWithCollector
   , prepareOriginalProductsWithCache, prepareOriginalProductsWithCacheAndReuse
@@ -136,7 +136,8 @@ import Tidepool.FinalizedModuleArtifacts
   , finalizedLocalAdmissions, localFinalizedCore, localFinalizedInterface, localFinalizedPackageBody, localFinalizedPackageEvidence
   )
 import Tidepool.GhcPipeline
-  ( NativeProductProvenance, nativeProductProducer, nativeProductProfile
+  ( WorldProductIdentity, compiledWorldProductIdentity, worldProductIdentityDigests
+  , NativeProductProvenance, nativeProductProducer, nativeProductProfile
   , WorldCellRefusal(..), CompiledWorldStage, CompilerRecoveryCaches, WorldCompilerCompletion, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, worldCompilerCompletionInputs, requireWorldProductInputs
   , PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules, pprNativeInputBasis
   , preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprAcceptedCandidates, prHscEnv, prCanonicalInterfaceAdmissions
@@ -374,6 +375,9 @@ data WorldStageInputs = WorldStageInputs !CompiledWorldStage !(Maybe CompletedWo
   !(Map.Map Name SymbolIdentity)
   !(Map.Map (String,String) (ExactIfaceArtifact,ArtifactBytes))
   !(Maybe CanonicalOriginalInputs) !(Map.Map Module AdmittedFinalizedOriginal) !(Maybe NativeDemandExchange)
+
+worldStageProductIdentity :: WorldStageInputs -> IO WorldProductIdentity
+worldStageProductIdentity (WorldStageInputs stage _ _ _ _ _ _) = compiledWorldProductIdentity stage
 
 bindWorldStageInputs :: CompiledWorldStage -> Maybe CompletedWorldProducts -> IO WorldStageInputs
 bindWorldStageInputs stage prior = bindWorldStageInputsWithNativeDemand stage prior Nothing
@@ -826,6 +830,11 @@ sealAdmittedNativeInventory :: PreparedPipelineResult -> PreparedProductContext 
   -> Map.Map PriorHomeGroup ([IssuedConstructor], [Effect.YieldSite])
   -> IO (Either NativeInventoryError NativeInventory.StageNativeInventory)
 sealAdmittedNativeInventory prepared context finalized products packageBytes metadata = do
+  worldIdentity <- traverse worldStageProductIdentity (preparedStageInputs context)
+  let identityDigests = case worldIdentity of
+        Just identity -> Just (worldProductIdentityDigests identity)
+        Nothing -> fmap (\scope -> (unhexDigest (scopeProducerSha256 scope),unhexDigest (scopeSemanticSha256 scope)))
+          (compilationScope <$> preparedExactCompilation prepared)
   keyedExact <- forM exactInputs $ \(scope,product) -> do
     identity <- evaluate scope >>= makeStableName
     pure (identity,scope,product)
@@ -833,7 +842,7 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
         if any ((== identity) . fst) known then known else (identity,scope):known) [] keyedExact
       observations = [(identity,scopeAvailableNativeGroupObservations scope) | (identity,scope) <- scopes]
   pure $ do
-    emitted <- traverse emittedModule products
+    emitted <- traverse (emittedModule identityDigests) products
     forM_ emitted $ \module_ -> when
       (let Execution.ModuleOwnerKey unit name = NativeInventory.emittedModuleOwner module_
        in (unit,name) `Set.member` maybe Set.empty NativeInventory.certifiedNativeModuleOwners prior)
@@ -947,7 +956,7 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
     borrowedIdentity key version iface native = NativeInventory.BorrowedBackingIdentity key
       <$> (Just <$> shape (Execution.parseSha256Hex version)) <*> shape (Execution.parseSha256Hex iface)
       <*> shape (Execution.parseSha256Hex native)
-    emittedModule (ObservedOriginalProduct encoding observation) = do
+    emittedModule identityDigests (ObservedOriginalProduct encoding observation) = do
       let (unit,name,interfaceBytes,groups) = moduleProductInput encoding
           owner = mkModule (stringToUnit (T.unpack unit)) (mkModuleName (T.unpack name))
           retained = Map.lookup owner (preparedRetainedOriginals context)
@@ -966,8 +975,8 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
             [if dependencyModuleUnit node == T.unpack unit && dependencyModuleName node == T.unpack name
                 && not (dependencyModuleBoot node) then node {dependencyModuleProduct=ProductReady} else node
             | node <- dependencyModules dependencies]}
-          provisional = case (retained,compilationScope <$> preparedExactCompilation prepared) of
-            (Nothing,Just scope) -> fmap (T.pack . (\source -> exactProgramProductVersionFromDigest scope
+          provisional = case (retained,identityDigests) of
+            (Nothing,Just (producer,semantic)) -> fmap (T.pack . (\source -> productVersionFromDigests producer semantic
               (T.unpack unit) (T.unpack name) (T.unpack source) interfaceBytes (moduleProductBytes encoding) packages))
               (readyNativeProductSourceSha256 readyDependencies (T.unpack unit) (T.unpack name))
             _ -> Nothing
@@ -2016,16 +2025,23 @@ issueFreshExecutionSource includes prepared evidence fullProducts productPackage
 
 
 exactProgramProductVersionFromDigest :: ExactScope -> String -> String -> String -> BS.ByteString -> BS.ByteString -> BS.ByteString -> String
-exactProgramProductVersionFromDigest scope unit owner sourceDigest iface productBytes packages = shaHex (BS.concat (map frame fields))
+exactProgramProductVersionFromDigest scope = productVersionFromDigests
+  (unhexDigest (scopeProducerSha256 scope)) (unhexDigest (scopeSemanticSha256 scope))
+
+productVersionFromDigests :: BS.ByteString -> BS.ByteString -> String -> String -> String
+  -> BS.ByteString -> BS.ByteString -> BS.ByteString -> String
+productVersionFromDigests producer semantic unit owner sourceDigest iface productBytes packages = shaHex (BS.concat (map frame fields))
   where
-    fields = ["tidepool-exact-source-home-v2", unhex (scopeProducerSha256 scope), unhex (scopeSemanticSha256 scope)
+    fields = ["tidepool-exact-source-home-v2", producer, semantic
       , TE.encodeUtf8 (T.pack unit), TE.encodeUtf8 (T.pack owner)
-      , unhex sourceDigest, iface, productBytes, packages]
+      , unhexDigest sourceDigest, iface, productBytes, packages]
     frame bytes = BS.pack [fromIntegral ((fromIntegral (BS.length bytes) :: Word64) `shiftR` shift)
       | shift <- [56,48..0]] <> bytes
-    unhex [] = BS.empty
-    unhex (first:second:rest) = case readHex [first,second] of
-      [(byte,"")] -> BS.cons byte (unhex rest)
-      _ -> error "admitted digest is not hexadecimal"
-    unhex _ = error "admitted digest is not even length"
+
+unhexDigest :: String -> BS.ByteString
+unhexDigest [] = BS.empty
+unhexDigest (first:second:rest) = case readHex [first,second] of
+  [(byte,"")] -> BS.cons byte (unhexDigest rest)
+  _ -> error "admitted digest is not hexadecimal"
+unhexDigest _ = error "admitted digest is not even length"
 

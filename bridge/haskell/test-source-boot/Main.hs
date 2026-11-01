@@ -10,7 +10,7 @@ import RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifa
 import RequestInputsTest (candidateNativeCensusTransport, canonicalLoadFailureTransport)
 import RequestInputsTest (compilerServiceBootBoundaries, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws)
 import RequestInputsTest (bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage)
-import RequestInputsTest (sourceEvidenceEquality)
+import RequestInputsTest (sourceEvidenceEquality, worldProductIdentityVectors)
 import RequestInputsTest (worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections)
 import SourceBootFixtureSupport (withTiming, withScratch)
 import CandidateExecutionSourcesTest (candidateExecutionSourcesTest)
@@ -24,7 +24,8 @@ main = runTests tests
 
 tests :: TestTree
 tests = testGroup "source-boot"
-  [ testCase "prepared marker dependencies name executable siblings" preparedMarkerDependencies
+  [ testCase "World product identity matches cross-language vectors and coordinate mutations" worldProductIdentityVectors
+  , testCase "prepared marker dependencies name executable siblings" preparedMarkerDependencies
   , testCase "worker request admission precedes source scratch executor and RTS effects" workerRequestAdmissionBeforeEffects
   , testCase "compiler receipt symbol parents use null or text" nativeReceiptIdentityChecks
   , testCase "finite native output separates package products with captured interfaces" nativePackageOutputChecks
