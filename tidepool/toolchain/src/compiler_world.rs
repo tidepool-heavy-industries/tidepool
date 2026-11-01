@@ -4445,8 +4445,22 @@ pub(crate) fn world_historical_value_transport_fixture(
         position: None,
     };
     assert_eq!(world.restoration.dependency_rows.len(), 2);
-    assert_live_type_candidate_history(&world, &[first_dependency.entry().clone()])?;
-    assert_live_type_candidate_history(&world, &[second_dependency.entry().clone()])?;
+    assert_live_type_candidate_history(
+        &world,
+        &[first_dependency.entry().clone()],
+        first
+            .type_interfaces()
+            .compiler_source_support()
+            .artifacts(),
+    )?;
+    assert_live_type_candidate_history(
+        &world,
+        &[second_dependency.entry().clone()],
+        second
+            .type_interfaces()
+            .compiler_source_support()
+            .artifacts(),
+    )?;
     assert!(world
         .restoration
         .dependency_rows
@@ -4489,6 +4503,7 @@ pub(crate) fn world_historical_value_transport_fixture(
 fn assert_live_type_candidate_history(
     world: &CompilerWorld,
     entries: &[Arc<crate::artifact_inventory::ArtifactEntry>],
+    issuance_inputs: &crate::artifact_inventory::ArtifactView,
 ) -> Result<(), CompileError> {
     use crate::artifact_inventory::{ArtifactInventory, ArtifactPayload};
     let empty_primary = crate::artifact_inventory::CompilerSourceSupport::empty();
@@ -4586,9 +4601,13 @@ fn assert_live_type_candidate_history(
             "same-owner historical TYPE does not anchor a different finalized artifact"
         );
     }
-    let issued = retained
+    // Physical re-admission needs the checked values' exact dependency
+    // custody, independently of the narrow live fallback namespace above.
+    let issuance = retained.retain_custody(issuance_inputs)?;
+    assert_eq!(namespace(&issuance), namespace(&retained));
+    let issued = issuance
         .inventory()
-        .admit_shared(&retained, entries.to_vec())?;
+        .admit_shared(&issuance, entries.to_vec())?;
     for (id, binding) in expected {
         assert_eq!(
             namespace(&issued).get(&id),
@@ -4677,8 +4696,21 @@ fn world_value_transport_fixture_rows(
         .collect::<BTreeMap<_, _>>()
         .into_values()
         .collect::<Vec<_>>();
+    // The offered output set is fixed across this visibility history. Its
+    // exact input custody comes from both checked issuers, even after a value
+    // leaves the World; that custody does not make it a live fallback choice.
+    let issuance_inputs = first
+        .type_interfaces()
+        .compiler_source_support()
+        .artifacts()
+        .retain_custody(
+            second
+                .type_interfaces()
+                .compiler_source_support()
+                .artifacts(),
+        )?;
     let assert_census = |world: &Arc<CompilerWorld>| -> Result<(), CompileError> {
-        assert_live_type_candidate_history(world, &candidate_entries)?;
+        assert_live_type_candidate_history(world, &candidate_entries, &issuance_inputs)?;
         let restoration = &world.restoration;
         let mut seen = BTreeSet::new();
         let mut expected = BTreeMap::<ArtifactBinding, u64>::new();
