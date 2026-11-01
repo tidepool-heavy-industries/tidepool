@@ -4124,6 +4124,7 @@ def declare_haskell_components():
         "test-source-boot/fixtures/ScheduleRight.hs": "test-source-boot/fixtures/ScheduleRight.hs",
         "test-source-boot/fixtures/ScheduleShared.hs": "test-source-boot/fixtures/ScheduleShared.hs",
         "test-source-boot/fixtures/SourceBootCapture.hs": "test-source-boot/fixtures/SourceBootCapture.hs",
+        "test-source-boot/fixtures/SourceCoordinateFamily.hs": "test-source-boot/fixtures/SourceCoordinateFamily.hs",
         "test-source-boot/fixtures/TelemetryTypedTemplate.hs": "test-source-boot/fixtures/TelemetryTypedTemplate.hs",
         "test-source-boot/fixtures/TwoBootA.hs": "test-source-boot/fixtures/TwoBootA.hs",
         "test-source-boot/fixtures/TwoBootA.hs-boot": "test-source-boot/fixtures/TwoBootA.hs-boot",

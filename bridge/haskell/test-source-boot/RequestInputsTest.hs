@@ -94,9 +94,9 @@ import GHC.Types.Id (realIdUnfolding, isDataConWorkId_maybe)
 import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Types.Name (nameModule_maybe, nameOccName)
 import GHC.Types.Name.Set (allUses, elemNameSet)
-import GHC.Types.Name.Occurrence (occNameString)
+import GHC.Types.Name.Occurrence (occNameString, mkTcOcc)
 import GHC.Unit.Home.ModInfo (lookupHpt, addToHpt, hm_details, hm_iface)
-import GHC.Unit.Module.ModIface (mi_exports, mi_module)
+import GHC.Unit.Module.ModIface (mi_exports, mi_module, mi_final_exts, mi_hash_fn)
 import GHC.Unit.Module.ModDetails (md_types)
 import GHC.Driver.Session (DynFlags, importPaths, xopt)
 import GHC.Driver.Env (hsc_units)
@@ -3906,6 +3906,22 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         changedRoot = work </> "changed-source"
         names = ["CanonicalPartial", "CanonicalPartialConsumer"]
     mapM_ (createDirectoryIfMissing True) [rootA,rootB,changedRoot]
+    -- GHC includes derived instance unfoldings in the family's ABI. Their
+    -- generated partial-match locations must not depend on physical custody.
+    coordinateSource <- BS.readFile "test-source-boot/fixtures/SourceCoordinateFamily.hs"
+    forM_ [rootA,rootB] $ \root -> BS.writeFile (root </> "SourceCoordinateFamily.hs") coordinateSource
+    let coordinateIdentity root = do
+          compiled <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+            Nothing (root </> "SourceCoordinateFamily.hs") [root] Nothing
+          home <- maybe (fail "coordinate fixture lost its actual compiled HOME interface") pure
+            (lookupHpt (hsc_HPT (prHscEnv (pprPipelineResult compiled))) (mkModuleName "SourceCoordinateFamily"))
+          maybe (fail "coordinate fixture lost its compiler-issued Payload fingerprint") (pure . snd)
+            (mi_hash_fn (mi_final_exts (hm_iface home)) (mkTcOcc "Payload"))
+    firstCoordinate <- coordinateIdentity rootA
+    relocatedCoordinate <- coordinateIdentity rootB
+    unless (firstCoordinate == relocatedCoordinate)
+      (fail ("same selected source changed nominal family ABI after relocation: "
+        ++ show firstCoordinate ++ " /= " ++ show relocatedCoordinate))
     sources <- forM names $ \name -> do
       let relative = name ++ ".hs"
       bytes <- BS.readFile ("test-source-boot/fixtures" </> relative)
