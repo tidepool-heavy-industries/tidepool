@@ -19,7 +19,9 @@ PROTOCOL_MODULES = {
     "Tidepool.Effects.Row",
     "Tidepool.Internal.ActorProfiles",
     "Tidepool.Internal.ModelControl",
+    "Tidepool.Inspection.Display",
 }
+PROTOCOL_TEST_MODULES = {"TupleDisplayFixtures": "test-display-tree/TupleDisplayFixtures.hs"}
 
 
 class ComponentKind(Enum):
@@ -191,12 +193,19 @@ def is_jev_core(module):
     return module == "Jev.Core" or module.startswith("Jev.Core.")
 
 
+def protocol_source_label(relative):
+    path = "bridge/haskell/" + relative
+    return "//bridge/protocol:generated[" + path.replace("/", "_").replace(".", "_") + "]"
+
+
 def source(module, roots, workspace_sources=None):
     path = module.replace(".", "/") + ".hs"
     if module in EFFECTS:
         return path, "//bridge/mcp:effects_generated[" + path.replace("/", "_").replace(".", "_") + "]"
     if module in PROTOCOL_MODULES:
-        return path, "//bridge/protocol:generated[" + normalized_path("bridge/haskell/lib/" + path) + "]"
+        return path, protocol_source_label("lib/" + path)
+    if module in PROTOCOL_TEST_MODULES:
+        return path, protocol_source_label(PROTOCOL_TEST_MODULES[module])
     if module == "Project.Checks" and "generated/pinned" in roots:
         return path, "//exomonad/host:workspace_pinned_check_source"
     if is_jev_core(module) and "generated/jev/core" in roots:
@@ -356,6 +365,10 @@ def render(metadata=None):
         for module in sorted(PROTOCOL_MODULES):
             path, producer = source(module, ["generated/protocol"])
             resources["lib/" + path] = producer
+        for module in component.modules:
+            if module in PROTOCOL_TEST_MODULES:
+                relative = PROTOCOL_TEST_MODULES[module]
+                resources[relative] = protocol_source_label(relative)
         rule = ["filegroup(", f"    name = {literal(name + '_resources')},", f"    srcs = {literal(resources)},", ")", ""]
         lines.extend("    " + line if line else "" for line in "\n".join(rule).splitlines())
         # One declaration owns each path's Buck expression and runtime role.

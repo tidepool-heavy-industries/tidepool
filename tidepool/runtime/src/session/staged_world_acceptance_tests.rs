@@ -342,3 +342,48 @@ impl SemanticSession {
         }
     }
 }
+
+#[test]
+fn boxed_tuple_family_displays_solo_four_and_maximum_arity_through_native_execution() {
+    let rendered = Arc::new(CaptureMutex::new(Vec::new()));
+    let mut session = SemanticSession::with_raw_result(Some(rendered.clone()));
+    let imports = SourceImports::from_specs([
+        "qualified Tidepool.Inspection.Display as StageDisplay",
+        "qualified Tidepool.Inspection.Tree as StageTree",
+        "Data.Tuple (Solo(MkSolo))",
+    ]);
+    session
+        .execute_observed(
+            "boxed_tuple_display",
+            include_str!("fixtures/boxed-tuple-display.hs"),
+            CellDeclarationExpectation::Total(0),
+            SemanticChecks::None,
+            &imports,
+            None,
+            |_| {},
+        )
+        .expect("the generated stdlib tuple dictionaries lower and execute natively");
+    let expected_maximum = format!(
+        "({})",
+        (1..=64)
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let actual: Vec<_> = rendered
+        .lock()
+        .iter()
+        .map(|text| text.replace('\n', " "))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            "MkSolo \"λ\"".to_owned(),
+            "(\"λ\", Just 7, Right [1, 2], False)".to_owned(),
+            expected_maximum,
+            "MkSolo ".to_owned(),
+            "(".to_owned()
+        ]
+    );
+    session.assert_no_compiler_since_last_effect();
+}

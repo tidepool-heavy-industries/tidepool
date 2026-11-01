@@ -291,6 +291,7 @@ test-suite display-tree-test
   main-is:          DisplayTreeTest.hs
   hs-source-dirs:   lib test-display-tree
   other-modules:
+    TupleDisplayFixtures
     FormViewTest
     Tidepool.Text.Navigation
     Tidepool.Inspection.Tree

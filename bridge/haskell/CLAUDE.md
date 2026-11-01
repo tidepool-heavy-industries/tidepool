@@ -905,6 +905,12 @@ configuration, or its watched toolchain stamp.
 
 ## Eval library
 
+`Tidepool.Inspection.Display` is a generated source mirror. Edit its handwritten
+body in `bridge/protocol/src/templates/Display.hs.in`; `tuple_display.rs` inserts
+the complete pinned boxed-tuple family beside the owning class. Refresh it
+through the protocol snapshot workflow. The pure display suite exercises actual
+tuple values; the compiler suite compares the generated bound with pinned GHC.
+
 `lib/Tidepool` is the model-facing Haskell surface. Prefer familiar Haskell
 APIs and types; novelty here directly costs model fluency.
 

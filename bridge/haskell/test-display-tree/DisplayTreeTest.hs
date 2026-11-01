@@ -11,13 +11,15 @@ import qualified Tidepool.Aeson.Value as Json
 import Tidepool.Source
 import Tidepool.Text.Navigation
 import FormViewTest (formViewTests)
+import TupleDisplayFixtures (tupleDisplayCases)
 import Tidepool.Test.Runner (TestTree, runTests, testCase, testGroup)
 
 import Control.Exception (ErrorCall(..), evaluate, try)
 import Control.Monad (unless)
 import Data.Text (Text)
+import Data.Tuple (Solo(MkSolo))
 import qualified Data.Text as Text
-import Tidepool.Inspection.Display (Display (displayTree, displayView), genericDisplayTree, GDisplay, Rep)
+import Tidepool.Inspection.Display (Display (displayTree, displayView, displayWith, displayWithout), genericDisplayTree, GDisplay, Rep)
 import GHC.Generics (Generic)
 import Tidepool.Inspection.Tree
 import Tidepool.View.Types (viewTree)
@@ -27,7 +29,12 @@ main = runTests tests
 
 tests :: TestTree
 tests = testGroup "display-tree"
-  [ testCase "canonicalJsonRetainsStructuralExpansion" canonicalJsonRetainsStructuralExpansion
+  [ testCase "tupleUnitAndSoloRetainIdentityAndLaziness" tupleUnitAndSoloRetainIdentityAndLaziness
+  , testCase "tupleFamilySupportsEveryBoxedArity" tupleFamilySupportsEveryBoxedArity
+  , testCase "tupleFourMixedValuesAreStructural" tupleFourMixedValuesAreStructural
+  , testCase "tuplePreviewAndOmissionPreserveSemantics" tuplePreviewAndOmissionPreserveSemantics
+  , testCase "tupleBudgetsAndSelectedExpansionRemainLazy" tupleBudgetsAndSelectedExpansionRemainLazy
+  , testCase "canonicalJsonRetainsStructuralExpansion" canonicalJsonRetainsStructuralExpansion
   , testProperty "retained literal locations agree with independent String suffix oracle" literalSearchProperty
   , testCase "retainedTextPreservesNewlinesAndBoundsHugeLine" retainedTextPreservesNewlinesAndBoundsHugeLine
   , testProperty "source windows agree with independent String line addresses" sourceWindowProperty
@@ -67,6 +74,111 @@ tests = testGroup "display-tree"
   , testCase "oversizedFieldNamesRetainTheirSuffixAndValue" oversizedFieldNamesRetainTheirSuffixAndValue
   , testCase "unavailableDetailDoesNotReplaceSupportedText" unavailableDetailDoesNotReplaceSupportedText
   ]
+
+tupleUnitAndSoloRetainIdentityAndLaziness :: IO ()
+tupleUnitAndSoloRetainIdentityAndLaziness = do
+  assertEqual "unit keeps its existing tuple identity" "()" (renderAll 32 (displayTree ()))
+  assertEqual "unary tuple retains its real constructor" "MkSolo \"λ\""
+    (renderAll 64 (displayTree (MkSolo ("λ" :: Text))))
+  assertEqual "nested unary tuple keeps application precedence" "Right (MkSolo \"λ\")"
+    (renderAll 64 (displayTree (Right (MkSolo ("λ" :: Text)) :: Either Text (Solo Text))))
+  assertEqual "unary tuple preview keeps raw Text" ("MkSolo λ", False)
+    (displayWith 64 (MkSolo ("λ" :: Text)))
+  assertEqual "unary tuple propagates omission keys" ("MkSolo <hidden>", False)
+    (displayWithout ["hide"] 64 (MkSolo (TupleMask "left")))
+  assertEqual "unary tuple unsupported field stays opaque" "MkSolo <opaque>"
+    (renderAll 64 (displayTree (MkSolo (undefined :: Unsupported))))
+  let value = MkSolo (undefined :: Int)
+      (prefix, remainder, unavailable) = renderTree 7 (displayTree value)
+  assertEqual "unary constructor prefix does not demand its payload" "MkSolo " prefix
+  assertTrue "unary payload remains expandable" (hasRemainder remainder && not unavailable)
+  assertEqual "zero unary preview allowance leaves its payload lazy" ("", True) (displayWith 0 value)
+  assertEqual "unary preview prefix leaves its payload lazy" ("MkSolo ", True) (displayWith 7 value)
+  assertEqual "unary omission prefix leaves its payload lazy" ("MkSolo ", True) (displayWithout [] 7 value)
+
+tupleFamilySupportsEveryBoxedArity :: IO ()
+tupleFamilySupportsEveryBoxedArity = do
+  assertEqual "every supported boxed tuple arity has a real typed value" [2 .. 64] (map fst tupleDisplayCases)
+  mapM_ (\(arity, (tree, preview, omitted, hiddenTree, hiddenPreview, hiddenOmitted)) -> do
+    let expected = "(" <> Text.intercalate ", " [Text.pack (show index) | index <- [1 .. arity]] <> ")"
+        actual = Text.replace "\n" " " (renderAll 8192 tree)
+    assertEqual ("tuple fields retain their order at arity " ++ show arity) expected actual
+    assertEqual ("tuple preview preserves fields at arity " ++ show arity)
+      (expected, False) (normalizePreview preview)
+    assertEqual ("tuple omission preserves fields at arity " ++ show arity)
+      (expected, False) (normalizePreview omitted)
+    let (prefix, remaining, unavailable) = renderTree 1 hiddenTree
+    assertEqual ("tuple allowance leaves every component lazy at arity " ++ show arity) "(" prefix
+    assertTrue ("tuple retains its lazy suffix at arity " ++ show arity) (hasRemainder remaining && not unavailable)
+    assertEqual ("tuple preview leaves components lazy at arity " ++ show arity) ("(", True) hiddenPreview
+    assertEqual ("tuple omission leaves components lazy at arity " ++ show arity) ("(", True) hiddenOmitted) tupleDisplayCases
+  where
+    normalizePreview (text, omitted) = (Text.replace "\n" " " text, omitted)
+
+data TupleRecord = TupleRecord { tupleObservation :: (Int, Text, Bool, Maybe Int) } deriving Generic
+instance Display TupleRecord where displayTree = genericDisplayTree
+
+tupleFourMixedValuesAreStructural :: IO ()
+tupleFourMixedValuesAreStructural = do
+  let value = ("λ" :: Text, Just (7 :: Int), Right [1 :: Int, 2] :: Either Text [Int], False)
+      expected = "(\"λ\", Just 7, Right [1, 2], False)"
+  assertEqual "a standard four-tuple preserves each specialized renderer" expected (renderAll 512 (displayTree value))
+  assertEqual "Right retains tuple structure" ("Right " <> expected)
+    (renderAll 512 (displayTree (Right value :: Either Text (Text, Maybe Int, Either Text [Int], Bool))))
+  assertEqual "lists retain tuple structure" ("[" <> expected <> "]") (renderAll 512 (displayTree [value]))
+  assertEqual "generic records select the tuple field dictionary"
+    "TupleRecord {tupleObservation = (1, \"λ\", True, Just 2)}"
+    (renderAll 512 (displayTree (TupleRecord (1, "λ", True, Just 2))))
+
+newtype TupleMask = TupleMask Text
+instance Display TupleMask where
+  displayTree (TupleMask value) = displayTree value
+  displayWith budget (TupleMask value) = displayWith budget value
+  displayWithout keys budget value
+    | "hide" `elem` keys = rawText budget "<hidden>"
+    | otherwise = displayWith budget value
+
+tuplePreviewAndOmissionPreserveSemantics :: IO ()
+tuplePreviewAndOmissionPreserveSemantics = do
+  let value = (TupleMask "left", "λ" :: Text, undefined :: Int -> Int, undefined :: Unsupported)
+  assertEqual "ordinary preview keeps explicit raw Text and opaque unsupported fields"
+    ("(left,\nλ,\n<function>,\n<opaque>)", False) (displayWith 512 value)
+  assertEqual "omission keys reach tuple components"
+    ("(<hidden>,\nλ,\n<function>,\n<opaque>)", False) (displayWithout ["hide"] 512 value)
+
+tupleBudgetsAndSelectedExpansionRemainLazy :: IO ()
+tupleBudgetsAndSelectedExpansionRemainLazy = do
+  let partial = (1 :: Int, undefined :: Text, undefined :: Int, undefined :: Bool)
+      (prefix, remaining, unavailable) = renderTree 1 (displayTree partial)
+  assertEqual "tuple opening exhausts the allowance before undefined fields" "(" prefix
+  assertTrue "tuple remainder remains available" (hasRemainder remaining && not unavailable)
+  assertEqual "ordinary preview does not demand fields beyond its allowance" ("(", True) (displayWith 1 partial)
+  assertEqual "omission preview shares the allowance" ("(", True) (displayWithout [] 1 partial)
+  let selected = (replicate 300 'x', 7 :: Int, False, "λtail" :: Text)
+      hidden = displayTree (undefined :: (Int, Text, Bool, Int))
+      tree = Constructor "Choices"
+        [("selected", displayTree selected), ("unselected", Constructor "Later" [("payload", hidden)])]
+      initial = newDisplayState 1024 tree
+      unselectedKeys = [key | (key, label) <- displayStateKeys initial, label /= "selected"]
+  assertTrue "an unselected tuple remains retained" (not (null unselectedKeys))
+  pages <- expandSelected 30 unselectedKeys initial
+  assertTrue "selected tuple expansion reaches its Unicode suffix"
+    (Text.isInfixOf "λtail" (Text.concat pages))
+  where
+    expandSelected remaining siblingKeys state
+      | remaining <= (0 :: Int) = fail "tuple expansion did not finish"
+      | otherwise = do
+          assertTrue "selection preserves unselected keys without forcing their tuples"
+            (all (`elem` map fst (displayStateKeys state)) siblingKeys)
+          case [(key, label) | (key, label) <- displayStateKeys state, label == "selected"] of
+            [] -> pure []
+            [(key, _)] -> case expandDisplayState 32 key state of
+              Nothing -> fail "selected tuple cursor was lost"
+              Just detail -> do
+                assertTrue "tuple expansion respects its allowance" (Text.length (displayStateText detail) <= 32)
+                assertEqual "tuple detail remains supported" False (displayStateUnavailable detail)
+                (displayStateText detail :) <$> expandSelected (remaining - 1) siblingKeys detail
+            _ -> fail "selected tuple acquired duplicate cursors"
 
 applicationsParenthesizeOnlyAboveApplicationPrecedence :: IO ()
 applicationsParenthesizeOnlyAboveApplicationPrecedence = do

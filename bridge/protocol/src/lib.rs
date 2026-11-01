@@ -41,6 +41,7 @@ pub mod gen;
 pub mod hs;
 pub mod model_control;
 pub mod schema;
+pub mod tuple_display;
 pub mod types;
 
 pub use gen::{all_files, GeneratedFile};
@@ -65,6 +66,7 @@ pub fn generated_files() -> Vec<GeneratedFile> {
     let mut files = all_files(&effects);
     files.extend(model_control::generated_files());
     files.extend(actor_profiles::generated_files());
+    files.extend(tuple_display::generated_files());
     files
 }
 

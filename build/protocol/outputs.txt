@@ -71,6 +71,8 @@ exomonad/tool/src/generated/effect_keys.rs
 exomonad/tool/src/generated/public_profiles.rs
 bridge/haskell/lib/Tidepool/Internal/ActorProfiles.hs
 bridge/haskell/lib/Tidepool/Effects/Row.hs
+bridge/haskell/lib/Tidepool/Inspection/Display.hs
+bridge/haskell/test-display-tree/TupleDisplayFixtures.hs
 tidepool/runtime/src/generated/ask.rs
 tidepool/runtime/src/generated/mod.rs
 exomonad/actor/src/generated/actor.rs

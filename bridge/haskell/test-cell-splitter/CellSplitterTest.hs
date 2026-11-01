@@ -19,6 +19,8 @@ import Tidepool.ExtractUtil (getLibdir)
 import GHC (runGhc, getSessionDynFlags)
 import GHC.Driver.Config.Parser (initParserOpts)
 import GHC.Driver.Session (DynFlags, parseDynamicFilePragma)
+import GHC.Settings.Constants (mAX_TUPLE_SIZE)
+import Control.Monad (unless)
 import GHC.Parser.Header (getOptions)
 import GHC.Data.StringBuffer (stringToStringBuffer)
 import Control.Monad.IO.Class (liftIO)
@@ -28,7 +30,8 @@ main = runTests tests
 
 tests :: TestTree
 tests = testGroup "cell-splitter"
-  [ testCase "compilerLifecycleCompilation" compilerLifecycleCompilation
+  [ testCase "tupleDisplayBoundMatchesPinnedCompiler" tupleDisplayBoundMatchesPinnedCompiler
+  , testCase "compilerLifecycleCompilation" compilerLifecycleCompilation
   , testCase "memoLifecycleCompilation" memoLifecycleCompilation
   , testCase "metadataCompilation" metadataCompilation
   , testCase "preparedSessionLeafCompilation" preparedSessionLeafCompilation
@@ -106,3 +109,13 @@ withParserFlags action = do
           "<cell-test>"
     (lexicalFlags, _, _) <- parseDynamicFilePragma flags lexicalOptions
     liftIO (action flags lexicalFlags)
+
+-- Consume the actual generated source retained by the suite's ordinary resource owner.
+tupleDisplayBoundMatchesPinnedCompiler :: IO ()
+tupleDisplayBoundMatchesPinnedCompiler = do
+  source <- readFile "lib/Tidepool/Inspection/Display.hs"
+  let expected = "-- Maximum boxed tuple display arity: " ++ show mAX_TUPLE_SIZE
+      bounds = filter (startsWith "-- Maximum boxed tuple display arity: ") (lines source)
+  unless (bounds == [expected]) $ fail ("tuple Display bound differs from pinned GHC: " ++ show bounds ++ "; expected " ++ expected)
+  where
+    startsWith prefix value = take (length prefix) value == prefix

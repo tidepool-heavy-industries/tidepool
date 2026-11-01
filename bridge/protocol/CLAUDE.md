@@ -25,6 +25,12 @@ owner generates Generic and Display together; the existing generic renderer
 retains lazy fields and expansion. Keep capability-bearing types opaque. Display
 metadata does not change JSON or Rust wire codecs.
 
+`tuple_display.rs` also projects the finite boxed-tuple family into the module
+that owns `Display`, using `src/templates/Display.hs.in` for its handwritten body.
+Keep the existing structural and budget renderers shared across arities. The
+compiler suite checks the selected bound against pinned GHC; pure display tests
+consume actual typed tuple fixtures through the normal source projection.
+
 Validation includes schema checks, compiled Rust codecs, and the three real GHC
 consumer/codec tests in `bridge/mcp/tests/generated_surface_contracts.rs`.
 A refusal first establishes a valid compiled or decoded control.

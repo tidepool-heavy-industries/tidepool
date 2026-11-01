@@ -391,7 +391,7 @@ def generated_protocol_label(path):
 
 
 def protocol_snapshot_owner(path):
-    if path.startswith("bridge/haskell/lib/"):
+    if path.startswith("bridge/haskell/"):
         return "bridge/haskell"
     owner, separator, _ = path.partition("/src/")
     if not separator:
