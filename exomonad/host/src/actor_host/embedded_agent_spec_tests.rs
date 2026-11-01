@@ -722,20 +722,29 @@ async fn public_replace_spec_pins_admitted_handler_and_refuses_changed_surface()
             assert!(!handler
                 .effect_keys()
                 .contains(&exomonad_tool::ToolEffectKey::ContextReadWrite));
-            let notebook = admitted_endpoint
-                .tools()
-                .iter()
-                .find(|tool| {
-                    tool.implementation() == exomonad_tool::ToolImplementation::HaskellCell
-                })
-                .unwrap();
-            assert_eq!(
-                notebook.scheduling(),
-                exomonad_tool::ToolScheduling::ContextOrdered
-            );
-            assert!(notebook
-                .effect_keys()
-                .contains(&exomonad_tool::ToolEffectKey::Reload));
+            for (name, scheduling) in [
+                ("haskell", exomonad_tool::ToolScheduling::Concurrent),
+                (
+                    "haskell_sync",
+                    exomonad_tool::ToolScheduling::ContextOrdered,
+                ),
+            ] {
+                let notebook = admitted_endpoint
+                    .tools()
+                    .iter()
+                    .find(|tool| tool.name() == name)
+                    .unwrap();
+                assert_eq!(
+                    notebook.implementation(),
+                    exomonad_tool::ToolImplementation::HaskellCell
+                );
+                assert_eq!(notebook.scheduling(), scheduling);
+                assert_eq!(
+                    notebook.effect_keys(),
+                    handler.effect_keys(),
+                    "notebook scheduling preserves the explicitly declared effect row"
+                );
+            }
             let old_call =
                 tokio::spawn(async move { supplied_probe(admitted_endpoint.as_ref(), true).await });
             let held = tokio::time::timeout(COLD_DEBUG_CELL_SETTLEMENT_BUDGET, admitted.recv())
