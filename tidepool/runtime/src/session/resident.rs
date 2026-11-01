@@ -6410,6 +6410,21 @@ where
     }
 
     #[cfg(test)]
+    pub(in crate::session) fn historical_source_graph_in_for_test(
+        &self,
+        scope: ScopeId,
+    ) -> (
+        Vec<tidepool_toolchain::artifact_inventory::ArtifactDescriptor>,
+        tidepool_toolchain::artifact_inventory::ArtifactGraphSelection,
+    ) {
+        let context = self.state.lib().current_exact_context_in(scope).unwrap();
+        (
+            context.artifact_view().descriptors(),
+            context.artifact_view().capture_graph_selection(),
+        )
+    }
+
+    #[cfg(test)]
     pub(in crate::session) fn historical_source_records_in_for_test(
         &self,
         scope: ScopeId,

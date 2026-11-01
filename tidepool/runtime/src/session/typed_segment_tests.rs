@@ -1606,7 +1606,26 @@ fn first_historical_result_site_demand_preserves_original_source() {
     )
     .unwrap();
     assert_eq!(session.observed(), [11]);
-    let producer_scope = session.public;
+    let declaration_scope = session.public;
+    // This observes physical custody, not native offer authorization. Cold
+    // World capture must select the already-issued authored implementation.
+    let (descriptors, graph) = session
+        .resident
+        .historical_source_graph_in_for_test(session.public);
+    let authored = descriptors
+        .iter()
+        .filter(|descriptor| {
+            descriptor.kind == ArtifactKind::OriginalModule
+                && descriptor.owner.module == "Tidepool.Session.Lib.G1"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(authored.len(), 1);
+    assert!(
+        graph.native_groups.iter().any(|group| {
+            group.binding.artifact() == authored[0].id && group.original_ordinal == 3
+        }),
+        "the exact authored helper group remains in pre-capture custody"
+    );
     bootstrap_world_for(
         &mut session.resident,
         &session.recipe,
@@ -1772,13 +1791,13 @@ fn first_historical_result_site_demand_preserves_original_source() {
         native_before
     );
     fence.reopen(&original_source).unwrap();
-    session.resident.retire_scope(producer_scope);
+    session.resident.retire_scope(declaration_scope);
     session.resident.retire_scope(source_scope);
     assert!(
         source_records
             .iter()
             .all(|record| record.upgrade().is_none()),
-        "retiring the producer and its last branch releases the runtime association records"
+        "retiring the declaration scope releases the runtime association records"
     );
 }
 
