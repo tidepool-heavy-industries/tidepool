@@ -1937,6 +1937,7 @@ struct RuntimeWorldCellInputs {
     source: Arc<super::GenerationArtifactReference>,
     /// Original A is independent of the separately captured receiving target B.
     original_source: Arc<RuntimeOriginalSource>,
+    historical_native_sources: super::resident::HistoricalNativeSources,
     // The operand's binding custody outlives source and private preparation release.
     _operand: Option<Arc<RuntimeWorldCellOperand>>,
 }
@@ -3254,6 +3255,10 @@ impl RuntimeCheckedPrefix {
 
     pub(super) fn captured_source_origin(&self) -> &super::resident::CapturedSourceOrigin {
         self.started.captured_source_origin()
+    }
+
+    pub(super) fn historical_native_sources(&self) -> &super::resident::HistoricalNativeSources {
+        &self.admission.compiler_basis.historical_native_sources
     }
 
     pub fn cell_program(&self) -> &Arc<tidepool_toolchain::checked_cell::CellProgram> {
@@ -5397,6 +5402,8 @@ impl PersistentSession {
                 let source = prefix.admission.world_source_reference()?.clone();
                 let original_source = prefix.admission.original_source()?;
                 original_source.validate_source_issuer()?;
+                let authored_source =
+                    super::resident::AuthoredNativeSource::from_checked_declaration(&admission)?;
                 let target = prefix.admission._retained_scope.clone();
                 self.validate_lexical_scope_lease(scope, &target)?;
                 if self
@@ -5497,6 +5504,7 @@ impl PersistentSession {
                     Ok(move |lib: &mut super::SessionLib| {
                         let tip = lib.tips.get_mut(&scope).expect("prepared declaration scope");
                         tip.exact_context = Some(super::recovery::ScopedCompilerContext::new(context));
+                        tip.native_sources.insert(authored_source);
                         tip.inspection_world = Some(association);
                         state.commit(next, &prefix.program);
                         if let Some(lifecycle) = lifecycle.as_mut() {
@@ -7619,6 +7627,13 @@ impl PersistentSession {
                     association,
                     source,
                     original_source,
+                    historical_native_sources: self
+                        .lib()
+                        .tips
+                        .get(&scope)
+                        .ok_or(SessionError::StaleStagedDeclaration)?
+                        .native_sources
+                        .clone(),
                     _operand: operand,
                 },
                 digest,

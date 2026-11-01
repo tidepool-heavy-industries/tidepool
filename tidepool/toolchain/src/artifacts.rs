@@ -2116,6 +2116,59 @@ impl SealedOriginalEvidence {
     }
 }
 
+/// Exact authored Original acquisition. Runtime source custody is separate.
+#[derive(Clone, Debug)]
+pub struct AuthoredNativeSourceSelection {
+    pub(crate) binding: crate::artifact_inventory::ArtifactBinding,
+    pub(crate) product: crate::recovery_artifacts::CertifiedRecoveryProduct,
+}
+
+impl AuthoredNativeSourceSelection {
+    pub fn binding(&self) -> crate::artifact_inventory::ArtifactBinding {
+        self.binding
+    }
+
+    pub fn same_issuance(&self, other: &Self) -> bool {
+        self.binding == other.binding
+            && self.product.same_durable_artifact(&other.product)
+            && self.product.same_admission_and_transport(&other.product)
+    }
+
+    pub fn admits(&self, group: &PhysicalHistoricalNativeGroup<'_>) -> bool {
+        self.binding == group.binding
+            && self.product.same_durable_artifact(group.original)
+            && self.product.same_admission_and_transport(group.original)
+            && certified_products::authenticates_original_native_group(
+                &self.product,
+                group.ordinal,
+                group.group,
+            )
+    }
+}
+
+/// An exact historical HOME occurrence and its recorded Original carrier.
+/// This lends immutable definition facts, never runtime source authority.
+pub struct PhysicalHistoricalNativeGroup<'a> {
+    binding: crate::artifact_inventory::ArtifactBinding,
+    original: &'a crate::recovery_artifacts::CertifiedRecoveryProduct,
+    group: &'a certified_products::PendingCertifiedGroup,
+    ordinal: u32,
+}
+
+impl PhysicalHistoricalNativeGroup<'_> {
+    pub fn binding(&self) -> crate::artifact_inventory::ArtifactBinding {
+        self.binding
+    }
+    pub fn sites(&self) -> impl Iterator<Item = u64> + '_ {
+        self.group
+            .group()
+            .definitions()
+            .sites()
+            .iter()
+            .map(|site| site.site)
+    }
+}
+
 /// One requested group's membership in its actual physical output. This
 /// observes native bytes; only the runtime producer can pair its source issuer.
 pub struct PhysicalCurrentNativeGroup<'a> {
@@ -2291,6 +2344,51 @@ impl<'a> ResolvedNativeSourceProducts<'a> {
                 "selected HOME occurrence lacks target source classification".into(),
             )),
         }
+    }
+
+    pub fn physical_historical_for<'s>(
+        &'s self,
+        selection: &'s Arc<crate::linked_native::LinkedNativeTarget>,
+        selected: &'s crate::linked_native::AcquiredNativeCode,
+    ) -> Result<PhysicalHistoricalNativeGroup<'s>, CompileError> {
+        if self.physical_current_for(selection, selected)?.is_some() {
+            return Err(CompileError::ExtractFailed(
+                "native source receipt is current, not historical".into(),
+            ));
+        }
+        let crate::linked_native::NativeCodeGrant::Home {
+            binding: group,
+            product,
+        } = selected.grant()
+        else {
+            return Err(CompileError::ExtractFailed(
+                "historical source receipt is not HOME code".into(),
+            ));
+        };
+        let (binding, entry) = crate::artifact_inventory::SelectedOriginalGroupScope::selected(
+            self._resolved.artifacts(),
+        )
+        .group_acquisition(group)?;
+        let crate::artifact_inventory::ArtifactPayload::Original(original) = &entry.payload else {
+            return Err(CompileError::ExtractFailed(
+                "historical source receipt lacks its Original carrier".into(),
+            ));
+        };
+        if !certified_products::authenticates_original_native_group(
+            original,
+            group.original_ordinal,
+            product,
+        ) {
+            return Err(CompileError::ExtractFailed(
+                "historical source receipt names another physical group".into(),
+            ));
+        }
+        Ok(PhysicalHistoricalNativeGroup {
+            binding,
+            original,
+            group: product,
+            ordinal: group.original_ordinal,
+        })
     }
 
     pub(crate) fn issue(

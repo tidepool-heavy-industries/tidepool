@@ -1037,6 +1037,16 @@ impl PersistentSession {
                 )
                 .map_err(|error| PreparedRuntimeError::CheckedInputs(Box::new(error)))?;
         }
+        let historical = resolved
+            .instantiation
+            .historical_source_admission(&resolved.sources)?;
+        if !historical.is_empty() {
+            self.source_transaction
+                .as_ref()
+                .ok_or(super::SourceAdmissionError::MissingTransaction)?
+                .admit_native_sources(&historical)
+                .map_err(PreparedRuntimeError::SourceAdmission)?;
+        }
         let plan = resolved.instantiation.plan();
         let admitted_metadata = self.stage_install_metadata(
             Some(metadata),
@@ -3442,6 +3452,7 @@ impl PersistentSession {
                 tip: generation,
                 exact_context: recovered_context,
                 published_sources,
+                native_sources: Default::default(),
                 inspection_world: None,
                 initial_facades,
             },
@@ -3749,6 +3760,11 @@ impl PersistentSession {
                 tip: snapshot.declaration_tip,
                 exact_context: installing_context,
                 published_sources: lib.published_source_selections_in(target).to_vec(),
+                native_sources: lib
+                    .tips
+                    .get(&target)
+                    .map(|tip| tip.native_sources.clone())
+                    .unwrap_or_default(),
                 inspection_world: None,
                 initial_facades: lib.initial_facades_in(target).cloned(),
             },
@@ -3899,6 +3915,7 @@ impl PersistentSession {
                 tip: generation,
                 exact_context: context,
                 published_sources,
+                native_sources: Default::default(),
                 inspection_world: None,
                 initial_facades,
             },
@@ -10187,6 +10204,7 @@ impl PersistentSession {
                 tip: snapshot.declaration_tip,
                 exact_context: None,
                 published_sources: Vec::new(),
+                native_sources: Default::default(),
                 inspection_world: None,
                 initial_facades: None,
             });

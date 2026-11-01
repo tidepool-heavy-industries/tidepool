@@ -41,6 +41,7 @@ struct AuthoredWrite {
     generation: Generation,
     turn: DeclTurn,
     evidence: Arc<CertifiedAuthoredDeclaration>,
+    native_source: Arc<super::resident::AuthoredNativeSource>,
     retractions: Vec<ExportIdentity>,
 }
 
@@ -292,6 +293,7 @@ pub(super) struct PreparedDeclarationPublication {
     pub(super) joined: JoinedDeclaration,
     pub(super) declared_names: Vec<String>,
     pub(super) source_domain_owners: Vec<tidepool_repr::execution_schema::CachedHomeOwner>,
+    native_sources: Vec<Arc<super::resident::AuthoredNativeSource>>,
 }
 
 fn invalid_at(path: &Path, detail: impl Into<String>) -> SessionError {
@@ -780,10 +782,17 @@ impl PersistentSession {
                 .clone();
             let retractions =
                 exact_retractions(lib, turn.parent.unwrap_or(Generation(0)), &turn.retracts)?;
+            let native_source = lib
+                .tips
+                .get(&private_scope)
+                .ok_or(SessionError::StaleStagedDeclaration)?
+                .native_sources
+                .for_declaration(&evidence)?;
             writes.push(AuthoredWrite {
                 generation: *generation,
                 turn,
                 evidence,
+                native_source,
                 retractions,
             });
         }
@@ -1590,8 +1599,15 @@ impl AcceptedDeclarationPublication {
             .iter()
             .map(|write| write.evidence.product().owner().clone())
             .collect();
+        let native_sources = base
+            .intent
+            .writes()
+            .iter()
+            .map(|write| write.native_source.clone())
+            .collect();
         let declaration = PreparedDeclarationPublication {
             source_domain_owners,
+            native_sources,
             generation: base.reservation.generation,
             declared_names,
             joined: JoinedDeclaration {
@@ -1644,6 +1660,9 @@ impl SessionLib {
             .cloned()
             .ok_or(SessionError::StaleStagedDeclaration)?;
         tip.tip = declaration.generation;
+        for source in &declaration.native_sources {
+            tip.native_sources.insert(source.clone());
+        }
         tip.exact_context = Some(recovery::ScopedCompilerContext::new(
             declaration.joined.evidence.composition().context().clone(),
         ));

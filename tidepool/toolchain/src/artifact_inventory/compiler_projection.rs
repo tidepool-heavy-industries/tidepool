@@ -354,6 +354,17 @@ pub struct AdmittedCompilerRoles<'a> {
     selected: &'a SelectedCompilerRows,
 }
 impl<'a> AdmittedCompilerRoles<'a> {
+    pub(crate) fn original_selection(
+        self,
+        owner: &ExactModuleIdentity,
+    ) -> Option<(ArtifactBinding, &'a Arc<ArtifactEntry>)> {
+        self.selected
+            .rows
+            .get(owner)?
+            .original()
+            .map(|(binding, entry)| (*binding, entry))
+    }
+
     pub(crate) fn original_acquisition(
         self,
         owner: &ExactModuleIdentity,

@@ -1579,6 +1579,7 @@ pub struct TurnCertification {
 pub(super) struct CurrentNativeSources<'a> {
     products: tidepool_toolchain::artifacts::ResolvedNativeSourceProducts<'a>,
     source: &'a super::resident::CapturedSourceOrigin,
+    historical: &'a super::resident::HistoricalNativeSources,
 }
 
 impl<'a> CurrentNativeSources<'a> {
@@ -1605,14 +1606,28 @@ impl<'a> CurrentNativeSources<'a> {
         &self,
         selection: &Arc<tidepool_toolchain::linked_native::LinkedNativeTarget>,
         selected: &tidepool_toolchain::linked_native::AcquiredNativeCode,
-    ) -> Result<Option<super::resident::NativeSourceCustody>, super::prepared::PreparedRuntimeError>
+    ) -> Result<super::prepared::NativeInstallationSource, super::prepared::PreparedRuntimeError>
     {
-        self.products
+        if let Some(group) = self
+            .products
             .physical_current_for(selection, selected)
-            .map(|current| current.map(|group| self.source.for_current_group(group)))
             .map_err(|error| {
                 super::prepared::PreparedRuntimeError::NativeSourceEvidence(Box::new(error))
-            })
+            })?
+        {
+            return Ok(super::prepared::NativeInstallationSource::Current(
+                self.source.for_current_group(group),
+            ));
+        }
+        let group = self
+            .products
+            .physical_historical_for(selection, selected)
+            .map_err(|error| {
+                super::prepared::PreparedRuntimeError::NativeSourceEvidence(Box::new(error))
+            })?;
+        Ok(super::prepared::NativeInstallationSource::Historical(
+            self.historical.select(&group),
+        ))
     }
 }
 
@@ -1732,6 +1747,7 @@ impl TurnCertification {
         Ok(Some(CurrentNativeSources {
             products: products.native_source_products()?,
             source: prefix.captured_source_origin(),
+            historical: prefix.historical_native_sources(),
         }))
     }
     /// Carry an ordinary compiler target's complete certified import closure.

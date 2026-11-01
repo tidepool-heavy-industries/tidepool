@@ -2332,6 +2332,21 @@ impl RuntimeSourceCompilerTransaction {
         &self,
         target: Option<Arc<super::RuntimeLexicalScopeLease>>,
     ) -> Result<(), SourceAdmissionError> {
+        self.admit_sources(target, std::iter::empty())
+    }
+
+    pub(super) fn admit_native_sources(
+        &self,
+        selected: &super::prepared::SelectedHistoricalNativeSources,
+    ) -> Result<(), SourceAdmissionError> {
+        self.admit_sources(None, selected.originals())
+    }
+
+    fn admit_sources(
+        &self,
+        target: Option<Arc<super::RuntimeLexicalScopeLease>>,
+        prerequisites: impl Iterator<Item = Arc<super::RuntimeOriginalSource>>,
+    ) -> Result<(), SourceAdmissionError> {
         if crate::CompilerTransactionOrigin::current().as_ref() != Some(&self.origin) {
             return Err(SourceAdmissionError::ForeignTransaction);
         }
@@ -2347,7 +2362,7 @@ impl RuntimeSourceCompilerTransaction {
             state.hook_admitted = true;
         }
         let delta = super::RuntimeOriginalSource::with_sources_and_targets(
-            [self.source.clone()],
+            std::iter::once(self.source.clone()).chain(prerequisites),
             self.operation_target.iter().cloned().chain(target),
             |sources, targets| state.action.stage_extension(sources, targets),
         )?;
