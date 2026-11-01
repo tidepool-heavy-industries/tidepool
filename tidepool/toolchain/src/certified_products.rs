@@ -15627,6 +15627,68 @@ pub(crate) mod tests {
             &mut PackageInterfaceValidation::default(),
         )
         .unwrap();
+        let raw = RawModuleProduct {
+            unit: issued.owner().unit.clone(),
+            module: issued.owner().module.clone(),
+            interface: issued.interface_bytes().to_vec(),
+            groups: issued
+                .original_native()
+                .groups
+                .iter()
+                .map(|group| group.group().clone())
+                .collect(),
+        };
+        let empty =
+            TypedSiteCompanion::decode(&[0x80], &InventoryOperation::new(Default::default()))
+                .unwrap();
+        for (label, metadata) in [
+            ("missing site", empty),
+            (
+                "foreign site",
+                typed_site_companion_fixture(99, "TypedRecovery.first", true),
+            ),
+            (
+                "crossed origin",
+                typed_site_companion_fixture(17, "Foreign.first", true),
+            ),
+            (
+                "wrong input arity",
+                typed_site_companion_fixture(17, "TypedRecovery.first", false),
+            ),
+        ] {
+            let mut crossed = decode_home_witness(issued.certification_bytes()).unwrap();
+            crossed.site_metadata.insert(7, metadata);
+            assert!(
+                validate_inherited_group_headers(&raw, &crossed).is_err(),
+                "{label} must refuse before issuing any selected or unused group"
+            );
+        }
+        let materialized = tempfile::tempdir().unwrap();
+        let references = crate::recovery_artifacts::materialize_certified_products(
+            materialized.path(),
+            [1; 32],
+            &[issued.clone()],
+        )
+        .unwrap();
+        let [reference] = references.as_slice() else {
+            panic!("one original recovery reference")
+        };
+        let certificate_path = materialized.path().join(&reference.certification_path);
+        crate::recovery_artifacts::verify_materialized_ref(materialized.path(), reference).unwrap();
+        let mut changed = decode_home_witness(issued.certification_bytes()).unwrap();
+        changed
+            .site_metadata
+            .insert(7, typed_site_companion_fixture(17, "Foreign.first", true));
+        let changed = encode_home_witness(&changed).unwrap();
+        assert_ne!(changed.as_slice(), issued.certification_bytes());
+        std::fs::write(&certificate_path, changed).unwrap();
+        assert!(
+            crate::recovery_artifacts::verify_materialized_ref(materialized.path(), reference)
+                .is_err(),
+            "changed companion bytes cannot authenticate under the original recovery reference"
+        );
+        std::fs::write(&certificate_path, issued.certification_bytes()).unwrap();
+        crate::recovery_artifacts::verify_materialized_ref(materialized.path(), reference).unwrap();
         let recovered = recovered_witness_fixtures(&[issued.clone()]);
         let product = &recovered[0].product;
         assert_eq!(product.certification_bytes(), issued.certification_bytes());
