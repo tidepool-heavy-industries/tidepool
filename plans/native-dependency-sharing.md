@@ -105,11 +105,14 @@ explicitly requires recompilation.
 
 Resolve activation ownership before releasing that transport as a general fix.
 Result/progress observers need exact type evidence; activation rendering also
-needs the defining execution's instance and negative-evidence context. A receiving
-context with matching interface seals does not prove those contexts equivalent.
-Do not assign the receiving turn's execution owner to every historical site.
-The defining owner must be carried through its real issuance and recovery path,
-with a control that changes later instances while retaining the original helper.
+needs its actual compiler output's instance and negative-evidence context.
+Existing imported-site controls deliberately retain distinct execution contexts
+for two compiled outputs containing the same stable helper site. Do not infer a
+single definition-time display owner from the helper's name or native identity.
+Distinguish a newly compiled output's selected historical HOME metadata from
+already retained value provenance: the latter keeps its original execution owner.
+Verify both routes against later instance changes, exact source fencing and
+ambiguous-context refusal before changing their composition.
 
 Build one matched production runtime after these repairs. In a fresh workspace,
 run the prepared request/await history through actual child execution and parent
