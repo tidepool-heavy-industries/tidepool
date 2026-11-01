@@ -1219,7 +1219,7 @@ pub fn render_turn_compile_rejection(
         .unwrap_or_else(|| "Expr.hs".into());
     let (line_offset, col_indent) = turn_user_code_offset(source).unwrap_or((0, 0));
     let user_lines = turn_user_code_line_range(source, turn_text);
-    let rendered = crate::diag::render_diagnostics_structured(
+    let rendered = crate::diag::render_diagnostics_structured_with_text(
         diagnostics,
         &crate::diag::RenderOpts {
             anchor: &anchor,
@@ -1230,9 +1230,10 @@ pub fn render_turn_compile_rejection(
             generated_warnings: crate::diag::GeneratedWarningPolicy::KeepAll,
             source,
         },
+        |diagnostic, text| with_advice(text, |_| advice_for(&diagnostic.message, turn_text)),
     );
     CompileRejection {
-        output: with_advice(rendered.text, |text| advice_for(text, turn_text)),
+        output: rendered.text,
         diagnostics: rendered.diagnostics,
     }
 }
@@ -1251,7 +1252,7 @@ pub fn render_cell_compile_rejection(error: &CompileError, cell_text: &str) -> C
     let CompileError::Diagnostics(diagnostics) = error else {
         return CompileRejection::unstructured(crate::classify_compile(error).message);
     };
-    let rendered = crate::diag::render_diagnostics_structured(
+    let rendered = crate::diag::render_diagnostics_structured_with_text(
         diagnostics,
         &crate::diag::RenderOpts {
             anchor: "<cell>",
@@ -1262,9 +1263,9 @@ pub fn render_cell_compile_rejection(error: &CompileError, cell_text: &str) -> C
             generated_warnings: crate::diag::GeneratedWarningPolicy::KeepAll,
             source: cell_text,
         },
+        |diagnostic, text| with_advice(text, |_| advice_for(&diagnostic.message, cell_text)),
     );
-    let output = with_advice(rendered.text, |text| advice_for(text, cell_text));
-    let output = with_stdlib_hint(output, &rendered.diagnostics);
+    let output = with_stdlib_hint(rendered.text, &rendered.diagnostics);
     CompileRejection {
         output,
         diagnostics: rendered.diagnostics,
@@ -4724,9 +4725,77 @@ mod ambiguity_advice_tests {
                 &cell_error(message),
                 "brief :: Show a => a -> Text",
             );
-            assert!(rejection.output.contains(message), "{}", rejection.output);
+            for line in message.lines() {
+                assert!(
+                    rejection.output.contains(line.trim()),
+                    "{}",
+                    rejection.output
+                );
+            }
             assert!(!rejection.output.contains(AMBIGUOUS_TYPE_ADVICE));
             assert_eq!(rejection.diagnostics[0].message, message);
+        }
+    }
+
+    #[test]
+    fn wrapper_advice_cannot_replace_other_diagnostics_in_either_frontend() {
+        let authored = HIGHER_KINDED_RENDER.replace("Render (f0 Double)", "Render a");
+        let other = "Variable not in scope: missingAuthoredName";
+        for wrapper in [ZONK_ANY, BARE_ERROR_CELL] {
+            for messages in [
+                [authored.as_str(), other, wrapper],
+                [wrapper, authored.as_str(), other],
+            ] {
+                let diagnostics = messages
+                    .iter()
+                    .map(|message| crate::diag::ExtractDiag {
+                        span: None,
+                        severity: crate::diag::DiagnosticSeverity::Error,
+                        message: (*message).to_owned(),
+                    })
+                    .collect::<Vec<_>>();
+                let error = CompileError::Diagnostics(diagnostics);
+                let cell =
+                    super::render_cell_compile_rejection(&error, "brief :: Show a => a -> Text");
+                let turn = super::render_turn_compile_rejection(
+                    &error,
+                    Some("module Expr where\nbrief :: Show a => a -> Text"),
+                    "brief :: Show a => a -> Text",
+                    "<turn>",
+                );
+                for rejection in [cell, turn] {
+                    assert!(
+                        rejection
+                            .output
+                            .contains("Overlapping instances for Render a"),
+                        "{}",
+                        rejection.output
+                    );
+                    assert!(rejection.output.contains(other), "{}", rejection.output);
+                    assert!(
+                        rejection.output.contains(AMBIGUOUS_TYPE_ADVICE),
+                        "{}",
+                        rejection.output
+                    );
+                    assert!(
+                        !rejection.output.contains(wrapper),
+                        "only the wrapper's text is substituted: {}",
+                        rejection.output
+                    );
+                    assert_eq!(
+                        rejection
+                            .diagnostics
+                            .iter()
+                            .map(|diag| diag.message.as_str())
+                            .collect::<Vec<_>>(),
+                        messages
+                    );
+                    assert!(rejection
+                        .diagnostics
+                        .iter()
+                        .all(|diag| diag.location == crate::diag::DiagnosticLocation::Unlocated));
+                }
+            }
         }
     }
 
@@ -6160,6 +6229,29 @@ mod tests {
 
     #[test]
     fn held_world_polymorphic_show_helper_preserves_authored_overlap() {
+        check_polymorphic_show_helper(
+            include_str!("fixtures/polymorphic-show-helper.hs"),
+            false,
+            0,
+        );
+    }
+
+    #[test]
+    fn held_world_render_helper_prepares_under_its_declared_constraint() {
+        let source =
+            include_str!("fixtures/polymorphic-show-helper.hs").replace("Show a =>", "Render a =>");
+        check_polymorphic_show_helper(&source, true, 1);
+    }
+
+    #[test]
+    fn held_world_qualified_prelude_show_helper_prepares_under_show_constraint() {
+        let source = include_str!("fixtures/polymorphic-show-helper.hs")
+            .replace("show e", "P.show e")
+            .replace(". show)", ". P.show)");
+        check_polymorphic_show_helper(&source, true, 2);
+    }
+
+    fn check_polymorphic_show_helper(source_text: &str, accepted: bool, index: u64) {
         use crate::session::world_cell_test_support::{
             begin_state_fixture_execution, fixture_cell_recipe,
             plan_state_fixture_specification_for, InputRecipe,
@@ -6179,96 +6271,79 @@ mod tests {
             effects.row().to_owned(),
             effects.include_paths().to_vec(),
         );
-        let exact = include_str!("fixtures/polymorphic-show-helper.hs");
-        // These are the two polymorphic forms documented in the workbench guide.
-        for (index, (source_text, accepted)) in [
-            (exact.to_owned(), false),
-            (exact.replace("Show a =>", "Render a =>"), true),
-            (
-                exact
-                    .replace("show e", "P.show e")
-                    .replace(". show)", ". P.show)"),
-                true,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let session = tempfile::tempdir().unwrap();
-            let lib = SessionLib::open(
-                tidepool_repr::SessionId(1070 + index as u64),
-                session.path(),
-                ModuleEnv::standalone_default(),
-            )
-            .unwrap()
-            .with_validation_include(recipe.include.clone());
-            let mut state = PersistentSession::new(Some(lib), 1024 * 1024);
-            let source = state.mint_notebook_scope_with_lease(None).unwrap();
-            let execution = begin_state_fixture_execution(&mut state, &source, &recipe);
-            let before = state.public_visibility_snapshot_in(source.scope()).unwrap();
-            let specification =
-                fixture_cell_recipe(&recipe, &source_text, &SourceImports::default());
-            let admission =
-                plan_state_fixture_specification_for(&mut state, execution, specification).unwrap();
-            let result = tidepool_testing::with_settlement(|settlement| {
-                compile_cell_program_admitted(admission, settlement)
-            });
-            if accepted {
-                let (checked, _) = result.unwrap();
-                assert_eq!(
-                    checked.items.len(),
-                    3,
-                    "helper, probes and display are checked together"
-                );
-            } else {
-                let failure = result
-                    .err()
-                    .expect("Show does not entail the overlapping Render choice");
-                let CellCheckCause::Compiler(error @ CompileError::Diagnostics(_)) = failure.cause
-                else {
-                    panic!("authored constraint must fail as source diagnostics: {failure:?}");
-                };
-                let rejection = render_cell_compile_rejection(&error, &source_text);
-                assert!(
-                    rejection
-                        .output
-                        .contains("Overlapping instances for Render a"),
-                    "{}",
-                    rejection.output
-                );
-                assert!(
-                    rejection.output.contains("Show a => Render a"),
-                    "{}",
-                    rejection.output
-                );
-                assert!(
-                    !rejection.output.contains(AMBIGUOUS_TYPE_ADVICE),
-                    "{}",
-                    rejection.output
-                );
-                assert!(
-                    rejection.diagnostics.iter().any(|diag| {
-                        diag.message.contains("Overlapping instances for Render a")
-                            && matches!(
-                                &diag.location,
-                                crate::diag::DiagnosticLocation::Authored {
-                                    start_line: 2,
-                                    start_col: 87,
-                                    end_line: 2,
-                                    end_col: 91,
-                                    ..
-                                }
-                            )
-                    }),
-                    "{:?}",
-                    rejection.diagnostics
-                );
-            }
-            assert_first_preparation_preserves_publication(
-                before,
-                state.public_visibility_snapshot_in(source.scope()).unwrap(),
+        let session = tempfile::tempdir().unwrap();
+        let lib = SessionLib::open(
+            tidepool_repr::SessionId(1070 + index),
+            session.path(),
+            ModuleEnv::standalone_default(),
+        )
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
+        let mut state = PersistentSession::new(Some(lib), 1024 * 1024);
+        let source = state.mint_notebook_scope_with_lease(None).unwrap();
+        let execution = begin_state_fixture_execution(&mut state, &source, &recipe);
+        let before = state.public_visibility_snapshot_in(source.scope()).unwrap();
+        let specification = fixture_cell_recipe(&recipe, source_text, &SourceImports::default());
+        let admission =
+            plan_state_fixture_specification_for(&mut state, execution, specification).unwrap();
+        let result = tidepool_testing::with_settlement(|settlement| {
+            compile_cell_program_admitted(admission, settlement)
+        });
+        if accepted {
+            let (checked, _) = result.unwrap();
+            assert_eq!(
+                checked.items.len(),
+                3,
+                "helper, probes and display are checked together"
+            );
+        } else {
+            let failure = result
+                .err()
+                .expect("Show does not entail the overlapping Render choice");
+            let CellCheckCause::Compiler(error @ CompileError::Diagnostics(_)) = failure.cause
+            else {
+                panic!("authored constraint must fail as source diagnostics: {failure:?}");
+            };
+            let rejection = render_cell_compile_rejection(&error, source_text);
+            assert!(
+                rejection
+                    .output
+                    .contains("Overlapping instances for Render a"),
+                "{}",
+                rejection.output
+            );
+            assert!(
+                rejection.output.contains("Show a => Render a"),
+                "{}",
+                rejection.output
+            );
+            assert!(
+                !rejection.output.contains(AMBIGUOUS_TYPE_ADVICE),
+                "{}",
+                rejection.output
+            );
+            assert!(
+                rejection.diagnostics.iter().any(|diag| {
+                    diag.message.contains("Overlapping instances for Render a")
+                        && matches!(
+                            &diag.location,
+                            crate::diag::DiagnosticLocation::Authored {
+                                start_line: 2,
+                                start_col: 87,
+                                end_line: 2,
+                                end_col: 91,
+                                ..
+                            }
+                        )
+                }),
+                "{:?}",
+                rejection.diagnostics
             );
         }
+        assert_first_preparation_preserves_publication(
+            before,
+            state.public_visibility_snapshot_in(source.scope()).unwrap(),
+        );
     }
 
     #[test]

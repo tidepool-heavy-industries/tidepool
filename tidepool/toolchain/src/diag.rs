@@ -304,6 +304,19 @@ pub fn render_diagnostics_structured(
     diags: &[ExtractDiag],
     opts: &RenderOpts<'_>,
 ) -> RenderedDiagnostics {
+    render_diagnostics_structured_with_text(diags, opts, |_, text| text)
+}
+
+/// Render each surviving diagnostic independently before joining its text.
+/// The projection cannot alter diagnostic data, partitioning, ordering, warning
+/// grouping or report framing. Frontend advice belongs to one diagnostic and
+/// must not replace unrelated diagnostics in the same compiler report.
+#[must_use]
+pub fn render_diagnostics_structured_with_text(
+    diags: &[ExtractDiag],
+    opts: &RenderOpts<'_>,
+    mut project_text: impl FnMut(&StructuredDiagnostic, String) -> String,
+) -> RenderedDiagnostics {
     // Foreign-gen-warning drop: no "never empty" guard — dropping a warning
     // can legitimately leave zero total diagnostics.
     let after_gen_drop: Vec<&ExtractDiag> = diags
@@ -349,7 +362,7 @@ pub fn render_diagnostics_structured(
              generated framing. Underlying GHC diagnostic(s):",
             severity_counts(&fallout)
         );
-        let (blocks, structured) = diagnostic_blocks(&fallout, opts, true);
+        let (blocks, structured) = diagnostic_blocks(&fallout, opts, true, &mut project_text);
         for block in blocks {
             out.push_str("\n\n");
             out.push_str(&block);
@@ -360,7 +373,7 @@ pub fn render_diagnostics_structured(
         };
     }
 
-    let (mut blocks, structured) = diagnostic_blocks(&kept, opts, false);
+    let (mut blocks, structured) = diagnostic_blocks(&kept, opts, false, &mut project_text);
     if !fallout.is_empty() {
         blocks.push(format!(
             "(Further diagnostics on generated workbench wrapper lines: {}; locations suppressed)",
@@ -377,6 +390,7 @@ fn diagnostic_blocks(
     diags: &[&ExtractDiag],
     opts: &RenderOpts<'_>,
     raw: bool,
+    project_text: &mut impl FnMut(&StructuredDiagnostic, String) -> String,
 ) -> (Vec<String>, Vec<StructuredDiagnostic>) {
     let mut blocks = Vec::new();
     let mut structured = Vec::new();
@@ -395,7 +409,7 @@ fn diagnostic_blocks(
             }
             warning_blocks.push((diagnostic.clone(), blocks.len(), 1));
         }
-        blocks.push(projection.render(opts.source));
+        blocks.push(project_text(diagnostic, projection.render(opts.source)));
         structured.push(projection.structured);
     }
     for (_, index, count) in warning_blocks {
@@ -1900,6 +1914,65 @@ mod tests {
             .text
             .starts_with("GHC reported 1 error(s), 1 warning(s) only"));
         assert_eq!(mixed.diagnostics[0].severity, DiagnosticLevel::Error);
+    }
+
+    #[test]
+    fn per_diagnostic_text_preserves_order_locations_and_warning_grouping() {
+        let error = diag(
+            "Expr.hs",
+            2,
+            1,
+            2,
+            4,
+            DiagnosticSeverity::Error,
+            "authored cause",
+        );
+        let warning = diag(
+            "Expr.hs",
+            1,
+            1,
+            1,
+            2,
+            DiagnosticSeverity::Warning,
+            "warning λ",
+        );
+        let input = [warning.clone(), error, warning];
+        for ranges in [None, Some(&[(3, 3)][..])] {
+            let opts = RenderOpts {
+                anchor: "Expr.hs",
+                label: "<cell>",
+                user_lines: ranges,
+                line_offset: 0,
+                col_indent: 0,
+                generated_warnings: GeneratedWarningPolicy::KeepAll,
+                source: "generated\nauthored\nother",
+            };
+            let plain = render_diagnostics_structured(&input, &opts);
+            let identity = render_diagnostics_structured_with_text(&input, &opts, |_, text| text);
+            assert_eq!(identity, plain);
+            let mut seen = Vec::new();
+            let projected = render_diagnostics_structured_with_text(&input, &opts, |diag, text| {
+                seen.push(diag.clone());
+                format!("advice for {}\n{text}", diag.message)
+            });
+            assert_eq!(projected.diagnostics, plain.diagnostics);
+            assert_eq!(
+                seen.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+                ["authored cause", "warning λ"]
+            );
+            assert_eq!(projected.text.matches("advice for").count(), 2);
+            assert!(projected.text.contains("(repeated 2 times)"));
+            assert_eq!(projected.diagnostics.len(), 3);
+            assert!(
+                projected.text.find("authored cause").unwrap()
+                    < projected.text.find("warning λ").unwrap()
+            );
+            if ranges.is_some() {
+                assert!(projected
+                    .text
+                    .starts_with("GHC reported 1 error(s), 2 warning(s) only"));
+            }
+        }
     }
 
     /// The structured list mirrors the blocks actually rendered: a dropped
