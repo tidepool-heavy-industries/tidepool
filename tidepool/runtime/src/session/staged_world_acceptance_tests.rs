@@ -395,7 +395,7 @@ fn accumulated_notebook_history_reports_source_traversal_work() {
     };
     let subscriber = tracing_subscriber::fmt()
         .with_test_writer()
-        .with_env_filter("exomonad_harness::timing=debug")
+        .with_env_filter("exomonad_harness::timing=info")
         .finish();
     let _tracing = tracing::subscriber::set_default(subscriber);
     let mut session = SemanticSession::durable();
