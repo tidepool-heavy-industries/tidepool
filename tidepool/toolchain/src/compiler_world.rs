@@ -10461,6 +10461,38 @@ mod answer_tests {
         assert_eq!(detached.test_ownership_shape(), (1, 1));
         drop(detached);
 
+        {
+            let inventory = ArtifactInventory::default();
+            let mut competing_entries = entries.clone();
+            competing_entries.push(second.type_product().leaf_entry().clone());
+            let competing = inventory
+                .admit_shared(&inventory.empty_view(), competing_entries)
+                .unwrap();
+            let competing_binding = competing
+                .capture_graph_selection()
+                .namespace
+                .into_iter()
+                .find(|candidate| candidate.artifact == binding.artifact)
+                .unwrap();
+            assert_eq!(competing_binding.artifact, binding.artifact);
+            assert_ne!(competing_binding, binding);
+            let operation =
+                tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+            let result = world.retain_live_type_candidates(
+                &CompilerSourceSupport::empty(),
+                &competing,
+                &entries,
+                &operation,
+            );
+            assert!(
+                matches!(result, Err(CompileError::ArtifactInventory(ref error))
+                if matches!(&error.failure,
+                    crate::artifact_inventory::ArtifactInventoryFailure::BindingAmbiguity { artifact }
+                    if *artifact == binding.artifact)),
+                "live candidate custody must refuse a competing exact selected issuer"
+            );
+        }
+
         let selected = first
             .type_interfaces()
             .compiler_source_support()
