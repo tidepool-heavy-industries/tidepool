@@ -73,13 +73,33 @@ retained graph size before proposing a different budget.
 
 ## Remaining acceptance and integration
 
-Build one matched production runtime. In a fresh workspace, run the prepared
-   request/await history through actual child execution and parent continuation,
-   with admitted effects, output and cleanup checked. Then start natural DeepSeek
-   exploration under the diagnostic profile. Component passes alone do not
-   qualify this final workflow. Record native phase timings and process/cgroup
-   peaks; linear graph storage does not by itself establish live speedup or
-   explain the previous 83 GB peak.
+Resolve the boundaries exposed by the joined request/await control before another
+exploration run:
+
+- Historical typed observers must carry their defining compiler's complete site
+  metadata. A selected executable site alone is insufficient: the actual parked
+  `result_type_witness` consumer must authenticate a previously published helper
+  as well as a direct call. Preserve the original canonical type and interface
+  evidence through publication and recovery; do not manufacture it from rendered
+  names or authorize all available sites. Include progress and activation input
+  consumers in the bounded transport audit.
+- Successive items in one World stage must carry completed native acquisition
+  custody into later linking while retaining the stage's frozen TYPE, lexical
+  and source selections. First reproduce the same-stage overlapping HOME/PACKAGE
+  history. Preserve strict occurrence and ordered-child checks; a different
+  package occurrence must not be silently accepted because its code matches.
+- Diagnostic normal shutdown must allow the canonical host-stop then compiler-
+  retirement protocol to finish. Test it alongside genuine failure propagation;
+  keep unresolved compiler close evidence intact after a timeout. The Sol
+  systemd lane owns this independently of engine work.
+
+Build one matched production runtime after these repairs. In a fresh workspace,
+run the prepared request/await history through actual child execution and parent
+continuation, with admitted effects, output and cleanup checked. Then start
+natural DeepSeek exploration under the diagnostic profile. Component passes alone
+do not qualify this final workflow. Record native phase timings and process/cgroup
+peaks; linear graph storage does not by itself establish live speedup or explain
+the previous 83 GB peak.
 
 Evidence root:
 `/srv/swarm/evidence/inanna/persona-blockers-20261031/workflow/exploration-repaired-20261101`.
