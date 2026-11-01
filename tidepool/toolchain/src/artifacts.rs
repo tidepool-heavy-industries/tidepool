@@ -1061,15 +1061,13 @@ fn prepare_world_cell_program_inner(
                         groups: segment.group_baseline(),
                     };
                     item_timing.advance("admit_native");
+                    let inherited_completion = segment.native_completion_support()?;
                     let admitted = admit_native_target_products(
                         &invocation_output::CapturedNativeOutput::from_world(&program),
                         &certified,
                         segment.package_products(),
                         item_selection,
-                        segment
-                            .product_admission()
-                            .compiler_inputs()
-                            .compiler_source_support(),
+                        &inherited_completion,
                         &segment_package_availability(&segment.originals, &packages),
                         Some(&segment.originals),
                         Some(entry),

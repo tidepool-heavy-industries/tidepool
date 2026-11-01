@@ -13720,6 +13720,15 @@ impl WorldProgramSegment {
             facts: self.inputs.program_facts(&self.continuation.program),
         }
     }
+    /// Item completion advances acquired native custody within a stage. Its
+    /// frozen compiler roles, TYPE inputs and source selection remain unchanged.
+    pub(crate) fn native_completion_support(
+        &self,
+    ) -> Result<crate::artifact_inventory::CompilerSourceSupport, CompileError> {
+        self.inputs.support.with_acquired_native_closures_from(
+            self.continuation.primary.inputs().compiler_source_support(),
+        )
+    }
     fn admit_program_support(
         &mut self,
         program: &crate::compiler_world::CheckedWorldCellProgram,
