@@ -105,7 +105,7 @@ impl HostCommandBackend {
             .ok_or(CommandError::CommandOutputPending)
     }
 
-    async fn fail_after_admission(&self, id: &str, outcome: CommandOutcome) -> CommandResult {
+    async fn retire_failed_start(&self, id: &str, outcome: CommandOutcome) -> CommandResult {
         let cleanup = resource_cleanup(self.resources.cancel(&self.actor, id).await);
         CommandResult { outcome, cleanup }
     }
@@ -131,14 +131,27 @@ impl HostCommandBackend {
             }
         };
         let mut cancelled = self.cancelled.subscribe();
-        self.resources
+        if let Err(error) = self
+            .resources
             .submit(&self.actor, id, spec.memory as u64)
             .await
-            .map_err(detail)?;
+        {
+            return Ok(self
+                .retire_failed_start(
+                    id,
+                    CommandOutcome::CommandFailed(format!(
+                        "command resource submission failed: {error}"
+                    )),
+                )
+                .await);
+        }
         let resource = tokio::select! {
             biased;
-            _ = wait_until_set(&mut cancelled) => self.resources.cancel(&self.actor, id).await.map_err(detail)?,
-            result = self.resources.wait(&self.actor, id) => result.map_err(detail)?,
+            _ = wait_until_set(&mut cancelled) => return Ok(self.retire_failed_start(id, CommandOutcome::CommandCancelled).await),
+            result = self.resources.wait(&self.actor, id) => match result {
+                Ok(resource) => resource,
+                Err(error) => return Ok(self.retire_failed_start(id, CommandOutcome::CommandFailed(format!("command resource admission failed: {error}"))).await),
+            },
         };
         if matches!(
             resource,
@@ -149,8 +162,19 @@ impl HostCommandBackend {
                 cleanup: CommandCleanup::CommandClean,
             });
         }
+        if matches!(resource, Resource::ResourceExhausted) {
+            return Ok(CommandResult {
+                outcome: CommandOutcome::CommandOutOfMemory(memory_mib(spec.memory)),
+                cleanup: resource_cleanup(Ok(resource)),
+            });
+        }
         let Resource::Admitted { cgroup } = &resource else {
-            return Err(format!("command admission: {resource:?}"));
+            return Ok(self
+                .retire_failed_start(
+                    id,
+                    CommandOutcome::CommandFailed(format!("command admission: {resource:?}")),
+                )
+                .await);
         };
         phase.send_replace(CommandStatus::CommandStarting);
         // An explicitly requested directory wins; otherwise the command runs
@@ -168,7 +192,7 @@ impl HostCommandBackend {
             Ok(boundary) => boundary,
             Err(error) => {
                 return Ok(self
-                    .fail_after_admission(
+                    .retire_failed_start(
                         id,
                         CommandOutcome::CommandFailed(format!(
                             "this actor cannot run a command in {}: {error}; it may run in {}{}",
@@ -198,7 +222,7 @@ impl HostCommandBackend {
             Ok(command) => Arc::new(command),
             Err(error) => {
                 return Ok(self
-                    .fail_after_admission(
+                    .retire_failed_start(
                         id,
                         CommandOutcome::CommandFailed(format!("command spawn failed: {error}")),
                     )
@@ -208,7 +232,7 @@ impl HostCommandBackend {
         *self.running.lock() = Some(Arc::clone(&command));
         if let Err(error) = self.resources.started(&self.actor, id).await {
             return Ok(self
-                .fail_after_admission(
+                .retire_failed_start(
                     id,
                     CommandOutcome::CommandUnconfirmed(format!(
                         "command registration failed: {error}"
@@ -440,13 +464,16 @@ mod readiness_tests {
                 writable: Vec::new(),
                 custody: false,
             },
-            std::env::current_exe().unwrap(),
+            super::super::resolve_scope_bubblewrap(&crate::exomonad::pane_environment()).unwrap(),
         )
     }
 
     fn test_spec(directory: Option<&str>) -> CommandSpec {
         CommandSpec {
-            argv: vec!["must-not-start-for-missing-directory".into()],
+            argv: vec![
+                std::env::var("TIDEPOOL_TEST_SLEEP").expect("declared sleep"),
+                "30".into(),
+            ],
             directory: directory.map(str::to_owned),
             environment: Vec::new(),
             memory: 32 * 1024 * 1024,
@@ -512,6 +539,47 @@ mod readiness_tests {
 
     #[tokio::test]
     async fn lost_registration_ack_after_real_spawn_stays_unconfirmed_with_actual_cleanup() {
+        lost_acknowledgement("started", false).await;
+    }
+
+    #[tokio::test]
+    async fn lost_submit_ack_is_failed_without_spawning_and_with_actual_cleanup() {
+        lost_acknowledgement("submit", false).await;
+    }
+
+    #[tokio::test]
+    async fn lost_admission_ack_is_failed_without_spawning_and_with_actual_cleanup() {
+        lost_acknowledgement("wait", false).await;
+    }
+
+    #[tokio::test]
+    async fn known_start_failure_does_not_confirm_a_lost_cleanup_ack() {
+        lost_acknowledgement("submit", true).await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_spawn_stays_cancelled_with_actual_cleanup() {
+        use exomonad_node::command_resources::CommandRunIdentity;
+        let directory = tempfile::tempdir().unwrap();
+        let owner = resource_owner();
+        let resources = CommandResourceClient::local(
+            owner.clone(),
+            CommandRunIdentity::new("cancel-before-spawn".into(), 1).unwrap(),
+        )
+        .unwrap();
+        let backend = test_backend(resources, directory.path());
+        backend.cancelled.send_replace(true);
+        let (phase, _) = watch::channel(CommandStatus::CommandQueued);
+        let result = backend
+            .execute("cancel-before-spawn", test_spec(None), phase)
+            .await;
+        assert_eq!(result.outcome, CommandOutcome::CommandCancelled);
+        assert_eq!(result.cleanup, CommandCleanup::CommandClean);
+        assert!(backend.running.lock().is_none());
+        assert_eq!(owner.observation().retained_allocations, 0);
+    }
+
+    async fn lost_acknowledgement(operation: &'static str, lose_cleanup: bool) {
         use exomonad_node::command_resources::{service, CommandRunIdentity};
         use tokio::{
             io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -524,8 +592,10 @@ mod readiness_tests {
         let service_task = tokio::spawn(service::serve(listener, owner.clone()));
         let proxy_path = directory.path().join("proxy.sock");
         let listener = UnixListener::bind(&proxy_path).unwrap();
-        let registrations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = registrations.clone();
+        let affected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = affected.clone();
+        let cancellation = Arc::new(parking_lot::Mutex::new(None));
+        let observed_cancellation = cancellation.clone();
         let proxy = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -541,10 +611,29 @@ mod readiness_tests {
                     .unwrap();
                 let mut response = String::new();
                 upstream.read_line(&mut response).await.unwrap();
-                if parsed["request"]["operation"] == "started" {
+                let actual: serde_json::Value = serde_json::from_str(&response).unwrap();
+                if parsed["request"]["operation"] == operation {
+                    if operation == "started" {
+                        assert_eq!(actual["result"], "acknowledged", "{actual}");
+                    } else {
+                        assert_eq!(actual["result"], "status", "{actual}");
+                        assert!(
+                            matches!(
+                                actual["value"]["state"].as_str(),
+                                Some("queued" | "admitted")
+                            ),
+                            "{actual}"
+                        );
+                    }
                     seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    // The real owner accepted registration; only its reply is lost.
-                    response = "invalid registration acknowledgement\n".into();
+                    // The real owner performed the operation; only its reply is lost.
+                    response = "invalid resource acknowledgement\n".into();
+                }
+                if parsed["request"]["operation"] == "cancel" {
+                    *observed_cancellation.lock() = Some(actual);
+                    if lose_cleanup {
+                        response = "invalid cleanup acknowledgement\n".into();
+                    }
                 }
                 downstream
                     .get_mut()
@@ -565,18 +654,62 @@ mod readiness_tests {
         let result = backend
             .execute("registration-loss", test_spec(None), phase)
             .await;
-        assert_eq!(registrations.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let command = backend
-            .running
-            .lock()
-            .clone()
-            .expect("the OS process actually started before registration");
-        command.wait().await.unwrap();
-        assert!(
-            matches!(&result.outcome, CommandOutcome::CommandUnconfirmed(detail) if detail.contains("command registration failed")),
+        assert_eq!(
+            affected.load(std::sync::atomic::Ordering::SeqCst),
+            1,
             "{result:?}"
         );
-        assert_eq!(result.cleanup, CommandCleanup::CommandClean);
+        let command = backend.running.lock().clone();
+        if operation == "started" {
+            command
+                .expect("the OS process actually started before registration")
+                .wait()
+                .await
+                .unwrap();
+            assert!(
+                matches!(&result.outcome, CommandOutcome::CommandUnconfirmed(detail) if detail.contains("command registration failed")),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                command.is_none(),
+                "pre-start acknowledgement loss must not spawn a process"
+            );
+            assert!(
+                matches!(&result.outcome, CommandOutcome::CommandFailed(detail) if detail.contains(if operation == "submit" { "submission failed" } else { "admission failed" })),
+                "{result:?}"
+            );
+        }
+        let cancellation = cancellation
+            .lock()
+            .clone()
+            .expect("cleanup contacted the actual resource owner");
+        assert_eq!(cancellation["result"], "status", "{cancellation}");
+        if lose_cleanup {
+            assert!(
+                matches!(&result.cleanup, CommandCleanup::CommandCleanupUnknown(detail) if !detail.is_empty()),
+                "{result:?}"
+            );
+        } else {
+            match cancellation["value"]["state"].as_str().unwrap() {
+                "cancelled" | "cancelled_before_start" | "completed" | "resource_exhausted" => {
+                    assert_eq!(result.cleanup, CommandCleanup::CommandClean)
+                }
+                "running" | "admitted" | "queued" => {
+                    assert_eq!(result.cleanup, CommandCleanup::CommandRetained)
+                }
+                state => panic!("unexpected actual cancellation state {state}: {cancellation}"),
+            }
+        }
+        // A later physical observation may confirm cleanup without rewriting
+        // the outcome or the earlier cleanup fact returned above.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while backend.cleanup("registration-loss").await != CommandCleanup::CommandClean {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the exact cancelled allocation drains");
         assert_eq!(owner.observation().retained_allocations, 0);
         assert!(matches!(
             backend.output("registration-loss", 16).await,
