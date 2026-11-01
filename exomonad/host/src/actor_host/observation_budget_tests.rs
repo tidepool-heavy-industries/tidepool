@@ -377,27 +377,34 @@ async fn a_focused_bash_calls_jev_request_exceeding_the_budget_still_commits() {
 
 #[tokio::test]
 async fn named_tool_semantics_survive_throwing_and_oversized_presenters_without_reexecution() {
-    let campaign = TestCampaign::start_with_config(
-        |admission| admission,
-        |config| {
-            let authored = config.workspace.join(".exomonad");
-            std::fs::create_dir_all(&authored).unwrap();
-            std::fs::write(
-                authored.join("AgentSpec.hs"),
-                include_str!("result_retention_agent_spec.hs"),
-            )
-            .unwrap();
-            crate::exomonad::write_fixture_project_config(&authored, "test-model", |project| {
-                project.haskell.source_roots = vec![".".into()];
-                project.haskell.modules = vec!["AgentSpec".into()];
-                project.haskell.spec = Some("AgentSpec.agentSpec".into());
-            });
-        },
-    )
-    .await;
-    campaign.run_scenario(|campaign| Box::pin(async move {
-        for name in ["throwing", "oversized", "wide", "pruned", "budgeted", "late"] {
-            let policy = campaign.root_installation.policy.clone();
+    use super::hosted_test_context::HostedTestRuntime;
+    use super::test_campaign::{hosted_script_provider, hosted_test_settings};
+    let files = tempfile::tempdir().unwrap();
+    let settings = hosted_test_settings(&files, 1);
+    let (provider, _requests) = hosted_script_provider();
+    let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
+        super::test_campaign::configure_command_path(config);
+        std::fs::write(config.workspace.join("command-executions"), "").unwrap();
+        let authored = config.workspace.join(".exomonad");
+        std::fs::create_dir_all(&authored).unwrap();
+        std::fs::write(
+            authored.join("AgentSpec.hs"),
+            include_str!("result_retention_agent_spec.hs"),
+        )
+        .unwrap();
+        crate::exomonad::write_fixture_project_config(&authored, "test-model", |project| {
+            project.haskell.source_roots = vec![".".into()];
+            project.haskell.modules = vec!["AgentSpec".into()];
+            project.haskell.spec = Some("AgentSpec.agentSpec".into());
+        });
+    })
+    .await
+    .unwrap();
+    host.run_scenario(|host| Box::pin(async move {
+        let installed = host.context.observer.installation(host.context.actor.identity()).await;
+        let executions = || std::fs::read(host.context.config.workspace.join("command-executions")).unwrap().len();
+        for (ordinal, name) in ["throwing", "oversized", "wide", "pruned", "budgeted", "late"].into_iter().enumerate() {
+            let policy = installed.policy.clone();
             let call_id = uuid::Uuid::new_v4().to_string();
             let (context, completion) = super::test_campaign::original_tool_call(exomonad_tool::OriginalOperation {
                 origin: exomonad_tool::ConversationOrigin::External { thread_id:"retention-test".into() },
@@ -407,19 +414,16 @@ async fn named_tool_semantics_survive_throwing_and_oversized_presenters_without_
                 context:Some(context), name:name.into(), arguments:exomonad_tool::ToolArguments::Structured(serde_json::json!({"input":"input"})),
             };
             let retry = invocation.clone();
-            let mut running = tokio::spawn(async move {
+            let expected = if name == "wide" { "λ".to_owned() } else { "canonical semantic result λ".repeat(8000) };
+            let expected_semantic = if name == "wide" { serde_json::json!(vec![expected.clone(); 10001]) } else { serde_json::json!(expected) };
+            std::fs::write(host.context.config.workspace.join("sources.txt"), &expected).unwrap();
+            let running = tokio::spawn(async move {
                 let response = policy.dispatch_json_boxed(invocation).await.unwrap();
                 policy.complete_boxed(completion).await.unwrap();
                 response
             });
-            let expected = if name == "wide" { "λ".to_owned() } else { "canonical semantic result λ".repeat(8000) };
-            let expected_semantic = if name == "wide" { serde_json::json!(vec![expected.clone(); 10001]) } else { serde_json::json!(expected) };
-            let backend = TestCommands::completed(&expected);
-            tokio::select! {
-                request = backend_request(campaign) => request.supply(Ok(backend.clone())),
-                result = &mut running => panic!("handler ended before its effect: {result:?}"),
-            }
-            let response = running.await.unwrap();
+            let response = host.while_host_running(running).await.unwrap().unwrap();
+            assert_eq!(executions(), ordinal + 1, "the handler executes one real command");
             assert_eq!(response["status"], "committed", "{response}");
             assert_eq!(response["items"][0]["value"], expected_semantic);
             assert_eq!(response["items"][0]["presentation"]["status"], if matches!(name, "wide" | "pruned" | "budgeted" | "late") { "published" } else { "failed" });
@@ -450,37 +454,35 @@ async fn named_tool_semantics_survive_throwing_and_oversized_presenters_without_
                 if name == "wide" { assert_eq!(authored, "explicit handler output\nwide result retained"); }
             }
             assert!(!presentation.contains("stdout"), "automatic command observations must not prefix the authored presentation");
-            let repeated = campaign.root_installation.policy.dispatch_json_boxed(retry).await.unwrap();
+            let repeated = host.while_host_running(installed.policy.dispatch_json_boxed(retry)).await.unwrap().unwrap();
             assert_eq!(repeated, response, "an exact transport retry observes the same retained outcome");
-            assert_eq!(backend.executions(), 1);
+            assert_eq!(executions(), ordinal + 1);
             let invalid_id = uuid::Uuid::new_v4().to_string();
             let (invalid_context, invalid_completion) = super::test_campaign::original_tool_call(exomonad_tool::OriginalOperation {
                 origin: exomonad_tool::ConversationOrigin::External { thread_id:"retention-invalid".into() },
                 request_id:invalid_id.clone(), call_id:invalid_id,
             });
-            let policy = campaign.root_installation.policy.clone();
+            let policy = installed.policy.clone();
             let invalid = exomonad_tool::ToolInvocation { context:Some(invalid_context), name:name.into(), arguments:exomonad_tool::ToolArguments::Structured(serde_json::json!(42)) };
-            let mut rejected = tokio::spawn(async move {
+            let rejected = tokio::spawn(async move {
                 let result = policy.dispatch_json_boxed(invalid).await;
                 policy.complete_boxed(invalid_completion).await.unwrap();
                 result
             });
-            let refusal = tokio::select! {
-                result = &mut rejected => result.unwrap(),
-                _ = backend_request(campaign) => panic!("invalid typed input admitted its handler effect"),
-            };
+            let refusal = host.while_host_running(rejected).await.unwrap().unwrap();
             assert!(matches!(&refusal, Err(exomonad_actor::ResidentToolError::Declaration(
                 exomonad_tool::ToolDeclarationError::InvalidArguments { name: refused_name }
             )) if refused_name == name), "the endpoint schema owner must refuse invalid root input: {refusal:?}");
-            assert_eq!(backend.executions(),1);
+            assert_eq!(executions(), ordinal + 1, "invalid typed input must not execute its handler command");
         }
-        let policy = campaign.root_installation.policy.clone();
+        let policy = installed.policy.clone();
         let id = uuid::Uuid::new_v4().to_string();
         let (context, completion) = super::test_campaign::original_tool_call(exomonad_tool::OriginalOperation {
             origin: exomonad_tool::ConversationOrigin::External { thread_id:"retention-before-publication".into() },
             request_id:id.clone(), call_id:id,
         });
-        let mut running = tokio::spawn(async move {
+        std::fs::write(host.context.config.workspace.join("sources.txt"), "fallback stdout witness").unwrap();
+        let running = tokio::spawn(async move {
             let response = policy.dispatch_json_boxed(exomonad_tool::ToolInvocation {
                 context:Some(context), name:"failed".into(),
                 arguments:exomonad_tool::ToolArguments::Structured(serde_json::json!({"input":"input"})),
@@ -488,12 +490,7 @@ async fn named_tool_semantics_survive_throwing_and_oversized_presenters_without_
             policy.complete_boxed(completion).await.unwrap();
             response
         });
-        let backend = TestCommands::completed("fallback stdout witness");
-        tokio::select! {
-            request = backend_request(campaign) => request.supply(Ok(backend.clone())),
-            result = &mut running => panic!("handler ended before its command: {result:?}"),
-        }
-        let failure = running.await.unwrap().expect_err("handler failure precedes semantic publication");
+        let failure = host.while_host_running(running).await.unwrap().unwrap().expect_err("handler failure precedes semantic publication");
         let exomonad_actor::ResidentToolError::Invocation(exomonad_actor::KernelInvocationFailure::Workbench(failure)) = failure else {
             panic!("expected retained workbench failure: {failure:?}");
         };
@@ -503,6 +500,6 @@ async fn named_tool_semantics_survive_throwing_and_oversized_presenters_without_
         assert!(failure.receipts.iter().any(|receipt| receipt.output.contains("explicit handler output")
             && receipt.output.contains("fallback stdout witness")),
             "before semantic publication, failure must retain both explicit output and automatic command evidence: {failure:?}");
-        assert_eq!(backend.executions(), 1);
+        assert_eq!(executions(), 7);
     })).await;
 }

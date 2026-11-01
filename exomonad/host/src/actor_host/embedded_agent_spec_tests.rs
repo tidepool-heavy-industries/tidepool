@@ -953,107 +953,129 @@ async fn probe(policy: &dyn exomonad_actor::ResidentToolEndpoint) -> String {
 #[tokio::test]
 async fn issued_tool_snapshot_keeps_old_handler_after_spec_reload() {
     let before_install = tidepool_extract_cmd::extract_spawn_count();
-    let campaign = TestCampaign::start_with_config(
-        |admission| admission,
-        |config| {
-            write_spec(&config.workspace, "old-handler", "old slot");
-            crate::exomonad::write_fixture_project_config(
-                &config.workspace.join(".exomonad"),
-                "test-model",
-                |project| {
-                    project.haskell.source_roots = vec![".".into()];
-                    project.haskell.modules = vec!["Project.Tools".into(), "AgentSpec".into()];
-                    project.haskell.spec = Some("AgentSpec.agentSpec".into());
-                },
+    let files = tempfile::tempdir().unwrap();
+    let settings = hosted_test_settings(&files, 1);
+    let (provider, _requests) = hosted_script_provider();
+    let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
+        write_spec(&config.workspace, "old-handler", "old slot");
+        crate::exomonad::write_fixture_project_config(
+            &config.workspace.join(".exomonad"),
+            "test-model",
+            |project| {
+                project.haskell.source_roots = vec![".".into()];
+                project.haskell.modules = vec!["Project.Tools".into(), "AgentSpec".into()];
+                project.haskell.spec = Some("AgentSpec.agentSpec".into());
+            },
+        );
+    })
+    .await
+    .unwrap();
+    host.run_scenario(|host| {
+        Box::pin(async move {
+            let after_install = tidepool_extract_cmd::extract_spawn_count();
+            assert!(
+                after_install > before_install,
+                "the accepted AgentSpec installation must submit compiler work"
             );
-        },
-    )
-    .await;
-    campaign
-        .run_scenario(|campaign| {
-            Box::pin(async move {
-                let after_install = tidepool_extract_cmd::extract_spawn_count();
-                assert!(
-                    after_install > before_install,
-                    "the accepted AgentSpec installation must submit compiler work"
-                );
-                let workspace = campaign._repository.path().to_path_buf();
-                let policy = campaign.root_installation.policy.clone();
-                let old_request = policy
-                    .snapshot_for_request()
-                    .expect("initial installed spec");
+            let workspace = host.context.config.workspace.clone();
+            let installed = host
+                .context
+                .observer
+                .installation(host.context.actor.identity())
+                .await;
+            let policy = installed.policy.clone();
+            let old_request = policy
+                .snapshot_for_request()
+                .expect("initial installed spec");
 
-                let first_old_result = probe(old_request.as_ref()).await;
-                assert!(
-                    first_old_result.contains("old-handler"),
-                    "{first_old_result}"
-                );
-                assert!(first_old_result.contains("old slot"), "{first_old_result}");
-                assert_eq!(
-        tidepool_extract_cmd::extract_spawn_count(),
-        after_install,
-        "the first typed tool call must use the installed executable without compiler work"
-    );
-                let repeated_old_result = probe(old_request.as_ref()).await;
-                assert!(
-                    repeated_old_result.contains("old-handler"),
-                    "{repeated_old_result}"
-                );
-                assert!(
-                    repeated_old_result.contains("old slot"),
-                    "{repeated_old_result}"
-                );
-                assert_eq!(
-                    tidepool_extract_cmd::extract_spawn_count(),
-                    after_install,
-                    "repeated typed tool calls must keep using the installed executable"
-                );
+            let first_old_result = host
+                .while_host_running(probe(old_request.as_ref()))
+                .await
+                .unwrap();
+            assert!(
+                first_old_result.contains("old-handler"),
+                "{first_old_result}"
+            );
+            assert!(first_old_result.contains("old slot"), "{first_old_result}");
+            assert_eq!(
+                tidepool_extract_cmd::extract_spawn_count(),
+                after_install,
+                "the first typed tool call must use the installed executable without compiler work"
+            );
+            let repeated_old_result = host
+                .while_host_running(probe(old_request.as_ref()))
+                .await
+                .unwrap();
+            assert!(
+                repeated_old_result.contains("old-handler"),
+                "{repeated_old_result}"
+            );
+            assert!(
+                repeated_old_result.contains("old slot"),
+                "{repeated_old_result}"
+            );
+            assert_eq!(
+                tidepool_extract_cmd::extract_spawn_count(),
+                after_install,
+                "repeated typed tool calls must keep using the installed executable"
+            );
 
-                write_spec(&workspace, "new-handler", "new slot");
-                let before_reload = tidepool_extract_cmd::extract_spawn_count();
-                let receipt = super::test_campaign::dispatch_haskell_script_named(
+            write_spec(&workspace, "new-handler", "new slot");
+            let before_reload = tidepool_extract_cmd::extract_spawn_count();
+            let receipt = host
+                .while_host_running(super::test_campaign::dispatch_haskell_script_named(
                     old_request.as_ref(),
                     "haskell_sync",
                     "Right outcome <- reloadSource []\n\
                      if (case outcome of { ReloadPublished _ _ _ _ -> True; _ -> False }) \
                      then pure () else error \"same-surface source reload was refused\"",
-                )
-                .await;
-                assert_eq!(receipt["status"], "committed", "{receipt}");
-                let new_request = policy
-                    .snapshot_for_request()
-                    .expect("reloaded installed spec");
-                let after_reload = tidepool_extract_cmd::extract_spawn_count();
-                assert!(
-        after_reload > before_reload,
-        "same-surface reload must submit compiler work before publishing its dispatcher"
-    );
+                ))
+                .await
+                .unwrap();
+            assert_eq!(receipt["status"], "committed", "{receipt}");
+            let new_request = policy
+                .snapshot_for_request()
+                .expect("reloaded installed spec");
+            let after_reload = tidepool_extract_cmd::extract_spawn_count();
+            assert!(
+                after_reload > before_reload,
+                "same-surface reload must submit compiler work before publishing its dispatcher"
+            );
 
-                let old_result = probe(old_request.as_ref()).await;
-                assert!(old_result.contains("old-handler"), "{old_result}");
-                assert!(old_result.contains("old slot"), "{old_result}");
-                assert!(!old_result.contains("new-handler"), "{old_result}");
-                assert!(!old_result.contains("new slot"), "{old_result}");
-                let new_result = probe(new_request.as_ref()).await;
-                assert!(new_result.contains("new-handler"), "{new_result}");
-                assert!(new_result.contains("new slot"), "{new_result}");
-                assert!(!new_result.contains("old-handler"), "{new_result}");
-                assert!(!new_result.contains("old slot"), "{new_result}");
-                let repeated_new_result = probe(new_request.as_ref()).await;
-                assert!(
-                    repeated_new_result.contains("new-handler"),
-                    "{repeated_new_result}"
-                );
-                assert!(
-                    repeated_new_result.contains("new slot"),
-                    "{repeated_new_result}"
-                );
-                assert_eq!(
+            let old_result = host
+                .while_host_running(probe(old_request.as_ref()))
+                .await
+                .unwrap();
+            assert!(old_result.contains("old-handler"), "{old_result}");
+            assert!(old_result.contains("old slot"), "{old_result}");
+            assert!(!old_result.contains("new-handler"), "{old_result}");
+            assert!(!old_result.contains("new slot"), "{old_result}");
+            let new_result = host
+                .while_host_running(probe(new_request.as_ref()))
+                .await
+                .unwrap();
+            assert!(new_result.contains("new-handler"), "{new_result}");
+            assert!(new_result.contains("new slot"), "{new_result}");
+            assert!(!new_result.contains("old-handler"), "{new_result}");
+            assert!(!new_result.contains("old slot"), "{new_result}");
+            let repeated_new_result = host
+                .while_host_running(probe(new_request.as_ref()))
+                .await
+                .unwrap();
+            assert!(
+                repeated_new_result.contains("new-handler"),
+                "{repeated_new_result}"
+            );
+            assert!(
+                repeated_new_result.contains("new slot"),
+                "{repeated_new_result}"
+            );
+            assert_eq!(
         tidepool_extract_cmd::extract_spawn_count(),
         after_reload,
         "first and repeated calls through both retained generations must issue no compiler requests"
     );
-            })
         })
-        .await;
+    })
+    .await;
 }
