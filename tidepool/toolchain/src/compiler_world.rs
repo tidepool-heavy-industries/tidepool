@@ -1942,6 +1942,7 @@ impl CompilerWorld {
                         support,
                         &entry.descriptor.owner,
                         *binding,
+                        artifact.type_product(),
                     )?;
                     charge(operation.reserve::<crate::artifact_inventory::ArtifactId>(1))?;
                     accepted.push(*id);
@@ -4509,32 +4510,42 @@ fn assert_live_type_candidate_history(
     let empty_primary = crate::artifact_inventory::CompilerSourceSupport::empty();
     let primary = &empty_primary;
     let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
-    let entries = entries
-        .iter()
-        .map(|entry| {
-            let ArtifactPayload::Canonical(interface) = &entry.payload else {
-                unreachable!()
-            };
-            let reacquired = Arc::new(crate::artifact_inventory::ArtifactEntry::canonical(
-                crate::certified_products::recover_module_interface(
-                    interface.producer_sha256(),
-                    interface.certificate_bytes().to_vec(),
-                    interface.interface_bytes().to_vec(),
-                    interface.package_imports_bytes().to_vec(),
-                    interface.core_bytes().map(<[u8]>::to_vec),
-                    interface.package_interfaces(),
-                    &mut validation,
-                )
-                .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?,
-            ));
-            assert_eq!(entry, &reacquired);
-            assert!(
-                !entry.same_issued_facts(&reacquired),
-                "fresh facts must not borrow the old allocation"
-            );
-            Ok(reacquired)
-        })
-        .collect::<Result<Vec<_>, CompileError>>()?;
+    let entries =
+        entries
+            .iter()
+            .map(|entry| {
+                let ArtifactPayload::Canonical(interface) = &entry.payload else {
+                    unreachable!()
+                };
+                let reacquired = Arc::new(crate::artifact_inventory::ArtifactEntry::canonical(
+                    crate::certified_products::recover_module_interface(
+                        interface.producer_sha256(),
+                        interface.certificate_bytes().to_vec(),
+                        interface.interface_bytes().to_vec(),
+                        interface.package_imports_bytes().to_vec(),
+                        interface.core_bytes().map(<[u8]>::to_vec),
+                        interface.package_interfaces(),
+                        &mut validation,
+                    )
+                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?,
+                ));
+                assert_eq!(entry, &reacquired);
+                assert!(
+                    !entry.same_issued_facts(&reacquired),
+                    "fresh facts must not borrow the old allocation"
+                );
+                for value in world.restoration.inputs.bindings.rows.values() {
+                    for (binding, dependency) in value.type_product().dependencies() {
+                        if dependency.entry().descriptor.id == entry.descriptor.id {
+                            assert!(value.type_product()
+                            .retain_dependency_custody(*binding, &reacquired).is_err(),
+                            "equal reacquired facts cannot replace the selected physical issuer");
+                        }
+                    }
+                }
+                Ok(reacquired)
+            })
+            .collect::<Result<Vec<_>, CompileError>>()?;
     let baseline = ArtifactInventory::default().empty_view();
     let operation = tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
     let namespace = |view: &crate::artifact_inventory::ArtifactView| {
@@ -10340,6 +10351,250 @@ mod answer_tests {
         let fields = answer_array(&packet, 4).unwrap();
         assert_eq!(answer_text(&fields[0]).unwrap(), "TPCWVALUETYPEFIXTURE1");
         assert_eq!(answer_array(&fields[2], 7).unwrap().len(), 7);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires declared compiler; genuine World candidate and value issuers"]
+    fn live_type_candidates_share_dependency_custody_across_value_captures() {
+        use crate::artifact_inventory::{ArtifactInventory, CompilerSourceSupport};
+        use crate::declaration_context::{CheckedValueRowSource, RetainedArtifactMaterialization};
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        let (first, second) =
+            crate::artifacts::test_support::prepare_checked_value_dependency_pair_fixture(601, 602);
+        let symbol = tidepool_repr::execution_schema::SymbolIdentity {
+            unit: "main".into(),
+            module: first.owner().module_name(),
+            namespace: "value".into(),
+            occurrence: "supplied".into(),
+            record_parent: None,
+        };
+        let inputs = crate::artifacts::ModuleCandidateOffer::compiler_world_inputs(
+            None,
+            VisibleWorldBindings::from_published_bindings(
+                0,
+                [CompilerWorldBinding::from_checked_value(
+                    "supplied",
+                    &symbol,
+                    tidepool_repr::SessionVarId::from_extract(77),
+                    0,
+                    first.clone(),
+                )],
+            )
+            .unwrap(),
+            Arc::new(
+                CapturedCompilerSources::from_captured_roots(
+                    Vec::new(),
+                    Arc::from([]),
+                    Arc::new(()),
+                )
+                .unwrap(),
+            ),
+            CompilerWorldLexicalSurface::from_import_lines(Vec::new(), None).unwrap(),
+        )
+        .unwrap();
+        let world = CompilerWorld {
+            restoration: inputs.prepare_for(first.world_issuer().0, [0; 32]).unwrap(),
+            realization: Arc::new(Mutex::new(None)),
+            position: None,
+        };
+        let entries = first
+            .type_product()
+            .dependencies()
+            .values()
+            .map(|dependency| dependency.entry().clone())
+            .collect::<Vec<_>>();
+        assert!(!entries.is_empty());
+        assert_eq!(
+            first
+                .type_product()
+                .dependencies()
+                .keys()
+                .collect::<Vec<_>>(),
+            second
+                .type_product()
+                .dependencies()
+                .keys()
+                .collect::<Vec<_>>()
+        );
+        let expected = first
+            .type_product()
+            .dependencies()
+            .iter()
+            .map(|(binding, dependency)| {
+                let parts = dependency.parts().unwrap();
+                let file = parts[0].transport.compiler_file_lease();
+                assert!(parts
+                    .iter()
+                    .all(|part| Arc::ptr_eq(&file, &part.transport.compiler_file_lease())));
+                (*binding, file)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let origin_leaf = first.type_product().leaf_parts().unwrap()[0]
+            .transport
+            .compiler_file_lease();
+        let origin_leaf_weak = Arc::downgrade(&origin_leaf);
+        drop(origin_leaf);
+        assert!(
+            first
+                .type_product()
+                .retain_dependency_custody(
+                    first.type_product().leaf_binding(),
+                    first.type_product().leaf_entry(),
+                )
+                .is_err(),
+            "a value leaf cannot enter the dependency-only handoff"
+        );
+        let (&binding, dependency) = first.type_product().dependencies().iter().next().unwrap();
+        let mut absent = binding;
+        absent.selection = crate::artifact_inventory::ArtifactSelectionId([0; 32]);
+        assert_ne!(absent, binding);
+        assert!(first
+            .type_product()
+            .retain_dependency_custody(absent, dependency.entry())
+            .is_err());
+        let detached = first
+            .type_product()
+            .retain_dependency_custody(binding, dependency.entry())
+            .unwrap();
+        assert_eq!(detached.test_ownership_shape(), (1, 1));
+        drop(detached);
+
+        let selected = first
+            .type_interfaces()
+            .compiler_source_support()
+            .selected_interfaces()
+            .unwrap()
+            .type_interfaces_for_owners(
+                entries
+                    .iter()
+                    .map(|entry| entry.descriptor.owner.clone())
+                    .collect(),
+            )
+            .unwrap();
+        {
+            let cold = selected
+                .admit_value_interfaces(&[second.certified_interface().clone()])
+                .unwrap();
+            let (product, _) = RetainedArtifactMaterialization::capture_checked_value(
+                &cold,
+                CheckedValueRowSource::Fresh(second.certified_interface()),
+            )
+            .unwrap();
+            for (binding, row) in product.dependencies() {
+                assert!(
+                    !Arc::ptr_eq(
+                        &expected[binding],
+                        &row.parts().unwrap()[0].transport.compiler_file_lease()
+                    ),
+                    "the pre-promotion TYPE projection must not already carry the dependency file"
+                );
+            }
+        }
+        // Each receiving context is new. Only the actual live World handoff can
+        // supply the already issued dependency rows to this later value capture.
+        let mut captures = Vec::new();
+        for _ in 0..8 {
+            let inventory = ArtifactInventory::default();
+            let operation =
+                tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+            let retained = world
+                .retain_live_type_candidates(
+                    &CompilerSourceSupport::empty(),
+                    &inventory.empty_view(),
+                    &entries,
+                    &operation,
+                )
+                .unwrap();
+            let support = selected
+                .retain_custody(&retained)
+                .unwrap()
+                .admit_value_interfaces(&[second.certified_interface().clone()])
+                .unwrap();
+            let (product, _) = RetainedArtifactMaterialization::capture_checked_value(
+                &support,
+                CheckedValueRowSource::Fresh(second.certified_interface()),
+            )
+            .unwrap();
+            for (binding, dependency) in product.dependencies() {
+                for part in dependency.parts().unwrap() {
+                    let file = part.transport.compiler_file_lease();
+                    assert!(
+                        Arc::ptr_eq(&file, &expected[binding]),
+                        "live TYPE dependency was reissued instead of transferred"
+                    );
+                    assert_eq!(
+                        file.metadata().unwrap().ino(),
+                        expected[binding].metadata().unwrap().ino()
+                    );
+                }
+            }
+            captures.push(product);
+        }
+        let mut leaves = std::collections::BTreeSet::new();
+        let mut all_inodes = std::collections::BTreeSet::new();
+        for product in &captures {
+            let leaf = product.leaf_parts().unwrap()[0]
+                .transport
+                .compiler_file_lease();
+            assert!(
+                leaves.insert(leaf.metadata().unwrap().ino()),
+                "fresh value leaves remain distinct"
+            );
+            for part in product.leaf_parts().unwrap().into_iter().chain(
+                product
+                    .dependencies()
+                    .values()
+                    .flat_map(|row| row.parts().unwrap()),
+            ) {
+                all_inodes.insert(
+                    part.transport
+                        .compiler_file_lease()
+                        .metadata()
+                        .unwrap()
+                        .ino(),
+                );
+            }
+        }
+        assert_eq!(
+            all_inodes.len(),
+            captures.len() + expected.len(),
+            "retained descriptors grow by value leaves, not repeated dependency closures"
+        );
+        let dependency_files = expected.values().map(Arc::downgrade).collect::<Vec<_>>();
+        drop(expected);
+        drop(entries);
+        drop(selected);
+        drop(world);
+        drop(first);
+        drop(second);
+        assert!(
+            origin_leaf_weak.upgrade().is_none(),
+            "transferred rows must not retain the old value"
+        );
+        let last = captures.pop().unwrap();
+        drop(captures);
+        assert!(dependency_files.iter().all(|file| file.upgrade().is_some()));
+        for row in last.dependencies().values() {
+            for part in row.parts().unwrap() {
+                if part.bytes > 0 {
+                    let mut byte = [0];
+                    assert_eq!(
+                        part.transport
+                            .compiler_file_lease()
+                            .read_at(&mut byte, part.transport.offset())
+                            .unwrap(),
+                        1
+                    );
+                }
+            }
+        }
+        drop(last);
+        assert!(
+            dependency_files.iter().all(|file| file.upgrade().is_none()),
+            "the final consumer must release shared dependency descriptors"
+        );
     }
 
     #[test]
