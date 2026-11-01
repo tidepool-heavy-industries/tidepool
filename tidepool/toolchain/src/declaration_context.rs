@@ -10340,6 +10340,25 @@ pub(crate) struct WorldSourceCompilationBinding {
     product_context_sha256: [u8; 32],
 }
 
+/// Content identity only; this does not issue a World request or source authority.
+fn world_product_context_digest(
+    world: &[u8; 32],
+    plan: &[u8; 32],
+    admission: &[u8; 32],
+    stage: &crate::compiler_world::WorldCellStageIdentity,
+    producer: &[u8; 32],
+) -> [u8; 32] {
+    use sha2::Digest;
+    let mut context = sha2::Sha256::new();
+    context.update(b"Tidepool world source compilation context v2\0");
+    context.update(world);
+    context.update(plan);
+    context.update(admission);
+    context.update(stage.identity_bytes());
+    context.update(producer);
+    context.finalize().into()
+}
+
 impl WorldSourceCompilationBinding {
     fn primary_selects(&self, owner: &ExactModuleIdentity) -> bool {
         self.primary_context
@@ -10355,7 +10374,6 @@ impl WorldSourceCompilationBinding {
         program: &crate::compiler_world::CheckedWorldCellProgram,
         stage_index: usize,
     ) -> Result<Self, CompileError> {
-        use sha2::Digest;
         let stage = program
             .stages()
             .get(stage_index)
@@ -10367,19 +10385,19 @@ impl WorldSourceCompilationBinding {
             .charge(64)
             .map_err(|error| compiler_evidence_failure(error.into()))?;
         let plan_receipt_sha256 = program.plan_digest();
-        let mut context = sha2::Sha256::new();
-        context.update(b"Tidepool world source compilation context v2\0");
-        context.update(plan.world().logical_id());
-        context.update(plan_receipt_sha256);
-        context.update(program.reservation().admission_digest());
-        context.update(stage.identity().identity_bytes());
-        context.update(plan.producer_sha256());
+        let product_context_sha256 = world_product_context_digest(
+            plan.world().logical_id(),
+            &plan_receipt_sha256,
+            program.reservation().admission_digest(),
+            stage.identity(),
+            plan.producer_sha256(),
+        );
         Ok(Self {
             reservation: Arc::clone(program.reservation()),
             stage: Arc::clone(stage),
             primary_context: Arc::clone(program.primary_context()),
             plan_receipt_sha256,
-            product_context_sha256: context.finalize().into(),
+            product_context_sha256,
         })
     }
 }
@@ -19849,6 +19867,157 @@ pub(crate) fn recover_fixture_compiler_support(
 
 #[cfg(test)]
 mod tests {
+    fn world_product_identity_vectors() -> [(
+        crate::compiler_world::WorldCellStageIdentity,
+        String,
+        &'static str,
+        &'static str,
+    ); 3] {
+        use crate::compiler_world::WorldCellStageIdentity;
+        let owner = ExactModuleIdentity {
+            unit: "main".into(),
+            module: "Fixture.Declaration".into(),
+        };
+        [
+            (
+                WorldCellStageIdentity::Executable {
+                    typed_digest: "ab".repeat(32),
+                },
+                format!("8264657865637840{}", "6162".repeat(32)),
+                "3db9e69e7bd1d416676c91e3693141f83def0bb748bc9a5226dd947c306ba2f7",
+                "f10294ba3c36e7c36a75cb756bc9eddb84f8e963b8947eae671898a3ff0d5983",
+            ),
+            (
+                WorldCellStageIdentity::Declaration {
+                    ordinal: 7,
+                    owner: owner.clone(),
+                },
+                "846b6465636c61726174696f6e07646d61696e73466978747572652e4465636c61726174696f6e"
+                    .into(),
+                "71a5a90015f31d5fe71c71a8cafe7f4fe281a10b7bf72d7a332dcc1761909bec",
+                "55640ed75b3dcd8dd4ec77a75d3b835b8220f918d08edb52b4bbd6e763ff8749",
+            ),
+            (
+                WorldCellStageIdentity::Prologue { ordinal: 7, owner },
+                "846870726f6c6f67756507646d61696e73466978747572652e4465636c61726174696f6e".into(),
+                "bc53c651eae97b81feea6a9f5e34361ac6e8f4ff913537719bfdaac661546f74",
+                "130be92d6ad1c80101b066788630cfcbf135732391889f89ad2f7634843033d0",
+            ),
+        ]
+    }
+
+    #[test]
+    fn world_product_identity_matches_independent_cross_language_vectors() {
+        // Fixed vectors use manually encoded CBOR and independently framed SHA-256.
+        // The Haskell issuer consumes the same semantic inputs, not this encoder.
+        let producer = CanonicalProducerIdentity::from_producer_bytes(b"producer-vector").sha256();
+        assert_eq!(
+            hex(&producer),
+            "0d80326217350deb58c3d353a0e43792a6b8342be4f94a3a98067b8018de8fc9"
+        );
+        for (stage, expected_bytes, expected_context, expected_product) in
+            world_product_identity_vectors()
+        {
+            let encoded = stage.identity_bytes();
+            let encoded_hex: String = encoded.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(encoded_hex, expected_bytes);
+            let context =
+                world_product_context_digest(&[1; 32], &[2; 32], &[3; 32], &stage, &producer);
+            assert_eq!(hex(&context), expected_context);
+            let product = crate::module_candidates::exact_module_version_for_product(
+                b"producer-vector",
+                &context,
+                "main",
+                "Fixture.Product",
+                &[4; 32],
+                b"interface-vector",
+                b"native-vector",
+                b"packages-vector",
+            );
+            assert_eq!(hex(&product.0), expected_product);
+            let double_hashed_producer = crate::module_candidates::exact_module_version_for_product(
+                &producer,
+                &context,
+                "main",
+                "Fixture.Product",
+                &[4; 32],
+                b"interface-vector",
+                b"native-vector",
+                b"packages-vector",
+            );
+            assert_ne!(product, double_hashed_producer);
+        }
+    }
+
+    #[test]
+    fn world_product_context_binds_every_stage_coordinate() {
+        use crate::compiler_world::WorldCellStageIdentity;
+        let producer = CanonicalProducerIdentity::from_producer_bytes(b"producer-vector").sha256();
+        for (stage, _, _, _) in world_product_identity_vectors() {
+            let expected =
+                world_product_context_digest(&[1; 32], &[2; 32], &[3; 32], &stage, &producer);
+            for changed in [
+                world_product_context_digest(&[9; 32], &[2; 32], &[3; 32], &stage, &producer),
+                world_product_context_digest(&[1; 32], &[9; 32], &[3; 32], &stage, &producer),
+                world_product_context_digest(&[1; 32], &[2; 32], &[9; 32], &stage, &producer),
+                world_product_context_digest(&[1; 32], &[2; 32], &[3; 32], &stage, &[9; 32]),
+            ] {
+                assert_ne!(changed, expected);
+            }
+            let changed_stages = match &stage {
+                WorldCellStageIdentity::Executable { .. } => {
+                    vec![WorldCellStageIdentity::Executable {
+                        typed_digest: "ac".repeat(32),
+                    }]
+                }
+                WorldCellStageIdentity::Declaration { ordinal, owner }
+                | WorldCellStageIdentity::Prologue { ordinal, owner } => {
+                    let make = |ordinal, owner| match &stage {
+                        WorldCellStageIdentity::Declaration { .. } => {
+                            WorldCellStageIdentity::Declaration { ordinal, owner }
+                        }
+                        _ => WorldCellStageIdentity::Prologue { ordinal, owner },
+                    };
+                    vec![
+                        make(256, owner.clone()),
+                        make(
+                            *ordinal,
+                            ExactModuleIdentity {
+                                unit: "other".into(),
+                                module: owner.module.clone(),
+                            },
+                        ),
+                        make(
+                            *ordinal,
+                            ExactModuleIdentity {
+                                unit: owner.unit.clone(),
+                                module: "Other.Module".into(),
+                            },
+                        ),
+                        match &stage {
+                            WorldCellStageIdentity::Declaration { .. } => {
+                                WorldCellStageIdentity::Prologue {
+                                    ordinal: *ordinal,
+                                    owner: owner.clone(),
+                                }
+                            }
+                            _ => WorldCellStageIdentity::Declaration {
+                                ordinal: *ordinal,
+                                owner: owner.clone(),
+                            },
+                        },
+                    ]
+                }
+            };
+            for changed in changed_stages {
+                assert_ne!(
+                    world_product_context_digest(&[1; 32], &[2; 32], &[3; 32], &changed, &producer),
+                    expected
+                );
+            }
+        }
+    }
+
     fn assert_context_observation_wire(context: &ExactDeclarationContext) {
         use sha2::Digest;
         let retained = context.artifact_view().metadata_snapshot();
