@@ -588,6 +588,7 @@ impl Fixture {
             .await
             .unwrap();
             RunLaunchCoordinates {
+                run_resources: None,
                 version: RUN_LAUNCH_VERSION,
                 run_id,
                 workspace: project.to_path_buf(),
