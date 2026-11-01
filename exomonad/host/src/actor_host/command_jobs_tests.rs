@@ -57,7 +57,7 @@ async fn real_bash_start_refusal_and_permanent_read_use_the_compiled_command_sur
         let installed = host.context.observer.installation(host.context.actor.identity()).await;
         let policy = installed.policy.as_ref();
         let refused = host.while_host_running(super::tests::dispatch_structured_tool(
-            policy, "bash", serde_json::json!({"cmd":"printf must-not-run", "workdir":"nonexistent-command-directory"}),
+            policy, "bash", serde_json::json!({"cmd":"printf must-not-run", "workdir":"nonexistent-command-directory", "memory_mib":64}),
         )).await.unwrap();
         require_committed(&refused);
         let facts = &refused["items"][0]["value"];
@@ -84,7 +84,7 @@ async fn real_bash_start_refusal_and_permanent_read_use_the_compiled_command_sur
         assert!(!text.contains("read_output"), "{read}");
         assert!(read["items"][0]["operations"].as_array().unwrap().iter().any(|operation| operation["disposition"] == "rejected"), "{read}");
         let recovered = host.while_host_running(super::tests::dispatch_structured_tool(
-            policy, "bash", serde_json::json!({"cmd":"printf recovered"}),
+            policy, "bash", serde_json::json!({"cmd":"printf recovered", "memory_mib":64}),
         )).await.unwrap();
         require_committed(&recovered);
         assert_eq!(recovered["items"][0]["value"]["outcome"]["tag"], "OutcomeExited", "{recovered}");

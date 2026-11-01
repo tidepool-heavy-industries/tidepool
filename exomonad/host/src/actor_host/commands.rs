@@ -455,15 +455,22 @@ mod readiness_tests {
         resources: Arc<CommandResourceClient>,
         directory: &std::path::Path,
     ) -> HostCommandBackend {
+        let roots = super::super::ResidentCommandRoots {
+            directory: directory.to_owned(),
+            protected: vec![directory.to_owned()],
+            writable: Vec::new(),
+            custody: false,
+        };
+        exomonad_node::ProcessMountBoundary::new(
+            &roots.directory,
+            roots.protected.clone(),
+            roots.writable.clone(),
+        )
+        .expect("the existing fixture cwd has an actual read-only mount");
         HostCommandBackend::new(
             resources,
             exomonad_actor::ActorRef::first(exomonad_actor::ActorId(1)),
-            super::super::ResidentCommandRoots {
-                directory: directory.to_owned(),
-                protected: Vec::new(),
-                writable: Vec::new(),
-                custody: false,
-            },
+            roots,
             super::super::resolve_scope_bubblewrap(&crate::exomonad::pane_environment()).unwrap(),
         )
     }
