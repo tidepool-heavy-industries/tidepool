@@ -829,6 +829,9 @@ rust_filegroup(
         "src/actor_host/fixtures/coherent_recovery_observe_b.hs": "exomonad/host/src/actor_host/fixtures/coherent_recovery_observe_b.hs",
         "src/actor_host/fixtures/coherent_recovery_publish_b.hs": "exomonad/host/src/actor_host/fixtures/coherent_recovery_publish_b.hs",
         "src/actor_host/fixtures/coherent_reload_after_rejection.hs": "exomonad/host/src/actor_host/fixtures/coherent_reload_after_rejection.hs",
+        "src/actor_host/fixtures/coherent_reload_also_check_after_rejection.hs": "exomonad/host/src/actor_host/fixtures/coherent_reload_also_check_after_rejection.hs",
+        "src/actor_host/fixtures/coherent_reload_also_check_broken.hs": "exomonad/host/src/actor_host/fixtures/coherent_reload_also_check_broken.hs",
+        "src/actor_host/fixtures/coherent_reload_also_check_draft.hs": "exomonad/host/src/actor_host/fixtures/coherent_reload_also_check_draft.hs",
         "src/actor_host/fixtures/coherent_reload_bind_a.hs": "exomonad/host/src/actor_host/fixtures/coherent_reload_bind_a.hs",
         "src/actor_host/fixtures/coherent_reload_frozen_b.hs": "exomonad/host/src/actor_host/fixtures/coherent_reload_frozen_b.hs",
         "src/actor_host/fixtures/coherent_reload_late_a.hs": "exomonad/host/src/actor_host/fixtures/coherent_reload_late_a.hs",
@@ -836,6 +839,7 @@ rust_filegroup(
         "src/actor_host/fixtures/coherent_reload_prompt_b.md": "exomonad/host/src/actor_host/fixtures/coherent_reload_prompt_b.md",
         "src/actor_host/fixtures/coherent_reload_publish_b.hs": "exomonad/host/src/actor_host/fixtures/coherent_reload_publish_b.hs",
         "src/actor_host/fixtures/coherent_reload_reject.hs": "exomonad/host/src/actor_host/fixtures/coherent_reload_reject.hs",
+        "src/actor_host/fixtures/coherent_reload_sentinel.hs": "exomonad/host/src/actor_host/fixtures/coherent_reload_sentinel.hs",
         "src/actor_host/fixtures/coherent_reload_use_b.hs": "exomonad/host/src/actor_host/fixtures/coherent_reload_use_b.hs",
         "src/actor_host/fixtures/coherent_reload_work_a.hs": "exomonad/host/src/actor_host/fixtures/coherent_reload_work_a.hs",
         "src/actor_host/fixtures/coherent_reload_work_b.hs": "exomonad/host/src/actor_host/fixtures/coherent_reload_work_b.hs",
@@ -4337,6 +4341,9 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/coherent_recovery_observe_b.hs": "src/actor_host/fixtures/coherent_recovery_observe_b.hs",
         "exomonad/host/src/actor_host/fixtures/coherent_recovery_publish_b.hs": "src/actor_host/fixtures/coherent_recovery_publish_b.hs",
         "exomonad/host/src/actor_host/fixtures/coherent_reload_after_rejection.hs": "src/actor_host/fixtures/coherent_reload_after_rejection.hs",
+        "exomonad/host/src/actor_host/fixtures/coherent_reload_also_check_after_rejection.hs": "src/actor_host/fixtures/coherent_reload_also_check_after_rejection.hs",
+        "exomonad/host/src/actor_host/fixtures/coherent_reload_also_check_broken.hs": "src/actor_host/fixtures/coherent_reload_also_check_broken.hs",
+        "exomonad/host/src/actor_host/fixtures/coherent_reload_also_check_draft.hs": "src/actor_host/fixtures/coherent_reload_also_check_draft.hs",
         "exomonad/host/src/actor_host/fixtures/coherent_reload_bind_a.hs": "src/actor_host/fixtures/coherent_reload_bind_a.hs",
         "exomonad/host/src/actor_host/fixtures/coherent_reload_frozen_b.hs": "src/actor_host/fixtures/coherent_reload_frozen_b.hs",
         "exomonad/host/src/actor_host/fixtures/coherent_reload_late_a.hs": "src/actor_host/fixtures/coherent_reload_late_a.hs",
@@ -4344,6 +4351,7 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/coherent_reload_prompt_b.md": "src/actor_host/fixtures/coherent_reload_prompt_b.md",
         "exomonad/host/src/actor_host/fixtures/coherent_reload_publish_b.hs": "src/actor_host/fixtures/coherent_reload_publish_b.hs",
         "exomonad/host/src/actor_host/fixtures/coherent_reload_reject.hs": "src/actor_host/fixtures/coherent_reload_reject.hs",
+        "exomonad/host/src/actor_host/fixtures/coherent_reload_sentinel.hs": "src/actor_host/fixtures/coherent_reload_sentinel.hs",
         "exomonad/host/src/actor_host/fixtures/coherent_reload_use_b.hs": "src/actor_host/fixtures/coherent_reload_use_b.hs",
         "exomonad/host/src/actor_host/fixtures/coherent_reload_work_a.hs": "src/actor_host/fixtures/coherent_reload_work_a.hs",
         "exomonad/host/src/actor_host/fixtures/coherent_reload_work_b.hs": "src/actor_host/fixtures/coherent_reload_work_b.hs",
@@ -5119,6 +5127,27 @@ export_file(
 )
 
 export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f636f686572656e745f72656c6f61645f616c736f5f636865636b5f61667465725f72656a656374696f6e2e6873",
+    src = "src/actor_host/fixtures/coherent_reload_also_check_after_rejection.hs",
+    out = "coherent_reload_also_check_after_rejection.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f636f686572656e745f72656c6f61645f616c736f5f636865636b5f62726f6b656e2e6873",
+    src = "src/actor_host/fixtures/coherent_reload_also_check_broken.hs",
+    out = "coherent_reload_also_check_broken.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f636f686572656e745f72656c6f61645f616c736f5f636865636b5f64726166742e6873",
+    src = "src/actor_host/fixtures/coherent_reload_also_check_draft.hs",
+    out = "coherent_reload_also_check_draft.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f636f686572656e745f72656c6f61645f62696e645f612e6873",
     src = "src/actor_host/fixtures/coherent_reload_bind_a.hs",
     out = "coherent_reload_bind_a.hs",
@@ -5157,6 +5186,13 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f636f686572656e745f72656c6f61645f72656a6563742e6873",
     src = "src/actor_host/fixtures/coherent_reload_reject.hs",
     out = "coherent_reload_reject.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f636f686572656e745f72656c6f61645f73656e74696e656c2e6873",
+    src = "src/actor_host/fixtures/coherent_reload_sentinel.hs",
+    out = "coherent_reload_sentinel.hs",
     visibility = ["PUBLIC"],
 )
 

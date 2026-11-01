@@ -711,6 +711,27 @@ struct WorkbenchCompilation {
     injected: Vec<String>,
 }
 
+pub(crate) fn toolset_preparation_error(
+    failure: crate::agent_spec::preparation::PreparationFailure,
+) -> ResidentActorWorkbenchError {
+    use crate::agent_spec::preparation::PreparationFailure;
+    match failure {
+        PreparationFailure::AbsentSelection { recipe } => {
+            ResidentActorWorkbenchError::PreparedEntryAbsent { recipe }
+        }
+        PreparationFailure::Admission(error) => {
+            ResidentActorWorkbenchError::PreparationAdmission(error)
+        }
+        PreparationFailure::Compiler(failure) => ResidentActorWorkbenchError::PreparedCompilation {
+            facts: Box::new(failure.facts),
+            diagnostic: failure.diagnostic,
+        },
+        PreparationFailure::Source(detail) | PreparationFailure::Native(detail) => {
+            ResidentActorWorkbenchError::ActorProtocol(detail)
+        }
+    }
+}
+
 impl BoundActorWorkbenchSource {
     /// Prepare one exact granted and supported row from an owned immutable run
     /// source graph. Preparation does not install tools or borrow actor heaps.
@@ -799,21 +820,7 @@ impl BoundActorWorkbenchSource {
                 registry,
             )
             .await
-            .map_err(|failure| match failure {
-                crate::agent_spec::preparation::PreparationFailure::AbsentSelection { recipe } => {
-                    ResidentActorWorkbenchError::PreparedEntryAbsent { recipe }
-                }
-                crate::agent_spec::preparation::PreparationFailure::Admission(error) => {
-                    ResidentActorWorkbenchError::PreparationAdmission(error)
-                }
-                crate::agent_spec::preparation::PreparationFailure::Compiler(diagnostic) => {
-                    ResidentActorWorkbenchError::CompileInfrastructure(diagnostic)
-                }
-                crate::agent_spec::preparation::PreparationFailure::Source(detail)
-                | crate::agent_spec::preparation::PreparationFailure::Native(detail) => {
-                    ResidentActorWorkbenchError::ActorProtocol(detail)
-                }
-            })?;
+            .map_err(toolset_preparation_error)?;
         Ok(PreparedSourceToolset { prepared, effects })
     }
 
@@ -865,21 +872,7 @@ impl BoundActorWorkbenchSource {
                 registry,
             )
             .await
-            .map_err(|failure| match failure {
-                crate::agent_spec::preparation::PreparationFailure::AbsentSelection { recipe } => {
-                    ResidentActorWorkbenchError::PreparedEntryAbsent { recipe }
-                }
-                crate::agent_spec::preparation::PreparationFailure::Admission(error) => {
-                    ResidentActorWorkbenchError::PreparationAdmission(error)
-                }
-                crate::agent_spec::preparation::PreparationFailure::Compiler(diagnostic) => {
-                    ResidentActorWorkbenchError::CompileInfrastructure(diagnostic)
-                }
-                crate::agent_spec::preparation::PreparationFailure::Source(detail)
-                | crate::agent_spec::preparation::PreparationFailure::Native(detail) => {
-                    ResidentActorWorkbenchError::ActorProtocol(detail)
-                }
-            })?;
+            .map_err(toolset_preparation_error)?;
         Ok(PreparedSourceToolset { prepared, effects })
     }
 }
@@ -8870,6 +8863,11 @@ pub enum ResidentActorWorkbenchError {
     CellCheck(tidepool_runtime::session::CellCheckFailure),
     #[error("resident workbench compiler infrastructure failed:\n{0}")]
     CompileInfrastructure(tidepool_toolchain::failclass::FailureEnvelope),
+    #[error("source tool preparation failed:\n{diagnostic}")]
+    PreparedCompilation {
+        facts: Box<tidepool_runtime::failclass::RuntimeFailureFacts>,
+        diagnostic: tidepool_toolchain::failclass::FailureEnvelope,
+    },
     /// The immutable deployment did not prepare this specialization. This
     /// permits the admitted source owner to issue a fresh compilation; an
     /// invalid selected original is a different failure and never falls back.

@@ -135,12 +135,30 @@ fn validate_nominal_artifacts(
     Ok(())
 }
 
+/// Compiler classification and cleanup obligations survive shared preparation.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparationCompilerFailure {
+    pub(crate) facts: tidepool_runtime::failclass::RuntimeFailureFacts,
+    pub(crate) diagnostic: tidepool_toolchain::failclass::FailureEnvelope,
+}
+
+impl PreparationCompilerFailure {
+    fn new(error: &tidepool_toolchain::CompileError) -> Self {
+        let facts = tidepool_runtime::failclass::compile_failure_facts(error);
+        let diagnostic = facts
+            .diagnostic()
+            .expect("compiler facts carry their diagnostic")
+            .clone();
+        Self { facts, diagnostic }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum PreparationFailure {
     AbsentSelection { recipe: String },
     Admission(Arc<crate::ResidentActorWorkbenchError>),
     Source(String),
-    Compiler(tidepool_toolchain::failclass::FailureEnvelope),
+    Compiler(PreparationCompilerFailure),
     Native(String),
 }
 
@@ -1049,12 +1067,84 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn preparation_compiler_failure_preserves_authored_and_cleanup_policy() {
+        use tidepool_runtime::failclass::FailureFallback;
+        use tidepool_toolchain::{CompileError, NativeDemandExecution};
+        let mut authored = PreparationCompilerFailure::new(&CompileError::Diagnostics(vec![]));
+        authored.diagnostic.message = "original installer source coordinates".into();
+        let error = crate::resident_workbench::toolset_preparation_error(
+            PreparationFailure::Compiler(authored),
+        );
+        let facts = error.failure_facts();
+        assert_eq!(facts.fallback(), FailureFallback::CompileDiagnostic);
+        assert!(!facts.requires_recovery);
+        assert_eq!(
+            facts.diagnostic.as_ref().unwrap().message,
+            "original installer source coordinates"
+        );
+        assert_eq!(
+            facts.diagnostic.as_ref().unwrap().class,
+            tidepool_toolchain::failclass::FailureClass::UserHaskell
+        );
+
+        let close = tidepool_extract_cmd::CompilerTransactionCloseEvidence::new(
+            tidepool_extract_cmd::CompilerTransactionCloseReason::FailedRequest,
+            tidepool_extract_cmd::CompilerTransactionRetirement::DaemonUnobserved {
+                disconnect: None,
+            },
+        );
+        let unconfirmed = PreparationCompilerFailure::new(
+            &CompileError::CompilerPreparationCloseUnconfirmed(Box::new(close)),
+        );
+        let error = crate::resident_workbench::toolset_preparation_error(
+            PreparationFailure::Compiler(unconfirmed),
+        );
+        let facts = error.failure_facts();
+        assert_eq!(facts.fallback(), FailureFallback::Forbidden);
+        assert!(facts.requires_recovery);
+
+        let command = tidepool_extract_cmd::ExtractCmd::with_bin(
+            tidepool_extract_cmd::ResolvedExtractBin::assume_resolved(
+                "/nonexistent/preparation-native-demand-control",
+            ),
+        );
+        let failure = command.bind_direct().unwrap_err();
+        let demand = CompileError::NativeDemandRefused {
+            refusal: Box::new(CompileError::Diagnostics(vec![])),
+            execution: NativeDemandExecution::Failed(failure),
+        };
+        let error = crate::resident_workbench::toolset_preparation_error(
+            PreparationFailure::Compiler(PreparationCompilerFailure::new(&demand)),
+        );
+        let facts = error.failure_facts();
+        assert_eq!(
+            facts.diagnostic.as_ref().unwrap().class,
+            tidepool_toolchain::failclass::FailureClass::UserHaskell
+        );
+        assert_eq!(facts.fallback(), FailureFallback::Forbidden);
+    }
+
+    #[test]
     fn interrupted_original_authentication_preserves_infrastructure_classification() {
         let failure = preparation_auth_failure(tidepool_toolchain::CompileError::Io(
             std::io::Error::from(std::io::ErrorKind::Interrupted),
         ));
-        assert!(matches!(failure, PreparationFailure::Compiler(diagnostic)
-            if diagnostic.class == tidepool_toolchain::failclass::FailureClass::Infra));
+        let error = crate::resident_workbench::toolset_preparation_error(failure);
+        let facts = error.failure_facts();
+        assert_eq!(
+            facts.diagnostic.as_ref().unwrap().class,
+            tidepool_toolchain::failclass::FailureClass::Infra
+        );
+        assert_eq!(
+            facts.fallback(),
+            tidepool_runtime::failclass::FailureFallback::Forbidden
+        );
+        let io = preparation_io_failure(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let error = crate::resident_workbench::toolset_preparation_error(io);
+        assert_eq!(
+            error.failure_facts().fallback(),
+            tidepool_runtime::failclass::FailureFallback::Forbidden
+        );
         let ordinary = preparation_auth_failure(tidepool_toolchain::CompileError::ExtractFailed(
             "changed original".into(),
         ));
@@ -1350,14 +1440,14 @@ fn compile_unprepared_installer(
         settlement,
     )
     .map_err(|failure| {
-        let mut diagnostic = tidepool_runtime::classify_compile(&failure.error);
-        diagnostic.message = tidepool_runtime::session::render_turn_compile_error(
+        let mut compiler = PreparationCompilerFailure::new(&failure.error);
+        compiler.diagnostic.message = tidepool_runtime::session::render_turn_compile_error(
             &failure.error,
             failure.attempted_source.as_deref(),
             expression,
             "<agent-spec-installation>",
         );
-        PreparationFailure::Compiler(diagnostic)
+        PreparationFailure::Compiler(compiler)
     })?;
     let TurnResult::Bind {
         bound, compiled, ..
@@ -1376,7 +1466,7 @@ fn compile_unprepared_installer(
 }
 
 fn preparation_io_failure(error: std::io::Error) -> PreparationFailure {
-    PreparationFailure::Compiler(tidepool_runtime::classify_compile(
+    PreparationFailure::Compiler(PreparationCompilerFailure::new(
         &tidepool_toolchain::CompileError::Io(error),
     ))
 }
@@ -1384,7 +1474,7 @@ fn preparation_io_failure(error: std::io::Error) -> PreparationFailure {
 fn preparation_auth_failure(error: tidepool_toolchain::CompileError) -> PreparationFailure {
     if matches!(&error, tidepool_toolchain::CompileError::Io(error) if error.kind() == std::io::ErrorKind::Interrupted)
     {
-        return PreparationFailure::Compiler(tidepool_runtime::classify_compile(&error));
+        return PreparationFailure::Compiler(PreparationCompilerFailure::new(&error));
     }
     if let Err(interrupted) = tidepool_extract_cmd::compiler_host_checkpoint() {
         return preparation_io_failure(interrupted);
@@ -1504,7 +1594,7 @@ fn retained_installer(
     {
         Some(
             prepare_frozen_production_entry(&sources, &original, &output, settlement).map_err(
-                |error| PreparationFailure::Compiler(tidepool_runtime::classify_compile(&error)),
+                |error| PreparationFailure::Compiler(PreparationCompilerFailure::new(&error)),
             )?,
         )
     } else {

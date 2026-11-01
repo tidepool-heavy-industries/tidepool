@@ -255,6 +255,12 @@ impl ResidentActorWorkbenchError {
             Self::WorldInspection(error) => {
                 WorkbenchFailureFacts::runtime(error.failure_facts(), Cause::WorldInspection)
             }
+            Self::PreparedCompilation { facts, diagnostic } => {
+                let mut facts =
+                    WorkbenchFailureFacts::runtime(facts.as_ref().clone(), Cause::Compilation);
+                facts.diagnostic = Some(diagnostic.clone());
+                facts
+            }
             Self::CompileInfrastructure(diagnostic) => WorkbenchFailureFacts {
                 layer: Some(WorkbenchFailureLayer::Compile),
                 diagnostic: Some(diagnostic.clone()),

@@ -337,6 +337,7 @@ fn configure_workshop_inventory(
             }
             for (name, body) in [
                 ("spec-b.txt", include_str!("fixtures/sync_reload_spec_b.hs")),
+                ("also-check-broken.txt", include_str!("fixtures/coherent_reload_also_check_broken.hs")),
                 (
                     "work-a.txt",
                     include_str!("fixtures/coherent_reload_work_a.hs"),
@@ -691,6 +692,121 @@ async fn authored_reload(
     )
     .await
     .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reload_rejects_authored_error_in_additional_checked_module() {
+    let files = tempfile::tempdir().unwrap();
+    let settings = hosted_test_settings(&files, 1);
+    let (provider, mut requests) = hosted_script_provider();
+    let judgments = Arc::new(UnexpectedJudgment(AtomicUsize::new(0)));
+    let host = HostedTestRuntime::start_configured(&settings, &provider, |config| {
+        configure_workshop(
+            config,
+            judgments.clone(),
+            Some(include_str!("fixtures/sync_reload_spec_a.hs")),
+        );
+    })
+    .await
+    .unwrap();
+    host.run_scenario(|host| {
+        Box::pin(async move {
+            let root = harness::model::AgentPath("/root".into());
+            let mut pending = VecDeque::new();
+            host.input("Check an additional draft module without losing this notebook.")
+                .await
+                .unwrap();
+            let round = host
+                .while_host_running(next_hosted_script_round(&mut requests, &mut pending, &root))
+                .await
+                .unwrap();
+            let round = authored_cell(
+                host,
+                &mut requests,
+                &mut pending,
+                &root,
+                round,
+                "bind-sentinel",
+                include_str!("fixtures/coherent_reload_sentinel.hs"),
+            )
+            .await;
+            let generation = selected_root_generation(host).await;
+            let round = authored_cell(
+                host,
+                &mut requests,
+                &mut pending,
+                &root,
+                round,
+                "write-additional-module",
+                include_str!("fixtures/coherent_reload_also_check_draft.hs"),
+            )
+            .await;
+            let operation = round.operation("reject-additional-module");
+            let context = super::embedded_harness::embedded_invocation_context(
+                &round.host_identity(),
+                &operation,
+            )
+            .unwrap();
+            let installation = host
+                .context
+                .observer
+                .installation(host.context.actor.identity())
+                .await;
+            let round = authored_reload(
+                host,
+                &mut requests,
+                &mut pending,
+                &root,
+                round,
+                "reject-additional-module",
+                "apply_draft",
+                serde_json::json!({"also_check":["Project.BrokenProbe"]}),
+            )
+            .await;
+            let model = round.settled_output("reject-additional-module");
+            assert_reload_disposition(
+                &model,
+                tidepool_runtime::session::WorkbenchOperationDisposition::Rejected,
+            );
+            let retained = installation.policy.retained_operation(context).unwrap();
+            let reply = retained.reply().unwrap().unwrap();
+            let value = reply.items[0].value.as_ref().unwrap();
+            assert_eq!(value["Right"]["tag"], "ReloadRejected", "{value}");
+            let contents = value["Right"]["contents"].as_array().unwrap();
+            let modules = |revision: &Value| {
+                revision["revisionModules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|module| module["sourceModuleName"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert!(!modules(&contents[0]).contains(&"Project.BrokenProbe".to_owned()));
+            assert!(modules(&contents[1]).contains(&"Project.BrokenProbe".to_owned()));
+            assert_ne!(
+                contents[0]["revisionIdentity"],
+                contents[1]["revisionIdentity"]
+            );
+            assert!(
+                contents[2].as_str().unwrap().contains("Num Text"),
+                "{value}"
+            );
+            assert_eq!(selected_root_generation(host).await, generation);
+            let round = authored_cell(
+                host,
+                &mut requests,
+                &mut pending,
+                &root,
+                round,
+                "after-rejected-additional-module",
+                include_str!("fixtures/coherent_reload_also_check_after_rejection.hs"),
+            )
+            .await;
+            assert_eq!(selected_root_generation(host).await, generation);
+            round.finish();
+        })
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
