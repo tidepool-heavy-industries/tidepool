@@ -2918,11 +2918,12 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
     )
     .unwrap()
     .with_validation_include(fixture.recipe.include.clone());
-    let mut destination = InputFixture::fresh_with_receiver(
+    let mut destination = InputFixture::fresh_with_selected_receiver(
         library,
         &fixture.recipe,
         include_str!("fixtures/provenance-shared-request-receiver.hs"),
         3,
+        Some(fixture.protocol_original_from("ProvenanceSharedRequest")),
     );
     let receiver = destination
         .retain_visible_binding_custody("activationReceiver")
@@ -2946,6 +2947,10 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
     for (site, left, right) in &overlap {
         assert!(original.sites[site].same_metadata(&receiver_original.sites[site]));
         assert_eq!(left.type_identity, right.type_identity);
+        assert!(
+            left.types.same_authenticated_interfaces(&right.types),
+            "shared sites consume the producer's exact published TYPE acquisition"
+        );
         assert!(
             !left
                 .execution
