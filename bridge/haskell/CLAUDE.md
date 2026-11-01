@@ -429,6 +429,16 @@ no source path and belong to admitted instance/linker graphs; the source boundar
 preserves their home interfaces. CPP summaries require fresh preprocessing so
 changed include files cannot survive in a retained source summary.
 
+Fresh HOME parsers use unit/module coordinates with the selected source suffix,
+independent of physical custody and search-root position. Finder paths and source
+receipts remain physical. Generated error literals participate in GHC family
+fingerprints, so ordinary and World compilation share this coordinate issuer.
+Retained interfaces are never rewritten. The actual preprocessed buffer preserves
+authored LINE labels, CPP `__FILE__` values and preprocessing markers; relocation
+invariance is therefore qualified for plain source, not literate or CPP input.
+Warnings belong to the actual target summary and its preprocessing lineage,
+never to a filename match. Diagnostic labels are not remapped to physical paths.
+
 Installed packages belong to the matched pinned immutable compiler universe.
 Their exact resolution is checked in each consuming environment, with fresh
 interface seal observations at admission and terminal publication. Package

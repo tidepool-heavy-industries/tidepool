@@ -401,6 +401,9 @@ impl DeclarationValidationFailure {
         label: &str,
         line_offset: usize,
     ) -> crate::session::CompileRejection {
+        // Generated session modules belong to main; warning selection uses the
+        // compiler's exact logical coordinate, separately from snippet suffixes.
+        let warning_coordinate = format!("main/{}", self.anchor);
         let rendered = crate::diag::render_diagnostics_structured(
             &self.diagnostics,
             &crate::diag::RenderOpts {
@@ -409,7 +412,9 @@ impl DeclarationValidationFailure {
                 user_lines: None,
                 line_offset,
                 col_indent: 0,
-                generated_warnings: crate::diag::GeneratedWarningPolicy::KeepOnly(&self.anchor),
+                generated_warnings: crate::diag::GeneratedWarningPolicy::KeepOnly(
+                    &warning_coordinate,
+                ),
                 source: &self.source,
             },
         );
@@ -3618,6 +3623,35 @@ pub fn validate_declaration_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declaration_warnings_keep_the_exact_logical_coordinate() {
+        let diagnostic = |file: &str, message: &str| crate::diag::ExtractDiag {
+            span: Some(crate::diag::DiagSpan {
+                file: file.to_owned(),
+                start_line: 1,
+                start_col: 1,
+                end_line: 1,
+                end_col: 6,
+            }),
+            severity: crate::diag::DiagnosticSeverity::Warning,
+            message: message.to_owned(),
+        };
+        let failure = DeclarationValidationFailure {
+            diagnostics: vec![
+                diagnostic("main/Tidepool/Session/Lib/G42.hs", "target warning"),
+                diagnostic("main/Tidepool/Session/Lib/G41.hs", "other generation"),
+                diagnostic("foreign/Tidepool/Session/Lib/G42.hs", "other unit"),
+            ],
+            anchor: "Tidepool/Session/Lib/G42.hs".to_owned(),
+            line_offset: 0,
+            source: "value = 1\n".to_owned(),
+        };
+        let rejection = failure.rejection_with_offset("<decl>", 0);
+        assert_eq!(rejection.diagnostics.len(), 1);
+        assert_eq!(rejection.diagnostics[0].message, "target warning");
+        assert!(rejection.output.contains("<decl>"));
+    }
 
     #[test]
     fn empty_session_has_no_module() {

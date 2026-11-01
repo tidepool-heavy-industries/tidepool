@@ -151,7 +151,7 @@ import Tidepool.ExtractRequest
   , RequestField(..), workerArgv, workerRequestFromArgv )
 import Tidepool.TypedSegment (typedSegmentPlanItems, TypedItemPlan(..), TypedItemPlacement(..), TypedItemBody(..))
 import Tidepool.GhcPipeline
-  ( PipelineSelection(..), CompilePurpose(..), pprPipelineResult, prHscEnv, runPipelineSessionSelected
+  ( PipelineSelection(..), CompilePurpose(..), pprPipelineResult, prHscEnv, prWarningDiagnostics, runPipelineSessionSelected
   , scopedCompile, scopedEnsureWorld, scopedReadExactScope, scopedCompileWorldCell, scopedPrepareWorldCellStage, scopedValidateWorldCell
   , completedCompilerWorldStage, CompilerRecoveryCaches(..), withCompiledWorldStage
   , completedCompilerResult, completedCompilerWorldCompletion, worldCompilerCompletionInputs
@@ -3909,19 +3909,33 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
     -- GHC includes derived instance unfoldings in the family's ABI. Their
     -- generated partial-match locations must not depend on physical custody.
     coordinateSource <- BS.readFile "test-source-boot/fixtures/SourceCoordinateFamily.hs"
-    forM_ [rootA,rootB] $ \root -> BS.writeFile (root </> "SourceCoordinateFamily.hs") coordinateSource
+    dependentSource <- BS.readFile "test-source-boot/fixtures/SourceCoordinateDependent.hs"
+    forM_ [rootA,rootB] $ \root -> do
+      BS.writeFile (root </> "SourceCoordinateFamily.hs") coordinateSource
+      BS.writeFile (root </> "SourceCoordinateDependent.hs") dependentSource
     let coordinateIdentity root = do
           compiled <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
-            Nothing (root </> "SourceCoordinateFamily.hs") [root] Nothing
-          home <- maybe (fail "coordinate fixture lost its actual compiled HOME interface") pure
-            (lookupHpt (hsc_HPT (prHscEnv (pprPipelineResult compiled))) (mkModuleName "SourceCoordinateFamily"))
-          maybe (fail "coordinate fixture lost its compiler-issued Payload fingerprint") (pure . snd)
-            (mi_hash_fn (mi_final_exts (hm_iface home)) (mkTcOcc "Payload"))
+            Nothing (root </> "SourceCoordinateDependent.hs") [root] Nothing
+          coordinateFingerprints (prHscEnv (pprPipelineResult compiled))
     firstCoordinate <- coordinateIdentity rootA
     relocatedCoordinate <- coordinateIdentity rootB
     unless (firstCoordinate == relocatedCoordinate)
       (fail ("same selected source changed nominal family ABI after relocation: "
         ++ show firstCoordinate ++ " /= " ++ show relocatedCoordinate))
+    let unrelatedRoot = work </> "unrelated-root"
+    createDirectory unrelatedRoot
+    prepended <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+      Nothing (rootA </> "SourceCoordinateDependent.hs") [unrelatedRoot,rootA] Nothing
+    prependedCoordinate <- coordinateFingerprints (prHscEnv (pprPipelineResult prepended))
+    unless (prependedCoordinate == firstCoordinate)
+      (fail "an unrelated preceding source root changed the selected family ABI")
+    BS.writeFile (rootB </> "SourceCoordinateFamily.hs")
+      (BS8.pack (replaceText "Number Int" "Number Integer" (BS8.unpack coordinateSource)))
+    changedCoordinate <- coordinateIdentity rootB
+    unless (fst changedCoordinate /= fst firstCoordinate && snd changedCoordinate /= snd firstCoordinate)
+      (fail "a real field type change lost its distinct compiler-issued family ABI")
+    BS.writeFile (rootB </> "SourceCoordinateFamily.hs") coordinateSource
+    coordinateSourceControls work rootA coordinateSource
     sources <- forM names $ \name -> do
       let relative = name ++ ".hs"
       bytes <- BS.readFile ("test-source-boot/fixtures" </> relative)
@@ -3942,8 +3956,8 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
       (Map.lookup ("main","CanonicalPartial") (scopeModuleInterfaceProofs scope))
     core <- maybe (fail "canonical partial fixture lacks defining Core") pure (canonicalCoreArtifact proof)
     coreBytes <- BS.readFile (canonicalCorePath core)
-    unless (BS8.pack (rootA </> "CanonicalPartial.hs") `BS.isInfixOf` coreBytes)
-      (fail "partial-match fixture did not retain its root-A source location")
+    unless ("main/CanonicalPartial.hs" `BS.isInfixOf` coreBytes)
+      (fail "partial-match fixture did not retain its issued logical source location")
     expected <- fmap (Map.unionsWith (++)) $ forM (scopeProducts scope) $ \product' ->
       if originalModule product' `elem` names then nativeRows names (originalProductPath product')
       else pure Map.empty
@@ -3970,7 +3984,8 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
     unless (oracleExit == ExitSuccess && words oracleValue == ["42"])
       (fail ("fresh canonical importer GHC oracle failed: " ++ oracleValue ++ oracleErrors))
     (packetPath,_) <- writeWorldCellAdmissionPacketWithSources handles rootB producer profile contextParcel
-      (("FreshCanonicalBridge.hs",bridgeSource):sources)
+      (("SourceCoordinateFamily.hs",coordinateSource):("SourceCoordinateDependent.hs",dependentSource)
+        :("FreshCanonicalBridge.hs",bridgeSource):sources)
     owner <- newExactInputOwner
     facts <- readWorldInputsWithOwner owner packetPath
     let identity = worldInputsIdentity facts
@@ -4007,6 +4022,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           values <- observed queryEvidence counter
           unless (sum values == 0)
             (fail ("TYPE-only World query acquired or encoded native Core: " ++ counter))
+        worldCoordinateIdentity firstCoordinate compiler facts reference rootB
         (first,firstEvidence,firstDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
           (prepare compiler identity reference rootB "native-first" 81)
         requireProducts expected first `onException` hPutStrLn stderr firstDiagnostics
@@ -4068,6 +4084,96 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           _ -> fail "changed captured source did not refuse the unchanged canonical proof")
           `onException` hPutStrLn stderr diagnostics
   where
+    replaceText old new = T.unpack . T.replace (T.pack old) (T.pack new) . T.pack
+    coordinateSourceControls work root source = do
+      forM_ ["SourceCoordinateWarnings.hs","SourceCoordinateWarningDependency.hs","SourceCoordinateCpp.hs"] $ \name ->
+        copyFile ("test-source-boot/fixtures" </> name) (root </> name)
+      warned <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+        Nothing (root </> "SourceCoordinateWarnings.hs") [root] Nothing
+      let warnings = prWarningDiagnostics (pprPipelineResult warned)
+          authored = [location | diagnostic <- warnings, "targetWarning" `isInfixOf` dMessage diagnostic
+            , Just location <- [dFile diagnostic]]
+      unless (any (\(name,line,_,_,_) -> name == "main/SourceCoordinateWarningDependency.hs" && line == 71) authored
+          && not (any (isInfixOf "importedWarning" . dMessage) warnings)
+          && any (isInfixOf "Tab character" . dMessage) warnings
+          && length [() | diagnostic <- warnings, "glasgow-exts" `isInfixOf` dMessage diagnostic] == 1)
+        (fail ("target/parser/header warnings or authored LINE ownership changed: " ++ show warnings))
+      originalWarningBytes <- BS8.readFile (root </> "SourceCoordinateWarnings.hs")
+      let originalWarnings = BS8.unpack originalWarningBytes
+      writeFile (root </> "SourceCoordinateWarnings.hs")
+        (replaceText "-fglasgow-exts" "-fglasgow-exts -w" originalWarnings)
+      muted <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+        Nothing (root </> "SourceCoordinateWarnings.hs") [root] Nothing
+      unless (null (prWarningDiagnostics (pprPipelineResult muted)))
+        (fail "typed preprocessing capture resurrected disabled warnings")
+      writeFile (root </> "SourceCoordinateWarnings.hs")
+        (replaceText "-fglasgow-exts" "-fglasgow-exts -Werror=deprecated-flags" originalWarnings)
+      fatal <- try (void (runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+        Nothing (root </> "SourceCoordinateWarnings.hs") [root] Nothing)) :: IO (Either SomeException ())
+      unless (case fatal of
+          Left failure | Just diagnostics <- sourceFailureDiagnostics failure ->
+            any (isInfixOf "glasgow-exts" . dMessage) diagnostics
+          _ -> False)
+        (fail "fatal FileArgs warnings lost their original source-failure outcome")
+      writeFile (root </> "SourceCoordinateWarnings.hs") originalWarnings
+      let literate = work </> "literate-source"
+      createDirectory literate
+      BS8.writeFile (literate </> "SourceCoordinateFamily.lhs")
+        (BS8.unlines ["> " <> line | line <- BS8.lines source])
+      lhs <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+        Nothing (literate </> "SourceCoordinateFamily.lhs") [literate] Nothing
+      _ <- coordinateFingerprint (prHscEnv (pprPipelineResult lhs))
+      cpp <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+        Nothing (root </> "SourceCoordinateCpp.hs") [root] Nothing
+      finalized <- maybe (fail "CPP control lost its actual compiled module") pure
+        (Map.lookup (mkModuleName "SourceCoordinateCpp") (pprFinalizedModules cpp))
+      let code = showSDocUnsafe (ppr (cg_binds (finalizedTidyGuts finalized)))
+      unless ((root </> "SourceCoordinateCpp.hs") `isInfixOf` code && "AuthoredCPP.hs" `isInfixOf` code)
+        (fail "preprocessed __FILE__ or authored line-marker semantics changed")
+    coordinateFingerprint environment = do
+      home <- maybe (fail "coordinate fixture lost its actual compiled HOME interface") pure
+        (lookupHpt (hsc_HPT environment) (mkModuleName "SourceCoordinateFamily"))
+      maybe (fail "coordinate fixture lost its compiler-issued Payload fingerprint") (pure . snd)
+        (mi_hash_fn (mi_final_exts (hm_iface home)) (mkTcOcc "Payload"))
+    coordinateFingerprints environment = do
+      payload <- coordinateFingerprint environment
+      home <- maybe (fail "coordinate fixture lost its actual dependent HOME interface") pure
+        (lookupHpt (hsc_HPT environment) (mkModuleName "SourceCoordinateDependent"))
+      dependent <- maybe (fail "coordinate fixture lost its compiler-issued dependent family fingerprint") (pure . snd)
+        (mi_hash_fn (mi_final_exts (hm_iface home)) (mkTcOcc "Dependent"))
+      pure (payload,dependent)
+    worldCoordinateIdentity expected compiler facts reference root = do
+      let directory = root </> "fresh-coordinate-owner"
+          template = unlines
+            ["{-# LANGUAGE DataKinds, FlexibleContexts #-}","{{CELL_PRAGMAS}}"
+            ,"module CellCheck where","import Prelude","import Control.Monad.Freer (Eff)"
+            ,"{{CELL_IMPORTS}}","__tidepoolInEffectRow :: Eff '[] value -> Eff '[] value"
+            ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
+            ,"__tidepool_cell_check :: Eff '[] ()"
+            ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
+          source = unlines ["import qualified SourceCoordinateDependent"
+            ,"coordinateProbe = SourceCoordinateDependent.probe"]
+          recipe = WorldCellRecipe source template []
+          identity = worldInputsIdentity facts
+      createDirectory directory
+      planArgs <- decodeWorldArgs [WorldCellPlan
+        (WorldCellPlanRequest identity reference recipe Nothing (directory </> "plan.cbor"))]
+      plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
+      let question = WorldCellPrepareRequest identity reference recipe Nothing plan (BS.replicate 32 31)
+            901 [(0,PlannedPrologue 901),(1,PlannedDeclaration 902)] directory (directory </> "prepared.cbor")
+          frontend = "world.cell.source_frontends.main:SourceCoordinateFamily"
+      args <- decodeWorldArgs [WorldCellPrepare question]
+      (_,evidence,_) <- captureDiagnosticsWithCounters [(frontend,8)] $
+        (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
+          admitted <- boundWorldCellPreparation request >>= either throwIO pure
+          _ <- scopedPrepareWorldCellStage compiler admitted >>= maybe (fail "coordinate World omitted its actual stage") pure
+          completed <- scopedCompileWorldCell compiler admitted (PreparedProducts Nothing) Set.empty
+          actual <- coordinateFingerprints (prHscEnv (pprPipelineResult (completedCompilerResult completed)))
+          unless (actual == expected)
+            (fail ("fresh World changed the ordinary compiler-issued family ABI: " ++ show expected ++ " /= " ++ show actual))
+      observed <- maybe (fail "coordinate source counter unavailable") pure
+        (capturedDiagnosticCounterValues evidence frontend)
+      unless (sum observed > 0) (fail "World coordinate control did not compile its fresh source owner")
     requireReady ready = case ready of
       ExactInputsReady _ reference _ -> pure reference
       other -> fail ("canonical World fixture could not acquire its actual inputs: " ++ show other)
@@ -4083,7 +4189,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           identities <- forM rows $ \row -> case row of
             TList [TString "main",TString "FreshCanonicalBridge",TBytes iface,TList groups] -> do
               let bytes = BS.concat [body | TBytes body <- groups]
-              unless ("root-0/FreshCanonicalBridge.hs" `BS.isInfixOf` bytes
+              unless ("main/FreshCanonicalBridge.hs" `BS.isInfixOf` bytes
                   && "Authored.hs" `BS.isInfixOf` bytes)
                 (fail "fresh error literals lost logical source or authored LINE coordinates")
               pure iface
