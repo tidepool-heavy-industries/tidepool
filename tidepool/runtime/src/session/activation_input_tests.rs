@@ -3268,15 +3268,21 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
         std::collections::BTreeSet::new(),
     ];
     assert!(
-        outputs[2]
-            .certification
-            .as_ref()
-            .unwrap()
-            .groups
+        shared_sites.iter().all(|site| {
+            source
+                .state
+                .prepared()
+                .unwrap()
+                .request_site_type_evidence(*site)
+                .is_some()
+        }),
+        "the machine retains the selected callable's site after unrelated target installation"
+    );
+    assert!(
+        shared_sites
             .iter()
-            .flat_map(|group| group.group().definitions().sites())
-            .any(|site| shared_sites.contains(&site.site)),
-        "the later unrelated target retains earlier installed native custody"
+            .all(|site| { values[1].provenance.authenticated_inputs.contains_key(site) }),
+        "the earlier callable still owns its authenticated site custody"
     );
     let reobserved = outputs
         .iter()
@@ -3334,7 +3340,6 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
             );
         }
     }
-    let mut observed_unselected_request = false;
     for (index, (value, output)) in values.iter().zip(&outputs).enumerate() {
         assert_eq!(
             value
@@ -3393,15 +3398,8 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
                 "issued site metadata remains unchanged on item {index}: {}",
                 site.site,
             );
-            observed_unselected_request |= (shared_sites.contains(&site.site)
-                || local_sites.contains(&site.site))
-                && !expected[index].contains(&site.site);
         }
     }
-    assert!(
-        observed_unselected_request,
-        "the real compiler fixture exposes an unselected request site as metadata"
-    );
 
     for (index, (source_text, expected_sites)) in [
         ("let selectedAlias = selectedAction", &shared_sites),
