@@ -203,6 +203,7 @@ class IsolatedLibtestTests(unittest.TestCase):
                 '--foreground-jobs', '2', '--', str(self.binary), '--exact', 'suite::works']
         command, unit = runner.delegated_command(args, 10, 'app.slice', record, environment={})
         self.assertIn('--property=DelegateSubgroup=compiler-owner', command)
+        self.assertIn(f'--property=RuntimeMaxSec={10 + runner.OWNER_FINISH_GRACE + 5}s', command)
         separator = command.index('--')
         self.assertEqual(command[separator + 1:], [*args[:6], sys.executable,
             str(SCRIPT), '--exec-delegated-child', unit, '/frontend',
@@ -2531,6 +2532,136 @@ class IsolatedLibtestTests(unittest.TestCase):
             runner.execute(['fake-test'], 1, 'app.slice', {})
         self.assertEqual(stop.call_count, 1)
         self.assertEqual(runner.ACTIVE_PROCESSES, {})
+
+    def test_timed_out_action_can_have_canonical_cleanup_without_passing(self):
+        root = Path(self.tmp.name) / 'timeout-artifacts'
+        owner = root / 'compiler'
+        owner.mkdir(parents=True)
+        report = owned_service_report(owner, code=1)
+        report['action'].update(exit_code=None, signal=9, success=False)
+        path = owner / 'owned-service.json'
+        owner.chmod(0o700)
+        path.write_text(json.dumps(report))
+        path.chmod(0o600)
+        record = {'status': 'timeout', 'exit_code': None,
+                  'delegated_service': {'owner_finish_exit_code': 1}}
+        runner.case_artifact_evidence(root, 'owned-resident', record)
+        self.assertTrue(record['owned_service_action_consistent'])
+        self.assertEqual(record['compiler_cleanup_status'], 'confirmed')
+        self.assertEqual(record['status'], 'timeout')
+        record['delegated_service']['owner_finish_exit_code'] = 2
+        runner.case_artifact_evidence(root, 'owned-resident', record)
+        self.assertFalse(record['owned_service_action_consistent'])
+        record['delegated_service'].clear()
+        runner.case_artifact_evidence(root, 'owned-resident', record)
+        self.assertFalse(record['owned_service_action_consistent'])
+
+    def test_owned_watchdog_preserves_grace_for_large_finite_budget(self):
+        budget = 1e100
+        record = {'compiler_mode': 'owned-resident', 'child_scope_report': '/scope.json'}
+        command, _ = runner.delegated_command(['/owner', '--', '/test'], budget,
+                                               'app.slice', record, environment={})
+        expected = __import__('math').ceil(budget) + runner.OWNER_FINISH_GRACE + 5
+        self.assertIn('--property=RuntimeMaxSec=' + str(expected) + 's', command)
+        self.assertGreater(record['service_watchdog_seconds'], int(budget))
+
+    def test_owned_workload_cancellation_checks_incarnation_and_waits_for_owner(self):
+        unit = 'tidepool-libtest-' + 'a' * 32 + '.service'
+        group = '/user.slice/' + unit
+        state = {'Id': unit, 'InvocationID': 'b' * 32, 'ControlGroup': group}
+        scope = {'unit': unit, 'compiler_cgroup': group + '/compiler-owner',
+                 'test_cgroup': group + '/test'}
+        for changed, cannot_finish in ((False, False), (True, False), (False, True)):
+            with self.subTest(changed=changed, cannot_finish=cannot_finish):
+                current = dict(state, InvocationID='c' * 32) if changed else state
+                record = {'manager_admission': state, 'child_scope_report': '/scope.json',
+                          'systemd_tools': {'systemctl': '/systemctl'}}
+                process = unittest.mock.Mock(returncode=1)
+                process.communicate.return_value = ('output', 'diagnostic')
+                if cannot_finish:
+                    process.communicate.side_effect = subprocess.TimeoutExpired(['owner'], 60)
+                observed = subprocess.CompletedProcess([], 0,
+                    ''.join(k + '=' + v + '\n' for k, v in current.items()), '')
+                with patch.object(runner.subprocess, 'run', return_value=observed), \
+                     patch.object(Path, 'read_text', return_value=json.dumps(scope)), \
+                     patch.object(Path, 'write_text') as kill:
+                    result = runner.finish_delegated_owner(unit, record, process)
+                self.assertEqual(kill.call_count, 0 if changed else 1)
+                if changed or cannot_finish:
+                    self.assertIsNone(result)
+                    self.assertIn('owner_finish_error', record)
+                    self.assertNotIn('owner_finish_exit_code', record)
+                else:
+                    self.assertEqual(result, ('output', 'diagnostic'))
+                    self.assertEqual(record['owner_finish_exit_code'], 1)
+                    process.communicate.assert_called_once_with(timeout=runner.OWNER_FINISH_GRACE)
+
+    def test_owned_workload_cancellation_refuses_missing_or_mismatched_scope(self):
+        unit = 'tidepool-libtest-' + 'a' * 32 + '.service'
+        group = '/user.slice/' + unit
+        state = {'Id': unit, 'InvocationID': 'b' * 32, 'ControlGroup': group}
+        scope = {'unit': unit, 'compiler_cgroup': group + '/compiler-owner',
+                 'test_cgroup': group + '/test'}
+        for refusal in ('missing_admission', 'changed_group', 'foreign_scope', 'missing_scope', 'malformed_scope'):
+            with self.subTest(refusal=refusal):
+                current = dict(state)
+                record = {'manager_admission': state, 'child_scope_report': '/scope.json',
+                          'systemd_tools': {'systemctl': '/systemctl'}}
+                actual_scope = dict(scope)
+                if refusal == 'missing_admission':
+                    record.pop('manager_admission')
+                elif refusal == 'changed_group':
+                    current['ControlGroup'] = '/other.slice/' + unit
+                elif refusal == 'foreign_scope':
+                    actual_scope['test_cgroup'] = group + '/compiler-owner'
+                observed = subprocess.CompletedProcess([], 0,
+                    ''.join(k + '=' + v + '\n' for k, v in current.items()), '')
+                process = unittest.mock.Mock()
+                with patch.object(runner.subprocess, 'run', return_value=observed), \
+                     patch.object(Path, 'read_text', side_effect=(FileNotFoundError('missing')
+                         if refusal == 'missing_scope' else None),
+                         return_value=json.dumps([] if refusal == 'malformed_scope' else actual_scope)), \
+                     patch.object(Path, 'write_text') as kill:
+                    self.assertIsNone(runner.finish_delegated_owner(unit, record, process))
+                kill.assert_not_called()
+                process.communicate.assert_not_called()
+                self.assertIn('owner_finish_error', record)
+                self.assertNotIn('owner_finish_exit_code', record)
+
+    def test_owned_timeout_and_interruption_finish_owner_before_service_stop(self):
+        for interrupted, refused in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(interrupted=interrupted, owner_finish_refused=refused):
+                events = []
+                process = unittest.mock.Mock(pid=781240, returncode=None)
+                def communicate(timeout=None):
+                    if not events:
+                        events.append('deadline')
+                        if interrupted:
+                            runner.INTERRUPT_SIGNAL = signal.SIGINT
+                        raise subprocess.TimeoutExpired(['test'], timeout)
+                    return 'partial', 'diagnostic'
+                process.communicate.side_effect = communicate
+                def finish(*args):
+                    events.append('owner_finish')
+                    if interrupted:
+                        runner._signal_active_processes(signal.SIGTERM, None)
+                    process.returncode = 1
+                    return None if refused else ('partial', 'diagnostic')
+                record = {'compiler_mode': 'owned-resident'}
+                runner.INTERRUPT_SIGNAL = None
+                try:
+                    with patch.object(runner, 'delegated_command', return_value=(['test'], 'unit')), \
+                         patch.object(runner.subprocess, 'Popen', return_value=process), \
+                         patch.object(runner, 'observe_delegated_admission'), \
+                         patch.object(runner, 'finish_delegated_owner', side_effect=finish), \
+                         patch.object(runner, 'stop_delegated_service',
+                                      side_effect=lambda *args: events.append('service_stop')), \
+                         patch.object(runner.time, 'monotonic', side_effect=[0, 0, 1]), \
+                         self.assertRaises(runner.RunnerInterrupted if interrupted else subprocess.TimeoutExpired):
+                        runner.execute(['test'], 1, 'slice', record)
+                    self.assertEqual(events, ['deadline', 'owner_finish', 'service_stop'])
+                finally:
+                    runner.INTERRUPT_SIGNAL = None
 
     def test_delegated_cancellation_stops_owner_before_draining_output(self):
         for confirmed in (True, False):

@@ -28,6 +28,10 @@ DEFAULT_TIMEOUT = 300
 DISCOVERY_TIMEOUT = 30
 # Bound how long a delegated pipe wait can defer its owner's cancellation stop.
 CANCELLATION_POLL_INTERVAL = 0.1
+# The native owner budgets 30s for STOP/reap, 5s for fallback reap, and
+# 5s plus 5s reap for source release. Add 15s for durable reporting/scheduling;
+# expiration remains unconfirmed cleanup, never retirement proof.
+OWNER_FINISH_GRACE = 60
 OUTPUT_LIMIT = 4 << 20
 TRACE_LINE_LIMIT = 1 << 20
 TRACE_IDENTITY_LIMIT = 4096
@@ -71,7 +75,8 @@ def _signal_active_processes(signum, _frame):
     # Signal handlers do not take locks: a repeated signal must not deadlock
     # against a worker registering or retiring a child process.
     for process in ACTIVE_PROCESS_SNAPSHOT:
-        if getattr(process, 'returncode', None) is None:
+        if (getattr(process, 'returncode', None) is None
+                and not getattr(process, '_tidepool_delegated', False)):
             _kill_group(process.pid)
 
 
@@ -101,7 +106,8 @@ def _register_process(process):
         ACTIVE_PROCESSES[process.pid] = process
         ACTIVE_PROCESS_SNAPSHOT = tuple(ACTIVE_PROCESSES.values())
     if INTERRUPT_SIGNAL is not None:
-        _kill_group(process.pid)
+        if not getattr(process, '_tidepool_delegated', False):
+            _kill_group(process.pid)
         # execute owns stop-before-drain ordering for delegated pipe writers.
         raise RunnerInterrupted(INTERRUPT_SIGNAL)
 
@@ -203,11 +209,17 @@ def delegated_command(args, timeout, service_slice, record, environment=None, de
     environment_names = sorted(set(DELEGATED_ENVIRONMENT).union(declared_resources).intersection(child_environment))
     # Keep failed units loaded until the observer captures their invocation;
     # successful units are fenced by --wait before systemd unloads them.
+    owned = record.get('compiler_mode') == 'owned-resident'
+    # Integer seconds preserve the grace even for large finite action budgets;
+    # systemd owns refusal of durations outside its supported range.
+    watchdog = math.ceil(timeout) + OWNER_FINISH_GRACE + 5 if owned else timeout
+    watchdog_argument = str(watchdog) if owned else format(watchdog, 'g')
+    record['service_watchdog_seconds'] = watchdog
     command = [
         tools['systemd-run'], '--user', '--pipe', '--wait',
         '--service-type=exec', '--property=Delegate=yes',
         '--property=KillMode=control-group', '--property=TimeoutStopSec=5s',
-        f'--property=RuntimeMaxSec={timeout:g}s', '--slice=' + service_slice,
+        f'--property=RuntimeMaxSec={watchdog_argument}s', '--slice=' + service_slice,
         '--unit=' + unit, '--working-directory=' + os.getcwd(),
     ]
     if record.get('compiler_mode') == 'owned-resident':
@@ -287,7 +299,7 @@ def observe_delegated_admission(unit, record, finished, final=False):
                 record.get('systemd_tools', {}).get('systemctl', 'systemctl'),
                 '--user', 'show', '--property=Id',
                 '--property=LoadState', '--property=Transient',
-                '--property=InvocationID', unit,
+                '--property=InvocationID', '--property=ControlGroup', unit,
             ], capture_output=True, text=True, timeout=1, check=False)
             state = dict(line.split('=', 1) for line in observed.stdout.splitlines() if '=' in line)
             if (observed.returncode == 0 and state.get('Id') == unit
@@ -300,6 +312,45 @@ def observe_delegated_admission(unit, record, finished, final=False):
         if final:
             return
         finished.wait(0.05)
+
+
+def finish_delegated_owner(unit, record, process):
+    """Cancel only the authenticated workload; let its existing owner finish."""
+    try:
+        admitted = record.get('manager_admission')
+        if not admitted:
+            raise ValueError('no observed manager invocation for workload cancellation')
+        observed = subprocess.run([
+            record['systemd_tools']['systemctl'], '--user', 'show',
+            '--property=Id', '--property=InvocationID', '--property=ControlGroup', unit,
+        ], capture_output=True, text=True, timeout=2, check=False)
+        current = dict(line.split('=', 1) for line in observed.stdout.splitlines() if '=' in line)
+        group = current.get('ControlGroup', '')
+        if (observed.returncode != 0 or current.get('Id') != unit
+                or current.get('InvocationID') != admitted.get('InvocationID')
+                or not group.startswith('/') or str(Path(group)) != group
+                or '..' in Path(group).parts or Path(group).name != unit
+                or group != admitted.get('ControlGroup')):
+            raise ValueError('manager invocation or service cgroup changed')
+        scope = json.loads(Path(record['child_scope_report']).read_text())
+        if (not isinstance(scope, dict) or scope.get('unit') != unit
+                or scope.get('compiler_cgroup') != group + '/compiler-owner'
+                or scope.get('test_cgroup') != group + '/test'):
+            raise ValueError('workload scope report differs from admitted service')
+        # cgroup.kill recursively targets only the issued test subtree; the
+        # compiler-owner sibling remains available to issue retirement proof.
+        (Path('/sys/fs/cgroup') / group.lstrip('/') / 'test/cgroup.kill').write_text('1')
+        record['workload_cancellation'] = {'status': 'requested', 'invocation': current,
+                                           'owner_finish_grace_seconds': OWNER_FINISH_GRACE}
+        stdout, stderr = process.communicate(timeout=OWNER_FINISH_GRACE)
+        record.update(owner_finish_exit_code=process.returncode,
+                      launcher_wait_exit_code=process.returncode,
+                      manager_wait_success=process.returncode == 0)
+        record['workload_cancellation']['owner_wait'] = 'exited'
+        return stdout, stderr
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        record['owner_finish_error'] = str(error)
+        return None
 
 
 def stop_delegated_service(unit, record):
@@ -427,6 +478,11 @@ def execute(args, timeout, service_slice=None, service_record=None, environment=
                     # reset-failed can erase the exact invocation receipt.
                     observe_delegated_admission(unit, service_record,
                                                 observer_finished, final=True)
+                if (failure is not None
+                        and service_record.get('compiler_mode') == 'owned-resident'):
+                    drained = finish_delegated_owner(unit, service_record, process)
+                    if drained is not None:
+                        stdout, stderr = drained
                 stop_delegated_service(unit, service_record)
             if failure is not None:
                 stdout, stderr = _kill_and_reap(process)
@@ -1382,10 +1438,18 @@ def case_artifact_evidence(artifact_root, compiler_mode, record):
                 if report.name == 'owned-service.json':
                     outcome = read_owned_service_report(report.parent)
                     status = 'confirmed' if outcome['complete'] else 'unconfirmed'
+                    # A deadline remains a failed action even after the owner
+                    # exits. Compare its observed exit, never the timeout status,
+                    # with the workload observation carried by the native owner.
+                    observed_exit = record.get('exit_code')
+                    if observed_exit is None:
+                        observed_exit = (record.get('delegated_service') or {}).get('owner_finish_exit_code')
+                    action = outcome['action']
+                    # The frontend maps a signalled workload to exit 1.
+                    expected_exit = action['exit_code'] if action['signal'] is None else 1
                     record['owned_service_action_consistent'] = (
-                        outcome['action']['status'] == 'exited'
-                        and type(record.get('exit_code')) is int
-                        and outcome['action']['exit_code'] == record['exit_code'])
+                        action['status'] == 'exited' and type(observed_exit) is int
+                        and expected_exit == observed_exit)
                     if not record['owned_service_action_consistent']:
                         stderr += f'\nowned service action differs from process result: {report}'
                 else:
