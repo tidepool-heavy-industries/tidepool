@@ -45,6 +45,12 @@ materialize each operand once, never traverse the whole graph per selected key.
 Joined migration acceptance requires the historical-source repair's strong
 regression history as well as the graph-specific controls.
 
+Successive World items carry completed native acquisition custody into later
+linking while retaining the stage's frozen TYPE, lexical and source selections.
+Exact occurrence and ordered-child checks remain authoritative; equal code alone
+cannot equate package acquisitions. Keep the same-stage overlapping HOME/PACKAGE
+history, both item orders and later-stage demand in joined qualification.
+
 ## Diagnostic run contract
 
 Ordinary production launch behavior stays unchanged. The selected diagnostic
@@ -83,11 +89,6 @@ exploration run:
   evidence through publication and recovery; do not manufacture it from rendered
   names or authorize all available sites. Include progress and activation input
   consumers in the bounded transport audit.
-- Successive items in one World stage must carry completed native acquisition
-  custody into later linking while retaining the stage's frozen TYPE, lexical
-  and source selections. First reproduce the same-stage overlapping HOME/PACKAGE
-  history. Preserve strict occurrence and ordered-child checks; a different
-  package occurrence must not be silently accepted because its code matches.
 - Diagnostic normal shutdown must allow the canonical host-stop then compiler-
   retirement protocol to finish. Test it alongside genuine failure propagation;
   keep unresolved compiler close evidence intact after a timeout. The Sol
@@ -102,6 +103,13 @@ from an authenticated empty census. Legacy no-site Originals may remain valid
 after checking their native census; legacy siteful records must not gain
 fabricated witnesses. Preserve their existing refusal unless a separate migration
 explicitly requires recompilation.
+Fresh native receipt rows require the complete companion census, including an
+authenticated empty census. Cached legacy absence must match the exact retained
+Original certificate; it cannot erase an existing companion. A merge involving
+unavailable metadata must retain any known metadata for conflict checks, so a
+later incompatible contribution refuses independently of merge order. Authenticate
+companions at every group issuer, including pending inherited groups and unused
+supplied groups.
 
 Result/progress observers need exact type evidence; activation rendering also
 needs its actual compiler output's instance and negative-evidence context.
