@@ -1384,6 +1384,10 @@ mod tests {
     }
 
     fn group(name: &str, ordinal: u32, other: &str) -> Arc<CompiledProgram> {
+        group_with_imports(name, ordinal, &[other])
+    }
+
+    fn group_with_imports(name: &str, ordinal: u32, others: &[&str]) -> Arc<CompiledProgram> {
         let mut wire = testing::wire_program();
         wire.signatures[0].results = ResultContract::Returns(vec![RuntimeRep::LiftedRef]);
         wire.expressions.nodes[0] =
@@ -1391,14 +1395,23 @@ mod tests {
         if let tidepool_repr::execution_schema::Group::NonRecursive(top) = &mut wire.bindings[0] {
             top.identity = testing::identity("Fixture", name);
         }
-        let imported = testing::identity("Fixture", other);
-        wire.globals.push(GlobalDecl {
-            identity: imported.clone(),
-            rep: RuntimeRep::LiftedRef,
-            entry_signature: Some(SignatureId(0)),
-            required_evaluated: false,
-            required_generation: None,
-        });
+        let imports = others
+            .iter()
+            .map(|other| {
+                let imported = testing::identity("Fixture", other);
+                wire.globals.push(GlobalDecl {
+                    identity: imported.clone(),
+                    rep: RuntimeRep::LiftedRef,
+                    entry_signature: Some(SignatureId(0)),
+                    required_evaluated: false,
+                    required_generation: None,
+                });
+                ImportOwner::Source {
+                    version: ModuleVersion([1; 32]),
+                    binder: imported,
+                }
+            })
+            .collect();
         let group = CertifiedGroup::admit(
             CachedHomeOwner {
                 unit: "fixture".into(),
@@ -1408,10 +1421,7 @@ mod tests {
                 product_sha256: [3; 32],
             },
             testing::projected_group(wire, ordinal).unwrap(),
-            vec![ImportOwner::Source {
-                version: ModuleVersion([1; 32]),
-                binder: imported,
-            }],
+            imports,
         )
         .unwrap();
         Arc::new(CompiledProgram::compile_certified_group(&group).unwrap())
@@ -1829,6 +1839,195 @@ mod tests {
         receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
         assert_eq!(receiver.handle_count(), 0);
         assert_eq!(receiver.residency().root_cells, 0);
+    }
+
+    #[test]
+    fn shared_site_chain_keeps_target_slots_and_parcel_graph_linear() {
+        use tidepool_repr::shared_union::SharedUnion;
+        let options = PreparedMachineOptions {
+            nursery_bytes: 4096,
+        };
+        let producer_code = Arc::new(super::super::tests::boxed_shape_program(930, 931));
+        let issuer_code = super::super::tests::declaring_site_image(602);
+        let chain_code = group_with_imports("a", 22, &["old", "a"]);
+        for n in [8usize, 16, 32, 64] {
+            let (mut machine, producer) =
+                PreparedMachine::new_shared(producer_code.clone(), options).unwrap();
+            let offered_signature = machine.programs[&producer].program.get().top_exports
+                [&ValueId(0)]
+                .entry_signature
+                .clone();
+            let mut issuers = Vec::new();
+            let mut tokens = Vec::new();
+            for _ in 0..=n {
+                let issuer = machine
+                    .install_shared(issuer_code.clone(), ImportBindings::new())
+                    .unwrap();
+                let payload = machine.retain_top(producer, ValueId(0)).unwrap();
+                tokens.push(super::super::tests::claim_declaring_site(
+                    &mut machine,
+                    issuer,
+                    producer,
+                    payload,
+                    false,
+                ));
+                issuers.push(issuer);
+            }
+            // Equal compiled rows are independently installed, exact physical owners.
+            assert_eq!(issuers.iter().collect::<BTreeSet<_>>().len(), n + 1);
+            let receipt = machine
+                .install_shared_batch_with_leases(
+                    (0..=n)
+                        .map(|index| BatchProgram {
+                            image: chain_code.clone(),
+                            imports: vec![
+                                BatchImport::Existing {
+                                    handle: tokens[index],
+                                    entry_signature: offered_signature.clone(),
+                                },
+                                BatchImport::Source {
+                                    group: if index == n {
+                                        n
+                                    } else {
+                                        index.saturating_sub(1)
+                                    },
+                                    binding: ValueId(0),
+                                },
+                            ],
+                        })
+                        .collect(),
+                    vec![],
+                )
+                .unwrap();
+            assert_eq!(receipt.dependencies.components.len(), n + 1);
+            assert_eq!(
+                receipt
+                    .dependencies
+                    .components
+                    .iter()
+                    .map(|component| component.dependencies.len())
+                    .sum::<usize>(),
+                n - 1
+            );
+            let own_slot = chain_code.import_slots[0].slot;
+            let target_slot = chain_code.import_slots[1].slot;
+            for index in 0..n {
+                let slots = &machine.programs[&receipt.programs[index]].sites;
+                assert_eq!(
+                    slots[&own_slot]
+                        .to_set()
+                        .iter()
+                        .map(|site| site.owner())
+                        .collect::<BTreeSet<_>>(),
+                    BTreeSet::from([issuers[index]])
+                );
+                let expected = issuers[..index.max(1)]
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(
+                    slots[&target_slot]
+                        .to_set()
+                        .iter()
+                        .map(|site| site.owner())
+                        .collect::<BTreeSet<_>>(),
+                    expected
+                );
+            }
+            let retained = machine
+                .retain_top(receipt.programs[n - 1], ValueId(0))
+                .unwrap();
+            let unrelated_program = receipt.programs[n];
+            let unrelated_instance = Arc::downgrade(&machine.programs[&unrelated_program].instance);
+            let original_owners = issuers[..n].iter().copied().collect::<BTreeSet<_>>();
+            assert_eq!(
+                machine
+                    .handles
+                    .handle(retained.raw())
+                    .unwrap()
+                    .sites
+                    .to_set()
+                    .iter()
+                    .map(|site| site.owner())
+                    .collect::<BTreeSet<_>>(),
+                original_owners
+            );
+            for token in tokens {
+                assert!(machine.release(token));
+            }
+            let retired = machine.collect_major(machine.quiesce().unwrap()).unwrap();
+            assert!(retired.programs.contains(&unrelated_program));
+            assert!(retired.programs.contains(&issuers[n]));
+            assert!(unrelated_instance.upgrade().is_none());
+            let graph_stats = |machine: &PreparedMachine<'_>| {
+                let roots = machine.handles.site_dependency_roots().chain(
+                    machine
+                        .programs
+                        .values()
+                        .flat_map(|program| program.sites.values()),
+                );
+                let mut direct_tokens = 0;
+                let stats =
+                    SharedUnion::visit_leaves_many(roots.map(SiteDependencies::graph), |leaf| {
+                        direct_tokens += leaf.len()
+                    });
+                (stats, direct_tokens)
+            };
+            let (before, direct_tokens) = graph_stats(&machine);
+            assert_eq!(before.leaves, n);
+            assert_eq!(direct_tokens, n);
+            assert!(before.nodes <= 2 * n + 2, "shared chain: {before:?}");
+            assert!(before.edges <= 2 * n + 2, "shared chain: {before:?}");
+            let parcel = machine.export_parcel(retained).unwrap();
+            assert!(machine.release(retained));
+            drop(machine);
+            let (mut receiver, _) =
+                PreparedMachine::new_shared(producer_code.clone(), options).unwrap();
+            // Real unrelated installations offset the destination's physical IDs.
+            for _ in 0..(3 * n) {
+                receiver
+                    .install_shared(producer_code.clone(), ImportBindings::new())
+                    .unwrap();
+            }
+            let imported = receiver.import_parcel(parcel, RealmId::ROOT).unwrap();
+            for (_, handle) in imported.imports {
+                assert!(receiver.release(handle));
+            }
+            receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
+            let mapped = receiver
+                .handles
+                .handle(imported.value.raw())
+                .unwrap()
+                .sites
+                .to_set();
+            assert_eq!(mapped.len(), n);
+            assert!(mapped
+                .iter()
+                .all(|site| !original_owners.contains(&site.owner())));
+            for site in &mapped {
+                assert_eq!(
+                    receiver.programs[&site.owner()]
+                        .program
+                        .get()
+                        .definition_facts()
+                        .sites[site.row()]
+                    .site,
+                    602
+                );
+            }
+            let (after, direct_tokens) = graph_stats(&receiver);
+            assert_eq!(after.leaves, n, "parcel roots share one remapping memo");
+            assert_eq!(direct_tokens, n);
+            assert!(after.nodes <= 6 * n + 4, "remapped shared chain: {after:?}");
+            assert!(after.edges <= 8 * n + 4, "remapped shared chain: {after:?}");
+            println!("shared site graph n={n}: before={before:?}, after={after:?}, direct_tokens={direct_tokens}");
+            let repeated = receiver.export_parcel(imported.value).unwrap();
+            drop(repeated);
+            assert!(receiver.release(imported.value));
+            receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
+            assert_eq!(receiver.handle_count(), 0);
+            assert_eq!(receiver.residency().root_cells, 0);
+        }
     }
 
     #[test]

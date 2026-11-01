@@ -10492,7 +10492,7 @@ mod tests {
         assert_eq!(machine.disposition(), MachineDisposition::Reusable);
     }
 
-    fn declaring_site_image(site: u64) -> Arc<CompiledProgram> {
+    pub(super) fn declaring_site_image(site: u64) -> Arc<CompiledProgram> {
         use tidepool_repr::execution_schema::{SiteDelivery, SiteRow, TypeNodeId};
         let mut wire = testing::wire_program();
         wire.types = testing::closed_type_graph(
