@@ -11862,7 +11862,6 @@ where
                 Ok((admission, leased_input))
             })
             .await?;
-        let check_specification = specification.clone();
         let check_admission = admission.clone();
         let check_source = context.source_dependency().clone();
         let compiler_work =
@@ -38358,8 +38357,12 @@ let execution = Arc::new(execution);
             else {
                 panic!("authored type error must retain GHC diagnostics");
             };
-            assert!(diagnostics.iter().any(|diagnostic| diagnostic.severity
-                == tidepool_toolchain::diag::DiagnosticSeverity::Error));
+            assert!(
+                diagnostics.iter().any(|diagnostic| diagnostic.severity
+                    == tidepool_toolchain::diag::DiagnosticSeverity::Error
+                    && diagnostic.message.contains('x')),
+                "{diagnostics:?}"
+            );
             assert!(
                 diagnostics
                     .iter()
@@ -38405,7 +38408,10 @@ let execution = Arc::new(execution);
                 };
                 displayed.push_str(&output);
             }
-            assert!(displayed.contains("42"), "{displayed}");
+            assert!(
+                displayed.lines().any(|line| line.trim() == "42"),
+                "{displayed}"
+            );
             drop(dependencies);
         })
         .await;
