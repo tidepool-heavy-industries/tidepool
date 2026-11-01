@@ -707,6 +707,35 @@ async fn public_replace_spec_pins_admitted_handler_and_refuses_changed_surface()
             let children = supplied_children(&host.context).await;
             let current = children[0].policy.clone();
             let admitted_endpoint = current.snapshot_for_request().unwrap();
+            let handler = admitted_endpoint
+                .tools()
+                .iter()
+                .find(|tool| tool.name() == "distinctive")
+                .unwrap();
+            assert_eq!(
+                handler.scheduling(),
+                exomonad_tool::ToolScheduling::Concurrent
+            );
+            assert!(!handler
+                .effect_keys()
+                .contains(&exomonad_tool::ToolEffectKey::Reload));
+            assert!(!handler
+                .effect_keys()
+                .contains(&exomonad_tool::ToolEffectKey::ContextReadWrite));
+            let notebook = admitted_endpoint
+                .tools()
+                .iter()
+                .find(|tool| {
+                    tool.implementation() == exomonad_tool::ToolImplementation::HaskellCell
+                })
+                .unwrap();
+            assert_eq!(
+                notebook.scheduling(),
+                exomonad_tool::ToolScheduling::ContextOrdered
+            );
+            assert!(notebook
+                .effect_keys()
+                .contains(&exomonad_tool::ToolEffectKey::Reload));
             let old_call =
                 tokio::spawn(async move { supplied_probe(admitted_endpoint.as_ref(), true).await });
             let held = tokio::time::timeout(COLD_DEBUG_CELL_SETTLEMENT_BUDGET, admitted.recv())

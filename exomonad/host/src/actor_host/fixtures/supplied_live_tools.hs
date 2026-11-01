@@ -17,7 +17,7 @@ data Probe = Probe { number :: Int, hold :: Bool }
   deriving (Generic, FromJSON, JsonSchema)
 
 data SuppliedTools effects mode = SuppliedTools
-  { distinctive :: mode :- Sync (Call Probe Int)
+  { distinctive :: mode :- Call Probe Int
   , notebook :: HaskellTools effects mode
   } deriving Generic
 
@@ -25,7 +25,7 @@ actualSpec :: Int -> Text
            -> AgentSpec (SuppliedTools '[Replies, Jev]) '[Replies, Jev]
 actualSpec offset description = defaultSpec
   { specTools = SuppliedTools
-      { distinctive = presentWith presentJson $ syncTool description $ \(Probe value held) -> do
+      { distinctive = presentWith presentJson $ tool description $ \(Probe value held) -> do
           if held then do
             _ <- send (JevAskWith "supplied-admitted-handler")
             pure ()
