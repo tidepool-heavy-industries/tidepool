@@ -318,6 +318,7 @@ pub fn commands() -> Effect {
                     ("CommandInvalid", vec![HsType::Text]),
                     ("CommandUnauthorized", vec![]),
                     ("CommandOutputPending", vec![]),
+                    ("CommandStreamsUnavailable", vec![HsType::Text]),
                     ("CommandInputRejected", vec![HsType::Text]),
                     ("CommandInputAcceptedCloseUnconfirmed", vec![HsType::Text]),
                 ],

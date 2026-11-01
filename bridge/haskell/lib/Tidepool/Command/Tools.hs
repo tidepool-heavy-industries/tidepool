@@ -442,6 +442,10 @@ readRetained ReadOutput {session_id = key, stream = selected, offset = position,
         Left Cmd.CommandJobNotFound ->
           let message = jobNotFoundGuidance key
            in pure $ boundedResult budget (result (Rejected OpReadOutput (Just key) message NoSideEffect) message)
+        Left issue@(Cmd.CommandStreamsUnavailable _) ->
+          let detail = Cmd.renderCommandError issue
+           in pure $ boundedResult budget (result (Rejected OpReadOutput (Just key) detail NoSideEffect)
+                (boundedErrorPresentation budget "Output unavailable: " detail ""))
         Left issue ->
           let detail = Cmd.renderCommandError issue
               recovery = readRecovery key selectedStream offset

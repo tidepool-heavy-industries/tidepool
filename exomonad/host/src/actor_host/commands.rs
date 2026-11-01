@@ -25,7 +25,7 @@ impl OutputReadiness {
         match self {
             Self::Pending => Err(CommandError::CommandOutputPending),
             Self::Ready => Ok(()),
-            Self::Finished(result) => Err(CommandError::CommandUnavailable(format!(
+            Self::Finished(result) => Err(CommandError::CommandStreamsUnavailable(format!(
                 "command terminated before output streams became available: {:?}",
                 result.outcome
             ))),
@@ -105,17 +105,9 @@ impl HostCommandBackend {
             .ok_or(CommandError::CommandOutputPending)
     }
 
-    async fn fail_after_admission(&self, id: &str, detail: String) -> String {
-        match self.resources.cancel(&self.actor, id).await {
-            Ok(Resource::CleanupUnconfirmed { detail: cleanup }) => {
-                format!("{detail}; resource cleanup is unconfirmed: {cleanup}")
-            }
-            Ok(Resource::Admitted { .. } | Resource::Running | Resource::Queued) => {
-                format!("{detail}; resource cleanup remains pending")
-            }
-            Ok(_) => detail,
-            Err(error) => format!("{detail}; resource cleanup is unconfirmed: {error}"),
-        }
+    async fn fail_after_admission(&self, id: &str, outcome: CommandOutcome) -> CommandResult {
+        let cleanup = resource_cleanup(self.resources.cancel(&self.actor, id).await);
+        CommandResult { outcome, cleanup }
     }
 
     async fn execute_inner(
@@ -175,10 +167,10 @@ impl HostCommandBackend {
         ) {
             Ok(boundary) => boundary,
             Err(error) => {
-                return Err(self
+                return Ok(self
                     .fail_after_admission(
                         id,
-                        format!(
+                        CommandOutcome::CommandFailed(format!(
                             "this actor cannot run a command in {}: {error}; it may run in {}{}",
                             directory.display(),
                             self.roots.directory.display(),
@@ -187,7 +179,7 @@ impl HostCommandBackend {
                             } else {
                                 ", and has no repository write authority"
                             },
-                        ),
+                        )),
                     )
                     .await);
             }
@@ -205,15 +197,23 @@ impl HostCommandBackend {
         }) {
             Ok(command) => Arc::new(command),
             Err(error) => {
-                return Err(self
-                    .fail_after_admission(id, format!("command spawn failed: {error}"))
+                return Ok(self
+                    .fail_after_admission(
+                        id,
+                        CommandOutcome::CommandFailed(format!("command spawn failed: {error}")),
+                    )
                     .await);
             }
         };
         *self.running.lock() = Some(Arc::clone(&command));
         if let Err(error) = self.resources.started(&self.actor, id).await {
-            return Err(self
-                .fail_after_admission(id, format!("command registration failed: {error}"))
+            return Ok(self
+                .fail_after_admission(
+                    id,
+                    CommandOutcome::CommandUnconfirmed(format!(
+                        "command registration failed: {error}"
+                    )),
+                )
                 .await);
         }
         self.ready.send_replace(OutputReadiness::Ready);
@@ -238,16 +238,7 @@ impl HostCommandBackend {
             .status(&self.actor, id)
             .await
             .map_err(detail)?;
-        let cleanup = match &resource {
-            Resource::Completed
-            | Resource::ResourceExhausted
-            | Resource::CancelledBeforeStart
-            | Resource::Cancelled => CommandCleanup::CommandClean,
-            Resource::CleanupUnconfirmed { detail } => {
-                CommandCleanup::CommandCleanupUnknown(detail.clone())
-            }
-            _ => CommandCleanup::CommandRetained,
-        };
+        let cleanup = resource_cleanup(Ok(resource.clone()));
         let outcome = if matches!(resource, Resource::ResourceExhausted) {
             CommandOutcome::CommandOutOfMemory(memory_mib(spec.memory))
         } else if stop_sent || matches!(resource, Resource::Cancelled) {
@@ -400,27 +391,202 @@ impl CommandBackend for HostCommandBackend {
     }
 
     fn cleanup<'a>(&'a self, id: &'a str) -> BoxFuture<'a, CommandCleanup> {
-        Box::pin(async move {
-            match self.resources.status(&self.actor, id).await {
-                Ok(
-                    Resource::Completed
-                    | Resource::ResourceExhausted
-                    | Resource::CancelledBeforeStart
-                    | Resource::Cancelled,
-                ) => CommandCleanup::CommandClean,
-                Ok(Resource::CleanupUnconfirmed { detail }) => {
-                    CommandCleanup::CommandCleanupUnknown(detail)
-                }
-                Ok(_) => CommandCleanup::CommandRetained,
-                Err(error) => CommandCleanup::CommandCleanupUnknown(error.to_string()),
-            }
-        })
+        Box::pin(async move { resource_cleanup(self.resources.status(&self.actor, id).await) })
+    }
+}
+
+fn resource_cleanup(status: std::io::Result<Resource>) -> CommandCleanup {
+    match status {
+        Ok(
+            Resource::Completed
+            | Resource::ResourceExhausted
+            | Resource::CancelledBeforeStart
+            | Resource::Cancelled,
+        ) => CommandCleanup::CommandClean,
+        Ok(Resource::CleanupUnconfirmed { detail }) => {
+            CommandCleanup::CommandCleanupUnknown(detail)
+        }
+        Ok(_) => CommandCleanup::CommandRetained,
+        Err(error) => CommandCleanup::CommandCleanupUnknown(error.to_string()),
     }
 }
 
 #[cfg(test)]
 mod readiness_tests {
     use super::*;
+
+    fn resource_owner() -> Arc<exomonad_node::command_resources::CommandResources> {
+        exomonad_node::command_resources::CommandResources::delegated(
+            exomonad_node::command_resources::CommandResourcePolicy {
+                general_bytes: 64 * 1024 * 1024,
+                protected_bytes: 0,
+                swap_max_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn test_backend(
+        resources: Arc<CommandResourceClient>,
+        directory: &std::path::Path,
+    ) -> HostCommandBackend {
+        HostCommandBackend::new(
+            resources,
+            exomonad_actor::ActorRef::first(exomonad_actor::ActorId(1)),
+            super::super::ResidentCommandRoots {
+                directory: directory.to_owned(),
+                protected: Vec::new(),
+                writable: Vec::new(),
+                custody: false,
+            },
+            std::env::current_exe().unwrap(),
+        )
+    }
+
+    fn test_spec(directory: Option<&str>) -> CommandSpec {
+        CommandSpec {
+            argv: vec!["must-not-start-for-missing-directory".into()],
+            directory: directory.map(str::to_owned),
+            environment: Vec::new(),
+            memory: 32 * 1024 * 1024,
+            input: CommandInput::ClosedInput,
+            source_capture: tidepool_bridge_effects::CommandSourceCapture::NoCapture,
+        }
+    }
+
+    #[tokio::test]
+    async fn nonexistent_directory_is_failed_with_actual_clean_custody_and_no_streams() {
+        use exomonad_node::command_resources::CommandRunIdentity;
+        let directory = tempfile::tempdir().unwrap();
+        let owner = resource_owner();
+        let resources = CommandResourceClient::local(
+            owner.clone(),
+            CommandRunIdentity::new("directory-refusal".into(), 1).unwrap(),
+        )
+        .unwrap();
+        let backend = test_backend(resources.clone(), directory.path());
+        assert!(matches!(
+            backend.output("missing-directory", 16).await,
+            Err(CommandError::CommandOutputPending)
+        ));
+        let (phase, observed) = watch::channel(CommandStatus::CommandQueued);
+        let result = backend
+            .execute("missing-directory", test_spec(Some("nonexistent")), phase)
+            .await;
+        assert!(
+            matches!(&result.outcome, CommandOutcome::CommandFailed(detail) if detail.contains("cannot resolve working directory")),
+            "{result:?}"
+        );
+        assert_eq!(result.cleanup, CommandCleanup::CommandClean);
+        assert_eq!(*observed.borrow(), CommandStatus::CommandStarting);
+        assert!(
+            backend.running.lock().is_none(),
+            "no HostCommand was spawned"
+        );
+        assert!(matches!(
+            resources
+                .status(&backend.actor, "missing-directory")
+                .await
+                .unwrap(),
+            Resource::CancelledBeforeStart | Resource::Cancelled
+        ));
+        assert_eq!(owner.observation().retained_allocations, 0);
+        for _ in 0..2 {
+            assert!(matches!(
+                backend.output("missing-directory", 16).await,
+                Err(CommandError::CommandStreamsUnavailable(_))
+            ));
+            assert!(matches!(
+                backend
+                    .read(
+                        "missing-directory",
+                        CommandStream::Stdout,
+                        CommandPosition::OutputBeginning
+                    )
+                    .await,
+                Err(CommandError::CommandStreamsUnavailable(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_registration_ack_after_real_spawn_stays_unconfirmed_with_actual_cleanup() {
+        use exomonad_node::command_resources::{service, CommandRunIdentity};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::{UnixListener, UnixStream},
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let owner = resource_owner();
+        let real_path = directory.path().join("owner.sock");
+        let listener = UnixListener::bind(&real_path).unwrap();
+        let service_task = tokio::spawn(service::serve(listener, owner.clone()));
+        let proxy_path = directory.path().join("proxy.sock");
+        let listener = UnixListener::bind(&proxy_path).unwrap();
+        let registrations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = registrations.clone();
+        let proxy = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut downstream = BufReader::new(stream);
+                let mut request = String::new();
+                downstream.read_line(&mut request).await.unwrap();
+                let parsed: serde_json::Value = serde_json::from_str(&request).unwrap();
+                let mut upstream = BufReader::new(UnixStream::connect(&real_path).await.unwrap());
+                upstream
+                    .get_mut()
+                    .write_all(request.as_bytes())
+                    .await
+                    .unwrap();
+                let mut response = String::new();
+                upstream.read_line(&mut response).await.unwrap();
+                if parsed["request"]["operation"] == "started" {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // The real owner accepted registration; only its reply is lost.
+                    response = "invalid registration acknowledgement\n".into();
+                }
+                downstream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let resources = CommandResourceClient::connect(
+            proxy_path,
+            CommandRunIdentity::new("registration-loss".into(), 1).unwrap(),
+            owner.policy(),
+        )
+        .await
+        .unwrap();
+        let backend = test_backend(resources.clone(), directory.path());
+        let (phase, _) = watch::channel(CommandStatus::CommandQueued);
+        let result = backend
+            .execute("registration-loss", test_spec(None), phase)
+            .await;
+        assert_eq!(registrations.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let command = backend
+            .running
+            .lock()
+            .clone()
+            .expect("the OS process actually started before registration");
+        command.wait().await.unwrap();
+        assert!(
+            matches!(&result.outcome, CommandOutcome::CommandUnconfirmed(detail) if detail.contains("command registration failed")),
+            "{result:?}"
+        );
+        assert_eq!(result.cleanup, CommandCleanup::CommandClean);
+        assert_eq!(owner.observation().retained_allocations, 0);
+        assert!(matches!(
+            backend.output("registration-loss", 16).await,
+            Err(CommandError::CommandStreamsUnavailable(_))
+        ));
+        proxy.abort();
+        service_task.abort();
+        assert!(proxy.await.unwrap_err().is_cancelled());
+        assert!(service_task.await.unwrap_err().is_cancelled());
+    }
 
     #[tokio::test]
     async fn terminal_input_refusal_is_clean_before_resource_admission_or_output() {
@@ -491,7 +657,7 @@ mod readiness_tests {
         assert!(backend.running.lock().is_none());
         assert!(matches!(
             backend.output("terminal-refusal", 16).await,
-            Err(CommandError::CommandUnavailable(_))
+            Err(CommandError::CommandStreamsUnavailable(_))
         ));
         assert!(matches!(
             backend
@@ -501,7 +667,7 @@ mod readiness_tests {
                     CommandPosition::OutputBeginning
                 )
                 .await,
-            Err(CommandError::CommandUnavailable(_))
+            Err(CommandError::CommandStreamsUnavailable(_))
         ));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept(),)
@@ -572,7 +738,7 @@ mod readiness_tests {
             });
             assert!(matches!(
                 state.check(),
-                Err(CommandError::CommandUnavailable(_))
+                Err(CommandError::CommandStreamsUnavailable(_))
             ));
         }
     }

@@ -309,10 +309,12 @@ impl Shared {
 
     fn unavailable_output(&self) -> CommandError {
         match &*self.phase.borrow() {
-            CommandStatus::CommandFinished(result) => CommandError::CommandUnavailable(format!(
-                "command terminated without confirmed output streams: {:?}; cleanup: {:?}",
-                result.outcome, result.cleanup
-            )),
+            CommandStatus::CommandFinished(result) => {
+                CommandError::CommandStreamsUnavailable(format!(
+                    "command terminated without confirmed output streams: {:?}; cleanup: {:?}",
+                    result.outcome, result.cleanup
+                ))
+            }
             _ => CommandError::CommandOutputPending,
         }
     }
@@ -1678,6 +1680,27 @@ mod bounded_backend_tests {
             completion: Mutex::new(None),
             supplied: watch::channel(false).0,
         }
+    }
+
+    #[test]
+    fn no_backend_terminal_output_is_permanently_unavailable_not_pending() {
+        let shared = test_shared(CommandStatus::CommandStarting, None);
+        assert_eq!(
+            shared.unavailable_output(),
+            CommandError::CommandOutputPending
+        );
+        shared.complete(CommandResult {
+            outcome: CommandOutcome::CommandUnconfirmed("deployment owner lost".into()),
+            cleanup: CommandCleanup::CommandRetained,
+        });
+        assert!(matches!(
+            shared.unavailable_output(),
+            CommandError::CommandStreamsUnavailable(_)
+        ));
+        assert!(
+            shared.unstarted_output().is_none(),
+            "uncertain start cannot fabricate empty EOF"
+        );
     }
 
     struct RetirementBackend {

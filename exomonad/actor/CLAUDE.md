@@ -172,6 +172,13 @@ presentation consumes its retained value rather than requiring a live job lookup
 Report capture is explicit and may lose access to output after resource release
 without changing a retained completion or previously captured report.
 
+Command start refusal and process uncertainty retain separate outcomes. A proven
+pre-spawn failure is failed even when resource retirement needs more observation;
+a lost post-spawn acknowledgement remains unconfirmed. Cleanup always comes from
+the resource owner. A terminal backend that never made streams available issues
+`CommandStreamsUnavailable`; presentation must not suggest reading that job again.
+Pending streams and recoverable transport failures retain their separate advice.
+
 Status and retained-output inspection contracts are summarized in
 [inspection-contract.md](inspection-contract.md).
 Wait and cancellation boundaries are summarized in

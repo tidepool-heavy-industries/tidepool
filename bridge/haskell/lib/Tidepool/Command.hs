@@ -238,6 +238,8 @@ renderCommandError failure = case failure of
   CommandInvalid detail -> "the command itself is not runnable: " <> detail
   CommandOutputPending ->
     "the command has not opened its output streams yet; await it, or observe it later"
+  CommandStreamsUnavailable detail ->
+    "this command finished without available output streams; reading it again cannot recover output: " <> detail
   CommandInputRejected detail -> "input was not sent: " <> detail
   CommandInputAcceptedCloseUnconfirmed detail ->
     "input was sent but closing the stream is unconfirmed: " <> detail
