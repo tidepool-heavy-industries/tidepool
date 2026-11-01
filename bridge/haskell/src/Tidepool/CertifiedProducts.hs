@@ -80,6 +80,8 @@ import Tidepool.ExactScope
   , WorldOriginalReference, worldOriginalReferenceOwner, worldOriginalReferenceBindings
   , CanonicalInterfaceProof, canonicalCertificateSha256, canonicalSourceSha256, originalGroupFromProjected
   , canonicalInterfaceInput, canonicalProofOriginalBody )
+import qualified Tidepool.EffectSchema as Effect
+import Tidepool.CborEncode (encodeAsks)
 import Tidepool.NativeOriginalCensus qualified as Native
 import Tidepool.OriginalProductRoots
   ( ReconciledOriginalProducts, reconcileOriginalProducts, unrecoveredExactProducts
@@ -929,7 +931,7 @@ encodeCertifiedProducts env sourceRecipe interfaces finalized cached exact fresh
           case sequence candidates of
             Left reason -> pure (Left reason)
             Right captured -> fmap (fmap (\(bytes,_,(),_) -> bytes)) $
-              encodeCertifiedOriginalProductsWithCapture Nothing Nothing Nothing [] Map.empty issued Map.empty OrdinaryProductFacts Map.empty Map.empty reconciled env sourceRecipe
+              encodeCertifiedOriginalProductsWithCapture Nothing Nothing Nothing [] Map.empty issued Map.empty OrdinaryProductFacts Map.empty Map.empty Map.empty reconciled env sourceRecipe
                 interfaces finalized exact fresh targets (DataOnlyTargets captured) evidence productBytes evidenceBytes
 
 -- Prior facts come from this same issuer's completed stage. They add imported
@@ -939,6 +941,7 @@ encodeCertifiedOriginalProductsWithPrior
   -> [(FilePath,BS.ByteString)] -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
   -> PackageLinkIndex
   -> Map.Map SymbolIdentity WorldOriginalReference -> CertifiedProductKind
+  -> Map.Map (T.Text,T.Text,Word) [Effect.YieldSite]
   -> Map.Map (String,String) CanonicalInterfaceProof
   -> Map.Map (T.Text,T.Text) (T.Text,T.Text,T.Text,T.Text)
   -> ReconciledOriginalProducts
@@ -947,8 +950,8 @@ encodeCertifiedOriginalProductsWithPrior
   -> [(String, WireProgram)] -> [PreparedPackageTarget]
   -> DependencyEvidence -> BS.ByteString -> BS.ByteString
   -> IO (Either String (BS.ByteString, Map.Map (String,String) String, TargetCertificationContext, [(FilePath,BS.ByteString)]))
-encodeCertifiedOriginalProductsWithPrior outDir prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact fresh targets validationTargets =
-  encodeCertifiedOriginalProductsWithCapture (Just outDir) prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind retained emittedSeals reconciled env sourceRecipe interfaces finalized exact fresh targets (NativeTargets cached validationTargets)
+encodeCertifiedOriginalProductsWithPrior outDir prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact fresh targets validationTargets =
+  encodeCertifiedOriginalProductsWithCapture (Just outDir) prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact fresh targets (NativeTargets cached validationTargets)
 
 -- Only the standalone DATA wrapper can select this mode. Native certification
 -- always retains the opaque final package targets, independent of output paths.
@@ -961,6 +964,7 @@ encodeCertifiedOriginalProductsWithCapture
   -> [(FilePath,BS.ByteString)] -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
   -> PackageLinkIndex
   -> Map.Map SymbolIdentity WorldOriginalReference -> CertifiedProductKind
+  -> Map.Map (T.Text,T.Text,Word) [Effect.YieldSite]
   -> Map.Map (String,String) CanonicalInterfaceProof
   -> Map.Map (T.Text,T.Text) (T.Text,T.Text,T.Text,T.Text)
   -> ReconciledOriginalProducts
@@ -969,8 +973,11 @@ encodeCertifiedOriginalProductsWithCapture
   -> [(String, WireProgram)] -> TargetValidation result
   -> DependencyEvidence -> BS.ByteString -> BS.ByteString
   -> IO (Either String (BS.ByteString, Map.Map (String,String) String, result, [(FilePath,BS.ByteString)]))
-encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind retained emittedSeals reconciled env sourceRecipe interfaces finalized exact fresh targets validation evidence productBytes evidenceBytes = do
-  let validationTargets = case validation of
+encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact fresh targets validation evidence productBytes evidenceBytes = do
+  let withTypedSites = case validation of
+        DataOnlyTargets _ -> False
+        NativeTargets _ _ -> True
+      validationTargets = case validation of
         DataOnlyTargets _ -> []
         NativeTargets _ retainedTargets -> retainedTargets
       cachedInputs = case validation of
@@ -1104,6 +1111,22 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
            | scope <- maybe [] pure exact, iface <- scopeValueInterfaces scope])
       allGlobals =
         [ (product, group) | product <- products, group <- productGroups product ]
+      emptyFreshGroups = Set.fromList [(unit,name,fromIntegral (projectedOriginalOrdinal group))
+        | (unit,name,_,groups) <- fresh, group <- groups, null (projectedSites (projectedBody group))]
+      siteMetadata product ordinal | not withTypedSites = Right Nothing
+      siteMetadata product ordinal = case productOrigin product of
+        CachedProduct admission -> Right (Native.nativeCensusGroupSiteMetadata
+          (admittedCandidateNativeCensus admission) ordinal)
+        _ -> case Map.lookup (productUnit product,productModule product,ordinal) typedMetadata of
+          Just sites -> Right (Just (toStrictByteString (encodeAsks sites)))
+          Nothing | Set.member (productUnit product,productModule product,ordinal) emptyFreshGroups ->
+              Right (Just (toStrictByteString (encodeAsks [])))
+          _ -> Left "fresh original group lacks producer-sealed typed-site metadata"
+      moduleSiteMetadata = sequence
+        [ (\bytes -> ((productUnit product,productModule product,candidateGroupOrdinal group),bytes)) <$>
+            siteMetadata product (candidateGroupOrdinal group)
+        | (product,group) <- allGlobals ]
+
       inventoryRefusals =
         [ConflictingInterfaceSeals owner (Set.size seals) (take 2 (Set.toAscList seals))
         | (owner,seals) <- Map.toAscList interfaceSeals
@@ -1219,7 +1242,8 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
       emitCount timing "certified_package_reference_bytes" (sum [size | (_, _, size) <- validated])
       emitCount timing "certified_package_captured_interface_bytes"
         (sum [fromIntegral (BS.length bytes) | (_,bytes) <- packageInterfaceWrites])
-      let failures = either (:[]) (const []) owned
+      let failures = either (:[]) (const []) moduleSiteMetadata
+            ++ either (:[]) (const []) owned
             ++ [reason | Left reason <- retainedPackages]
             ++ [errorText | (_, _, Left errorText) <- modules]
             ++ [errorText | (_, Left errorText) <- targetRows]
@@ -1269,10 +1293,12 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                 splitAt (length moduleRows) referenceRows
               byModule = Map.map reverse $ Map.fromListWith (++)
                 [ ((productUnit product, productModule product),
-                   [(candidateGroupOrdinal group, map encodeReference referenceIndices)])
+                   [(candidateGroupOrdinal group, map encodeReference referenceIndices,
+                     Map.findWithDefault Nothing (productUnit product,productModule product,candidateGroupOrdinal group)
+                       (Map.fromList (either (const []) id moduleSiteMetadata)))])
                 | ((product, group, _), referenceIndices) <- zip moduleRows moduleReferenceRows ]
               encodedModules =
-                [ encodeModule product (Map.findWithDefault []
+                [ encodeModule withTypedSites product (Map.findWithDefault []
                     (productUnit product, productModule product) byModule)
                 | product <- products ]
               encodedTargets =
@@ -1324,7 +1350,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                   list id encodedModules : list id encodedTargets : drop 1 originalFields ++ [encodedPackageLinks])
                 SegmentOriginalFacts -> array (encodeString "segment-originals" : originalFields ++ [encodedPackageLinks])
               certificateBytes = toStrictByteString $
-                array [encodeString "TPCERT",encodeWord 13,payload]
+                array [encodeString "TPCERT",encodeWord (if withTypedSites then 14 else 13),payload]
               priorPackages = maybe Map.empty targetModulePackages prior
               currentPackages = Map.map Set.findMin packages
               packageConflicts = Map.intersectionWith (\(_,left) (_,right) -> left /= right) currentPackages priorPackages
@@ -1533,7 +1559,7 @@ certifyItemProducts env context selection = do
     additions <- catMaybes <$> sequence validated
     validateTargetOriginalUses (itemSelectionTarget selection) context (itemSelectionLocalHomeBindings selection) witnesses
       (Set.fromList [(reference,binder) | (_,reference,binder) <- Map.keys (itemSelectionOriginalRoots selection)])
-    let bytes = toStrictByteString $ array [encodeString "TPCERT",encodeWord 13,
+    let bytes = toStrictByteString $ array [encodeString "TPCERT",encodeWord 14,
           array [encodeString "segment-item",list encodeFullWitness witnesses,
             list (\((unit,name),path,seal) -> array [encodeString unit,encodeString name,
               encodeString (T.pack path),encodeString seal]) additions,
@@ -2054,8 +2080,8 @@ canonicalPackageCandidates env owner declarations wired wanted = do
           Failed _ -> Failed ()
           Succeeded thing -> Succeeded thing
 
-encodeModule :: Product -> [(Word, [Encoding])] -> Encoding
-encodeModule product groups = array
+encodeModule :: Bool -> Product -> [(Word, [Encoding], Maybe BS.ByteString)] -> Encoding
+encodeModule typed product groups = array
   [ encodeString (renderProductOrigin (productOrigin product))
   , encodeString (productUnit product), encodeString (productModule product)
   , maybe encodeNull encodeString (productVersion product)
@@ -2063,7 +2089,7 @@ encodeModule product groups = array
   , encodeString (productIfaceSha product)
   , encodeString (productBytesSha product)
   , encodeString (productEvidenceSha product)
-  , list (\(ordinal, globals) -> array [encodeWord ordinal, list id globals]) groups
+  , list (\(ordinal, globals, sites) -> array ([encodeWord ordinal, list id globals] ++ [maybe encodeNull encodeBytes sites | typed])) groups
   , list (\(unit, name, sha) -> array [encodeString unit, encodeString name, encodeString sha])
       (productInterfaces product)
   ]

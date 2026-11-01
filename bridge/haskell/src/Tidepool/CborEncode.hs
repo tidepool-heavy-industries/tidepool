@@ -1,6 +1,7 @@
 module Tidepool.CborEncode
   ( encodeMetadata
   , encodeTurnOut
+  , encodeAsks
   , encodeCellOut
   , encodeBoundBinder
   , encodeTypedSegmentPlan

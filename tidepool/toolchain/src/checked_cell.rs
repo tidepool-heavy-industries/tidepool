@@ -2727,18 +2727,30 @@ pub struct SelectedNativeSites {
 
 #[derive(Clone, Debug)]
 struct IssuedNativeSite {
+    metadata: Option<Arc<crate::YieldSite>>,
     row: tidepool_repr::execution_schema::SiteRow,
     types: Arc<tidepool_repr::type_graph::TypeGraph>,
 }
 
 impl IssuedNativeSite {
     fn same_selected_acquisitions(&self, other: &Self) -> bool {
-        self.row == other.row && Arc::ptr_eq(&self.types, &other.types)
+        self.row == other.row
+            && Arc::ptr_eq(&self.types, &other.types)
+            && match (&self.metadata, &other.metadata) {
+                (Some(left), Some(right)) => left.same_metadata(right),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
 impl IssuedNativeSite {
     fn matches(&self, other: &Self) -> Result<bool, CompileError> {
+        if let (Some(left), Some(right)) = (&self.metadata, &other.metadata) {
+            if !left.same_metadata(right) {
+                return Ok(false);
+            }
+        }
         if Arc::ptr_eq(&self.types, &other.types) && self.row == other.row {
             return Ok(true);
         }
@@ -2783,18 +2795,40 @@ impl SelectedNativeSites {
         row: tidepool_repr::execution_schema::SiteRow,
         types: Arc<tidepool_repr::type_graph::TypeGraph>,
     ) -> Result<(), CompileError> {
-        let incoming = IssuedNativeSite { row, types };
-        if let Some(previous) = self.sites.get(&incoming.row.site) {
+        self.insert_issued_with_metadata(row, types, None)
+    }
+
+    pub(crate) fn insert_issued_with_metadata(
+        &mut self,
+        row: tidepool_repr::execution_schema::SiteRow,
+        types: Arc<tidepool_repr::type_graph::TypeGraph>,
+        metadata: Option<Arc<crate::YieldSite>>,
+    ) -> Result<(), CompileError> {
+        let incoming = IssuedNativeSite {
+            row,
+            types,
+            metadata,
+        };
+        if let Some(previous) = self.sites.get_mut(&incoming.row.site) {
             if !previous.matches(&incoming)? {
                 return Err(failure(format!(
                     "selected native site metadata conflict at {}",
                     incoming.row.site
                 )));
             }
+            if incoming.metadata.is_none() {
+                previous.metadata = None;
+            }
         } else {
             self.sites.insert(incoming.row.site, incoming);
         }
         Ok(())
+    }
+
+    pub fn observations(&self) -> impl Iterator<Item = &crate::YieldSite> {
+        self.sites
+            .values()
+            .filter_map(|site| site.metadata.as_deref())
     }
 
     /// Retain issued authority atomically when live programs are composed.
@@ -2809,7 +2843,14 @@ impl SelectedNativeSites {
             }
         }
         for (id, incoming) in &other.sites {
-            self.sites.entry(*id).or_insert_with(|| incoming.clone());
+            self.sites
+                .entry(*id)
+                .and_modify(|held| {
+                    if incoming.metadata.is_none() {
+                        held.metadata = None;
+                    }
+                })
+                .or_insert_with(|| incoming.clone());
         }
         Ok(())
     }
@@ -2830,6 +2871,16 @@ impl SelectedNativeSites {
     ) -> Result<(), CompileError> {
         for observed in sites {
             if let Some(issued) = self.sites.get(&observed.site) {
+                if issued
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| !metadata.same_metadata(observed))
+                {
+                    return Err(failure(format!(
+                        "selected typed-site metadata differs at {}",
+                        observed.site
+                    )));
+                }
                 if issued.row.origin != observed.origin
                     || issued.row.ordinal != observed.ordinal
                     || issued.row.inputs.len() != observed.inputs.len()

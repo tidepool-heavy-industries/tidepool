@@ -304,6 +304,7 @@ pub(super) fn issue_planned_original_with_retained_child(
     accepted.skinny_iface_sha256 = sha(&planned_interface(&module_name));
     accepted.groups = vec![
         AcceptedGroup {
+            site_metadata: None,
             original_ordinal: 7,
             globals: vec![AcceptedGlobal {
                 identity: binder.clone(),
@@ -320,6 +321,7 @@ pub(super) fn issue_planned_original_with_retained_child(
             }],
         },
         AcceptedGroup {
+            site_metadata: None,
             original_ordinal: 11,
             globals: vec![],
         },
@@ -491,6 +493,7 @@ fn issue_planned_original_with_groups(
         .iter()
         .copied()
         .map(|original_ordinal| AcceptedGroup {
+            site_metadata: None,
             original_ordinal,
             globals: vec![],
         })

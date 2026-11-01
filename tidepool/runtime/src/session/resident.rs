@@ -592,6 +592,20 @@ impl CompiledProvenancePlan {
                     .merge(issued_sites)
                     .map_err(SessionError::Compile)?;
                 selected_sites.extend(issued_sites.ids());
+                for site in issued_sites.observations() {
+                    if let Some(previous) = provenance.sites.get(&site.site) {
+                        if !previous.same_metadata(site) {
+                            return Err(ProgramProvenanceError::SiteMetadata(YieldSiteCollision {
+                                site: site.site,
+                                first: Box::new(previous.clone()),
+                                second: Box::new(site.clone()),
+                            })
+                            .into());
+                        }
+                    } else {
+                        provenance.sites.insert(site.site, site.clone());
+                    }
+                }
             } else {
                 selected_sites.extend(
                     certification

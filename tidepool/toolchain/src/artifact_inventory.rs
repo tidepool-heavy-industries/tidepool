@@ -7980,8 +7980,18 @@ impl ArtifactView {
                 key.original_ordinal,
             )
             .ok_or_else(|| failure("selected native group lacks authenticated sites"))?;
+            let metadata = crate::certified_products::original_native_group_site_metadata(
+                product,
+                key.original_ordinal,
+            );
             for site in original.sites() {
-                sites.insert_issued(site.clone(), Arc::clone(original.types()))?;
+                sites.insert_issued_with_metadata(
+                    site.clone(),
+                    Arc::clone(original.types()),
+                    metadata
+                        .and_then(|metadata| metadata.site(site.site))
+                        .cloned(),
+                )?;
             }
         }
         Ok(sites)

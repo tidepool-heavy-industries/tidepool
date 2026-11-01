@@ -177,10 +177,78 @@ impl AuthenticatedTargetImports {
     }
 }
 
+/// Compiler-sealed typed observations paired with one exact original group.
+/// Unavailable legacy metadata is represented by None at the owning group.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TypedSiteCompanion {
+    bytes: Arc<[u8]>,
+    sites: Arc<[Arc<crate::YieldSite>]>,
+    positions: BTreeMap<u64, usize>,
+}
+
+impl TypedSiteCompanion {
+    fn decode(bytes: &[u8], operation: &InventoryOperation) -> CertResult<Arc<Self>> {
+        let value = operation.decode_value(bytes, COMPILER_RECEIPT_BYTES_LIMIT)?;
+        let sites = crate::turn_observations::decode_turn_yield_sites(&value)
+            .map_err(|_| CertificationError::Receipt("original typed-site companion"))?;
+        let mut ids = BTreeSet::new();
+        if sites.iter().any(|site| {
+            !ids.insert(site.site) || site.input_type_witnesses.len() != site.inputs.len()
+        }) {
+            return Err(CertificationError::Receipt(
+                "original typed-site companion census",
+            ));
+        }
+        let positions = sites
+            .iter()
+            .enumerate()
+            .map(|(index, site)| (site.site, index))
+            .collect();
+        Ok(Arc::new(Self {
+            bytes: bytes.into(),
+            sites: sites.into_iter().map(Arc::new).collect(),
+            positions,
+        }))
+    }
+
+    fn validate_for(&self, group: &ProjectedGroup) -> CertResult<()> {
+        let rows = group.definitions().sites();
+        if rows.len() != self.sites.len()
+            || rows.iter().any(|row| {
+                self.site(row.site).is_none_or(|site| {
+                    site.origin != row.origin
+                        || site.ordinal != row.ordinal
+                        || site.inputs.len() != row.inputs.len()
+                })
+            })
+        {
+            return Err(CertificationError::Mismatch("original typed-site group"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn site(&self, id: u64) -> Option<&Arc<crate::YieldSite>> {
+        self.positions.get(&id).map(|index| &self.sites[*index])
+    }
+}
+
+fn decode_site_companion(
+    value: &Value,
+    operation: &InventoryOperation,
+) -> CertResult<Arc<TypedSiteCompanion>> {
+    let Value::Bytes(bytes) = value else {
+        return Err(CertificationError::Receipt(
+            "original typed-site companion bytes",
+        ));
+    };
+    TypedSiteCompanion::decode(bytes, operation)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AcceptedGroup {
     pub original_ordinal: u32,
     pub globals: Vec<AcceptedGlobal>,
+    pub site_metadata: Option<Arc<TypedSiteCompanion>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1245,6 +1313,7 @@ pub struct PendingCertifiedGroup {
     owner: CachedHomeOwner,
     group: Arc<ProjectedGroup>,
     imports: Arc<[PendingImportOwner]>,
+    site_metadata: Option<Arc<TypedSiteCompanion>>,
 }
 
 /// Candidate rows and their exact original descriptors share one certification owner.
@@ -2319,6 +2388,7 @@ impl PendingCertifiedGroup {
         self.origin == original.origin
             && self.owner == original.owner
             && Arc::ptr_eq(&self.group, &original.group)
+            && self.site_metadata == original.site_metadata
     }
 
     pub(crate) fn same_issuance(&self, other: &Self) -> bool {
@@ -2326,6 +2396,7 @@ impl PendingCertifiedGroup {
             && self.owner == other.owner
             && Arc::ptr_eq(&self.group, &other.group)
             && Arc::ptr_eq(&self.imports, &other.imports)
+            && self.site_metadata == other.site_metadata
     }
 
     pub(crate) fn compare_issuance(&self, other: &Self) -> NativeGroupIssuanceComparison {
@@ -2371,6 +2442,7 @@ pub(crate) struct AuthenticatedOriginalGroup {
     owner: CachedHomeOwner,
     group: Arc<ProjectedGroup>,
     imports: Arc<[ReceiptImportOwner]>,
+    site_metadata: Option<Arc<TypedSiteCompanion>>,
 }
 
 #[cfg(test)]
@@ -2401,6 +2473,7 @@ impl AuthenticatedOriginalGroup {
         #[cfg(test)]
         ADMITTED_ORIGINAL_GROUP_ROWS.with(|count| count.set(count.get() + 1));
         Ok(PendingCertifiedGroup {
+            site_metadata: self.site_metadata.clone(),
             origin: self.origin,
             owner: self.owner.clone(),
             group: Arc::clone(&self.group),
@@ -2680,6 +2753,17 @@ pub(crate) fn original_native_group_definitions(
     Some(witness.group(original_ordinal)?.group().definitions())
 }
 
+pub(crate) fn original_native_group_site_metadata(
+    product: &crate::recovery_artifacts::CertifiedRecoveryProduct,
+    ordinal: u32,
+) -> Option<&Arc<TypedSiteCompanion>> {
+    let witness = product.original_native();
+    if !witness.matches_original(product) {
+        return None;
+    }
+    witness.group(ordinal)?.site_metadata.as_ref()
+}
+
 /// Exact import identities authenticated with one immutable original body.
 /// Reading these facts neither admits that body nor supplies retained values.
 pub(crate) fn original_native_group_imports(
@@ -2707,6 +2791,24 @@ fn retain_authenticated_original_native(
             "original native witness owner",
         ));
     }
+    let groups = groups
+        .into_iter()
+        .map(|group| {
+            let metadata = witness
+                .site_metadata
+                .get(&group.group.original_ordinal())
+                .cloned();
+            if let Some(metadata) = &metadata {
+                metadata.validate_for(&group.group)?;
+            }
+            if group.site_metadata.is_some() && group.site_metadata != metadata {
+                return Err(CertificationError::Mismatch("original typed-site receipt"));
+            }
+            let mut group = Arc::unwrap_or_clone(group);
+            group.site_metadata = metadata;
+            Ok(Arc::new(group))
+        })
+        .collect::<CertResult<Vec<_>>>()?;
     let mut group_positions = BTreeMap::new();
     for (position, group) in groups.iter().enumerate() {
         if group_positions
@@ -3579,6 +3681,7 @@ fn decode_receipt_value_in(
         let globals = array(value)?;
         dictionary.resolve_with_operation(globals, operation)
     };
+    let typed_sites = number(&array(&value)?[1])? == 14;
     let modules = array(modules_value)?;
     let modules = modules
         .iter()
@@ -3594,8 +3697,17 @@ fn decode_receipt_value_in(
             let groups = groups
                 .iter()
                 .map(|group| {
-                    let row = sized(group, 2)?;
+                    let row = sized(group, if typed_sites { 3 } else { 2 })?;
                     Ok(AcceptedGroup {
+                        site_metadata: if typed_sites {
+                            if origin == ProductOrigin::Cached && matches!(row[2], Value::Null) {
+                                None
+                            } else {
+                                Some(decode_site_companion(&row[2], operation)?)
+                            }
+                        } else {
+                            None
+                        },
                         original_ordinal: u32::try_from(number(&row[0])?)
                             .map_err(|_| CertificationError::Receipt("group ordinal"))?,
                         globals: read_globals(&row[1])?,
@@ -3763,11 +3875,11 @@ fn product_receipt_payload(value: &Value) -> CertResult<&[Value]> {
         return Err(CertificationError::Receipt("receipt header"));
     }
     let version = number(&header[1])?;
-    if version != 13 {
+    if !matches!(version, 13 | 14) {
         return Err(CertificationError::UnsupportedVersion {
             format: CertificationFormat::ProductReceipt,
             found: version,
-            expected: 13,
+            expected: 14,
         });
     }
     if header.len() != 3 {
@@ -9185,6 +9297,7 @@ fn append_original_selection(
             if (current.origin != ProductOrigin::Cached && !shared)
                 || current.group != group.group
                 || current.imports != group.imports
+                || current.site_metadata != group.site_metadata
             {
                 return Err(original_group_conflict(
                     &current.owner,
@@ -9506,6 +9619,7 @@ pub(crate) struct HomeCertification {
     execution_source_sha256: Option<[u8; 32]>,
     finalized_module_sha256: Option<[u8; 32]>,
     groups: Vec<(u32, Vec<SymbolIdentity>, Vec<AcceptedGlobal>)>,
+    site_metadata: BTreeMap<u32, Arc<TypedSiteCompanion>>,
     sources: BTreeMap<(String, String), CachedHomeOwner>,
     interface_requirements: BTreeMap<(String, String), [u8; 32]>,
     packages: BTreeMap<(String, String), PackageInterfaceWitness>,
@@ -9789,6 +9903,9 @@ fn encode_home_witness_with_operation(
     operation: &InventoryOperation,
 ) -> CertResult<Vec<u8>> {
     operation.reserve::<Value>(32)?;
+    for metadata in witness.site_metadata.values() {
+        operation.charge(metadata.bytes.len())?;
+    }
     for (_, binders, globals) in &witness.groups {
         operation.reserve::<Value>(8)?;
         for binder in binders {
@@ -9830,13 +9947,17 @@ fn encode_home_witness_with_operation(
     }
     let mut fields = vec![
         value_text("TPHOMEOWNERS"),
-        Value::Integer(6.into()),
+        Value::Integer(7.into()),
         value_home(&witness.owner),
         value_array(witness.groups.iter().map(|(ordinal, binders, globals)| {
             value_array([
                 Value::Integer((*ordinal).into()),
                 value_array(binders.iter().map(value_identity)),
                 value_array(globals.iter().map(value_global)),
+                witness
+                    .site_metadata
+                    .get(ordinal)
+                    .map_or(Value::Null, |sites| Value::Bytes(sites.bytes.to_vec())),
             ])
         })),
         value_array(witness.sources.values().map(value_home)),
@@ -9910,11 +10031,11 @@ fn decode_home_witness_with_operation(
         return Err(CertificationError::Receipt("home witness header"));
     }
     let version = number(&row[1])?;
-    if version != 6 {
+    if !matches!(version, 6 | 7) {
         return Err(CertificationError::UnsupportedVersion {
             format: CertificationFormat::HomeOwners,
             found: version,
-            expected: 6,
+            expected: 7,
         });
     }
     let row = sized(&value, 9)?;
@@ -9943,16 +10064,20 @@ fn decode_home_witness_with_operation(
         return Err(CertificationError::Receipt("self interface requirement"));
     }
     let groups = array(&row[3])?;
+    let mut site_metadata = BTreeMap::new();
     let mut ordinals = BTreeSet::new();
     let mut binders_seen = BTreeSet::new();
     let groups = groups
         .iter()
         .map(|group| {
-            let group = sized(group, 3)?;
+            let group = sized(group, if version == 7 { 4 } else { 3 })?;
             let ordinal = u32::try_from(number(&group[0])?)
                 .map_err(|_| CertificationError::Receipt("source group ordinal"))?;
             if !ordinals.insert(ordinal) {
                 return Err(CertificationError::Receipt("duplicate group ordinal"));
+            }
+            if version == 7 && !matches!(group[3], Value::Null) {
+                site_metadata.insert(ordinal, decode_site_companion(&group[3], operation)?);
             }
             let binders = array(&group[1])?
                 .iter()
@@ -10086,6 +10211,7 @@ fn decode_home_witness_with_operation(
         execution_source_sha256,
         finalized_module_sha256,
         groups,
+        site_metadata,
         sources,
         interface_requirements,
         packages,
@@ -11291,6 +11417,7 @@ fn nominal_pending_groups(
                 })
                 .collect::<CertResult<_>>()?;
             Ok(Arc::new(AuthenticatedOriginalGroup {
+                site_metadata: group.site_metadata.clone(),
                 origin: group.origin,
                 owner: group.owner.clone(),
                 group: Arc::clone(&group.group),
@@ -11379,6 +11506,7 @@ fn issue_home_certification_with_validation(
         execution_source_sha256,
         finalized_module_sha256,
         groups: Vec::new(),
+        site_metadata: BTreeMap::new(),
         sources: BTreeMap::new(),
         interface_requirements: interface_requirements.clone(),
         packages: BTreeMap::new(),
@@ -11446,6 +11574,12 @@ fn issue_home_certification_with_validation(
             };
             validate_global_witness(declaration, group.group.definitions().signatures(), &global)?;
             globals.push(global);
+        }
+        if let Some(metadata) = &group.site_metadata {
+            metadata.validate_for(&group.group)?;
+            witness
+                .site_metadata
+                .insert(group.group.original_ordinal(), metadata.clone());
         }
         witness.groups.push((
             group.group.original_ordinal(),
@@ -12070,6 +12204,7 @@ impl NativeGroupRowAssembly {
                 let product = match current {
                     Some(group) => group.clone(),
                     None => PendingCertifiedGroup {
+                        site_metadata: original.site_metadata.clone(),
                         origin: original.origin,
                         owner: original.owner.clone(),
                         group: Arc::clone(&original.group),
@@ -12790,6 +12925,7 @@ pub(crate) fn certify_recovery_products_with_validation(
                 .zip(imports)
                 .map(|(group, imports)| {
                     Arc::new(AuthenticatedOriginalGroup {
+                        site_metadata: None,
                         origin: ProductOrigin::Cached,
                         owner: witness.owner.clone(),
                         group: Arc::new(group),
@@ -12849,6 +12985,7 @@ pub(crate) fn certify_original_draft_with_validation(
         .zip(imports)
         .map(|(group, imports)| {
             Arc::new(AuthenticatedOriginalGroup {
+                site_metadata: None,
                 origin: ProductOrigin::Cached,
                 owner: witness.owner.clone(),
                 group: Arc::new(group),
@@ -12932,6 +13069,7 @@ pub(crate) fn certify_candidate_original_with_validation(
         .zip(imports)
         .map(|(group, imports)| {
             Arc::new(AuthenticatedOriginalGroup {
+                site_metadata: None,
                 origin: ProductOrigin::Cached,
                 owner: owner.clone(),
                 group: Arc::new(group),
@@ -13182,12 +13320,19 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
                     .iter()
                     .find(|current| current.owner() == &witness.owner && current.group() == &group)
                     .ok_or(CertificationError::Mismatch("shared original home groups"))?;
-                if current.imports() != imports {
+                if current.imports() != imports
+                    || current.site_metadata.as_ref()
+                        != witness.site_metadata.get(&group.original_ordinal())
+                {
                     return Err(CertificationError::Mismatch("shared home import ownership"));
                 }
                 continue;
             }
             result.push(PendingCertifiedGroup {
+                site_metadata: witness
+                    .site_metadata
+                    .get(&group.original_ordinal())
+                    .cloned(),
                 origin: ProductOrigin::Cached,
                 owner: witness.owner.clone(),
                 group: Arc::new(group),
@@ -14125,6 +14270,19 @@ pub(crate) fn certify_products_with_validation(
                 let bundle = candidates
                     .and_then(|set| set.by_owner.get(&key))
                     .ok_or(CertificationError::Mismatch("selected candidate"))?;
+                let original = verify_home_witness_with_validation(
+                    &bundle.owned_native_census,
+                    &bundle.owner,
+                    validation,
+                )?;
+                if original.groups.len() != accepted.groups.len()
+                    || accepted.groups.iter().any(|group| {
+                        group.site_metadata.as_ref()
+                            != original.site_metadata.get(&group.original_ordinal)
+                    })
+                {
+                    return Err(CertificationError::Mismatch("cached typed-site companion"));
+                }
                 if accepted.module_version.as_ref() != Some(&bundle.owner.module_version)
                     || bundle.owner.skinny_iface_sha256 != accepted.skinny_iface_sha256
                     || bundle.owner.product_sha256 != accepted.product_sha256
@@ -14699,6 +14857,28 @@ pub(crate) fn certify_products_with_validation(
                 (group, imports)
             })
             .collect::<Vec<_>>();
+        for (group, _) in &current {
+            let metadata = receipt
+                .modules
+                .iter()
+                .find(|module| module.unit == owner.unit && module.module == owner.module)
+                .and_then(|module| {
+                    module
+                        .groups
+                        .iter()
+                        .find(|row| row.original_ordinal == group.original_ordinal())
+                })
+                .and_then(|row| row.site_metadata.as_ref());
+            if native
+                .group(group.original_ordinal())
+                .and_then(|group| group.site_metadata.as_ref())
+                != metadata
+            {
+                return Err(CertificationError::Mismatch(
+                    "promoted original typed-site metadata",
+                ));
+            }
+        }
         native.validate_promoted_nominal_groups(&current)?;
         sharing.0.insert(owner.clone());
     }
@@ -14721,6 +14901,20 @@ pub(crate) fn certify_products_with_validation(
                     )
                 })
                 .collect::<CertResult<Vec<_>>>()?;
+            let site_metadata = receipt
+                .modules
+                .iter()
+                .find(|module| module.unit == owner.unit && module.module == owner.module)
+                .and_then(|module| {
+                    module
+                        .groups
+                        .iter()
+                        .find(|row| row.original_ordinal == group.original_ordinal())
+                })
+                .and_then(|row| row.site_metadata.clone());
+            if let Some(metadata) = &site_metadata {
+                metadata.validate_for(&group)?;
+            }
             if origin == ProductOrigin::Cached {
                 if let Some(native) = available_originals
                     .iter()
@@ -14730,7 +14924,10 @@ pub(crate) fn certify_products_with_validation(
                     let original = native
                         .group(group.original_ordinal())
                         .ok_or(CertificationError::Mismatch("shared original home groups"))?;
-                    if original.group() != &group || original.imports() != imports.as_slice() {
+                    if original.group() != &group
+                        || original.imports() != imports.as_slice()
+                        || original.site_metadata != site_metadata
+                    {
                         return Err(CertificationError::Mismatch("shared original home groups"));
                     }
                     return Ok(Arc::clone(
@@ -14739,6 +14936,7 @@ pub(crate) fn certify_products_with_validation(
                 }
             }
             Ok(Arc::new(AuthenticatedOriginalGroup {
+                site_metadata,
                 origin,
                 owner,
                 group: Arc::new(group),
@@ -15350,6 +15548,7 @@ pub(crate) mod tests {
             product_sha256: sha(&product_bytes),
         };
         let certified = PendingCertifiedGroup {
+            site_metadata: None,
             owner: owner.clone(),
             group: Arc::new(group),
             origin: ProductOrigin::Cached,
@@ -15894,6 +16093,7 @@ pub(crate) mod tests {
                         product_sha256: sha(&product_bytes),
                     };
                     let group = PendingCertifiedGroup {
+                        site_metadata: None,
                         owner: owner.clone(),
                         origin: ProductOrigin::Fresh,
                         group,
@@ -16200,6 +16400,7 @@ pub(crate) mod tests {
             required_generation,
         });
         PendingCertifiedGroup {
+            site_metadata: None,
             owner: owner.clone(),
             origin: ProductOrigin::Cached,
             group: Arc::new(testing::projected_group(wire, 7).unwrap()),
@@ -16669,6 +16870,7 @@ pub(crate) mod tests {
             .into_iter()
             .zip(groups)
             .map(|(group, (_, imports))| PendingCertifiedGroup {
+                site_metadata: None,
                 owner: owner.clone(),
                 origin: ProductOrigin::Fresh,
                 group: Arc::new(group),
@@ -29370,6 +29572,7 @@ pub(crate) mod tests {
             product_sha256: sha(&bytes),
         };
         let pending = PendingCertifiedGroup {
+            site_metadata: None,
             owner: owner.clone(),
             origin: ProductOrigin::Fresh,
             group: Arc::new(group),
@@ -33759,6 +33962,7 @@ pub(crate) mod tests {
             accepted.groups = [7, 11]
                 .into_iter()
                 .map(|original_ordinal| AcceptedGroup {
+                    site_metadata: None,
                     original_ordinal,
                     globals: vec![],
                 })
@@ -34959,6 +35163,7 @@ None,
             accepted.groups = [7, 11]
                 .into_iter()
                 .map(|original_ordinal| AcceptedGroup {
+                    site_metadata: None,
                     original_ordinal,
                     globals: vec![],
                 })
@@ -38345,6 +38550,7 @@ None,
         }
         references.push(reference.clone());
         let group = Arc::new(AuthenticatedOriginalGroup {
+            site_metadata: None,
             origin: ProductOrigin::Fresh,
             owner: draft.owner().clone(),
             group: Arc::new(raw.groups.remove(0)),
@@ -38626,6 +38832,7 @@ None,
         .unwrap()
         .remove(0);
         let group = Arc::new(AuthenticatedOriginalGroup {
+            site_metadata: None,
             origin: ProductOrigin::Fresh,
             owner: draft.owner().clone(),
             group: Arc::new(raw.groups.remove(0)),
@@ -39082,6 +39289,7 @@ None,
             source_sha256: [11; 32],
             dependency_witness_sha256: [12; 32],
             groups: vec![AcceptedGroup {
+                site_metadata: None,
                 original_ordinal: 3,
                 globals: vec![global],
             }],

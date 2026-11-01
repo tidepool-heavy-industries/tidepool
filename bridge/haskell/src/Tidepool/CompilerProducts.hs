@@ -1740,7 +1740,11 @@ writeCertifiedProducts kind stageCertificate includes originalInterfaces outDir 
             Just (StagedOriginalProducts previous _ _ _ _) -> certifiedTargetContext previous
       certified <- encodeCertifiedOriginalProductsWithPrior outDir priorContext (Just originalInterfaces)
         [(path,SHA256.hash bytes) | (path,bytes) <- packageWrites, takeDirectory path == "package-products"]
-        capturedPackages packageLinks (pprOriginalReferences prepared) kind retainedProofs emittedSeals reconciled hscEnv sourceRecipe selectedInterfaces finalized
+        capturedPackages packageLinks (pprOriginalReferences prepared) kind
+        (Map.fromList [((unit,name,ordinal),sites)
+          | ((unit,name,_,ordinal),(_,sites)) <- Map.toAscList
+              (maybe Map.empty currentOriginalMetadata inventory)])
+        retainedProofs emittedSeals reconciled hscEnv sourceRecipe selectedInterfaces finalized
         (pprCandidateAdmissions prepared)
         (compilationScope <$> preparedExactCompilation prepared)
         (map moduleProductInput freshProducts) targets validationTargets

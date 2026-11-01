@@ -177,6 +177,7 @@ fn issue_original_with_extra_group(
             .map(|(ordinal, _, package)| {
                 let witness = &packages[&(package.unit.clone(), package.module.clone())];
                 AcceptedGroup {
+                    site_metadata: None,
                     original_ordinal: ordinal,
                     globals: vec![AcceptedGlobal {
                         identity: package.clone(),

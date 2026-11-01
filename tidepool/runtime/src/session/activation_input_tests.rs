@@ -10235,7 +10235,11 @@ fn historical_response_poll_retains_authenticated_result_type() {
             })
         );
         let result = resident.result_type_witness(hole.cont_id());
-        eprintln!("HISTORICAL_RESPONSE_WITNESS label={label} site={site} result={result:?}");
+        let presentation = result
+            .as_ref()
+            .map(|witness| witness.signature().presentation())
+            .map_err(ToString::to_string);
+        eprintln!("HISTORICAL_RESPONSE_WITNESS label={label} site={site} result={presentation:?}");
         assert!(resident.abort_continuation(hole.cont_id()).is_ok());
         resident.set_run_context(previous).unwrap();
         resident.retire_scope(execution.private_scope());

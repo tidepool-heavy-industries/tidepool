@@ -12,7 +12,7 @@ module Tidepool.NativeOriginalCensus
   , nativeGroupOrdinal, nativeGroupBinders, nativeGroupGlobals
   , nativeGlobalIdentity, nativeGlobalRep, nativeGlobalSignature, nativeGlobalEvaluated, nativeGlobalImport
   , nativeCensusRequirements
-  , nativeCensusCanonicalCertificate
+  , nativeCensusCanonicalCertificate, nativeCensusGroupSiteMetadata
   ) where
 
 import Codec.CBOR.Decoding
@@ -39,6 +39,7 @@ data OriginalNativeCensus = OriginalNativeCensus
   , censusObservedGroups :: !(Map.Map Word NativeGroupObservation)
   , censusRequirements :: !(Map.Map (String, String) String)
   , censusCanonicalCertificate :: !(Maybe String)
+  , censusSiteMetadata :: !(Map.Map Word BS.ByteString)
   , censusSourceOwners :: ![HomeOwner]
   } deriving (Eq, Show)
 
@@ -132,6 +133,9 @@ nativeCensusRequirements = censusRequirements
 nativeCensusCanonicalCertificate :: OriginalNativeCensus -> Maybe String
 nativeCensusCanonicalCertificate = censusCanonicalCertificate
 
+nativeCensusGroupSiteMetadata :: OriginalNativeCensus -> Word -> Maybe BS.ByteString
+nativeCensusGroupSiteMetadata census ordinal = Map.lookup ordinal (censusSiteMetadata census)
+
 type HomeOwner = (String, String, String, String, String)
 type NativeGroup = (Word, [SymbolIdentity], [NativeGlobal])
 type Package = ((String, String), (FilePath, String))
@@ -152,7 +156,9 @@ data ImportOwner
   deriving (Eq, Show)
 
 data ParsedCensus = ParsedCensus
-  { parsedOwner :: !HomeOwner
+  { parsedVersion :: !Word
+  , parsedSiteMetadata :: !(Map.Map Word BS.ByteString)
+  , parsedOwner :: !HomeOwner
   , parsedGroups :: ![NativeGroup]
   , parsedSources :: ![HomeOwner]
   , parsedPackages :: ![Package]
@@ -192,24 +198,27 @@ decodeCensus = do
   array 9
   magic <- text
   version <- decodeWord
-  unless (magic == "TPHOMEOWNERS" && version == 6) (fail "unsupported TPHOMEOWNERS certificate")
+  unless (magic == "TPHOMEOWNERS" && (version == 6 || version == 7)) (fail "unsupported TPHOMEOWNERS certificate")
   owner <- homeOwner
-  groups <- vector 65536 nativeGroup
+  paired <- vector 65536 (nativeGroup version)
+  let groups = map fst paired
+      metadata = Map.fromList [(ordinal,bytes) | ((ordinal,_,_),Just bytes) <- paired]
   sources <- vector 65536 homeOwner
   packages <- vector 4096 package
   executionSource <- optional nonzeroDigest
   requirements <- vector 65536 interfaceRequirement
   canonical <- optional nonzeroDigest
   validateParsed owner groups sources packages requirements
-  pure (ParsedCensus owner groups sources packages executionSource requirements canonical)
+  pure (ParsedCensus version metadata owner groups sources packages executionSource requirements canonical)
 
-nativeGroup :: Decoder s NativeGroup
-nativeGroup = do
-  array 3
+nativeGroup :: Word -> Decoder s (NativeGroup, Maybe BS.ByteString)
+nativeGroup version = do
+  array (if version == 7 then 4 else 3)
   ordinal <- decodeU32
   binders <- vector 65536 identity
   globals <- vector 65536 nativeGlobal
-  pure (ordinal, binders, globals)
+  metadata <- if version == 7 then optional decodeBytes else pure Nothing
+  pure ((ordinal, binders, globals), metadata)
 
 nativeGlobal :: Decoder s NativeGlobal
 nativeGlobal = do
@@ -384,7 +393,8 @@ project parsed =
           [(nativeIdentity global, requiresDefinition global) | global <- globals]
         | (ordinal, binders, globals) <- parsedGroups parsed]
   in OriginalNativeCensus
-  { censusOwner = parsedOwner parsed
+  { censusSiteMetadata = parsedSiteMetadata parsed
+  , censusOwner = parsedOwner parsed
   , censusExactGroups = groups
   , censusOrdinalIndex = Map.fromList [(originalOrdinal group,group) | group <- groups]
   , censusObservedGroups = Map.fromList
@@ -404,7 +414,7 @@ requiresDefinition global = case nativeImportOwner global of
 
 encodeCensus :: ParsedCensus -> BS.ByteString
 encodeCensus parsed = toStrictByteString $ encodeListLen 9
-  <> encodeString "TPHOMEOWNERS" <> encodeWord 6
+  <> encodeString "TPHOMEOWNERS" <> encodeWord (parsedVersion parsed)
   <> encodeHome (parsedOwner parsed)
   <> encodeList (map encodeGroup (parsedGroups parsed))
   <> encodeList (map encodeHome (parsedSources parsed))
@@ -413,10 +423,11 @@ encodeCensus parsed = toStrictByteString $ encodeListLen 9
   <> encodeList (map encodeRequirement (parsedRequirements parsed))
   <> encodeMaybe encodeText (parsedCanonicalCertificate parsed)
   where
-    encodeGroup (ordinal, binders, globals) = encodeListLen 3
+    encodeGroup (ordinal, binders, globals) = encodeListLen (if parsedVersion parsed == 7 then 4 else 3)
       <> encodeWord (fromIntegral ordinal)
       <> encodeList (map encodeIdentity binders)
       <> encodeList (map encodeGlobal globals)
+      <> (if parsedVersion parsed == 7 then encodeMaybe encodeBytes (Map.lookup ordinal (parsedSiteMetadata parsed)) else mempty)
 
 encodeGlobal :: NativeGlobal -> Encoding
 encodeGlobal global = encodeListLen 5 <> encodeIdentity (nativeIdentity global)
