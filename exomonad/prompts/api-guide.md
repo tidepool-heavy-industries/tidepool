@@ -12,8 +12,14 @@ Cell values retain their types without automatic rendering.
 Use `display value` for bounded structured output; it returns a
 `DisplayHandle value`. `expansions handle` gives opaque keys and field labels,
 and `expand handle key` displays one field independently. Use
-`display (show value)` when you want the textual `Show` form. Unsupported
+`display (show value)` when you want its textual form. Unsupported
 fields stay opaque.
+
+Notebook `show :: Render a => a -> String` and `tshow :: Render a => a -> Text`
+use `Tidepool.Render`. A polymorphic helper using either needs `Render a` in
+its signature. `Show a` alone cannot choose between the fallback and specialized
+`Render` instances. To keep a helper's `Show a` constraint, import
+`qualified Prelude as P` and use `P.show` (or `T.pack . P.show` for `Text`).
 
 `Tidepool.View` builds pure presentation values; it does not send a message by
 itself. Compose text, Markdown, inspection, rows, columns, captions, SVG, and

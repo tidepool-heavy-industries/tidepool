@@ -20,7 +20,7 @@ them. Call that field or use `reloadSource []` in a synchronous notebook. Surfac
 changes require explicit cache-invalidation approval; see `doc exomonad-agent-spec`.
 Keep reusable definitions in ordinary `.hs` files. Reload does not refresh memory
 or rerun startup. Use `display value` for bounded structured
-output, and `display (show value)` for Haskell's textual `Show` form.
+output, and `display (show value)` for its textual form.
 
 The APIs in this skill are **shipped** and need no project module. Most names
 are already in scope; `Tidepool.Introspection`, `Jev` and `Commands`
@@ -62,6 +62,12 @@ colon commands, no `:{` / `:}`.
 one place `String` appears is `show`, so the conversion you will write over and
 over is `T.pack . show`. Going the other way is `T.unpack`, and it is almost
 always a sign that something should have stayed `Text`.
+
+Notebook `show :: Render a => a -> String` and `tshow :: Render a => a -> Text`
+use `Tidepool.Render`. A polymorphic helper using either needs `Render a` in
+its signature. `Show a` alone cannot choose between the fallback and specialized
+`Render` instances. To keep a helper's `Show a` constraint, import
+`qualified Prelude as P` and use `P.show` (or `T.pack . P.show` for `Text`).
 
 ```haskell
 let attempts = 3 :: Int

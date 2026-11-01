@@ -862,24 +862,10 @@ fn is_cell_pure_dispatch_ambiguity(message: &str) -> bool {
 pub const SPLIT_SIGNATURE_ADVICE: &str =
     "a signature and its equation belong in the same cell item";
 
-/// Recognize a GHC diagnostic that only ever means "this type never became
-/// concrete", so the model is told to add a signature instead of being handed
-/// a compiler-internal name or an instance-resolution trace.
-///
-/// Defaulting already runs on every generated module — the workbench preamble
-/// carries `ExtendedDefaultRules` ([`super::EVAL_PRAGMAS`]) and a
-/// `default (Int, Double, Text)` declaration, and both survive into the
-/// whole-cell check template. Neither shape below is reachable by defaulting:
-///
-/// * `GHC.Types.ZonkAny` represents an ungeneralized metavariable. It cannot
-///   become a valid source-level annotation, and no default list can name it.
-/// * An overlap that GHC itself reports as depending on the instantiation of
-///   a unification variable. Defaulting under `ExtendedDefaultRules` still
-///   requires the ambiguous variable's constraint set to carry one of GHC's
-///   own standard classes (numeric, `Show`, `Eq`, `Ord`); a solitary `Render`
-///   or `TidepoolCellExpression` constraint never qualifies, and a
-///   higher-kinded variable (`Render (f0 Double)`) cannot be named by a
-///   `default (...)` list at all, which lists only `*`-kinded types.
+/// Recognize ambiguity advice without treating every unresolved instance choice
+/// as a missing signature. An overlap can involve a rigid variable in an
+/// explicit signature; GHC's instance explanation is then the actionable error.
+/// Only known generated-wrapper artifacts substitute advice for that text.
 ///
 /// GHC's own `Ambiguous type variable … arising from` family is recognized as
 /// well, including the effect-row form whose constraint is a `FindElem`. There
@@ -928,12 +914,15 @@ pub fn ambiguous_type_advice(message: &str, submitted: &str) -> Option<String> {
             )
         });
     }
-    // GHC emits this hint exactly when the overlapping-instance choice hangs
-    // on a variable it has not instantiated — the ground-head overlaps a real
-    // instance conflict produces carry no such line.
-    let unresolved_overlap = message.contains("Overlapping instances for")
-        && message.contains("The choice depends on the instantiation of");
-    (unresolved_overlap || message.contains("ZonkAny")).then(|| AMBIGUOUS_TYPE_ADVICE.to_owned())
+    is_wrapper_type_artifact(message).then(|| AMBIGUOUS_TYPE_ADVICE.to_owned())
+}
+
+/// Generated types and dispatch that authored code cannot name directly.
+fn is_wrapper_type_artifact(message: &str) -> bool {
+    message.contains("ZonkAny")
+        || (message.contains("Overlapping instances for TidepoolCellExpression ")
+            && message.contains("The choice depends on the instantiation of")
+            && names_quoted(message, "__tidepoolCellExpression"))
 }
 
 /// Recognize GHC's `Ambiguous occurrence` diagnostic when the competing
@@ -1422,9 +1411,9 @@ fn names_quoted(message: &str, name: &str) -> bool {
 /// signature with no way to know what to write.
 ///
 /// When the diagnostic is an artifact of how a cell is wrapped — a `ZonkAny`
-/// standing in for a type the reader never named, or an overlap that hangs on
-/// an uninstantiated variable — its text names internals from the generated
-/// module, and keeping it only invites chasing them. Those are replaced.
+/// standing in for a type the reader never named, or an overlap in the generated
+/// `TidepoolCellExpression` dispatch — its text names wrapper internals. Only
+/// those known artifacts are replaced; ordinary instance explanations survive.
 enum Diagnostic {
     /// About the submitted code: keep it, and add the advice after it.
     WorthReading,
@@ -1486,9 +1475,7 @@ fn advice_for(message: &str, submitted: &str) -> Option<(String, Diagnostic)> {
         return Some((advice, Diagnostic::WorthReading));
     }
     let advice = ambiguous_type_advice(message, submitted)?;
-    let artifact = message.contains("ZonkAny")
-        || (message.contains("Overlapping instances for")
-            && message.contains("The choice depends on the instantiation of"));
+    let artifact = is_wrapper_type_artifact(message);
     Some((
         advice,
         if artifact {
@@ -4709,8 +4696,8 @@ mod ambiguity_advice_tests {
     }
 
     #[test]
-    fn every_unresolved_type_variable_shape_asks_for_a_signature() {
-        for message in [ZONK_ANY, HIGHER_KINDED_RENDER, BARE_ERROR_CELL] {
+    fn generated_type_artifacts_ask_for_a_concrete_type() {
+        for message in [ZONK_ANY, BARE_ERROR_CELL] {
             assert_eq!(
                 ambiguous_type_advice(message, "firstReview = \\(a,_,_) -> a").as_deref(),
                 Some(AMBIGUOUS_TYPE_ADVICE),
@@ -4721,6 +4708,25 @@ mod ambiguity_advice_tests {
                 AMBIGUOUS_TYPE_ADVICE,
                 "the model-facing cell message still carried GHC's text"
             );
+        }
+    }
+
+    #[test]
+    fn authored_instance_choices_keep_the_compiler_explanation() {
+        let rigid_render = HIGHER_KINDED_RENDER.replace("Render (f0 Double)", "Render a");
+        let other_class = rigid_render.replace("Render", "Pretty");
+        for message in [HIGHER_KINDED_RENDER, &rigid_render, &other_class] {
+            assert_eq!(
+                ambiguous_type_advice(message, "brief :: Show a => a -> Text"),
+                None
+            );
+            let rejection = super::render_cell_compile_rejection(
+                &cell_error(message),
+                "brief :: Show a => a -> Text",
+            );
+            assert!(rejection.output.contains(message), "{}", rejection.output);
+            assert!(!rejection.output.contains(AMBIGUOUS_TYPE_ADVICE));
+            assert_eq!(rejection.diagnostics[0].message, message);
         }
     }
 
@@ -6143,6 +6149,119 @@ mod tests {
                                 .as_ref()
                                 .is_some_and(|span| span.file == "<cell>" && span.start_line == 1)),
                     "{diagnostics:?}"
+                );
+            }
+            assert_first_preparation_preserves_publication(
+                before,
+                state.public_visibility_snapshot_in(source.scope()).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn held_world_polymorphic_show_helper_preserves_authored_overlap() {
+        use crate::session::world_cell_test_support::{
+            begin_state_fixture_execution, fixture_cell_recipe,
+            plan_state_fixture_specification_for, InputRecipe,
+        };
+        use crate::session::{ModuleEnv, PersistentSession, SessionLib, SourceImports};
+        use tidepool_testing::effect_surface::TestEffectSurface;
+        tidepool_testing::eval_harness::require_extract();
+        let effects = TestEffectSurface::minimal(&[
+            tidepool_mcp::console_decl(),
+            tidepool_mcp::introspection_decl(),
+        ])
+        .unwrap();
+        let preamble = insert_preamble_imports(effects.preamble(),
+            "qualified Tidepool.Introspection as I\nqualified Prelude as P\nTidepool.Inspection (display)");
+        let recipe = InputRecipe::capture(
+            preamble,
+            effects.row().to_owned(),
+            effects.include_paths().to_vec(),
+        );
+        let exact = include_str!("fixtures/polymorphic-show-helper.hs");
+        // These are the two polymorphic forms documented in the workbench guide.
+        for (index, (source_text, accepted)) in [
+            (exact.to_owned(), false),
+            (exact.replace("Show a =>", "Render a =>"), true),
+            (
+                exact
+                    .replace("show e", "P.show e")
+                    .replace(". show)", ". P.show)"),
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session = tempfile::tempdir().unwrap();
+            let lib = SessionLib::open(
+                tidepool_repr::SessionId(1070 + index as u64),
+                session.path(),
+                ModuleEnv::standalone_default(),
+            )
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
+            let mut state = PersistentSession::new(Some(lib), 1024 * 1024);
+            let source = state.mint_notebook_scope_with_lease(None).unwrap();
+            let execution = begin_state_fixture_execution(&mut state, &source, &recipe);
+            let before = state.public_visibility_snapshot_in(source.scope()).unwrap();
+            let specification =
+                fixture_cell_recipe(&recipe, &source_text, &SourceImports::default());
+            let admission =
+                plan_state_fixture_specification_for(&mut state, execution, specification).unwrap();
+            let result = tidepool_testing::with_settlement(|settlement| {
+                compile_cell_program_admitted(admission, settlement)
+            });
+            if accepted {
+                let (checked, _) = result.unwrap();
+                assert_eq!(
+                    checked.items.len(),
+                    3,
+                    "helper, probes and display are checked together"
+                );
+            } else {
+                let failure = result
+                    .err()
+                    .expect("Show does not entail the overlapping Render choice");
+                let CellCheckCause::Compiler(error @ CompileError::Diagnostics(_)) = failure.cause
+                else {
+                    panic!("authored constraint must fail as source diagnostics: {failure:?}");
+                };
+                let rejection = render_cell_compile_rejection(&error, &source_text);
+                assert!(
+                    rejection
+                        .output
+                        .contains("Overlapping instances for Render a"),
+                    "{}",
+                    rejection.output
+                );
+                assert!(
+                    rejection.output.contains("Show a => Render a"),
+                    "{}",
+                    rejection.output
+                );
+                assert!(
+                    !rejection.output.contains(AMBIGUOUS_TYPE_ADVICE),
+                    "{}",
+                    rejection.output
+                );
+                assert!(
+                    rejection.diagnostics.iter().any(|diag| {
+                        diag.message.contains("Overlapping instances for Render a")
+                            && matches!(
+                                &diag.location,
+                                crate::diag::DiagnosticLocation::Authored {
+                                    start_line: 2,
+                                    start_col: 87,
+                                    end_line: 2,
+                                    end_col: 91,
+                                    ..
+                                }
+                            )
+                    }),
+                    "{:?}",
+                    rejection.diagnostics
                 );
             }
             assert_first_preparation_preserves_publication(
