@@ -1417,6 +1417,8 @@ data PipelineVariant = PipelineVariant
   , pvPurpose :: CompilePurpose
     -- ^ Original request purpose, shared by all compile variants.
   , pvExactScope :: Maybe ExactScope
+  , pvCapturedSourcePaths :: Set.Set FilePath
+    -- ^ Exact World materialization members require their captured downsweep buffer.
   , pvWorldOnly :: Bool
   , pvWorldOriginalBindings :: Map.Map Name SymbolIdentity
   , pvWorldCompletedDependencies :: Maybe WorldPrivateCompletion
@@ -2737,12 +2739,16 @@ materializeWorldSourcesWithRelease release parent sources hints publish = mask $
 -- Finder/source receipts remain physical; the actual preprocessed buffer keeps
 -- authored LINE pragmas and preprocessor-produced contents/line markers intact.
 -- Those explicit coordinates can still make literate/CPP source path-dependent.
-stabilizeSourceLocations :: ModuleGraph -> Ghc ModuleGraph
-stabilizeSourceLocations graph = do
+-- Captured World members must already own their downsweep buffer; only ordinary
+-- sources may acquire a missing buffer from the actual preprocessed file.
+stabilizeSourceLocations :: Set.Set FilePath -> ModuleGraph -> Ghc ModuleGraph
+stabilizeSourceLocations captured graph = do
   nodes <- forM (mgModSummaries' graph) $ \node -> case node of
     ModuleNode edges summary -> case ml_hs_file (ms_location summary) of
       Nothing -> pure node
       Just physical -> do
+        when (physical `Set.member` captured && isNothing (ms_hspp_buf summary))
+          (liftIO (throwIO WorldCellCorrupt))
         buffer <- maybe (liftIO (hGetStringBuffer (ms_hspp_file summary))) pure (ms_hspp_buf summary)
         let owner = ms_mod summary
             logical = unitString (moduleUnit owner) </>
@@ -2819,7 +2825,8 @@ runWorldPublicModule producer universe baseEnv timing
                   (universeInterpreter universe) (universePackageFinder universe) interpreterAttempt
             CheckedPublicModuleResult target compiled evidence _ <- runCompileCycle
               (WithCompilerExecution grant executor CheckedPublicModule) cycle (retainedContext Set.empty)
-              Nothing timing identity start resources variant {pvCompilerProducer=producer} physical
+              Nothing timing identity start resources variant
+                {pvCompilerProducer=producer,pvCapturedSourcePaths=Map.keysSet paths} physical
             selected <- liftIO (validateWorldHomeEvidence paths compiled evidence)
             let owner = mi_module (hm_iface target)
             unless (moduleNameString (moduleName owner) == requested
@@ -3420,7 +3427,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   let cycle = worldDependencyCycle timing dependencies universe attempt
       discoveryNames = Map.keysSet materializedNames `Set.intersection` Set.map mkModuleName sourceHints
       withAliases = variant
-        { pvCompilerProducer=producer,pvWorldOnly=True
+        { pvCompilerProducer=producer,pvWorldOnly=True,pvCapturedSourcePaths=Map.keysSet paths
         , pvDownsweepExcludes=maybe [] (pure . mkModuleName . exactModule . worldCellOperandInterface) operand
             ++ [name | entry <- worldImportEntries importBasis
               ,let name=mkModuleName (exactModule (worldTypeEntryArtifact entry))
@@ -6252,7 +6259,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     previous <- getSession
     physicalGraph <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ withSourcePreprocessing (checksPublicModule selection || pvWorldOnly variant) path (Just warnRef) $
       depanalSourceModules (pvDownsweepExcludes variant)
-    modGraphDownsweep <- timeDetailPhase timing "ghc_setup" "source_locations" $ stabilizeSourceLocations physicalGraph
+    modGraphDownsweep <- timeDetailPhase timing "ghc_setup" "source_locations" $
+      stabilizeSourceLocations (pvCapturedSourcePaths variant) physicalGraph
     targetOwner <- liftIO (targetModuleFor modGraphDownsweep path)
     targetSummary <- case [summary | ModuleNode _ summary <- mgModSummaries' modGraphDownsweep
         , ms_mod summary == targetOwner, ms_hsc_src summary == HsSrcFile] of
@@ -11000,6 +11008,7 @@ normalVariant purpose = do
    { pvLabel = "runPipeline"
    , pvPurpose = purpose
    , pvExactScope = Nothing
+   , pvCapturedSourcePaths = Set.empty
    , pvWorldOnly = False
    , pvWorldOriginalBindings = Map.empty
    , pvWorldCompletedDependencies = Nothing
@@ -11641,7 +11650,10 @@ validateCanonicalSourceInputsWithViews interfaceViews
   -- operation-local view, not to the canonical SOURCE closure.
   setTargets (if worldOnly then targets else hsc_targets initial ++ targets)
   physicalGraph <- withSourcePreprocessing worldOnly "<canonical source qualification>" Nothing (depanalSourceModules excluded)
-  swept <- stabilizeSourceLocations physicalGraph
+  let capturedPaths = if worldOnly then Set.fromList
+        [physical | ModuleNode _ summary <- mgModSummaries' sourceGraph
+          , Just physical <- [ml_hs_file (ms_location summary)]] else Set.empty
+  swept <- stabilizeSourceLocations capturedPaths physicalGraph
   let summaries = Map.fromList [(ownerKey (ms_mod summary),summary)
         | ModuleNode _ summary <- mgModSummaries' swept, ms_hsc_src summary == HsSrcFile]
       callerSummaries = Map.fromList [(ownerKey (ms_mod summary),summary)
@@ -11887,6 +11899,7 @@ sessionVariant purpose scope = do
    { pvLabel = "runSessionPipeline"
    , pvPurpose = purpose
    , pvExactScope = exact
+   , pvCapturedSourcePaths = Set.empty
    , pvWorldOnly = False
    , pvWorldOriginalBindings = Map.empty
    , pvWorldCompletedDependencies = Nothing
