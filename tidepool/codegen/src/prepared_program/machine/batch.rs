@@ -1850,19 +1850,31 @@ mod tests {
         let producer_code = Arc::new(super::super::tests::boxed_shape_program(930, 931));
         let issuer_code = super::super::tests::declaring_site_image(602);
         let chain_code = group_with_imports("a", 22, &["old", "a"]);
-        for n in [8usize, 16, 32, 64] {
+        for (n, payload_classes) in [8usize, 16, 32, 64]
+            .into_iter()
+            .flat_map(|n| [1, 2].map(|classes| (n, classes)))
+        {
             let (mut machine, producer) =
                 PreparedMachine::new_shared(producer_code.clone(), options).unwrap();
+            let mut producers = vec![producer];
+            for _ in 1..payload_classes {
+                producers.push(
+                    machine
+                        .install_shared(producer_code.clone(), ImportBindings::new())
+                        .unwrap(),
+                );
+            }
             let offered_signature = machine.programs[&producer].program.get().top_exports
                 [&ValueId(0)]
                 .entry_signature
                 .clone();
             let mut issuers = Vec::new();
             let mut tokens = Vec::new();
-            for _ in 0..=n {
+            for index in 0..=n {
                 let issuer = machine
                     .install_shared(issuer_code.clone(), ImportBindings::new())
                     .unwrap();
+                let producer = producers[index % payload_classes];
                 let payload = machine.retain_top(producer, ValueId(0)).unwrap();
                 tokens.push(super::super::tests::claim_declaring_site(
                     &mut machine,
@@ -1978,6 +1990,17 @@ mod tests {
             assert_eq!(direct_tokens, n);
             assert!(before.nodes <= 2 * n + 2, "shared chain: {before:?}");
             assert!(before.edges <= 2 * n + 2, "shared chain: {before:?}");
+            // Remember physical instances independently of parcel indices and
+            // destination ProgramIds. Equal compiled rows cannot identify the
+            // correct issuer for an individual imported slot.
+            let chain_instances = receipt.programs[..n]
+                .iter()
+                .map(|program| Arc::downgrade(&machine.programs[program].instance))
+                .collect::<Vec<_>>();
+            let issuer_instances = issuers[..n]
+                .iter()
+                .map(|program| Arc::downgrade(&machine.programs[program].instance))
+                .collect::<Vec<_>>();
             let parcel = machine.export_parcel(retained).unwrap();
             assert!(machine.release(retained));
             drop(machine);
@@ -1990,10 +2013,24 @@ mod tests {
                     .unwrap();
             }
             let imported = receiver.import_parcel(parcel, RealmId::ROOT).unwrap();
-            for (_, handle) in imported.imports {
-                assert!(receiver.release(handle));
-            }
+            let own_identity = &chain_code.import_slots[0].identity;
+            let binding_handle = imported
+                .imports
+                .iter()
+                .find(|(identity, _)| identity == own_identity)
+                .expect("imported shared binding")
+                .1;
+            let binding_owners = receiver
+                .handles
+                .handle(binding_handle.raw())
+                .unwrap()
+                .sites
+                .to_set()
+                .iter()
+                .map(|site| site.owner())
+                .collect::<BTreeSet<_>>();
             receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
+            let binding_word = receiver.handle_current_pointer(binding_handle).unwrap() as u64;
             let mapped = receiver
                 .handles
                 .handle(imported.value.raw())
@@ -2015,12 +2052,70 @@ mod tests {
                     602
                 );
             }
+            let destination_for = |instance: &std::sync::Weak<InstanceImage>| {
+                let matches = receiver
+                    .programs
+                    .iter()
+                    .filter(|(_, program)| {
+                        std::sync::Weak::ptr_eq(instance, &Arc::downgrade(&program.instance))
+                    })
+                    .map(|(program, _)| *program)
+                    .collect::<Vec<_>>();
+                assert_eq!(matches.len(), 1, "one destination per physical instance");
+                matches[0]
+            };
+            let mapped_issuers = issuer_instances
+                .iter()
+                .map(destination_for)
+                .collect::<Vec<_>>();
+            let mut own_words = BTreeSet::new();
+            let mut expected_binding_owners = BTreeSet::new();
+            for (index, instance) in chain_instances.iter().enumerate() {
+                let program = &receiver.programs[&destination_for(instance)];
+                let own_word = program.roots.read(own_slot).unwrap();
+                own_words.insert(own_word);
+                if own_word == binding_word {
+                    expected_binding_owners.insert(mapped_issuers[index]);
+                }
+                let slots = &program.sites;
+                assert_eq!(
+                    slots[&own_slot]
+                        .to_set()
+                        .iter()
+                        .map(|site| site.owner())
+                        .collect::<BTreeSet<_>>(),
+                    BTreeSet::from([mapped_issuers[index]]),
+                    "own slot must retain its exact mapped issuer"
+                );
+                assert_eq!(
+                    slots[&target_slot]
+                        .to_set()
+                        .iter()
+                        .map(|site| site.owner())
+                        .collect::<BTreeSet<_>>(),
+                    mapped_issuers[..index.max(1)].iter().copied().collect(),
+                    "target slot must retain its exact mapped dependency prefix"
+                );
+            }
+            assert_eq!(
+                own_words.len(),
+                payload_classes,
+                "payload aliases survive copying"
+            );
+            assert_eq!(
+                binding_owners, expected_binding_owners,
+                "returned binding keeps physical aliases' custody, not all same-symbol occurrences"
+            );
+            for (_, handle) in imported.imports {
+                assert!(receiver.release(handle));
+            }
+            receiver.collect_major(receiver.quiesce().unwrap()).unwrap();
             let (after, direct_tokens) = graph_stats(&receiver);
             assert_eq!(after.leaves, n, "parcel roots share one remapping memo");
             assert_eq!(direct_tokens, n);
             assert!(after.nodes <= 6 * n + 4, "remapped shared chain: {after:?}");
             assert!(after.edges <= 8 * n + 4, "remapped shared chain: {after:?}");
-            println!("shared site graph n={n}: before={before:?}, after={after:?}, direct_tokens={direct_tokens}");
+            println!("shared site graph n={n}, payload_classes={payload_classes}: before={before:?}, after={after:?}, direct_tokens={direct_tokens}");
             let repeated = receiver.export_parcel(imported.value).unwrap();
             drop(repeated);
             assert!(receiver.release(imported.value));

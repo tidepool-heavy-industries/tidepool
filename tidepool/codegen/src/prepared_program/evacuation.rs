@@ -225,7 +225,6 @@ impl PreparedMachine<'_> {
         };
         let mut roots = vec![value];
         let mut sites = vec![retained_sites];
-        let mut root_indices = HashMap::from([(value, 0)]);
         let mut images = Vec::new();
         let mut constructors = Vec::new();
         let mut image_ids = HashMap::new();
@@ -333,22 +332,19 @@ impl PreparedMachine<'_> {
                 let (image, instance, slots) = self.image_with_imports(id)?;
                 let mut imports = Vec::with_capacity(slots.len());
                 for (identity, root, retained_sites) in slots {
-                    let index = *root_indices.entry(root).or_insert_with(|| {
-                        let index = roots.len();
-                        roots.push(root);
-                        sites.push(SiteDependencies::new());
-                        work.push(root.word);
-                        index
-                    });
+                    // Evidence belongs to this import occurrence, even when
+                    // another slot points at the same value. The heap copier
+                    // preserves physical sharing across these separate roots.
+                    let index = roots.len();
+                    roots.push(root);
+                    sites.push(retained_sites.cloned().unwrap_or_default());
+                    work.push(root.word);
                     site_visitor.visit_many(
                         retained_sites.into_iter().map(SiteDependencies::graph),
                         |leaf| {
                             image_work.extend(leaf.iter().map(|site| site.owner()));
                         },
                     );
-                    if let Some(retained_sites) = retained_sites {
-                        sites[index].merge(retained_sites);
-                    }
                     imports.push((identity, index));
                 }
                 images.push(ParcelImage {
@@ -800,8 +796,7 @@ impl PreparedMachine<'_> {
             let mut imported: Vec<(SymbolIdentity, PreparedHandle)> = Vec::new();
             let mut kept_indices: std::collections::HashSet<usize> =
                 std::collections::HashSet::new();
-            let mut seen_identities: std::collections::BTreeSet<SymbolIdentity> =
-                std::collections::BTreeSet::new();
+            let mut binding_roots = std::collections::BTreeMap::<SymbolIdentity, usize>::new();
             for (image, instance, imports) in missing {
                 let mut bindings = ImportBindings::new();
                 for (identity, index) in imports {
@@ -812,7 +807,10 @@ impl PreparedMachine<'_> {
                             "import_parcel: an image import names a root the parcel lacks",
                         ))?;
                     bindings.insert(identity.clone(), handle);
-                    if seen_identities.insert(identity.clone()) {
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        binding_roots.entry(identity.clone())
+                    {
+                        entry.insert(index);
                         imported.push((identity, handle));
                         kept_indices.insert(index);
                     }
@@ -852,6 +850,26 @@ impl PreparedMachine<'_> {
                     continue;
                 }
                 self.retain_parcel_import_sites(*program, &image.imports, &mapped_sites)?;
+            }
+            // Returned bindings conservatively retain custody for aliases of
+            // the same transferred physical value. Equal symbol names alone
+            // do not combine different payloads' evidence. These source parcel
+            // addresses are only operation-local alias keys, never dereferenced.
+            let root_keys = parcel
+                .roots()
+                .iter()
+                .zip(&root_reps)
+                .map(|(&word, &rep)| ParcelRoot { word, rep })
+                .collect::<Vec<_>>();
+            let mut binding_sites = HashMap::<ParcelRoot, SiteDependencies>::new();
+            for (key, sites) in root_keys.iter().zip(&mapped_sites) {
+                binding_sites.entry(*key).or_default().merge(sites);
+            }
+            for root in binding_roots.into_values() {
+                self.handles.extend_handle_sites(
+                    handles[root].raw(),
+                    binding_sites[&root_keys[root]].clone(),
+                );
             }
             for (index, handle) in handles.iter().copied().enumerate().skip(1) {
                 if !kept_indices.contains(&index) {
