@@ -10154,3 +10154,94 @@ fn transferred_notebook_owner_follows_request_successor_and_refuses_replacement(
             .contains(&replacement_hole.cont_id()));
     }
 }
+
+#[test]
+fn historical_response_poll_retains_authenticated_result_type() {
+    let (root, recipe) = InputFixture::source_recipe_with_imports(
+        false,
+        &[
+            "Control.Monad.Freer (Eff)",
+            "qualified Tidepool.Agent.Reply.Internal as Reply",
+            "qualified Data.Text as Text",
+        ],
+    );
+    let mut resident = InputFixture::fresh_in(SessionId(1999), &root, &recipe);
+    publish_fixture_declaration(
+        &mut resident,
+        &recipe,
+        include_str!("fixtures/historical-response-poll-helper.hs"),
+        0,
+    );
+    // The internal Request is only a typed carrier to reach the actual parked
+    // observation site. No actor request or reply authority is exercised.
+    for (label, source) in [
+        (
+            "direct",
+            include_str!("fixtures/historical-response-poll-direct.hs"),
+        ),
+        (
+            "historical",
+            include_str!("fixtures/historical-response-poll-demand.hs"),
+        ),
+    ] {
+        let previous = resident.public_context();
+        let execution = begin_fixture_execution(&mut resident);
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: execution.private_scope(),
+                ..previous
+            })
+            .unwrap();
+        let checked = check_fixture_cell(&mut resident, &recipe, source, execution.clone(), 0);
+        assert_eq!(checked.checked.items.len(), 1);
+        let (bound, compiled, reservation) = checked.compile_binding(&mut resident, 0);
+        let [binder] = bound.as_slice() else {
+            panic!("one observation binding")
+        };
+        let outcome = source_action(&mut resident, |resident, settlement| {
+            resident.run_bind_with_sites(
+                label,
+                compiled.code(),
+                binder,
+                reservation.value_generation().unwrap(),
+                settlement,
+            )
+        })
+        .unwrap();
+        let hole = suspended(outcome);
+        let site = parked_site(&mut resident, &hole);
+        let code = compiled.code();
+        let prepared_selected = code.prepared().sites().iter().any(|row| row.site == site);
+        let issued_selected = code
+            .original_source_observations()
+            .unwrap()
+            .and_then(|(_, selected, _)| selected)
+            .is_some_and(|selected| selected.ids().any(|id| id == site));
+        let metadata = compiled.asks.iter().find(|row| row.site == site);
+        let plan = CompiledProvenancePlan::build(&code).unwrap();
+        let parked = resident.parked_program_provenance(&hole).unwrap();
+        eprintln!(
+            "HISTORICAL_RESPONSE_SITE {}",
+            serde_json::json!({
+                "label": label, "site": site,
+                "code_sites": compiled.asks.iter().map(|row| row.site).collect::<Vec<_>>(),
+                "prepared_selected": prepared_selected, "issued_selected": issued_selected,
+                "metadata_present": metadata.is_some(),
+                "input_count": metadata.map(|row| row.inputs.len()),
+                "witness_count": metadata.map(|row| row.input_type_witnesses.len()),
+                "some_witness": metadata.map(|row| row.input_type_witnesses.iter().any(Option::is_some)),
+                "plan_authenticated": plan.authenticated_inputs.contains_key(&site),
+                "parked_authenticated": parked.authenticated_inputs.contains_key(&site),
+            })
+        );
+        let result = resident.result_type_witness(hole.cont_id());
+        eprintln!("HISTORICAL_RESPONSE_WITNESS label={label} site={site} result={result:?}");
+        assert!(resident.abort_continuation(hole.cont_id()).is_ok());
+        resident.set_run_context(previous).unwrap();
+        resident.retire_scope(execution.private_scope());
+        assert!(
+            result.is_ok(),
+            "{label} original result type must authenticate: {result:?}"
+        );
+    }
+}
