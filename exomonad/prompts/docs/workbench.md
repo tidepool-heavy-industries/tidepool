@@ -143,12 +143,18 @@ questions without disturbing the cell.
 `DisplayHandle value`. `expansions handle` lists the available field keys and
 their labels; `expand handle key` emits that field's bounded detail and returns
 an updated handle. Keys belong to one display and are opaque values. Use
-`display (show value)` when you want Haskell's textual `Show` form. Ordinary
+`display (show value)` when you want its textual form. Ordinary
 `data` and `newtype` declarations get structural displays automatically. Fields
 with a `Display` instance use it; unsupported fields stay opaque, and function
 fields show `<function>`. Explicit instances are preserved. GADT and existential
 declarations require an authored instance when structural display is needed.
 Declarations and bindings persist between cells. Earlier closures retain the
 definitions they captured; rebinding a name does not rewrite them.
+
+Notebook `show :: Render a => a -> String` and `tshow :: Render a => a -> Text`
+use `Tidepool.Render`. A polymorphic helper using either needs `Render a` in
+its signature. `Show a` alone cannot choose between the fallback and specialized
+`Render` instances. To keep a helper's `Show a` constraint, import
+`qualified Prelude as P` and use `P.show` (or `T.pack . P.show` for `Text`).
 
 skill: exomonad-workbench
