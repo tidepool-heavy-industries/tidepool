@@ -9950,7 +9950,9 @@ where
                                 });
                             return Ok(FragmentAdvance::ParkNative);
                         }
-                        if unit.semantic_value.is_some() {
+                        // The retained result also accompanies the separately admitted
+                        // after-tool hook, whose ordinary effects are not the presenter.
+                        if unit.semantic_value.is_some() && !execution_state.after_tool_active {
                             return Err(ResidentActorWorkbenchError::ActorProtocol(
                                 "a named-tool presenter attempted an effect after semantic publication".into()));
                         }
