@@ -569,6 +569,81 @@ class IsolatedLibtestTests(unittest.TestCase):
                 self.assertTrue(summary['issues'] or summary['transactions_truncated'])
                 self.assertFalse(any('associated_completed_capture' in row for row in summary['transactions']))
 
+    def test_unrelated_capture_issue_does_not_suppress_unique_preparation_association(self):
+        for defect in ('oversized_manifest', 'malformed_manifest', 'capture_issue', 'pending', 'started'):
+            with self.subTest(defect=defect):
+                root = Path(self.tmp.name) / defect
+                preparation = self.write_transaction_capture(root, 'input', 'prepared')
+                execution = self.write_transaction_capture(root, 'output', 'compiler_completed')
+                unrelated = self.write_transaction_capture(
+                    root, 'unrelated', 'compiler_started' if defect == 'started' else 'compiler_completed',
+                    **({'issues': ['unrelated artifact omitted']} if defect == 'capture_issue' else {}))
+                (unrelated / 'compiler-request.bin').write_bytes(b'another compiler request')
+                if defect == 'oversized_manifest':
+                    report = json.loads((unrelated / 'transaction.json').read_text())
+                    report['files'] = [{'original_path': 'x' * 400, 'retained_path': 'x' * 400}] * 1500
+                    (unrelated / 'transaction.json').write_text(json.dumps(report))
+                elif defect == 'malformed_manifest':
+                    (unrelated / 'transaction.json').write_text('{')
+                elif defect == 'pending':
+                    (unrelated / 'transaction.json.pending').write_text('{}')
+                summary = runner.diagnostic_summaries(root)
+                rows = {row['path']: row for row in summary['transactions']}
+                self.assertEqual(rows[str(preparation / 'transaction.json')]['associated_completed_capture'],
+                                 str(execution / 'transaction.json'))
+                self.assertTrue(any(str(unrelated / 'transaction.json') in issue for issue in summary['issues']))
+                self.assertFalse(any('capture is not completed' in issue and
+                                     str(preparation / 'transaction.json') in issue for issue in summary['issues']))
+                _, _, complete, _ = runner.case_artifact_evidence(
+                    root, 'direct', {'compiler_cleanup_status': 'not_observed'})
+                self.assertFalse(complete, 'independent diagnostic omissions must remain incomplete')
+
+    def test_unparsed_same_request_capture_prevents_unique_preparation_association(self):
+        for defect in ('oversized_manifest', 'malformed_manifest'):
+            with self.subTest(defect=defect):
+                root = Path(self.tmp.name) / defect
+                self.write_transaction_capture(root, 'input', 'prepared')
+                self.write_transaction_capture(root, 'output', 'compiler_completed')
+                omitted = self.write_transaction_capture(root, 'omitted', 'compiler_completed')
+                if defect == 'oversized_manifest':
+                    report = json.loads((omitted / 'transaction.json').read_text())
+                    report['files'] = [{'original_path': 'x' * 400, 'retained_path': 'x' * 400}] * 1500
+                    (omitted / 'transaction.json').write_text(json.dumps(report))
+                else:
+                    (omitted / 'transaction.json').write_text('{')
+                summary = runner.diagnostic_summaries(root)
+                self.assertTrue(summary['issues'])
+                self.assertFalse(any('associated_completed_capture' in row for row in summary['transactions']))
+
+    def test_unrelated_unknown_input_identity_prevents_preparation_association(self):
+        for defect in ('missing', 'empty', 'symlink', 'nonregular', 'changed'):
+            with self.subTest(defect=defect):
+                root = Path(self.tmp.name) / defect
+                preparation = self.write_transaction_capture(root, 'input', 'prepared')
+                self.write_transaction_capture(root, 'output', 'compiler_completed')
+                unrelated = self.write_transaction_capture(root, 'unrelated', 'compiler_completed')
+                path = unrelated / 'compiler-request.bin'
+                path.write_bytes(b'another compiler request')
+                if defect == 'missing':
+                    path.unlink()
+                elif defect == 'empty':
+                    path.write_bytes(b'')
+                elif defect == 'symlink':
+                    path.unlink()
+                    path.symlink_to(preparation / 'compiler-request.bin')
+                elif defect == 'nonregular':
+                    path.unlink()
+                    path.mkdir()
+                original_identity = runner.transaction_input_identity
+                def identity(candidate):
+                    if defect == 'changed' and candidate == path:
+                        raise ValueError('transaction input changed during observation')
+                    return original_identity(candidate)
+                with patch.object(runner, 'transaction_input_identity', side_effect=identity):
+                    summary = runner.diagnostic_summaries(root)
+                self.assertTrue(summary['issues'])
+                self.assertFalse(any('associated_completed_capture' in row for row in summary['transactions']))
+
     def test_exception_paths_capture_hosted_cleanup_and_keep_process_fact_separate(self):
         for index, error in enumerate((subprocess.TimeoutExpired([], 1),
                                       runner.RunnerInterrupted(signal.SIGTERM), OSError('spawn failed'))):

@@ -902,31 +902,43 @@ def transaction_input_identity(path):
     return size, digest.hexdigest()
 
 
-def associate_prepared_captures(summaries):
+def associate_prepared_captures(summaries, capture_paths):
     transactions = summaries['transactions']
     associations = {}
     if (any(row['phase'] == 'prepared' for row in transactions)
             and summaries['transaction_discovery_complete']
-            and not summaries['transactions_truncated'] and not summaries['issues']):
+            and not summaries['transactions_truncated']):
+        by_path = {row['path']: row for row in transactions}
         by_input = {}
-        for row in transactions:
-            directory = Path(row['path']).parent
+        identities_complete = True
+        for path in capture_paths:
+            directory = path.parent
             try:
-                if (directory / 'transaction.json.pending').exists() or (directory / 'transaction.json.pending').is_symlink():
-                    raise ValueError('transaction capture still has a pending marker')
                 key = (transaction_input_identity(directory / 'compiler-request.bin'),
                        transaction_input_identity(directory / 'compiler-cwd.bin'))
-                by_input.setdefault(key, []).append(row)
             except (OSError, ValueError) as error:
-                summaries['issues'].append(f"{row['path']}: cannot associate prepared capture: {error}")
+                summaries['issues'].append(f"{path}: cannot associate prepared capture: {error}")
+                identities_complete = False
+                continue
+            row = by_path.get(str(path))
+            if (directory / 'transaction.json.pending').exists() or (directory / 'transaction.json.pending').is_symlink():
+                summaries['issues'].append(f'{path}: cannot associate prepared capture: transaction capture still has a pending marker')
+                row = None
+            # A skipped manifest still occupies its request group. Otherwise an
+            # unread duplicate could make a parsed pair appear uniquely issued.
+            by_input.setdefault(key, []).append(row)
         # Request content is diagnostic correlation, not a physical-attempt ID.
         # Preparation may retain a separate directory from relocated execution;
         # neither a phase label nor a same-request retry proves unique execution.
-        if not summaries['issues']:
+        # Unknown input identities could belong to any group, so they prevent
+        # every uniqueness claim. Known unrelated groups fail independently.
+        if identities_complete:
             for rows in by_input.values():
+                if (len(rows) != 2 or any(row is None or row['issue_count'] for row in rows)):
+                    continue
                 prepared = [row for row in rows if row['phase'] == 'prepared']
                 completed = [row for row in rows if row['phase'] == 'compiler_completed']
-                if len(rows) != 2 or len(prepared) != 1 or len(completed) != 1:
+                if len(prepared) != 1 or len(completed) != 1:
                     continue
                 before, after = prepared[0], completed[0]
                 if (before['submission'] == 'not_attempted'
@@ -1021,7 +1033,7 @@ def diagnostic_summaries(artifact_root, compiler_mode='direct'):
         except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
             summaries['issues'].append(f'{path}: {error}')
     summaries['transactions_truncated'] = transaction_count > len(transactions)
-    associate_prepared_captures(summaries)
+    associate_prepared_captures(summaries, transactions)
     def summarize_compiler(compiler):
         result = {'path': str(compiler), 'authority': False, 'issues': []}
         marker = compiler / 'owned-service.json'
