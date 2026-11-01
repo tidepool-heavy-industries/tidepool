@@ -2073,37 +2073,71 @@ impl RuntimeOriginalSource {
         fn source_dag(
             source: Arc<RuntimeOriginalSource>,
             sources: &mut Vec<Arc<RuntimeOriginalSource>>,
+            metrics: &mut super::source_admission::SourceTraversalMetrics,
         ) {
-            if sources.iter().any(|held| Arc::ptr_eq(held, &source)) {
+            if metrics.contains(sources, |held| Arc::ptr_eq(held, &source)) {
                 return;
             }
+            metrics.edges(source.prerequisites.len());
             for prerequisite in &source.prerequisites {
-                source_dag(prerequisite.clone(), sources);
+                source_dag(prerequisite.clone(), sources, metrics);
             }
             sources.push(source);
+            metrics.node();
         }
         fn lexical_dag(
             lease: Arc<RuntimeLexicalScopeLease>,
             leases: &mut Vec<Arc<RuntimeLexicalScopeLease>>,
+            metrics: &mut super::source_admission::SourceTraversalMetrics,
         ) {
-            if leases.iter().any(|held| Arc::ptr_eq(held, &lease)) {
+            if metrics.contains(leases, |held| Arc::ptr_eq(held, &lease)) {
                 return;
             }
+            metrics.edges(lease.prerequisites.len());
             for prerequisite in &lease.prerequisites {
-                lexical_dag(prerequisite.clone(), leases);
+                lexical_dag(prerequisite.clone(), leases, metrics);
             }
             leases.push(lease);
+            metrics.node();
         }
+        use tidepool_toolchain::timing::{HostWorkCounter as Counter, InvocationTiming};
+        let mut timing = tidepool_toolchain::timing::host_work_is_observed()
+            .then(|| InvocationTiming::start_scoped("runtime.source_custody", "source_walk"));
+        let mut source_metrics = super::source_admission::SourceTraversalMetrics::new([
+            Counter::SourceDagNode,
+            Counter::SourceDagEdge,
+            Counter::SourceDagDuplicate,
+            Counter::SourceDagMembershipComparison,
+        ]);
+        let mut lexical_metrics = super::source_admission::SourceTraversalMetrics::new([
+            Counter::LexicalDagNode,
+            Counter::LexicalDagEdge,
+            Counter::LexicalDagDuplicate,
+            Counter::LexicalDagMembershipComparison,
+        ]);
         let mut sources = Vec::new();
         for source in originals {
-            source_dag(source, &mut sources);
+            source_dag(source, &mut sources, &mut source_metrics);
+        }
+        if let Some(timing) = &mut timing {
+            timing.advance("lexical_walk");
         }
         let mut leases = Vec::new();
         for target in targets {
-            lexical_dag(target, &mut leases);
+            lexical_dag(target, &mut leases, &mut lexical_metrics);
+        }
+        if let Some(timing) = &mut timing {
+            timing.advance("target_source_walk");
         }
         for lease in &leases {
-            source_dag(lease.original_source.clone(), &mut sources);
+            source_dag(
+                lease.original_source.clone(),
+                &mut sources,
+                &mut source_metrics,
+            );
+        }
+        if let Some(timing) = &mut timing {
+            timing.advance("gather_issuers");
         }
         let mut owners = sources
             .iter()
@@ -2112,10 +2146,16 @@ impl RuntimeOriginalSource {
             .collect::<Vec<_>>();
         owners.sort_unstable_by_key(|owner| owner.identity());
         owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        if let Some(timing) = &mut timing {
+            timing.advance("issuer_lock_wait");
+        }
         let _issuance = owners
             .iter()
             .map(|owner| owner.source_issuance.read())
             .collect::<Vec<_>>();
+        if let Some(timing) = &mut timing {
+            timing.advance("pre_validate");
+        }
         let validate = || {
             for source in &sources {
                 source.validate_local_source_issuer()?;
@@ -2126,8 +2166,17 @@ impl RuntimeOriginalSource {
             Ok::<_, super::SourceAdmissionError>(())
         };
         validate()?;
+        if let Some(timing) = &mut timing {
+            timing.advance("action");
+        }
         let result = action(&sources, &leases)?;
+        if let Some(timing) = &mut timing {
+            timing.advance("post_validate");
+        }
         validate()?;
+        if let Some(timing) = timing {
+            timing.finish(true);
+        }
         Ok(result)
     }
 
@@ -7672,6 +7721,100 @@ mod tests {
             .into_outcome();
         assert_eq!(settled.close, crate::CompilerTransactionClose::NotStarted);
         settled.action
+    }
+
+    #[test]
+    fn source_traversal_metrics_count_shared_diamond_and_repeated_roots() {
+        use tidepool_toolchain::timing::{HostWorkCounter as Counter, HostWorkObservation};
+        let mut session = PersistentSession::new(None, 1024);
+        let root = session.mint_notebook_scope_with_lease(None).unwrap();
+        let left = session
+            .mint_notebook_scope_with_lease(Some(root.clone()))
+            .unwrap();
+        let right = session
+            .mint_notebook_scope_with_lease(Some(root.clone()))
+            .unwrap();
+        // The actual source transaction adds the second arm of the diamond.
+        let tip = native_source_action(&mut session, &right, |session| {
+            session
+                .mint_notebook_scope_with_lease(Some(left.clone()))
+                .unwrap()
+        });
+        let observation = HostWorkObservation::new();
+        observation.scope(|| {
+            RuntimeOriginalSource::with_sources_and_targets(
+                [tip.original_source().clone(), tip.original_source().clone()],
+                [tip.clone(), tip.clone()],
+                |sources, leases| {
+                    assert_eq!(sources.len(), 4);
+                    assert_eq!(leases.len(), 3);
+                    super::super::RuntimeSourceAdmission::with_open_admissions(
+                        sources.iter().map(|source| source.source_admission()),
+                        || (),
+                    )
+                },
+            )
+            .unwrap();
+        });
+        let work = observation.snapshot();
+        for (counter, expected) in [
+            (Counter::SourceDagNode, 4),
+            (Counter::SourceDagEdge, 4),
+            (Counter::SourceDagDuplicate, 5),
+            (Counter::SourceDagMembershipComparison, 14),
+            (Counter::LexicalDagNode, 3),
+            (Counter::LexicalDagEdge, 2),
+            (Counter::LexicalDagDuplicate, 1),
+            (Counter::LexicalDagMembershipComparison, 3),
+            (Counter::GateDagNode, 4),
+            (Counter::GateDagEdge, 3),
+            (Counter::GateDagDuplicate, 3),
+            (Counter::GateDagMembershipComparison, 10),
+        ] {
+            assert_eq!(work.get(counter), expected, "{counter:?}");
+        }
+        // Observation changes neither refusal nor unwind propagation.
+        observation.scope(|| {
+            assert!(matches!(
+                RuntimeOriginalSource::with_sources_and_targets(
+                    [tip.original_source().clone()],
+                    [],
+                    |_, _| Err::<(), _>(super::super::SourceAdmissionError::StaleSourceLease)
+                ),
+                Err(super::super::SourceAdmissionError::StaleSourceLease)
+            ));
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                RuntimeOriginalSource::with_sources_and_targets(
+                    [tip.original_source().clone()],
+                    [],
+                    |_, _| -> Result<(), super::super::SourceAdmissionError> {
+                        panic!("observed action unwind")
+                    },
+                )
+            }))
+            .is_err());
+        });
+        tip.validate_lexical_issuer().unwrap();
+        tip.with_open_source_admission(|| ()).unwrap();
+    }
+
+    #[test]
+    fn source_traversal_metrics_count_chain_without_collapsing_shared_gate_leases() {
+        use tidepool_toolchain::timing::{HostWorkCounter as Counter, HostWorkObservation};
+        let mut session = PersistentSession::new(None, 1024);
+        let root = session.mint_notebook_scope_with_lease(None).unwrap();
+        let child_scope = session.mint_scope(root.scope()).unwrap();
+        let child = session.adopt_initial_notebook_scope(child_scope).unwrap();
+        assert!(root.source_admission().same_owner(child.source_admission()));
+        let observation = HostWorkObservation::new();
+        observation.scope(|| child.with_open_source_admission(|| ()).unwrap());
+        let work = observation.snapshot();
+        assert_eq!(work.get(Counter::SourceDagNode), 2);
+        assert_eq!(work.get(Counter::SourceDagEdge), 1);
+        assert_eq!(work.get(Counter::LexicalDagNode), 2);
+        assert_eq!(work.get(Counter::LexicalDagEdge), 1);
+        assert_eq!(work.get(Counter::GateDagNode), 1);
+        assert_eq!(work.get(Counter::GateDagDuplicate), 1);
     }
 
     #[test]

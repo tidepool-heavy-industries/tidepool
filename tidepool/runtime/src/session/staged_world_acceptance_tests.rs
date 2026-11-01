@@ -387,3 +387,43 @@ fn boxed_tuple_family_displays_solo_four_and_maximum_arity_through_native_execut
     );
     session.assert_no_compiler_since_last_effect();
 }
+
+#[test]
+fn accumulated_notebook_history_reports_source_traversal_work() {
+    use tidepool_toolchain::timing::{
+        HostWorkCounter as Counter, HostWorkObservation, InvocationTiming,
+    };
+    let subscriber = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("exomonad_harness::timing=debug")
+        .finish();
+    let _tracing = tracing::subscriber::set_default(subscriber);
+    let mut session = SemanticSession::durable();
+    for (index, source) in [
+        "historyOne <- pure (41 :: Int)\nsegmentRecord historyOne",
+        "historyTwo <- pure (historyOne + 1)\nsegmentRecord historyTwo",
+        "historyThree <- pure (historyTwo + 1)\nsegmentRecord historyThree",
+        "segmentRecord (historyOne + historyTwo + historyThree)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let observation = HostWorkObservation::new();
+        observation.scope(|| {
+            let timing = InvocationTiming::start_summary("runtime.notebook_history", "cell");
+            session
+                .execute("source_traversal_history", source, 0)
+                .unwrap();
+            timing.finish(true);
+        });
+        let work = observation.snapshot();
+        assert!(work.get(Counter::SourceDagNode) > 0);
+        assert!(work.get(Counter::LexicalDagNode) > 0);
+        assert!(work.get(Counter::GateDagNode) > 0);
+        eprintln!(
+            "source_traversal_history cell={} counters={work:?}",
+            index + 1
+        );
+    }
+    assert_eq!(session.observed(), [41, 42, 43, 126]);
+}

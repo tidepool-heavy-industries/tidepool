@@ -9307,6 +9307,10 @@ where
             context.placement.session,
             admission,
             move |session, source| {
+                let timing = tidepool_toolchain::timing::InvocationTiming::start_diagnostic_summary(
+                    "runtime.resident_checkout",
+                    "operation",
+                );
                 if let Some(notebook) = &notebook {
                     notebook.work.admit_native_checkout()?;
                 } else if activation
@@ -9383,10 +9387,12 @@ where
                     }
                     None => marked(session),
                 };
-                match invocation_cancel {
+                let result = match invocation_cancel {
                     Some(cancel) => session.with_invocation_cancel(cancel, retained),
                     None => retained(session),
-                }
+                };
+                timing.finish(result.is_ok());
+                result
             },
         )
         .instrument(compile_span)

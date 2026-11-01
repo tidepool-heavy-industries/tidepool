@@ -40,6 +40,19 @@ records without that ID are not inferred to belong to the call. Sequential phase
 totals and nested aggregates describe different coverage: do not sum inclusive
 parent and child durations. Fine-grained DEBUG spans remain opt-in.
 
+With `exomonad_harness::timing=debug`, resident machine callbacks also aggregate
+`runtime.resident_checkout` work. `runtime.source_custody` separates source and
+lexical walks, issuer collection and lock acquisition, pre-validation, callback
+`action`, and post-validation. `runtime.source_gates` measures gate traversal.
+The `SourceDag*`, `LexicalDag*` and `GateDag*` counters count distinct discoveries,
+prerequisite edges, duplicate encounters and actual linear membership comparisons
+per traversal, summed over the observation. They are not standing graph sizes.
+Lexical original sources enter as source roots; edges count same-kind
+prerequisites. Distinct lexical leases remain distinct even when sharing a gate.
+Callback time can contain nested admissions: its inclusive duration is not graph
+walking time. Refused or unwound callbacks preserve partial observations. These
+measurements do not count unconfirmed-custody recursion or establish leaked roots.
+
 The Haskell worker's `tidepool-compiler-summary` records are enabled by
 `TIDEPOOL_TIMING_SUMMARY=1` or `TIDEPOOL_TIMING=1` and retained by the minimal
 host profile. A closed set of operation owners and phase keys bounds each
