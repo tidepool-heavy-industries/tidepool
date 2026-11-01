@@ -305,11 +305,15 @@ class G3ContractsTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("g3_workflow", SCRIPTS / "native-workflow.py")
         workflow = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(workflow)
-        with patch.object(workflow, "roster", return_value={}), patch.object(workflow, "buck", return_value=7) as buck:
+        empty_roster = {"schema": 1, "packages": {}, "execution_families": {}, "retired_aliases": {}}
+        with patch.object(workflow, "roster", return_value=empty_roster) as roster, \
+                patch.object(workflow, "buck", return_value=7) as buck:
             self.assertEqual(workflow.main(["g3-contracts"]), 7)
             self.assertEqual(buck.call_args.args, ("build", ["//scripts:g3_contract_check"]))
+            roster.assert_not_called()
             self.assertEqual(workflow.main(["lint"]), 7)
             self.assertEqual(buck.call_args.args, ("build", ["//build/rust:native_checks"]))
+            roster.assert_called_once_with()
 
 
 if __name__ == "__main__":
