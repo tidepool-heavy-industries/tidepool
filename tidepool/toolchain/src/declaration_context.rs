@@ -17857,10 +17857,16 @@ impl ExactDeclarationContext {
         {
             return Err(failure("world primary has another canonical producer"));
         }
-        let inputs = ProtectedScaffoldRequirements::default().compiler_inputs(self, None)?;
+        let authored = OriginalCompilerInputs::reuse_selected_authored(self)?;
+        let inputs =
+            ProtectedScaffoldRequirements::default().compiler_inputs(self, authored.as_ref())?;
+        // The native resolver and the serialized primary associations consume
+        // one selected support. Retained TYPE custody alone issues no Original.
+        let mut facts = self.owner.facts.clone();
+        facts.compiler_support = inputs.source_support.as_ref().clone();
         Ok(WorldPrimaryInputs {
             inputs: Arc::new(inputs),
-            context: Arc::new(self.clone()),
+            context: Arc::new(Self::from_facts(facts)),
         })
     }
 

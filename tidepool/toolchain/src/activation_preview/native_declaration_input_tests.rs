@@ -623,6 +623,113 @@ fn retained_inputs_preserve_exact_canonical_implementation_dependencies() {
 }
 
 #[test]
+fn cold_world_preserves_issued_authored_original_selection() {
+    use ciborium::value::Value;
+
+    let original = original_context(&[(true, true, true)]);
+    let owner = ExactModuleIdentity {
+        unit: "main".into(),
+        module: "Tidepool.Session.Lib.G1".into(),
+    };
+    let before = original.compiler_source_support();
+    assert!(
+        before
+            .compiler_primary_input(&owner)
+            .unwrap()
+            .unwrap()
+            .original()
+            .is_none()
+    );
+    let offered = OriginalCompilerInputs::reuse_selected_authored(&original)
+        .unwrap()
+        .expect("fixture carries an issued authored native offer");
+    let expected = offered
+        .compiler_source_support()
+        .compiler_primary_input(&owner)
+        .unwrap()
+        .unwrap();
+    let expected_original = offered
+        .compiler_roles()
+        .original_acquisition(&owner)
+        .unwrap();
+    let producer = original.toolchain_identity_sha256();
+    let primary = original.capture_world_primary_inputs(producer).unwrap();
+    for support in [
+        primary.context().compiler_source_support(),
+        primary.inputs().compiler_source_support(),
+    ] {
+        let selected = support.compiler_primary_input(&owner).unwrap().unwrap();
+        assert_eq!(selected.interface(), expected.interface());
+        assert_eq!(selected.original(), expected.original());
+        assert!(
+            support
+                .compiler_roles()
+                .original_acquisition(&owner)
+                .unwrap()
+                .same_issuing_authority(expected_original)
+        );
+    }
+    assert_eq!(primary.context().lexical_graph(), original.lexical_graph());
+    assert_eq!(
+        primary.context().source_scope().rows(),
+        original.source_scope().rows()
+    );
+    assert!(original.artifact_view().selected_native_groups().is_empty());
+    assert!(
+        before
+            .compiler_primary_input(&owner)
+            .unwrap()
+            .unwrap()
+            .original()
+            .is_none(),
+        "cold request selection does not mutate the published context"
+    );
+
+    // The production association writer must bind the same changed selection;
+    // its CID participates in both World and compiler-input identities.
+    let association = |context: &ExactDeclarationContext| {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes =
+            crate::compiler_world::world_context_fixture(context, directory.path()).unwrap();
+        let value: Value = ciborium::de::from_reader(bytes.as_slice()).unwrap();
+        value.as_array().unwrap()[1].clone()
+    };
+    assert_ne!(association(&original), association(primary.context()));
+    let repeated = primary
+        .context()
+        .capture_world_primary_inputs(producer)
+        .unwrap();
+    assert_eq!(
+        association(primary.context()),
+        association(repeated.context())
+    );
+
+    let type_only = ExactDeclarationContext::from_authenticated_interfaces(
+        producer,
+        original.artifact_view(),
+        original.compiler_input_projection().clone(),
+    )
+    .unwrap();
+    assert!(
+        OriginalCompilerInputs::reuse_selected_authored(&type_only)
+            .unwrap()
+            .is_none()
+    );
+    let unavailable = type_only.capture_world_primary_inputs(producer).unwrap();
+    assert!(
+        unavailable
+            .context()
+            .compiler_source_support()
+            .compiler_primary_input(&owner)
+            .unwrap()
+            .unwrap()
+            .original()
+            .is_none(),
+        "retained bytes do not issue a native offer"
+    );
+}
+
+#[test]
 fn original_native_declaration_body_is_available_without_heap_or_lexical_promotion() {
     let earlier = original_context(&[]);
     let type_only = original_context(&[(true, true, true)]);
