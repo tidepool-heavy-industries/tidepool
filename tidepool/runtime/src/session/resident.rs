@@ -15173,6 +15173,10 @@ mod authored_publication_tests {
             let target = session.mint_isolated_scope();
             let (_, keys, _placement) =
                 prepared::tests::install_source_publication_fixture(&mut session, target);
+            assert_eq!(
+                session.public_visibility_snapshot_in(target).unwrap().epoch,
+                1
+            );
             session.seal_recovery_initialization_scope(target).unwrap();
             let reason = if released {
                 let lease = session
@@ -15186,6 +15190,7 @@ mod authored_publication_tests {
                 RecoveryInitializationFailure::ChangedNativeDependencies
             };
             let before = recovery.state();
+            let visibility_before = session.public_visibility_snapshot_in(target).unwrap();
             assert!(matches!(
                 session.transfer_recovered_public_owner(
                     &owner(1), owner(2), target,
@@ -15196,8 +15201,8 @@ mod authored_publication_tests {
             assert_eq!(recovery.state(), before);
             assert!(session.lib().durable_public_scopes.is_empty());
             assert_eq!(
-                session.public_visibility_snapshot_in(target).unwrap().epoch,
-                0
+                session.public_visibility_snapshot_in(target).unwrap(),
+                visibility_before
             );
         }
     }
