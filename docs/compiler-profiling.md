@@ -40,8 +40,10 @@ records without that ID are not inferred to belong to the call. Sequential phase
 totals and nested aggregates describe different coverage: do not sum inclusive
 parent and child durations. Fine-grained DEBUG spans remain opt-in.
 
-With `exomonad_harness::timing=debug`, resident machine callbacks also aggregate
-`runtime.resident_checkout` work. `runtime.source_custody` separates source and
+With `exomonad_harness::timing=debug`, the synchronous resident checkout owner
+also aggregates `runtime.resident_checkout` work, separating its callback from
+settlement through actual restore or retirement. Queue waiting remains outside
+this observation. `runtime.source_custody` separates source and
 lexical walks, issuer collection and lock acquisition, pre-validation, callback
 `action`, and post-validation. `runtime.source_gates` measures gate traversal.
 The `SourceDag*`, `LexicalDag*` and `GateDag*` counters count distinct discoveries,

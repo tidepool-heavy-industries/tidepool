@@ -9307,10 +9307,6 @@ where
             context.placement.session,
             admission,
             move |session, source| {
-                let timing = tidepool_toolchain::timing::InvocationTiming::start_diagnostic_summary(
-                    "runtime.resident_checkout",
-                    "operation",
-                );
                 if let Some(notebook) = &notebook {
                     notebook.work.admit_native_checkout()?;
                 } else if activation
@@ -9387,12 +9383,10 @@ where
                     }
                     None => marked(session),
                 };
-                let result = match invocation_cancel {
+                match invocation_cancel {
                     Some(cancel) => session.with_invocation_cancel(cancel, retained),
                     None => retained(session),
-                };
-                timing.finish(result.is_ok());
-                result
+                }
             },
         )
         .instrument(compile_span)
@@ -9556,6 +9550,10 @@ where
         }
 
         let task = spawn_blocking_in_span(move || {
+            let mut timing = tidepool_toolchain::timing::InvocationTiming::start_diagnostic_summary(
+                "runtime.resident_checkout",
+                "callback",
+            );
             // This owner also covers submission/unstarted-closure loss. Once
             // started, settlement is independent of the async waiter's lifetime.
             let mut operation_outcome = None;
@@ -9573,6 +9571,7 @@ where
                         .map_err(ResidentActorWorkbenchError::RetiredBeforeAdmission)
                 });
                 operation_outcome = Some(admission.and_then(|()| operation(session, &source, &mut claimed)));
+                timing.advance("settlement");
                 #[cfg(test)]
                 request_tests::post_operation_inspection_probe();
                 if session.compilation_failed() {
@@ -9657,7 +9656,9 @@ where
                     tracing::info!(actor = %actor, session = ?session_id,
                         held_ms = held_since.elapsed().as_millis(),
                         "resident machine checkout released");
-                    operation_outcome.expect("operation outcome retained through settlement")
+                    let result = operation_outcome.expect("operation outcome retained through settlement");
+                    timing.finish(result.is_ok());
+                    result
                 }
                 Err(payload) => {
                     let message = payload
