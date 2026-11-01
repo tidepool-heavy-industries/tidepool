@@ -16,8 +16,8 @@ use tidepool_codegen::binding_table::{BindingEntry, BindingTable, BoundValue};
 mod closed;
 pub(super) use closed::{
     ClosedInstantiationPlan, ClosedNativeDefinition, ClosedPackageDefinition,
-    NativeInstallationSources, NativeInstantiation, NativeInstantiationPlan,
-    RetainedNativeRequirement,
+    NativeInstallationSource, NativeInstallationSources, NativeInstantiation,
+    NativeInstantiationPlan, RetainedNativeRequirement, SelectedHistoricalNativeSources,
 };
 
 use super::binding_table::BindingIndex;
@@ -5047,6 +5047,24 @@ impl PreparedEngine {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::session) fn native_source_for_site_for_test(
+        &self,
+        code_id: tidepool_repr::native_code::NativeCodeId,
+        site: u64,
+    ) -> Result<Vec<Arc<super::RuntimeOriginalSource>>, super::resident::ResidentError> {
+        self.programs
+            .values()
+            .filter(|facts| {
+                matches!(
+                    &facts.code_owner,
+                    Some(NativeProgramCode::Dependency { code }) if code.code().id() == code_id
+                )
+            })
+            .map(|facts| facts.native_sources.require_unique(site))
+            .collect()
     }
 
     /// The unit every home module of `program` was compiled in -- what a

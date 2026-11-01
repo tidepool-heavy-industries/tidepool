@@ -5970,6 +5970,13 @@ impl<'a> SelectedOriginalGroupScope<'a> {
         &self,
         group: NativeGroupBinding,
     ) -> Result<&'a Arc<ArtifactEntry>, CompileError> {
+        self.group_acquisition(group).map(|(_, entry)| entry)
+    }
+
+    pub(crate) fn group_acquisition(
+        &self,
+        group: NativeGroupBinding,
+    ) -> Result<(ArtifactBinding, &'a Arc<ArtifactEntry>), CompileError> {
         self.require_group(group)?;
         let lease = match self.0 {
             OriginalGroupScope::Contribution(proof) => proof.offer().custody_lease(),
@@ -5993,7 +6000,7 @@ impl<'a> SelectedOriginalGroupScope<'a> {
         let binding =
             carrier.ok_or_else(|| failure("original group lacks its exact carrier binding"))?;
         drop(state);
-        self.payload(binding)
+        self.payload(binding).map(|entry| (binding, entry))
     }
 
     pub(crate) fn has_home_owner(&self, unit: &str, module: &str) -> bool {

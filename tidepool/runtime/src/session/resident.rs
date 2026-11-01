@@ -221,6 +221,133 @@ impl CapturedSourceOrigin {
     }
 }
 
+/// Runtime ownership paired with one exact authored Original acquisition.
+/// This retains source authority only, never a lexical lease or compiled turn.
+#[derive(Debug)]
+pub(super) struct AuthoredNativeSource {
+    selection: tidepool_toolchain::artifacts::AuthoredNativeSourceSelection,
+    origin: CapturedSourceOrigin,
+}
+
+impl AuthoredNativeSource {
+    pub(super) fn from_checked_declaration(
+        admission: &super::RuntimeCheckedItemAdmission,
+    ) -> Result<Arc<Self>, SessionError> {
+        let declaration = admission
+            .item()
+            .planned_declaration()
+            .ok_or(SessionError::StaleStagedDeclaration)?;
+        Ok(Arc::new(Self {
+            selection: declaration.native_source_selection()?,
+            origin: admission.prefix().captured_source_origin().clone(),
+        }))
+    }
+}
+
+/// Persistent declaration custody. Equal compiler bindings can retain distinct
+/// runtime origins; only the selected physical group can choose a candidate.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HistoricalNativeSources {
+    rows: imbl::OrdMap<
+        tidepool_toolchain::artifact_inventory::ArtifactBinding,
+        imbl::Vector<Arc<AuthoredNativeSource>>,
+    >,
+}
+
+impl HistoricalNativeSources {
+    pub(super) fn insert(&mut self, source: Arc<AuthoredNativeSource>) {
+        let binding = source.selection.binding();
+        let mut candidates = self.rows.get(&binding).cloned().unwrap_or_default();
+        if !candidates.iter().any(|held| Arc::ptr_eq(held, &source)) {
+            candidates.push_back(source);
+            self.rows.insert(binding, candidates);
+        }
+    }
+
+    pub(super) fn for_declaration(
+        &self,
+        declaration: &tidepool_toolchain::declaration_join::CertifiedAuthoredDeclaration,
+    ) -> Result<Arc<AuthoredNativeSource>, SessionError> {
+        let selection = declaration.native_source_selection()?;
+        let candidates = self
+            .rows
+            .get(&selection.binding())
+            .ok_or(SessionError::StaleStagedDeclaration)?;
+        let mut selected: Option<&Arc<AuthoredNativeSource>> = None;
+        for candidate in candidates {
+            if !selection.same_issuance(&candidate.selection) {
+                continue;
+            }
+            if selected.is_some_and(|held| !Arc::ptr_eq(&held.origin.0, &candidate.origin.0)) {
+                return Err(SessionError::StaleStagedDeclaration);
+            }
+            selected = Some(candidate);
+        }
+        selected
+            .cloned()
+            .ok_or(SessionError::StaleStagedDeclaration)
+    }
+
+    pub(super) fn select(
+        &self,
+        group: &tidepool_toolchain::artifacts::PhysicalHistoricalNativeGroup<'_>,
+    ) -> HistoricalNativeSourceChoice {
+        let mut originals = Vec::new();
+        if let Some(candidates) = self.rows.get(&group.binding()) {
+            for candidate in candidates {
+                if candidate.selection.admits(group)
+                    && !originals
+                        .iter()
+                        .any(|source| Arc::ptr_eq(source, &candidate.origin.0))
+                {
+                    originals.push(candidate.origin.0.clone());
+                }
+            }
+        }
+        HistoricalNativeSourceChoice {
+            originals,
+            sites: group.sites().collect(),
+        }
+    }
+}
+
+/// A selected physical definition may have no recorded source or conflicting
+/// runtime origins. Anchored code keeps its existing facts without consuming it.
+pub(super) struct HistoricalNativeSourceChoice {
+    originals: Vec<Arc<super::RuntimeOriginalSource>>,
+    sites: Vec<u64>,
+}
+
+impl HistoricalNativeSourceChoice {
+    pub(super) fn original(
+        &self,
+    ) -> Result<Option<&Arc<super::RuntimeOriginalSource>>, PreparedRuntimeError> {
+        match self.originals.as_slice() {
+            [] => Ok(None),
+            [source] => Ok(Some(source)),
+            _ => Err(PreparedRuntimeError::certified_target_owners()),
+        }
+    }
+
+    pub(super) fn needs_source(&self) -> bool {
+        !self.sites.is_empty()
+    }
+
+    pub(super) fn custody(&self) -> Result<Option<NativeSourceCustody>, PreparedRuntimeError> {
+        if self.sites.is_empty() {
+            return Ok(Some(NativeSourceCustody::default()));
+        }
+        Ok(self.original()?.map(|source| NativeSourceCustody {
+            sites: Arc::new(
+                self.sites
+                    .iter()
+                    .map(|site| (*site, RuntimeSourceOrigin::Known(source.clone())))
+                    .collect(),
+            ),
+        }))
+    }
+}
+
 /// Immutable per-site original-source custody shared with actual native owners.
 /// It retains no lexical roots, compiled turn, renderer or mutable session state.
 #[derive(Clone, Debug, Default)]
@@ -6200,6 +6327,46 @@ where
     #[must_use]
     pub fn residency(&self) -> Option<tidepool_codegen::prepared_program::ResidencyCounts> {
         self.state.residency()
+    }
+
+    #[cfg(test)]
+    pub(in crate::session) fn historical_source_records_in_for_test(
+        &self,
+        scope: ScopeId,
+    ) -> Vec<std::sync::Weak<AuthoredNativeSource>> {
+        self.state
+            .lib()
+            .tips
+            .get(&scope)
+            .into_iter()
+            .flat_map(|tip| tip.native_sources.rows.values())
+            .flat_map(|candidates| candidates.iter().map(Arc::downgrade))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(in crate::session) fn native_source_for_site_for_test(
+        &self,
+        code: tidepool_repr::native_code::NativeCodeId,
+        site: u64,
+    ) -> Result<Vec<Arc<super::RuntimeOriginalSource>>, ResidentError> {
+        match self.state.prepared() {
+            Some(engine) => engine.native_source_for_site_for_test(code, site),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::session) fn native_source_codes_in_for_test(
+        &self,
+        scope: ScopeId,
+    ) -> std::collections::BTreeSet<tidepool_repr::native_code::NativeCodeId> {
+        self.state
+            .bindings()
+            .source_instances_in(self.state.scope_tree(), scope)
+            .into_iter()
+            .map(|lease| lease.binding_key())
+            .collect()
     }
 
     #[cfg(test)]

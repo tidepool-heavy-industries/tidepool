@@ -879,6 +879,34 @@ impl CertifiedAuthoredDeclaration {
         &self.source_scope
     }
 
+    pub fn native_source_selection(
+        &self,
+    ) -> Result<crate::artifacts::AuthoredNativeSourceSelection, CompileError> {
+        let owner = ExactModuleIdentity {
+            unit: self.product.owner().unit.clone(),
+            module: self.product.owner().module.clone(),
+        };
+        let (binding, entry) = self
+            .compiler_support
+            .compiler_roles()
+            .original_selection(&owner)
+            .ok_or_else(|| contract("authored source lacks its selected Original acquisition"))?;
+        let crate::artifact_inventory::ArtifactPayload::Original(product) = &entry.payload else {
+            return Err(contract("authored source selection is not an Original"));
+        };
+        if !self.product.same_durable_artifact(product)
+            || !self.product.same_admission_and_transport(product)
+        {
+            return Err(contract(
+                "authored source selection belongs to another Original issuance",
+            ));
+        }
+        Ok(crate::artifacts::AuthoredNativeSourceSelection {
+            binding,
+            product: product.clone(),
+        })
+    }
+
     pub fn product(&self) -> &CertifiedRecoveryProduct {
         &self.product
     }

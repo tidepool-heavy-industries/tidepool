@@ -526,8 +526,80 @@ struct FreshNativeOccurrence {
 /// does not replace the source transaction's actual prerequisite admission.
 pub(in crate::session) struct NativeInstallationSources {
     target: NativeSourceCustody,
-    // None is an explicitly historical definition, never current source.
-    programs: BTreeMap<NativeOccurrenceId, Option<NativeSourceCustody>>,
+    programs: BTreeMap<NativeOccurrenceId, NativeInstallationSource>,
+}
+
+pub(in crate::session) enum NativeInstallationSource {
+    Current(NativeSourceCustody),
+    Historical(super::super::resident::HistoricalNativeSourceChoice),
+}
+
+/// Only a resolved fresh selection can lend these source prerequisites.
+pub(in crate::session) struct SelectedHistoricalNativeSources {
+    originals: Vec<Arc<super::super::RuntimeOriginalSource>>,
+}
+
+impl SelectedHistoricalNativeSources {
+    pub(in crate::session) fn is_empty(&self) -> bool {
+        self.originals.is_empty()
+    }
+
+    pub(in crate::session) fn originals(
+        &self,
+    ) -> impl Iterator<Item = Arc<super::super::RuntimeOriginalSource>> + '_ {
+        self.originals.iter().cloned()
+    }
+}
+
+impl NativeInstantiation {
+    pub(in crate::session) fn historical_source_admission(
+        &self,
+        sources: &NativeInstallationSources,
+    ) -> Result<SelectedHistoricalNativeSources, PreparedRuntimeError> {
+        let mut originals = Vec::new();
+        for (native, occurrence) in &self.fresh {
+            for acquired in &occurrence.acquisitions {
+                if let NativeInstallationSource::Historical(choice) = &sources.programs[acquired] {
+                    if choice.needs_source() {
+                        let Some(source) = choice.original()? else {
+                            return Err(self.missing_historical_source(native.program, *acquired));
+                        };
+                        if !originals.iter().any(|held| Arc::ptr_eq(held, source)) {
+                            originals.push(source.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(SelectedHistoricalNativeSources { originals })
+    }
+
+    #[track_caller]
+    fn missing_historical_source(
+        &self,
+        code: NativeCodeId,
+        acquired: NativeOccurrenceId,
+    ) -> PreparedRuntimeError {
+        let owner = self.plan.linked.acquired().find_map(|selected| {
+            if selected.occurrence() != acquired {
+                return None;
+            }
+            match selected.grant() {
+                NativeCodeGrant::Home { product, .. } => Some(product.owner().clone()),
+                NativeCodeGrant::Package { .. } => None,
+            }
+        });
+        PreparedRuntimeError::missing_historical_source(
+            acquired,
+            code,
+            owner,
+            self.plan.programs[&code]
+                .code()
+                .body()
+                .definitions()
+                .sites(),
+        )
+    }
 }
 
 impl NativeInstallationSources {
@@ -541,9 +613,11 @@ impl NativeInstallationSources {
         for acquired in plan.linked.acquired() {
             let source = match acquired.grant() {
                 NativeCodeGrant::Home { .. } => current.group(&plan.linked, &acquired)?,
-                NativeCodeGrant::Package { .. } => Some(current.package(ClosedPackageDefinition {
-                    code: acquired.code(),
-                })),
+                NativeCodeGrant::Package { .. } => {
+                    NativeInstallationSource::Current(current.package(ClosedPackageDefinition {
+                        code: acquired.code(),
+                    }))
+                }
             };
             if programs.insert(acquired.occurrence(), source).is_some() {
                 return Err(PreparedRuntimeError::certified_target_owners());
@@ -564,9 +638,11 @@ impl NativeInstallationSources {
                 .map(|acquired| {
                     (
                         acquired.occurrence(),
-                        Some(origin.for_closed_definition(ClosedNativeDefinition {
-                            definitions: acquired.code().body().definitions(),
-                        })),
+                        NativeInstallationSource::Current(origin.for_closed_definition(
+                            ClosedNativeDefinition {
+                                definitions: acquired.code().body().definitions(),
+                            },
+                        )),
                     )
                 })
                 .collect(),
@@ -1089,27 +1165,16 @@ impl PreparedEngine {
                 let program = &plan.programs[&occurrence.program];
                 let mut merged = NativeSourceCustody::default();
                 for acquired in &instantiation.fresh[occurrence].acquisitions {
-                    match &sources.programs[acquired] {
-                        Some(current) => merged.merge(current),
+                    let source = match &sources.programs[acquired] {
+                        NativeInstallationSource::Current(current) => Some(current.clone()),
+                        NativeInstallationSource::Historical(choice) => choice.custody()?,
+                    };
+                    match source {
+                        Some(source) => merged.merge(&source),
                         None if program.code().body().definitions().sites().is_empty() => {}
                         None => {
-                            let owner = plan.linked.acquired().find_map(|selected| {
-                                if selected.occurrence() != *acquired {
-                                    return None;
-                                }
-                                match selected.grant() {
-                                    NativeCodeGrant::Home { product, .. } => {
-                                        Some(product.owner().clone())
-                                    }
-                                    NativeCodeGrant::Package { .. } => None,
-                                }
-                            });
-                            return Err(PreparedRuntimeError::missing_historical_source(
-                                *acquired,
-                                occurrence.program,
-                                owner,
-                                program.code().body().definitions().sites(),
-                            ));
+                            return Err(instantiation
+                                .missing_historical_source(occurrence.program, *acquired));
                         }
                     }
                 }
