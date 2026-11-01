@@ -3116,6 +3116,38 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
         .bindings()
         .resolve("sessionInput")
         .is_none());
+
+    // Withdrawing one output's authentication must not let composition borrow
+    // the other output's context for the same genuinely installed site.
+    let mut withdrawn = (*receiver_original).clone();
+    assert!(withdrawn.authenticated_inputs.remove(&demanded).is_some());
+    assert!(withdrawn.native_sites.ids().any(|site| site == demanded));
+    let parked_index = destination
+        .parked
+        .iter()
+        .position(|entry| entry.name == activation.cont_id())
+        .unwrap();
+    let genuine = destination.parked[parked_index].provenance.clone();
+    for reverse in [false, true] {
+        let (mut incomplete, incoming) = if reverse {
+            ((*original).clone(), &withdrawn)
+        } else {
+            (withdrawn.clone(), original.as_ref())
+        };
+        incomplete.merge(incoming).unwrap();
+        destination.parked[parked_index].provenance = Arc::new(incomplete);
+        assert!(matches!(
+            destination.request_result_type_witness(demanded, &activation),
+            Err(ResidentError::UnauthenticatedActivationInputWitness { site })
+                if site == demanded
+        ));
+        assert!(matches!(
+            destination.capture_activation_input(&activation, realm, demanded),
+            Err(ResidentError::UnauthenticatedActivationInputWitness { site })
+                if site == demanded
+        ));
+    }
+    destination.parked[parked_index].provenance = genuine;
     assert!(matches!(
         fixture.resume_activation(&mut destination, activation),
         ResidentOutcome::Completed { .. }
