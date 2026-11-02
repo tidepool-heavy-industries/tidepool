@@ -263,6 +263,10 @@ impl<'code> PreparedInvocation<'code> {
             .program
             .pipeline
             .get_function_ptr(compiled.adapter);
+        let cpu_machine = Rc::clone(&invocation.machine);
+        let cpu = cpu_machine
+            .enter_cpu_segment()
+            .map_err(|cause| runtime_error(&cpu_machine, cause))?;
         let raw_status = {
             let _intrinsic = super::ActiveIntrinsicScope::new(
                 &invocation.machine,
@@ -328,6 +332,8 @@ impl<'code> PreparedInvocation<'code> {
         if options.collect_before_observation {
             invocation.collect(0)?;
         }
+        cpu.finish()
+            .map_err(|cause| runtime_error(&cpu_machine, cause))?;
         Ok(invocation)
     }
 

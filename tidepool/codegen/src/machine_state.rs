@@ -347,12 +347,38 @@ impl TemporaryRoots {
     }
 }
 
+/// One synchronous entry/observation interval. Nested engine operations share
+/// its thread-clock segment; no accounting owner survives a parked return.
+pub(crate) struct MachineCpuScope<'a> {
+    machine: &'a MachineState,
+    active: bool,
+}
+
+impl MachineCpuScope<'_> {
+    pub(crate) fn finish(mut self) -> Result<(), RuntimeError> {
+        self.active = false;
+        self.machine.finish_cpu_segment()
+    }
+}
+
+impl Drop for MachineCpuScope<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.machine.finish_cpu_segment();
+        }
+    }
+}
+
 /// Per-machine ambient state. Each cell's wrapper type (`RefCell`/`Cell`) is
 /// chosen to match the try_borrow/borrow-panic/take semantics its callers
 /// rely on — see e.g. `set_first_cause`'s `try_borrow_mut` defense below.
 pub struct MachineState {
     cancel_flag: RefCell<Option<Arc<AtomicBool>>>,
     invocation_cancel: RefCell<Option<Arc<AtomicBool>>>,
+    invocation_cpu_budget: RefCell<Option<Arc<crate::execution_cpu::ExecutionCpuBudget>>>,
+    cpu_segment: RefCell<Option<crate::execution_cpu::CpuSegment>>,
+    cpu_segment_depth: Cell<usize>,
+    cpu_polls_remaining: Cell<u16>,
     #[cfg(test)]
     prepared_test_failure: RefCell<Option<PreparedTestFailure>>,
     stack_map_registry: RefCell<Vec<*const StackMapRegistry>>,
@@ -533,6 +559,10 @@ impl MachineState {
         Self {
             cancel_flag: RefCell::new(None),
             invocation_cancel: RefCell::new(None),
+            invocation_cpu_budget: RefCell::new(None),
+            cpu_segment: RefCell::new(None),
+            cpu_segment_depth: Cell::new(0),
+            cpu_polls_remaining: Cell::new(256),
             #[cfg(test)]
             prepared_test_failure: RefCell::new(None),
             stack_map_registry: RefCell::new(Vec::new()),
@@ -730,6 +760,79 @@ impl MachineState {
         *self.invocation_cancel.borrow_mut() = flag;
     }
 
+    pub(crate) fn set_invocation_cpu_budget(
+        &self,
+        budget: Option<Arc<crate::execution_cpu::ExecutionCpuBudget>>,
+    ) {
+        assert_eq!(
+            self.cpu_segment_depth.get(),
+            0,
+            "CPU budget changed during native entry"
+        );
+        *self.invocation_cpu_budget.borrow_mut() = budget;
+    }
+
+    pub(crate) fn enter_cpu_segment(&self) -> Result<MachineCpuScope<'_>, RuntimeError> {
+        if self.cpu_segment_depth.get() != 0 {
+            self.sample_cpu_segment()?;
+            self.cpu_segment_depth.set(self.cpu_segment_depth.get() + 1);
+            return Ok(MachineCpuScope {
+                machine: self,
+                active: true,
+            });
+        }
+        let Some(budget) = self.invocation_cpu_budget.borrow().clone() else {
+            return Ok(MachineCpuScope {
+                machine: self,
+                active: false,
+            });
+        };
+        let segment = crate::execution_cpu::CpuSegment::enter(budget).map_err(|failure| {
+            let error = RuntimeError::CpuAccounting(failure);
+            self.set_first_cause(error.clone());
+            error
+        })?;
+        *self.cpu_segment.borrow_mut() = Some(segment);
+        self.cpu_segment_depth.set(1);
+        self.cpu_polls_remaining.set(256);
+        Ok(MachineCpuScope {
+            machine: self,
+            active: true,
+        })
+    }
+
+    fn sample_cpu_segment(&self) -> Result<(), RuntimeError> {
+        let result = self
+            .cpu_segment
+            .borrow_mut()
+            .as_mut()
+            .map_or(Ok(()), |segment| segment.sample());
+        result.map_err(|failure| {
+            let error = RuntimeError::CpuAccounting(failure);
+            self.set_first_cause(error.clone());
+            error
+        })
+    }
+
+    fn finish_cpu_segment(&self) -> Result<(), RuntimeError> {
+        let depth = self.cpu_segment_depth.get();
+        if depth == 0 {
+            return Ok(());
+        }
+        self.cpu_segment_depth.set(depth - 1);
+        if depth != 1 {
+            return self.sample_cpu_segment();
+        }
+        let segment = self.cpu_segment.borrow_mut().take();
+        segment
+            .map_or(Ok(()), |segment| segment.finish())
+            .map_err(|failure| {
+                let error = RuntimeError::CpuAccounting(failure);
+                self.set_first_cause(error.clone());
+                error
+            })
+    }
+
     pub(crate) fn invocation_cancel_requested(&self) -> bool {
         self.invocation_cancel
             .borrow()
@@ -772,6 +875,15 @@ impl MachineState {
         }
         if self.cancel_requested() {
             self.set_first_cause(RuntimeError::Cancelled);
+        }
+        if self.cpu_segment_depth.get() != 0 {
+            let remaining = self.cpu_polls_remaining.get() - 1;
+            if remaining == 0 {
+                self.cpu_polls_remaining.set(256);
+                let _ = self.sample_cpu_segment();
+            } else {
+                self.cpu_polls_remaining.set(remaining);
+            }
         }
         self.prepared_call_status()
     }
@@ -885,7 +997,10 @@ impl MachineState {
         }
         let exception = self.prepared_exception.get();
         if let Ok(mut slot) = self.runtime_error.try_borrow_mut() {
-            if matches!(slot.as_ref(), Some(RuntimeError::Cancelled)) {
+            if matches!(
+                slot.as_ref(),
+                Some(RuntimeError::Cancelled | RuntimeError::CpuAccounting(_))
+            ) {
                 return;
             }
             *slot = None;
@@ -978,7 +1093,9 @@ impl MachineState {
         match self.runtime_error.try_borrow() {
             Ok(cause) => match cause.as_ref() {
                 None => CallStatus::Success,
-                Some(RuntimeError::Cancelled) => CallStatus::Cancelled,
+                Some(RuntimeError::Cancelled | RuntimeError::CpuAccounting(_)) => {
+                    CallStatus::Cancelled
+                }
                 Some(error) if error.machine_disposition() == MachineDisposition::Unavailable => {
                     CallStatus::IntegrityFailure
                 }
@@ -5243,5 +5360,101 @@ mod tests {
         let mut after_empty = Vec::new();
         ms.extend_persistent_roots(&mut after_empty);
         assert_eq!(after_empty, vec![d]);
+    }
+}
+
+#[cfg(test)]
+mod cpu_accounting_tests {
+    use super::*;
+    use crate::execution_cpu::{
+        test_cpu_clock_reads, with_test_cpu_clock, CpuAccountingFailure, ExecutionCpuBudget,
+    };
+    use crate::prepared_control::{CallStatus, PreparedSafepoint};
+    use std::time::Duration;
+
+    #[test]
+    fn nested_cpu_scopes_charge_one_interval_and_finish_before_return() {
+        with_test_cpu_clock(&[Ok(0), Ok(10), Ok(20), Ok(40)], || {
+            let machine = MachineState::new();
+            let budget = Arc::new(ExecutionCpuBudget::new(Duration::from_nanos(100)).unwrap());
+            machine.set_invocation_cpu_budget(Some(budget.clone()));
+            let outer = machine.enter_cpu_segment().unwrap();
+            let inner = machine.enter_cpu_segment().unwrap();
+            inner.finish().unwrap();
+            outer.finish().unwrap();
+            assert_eq!(budget.snapshot().consumed_ns, 40);
+            assert_eq!(
+                test_cpu_clock_reads(),
+                4,
+                "finish must disable Drop sampling"
+            );
+            assert_eq!(machine.cpu_segment_depth.get(), 0);
+            assert!(machine.cpu_segment.borrow().is_none());
+        });
+    }
+
+    #[test]
+    fn cpu_poll_cadence_final_refusal_and_exception_preservation() {
+        with_test_cpu_clock(&[Ok(0), Ok(50), Ok(100)], || {
+            let machine = MachineState::new();
+            let budget = Arc::new(ExecutionCpuBudget::new(Duration::from_nanos(75)).unwrap());
+            machine.set_invocation_cpu_budget(Some(budget.clone()));
+            let scope = machine.enter_cpu_segment().unwrap();
+            for _ in 0..255 {
+                assert_eq!(
+                    machine.poll_prepared(PreparedSafepoint::Backedge),
+                    CallStatus::Success
+                );
+            }
+            assert_eq!(test_cpu_clock_reads(), 1);
+            assert_eq!(
+                machine.poll_prepared(PreparedSafepoint::Backedge),
+                CallStatus::Success
+            );
+            assert_eq!(budget.snapshot().consumed_ns, 50);
+            assert!(matches!(
+                scope.finish(),
+                Err(RuntimeError::CpuAccounting(CpuAccountingFailure::Exceeded(
+                    _
+                )))
+            ));
+            machine.restore_prepared_raise(Some("must not replace CPU refusal".into()));
+            assert_eq!(machine.prepared_call_status(), CallStatus::Cancelled);
+            assert_eq!(machine.disposition(), MachineDisposition::Reusable);
+            assert!(matches!(
+                machine.take_runtime_error(),
+                Some(RuntimeError::CpuAccounting(CpuAccountingFailure::Exceeded(
+                    _
+                )))
+            ));
+        });
+    }
+
+    #[test]
+    fn clock_failure_and_unwind_leave_no_active_segment() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let machine = MachineState::new();
+        let budget = Arc::new(ExecutionCpuBudget::new(Duration::from_nanos(100)).unwrap());
+        machine.set_invocation_cpu_budget(Some(budget.clone()));
+        with_test_cpu_clock(
+            &[
+                Ok(0),
+                Err(CpuAccountingFailure::ClockUnavailable(libc::EIO)),
+            ],
+            || {
+                assert!(catch_unwind(AssertUnwindSafe(|| {
+                    let _scope = machine.enter_cpu_segment().unwrap();
+                    panic!("test unwind");
+                }))
+                .is_err());
+            },
+        );
+        assert_eq!(machine.cpu_segment_depth.get(), 0);
+        assert!(machine.cpu_segment.borrow().is_none());
+        assert_eq!(
+            budget.failure(),
+            Some(CpuAccountingFailure::ClockUnavailable(libc::EIO))
+        );
+        assert_eq!(machine.disposition(), MachineDisposition::Reusable);
     }
 }

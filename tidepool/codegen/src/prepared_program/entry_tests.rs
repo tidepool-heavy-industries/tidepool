@@ -915,3 +915,176 @@ mod shared_constructor_rows {
         assert!(machine.release(unit));
     }
 }
+
+#[test]
+fn cpu_final_sample_refuses_retained_results_and_releases_new_roots() {
+    use super::{
+        ExecutionError, PreparedCallOptions, PreparedMachine, PreparedMachineOptions,
+        PreparedResult,
+    };
+    use crate::execution_cpu::{
+        test_cpu_clock_reads, with_test_cpu_clock, CpuAccountingFailure, ExecutionCpuBudget,
+    };
+    use crate::suspension::RealmId;
+    use std::time::Duration;
+    let (mut machine, id) = PreparedMachine::new(
+        caf_program(0, false, UpdatePolicy::Memoize),
+        PreparedMachineOptions {
+            nursery_bytes: 4096,
+        },
+    )
+    .unwrap();
+    let before = machine.machine.root_cell_allocation_counts();
+    let budget = Arc::new(ExecutionCpuBudget::new(Duration::from_nanos(100)).unwrap());
+    machine.set_invocation_cpu_budget(Some(budget.clone()));
+    let options = PreparedCallOptions {
+        observation_budget: 100,
+        collect_before_observation: true,
+    };
+    with_test_cpu_clock(&[Ok(0), Ok(100)], || {
+        let result = machine.run_entry_retained(id, ValueId(0), &[], options, RealmId::ROOT);
+        assert!(matches!(result, Err(ExecutionError::Runtime(ref failure))
+            if matches!(failure.cause, RuntimeError::CpuAccounting(CpuAccountingFailure::Exceeded(_)))
+                && failure.disposition == crate::machine_state::MachineDisposition::Reusable));
+        assert_eq!(
+            test_cpu_clock_reads(),
+            2,
+            "short call must reach the final sample"
+        );
+    });
+    let after = machine.machine.root_cell_allocation_counts();
+    assert!(
+        after.1 > before.1,
+        "real retention must issue a root before final refusal"
+    );
+    assert_eq!(after.0, before.0);
+    assert_eq!(machine.handle_count(), 0);
+    machine.set_invocation_cpu_budget(None);
+    let result = machine
+        .run_entry_retained(id, ValueId(0), &[], options, RealmId::ROOT)
+        .unwrap();
+    let [PreparedResult::Managed(value)] = result.values.as_slice() else {
+        panic!("managed Unit result")
+    };
+    assert!(machine.release(*value));
+    assert_eq!(machine.handle_count(), 0);
+}
+
+#[test]
+fn cpu_observation_final_sample_preserves_the_original_handle() {
+    use super::{
+        ExecutionError, PreparedCallOptions, PreparedMachine, PreparedMachineOptions,
+        PreparedResult,
+    };
+    use crate::execution_cpu::{with_test_cpu_clock, CpuAccountingFailure, ExecutionCpuBudget};
+    use crate::suspension::RealmId;
+    use std::time::Duration;
+    let (mut machine, id) = PreparedMachine::new(
+        caf_program(0, false, UpdatePolicy::Memoize),
+        PreparedMachineOptions {
+            nursery_bytes: 4096,
+        },
+    )
+    .unwrap();
+    let result = machine
+        .run_entry_retained(
+            id,
+            ValueId(0),
+            &[],
+            PreparedCallOptions {
+                observation_budget: 100,
+                collect_before_observation: false,
+            },
+            RealmId::ROOT,
+        )
+        .unwrap();
+    let [PreparedResult::Managed(handle)] = result.values.as_slice() else {
+        panic!("managed Unit result")
+    };
+    machine.set_invocation_cpu_budget(Some(Arc::new(
+        ExecutionCpuBudget::new(Duration::from_nanos(100)).unwrap(),
+    )));
+    with_test_cpu_clock(&[Ok(0), Ok(100)], || {
+        let observed = machine.observe_handle(id, *handle, 100);
+        assert!(matches!(observed, Err(ExecutionError::Runtime(ref failure))
+            if matches!(failure.cause, RuntimeError::CpuAccounting(CpuAccountingFailure::Exceeded(_)))));
+    });
+    assert_eq!(
+        machine.handle_count(),
+        1,
+        "observation does not own its input handle"
+    );
+    machine.set_invocation_cpu_budget(None);
+    assert!(matches!(
+        machine.observe_handle(id, *handle, 100).unwrap(),
+        tidepool_bridge::HaskellValue::Con(_, _)
+    ));
+    assert!(machine.release(*handle));
+}
+
+#[test]
+fn cpu_backedge_cutoff_unwinds_a_real_native_thunk_twice() {
+    use super::{ExecutionError, PreparedCallOptions, PreparedMachine, PreparedMachineOptions};
+    use crate::execution_cpu::{with_test_cpu_clock, CpuAccountingFailure, ExecutionCpuBudget};
+    use crate::suspension::RealmId;
+    use std::time::Duration;
+    let mut wire = testing::wire_program();
+    wire.signatures[0].results = ResultContract::Returns(vec![RuntimeRep::LiftedRef]);
+    wire.expressions.nodes = vec![
+        ExprFrame::Jump {
+            join: JoinId(0),
+            arguments: vec![],
+        },
+        ExprFrame::Jump {
+            join: JoinId(0),
+            arguments: vec![],
+        },
+        ExprFrame::LetJoins {
+            bindings: Group::Recursive(vec![JoinBinding {
+                id: JoinId(0),
+                signature: SignatureId(0),
+                parameters: vec![],
+                body: 0,
+            }]),
+            body: 1,
+        },
+    ];
+    let Group::NonRecursive(top) = &mut wire.bindings[0] else {
+        unreachable!()
+    };
+    top.binding.rhs = HeapRhs::Thunk {
+        signature: SignatureId(0),
+        update: UpdatePolicy::Memoize,
+        captures: vec![],
+        body: 2,
+    };
+    let linked = link_program(testing::prepare(wire).unwrap(), &MachineImports::default()).unwrap();
+    let (mut machine, id) = PreparedMachine::new(
+        CompiledProgram::compile(&linked).unwrap(),
+        PreparedMachineOptions {
+            nursery_bytes: 4096,
+        },
+    )
+    .unwrap();
+    for _ in 0..2 {
+        machine.set_invocation_cpu_budget(Some(Arc::new(
+            ExecutionCpuBudget::new(Duration::from_nanos(100)).unwrap(),
+        )));
+        with_test_cpu_clock(&[Ok(0), Ok(100)], || {
+            let result = machine.run_entry_retained(
+                id,
+                ValueId(0),
+                &[],
+                PreparedCallOptions {
+                    observation_budget: 100,
+                    collect_before_observation: false,
+                },
+                RealmId::ROOT,
+            );
+            assert!(matches!(result, Err(ExecutionError::Runtime(ref failure))
+                if matches!(failure.cause, RuntimeError::CpuAccounting(CpuAccountingFailure::Exceeded(_)))
+                    && failure.disposition == crate::machine_state::MachineDisposition::Reusable));
+        });
+        assert_eq!(machine.handle_count(), 0);
+    }
+}

@@ -100,6 +100,8 @@ pub enum RuntimeError {
     /// Observed at the next GC safepoint (heap check).
     #[error("execution cancelled by external request")]
     Cancelled,
+    #[error("execution CPU accounting: {0}")]
+    CpuAccounting(crate::execution_cpu::CpuAccountingFailure),
     #[error("incomplete GC root snapshot: {0}")]
     IncompleteRootSnapshot(FrameWalkError),
     /// Selective retention forwarded part of a prepared nursery but could not
@@ -159,7 +161,8 @@ impl RuntimeError {
             | Self::UserErrorMsg(_)
             | Self::UnresolvedCallee
             | Self::CaseMiss { .. }
-            | Self::Cancelled => MachineDisposition::Reusable,
+            | Self::Cancelled
+            | Self::CpuAccounting(_) => MachineDisposition::Reusable,
         }
     }
 }

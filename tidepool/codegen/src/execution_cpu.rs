@@ -20,9 +20,20 @@ pub struct CpuBudgetSnapshot {
     pub consumed_ns: u64,
 }
 
+impl std::fmt::Display for CpuBudgetSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "used {:.3} CPU seconds; limit {:.3} CPU seconds",
+            self.consumed_ns as f64 / 1_000_000_000.0,
+            self.limit_ns as f64 / 1_000_000_000.0
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CpuAccountingFailure {
-    #[error("execution CPU budget exceeded: consumed {0:?}")]
+    #[error("execution CPU budget exceeded ({0})")]
     Exceeded(CpuBudgetSnapshot),
     #[error("execution CPU clock unavailable (OS error {0})")]
     ClockUnavailable(i32),
@@ -158,6 +169,16 @@ fn charge_interval(
 }
 
 fn thread_cpu_ns() -> Result<u64, CpuAccountingFailure> {
+    #[cfg(test)]
+    if let Some(value) = TEST_THREAD_CPU_CLOCK.with(|clock| {
+        let mut clock = clock.borrow_mut();
+        let clock = clock.as_mut()?;
+        let value = clock.values[clock.reads.min(clock.values.len() - 1)];
+        clock.reads += 1;
+        Some(value)
+    }) {
+        return value;
+    }
     let mut value = std::mem::MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: clock_gettime initializes the timespec on success.
     if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, value.as_mut_ptr()) } != 0 {
@@ -177,6 +198,47 @@ fn thread_cpu_ns() -> Result<u64, CpuAccountingFailure> {
         .checked_mul(1_000_000_000)
         .and_then(|s| s.checked_add(nanos))
         .ok_or(CpuAccountingFailure::ClockRegressed)
+}
+
+#[cfg(test)]
+struct TestThreadCpuClock {
+    values: Vec<Result<u64, CpuAccountingFailure>>,
+    reads: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_THREAD_CPU_CLOCK: std::cell::RefCell<Option<TestThreadCpuClock>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The final supplied sample remains stable. This clock is thread-local and
+/// restored even when an actual engine test unwinds.
+#[cfg(test)]
+pub(crate) fn with_test_cpu_clock<T>(
+    values: &[Result<u64, CpuAccountingFailure>],
+    operation: impl FnOnce() -> T,
+) -> T {
+    assert!(!values.is_empty());
+    struct Restore(Option<TestThreadCpuClock>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_THREAD_CPU_CLOCK.with(|clock| {
+                *clock.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let _restore = Restore(TEST_THREAD_CPU_CLOCK.with(|clock| {
+        clock.replace(Some(TestThreadCpuClock {
+            values: values.to_vec(),
+            reads: 0,
+        }))
+    }));
+    operation()
+}
+
+#[cfg(test)]
+pub(crate) fn test_cpu_clock_reads() -> usize {
+    TEST_THREAD_CPU_CLOCK.with(|clock| clock.borrow().as_ref().expect("scoped test clock").reads)
 }
 
 #[cfg(test)]

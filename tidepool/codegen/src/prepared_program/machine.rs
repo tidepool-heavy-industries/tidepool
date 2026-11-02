@@ -2140,6 +2140,15 @@ impl<'code> PreparedMachine<'code> {
         self.machine.set_invocation_cancel(cancel);
     }
 
+    /// Select the logical invocation's cumulative CPU owner. No descriptor,
+    /// native stack or active thread-clock segment is retained between calls.
+    pub fn set_invocation_cpu_budget(
+        &mut self,
+        budget: Option<Arc<crate::execution_cpu::ExecutionCpuBudget>>,
+    ) {
+        self.machine.set_invocation_cpu_budget(budget);
+    }
+
     /// Check invocation and resource cancellation before consuming a parked
     /// continuation or constructing a resume answer.
     pub fn cancellation_requested(&mut self, realm: RealmId) -> bool {
@@ -3396,6 +3405,9 @@ impl<'code> InstalledProgram<'code> {
         machine
             .begin_prepared_call()
             .map_err(ExecutionError::Runtime)?;
+        let cpu = machine
+            .enter_cpu_segment()
+            .map_err(|cause| runtime_error(machine, cause))?;
         machine.set_cancel_flag(cancel);
         let _cancel = CancelScope(machine);
         let result_words =
@@ -3513,6 +3525,16 @@ impl<'code> InstalledProgram<'code> {
                 output[logical] = PreparedResult::Managed(PreparedHandle { raw, rep });
             }
         }
+        if let Err(cause) = cpu.finish() {
+            // These are registered ledger roots, not owned by the result Vec.
+            // Refusing publication must explicitly retire every newly issued handle.
+            for value in output {
+                if let PreparedResult::Managed(handle) = value {
+                    drop(handles.take_handle(handle.raw));
+                }
+            }
+            return Err(runtime_error(machine, cause));
+        }
         Ok(PreparedResultBatch {
             values: output,
             collections: machine.gc_generation().saturating_sub(collections_before),
@@ -3571,6 +3593,9 @@ impl<'code> InstalledProgram<'code> {
         machine
             .begin_prepared_call()
             .map_err(ExecutionError::Runtime)?;
+        let cpu = machine
+            .enter_cpu_segment()
+            .map_err(|cause| runtime_error(machine, cause))?;
         machine.set_cancel_flag(cancel);
         let _cancel = CancelScope(machine);
         let mut argument_area = try_words(arguments.len())?;
@@ -3671,6 +3696,8 @@ impl<'code> InstalledProgram<'code> {
             }
             Err(error) => return Err(error),
         };
+        cpu.finish()
+            .map_err(|cause| runtime_error(machine, cause))?;
         Ok(RunResult {
             values,
             collections: machine.gc_generation().saturating_sub(collections_before),

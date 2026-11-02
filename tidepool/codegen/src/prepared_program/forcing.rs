@@ -208,6 +208,9 @@ pub(super) fn observe_results(
     budget: usize,
     policy: crate::observation::BudgetPolicy,
 ) -> Result<Vec<HaskellValue>, ExecutionError> {
+    let cpu = machine
+        .enter_cpu_segment()
+        .map_err(|cause| super::run::runtime_error(machine, cause))?;
     let mut roots = ObservationRoots::new(machine, budget)?;
     let mut result_slots = Vec::new();
     result_slots
@@ -341,6 +344,8 @@ pub(super) fn observe_results(
         };
         values.push(value);
     }
+    cpu.finish()
+        .map_err(|cause| super::run::runtime_error(machine, cause))?;
     Ok(values)
 }
 
