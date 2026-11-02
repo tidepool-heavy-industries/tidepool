@@ -901,117 +901,118 @@ impl RunControlClient {
         let Some(RunControlNativeExit::OwnerLost { custody }) = retained.terminal.get() else {
             panic!("lost native owner must retain its terminal product")
         };
-        let custody = custody.lock();
-        let attempts = &custody.as_ref().unwrap().attempts;
-        if before_reserve {
-            assert!(attempts.is_empty());
-            assert!(Arc::ptr_eq(&state.current_generation().unwrap(), &expected));
+        {
+            let custody = custody.lock();
+            let attempts = &custody.as_ref().unwrap().attempts;
+            if before_reserve {
+                assert!(attempts.is_empty());
+                assert!(Arc::ptr_eq(&state.current_generation().unwrap(), &expected));
+                drop(
+                    SourceDependency::Generation(expected.dependency().clone())
+                        .claim()
+                        .unwrap(),
+                );
+                assert_eq!(
+                    decision.phase(),
+                    tidepool_runtime::session::PublicationPhase::Running
+                );
+            } else {
+                assert_eq!(attempts.len(), 1);
+                let attempt = attempts[0].active_for_test();
+                assert_eq!(attempt.actor, actor);
+                assert!(candidate.same_candidate(&attempt.candidate));
+                assert!(Arc::ptr_eq(&attempt.expected, &expected));
+                let GenerationRetirementPhase::Unstarted {
+                    publication: GenerationUnstartedPublication::Available(reserved),
+                    observer,
+                    cutoff,
+                    ..
+                } = &attempt.phase
+                else {
+                    panic!("successful reserve must retain the same actual reservation")
+                };
+                assert!(reserved.attempt_observer().same_attempt(observer));
+                if let Some(acknowledged) = acknowledged {
+                    assert!(acknowledged.same_attempt(observer));
+                }
+                assert!(reserved.candidate_custody().same_candidate(&candidate));
+                assert!(Arc::ptr_eq(
+                    reserved.expected_generation().unwrap(),
+                    &expected
+                ));
+                match (control, cutoff) {
+                    (
+                        GenerationRetirementNativeControl::AfterCapture,
+                        GenerationRetirementCutoffPhase::Captured { fence, capture },
+                    ) => {
+                        assert!(fence.dependency().same_owner(expected.dependency()));
+                        assert!(matches!(
+                            capture.work,
+                            GenerationRetirementWork::Unavailable
+                        ));
+                        assert!(matches!(
+                            capture.blockers(),
+                            Err(GenerationRetirementProjectionRefusal::WorkUnavailable)
+                        ));
+                        let GenerationCapturePhysicalClosure::Guarded { actors, .. } =
+                            &capture.physical_closure;
+                        let member = captured_reservation.as_ref().unwrap().identity();
+                        let mut known = Vec::new();
+                        assert!(matches!(
+                            capture.append_blockers(&mut known),
+                            Err(GenerationRetirementProjectionRefusal::WorkUnavailable)
+                        ));
+                        assert!(known.iter().any(|blocker| matches!(blocker,
+                            tidepool_bridge_effects::RlBlocker::ReloadResourceBlocker(
+                                tidepool_bridge_effects::RlResource::ReloadActorResource(identity), _
+                            ) if *identity == retirement_actor_identity(member).unwrap()
+                        )), "the failed later census must retain the actual observed actor blocker");
+                        assert!(actors.contains(&member));
+                        assert!(capture
+                            .population
+                            .resources
+                            .iter()
+                            .any(|resource| resource.identity
+                                == GenerationResourceIdentity::Actor(member)));
+                        assert_eq!(capture.reservations.len(), 1);
+                        assert!(!actors.contains(&actor));
+                        assert!(!capture
+                            .actors
+                            .iter()
+                            .any(|captured| captured.identity() == actor));
+                    }
+                    (
+                        _,
+                        GenerationRetirementCutoffPhase::AwaitCapture {
+                            fence,
+                            delivery: GenerationCaptureDelivery::Enqueued,
+                        },
+                    ) => {
+                        assert!(fence.dependency().same_owner(expected.dependency()));
+                    }
+                    _ => panic!("native loss must preserve the exact issued fence phase"),
+                }
+                assert!(state.current_generation().is_none());
+                assert!(SourceDependency::Generation(expected.dependency().clone())
+                    .claim()
+                    .is_err());
+                assert_eq!(
+                    decision.phase(),
+                    tidepool_runtime::session::PublicationPhase::CancellationRequested
+                );
+            }
+            let external = expected.dependency().prerequisite().as_ref().unwrap();
             drop(
-                SourceDependency::Generation(expected.dependency().clone())
+                SourceDependency::Generation(external.clone())
                     .claim()
                     .unwrap(),
             );
             assert_eq!(
-                decision.phase(),
-                tidepool_runtime::session::PublicationPhase::Running
-            );
-        } else {
-            assert_eq!(attempts.len(), 1);
-            let attempt = attempts[0].active_for_test();
-            assert_eq!(attempt.actor, actor);
-            assert!(candidate.same_candidate(&attempt.candidate));
-            assert!(Arc::ptr_eq(&attempt.expected, &expected));
-            let GenerationRetirementPhase::Unstarted {
-                publication: GenerationUnstartedPublication::Available(reserved),
-                observer,
-                cutoff,
-                ..
-            } = &attempt.phase
-            else {
-                panic!("successful reserve must retain the same actual reservation")
-            };
-            assert!(reserved.attempt_observer().same_attempt(observer));
-            if let Some(acknowledged) = acknowledged {
-                assert!(acknowledged.same_attempt(observer));
-            }
-            assert!(reserved.candidate_custody().same_candidate(&candidate));
-            assert!(Arc::ptr_eq(
-                reserved.expected_generation().unwrap(),
-                &expected
-            ));
-            match (control, cutoff) {
-                (
-                    GenerationRetirementNativeControl::AfterCapture,
-                    GenerationRetirementCutoffPhase::Captured { fence, capture },
-                ) => {
-                    assert!(fence.dependency().same_owner(expected.dependency()));
-                    assert!(matches!(
-                        capture.work,
-                        GenerationRetirementWork::Unavailable
-                    ));
-                    assert!(matches!(
-                        capture.blockers(),
-                        Err(GenerationRetirementProjectionRefusal::WorkUnavailable)
-                    ));
-                    let GenerationCapturePhysicalClosure::Guarded { actors, .. } =
-                        &capture.physical_closure;
-                    let member = captured_reservation.as_ref().unwrap().identity();
-                    let mut known = Vec::new();
-                    assert!(matches!(
-                        capture.append_blockers(&mut known),
-                        Err(GenerationRetirementProjectionRefusal::WorkUnavailable)
-                    ));
-                    assert!(known.iter().any(|blocker| matches!(blocker,
-                        tidepool_bridge_effects::RlBlocker::ReloadResourceBlocker(
-                            tidepool_bridge_effects::RlResource::ReloadActorResource(identity), _
-                        ) if *identity == retirement_actor_identity(member).unwrap()
-                    )), "the failed later census must retain the actual observed actor blocker");
-                    assert!(actors.contains(&member));
-                    assert!(capture
-                        .population
-                        .resources
-                        .iter()
-                        .any(|resource| resource.identity
-                            == GenerationResourceIdentity::Actor(member)));
-                    assert_eq!(capture.reservations.len(), 1);
-                    assert!(!actors.contains(&actor));
-                    assert!(!capture
-                        .actors
-                        .iter()
-                        .any(|captured| captured.identity() == actor));
-                }
-                (
-                    _,
-                    GenerationRetirementCutoffPhase::AwaitCapture {
-                        fence,
-                        delivery: GenerationCaptureDelivery::Enqueued,
-                    },
-                ) => {
-                    assert!(fence.dependency().same_owner(expected.dependency()));
-                }
-                _ => panic!("native loss must preserve the exact issued fence phase"),
-            }
-            assert!(state.current_generation().is_none());
-            assert!(SourceDependency::Generation(expected.dependency().clone())
-                .claim()
-                .is_err());
-            assert_eq!(
-                decision.phase(),
-                tidepool_runtime::session::PublicationPhase::CancellationRequested
+                tidepool_extract_cmd::extract_spawn_count(),
+                compiler_calls,
+                "native loss never replays preparation or publication"
             );
         }
-        let external = expected.dependency().prerequisite().as_ref().unwrap();
-        drop(
-            SourceDependency::Generation(external.clone())
-                .claim()
-                .unwrap(),
-        );
-        assert_eq!(
-            tidepool_extract_cmd::extract_spawn_count(),
-            compiler_calls,
-            "native loss never replays preparation or publication"
-        );
-        drop(custody);
         assert!(matches!(
             self.settle_run_preparations(Duration::from_millis(10))
                 .await,
