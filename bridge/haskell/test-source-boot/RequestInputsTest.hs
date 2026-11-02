@@ -2,7 +2,7 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.GhcPipeline (WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
@@ -136,7 +136,7 @@ import Tidepool.ExactScope
   , worldSourceRoots, worldSourceFiles, worldOriginalReferenceFor
   , readWorldSuccessorWithOwner, worldSuccessorFacts, worldSuccessorChangedAliases
   , readWorldBindingInputs, worldBindingSymbol, worldBindingRow, worldBindingRowFactCID, worldBindingRowInterface
-  , readWorldCellOperandWithOwner, worldCellOperandInterface, worldCellOperandTypes, worldCellOperandBinding, mergeWorldTypeInputs
+  , worldCellOperandIdentity, WorldCellOperandExposure(..), readWorldCellOperandWithOwner, worldCellOperandInterface, worldCellOperandTypes, worldCellOperandBinding, mergeWorldTypeInputs
   , readWorldInputsWithOwner, readWorldStringMap, WorldInputFacts, worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsBindings, worldInputsBindingScope, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty, worldHasSelectedPrimary, worldHasSelectedSource, readWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, ExactInterfaceEvidence(..), canonicalOrigin, isSourceOriginal, hydrateWorldDeclarationInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, verifiedWorldDeclarationTypeInputs, WorldInputsFailure(..), WorldInputsFailureCause(..) )
 import Tidepool.FatIface (readPackageInterface)
 import Tidepool.CompilerRequest (withBoundCompilerRequest, runBoundWorldQuery, runBoundWorldCellPlan, boundWorldCellPreparation
@@ -942,7 +942,7 @@ worldHistoricalValueTypeSelections = withTiming $ withScratch $ \work ->
           (fail "historical conflict changed the retained predecessor or its individual selection")
         operands <- forM [("first",firstOperand),("second",secondOperand)] $ \(label,operand) -> do
           (operandPath,seal) <- liftIO (writeDescriptor ("historical-operand-" ++ label) operand)
-          liftIO (readWorldCellOperandWithOwner owner environment facts operandPath seal)
+          liftIO (readWorldCellOperandWithOwner owner environment facts operandPath seal (operandIdentity operand))
         liftIO $ case mergeWorldTypeInputs (map worldCellOperandBinding operands) (map worldCellOperandTypes operands) of
           Left "world TYPE contributions select conflicting exact bindings" -> pure ()
           Left reason -> fail ("historical operand conflict had another refusal: " ++ reason)
@@ -1109,7 +1109,7 @@ worldValueTypeHistoriesFor fixture = withTiming $ withScratch $ \work ->
         liftIO $ unless (Map.keysSet (worldInputsBindings original) == Map.keysSet aliases)
           (fail "dependency-only value rows entered the visible namespace")
         (operandPath,seal) <- liftIO (writeDescriptor "value-operand" operand)
-        admitted <- liftIO (readWorldCellOperandWithOwner owner environment final operandPath seal)
+        admitted <- liftIO (readWorldCellOperandWithOwner owner environment final operandPath seal (operandIdentity operand))
         (operandLeaf,operandDependencies) <- liftIO $ case operand of
           TList [TString "TPCWCELLOPERAND2",_,_,_,leaf,TList dependencies,_] -> do
             root <- worldValueTransportOwner leaf
@@ -1125,10 +1125,32 @@ worldValueTypeHistoriesFor fixture = withTiming $ withScratch $ \work ->
           (fail "operand-local TYPE control needs an empty World primary and nonempty operand dependencies")
         aliasedOperand <- liftIO (aliasWorldValueOperand work operand)
         (aliasedPath,aliasedSeal) <- liftIO (writeDescriptor "value-operand-physical-alias" aliasedOperand)
-        aliased <- liftIO (readWorldCellOperandWithOwner owner environment original aliasedPath aliasedSeal)
+        aliased <- liftIO (readWorldCellOperandWithOwner owner environment original aliasedPath aliasedSeal (operandIdentity operand))
         liftIO $ unless (worldBindingRowFactCID (worldBindingRow (worldCellOperandBinding aliased))
             == worldBindingRowFactCID (worldBindingRow (worldCellOperandBinding admitted)))
           (fail "operand physical aliases changed its genuine logical row CID")
+        liftIO $ do
+          unless (aliasedSeal /= seal && operandIdentity aliasedOperand == operandIdentity operand)
+            (fail "repacking control did not change physical seal while retaining semantic identity")
+          refuse "a wrong physical operand seal" $
+            readWorldCellOperandWithOwner owner environment original aliasedPath seal (operandIdentity operand)
+          refuse "a wrong semantic operand seal" $
+            readWorldCellOperandWithOwner owner environment original aliasedPath aliasedSeal (BS.replicate 32 0)
+          let changedReferences = case operand of
+                TList [tag,exposure,TList [TList symbol,variable,scope,generation,TBytes cid],blocks,leaf,deps,acquisition] ->
+                  let replace index value values = take index values ++ [value] ++ drop (index+1) values
+                      reference = [TList symbol,variable,scope,generation,TBytes cid]
+                      build selectedExposure selectedReference = TList [tag,selectedExposure,TList selectedReference,blocks,leaf,deps,acquisition]
+                  in build (if exposure == TInt 0 then TInt 1 else TInt 0) reference
+                    : [build exposure (replace 0 (TList (replace index value symbol)) reference)
+                       | (index,value) <- [(0,TString "foreign"),(1,TString "Foreign"),(2,TString "type"),(3,TString "foreign"),(4,TString "Record")]]
+                    ++ [build exposure (replace index (TInt 999999) reference) | index <- [1,2,3]]
+                    ++ [build exposure (replace 4 (TBytes (BS.pack [1,113,18,32] <> BS.replicate 32 0)) reference)]
+                _ -> error "operand coordinate controls require the full reference"
+          forM_ (zip [0 :: Int ..] changedReferences) $ \(index,changed) ->
+            refuse "a changed operand reference under the planned semantic identity" $ do
+              (path,sha) <- writeDescriptor ("operand-coordinate-" ++ show index) changed
+              readWorldCellOperandWithOwner owner environment original path sha (operandIdentity operand)
         liftIO $ case mergeWorldTypeInputs
             (worldCellOperandBinding aliased:Map.elems (worldInputsBindings original))
             [types,worldCellOperandTypes aliased] of
@@ -1141,7 +1163,15 @@ worldValueTypeHistoriesFor fixture = withTiming $ withScratch $ \work ->
               _ -> error "operand closure control needs its v2 carrier"
         liftIO $ refuse "an operand without its required TYPE closure" $ do
           (path,sha) <- writeDescriptor "value-operand-missing-dependencies" withoutDependencies
-          readWorldCellOperandWithOwner owner environment final path sha
+          readWorldCellOperandWithOwner owner environment final path sha (operandIdentity operand)
+
+operandIdentity :: Term -> BS.ByteString
+operandIdentity (TList [TString "TPCWCELLOPERAND2",exposure,reference,_,_,_,_]) =
+  SHA.hash (encode (TList [TString "TPCWCELLOPERANDIDENTITY1",exposure,reference]))
+operandIdentity _ = error "operand identity control requires a v2 descriptor"
+
+operandRequestIdentity :: WorldCellOperandRequest -> BS.ByteString
+operandRequestIdentity (WorldCellOperandRequest _ _ semantic) = semantic
 
 -- Recompute references from distinct raw row-fact CIDs, independently of the
 -- receiver's retained counts and successor implementation.
@@ -2988,7 +3018,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
             body = encode sealed
             digest = SHA.hash body
         BS.writeFile operandPath body
-        admitted <- readWorldCellOperandWithOwner owner environment facts operandPath digest
+        admitted <- readWorldCellOperandWithOwner owner environment facts operandPath digest (operandIdentity sealed)
         let artifact = worldCellOperandInterface admitted
             leaf = (exactUnit artifact,exactModule artifact)
             types = worldCellOperandTypes admitted
@@ -2996,7 +3026,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
             && Map.keysSet types == Set.fromList [leaf,("main","Module")])
           (fail "carried operand control lost its exact leaf or passive nominal TYPE dependency")
         dependency <- maybe (fail "carried operand omitted nominal dependency") pure (Map.lookup ("main","Module") types)
-        pure (WorldCellOperandRequest operandPath digest,artifact,worldTypeEntryArtifact dependency)
+        pure (WorldCellOperandRequest operandPath digest (operandIdentity sealed),artifact,worldTypeEntryArtifact dependency)
       (matching,foreignOperand,operandModule) <- case operands of
         [(first,firstLeaf,firstDependency),(second,secondLeaf,secondDependency)]
           | firstLeaf /= secondLeaf, firstDependency /= secondDependency ->
@@ -3176,7 +3206,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
               -- its module to a compiler consumer, even on a warm World.
               let expressionRecipe = WorldCellRecipe "(1 :: Int)" operandTemplate []
               expressionArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity facts)
-                reference expressionRecipe operand (rootB </> (label ++ "-expression.cbor")))]
+                reference expressionRecipe (operandRequestIdentity <$> operand) (rootB </> (label ++ "-expression.cbor")))]
               _ <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest expressionArgs) >=> finishCompletion)
                 runBoundWorldCellPlan
               (outcome,diagnostics) <- captureDiagnostics $ try $
@@ -3215,10 +3245,10 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
               _ -> fail "operand fixture lost its exposure field"
             let descriptor = sourceRoot </> (alias ++ ".cbor")
                 bytes = encode exposed
-                selectedOperand = WorldCellOperandRequest descriptor (SHA.hash bytes)
+                selectedOperand = WorldCellOperandRequest descriptor (SHA.hash bytes) (operandIdentity exposed)
             BS.writeFile descriptor bytes
             environment <- maybe (fail "ordinary operand control lacks its compiler capture") (pure . fst) originalCapture
-            selected <- readWorldCellOperandWithOwner owner environment facts descriptor (SHA.hash bytes)
+            selected <- readWorldCellOperandWithOwner owner environment facts descriptor (SHA.hash bytes) (operandIdentity exposed)
             let aliasTemplate = unlines [if line == "{{CELL_DECLS}}"
                   then "class TidepoolCellExpression value where { __tidepoolCellExpression :: value -> Eff '[] () }\n"
                     ++ "instance TidepoolCellExpression Int where { __tidepoolCellExpression value = value `seq` pure () }\n"
@@ -3233,7 +3263,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                     recipe = WorldCellRecipe (imports ++ "operandPrefix = (1 :: Int)\n" ++ alias ++ " `seq` operandPrefix") aliasTemplate []
                 createDirectory directory
                 planArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity selectedFacts)
-                  reference recipe (Just selectedOperand) (directory </> "plan.cbor"))]
+                  reference recipe (Just (operandRequestIdentity selectedOperand)) (directory </> "plan.cbor"))]
                 plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
                 let ordinal = if null imports then 1 else 2
                 let slots = (if null imports then [] else [(0,PlannedPrologue 161)])
@@ -3257,7 +3287,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                           (fail "preparation accepted a missing or changed current operand")
                         unless (counterValues "world.cell.admission_parses" refusalLog == [1])
                           (fail "operand refusal did not reparse its authenticated receipt")
-                  refuseOperand (WorldCellOperandRequest (descriptor ++ ".missing") (SHA.hash bytes)) WorldCellUnavailable
+                  refuseOperand (WorldCellOperandRequest (descriptor ++ ".missing") (SHA.hash bytes) (operandIdentity exposed)) WorldCellUnavailable
                   bracket_ (BS.appendFile descriptor (BS8.pack "changed"))
                     (BS.writeFile descriptor bytes)
                     (refuseOperand selectedOperand WorldCellCorrupt)
@@ -3873,7 +3903,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
       let directory = root </> label
           recipe = WorldCellRecipe source template []
       createDirectory directory
-      planArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity facts) reference recipe operand (directory </> "plan.cbor"))]
+      planArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity facts) reference recipe (operandRequestIdentity <$> operand) (directory </> "plan.cbor"))]
       plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
       slots <- scopedRunGhc compiler $ do
         environment <- getSession
@@ -4576,7 +4606,7 @@ worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer p
           refuse WorldCellCorrupt question {worldCellPrepareRecipe=recipe {worldCellSource="answer :: Int\nanswer = 2"}}
           refuse WorldCellCorrupt question {worldCellPrepareRecipe=recipe {worldCellTemplate=template ++ "\n-- changed template\n"}}
           refuse WorldCellCorrupt question {worldCellPrepareSlots=[(0,PlannedExpression)]}
-          refuse WorldCellCorrupt question {worldCellPrepareOperand=Just (WorldCellOperandRequest (work </> "absent-operand") (BS.replicate 32 99))}
+          refuse WorldCellCorrupt question {worldCellPrepareOperand=Just (WorldCellOperandRequest (work </> "absent-operand") (BS.replicate 32 99) (BS.replicate 32 98))}
         args <- decodeWorldArgs [WorldCellPrepare question]
         (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
           >=> finishCompletion) $ \request -> do
@@ -4589,7 +4619,7 @@ worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer p
 assertLogicalWorldCellPlanReceipt :: BS.ByteString -> IO ()
 assertLogicalWorldCellPlanReceipt bytes =
   case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-    Right (remaining,TList [TString "TPCELLPLAN8",_,_,_,_,_,_,_,_])
+    Right (remaining,TList [TString "TPCELLPLAN9",_,_,_,_,_,_,_,_])
       | BL.null remaining -> pure ()
     _ -> fail "World parser receipt did not retain exactly its logical fields"
 
@@ -7254,3 +7284,25 @@ worldProductIdentityVectors = do
   expectedDeclaration <- rawWorldHex "846b6465636c61726174696f6e07646d61696e73466978747572652e4465636c61726174696f6e"
   unless (toStrictByteString (encodeWorldCellStageIdentity declaration) == expectedDeclaration)
     (fail "World stage identity changed its receipt encoding")
+
+-- Independent Rust/Python canonical-CBOR vectors; no production receipt issuer.
+worldOperandIdentityVectors :: IO ()
+worldOperandIdentityVectors = do
+  let symbol = SymbolIdentity "main" "Tidepool.Session.Val.G7" "value" "supplied" Nothing
+      cid = BS.pack [1,113,18,32] <> BS.replicate 32 4
+      reference = (symbol,77,19,7,cid)
+      digest exposure = worldCellOperandIdentity exposure reference
+  expectedInput <- rawWorldHex "254fffd3a70a49dd95f1eac0c0d3c6263c44bc2c943319978d62909d101884b9"
+  expectedSession <- rawWorldHex "338e94ccf269d39d4637a80abc442047825f2a7ac3016abcf92a3f1fad8fe501"
+  unless (digest WorldInputOperand == expectedInput && digest WorldSessionInputOperand == expectedSession)
+    (fail "operand semantic identity differs from independent canonical-CBOR vectors")
+  let changedSymbols =
+        [ symbol {symbolUnit="other"}, symbol {symbolModule="Other"}
+        , symbol {symbolNamespace="type"}, symbol {symbolOccurrence="other"}
+        , symbol {symbolRecordParent=Just "Record"} ]
+      changedReferences = [(changed,77,19,7,cid) | changed <- changedSymbols]
+        ++ [(symbol,78,19,7,cid),(symbol,77,20,7,cid),(symbol,77,19,8,cid)
+           ,(symbol,77,19,7,BS.pack [1,113,18,32] <> BS.replicate 32 5)]
+  forM_ changedReferences $ \changed ->
+    unless (worldCellOperandIdentity WorldInputOperand changed /= digest WorldInputOperand)
+      (fail "operand identity omitted a selected reference coordinate")

@@ -190,10 +190,14 @@ Standalone toolchain APIs retain their resolution contract in
 
 ## Exact-scope transport
 
-Worker requests use `TPREQ030`. Field 57 acquires one world without source
+Worker requests use `TPREQ031`. Field 57 acquires one world without source
 request fields; field 58 queries public module metadata through the same
 `CompilerRequest` executor admission. Fields 59 and 60 carry the held-world
-cell plan and preparation recipes. Runtime owns reservation/adoption authority;
+cell plan and preparation recipes. `TPCELLPLAN9` binds an operand semantic identity
+(exposure and full selected reference including its row-fact CID), independent
+of request-local descriptor paths. Preparation verifies the descriptor SHA256
+and recomputes that identity after exact row/dependency admission, before
+interface decoding or hydration. Neither seal grants additional selection. Runtime owns reservation/adoption authority;
 parser receipts, admission digests and prepared item descriptions are correlated
 data. Preparation uses operation-local compiler/recovery state and actual typed
 outputs. Captured source imports demand only actual Context-selected canonical

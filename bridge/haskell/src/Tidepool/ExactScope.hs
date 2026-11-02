@@ -39,7 +39,7 @@ module Tidepool.ExactScope
   , worldBindingSymbol, worldBindingSessionVar, worldBindingScope, worldBindingGeneration, worldBindingRow
   , worldBindingRowInterface, worldBindingCertifiedArtifact, worldBindingCompilerReceipt, worldBindingRowFactCID
   , worldBindingInterfaceArtifact, readWorldBindingInputs, worldHasSelectedSource, worldHasSelectedPrimary
-  , WorldCellOperandInputs, WorldCellOperandExposure(..), readWorldCellOperandWithOwner
+  , WorldCellOperandInputs, WorldCellOperandExposure(..), readWorldCellOperandWithOwner, worldCellOperandIdentity
   , worldCellOperandExposure, worldCellOperandBinding, worldCellOperandInterface
   , worldCellOperandBody, worldCellOperandPackages, worldCellOperandTypes, worldCellOperandCapturedInputs
   , worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsProducer, worldInputsProfile, worldInputsSources
@@ -2507,14 +2507,14 @@ worldCellOperandTypes (WorldCellOperandInputs _ _ _ _ types _) = types
 worldCellOperandCapturedInputs :: WorldCellOperandInputs -> CapturedInterfaceInputs
 worldCellOperandCapturedInputs (WorldCellOperandInputs _ _ _ _ _ inputs) = inputs
 
-readWorldCellOperandWithOwner :: ExactInputOwner -> HscEnv -> WorldInputFacts -> FilePath -> BS.ByteString
+readWorldCellOperandWithOwner :: ExactInputOwner -> HscEnv -> WorldInputFacts -> FilePath -> BS.ByteString -> BS.ByteString
   -> IO WorldCellOperandInputs
-readWorldCellOperandWithOwner owner@(ExactInputOwner _ state) env facts path expectedSHA = acquire `catch` classify
+readWorldCellOperandWithOwner owner@(ExactInputOwner _ state) env facts path expectedSHA expectedIdentity = acquire `catch` classify
   where
     classify (failure :: IOException) = throwIO (WorldInputsFailure
       (if isUserError failure then WorldInputsCorrupt else WorldInputsUnavailable) (show failure))
     acquire = do
-      unless (isAbsolute path && BS.length expectedSHA == 32)
+      unless (isAbsolute path && BS.length expectedSHA == 32 && BS.length expectedIdentity == 32)
         (worldCorrupt "world operand requires an absolute descriptor and SHA256 seal")
       limit <- requestCaptureByteLimit
       let bound = fromInteger (min limit (toInteger (maxBound :: Int)-1))
@@ -2534,6 +2534,8 @@ readWorldCellOperandWithOwner owner@(ExactInputOwner _ state) env facts path exp
       let eligible = worldVisibleSemantic visible
       (binding,semantic,rowBytes) <- readChangedWorldBinding frontier eligible reference
       _ <- establishWorldDependencies dependencyRows (Map.singleton cid (worldBindingRow binding,semantic,rowBytes,1))
+      unless (worldCellOperandIdentity exposure reference == expectedIdentity)
+        (worldCorrupt "world operand semantic identity differs from its admitted selection")
       inputs <- readWorldSelectedBindingInputs owner env facts custody visible (`Map.lookup` dependencyRows) [binding]
       case inputs of
         Left reason -> worldCorrupt reason
@@ -2543,6 +2545,19 @@ readWorldCellOperandWithOwner owner@(ExactInputOwner _ state) env facts path exp
                 (verified:map worldTypeEntryVerifiedInterface (Map.elems types)))
               pure (WorldCellOperandInputs exposure binding verified packages types capturedInputs)
         Right _ -> worldCorrupt "world operand lost its one selected checked interface"
+
+-- Identity excludes physical acquisition paths; the selected row CID commits
+-- its exact leaf and dependency associations. This digest grants no input rights.
+worldCellOperandIdentity :: WorldCellOperandExposure
+  -> (SymbolIdentity,Word64,Word64,Word64,BS.ByteString) -> BS.ByteString
+worldCellOperandIdentity exposure (symbol,variable,scope,generation,cid) = SHA.hash $
+  toStrictByteString (E.encodeListLen 3 <> E.encodeString "TPCWCELLOPERANDIDENTITY1"
+    <> E.encodeWord (case exposure of WorldInputOperand -> 0; WorldSessionInputOperand -> 1)
+    <> E.encodeListLen 5
+    <> E.encodeListLen 5 <> E.encodeString (symbolUnit symbol) <> E.encodeString (symbolModule symbol)
+    <> E.encodeString (symbolNamespace symbol) <> E.encodeString (symbolOccurrence symbol)
+    <> maybe E.encodeNull E.encodeString (symbolRecordParent symbol)
+    <> E.encodeWord64 variable <> E.encodeWord64 scope <> E.encodeWord64 generation <> E.encodeBytes cid)
 
 decodeWorldCellOperand :: Int -> Decoder s (WorldCellOperandExposure,
     (SymbolIdentity,Word64,Word64,Word64,BS.ByteString),[(BS.ByteString,BS.ByteString)],OfferedWorldRow,[(WorldArtifactBinding,OfferedWorldRow)],InputAcquisition)

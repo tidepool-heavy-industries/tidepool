@@ -137,14 +137,14 @@ data WorldCellRecipe = WorldCellRecipe
   } deriving (Eq, Show)
 
 -- Correlated input data; only the owning row receiver can admit its contents.
-data WorldCellOperandRequest = WorldCellOperandRequest FilePath BS.ByteString
+data WorldCellOperandRequest = WorldCellOperandRequest FilePath BS.ByteString BS.ByteString
   deriving (Eq, Show)
 
 data WorldCellPlanRequest = WorldCellPlanRequest
   { worldCellPlanIdentity :: String
   , worldCellPlanRealization :: String
   , worldCellPlanRecipe :: WorldCellRecipe
-  , worldCellPlanOperand :: Maybe WorldCellOperandRequest
+  , worldCellPlanOperand :: Maybe BS.ByteString
   , worldCellPlanOutput :: FilePath
   } deriving (Eq, Show)
 
@@ -183,11 +183,11 @@ validWorldCellPlanRequest :: WorldCellPlanRequest -> Bool
 validWorldCellPlanRequest request = validWorldIdentity (worldCellPlanIdentity request)
   && validWorldRealizationReference (worldCellPlanRealization request)
   && validWorldCellRecipe (worldCellPlanRecipe request)
-  && maybe True validWorldCellOperand (worldCellPlanOperand request)
+  && maybe True ((== 32) . BS.length) (worldCellPlanOperand request)
   && validWorldCellPath (worldCellPlanOutput request)
 
 validWorldCellOperand :: WorldCellOperandRequest -> Bool
-validWorldCellOperand (WorldCellOperandRequest path sha) = validWorldCellPath path && BS.length sha == 32
+validWorldCellOperand (WorldCellOperandRequest path sha semantic) = validWorldCellPath path && BS.length sha == 32 && BS.length semantic == 32
 
 data PlannedCellModuleKind = PlannedLibrary | PlannedValue deriving (Eq,Ord)
 
@@ -911,7 +911,7 @@ workerRequestFlag = "--worker-request-v" ++ show workerRequestVersion
 
 -- The launcher flag and byte framing describe the same grammar version.
 workerRequestVersion :: Int
-workerRequestVersion = 30
+workerRequestVersion = 31
 
 workerRequestMagic :: BS.ByteString
 workerRequestMagic = TE.encodeUtf8 (T.pack ("TPREQ" ++ replicate (3 - length version) '0' ++ version))
@@ -1048,7 +1048,7 @@ encodeField field = case field of
   WorldCellPlan request -> BS.singleton 59
     <> textFrame (worldCellPlanIdentity request) <> textFrame (worldCellPlanRealization request)
     <> encodeWorldCellRecipe (worldCellPlanRecipe request)
-    <> encodeWorldCellOperand (worldCellPlanOperand request) <> textFrame (worldCellPlanOutput request)
+    <> encodeWorldCellOperandIdentity (worldCellPlanOperand request) <> textFrame (worldCellPlanOutput request)
   WorldCellPrepare request -> BS.singleton 60
     <> textFrame (worldCellPrepareIdentity request) <> textFrame (worldCellPrepareRealization request)
     <> encodeWorldCellRecipe (worldCellPrepareRecipe request)
@@ -1065,18 +1065,30 @@ encodeField field = case field of
     BS.singleton 62 <> textFrame value <> BS.singleton (if expanded then 1 else 0) <> putU32 budget
   InspectSearchBounded value budget -> BS.singleton 63 <> textFrame value <> putU32 budget
 
+encodeWorldCellOperandIdentity :: Maybe BS.ByteString -> BS.ByteString
+encodeWorldCellOperandIdentity Nothing = BS.singleton 0
+encodeWorldCellOperandIdentity (Just semantic) = BS.singleton 1 <> semantic
+
+pWorldCellOperandIdentity :: BS.ByteString -> Either String (Maybe BS.ByteString,BS.ByteString)
+pWorldCellOperandIdentity bytes = case BS.uncons bytes of
+  Just (0,rest) -> Right (Nothing,rest)
+  Just (1,rest) | BS.length rest >= 32 ->
+    let (semantic,remaining) = BS.splitAt 32 rest in Right (Just semantic,remaining)
+  _ -> Left "worker request: invalid cell operand identity"
+
 encodeWorldCellOperand :: Maybe WorldCellOperandRequest -> BS.ByteString
 encodeWorldCellOperand Nothing = BS.singleton 0
-encodeWorldCellOperand (Just (WorldCellOperandRequest path sha)) = BS.singleton 1 <> textFrame path <> sha
+encodeWorldCellOperand (Just (WorldCellOperandRequest path sha semantic)) = BS.singleton 1 <> textFrame path <> sha <> semantic
 
 pWorldCellOperand :: BS.ByteString -> Either String (Maybe WorldCellOperandRequest,BS.ByteString)
 pWorldCellOperand bytes = case BS.uncons bytes of
   Just (0,rest) -> Right (Nothing,rest)
   Just (1,rest) -> do
     (path,afterPath) <- pCellText 65536 rest
-    if BS.length afterPath < 32 then Left "worker request: truncated cell operand seal" else pure ()
+    if BS.length afterPath < 64 then Left "worker request: truncated cell operand seals" else pure ()
     let (sha,afterSha) = BS.splitAt 32 afterPath
-    Right (Just (WorldCellOperandRequest path sha),afterSha)
+    let (semantic,remaining) = BS.splitAt 32 afterSha
+    Right (Just (WorldCellOperandRequest path sha semantic),remaining)
   _ -> Left "worker request: invalid cell operand tag"
 
 encodeSymbolIdentity :: SymbolIdentity -> BS.ByteString
@@ -1291,7 +1303,7 @@ pField bytes = do
       (root,a) <- pCellText 64 rest
       (reference,b) <- pText a
       (recipe,c) <- pWorldCellRecipe b
-      (operand,afterOperand) <- pWorldCellOperand c
+      (operand,afterOperand) <- pWorldCellOperandIdentity c
       (output,d) <- pCellText 65536 afterOperand
       let request = WorldCellPlanRequest root reference recipe operand output
       if validWorldCellPlanRequest request then Right (WorldCellPlan request,d)

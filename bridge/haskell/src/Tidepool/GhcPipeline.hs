@@ -3046,8 +3046,11 @@ parseWorldCellPlan flags facts recipe = do
   analyzeOrderedCellWithImports inherited flags (worldCellTemplate recipe) (worldCellSource recipe)
     >>= either (throwIO . SourceRejection . renderCellSplitError) pure
 
+operandSemanticIdentity :: WorldCellOperandRequest -> BS.ByteString
+operandSemanticIdentity (WorldCellOperandRequest _ _ semantic) = semantic
+
 encodeHeldWorldCellPlan :: WorldInputFacts -> WorldCellRecipe
-  -> Maybe WorldCellOperandRequest -> HeldWorldCellPlan -> BS.ByteString
+  -> Maybe BS.ByteString -> HeldWorldCellPlan -> BS.ByteString
 encodeHeldWorldCellPlan facts recipe operand (HeldWorldCellPlan plan) =
   let text = WorldEncoding.encodeString . Text.pack
       digest = SHA256.hash . TextEncoding.encodeUtf8 . Text.pack
@@ -3057,7 +3060,7 @@ encodeHeldWorldCellPlan facts recipe operand (HeldWorldCellPlan plan) =
         Just LetBinding -> "let"
         Just RecursiveBinding -> "recursive"
         Nothing -> "none"
-  in toStrictByteString (WorldEncoding.encodeListLen 9 <> text "TPCELLPLAN8"
+  in toStrictByteString (WorldEncoding.encodeListLen 9 <> text "TPCELLPLAN9"
     <> WorldEncoding.encodeBytes (worldInputsIdentityBytes facts)
     <> WorldEncoding.encodeBytes (worldInputsProducer facts)
     <> WorldEncoding.encodeBytes (digest (worldCellSource recipe))
@@ -3067,7 +3070,7 @@ encodeHeldWorldCellPlan facts recipe operand (HeldWorldCellPlan plan) =
     <> WorldEncoding.encodeBytes (encodeCellOut plan [] [] "")
     <> WorldEncoding.encodeListLen (fromIntegral (length (cellPlanItems plan)))
     <> foldMap (text . bindingForm) (cellPlanItems plan)
-    <> maybe WorldEncoding.encodeNull (\(WorldCellOperandRequest _ sha) -> WorldEncoding.encodeBytes sha) operand)
+    <> maybe WorldEncoding.encodeNull WorldEncoding.encodeBytes operand)
 
 data WorldCellRefusal = WorldCellUnsupported | WorldCellUnavailable | WorldCellCorrupt
   deriving (Eq, Show)
@@ -3085,7 +3088,7 @@ validateHeldWorldCell facts question selected@(HeldWorldCellPlan plan) =
         _ -> False
       actual = zip [0..] (cellPlanItems plan)
   in if encodeHeldWorldCellPlan facts (worldCellPrepareRecipe question)
-        (worldCellPrepareOperand question) selected /= worldCellPreparePlan question
+        (operandSemanticIdentity <$> worldCellPrepareOperand question) selected /= worldCellPreparePlan question
       || length slots /= length actual || not (and (zipWith matches slots actual))
     then Left WorldCellCorrupt
     else Right selected
@@ -3102,7 +3105,7 @@ runHeldWorldCellPlanning baseEnv timing (HeldCompilerWorld facts _ _ _) executor
           CheckWorldCellPlan question -> worldCellPrepareRecipe question
         operand = case operation of
           IssueWorldCellPlan question -> worldCellPlanOperand question
-          CheckWorldCellPlan question -> worldCellPrepareOperand question
+          CheckWorldCellPlan question -> operandSemanticIdentity <$> worldCellPrepareOperand question
     liftIO (emitCount timing (case operation of
       IssueWorldCellPlan {} -> "world.cell.plan_parses"
       CheckWorldCellPlan {} -> "world.cell.admission_parses") 1)
@@ -3337,12 +3340,12 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   operandEnvironment <- getSession
   let readOperand request operandRef = case request of
         Nothing -> pure Nothing
-        Just (WorldCellOperandRequest descriptor sha) -> do
+        Just (WorldCellOperandRequest descriptor sha semantic) -> do
           cached <- readIORef operandRef
           case cached of
             Just value -> pure (Just value)
             Nothing -> do
-              value <- readWorldCellOperandWithOwner (universeOriginalInputs universe) operandEnvironment facts descriptor sha
+              value <- readWorldCellOperandWithOwner (universeOriginalInputs universe) operandEnvironment facts descriptor sha semantic
               writeIORef operandRef (Just value)
               pure (Just value)
   operand <- liftIO $ case operation of
@@ -10308,8 +10311,8 @@ withResidentCompilerScopes baseIncludes useRequests = do
                           case admitted of
                             Left refusal -> pure (Left refusal)
                             Right plan -> do
-                              captured <- forM (worldCellPrepareOperand question) $ \(WorldCellOperandRequest descriptor sha) ->
-                                readWorldCellOperandWithOwner (universeOriginalInputs selected) baseEnv facts descriptor sha
+                              captured <- forM (worldCellPrepareOperand question) $ \(WorldCellOperandRequest descriptor sha semantic) ->
+                                readWorldCellOperandWithOwner (universeOriginalInputs selected) baseEnv facts descriptor sha semantic
                                   `catch` translateHeldWorldInputFailure descriptor
                               writeIORef operand captured
                               requireCompilerExecutorOpen executor
