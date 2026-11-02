@@ -22,6 +22,11 @@ target_platform_detector_spec = target:root//...->root//platforms:platforms \
 [build]
 execution_platforms = root//platforms:platforms
 
+# The pinned Buck revalidates local action inputs and materialized outputs across
+# daemon restarts. Its default SQLite materializer inventory remains enabled.
+[buck2]
+sqlite_dep_file_state = true
+
 # Fast incremental work remains the default. Select `production` explicitly
 # for matched optimized host and GHC worker builds; `debug` disables native
 # optimization while retaining compiler diagnostics.

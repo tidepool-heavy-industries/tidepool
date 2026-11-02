@@ -518,6 +518,23 @@ a daemon with active work; coordinate any restart of an idle daemon owned by
 this checkout. Remote execution remains gated on the recorded platform identity;
 the shared action cache below never executes work remotely.
 
+### Local action reuse across daemon restarts
+
+The checked-in `buck2.sqlite_dep_file_state` policy uses the pinned Buck's local
+SQLite action-result store alongside its default materializer inventory. It is
+independent of remote execution and the shared action cache. An initial build
+populates the store; later daemon instances can reuse identical actions after
+validating exact command/input digests and the materializer's recorded output
+identities. Anonymous/BXL actions and outputs with artifact dependencies are not
+persisted by this pinned implementation. Materialized files alone are not an
+action-result cache.
+
+The policy is read when the daemon starts, without command configuration
+overrides. Qualify changes across an owned idle-daemon restart. This preserves
+the existing immutable-output contract: neither in-memory nor persisted reuse
+repairs arbitrary external deletion or editing of materialized files. Remove
+outputs only through owner-supported maintenance, not manual per-file deletion.
+
 ### Shared action cache
 
 `TIDEPOOL_BUCK_CACHE=true` configures a local-execution platform that reads and
