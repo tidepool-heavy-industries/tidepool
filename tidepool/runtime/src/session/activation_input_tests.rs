@@ -3094,10 +3094,11 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
         .ty
         .push_str(" tampered");
     let mut unchanged = (*receiver_original).clone();
-    assert!(matches!(
-        unchanged.merge(&conflicting),
-        Err(ProgramProvenanceError::SiteMetadata(_))
-    ));
+    let refused = unchanged.merge(&conflicting);
+    assert!(
+        matches!(refused, Err(ProgramProvenanceError::NativeSiteAuthority(_))),
+        "issued companion authentication precedes generic site comparison: {refused:?}"
+    );
     assert!(unchanged.same_selected_acquisitions(&receiver_original));
 
     let imported = destination.import_parcel(parcel, RealmId::ROOT).unwrap();
@@ -3500,24 +3501,35 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
                 })
                 .unwrap();
             let roots = source.persistent_roots_count();
+            let sibling_observation = source_action(&mut source, |source, _| {
+                source
+                    .admit_turn_code_in(
+                        source.run_context.lexical_scope,
+                        compiled.code(),
+                        TurnInstallationAdmission::Compilation,
+                    )
+                    .and_then(|admission| {
+                        source
+                            .provenance_for(&admission)
+                            .map(|prepared| prepared.metadata)
+                    })
+            });
+            let observation = match &sibling_observation {
+                Ok(metadata) => format!(
+                    "metadata available: {} native sites, {} authenticated inputs",
+                    metadata.native_sites.ids().count(),
+                    metadata.authenticated_inputs.len(),
+                ),
+                Err(error) => format!("{error:?}").chars().take(1024).collect(),
+            };
             assert!(
                 matches!(
-                    source_action(&mut source, |source, _| source
-                        .admit_turn_code_in(
-                            source.run_context.lexical_scope,
-                            compiled.code(),
-                            TurnInstallationAdmission::Compilation,
-                        )
-                        .and_then(|admission| {
-                            source
-                                .provenance_for(&admission)
-                                .map(|prepared| prepared.metadata)
-                        })),
+                    sibling_observation,
                     Err(ResidentError::Prepared(
                         PreparedRuntimeError::MissingRetainedCertifiedOwner { .. }
                     ))
                 ),
-                "a warm plan cannot select a sibling scope's unavailable retained value"
+                "a warm plan cannot select a sibling scope's unavailable retained value: {observation}"
             );
             source.retire_scope(sibling.private_scope());
             assert!(
