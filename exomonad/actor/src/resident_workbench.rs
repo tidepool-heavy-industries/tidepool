@@ -24370,7 +24370,10 @@ let private = Arc::new(private);
     }
 
     #[test]
-    #[allow(dead_code, reason = "this local roster isolates overlapping request families, without exercising its effect-support helpers")]
+    #[allow(
+        dead_code,
+        reason = "this local roster isolates overlapping request families, without exercising its effect-support helpers"
+    )]
     fn roster_defers_candidate_ambiguity_until_a_later_qualified_member_can_match() {
         #[derive(tidepool_bridge_derive::FromHaskell)]
         enum General {
