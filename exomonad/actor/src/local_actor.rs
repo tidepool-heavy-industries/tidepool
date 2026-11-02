@@ -1565,193 +1565,196 @@ fn admit_idle_message<B: KernelBehavior>(
     };
     Ok(MessageDisposition::Dispatch(message))
 }
-async fn handle_executor_message<B: KernelBehavior>(
-    myself: &RactorRef<KernelMessage>,
-    state: &mut LocalActorState<B>,
+#[inline(never)]
+fn handle_executor_message<'a, B: KernelBehavior>(
+    myself: &'a RactorRef<KernelMessage>,
+    state: &'a mut LocalActorState<B>,
     message: KernelMessage,
-) -> Result<(), ActorProcessingErr> {
-    if !state.pending_tasks.is_empty() {
-        handle_parked_message(&myself, state, message).await?;
-        return Ok(());
-    }
-    let message = match admit_idle_message(&myself, state, message)? {
-        MessageDisposition::Consumed => return Ok(()),
-        MessageDisposition::Dispatch(message) => message,
-    };
-    match message {
-        KernelMessage::Admitted(_) => {
-            return Err(std::io::Error::other("nested admitted envelope is invalid").into())
+) -> futures_util::future::BoxFuture<'a, Result<(), ActorProcessingErr>> {
+    Box::pin(async move {
+        if !state.pending_tasks.is_empty() {
+            handle_parked_message(&myself, state, message).await?;
+            return Ok(());
         }
-        KernelMessage::ReplaceSpec { definition, reply } => {
-            let outcome = state
-                .behavior
-                .replace_spec(&state.context, *definition)
-                .await;
-            reply.send(outcome).ok();
-        }
-        KernelMessage::Drain { reply } => {
-            let result = state.behavior.begin_drain().and_then(|()| {
-                if !matches!(state.drain, DrainState::Open) {
-                    return Ok(());
-                }
-                myself
-                    .send_message(KernelMessage::DrainFence)
-                    .map_err(|error| KernelBehaviorError {
-                        detail: error.to_string(),
-                        diagnostic: None,
-                    })?;
-                state.behavior.close_sources();
-                state.drain = DrainState::Fencing;
-                Ok(())
-            });
-            reply.send(result).ok();
-        }
-        KernelMessage::DrainFence => {
-            state.drain = DrainState::Draining;
-        }
-        KernelMessage::Source(delivery) => {
-            match state.behavior.source(&state.context, delivery).await {
-                Ok(step) => finish_after_step(&myself, state, step).await,
-                Err(error) => {
-                    let detail = format!("source handler failed: {error}");
-                    fail_actor_with_error(&myself, state, error.context(detail)).await
-                }
+        let message = match admit_idle_message(&myself, state, message)? {
+            MessageDisposition::Consumed => return Ok(()),
+            MessageDisposition::Dispatch(message) => message,
+        };
+        match message {
+            KernelMessage::Admitted(_) => {
+                return Err(std::io::Error::other("nested admitted envelope is invalid").into())
             }
-        }
-        KernelMessage::SealHostedWork { reply } => {
-            reply
-                .send(crate::HostedWorkSeal {
-                    actor: state.context.identity,
-                })
-                .ok();
-        }
-        KernelMessage::Cast { sender, request } => {
-            match state.behavior.cast(&state.context, sender, request).await {
-                Ok(step) => finish_after_step(&myself, state, step).await,
-                Err(error) => {
-                    let detail = format!("actor cast failed: {error}");
-                    fail_actor_with_error(&myself, state, error.context(detail)).await
+            KernelMessage::ReplaceSpec { definition, reply } => {
+                let outcome = state
+                    .behavior
+                    .replace_spec(&state.context, *definition)
+                    .await;
+                reply.send(outcome).ok();
+            }
+            KernelMessage::Drain { reply } => {
+                let result = state.behavior.begin_drain().and_then(|()| {
+                    if !matches!(state.drain, DrainState::Open) {
+                        return Ok(());
+                    }
+                    myself
+                        .send_message(KernelMessage::DrainFence)
+                        .map_err(|error| KernelBehaviorError {
+                            detail: error.to_string(),
+                            diagnostic: None,
+                        })?;
+                    state.behavior.close_sources();
+                    state.drain = DrainState::Fencing;
+                    Ok(())
+                });
+                reply.send(result).ok();
+            }
+            KernelMessage::DrainFence => {
+                state.drain = DrainState::Draining;
+            }
+            KernelMessage::Source(delivery) => {
+                match state.behavior.source(&state.context, delivery).await {
+                    Ok(step) => finish_after_step(&myself, state, step).await,
+                    Err(error) => {
+                        let detail = format!("source handler failed: {error}");
+                        fail_actor_with_error(&myself, state, error.context(detail)).await
+                    }
                 }
             }
-        }
-        KernelMessage::Call {
-            caller,
-            ancestry,
-            request,
-            reply,
-        } => match ancestry.enter(state.context.identity) {
-            Err(error) => {
-                reply.send(Err(error)).ok();
-            }
-            Ok(ancestry) => match state
-                .behavior
-                .call(&state.context, caller, ancestry, request)
-                .await
-            {
-                Ok(step) => {
-                    settle_step(&myself, state, step, |value| {
-                        reply.send(Ok(value)).ok();
+            KernelMessage::SealHostedWork { reply } => {
+                reply
+                    .send(crate::HostedWorkSeal {
+                        actor: state.context.identity,
                     })
-                    .await;
+                    .ok();
+            }
+            KernelMessage::Cast { sender, request } => {
+                match state.behavior.cast(&state.context, sender, request).await {
+                    Ok(step) => finish_after_step(&myself, state, step).await,
+                    Err(error) => {
+                        let detail = format!("actor cast failed: {error}");
+                        fail_actor_with_error(&myself, state, error.context(detail)).await
+                    }
                 }
+            }
+            KernelMessage::Call {
+                caller,
+                ancestry,
+                request,
+                reply,
+            } => match ancestry.enter(state.context.identity) {
                 Err(error) => {
-                    let detail = error.to_string();
-                    reply
-                        .send(Err(KernelCallFailure::Handler {
-                            actor: state.context.identity,
-                            detail: detail.clone(),
-                            diagnostic: error.diagnostic.clone(),
-                        }))
-                        .ok();
-                    fail_actor_with_error(
-                        &myself,
-                        state,
-                        error.context(format!("actor call failed: {detail}")),
-                    )
-                    .await;
+                    reply.send(Err(error)).ok();
                 }
+                Ok(ancestry) => match state
+                    .behavior
+                    .call(&state.context, caller, ancestry, request)
+                    .await
+                {
+                    Ok(step) => {
+                        settle_step(&myself, state, step, |value| {
+                            reply.send(Ok(value)).ok();
+                        })
+                        .await;
+                    }
+                    Err(error) => {
+                        let detail = error.to_string();
+                        reply
+                            .send(Err(KernelCallFailure::Handler {
+                                actor: state.context.identity,
+                                detail: detail.clone(),
+                                diagnostic: error.diagnostic.clone(),
+                            }))
+                            .ok();
+                        fail_actor_with_error(
+                            &myself,
+                            state,
+                            error.context(format!("actor call failed: {detail}")),
+                        )
+                        .await;
+                    }
+                },
             },
-        },
-        KernelMessage::Tool { invocation, reply } => {
-            start_tool(&myself, state, invocation, None, reply);
-            return Ok(());
-        }
-        KernelMessage::ToolWithHostedCheckpoint {
-            invocation,
-            capture,
-            reply,
-        } => {
-            start_tool(&myself, state, invocation, Some(capture), reply);
-            return Ok(());
-        }
-        settlement @ (KernelMessage::ReconcileWorkbenchBoundary { .. }
-        | KernelMessage::ToolCompleted { .. }
-        | KernelMessage::ToolAborted { .. }) => {
-            apply_hosted_settlement(state, settlement).await;
-        }
-        KernelMessage::ExpandDisplay {
-            request,
-            control,
-            reply,
-        } => {
-            start_workbench_ingress(
-                &myself,
-                state,
-                WorkbenchIngress::Expansion(request),
+            KernelMessage::Tool { invocation, reply } => {
+                start_tool(&myself, state, invocation, None, reply);
+                return Ok(());
+            }
+            KernelMessage::ToolWithHostedCheckpoint {
+                invocation,
+                capture,
+                reply,
+            } => {
+                start_tool(&myself, state, invocation, Some(capture), reply);
+                return Ok(());
+            }
+            settlement @ (KernelMessage::ReconcileWorkbenchBoundary { .. }
+            | KernelMessage::ToolCompleted { .. }
+            | KernelMessage::ToolAborted { .. }) => {
+                apply_hosted_settlement(state, settlement).await;
+            }
+            KernelMessage::ExpandDisplay {
+                request,
                 control,
                 reply,
-            );
-            return Ok(());
-        }
-        KernelMessage::Workbench {
-            invocation,
-            control,
-            reply,
-        } => {
-            start_workbench(&myself, state, invocation, control, reply);
-            return Ok(());
-        }
-        KernelMessage::ActorStepCompleted { step, .. } => {
-            tracing::warn!(actor = %state.context.identity, ?step, "stale actor completion ignored");
-        }
-        settlement @ KernelMessage::ReconcileWorkbenchCancellation { .. } => {
-            apply_hosted_settlement(state, settlement).await;
-        }
-        KernelMessage::DrainMailbox => {
-            unreachable!("mailbox drain messages are normalized before dispatch")
-        }
-        KernelMessage::RouteReady { watch } => {
-            match state.behavior.route(&state.context, watch).await {
-                Ok(step) => finish_after_step(&myself, state, step).await,
-                Err(error) => tracing::error!(?watch, %error, "watch continuation rejected"),
+            } => {
+                start_workbench_ingress(
+                    &myself,
+                    state,
+                    WorkbenchIngress::Expansion(request),
+                    control,
+                    reply,
+                );
+                return Ok(());
             }
-        }
-        KernelMessage::Resume { kind } => {
-            start_kernel_task(&myself, state, |behavior, context| {
-                behavior.dispatch_resume(context, kind)
-            })
-            .await;
-            return Ok(());
-        }
-        KernelMessage::ExternalApplicationFailed { failure, reply } => {
-            let detail = format!("native actor application failed: {}", failure.detail);
-            let disposition = state
-                .behavior
-                .external_application_failed(&state.context, failure)
+            KernelMessage::Workbench {
+                invocation,
+                control,
+                reply,
+            } => {
+                start_workbench(&myself, state, invocation, control, reply);
+                return Ok(());
+            }
+            KernelMessage::ActorStepCompleted { step, .. } => {
+                tracing::warn!(actor = %state.context.identity, ?step, "stale actor completion ignored");
+            }
+            settlement @ KernelMessage::ReconcileWorkbenchCancellation { .. } => {
+                apply_hosted_settlement(state, settlement).await;
+            }
+            KernelMessage::DrainMailbox => {
+                unreachable!("mailbox drain messages are normalized before dispatch")
+            }
+            KernelMessage::RouteReady { watch } => {
+                match state.behavior.route(&state.context, watch).await {
+                    Ok(step) => finish_after_step(&myself, state, step).await,
+                    Err(error) => tracing::error!(?watch, %error, "watch continuation rejected"),
+                }
+            }
+            KernelMessage::Resume { kind } => {
+                start_kernel_task(&myself, state, |behavior, context| {
+                    behavior.dispatch_resume(context, kind)
+                })
                 .await;
-            reply.send(disposition).ok();
-            if disposition == ExternalFailureDisposition::Applied {
-                fail_actor(&myself, state, detail).await;
+                return Ok(());
+            }
+            KernelMessage::ExternalApplicationFailed { failure, reply } => {
+                let detail = format!("native actor application failed: {}", failure.detail);
+                let disposition = state
+                    .behavior
+                    .external_application_failed(&state.context, failure)
+                    .await;
+                reply.send(disposition).ok();
+                if disposition == ExternalFailureDisposition::Applied {
+                    fail_actor(&myself, state, detail).await;
+                }
+            }
+            KernelMessage::Shutdown { terminal, reply } => {
+                let terminal = finish_actor(&myself, state, terminal).await;
+                reply.send(terminal).ok();
             }
         }
-        KernelMessage::Shutdown { terminal, reply } => {
-            let terminal = finish_actor(&myself, state, terminal).await;
-            reply.send(terminal).ok();
-        }
-    }
-    maybe_drain(&myself, state).await;
-    schedule_deferred_mailbox(&myself, state)?;
-    Ok(())
+        maybe_drain(&myself, state).await;
+        schedule_deferred_mailbox(&myself, state)?;
+        Ok(())
+    })
 }
 impl<B> Actor for LocalActor<B>
 where
@@ -5132,6 +5135,28 @@ mod tests {
         );
         assert_eq!(custody.drops.load(Ordering::SeqCst), 1);
         assert_eq!(unmatched_custody.drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn executor_dispatch_heap_owns_its_state_before_scheduler_composition() {
+        type Resident = crate::resident_actor::ResidentKernelBehavior<
+            frunk::HNil,
+            tidepool_mcp::CapturedOutput,
+        >;
+        fn output_size<A, F: std::future::Future>(_: impl FnOnce(A) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        let size = output_size(
+            |(myself, state, message): (
+                &'static RactorRef<KernelMessage>,
+                &'static mut LocalActorState<Resident>,
+                KernelMessage,
+            )| handle_executor_message(myself, state, message),
+        );
+        assert_eq!(
+            size,
+            std::mem::size_of::<futures_util::future::BoxFuture<'static, ()>>()
+        );
     }
 
     #[test]
