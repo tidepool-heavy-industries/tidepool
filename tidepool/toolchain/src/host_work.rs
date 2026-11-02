@@ -82,6 +82,13 @@ pub enum HostWorkCounter {
     NativeCandidateIndexConstruction,
     DeclarationContextFinish,
     CompletionCustodyFold,
+    /// Operation-local acquired occurrence traversal, separate from custody merging.
+    NativeOccurrenceRootVisit,
+    NativeOccurrenceOwnerVisit,
+    NativeOccurrenceNodeVisit,
+    NativeOccurrenceEdgeVisit,
+    NativeOccurrenceDuplicateVisit,
+
     /// Input bytes submitted to verification, including unsupported CID refusals;
     /// this is not a count of bytes actually hashed.
     FrontierVerificationInputByte,
@@ -188,6 +195,11 @@ impl HostWorkCounter {
         Self::NativeCandidateIndexConstruction,
         Self::DeclarationContextFinish,
         Self::CompletionCustodyFold,
+        Self::NativeOccurrenceRootVisit,
+        Self::NativeOccurrenceOwnerVisit,
+        Self::NativeOccurrenceNodeVisit,
+        Self::NativeOccurrenceEdgeVisit,
+        Self::NativeOccurrenceDuplicateVisit,
         Self::FrontierVerificationInputByte,
         Self::FrontierDecodeInputByte,
         Self::FrontierIssuedScopeLeaf,

@@ -1224,6 +1224,7 @@ pub(crate) fn link_native_target(
     let mut home_drafts = Vec::new();
     let mut prior_owners = Vec::new();
     let mut held_nodes = BTreeMap::<NativeOccurrenceId, ObservedNativeOccurrence>::new();
+    let mut inherited_occurrences = crate::linked_native::AcquiredOccurrenceTraversal::default();
     let mut artifacts = sources.acquired_artifacts().inventory().empty_view();
     for row in &home_rows {
         crate::host_work::checkpoint()?;
@@ -1343,16 +1344,16 @@ pub(crate) fn link_native_target(
                             package: acquired.occurrence(),
                             closure: *acquired.closure().identity(),
                         });
-                        for retained in acquired.selected_occurrences() {
+                        inherited_occurrences.visit(acquired, |retained| {
                             merge_native_occurrence(
                                 &mut held_nodes,
-                                retained,
+                                retained.clone(),
                                 Arc::clone(&origin),
                                 NativeOccurrenceConflictSite::HeldPackageDependency,
                                 &conflict_context,
                                 operation,
-                            )?;
-                        }
+                            )
+                        })?;
                         DraftPackage::Held(acquired.clone())
                     };
                     drafts.insert(slot, draft);
@@ -1510,16 +1511,16 @@ pub(crate) fn link_native_target(
                 root: home_rows[index].binding(),
                 closure: *prior.closure().identity(),
             });
-            for original in prior.selected_occurrences() {
+            inherited_occurrences.visit(prior, |original| {
                 merge_native_occurrence(
                     &mut nodes,
-                    original,
+                    original.clone(),
                     Arc::clone(&origin),
                     NativeOccurrenceConflictSite::SelectedHomeHistory,
                     &conflict_context,
                     operation,
-                )?;
-            }
+                )
+            })?;
         } else {
             operation
                 .reserve::<NativeOccurrenceOrigin>(1)

@@ -441,7 +441,7 @@ pub(crate) fn assert_borrowed_cohort_witnesses(
         if held.code() != selected.code() {
             continue;
         }
-        let original = held.selected_occurrences();
+        let original = flat_selected_occurrences(&held);
         if !original.iter().any(|node| {
             matches!(node.occurrence(),
             NativeOccurrenceId::Package {stage_id,..} if stage_id != incoming_manifest_stage)
@@ -481,4 +481,191 @@ pub(crate) fn assert_borrowed_cohort_witnesses(
         witnessed += 1;
     }
     witnessed
+}
+
+fn flat_selected_occurrences(root: &AcquiredNativeCode) -> Vec<NativeAcquiredOccurrence> {
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![root.occurrence()];
+    let mut result = Vec::new();
+    while let Some(id) = pending.pop() {
+        if seen.insert(id) {
+            let node = &root.owner.occurrences[&id];
+            pending.extend(node.children());
+            result.push(node.as_ref().clone());
+        }
+    }
+    result
+}
+
+/// Differential traversal controls use only genuinely issued/restored owners.
+/// The oracle independently expands each root before deduplicating observations.
+pub(crate) fn assert_actual_multi_root_traversal(target: &LinkedNativeTarget) {
+    use crate::host_work::{HostWorkCounter as C, HostWorkObservation};
+    use tidepool_extract_cmd::{
+        with_compiler_transaction_cancellable, CompilerTransactionCancellation,
+    };
+
+    fn flat(root: &AcquiredNativeCode) -> Vec<NativeOccurrenceId> {
+        flat_selected_occurrences(root)
+            .iter()
+            .map(|node| node.occurrence())
+            .collect()
+    }
+
+    let actual = target.closure();
+    let mut roots = actual.acquired().collect::<Vec<_>>();
+    roots.sort_by_key(|root| flat(root).len());
+    assert!(
+        roots.len() > 1,
+        "multi-ordinal fixture supplies multiple roots"
+    );
+    let first = flat(&roots[0]).into_iter().collect::<BTreeSet<_>>();
+    assert!(
+        roots.iter().any(|root| !first.contains(&root.occurrence())),
+        "a different root in the same owner adds selected occurrences"
+    );
+    assert!(
+        roots
+            .iter()
+            .any(|root| flat(root).iter().all(|id| !first.contains(id))),
+        "fixture also supplies disjoint reachable roots in the same closure"
+    );
+    let mut expected_seen = BTreeSet::new();
+    let expected = roots
+        .iter()
+        .flat_map(flat)
+        .filter(|id| expected_seen.insert(*id))
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), actual.occurrences.len());
+    for repeats in [8, 16, 32, 64] {
+        let observation = HostWorkObservation::new();
+        let mut traversal = AcquiredOccurrenceTraversal::default();
+        let mut visited = Vec::new();
+        observation.scope(|| {
+            for _ in 0..repeats {
+                for root in &roots {
+                    traversal
+                        .visit(root, |node| {
+                            visited.push(node.occurrence());
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+            }
+        });
+        assert_eq!(visited, expected, "exact first-observation DFS order");
+        let counts = observation.snapshot();
+        assert_eq!(counts.get(C::NativeOccurrenceOwnerVisit), 1);
+        assert_eq!(
+            counts.get(C::NativeOccurrenceNodeVisit),
+            expected.len() as u64
+        );
+        assert_eq!(
+            counts.get(C::NativeOccurrenceRootVisit),
+            (repeats * roots.len()) as u64
+        );
+        let edges = actual
+            .occurrences
+            .values()
+            .map(|node| node.children().count())
+            .sum::<usize>();
+        assert_eq!(counts.get(C::NativeOccurrenceEdgeVisit), edges as u64);
+        tracing::info!(target: "tidepool_toolchain::tests", repeats,
+            roots = roots.len(), unique_nodes = expected.len(), unique_edges = edges,
+            expanded_oracle_nodes = roots.iter().map(|root| flat(root).len()).sum::<usize>() * repeats,
+            "actual acquired traversal growth");
+    }
+
+    let components = target
+        .acquired()
+        .map(|selected| {
+            let component = selected.code().component();
+            (
+                *component.identity(),
+                Arc::clone(component.snapshot_record()),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let packages = target
+        .acquired()
+        .filter_map(|selected| match selected.grant() {
+            NativeCodeGrant::Package { product, .. } => {
+                Some((product.artifact_id(), Arc::clone(product)))
+            }
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    let records = BTreeMap::from([(*actual.identity(), Arc::clone(actual.recorded_facts()))]);
+    let restore = || {
+        restore_acquired_native_closures(
+            &components,
+            &records,
+            actual.artifacts(),
+            &packages,
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+    };
+    let left = restore();
+    let right = restore();
+    assert!(!Arc::ptr_eq(&left, &right));
+    assert_eq!(left.record_bytes(), right.record_bytes());
+    crate::artifact_inventory::AcquiredNativeClosures::assert_physical_issuance_conflict(
+        &left, &right,
+    );
+    let mut traversal = AcquiredOccurrenceTraversal::default();
+    let observation = HostWorkObservation::new();
+    observation.scope(|| {
+        for owner in [&left, &right] {
+            let mut visited = Vec::new();
+            for root in owner.acquired() {
+                traversal
+                    .visit(&root, |node| {
+                        visited.push(node.occurrence());
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert_eq!(visited.into_iter().collect::<BTreeSet<_>>(), expected_seen);
+        }
+    });
+    assert_eq!(observation.snapshot().get(C::NativeOccurrenceOwnerVisit), 2);
+    assert_eq!(
+        observation.snapshot().get(C::NativeOccurrenceNodeVisit),
+        2 * expected.len() as u64
+    );
+    let weak = Arc::downgrade(&left);
+    drop(left);
+    assert!(
+        weak.upgrade().is_some(),
+        "operation pins visited allocation identities"
+    );
+    drop(traversal);
+    assert!(
+        weak.upgrade().is_none(),
+        "no owner registry survives the operation"
+    );
+
+    let root = roots.iter().find(|root| flat(root).len() > 1).unwrap();
+    let cancellation = CompilerTransactionCancellation::new();
+    let mut observed = 0;
+    let outcome = with_compiler_transaction_cancellable(
+        cancellation.clone(),
+        |_| {},
+        || {
+            AcquiredOccurrenceTraversal::default().visit(root, |_| {
+                observed += 1;
+                cancellation.cancel();
+                Ok(())
+            })
+        },
+    );
+    assert!(matches!(outcome.action, Err(CompileError::Io(error))
+        if error.kind() == std::io::ErrorKind::Interrupted));
+    assert_eq!(
+        observed, 1,
+        "cancellation stops the actual pending traversal"
+    );
 }

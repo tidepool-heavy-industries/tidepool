@@ -554,6 +554,7 @@ fn repeated_fresh_home_targets_reuse_exact_ordinal_bindings() {
     let result = linked_target(&forward, "result");
     let result2 = linked_target(&forward, "result2");
     crate::linked_native::assert_actual_target_conflict_diagnostics(&result);
+    crate::linked_native::tests::assert_actual_multi_root_traversal(&result);
     let result_roots = home_package_roots(&result);
     let result2_roots = home_package_roots(&result2);
     assert_eq!(result_roots.len(), 2);

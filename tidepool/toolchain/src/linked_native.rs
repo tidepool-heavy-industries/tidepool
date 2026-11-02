@@ -638,21 +638,53 @@ impl AcquiredNativeCode {
             sources: Some(Arc::clone(sources)),
         }
     }
-    pub(crate) fn selected_occurrences(&self) -> Vec<NativeAcquiredOccurrence> {
-        let mut reached = BTreeSet::new();
-        let mut pending = vec![self.occurrence];
-        let mut result = Vec::new();
+}
+/// Operation-local traversal of exact acquired owners. Each owner remains alive
+/// while its allocation identity is recorded. Different roots in one owner may
+/// contribute disjoint nodes; equal records in different owners are still visited.
+#[derive(Default)]
+pub(crate) struct AcquiredOccurrenceTraversal {
+    owners: BTreeMap<usize, (Arc<AcquiredNativeClosure>, BTreeSet<NativeOccurrenceId>)>,
+}
+
+impl AcquiredOccurrenceTraversal {
+    /// Preserve depth-first first-observation order across calls. On refusal the
+    /// caller discards the operation, including this partially visited state.
+    pub(crate) fn visit(
+        &mut self,
+        root: &AcquiredNativeCode,
+        mut observe: impl FnMut(&NativeAcquiredOccurrence) -> Result<(), CompileError>,
+    ) -> Result<(), CompileError> {
+        use crate::host_work::{checkpoint, record_host_work, HostWorkCounter as C};
+        checkpoint()?;
+        record_host_work(C::NativeOccurrenceRootVisit, 1);
+        let key = Arc::as_ptr(&root.owner) as usize;
+        let (_, reached) = match self.owners.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                record_host_work(C::NativeOccurrenceOwnerVisit, 1);
+                entry.insert((Arc::clone(&root.owner), BTreeSet::new()))
+            }
+        };
+        let mut pending = vec![root.occurrence];
         while let Some(occurrence) = pending.pop() {
+            checkpoint()?;
             if !reached.insert(occurrence) {
+                record_host_work(C::NativeOccurrenceDuplicateVisit, 1);
                 continue;
             }
-            let node = &self.owner.occurrences[&occurrence];
-            pending.extend(node.children());
-            result.push(node.as_ref().clone());
+            record_host_work(C::NativeOccurrenceNodeVisit, 1);
+            let node = &root.owner.occurrences[&occurrence];
+            for child in node.children() {
+                record_host_work(C::NativeOccurrenceEdgeVisit, 1);
+                pending.push(child);
+            }
+            observe(node)?;
         }
-        result
+        Ok(())
     }
 }
+
 #[derive(Clone, Debug)]
 pub enum LinkedNativeTargetImport {
     Code {
