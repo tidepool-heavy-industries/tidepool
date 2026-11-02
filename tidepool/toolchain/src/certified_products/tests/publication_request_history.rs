@@ -562,15 +562,27 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
                     let crate::artifact_inventory::ArtifactInventoryFailure::AcquiredHomeConflict { conflict } = &error.failure else { unreachable!() };
                     prop_assert_eq!(conflict.existing.binding, conflict.incoming.binding);
                     prop_assert_eq!(conflict.existing.code, conflict.incoming.code);
-                    prop_assert!(conflict.comparison.same_origin && conflict.comparison.same_owner
-                        && conflict.comparison.same_site_metadata && conflict.comparison.groups_equal
-                        && conflict.comparison.pending_imports_equal);
-                    prop_assert!(!conflict.comparison.same_group_allocation
-                        || !conflict.comparison.same_pending_imports_allocation);
                     prop_assert_eq!(conflict.comparison.same_selected_issuance, Some(false));
-                    prop_assert_eq!(conflict.comparison.selected_imports_equal, Some(true));
-                    prop_assert_eq!(conflict.comparison.original_imports_equal, Some(true));
                     let operation = InventoryOperation::new(Default::default());
+                    let existing = context.compiler_source_support().acquired_native_closures()
+                        .group_owner(conflict.existing.binding, &operation).unwrap().unwrap();
+                    let incoming = pre_recovery_publication.context().compiler_source_support().acquired_native_closures()
+                        .group_owner(conflict.incoming.binding, &operation).unwrap().unwrap();
+                    let left = existing.issued_home_row().unwrap();
+                    let right = incoming.issued_home_row().unwrap();
+                    let a = left.product();
+                    let b = right.product();
+                    let observed = &conflict.comparison;
+                    prop_assert_eq!(observed.same_origin, a.origin == b.origin);
+                    prop_assert_eq!(observed.same_owner, a.owner == b.owner);
+                    prop_assert_eq!(observed.same_group_allocation, Arc::ptr_eq(&a.group, &b.group));
+                    prop_assert_eq!(observed.same_pending_imports_allocation, Arc::ptr_eq(&a.imports, &b.imports));
+                    prop_assert_eq!(observed.same_site_metadata, a.site_metadata == b.site_metadata);
+                    prop_assert_eq!(observed.groups_equal, a.group == b.group);
+                    prop_assert_eq!(observed.pending_imports_equal, a.imports == b.imports);
+                    prop_assert!(observed.existing_selected_row && observed.incoming_selected_row);
+                    prop_assert_eq!(observed.selected_imports_equal, Some(left.imports == right.imports));
+                    prop_assert_eq!(observed.original_imports_equal, Some(left.original_imports == right.original_imports));
                     for (source, observed) in [(&context, &conflict.existing), (pre_recovery_publication.context().as_ref(), &conflict.incoming)] {
                         let acquired = source.compiler_source_support().acquired_native_closures()
                             .group_owner(observed.binding, &operation).unwrap().expect("reported occurrence belongs to actual failed side");
