@@ -2382,6 +2382,12 @@ impl<'code> PreparedMachine<'code> {
             .admit_entry(program.program.get().pipeline.native_frame_maximum())
             .map_err(runtime_error_without_machine)?;
         let cancel = self.handles.cancel_flag(realm);
+        // Accounting admission precedes the affine frame transfer, just like
+        // native-stack admission. A spent budget leaves the parked owner intact.
+        let cpu = self
+            .machine
+            .enter_cpu_segment()
+            .map_err(|cause| runtime_error(&self.machine, cause))?;
         let (continuation, _) = take_parked_on(&self.machine, &mut self.handles, id)?;
         let result = program.run_entry_retained(
             admission,
@@ -2402,6 +2408,7 @@ impl<'code> PreparedMachine<'code> {
             &self.descriptor_registry,
         );
         drop(self.handles.take_handle(continuation.raw));
+        let result = finish_retained_cpu_call(&self.machine, cpu, &mut self.handles, result);
         self.machine.end_prepared_call();
         result.map(|batch| (realm, evidence, batch))
     }
@@ -3217,6 +3224,28 @@ impl<'code> PreparedMachine<'code> {
     }
 }
 
+/// A result Vec is not a root owner: explicit refusal retires its ledger
+/// handles before any result can cross the native invocation boundary.
+fn finish_retained_cpu_call(
+    machine: &MachineState,
+    cpu: crate::machine_state::MachineCpuScope<'_>,
+    handles: &mut ResourceLedger,
+    result: Result<PreparedResultBatch, ExecutionError>,
+) -> Result<PreparedResultBatch, ExecutionError> {
+    let accounting = cpu.finish();
+    match (result, accounting) {
+        (Ok(batch), Err(cause)) => {
+            for value in batch.values {
+                if let PreparedResult::Managed(handle) = value {
+                    drop(handles.take_handle(handle.raw));
+                }
+            }
+            Err(runtime_error(machine, cause))
+        }
+        (result, _) => result,
+    }
+}
+
 fn take_parked_on(
     machine: &MachineState,
     handles: &mut ResourceLedger,
@@ -3525,20 +3554,15 @@ impl<'code> InstalledProgram<'code> {
                 output[logical] = PreparedResult::Managed(PreparedHandle { raw, rep });
             }
         }
-        if let Err(cause) = cpu.finish() {
-            // These are registered ledger roots, not owned by the result Vec.
-            // Refusing publication must explicitly retire every newly issued handle.
-            for value in output {
-                if let PreparedResult::Managed(handle) = value {
-                    drop(handles.take_handle(handle.raw));
-                }
-            }
-            return Err(runtime_error(machine, cause));
-        }
-        Ok(PreparedResultBatch {
-            values: output,
-            collections: machine.gc_generation().saturating_sub(collections_before),
-        })
+        finish_retained_cpu_call(
+            machine,
+            cpu,
+            handles,
+            Ok(PreparedResultBatch {
+                values: output,
+                collections: machine.gc_generation().saturating_sub(collections_before),
+            }),
+        )
     }
 
     /// Execute one scalar-only entry on the shared machine.
@@ -4535,6 +4559,101 @@ mod tests {
             }
         }
         machine.quiesce().unwrap();
+    }
+
+    #[test]
+    fn exhausted_cpu_admission_preserves_parked_frame_until_owner_close() {
+        use crate::execution_cpu::{
+            with_test_cpu_clock, CpuAccountingFailure, CpuSegment, ExecutionCpuBudget,
+        };
+        use std::time::Duration;
+        let mut wire = testing::wire_program();
+        wire.signatures[0] = tidepool_repr::execution_schema::Signature {
+            arguments: vec![RuntimeRep::LiftedRef, RuntimeRep::LiftedRef],
+            results: ResultContract::Returns(vec![RuntimeRep::LiftedRef]),
+        };
+        wire.expressions.nodes = vec![ExprFrame::Return(vec![Atom::Ref(ValueRef::Local(
+            ValueId(2),
+        ))])];
+        let Group::NonRecursive(top) = &mut wire.bindings[0] else {
+            unreachable!()
+        };
+        top.binding.rhs = HeapRhs::Function {
+            signature: SignatureId(0),
+            parameters: vec![ValueId(1), ValueId(2)],
+            captures: vec![],
+            body: 0,
+        };
+        let linked =
+            link_program(testing::prepare(wire).unwrap(), &MachineImports::default()).unwrap();
+        let (mut machine, runner) = PreparedMachine::new(
+            CompiledProgram::compile(&linked).unwrap(),
+            PreparedMachineOptions {
+                nursery_bytes: 4096,
+            },
+        )
+        .unwrap();
+        let continuation = machine.retain_top(runner, ValueId(0)).unwrap();
+        let answer = machine.retain_top(runner, ValueId(0)).unwrap();
+        let realm = RealmId::fresh();
+        assert!(machine.rehome_handle(continuation.raw(), realm));
+        let id = machine
+            .park(
+                continuation,
+                realm,
+                None,
+                ParkRequest {
+                    principal: PrincipalId::SYSTEM,
+                    effect_policy: EffectRunPolicy::SuspendAll,
+                    live_payload: LivePayloadPolicy::None,
+                    evidence: PreparedFrameEvidence {
+                        reply: crate::resource_ledger::PreparedReplyEvidence::AtSite {
+                            owner: runner,
+                            row: 0,
+                        },
+                        runner,
+                        resume_entry: ValueId(0),
+                        continuation_rep: RuntimeRep::LiftedRef,
+                    },
+                },
+            )
+            .unwrap();
+        let budget = Arc::new(ExecutionCpuBudget::new(Duration::from_nanos(100)).unwrap());
+        with_test_cpu_clock(&[Ok(0), Ok(100)], || {
+            assert!(CpuSegment::enter(budget.clone()).unwrap().finish().is_err());
+        });
+        machine.set_invocation_cpu_budget(Some(budget));
+        let before = (
+            machine.parked_count(),
+            machine.stowed_roots_count(),
+            machine.handle_count(),
+            machine.machine.native_entries.get(),
+        );
+        let result = machine.run_parked_entry_retained(
+            id,
+            answer,
+            PreparedCallOptions {
+                observation_budget: 100,
+                collect_before_observation: false,
+            },
+        );
+        assert!(
+            matches!(result, Err(ExecutionError::Runtime(ref failure)) if matches!(failure.cause, RuntimeError::CpuAccounting(CpuAccountingFailure::Exceeded(_))))
+        );
+        assert_eq!(
+            (
+                machine.parked_count(),
+                machine.stowed_roots_count(),
+                machine.handle_count(),
+                machine.machine.native_entries.get()
+            ),
+            before
+        );
+        assert!(machine.parked(id).is_some());
+        assert_eq!(machine.close_realm(realm), (1, 0));
+        assert!(machine.release(answer));
+        assert_eq!(machine.parked_count(), 0);
+        assert_eq!(machine.stowed_roots_count(), 0);
     }
 
     #[test]
