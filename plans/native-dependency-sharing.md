@@ -136,6 +136,19 @@ physical group, allowing lawful target-specific historical alternatives. Preserv
 compiler-role precedence, version and ordinal checks, ambiguity refusal, and
 failure atomicity. No new wire format or parallel selection owner is needed.
 
+The preview's remaining executable-root gate is separate from conditional HOME
+validation. Interface-only/private Full availability intentionally lacks an
+independent root choice. Preserve the generic `verified_root_choice` refusal.
+At preview output admission, authenticate the actual preview completion before
+native target selection and carry exact external Source direct-use choices from
+the original display owner and the same request/operation. Reuse the existing
+native-demand owner for group certification, but retain direct roots separately
+from its transitive closure. Merely promoting compiler roles or carrying demanded
+source support does not issue those choices. Restrict this handoff to the original
+display graph and canonical/native acquisitions; current output retains its own
+issuer. Qualify with the real retained-prefix preview and generic private-Full
+root-refusal controls before rebuilding Persona.
+
 Finish the historical helper controls through actual declaration publication:
 each monomorphic or effect-polymorphic declaration needs its own checked-item
 completion. Repair the available-versus-selected test premise using real retained
