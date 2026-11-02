@@ -2,7 +2,7 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellPlanReacquisition, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.GhcPipeline (WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
@@ -4462,6 +4462,79 @@ diagnosticCounterCapture = do
   unless (not ran && case invalid of Left (DiagnosticCounterSelectionInvalid _) -> True; _ -> False)
     (fail "invalid counter selection ran its action or returned ambiguous evidence")
 
+-- A parser receipt crosses END; its receiving compilation must reacquire the
+-- same logical inputs without borrowing the old worker's realization.
+worldCellPlanReacquisition :: IO ()
+worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer profile parcel _ -> do
+  generatedRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
+    (fail "missing declared generated effects source resource") pure
+  generated <- captureWorldSourceFiles generatedRoot generatedRoot
+  (packet,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel generated
+  facts <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner packet
+  directory <- canonicalizePath work
+  let identity = worldInputsIdentity facts
+      template = unlines
+        ["{-# LANGUAGE DataKinds, FlexibleContexts #-}","{{CELL_PRAGMAS}}"
+        ,"module CellCheck where","import Prelude","import Control.Monad.Freer (Eff)"
+        ,"{{CELL_IMPORTS}}","__tidepoolInEffectRow :: Eff '[] value -> Eff '[] value"
+        ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
+        ,"__tidepool_cell_check :: Eff '[] ()"
+        ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
+      recipe = WorldCellRecipe "answer :: Int\nanswer = 1" template []
+      acquire compiler = do
+        result <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packet))
+        case result of
+          ExactInputsReady actual reference (WorldActiveOnly (WorldStorageAllowanceExceeded required 0))
+            | actual == identity && required > 0 -> pure reference
+          other -> fail ("plan reacquisition did not use active-only custody: " ++ show other)
+      issue compiler reference = do
+        args <- decodeWorldArgs [WorldCellPlan
+          (WorldCellPlanRequest identity reference recipe Nothing (work </> "plan.cbor"))]
+        (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
+          >=> finishCompletion) runBoundWorldCellPlan
+  withRootedCompilerEnvironment directory $ withQuietStdout $
+    withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" "0" $ do
+      (oldReference,plan) <- withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
+        reference <- acquire compiler
+        bytes <- issue compiler reference
+        pure (reference,bytes)
+      withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
+        missing <- scopedEnsureWorld compiler (ExactInputsRequest identity (ResidentExactInputs oldReference))
+        unless (missing == ExactInputsNeedsAcquisition identity WorldNotResidentOnThisWorker)
+          (fail "replacement compiler retained the old World realization")
+        reference <- acquire compiler
+        unless (reference /= oldReference) (fail "reacquisition reused the old physical realization")
+        let question = WorldCellPrepareRequest identity reference recipe Nothing plan
+              (BS.replicate 32 47) 17 [(0,PlannedDeclaration 147)]
+              (work </> "reacquired") (work </> "reacquired.cbor")
+        grant <- either fail pure (compilerExecutionGrant 2)
+        (withCompilerExecutor (const (pure ())) grant >=> finishCompletion) $ \executor -> do
+          let refuse expected changed = do
+                result <- scopedValidateWorldCell compiler grant executor changed
+                unless (either (== expected) (const False) result)
+                  (fail ("changed plan boundary did not refuse with " ++ show expected))
+          refuse WorldCellUnavailable question {worldCellPrepareRealization=oldReference}
+          refuse WorldCellUnavailable question {worldCellPrepareIdentity=identity ++ "0"}
+          refuse WorldCellCorrupt question {worldCellPrepareRecipe=recipe {worldCellSource="answer :: Int\nanswer = 2"}}
+          refuse WorldCellCorrupt question {worldCellPrepareRecipe=recipe {worldCellTemplate=template ++ "\n-- changed template\n"}}
+          refuse WorldCellCorrupt question {worldCellPrepareSlots=[(0,PlannedExpression)]}
+          refuse WorldCellCorrupt question {worldCellPrepareOperand=Just (WorldCellOperandRequest (work </> "absent-operand") (BS.replicate 32 99))}
+        args <- decodeWorldArgs [WorldCellPrepare question]
+        (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
+          >=> finishCompletion) $ \request -> do
+            completed <- prepareWorldCell request >>= either (fail . show) pure
+            unless (length completed == 1) (fail "reacquired plan did not compile its actual declaration")
+            mapM_ (commitPreparedWorldDependencies request) completed
+        repeated <- issue compiler reference
+        unless (repeated == plan) (fail "logical parser facts changed with their physical realization")
+
+assertLogicalWorldCellPlanReceipt :: BS.ByteString -> IO ()
+assertLogicalWorldCellPlanReceipt bytes =
+  case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
+    Right (remaining,TList [TString "TPCELLPLAN8",_,_,_,_,_,_,_,_])
+      | BL.null remaining -> pure ()
+    _ -> fail "World parser receipt did not retain exactly its logical fields"
+
 worldCellAdmissionParse :: IO ()
 worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer profile contextParcel _scopePath -> do
     let collisionModule = BS8.unlines ["module WorldObservationNames where"
@@ -4526,10 +4599,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                 && null (counterValues "world.cell.source_frontends.main:WorldObservationNames" planningLog))
               (fail "expression planning compiled an imported module")
             unless (namesBytes == repeatedNames) (fail "same held expression plan changed its parser facts")
-            case deserialiseFromBytes decodeTerm (BL.fromStrict namesBytes) of
-              Right (remaining,TList [TString "TPCELLPLAN7",_,_,_,_,_,_,_,_,TString actual])
-                | BL.null remaining,actual == T.pack reference -> pure ()
-              _ -> fail "expression plan retained names or lost its held realization"
+            assertLogicalWorldCellPlanReceipt namesBytes
             let nameSlots = [(0,PlannedPrologue 91),(1,PlannedExpression)
                   ,(2,PlannedBind 93),(3,PlannedExpression)]
                 namesPrepare = WorldCellPrepareRequest identity reference nameRecipe Nothing namesBytes
@@ -4589,9 +4659,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
             renderedArgs <- decodeWorldArgs [WorldCellPlan renderedQuestion]
             renderedBytes <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest renderedArgs) >=> finishCompletion)
               runBoundWorldCellPlan
-            case deserialiseFromBytes decodeTerm (BL.fromStrict renderedBytes) of
-              Right (remaining,TList fields) | BL.null remaining,length fields == 10 -> pure ()
-              _ -> fail "rendered expression plan retained a names table"
+            assertLogicalWorldCellPlanReceipt renderedBytes
             let renderedPrepare = WorldCellPrepareRequest identity reference renderedRecipe Nothing renderedBytes
                   (BS.replicate 32 10) 17
                   [(ordinal,PlannedExpression) | ordinal <- [0..2]]
@@ -5289,9 +5357,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
               acrossRecipe Nothing (work </> "across-end-plan.cbor"))]
             (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
               >=> finishCompletion) runBoundWorldCellPlan
-          case deserialiseFromBytes decodeTerm (BL.fromStrict acrossBytes) of
-            Right (remaining,TList fields) | BL.null remaining,length fields == 10 -> pure ()
-            _ -> fail "cross-END expression lost its generation-free plan receipt"
+          assertLogicalWorldCellPlanReceipt acrossBytes
           (_,acrossLog) <- captureDiagnostics $ runScope (pure ()) $ \compiler -> do
             acquireAcross compiler
             args <- decodeWorldArgs [WorldCellPrepare (WorldCellPrepareRequest identity acrossReference

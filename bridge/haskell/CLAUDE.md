@@ -563,9 +563,13 @@ signatures supply the exact type authority.
 
 Parser receipts use `TPCELLPLAN3`, including the parser-owned
 action/let/recursive binding form. The parser-only `--cell-plan` operation
-supplies syntax decisions. Held-World planning uses `TPCELLPLAN7` and only parses the recipe; it does not compile imports or
-retain a plan cache. Receiving admission reparses and checks the exact World,
-realization, recipe, operand seal and ordered slots before actual preparation.
+supplies syntax decisions. Held-World planning uses `TPCELLPLAN8` and only parses
+the recipe; it does not compile imports or retain a plan cache. The receipt binds
+the logical World, producer, recipe and operand seal, and survives END and worker
+replacement. Receiving admission validates its current physical realization
+separately, then reparses and checks the exact logical receipt and ordered slots.
+The runtime retains the original plan allocation and one-shot reservation across
+reacquisition; equal parser bytes never issue another execution capability.
 Native preparation owns source validation, checking and executable captures. Retired worker fields 31 (`--cell`), 34 (`--turn-pin`) and 45
 (`--cell-fold-turn`) are rejected explicitly. Ordinary module compilation,
 native installers, catalogs, inspection and activation previews retain their

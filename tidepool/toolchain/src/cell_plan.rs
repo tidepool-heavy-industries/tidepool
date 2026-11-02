@@ -154,8 +154,9 @@ impl ParsedCellPlan {
     }
 }
 
-/// A service parser receipt bound to a held logical world and authored recipe.
-/// It carries no runtime publication or checked value permission.
+/// A service parser receipt bound to a logical world and authored recipe.
+/// It survives physical World reacquisition and carries no compiler residency,
+/// runtime publication or checked value permission.
 #[derive(Debug)]
 pub struct CompilerWorldCellPlan {
     world: Arc<crate::compiler_world::CompilerWorld>,
@@ -597,7 +598,6 @@ pub(crate) fn admit_world_plan(
     recipe: Arc<tidepool_extract_cmd::WorldCellRecipe>,
     operand: Option<Arc<crate::compiler_world::CompilerWorldCellOperand>>,
     producer: [u8; 32],
-    realization: &tidepool_extract_cmd::WorldRealizationRef,
     receipt: Vec<u8>,
 ) -> Result<Arc<CompilerWorldCellPlan>, CompileError> {
     let facts = admit_world_parser_receipt(
@@ -607,11 +607,6 @@ pub(crate) fn admit_world_plan(
         operand.as_ref().map(|operand| operand.request().sha256),
         &receipt,
     )?;
-    if &facts.realization != realization {
-        return Err(failure(
-            "world parser receipt belongs to another realization",
-        ));
-    }
     Ok(Arc::new(CompilerWorldCellPlan {
         world,
         recipe,
@@ -628,7 +623,6 @@ pub(crate) fn admit_world_plan(
 
 struct WorldParserFacts {
     items: Vec<ParsedCellPlanItem>,
-    realization: tidepool_extract_cmd::WorldRealizationRef,
     observations: Arc<[u8]>,
     digest: [u8; 32],
     allocation: Arc<WorldCellAllocation>,
@@ -642,14 +636,14 @@ fn admit_world_parser_receipt(
     receipt: &[u8],
 ) -> Result<WorldParserFacts, CompileError> {
     let value = decode(&receipt)?;
-    let fields = crate::checked_cell::row(&value, 10)?;
+    let fields = crate::checked_cell::row(&value, 9)?;
     let hash = |value: &Value| -> Result<[u8; 32], CompileError> {
         match value {
             Value::Bytes(bytes) => bytes.as_slice().try_into().map_err(failure),
             _ => Err(failure("world parser hash")),
         }
     };
-    if text(&fields[0])? != "TPCELLPLAN7"
+    if text(&fields[0])? != "TPCELLPLAN8"
         || hash(&fields[1])? != *expected_world
         || hash(&fields[2])? != producer
         || hash(&fields[3])? != <[u8; 32]>::from(Sha256::digest(recipe.source.as_bytes()))
@@ -680,14 +674,11 @@ fn admit_world_parser_receipt(
         return Err(failure("world parser observations"));
     };
     let items = admit_parser_items(observations, &fields[7])?;
-    let realization = tidepool_extract_cmd::WorldRealizationRef::parse(text(&fields[9])?)
-        .map_err(|_| failure("world parser realization"))?;
     let mut digest = Sha256::new();
     digest.update(b"TidepoolWorldCellPlan1\0");
     digest.update(&receipt);
     Ok(WorldParserFacts {
         items,
-        realization,
         observations: observations.clone().into(),
         digest: digest.finalize().into(),
         allocation: WorldCellAllocation::new(),
@@ -1138,7 +1129,7 @@ mod tests {
         let hash = |bytes: &[u8]| Value::Bytes(Sha256::digest(bytes).to_vec());
         let fields = legacy.as_array().unwrap();
         let receipt = Value::Array(vec![
-            Value::Text("TPCELLPLAN7".into()),
+            Value::Text("TPCELLPLAN8".into()),
             Value::Bytes(world.to_vec()),
             Value::Bytes(producer.to_vec()),
             hash(recipe.source.as_bytes()),
@@ -1155,7 +1146,6 @@ mod tests {
             fields[6].clone(),
             fields[7].clone(),
             Value::Null,
-            Value::Text(format!("{}.1", "00".repeat(32))),
         ]);
         (recipe, world, producer, receipt)
     }
@@ -1184,8 +1174,8 @@ mod tests {
         .is_err());
         let mut legacy = receipt.clone();
         let fields = legacy.as_array_mut().unwrap();
-        fields.truncate(9);
-        fields[0] = Value::Text("TPCELLPLAN5".into());
+        fields[0] = Value::Text("TPCELLPLAN7".into());
+        fields.push(Value::Text(format!("{}.1", "00".repeat(32))));
         assert!(
             admit_world_parser_receipt(&world, &recipe, producer, None, &encoded(&legacy)).is_err()
         );

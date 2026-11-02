@@ -93,15 +93,23 @@ Keep the qualified compiler/runtime boundaries intact during the live gate:
 - Source identity and epoch remain those of the actual producer. Fenced sources,
   foreign targets, explicit preview heap inputs and mismatched native plans
   remain refusals; metadata observation does not re-admit completed checked work.
+- Parser plans bind the logical World, producer, recipe and operand across END
+  and worker replacement. Preparation validates its current physical realization
+  separately and reparses the original receipt. Reacquisition keeps the existing
+  runtime plan allocation, reservation digest and one-shot admission unchanged.
 
 The component gate's exact binaries, seven executed controls, independent review
 and confirmed compiler/process cleanup are recorded in
 `/srv/swarm/evidence/inanna/native-dependency-sharing-20261101/root-diagnostics/preview-authority-acceptance.json`.
 This is not a live Persona qualification receipt.
+The parser reacquisition regression, reservation controls and prepared-program
+corpus evidence are retained alongside it in `plan-reacquisition-acceptance.json`.
 
 Build one matched production runtime after these repairs. In a fresh workspace,
 run the prepared request/await history through actual child execution and parent
-continuation, with admitted effects, output and cleanup checked. Then start
+continuation, with admitted effects, output and cleanup checked. Record actual
+worker rotations between parser END and preparation and verify that the original
+reservation reaches compilation after World reacquisition. Then start
 natural DeepSeek exploration under the diagnostic profile. Component passes alone
 do not qualify this final workflow. Record native phase timings and process/cgroup
 peaks; linear graph storage does not by itself establish live speedup or explain

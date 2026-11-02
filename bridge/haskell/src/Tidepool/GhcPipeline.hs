@@ -3031,7 +3031,8 @@ frameWorldQuery body
 
 
 -- Parser facts are recomputed at admission.
--- The receipt correlates the exact recipe, World realization and runtime slots.
+-- The receipt binds the logical World and recipe across END. The receiving
+-- operation validates its current realization separately before reparsing.
 newtype HeldWorldCellPlan = HeldWorldCellPlan CellSourcePlan
 
 data WorldCellPlanning result where
@@ -3045,9 +3046,9 @@ parseWorldCellPlan flags facts recipe = do
   analyzeOrderedCellWithImports inherited flags (worldCellTemplate recipe) (worldCellSource recipe)
     >>= either (throwIO . SourceRejection . renderCellSplitError) pure
 
-encodeHeldWorldCellPlan :: WorldInputFacts -> IssuedWorldRealization -> WorldCellRecipe
+encodeHeldWorldCellPlan :: WorldInputFacts -> WorldCellRecipe
   -> Maybe WorldCellOperandRequest -> HeldWorldCellPlan -> BS.ByteString
-encodeHeldWorldCellPlan facts realization recipe operand (HeldWorldCellPlan plan) =
+encodeHeldWorldCellPlan facts recipe operand (HeldWorldCellPlan plan) =
   let text = WorldEncoding.encodeString . Text.pack
       digest = SHA256.hash . TextEncoding.encodeUtf8 . Text.pack
       templates = worldCellTurnTemplates recipe
@@ -3056,7 +3057,7 @@ encodeHeldWorldCellPlan facts realization recipe operand (HeldWorldCellPlan plan
         Just LetBinding -> "let"
         Just RecursiveBinding -> "recursive"
         Nothing -> "none"
-  in toStrictByteString (WorldEncoding.encodeListLen 10 <> text "TPCELLPLAN7"
+  in toStrictByteString (WorldEncoding.encodeListLen 9 <> text "TPCELLPLAN8"
     <> WorldEncoding.encodeBytes (worldInputsIdentityBytes facts)
     <> WorldEncoding.encodeBytes (worldInputsProducer facts)
     <> WorldEncoding.encodeBytes (digest (worldCellSource recipe))
@@ -3066,16 +3067,15 @@ encodeHeldWorldCellPlan facts realization recipe operand (HeldWorldCellPlan plan
     <> WorldEncoding.encodeBytes (encodeCellOut plan [] [] "")
     <> WorldEncoding.encodeListLen (fromIntegral (length (cellPlanItems plan)))
     <> foldMap (text . bindingForm) (cellPlanItems plan)
-    <> maybe WorldEncoding.encodeNull (\(WorldCellOperandRequest _ sha) -> WorldEncoding.encodeBytes sha) operand
-    <> text (worldRealizationText realization))
+    <> maybe WorldEncoding.encodeNull (\(WorldCellOperandRequest _ sha) -> WorldEncoding.encodeBytes sha) operand)
 
 data WorldCellRefusal = WorldCellUnsupported | WorldCellUnavailable | WorldCellCorrupt
   deriving (Eq, Show)
 instance Exception WorldCellRefusal
 
-validateHeldWorldCell :: WorldInputFacts -> IssuedWorldRealization -> WorldCellPrepareRequest
+validateHeldWorldCell :: WorldInputFacts -> WorldCellPrepareRequest
   -> HeldWorldCellPlan -> Either WorldCellRefusal HeldWorldCellPlan
-validateHeldWorldCell facts realization question selected@(HeldWorldCellPlan plan) =
+validateHeldWorldCell facts question selected@(HeldWorldCellPlan plan) =
   let slots = worldCellPrepareSlots question
       matches (ordinal,slot) (index,item) = ordinal == fromIntegral index && case (sbKind (cellAnalysisVerdict item),slot) of
         (KDecl,PlannedPrologue _) -> index == 0 && cellAnalysisPrologueOnly item
@@ -3084,7 +3084,7 @@ validateHeldWorldCell facts realization question selected@(HeldWorldCellPlan pla
         (KExpr,PlannedExpression) -> True
         _ -> False
       actual = zip [0..] (cellPlanItems plan)
-  in if encodeHeldWorldCellPlan facts realization (worldCellPrepareRecipe question)
+  in if encodeHeldWorldCellPlan facts (worldCellPrepareRecipe question)
         (worldCellPrepareOperand question) selected /= worldCellPreparePlan question
       || length slots /= length actual || not (and (zipWith matches slots actual))
     then Left WorldCellCorrupt
@@ -3092,7 +3092,7 @@ validateHeldWorldCell facts realization question selected@(HeldWorldCellPlan pla
 
 runHeldWorldCellPlanning :: HscEnv -> Bool -> HeldCompilerWorld -> CompilerExecutor
   -> WorldCellPlanning result -> Ghc result
-runHeldWorldCellPlanning baseEnv timing (HeldCompilerWorld facts realization _ _) executor operation =
+runHeldWorldCellPlanning baseEnv timing (HeldCompilerWorld facts _ _ _) executor operation =
   timeDetailPhase timing "world_cell" (case operation of
     IssueWorldCellPlan {} -> "plan_issue"
     CheckWorldCellPlan {} -> "plan_check") $ do
@@ -3111,10 +3111,10 @@ runHeldWorldCellPlanning baseEnv timing (HeldCompilerWorld facts realization _ _
     liftIO (requireCompilerExecutorOpen executor)
     case operation of
       IssueWorldCellPlan _ -> do
-        let bytes = encodeHeldWorldCellPlan facts realization recipe operand selected
+        let bytes = encodeHeldWorldCellPlan facts recipe operand selected
         _ <- liftIO (evaluate (BS.length bytes))
         pure bytes
-      CheckWorldCellPlan question -> liftIO (evaluate (validateHeldWorldCell facts realization question selected))
+      CheckWorldCellPlan question -> liftIO (evaluate (validateHeldWorldCell facts question selected))
 
 -- The local attempt borrows only fixed package state and captured source roots.
 -- Its memo, home recovery and completed target remain with this completion;
