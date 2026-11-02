@@ -559,6 +559,7 @@ mod failure_diagnostic_tests;
 #[derive(Clone)]
 pub struct ActorWorkbenchSource {
     preamble: Arc<str>,
+    cell_cpu_limit: std::time::Duration,
     observation_preamble: Option<Arc<str>>,
     base_include: Arc<[PathBuf]>,
     workbench_imports: SourceImports,
@@ -1044,6 +1045,7 @@ impl ActorWorkbenchSource {
     pub fn new(preamble: impl Into<Arc<str>>, base_include: Vec<PathBuf>) -> Self {
         Self {
             preamble: preamble.into(),
+            cell_cpu_limit: std::time::Duration::from_secs(60),
             observation_preamble: None,
             toolset_support: base_include.clone().into(),
             toolset_support_manifests: Default::default(),
@@ -1121,6 +1123,18 @@ impl ActorWorkbenchSource {
     ) -> Self {
         self.workspace_modules = modules.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// Set the run-selected native CPU allowance for each notebook invocation.
+    /// Cloned source configurations preserve this policy for child actors.
+    #[must_use]
+    pub fn with_cell_cpu_limit(mut self, limit: std::time::Duration) -> Self {
+        self.cell_cpu_limit = limit;
+        self
+    }
+
+    pub fn cell_cpu_limit(&self) -> std::time::Duration {
+        self.cell_cpu_limit
     }
 
     /// Preload the small quasiquoter vocabulary promised by a hosted
