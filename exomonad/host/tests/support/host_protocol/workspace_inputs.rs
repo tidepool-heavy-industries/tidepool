@@ -35,6 +35,26 @@ impl Workspace {
     pub async fn prepare_reply(endpoint: &str) -> Self {
         Self::prepare_persona(endpoint, true).await
     }
+    pub async fn prepare_missing_module(endpoint: &str) -> Self {
+        let workspace = Self::prepare(endpoint).await;
+        fs::write(
+            workspace.path.join(".exomonad/AgentSpec.hs"),
+            include_str!("startup_missing_module.hs"),
+        )
+        .unwrap();
+        workspace.git(&["add", ".exomonad/AgentSpec.hs"]);
+        workspace.git(&[
+            "-c",
+            "user.name=Protocol fixture",
+            "-c",
+            "user.email=protocol@invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "Author missing startup dependency",
+        ]);
+        workspace
+    }
     async fn prepare_persona(endpoint: &str, retained_reply_spec: bool) -> Self {
         let temporary = tempfile::Builder::new().prefix("hp-").tempdir().unwrap();
         let root = temporary.keep();

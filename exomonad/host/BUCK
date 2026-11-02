@@ -1553,6 +1553,8 @@ rust_filegroup(
         "tests/support/host_protocol/reply_same_cell.hs": "exomonad/host/tests/support/host_protocol/reply_same_cell.hs",
         "tests/support/host_protocol/reply_spawn_helper.hs": "exomonad/host/tests/support/host_protocol/reply_spawn_helper.hs",
         "tests/support/host_protocol/reply_spawn_persona.hs": "exomonad/host/tests/support/host_protocol/reply_spawn_persona.hs",
+        "tests/support/host_protocol/startup_failure.rs": "exomonad/host/tests/support/host_protocol/startup_failure.rs",
+        "tests/support/host_protocol/startup_missing_module.hs": "exomonad/host/tests/support/host_protocol/startup_missing_module.hs",
         "tests/support/host_protocol/workspace_inputs.rs": "exomonad/host/tests/support/host_protocol/workspace_inputs.rs",
     },
     visibility = ["PUBLIC"],
@@ -1580,6 +1582,7 @@ tidepool_rust_isolated_test(
         "exomonad/host/tests/host_protocol_acceptance.rs",
         "exomonad/host/tests/support/host_protocol/operator_client.rs",
         "exomonad/host/tests/support/host_protocol/provider_http.rs",
+        "exomonad/host/tests/support/host_protocol/startup_failure.rs",
         "exomonad/host/tests/support/host_protocol/workspace_inputs.rs",
     ],
     execution_contract = ":host_protocol_acceptance_binary_execution_contract",
@@ -4618,6 +4621,8 @@ filegroup(
         "exomonad/host/tests/support/host_protocol/reply_same_cell.hs": "tests/support/host_protocol/reply_same_cell.hs",
         "exomonad/host/tests/support/host_protocol/reply_spawn_helper.hs": "tests/support/host_protocol/reply_spawn_helper.hs",
         "exomonad/host/tests/support/host_protocol/reply_spawn_persona.hs": "tests/support/host_protocol/reply_spawn_persona.hs",
+        "exomonad/host/tests/support/host_protocol/startup_failure.rs": "tests/support/host_protocol/startup_failure.rs",
+        "exomonad/host/tests/support/host_protocol/startup_missing_module.hs": "tests/support/host_protocol/startup_missing_module.hs",
         "exomonad/host/tests/support/host_protocol/workspace_inputs.rs": "tests/support/host_protocol/workspace_inputs.rs",
     },
     visibility = ["PUBLIC"],
@@ -7224,5 +7229,12 @@ export_file(
     name = "haskell_test_fixture_74657374732f737570706f72742f686f73745f70726f746f636f6c2f7265706c795f737061776e5f706572736f6e612e6873",
     src = "tests/support/host_protocol/reply_spawn_persona.hs",
     out = "reply_spawn_persona.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_74657374732f737570706f72742f686f73745f70726f746f636f6c2f737461727475705f6d697373696e675f6d6f64756c652e6873",
+    src = "tests/support/host_protocol/startup_missing_module.hs",
+    out = "startup_missing_module.hs",
     visibility = ["PUBLIC"],
 )

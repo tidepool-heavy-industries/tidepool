@@ -6,6 +6,8 @@
 mod operator_client;
 #[path = "support/host_protocol/provider_http.rs"]
 mod provider_http;
+#[path = "support/host_protocol/startup_failure.rs"]
+mod startup_failure;
 #[path = "support/host_protocol/workspace_inputs.rs"]
 mod workspace_inputs;
 
@@ -737,4 +739,9 @@ async fn run_public_history(selected: History) {
     }
     start_report_retention.expect("retain init report after confirmed public cleanup");
     std::fs::remove_dir_all(&workspace.root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_missing_startup_module_retains_terminal_and_cleanup() {
+    startup_failure::missing_module().await;
 }

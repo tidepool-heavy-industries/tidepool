@@ -478,6 +478,7 @@
     "exomonad/host/tests/support/host_protocol/reply_same_cell.hs",
     "exomonad/host/tests/support/host_protocol/reply_spawn_helper.hs",
     "exomonad/host/tests/support/host_protocol/reply_spawn_persona.hs",
+    "exomonad/host/tests/support/host_protocol/startup_missing_module.hs",
     "tidepool/runtime/src/session/fixtures/activation-input-function.hs",
     "tidepool/runtime/src/session/fixtures/activation-input-receiver.hs",
     "tidepool/runtime/src/session/fixtures/activation-input-twenty-renderers.hs"
