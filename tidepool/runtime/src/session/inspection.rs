@@ -1391,8 +1391,8 @@ fn run_inspection_batch(
         command.session_root(root);
     }
     crate::paths::apply_admitted_build_products_dir(&mut command, &endpoint);
-    let offer = offer.apply_to(command, temp.path())?;
-    let command = offer.command();
+    let mut offer = offer.apply_to(command, temp.path())?;
+    let command = offer.command().clone();
     #[cfg(test)]
     if std::env::var("TIDEPOOL_KEEP_TEST_LOGS").as_deref() == Ok("1") {
         if let Some(root) = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT") {
@@ -1419,10 +1419,9 @@ fn run_inspection_batch(
             }
         }
     }
+    let resources = offer.take_input_resources()?;
     let run =
-        endpoint.execute_with_input_files(&command, offer.input_transport_files(), |close| {
-            settlement(close)
-        })?;
+        endpoint.execute_with_input_resources(&command, resources, |close| settlement(close))?;
     timing::record_stage(
         timing::NO_NODE,
         timing::NO_ROUND,

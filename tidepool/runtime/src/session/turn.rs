@@ -20,8 +20,7 @@ use tidepool_extract_cmd::ExtractCmd;
 use tidepool_toolchain::artifacts::SelectedModuleCandidateOffer;
 use tidepool_toolchain::artifacts::{
     compiler_scratch_directory, decode_turn_nominal_heads as decode_nominal_heads,
-    decode_turn_yield_sites as decode_asks, AppliedModuleCandidateOffer, CompilerDiagnosticCapture,
-    ModuleCandidateOffer,
+    decode_turn_yield_sites as decode_asks, CompilerDiagnosticCapture, ModuleCandidateOffer,
 };
 use tidepool_toolchain::certified_products::{PendingCertifiedGroup, PendingImportOwner};
 #[cfg(test)]
@@ -2831,21 +2830,20 @@ fn compile_activation_renderer_inner(
     }
     crate::paths::apply_admitted_build_products_dir(&mut cmd, &endpoint);
     let offer = offer.prepare_admitted_turn(cmd, temp.path())?;
-    let cmd = offer.command();
     let admitted = offer.execute_admitted_turn(endpoint, settlement)?;
     let output = admitted.compiler_output();
     timing::log_interface_counts(&output.stderr);
     forward_extract_timing(&String::from_utf8_lossy(&output.stderr), "extract");
     crate::diag::decode_extract_result(output.status.success(), &output.stdout, &output.stderr)
-        .map_err(|error| offer.retain_failure(admitted.directory(), &cmd, &output.stderr, error))?;
-    if offer
-        .activation_preview_unavailable(admitted.directory())
-        .map_err(|error| offer.retain_failure(admitted.directory(), &cmd, &output.stderr, error))?
+        .map_err(|error| admitted.retain_failure(error))?;
+    if admitted
+        .activation_preview_unavailable()
+        .map_err(|error| admitted.retain_failure(error))?
     {
         return Ok(super::SharedActivationRenderer::OriginalDisplayEvidenceUnavailable);
     }
     let result = decode_admitted_turn_output(&admitted, None)
-        .map_err(|error| offer.retain_failure(admitted.directory(), &cmd, &output.stderr, error))?;
+        .map_err(|error| admitted.retain_failure(error))?;
     let TurnResult::Expr { compiled, .. } = result else {
         return Err(CompileError::ExtractFailed(
             "activation preview produced a binding or declaration".into(),
@@ -3635,7 +3633,6 @@ fn compile_turn(
     }
     crate::paths::apply_admitted_build_products_dir(&mut cmd, &endpoint);
     let offer = offer.prepare_admitted_turn(cmd, temp.path())?;
-    let cmd = offer.command();
     let run = offer.execute_admitted_turn(endpoint, settlement)?;
     let output = run.compiler_output();
     let elapsed = run.elapsed();
@@ -3671,24 +3668,19 @@ fn compile_turn(
     {
         let attempted_source = std::fs::read_to_string(output_dir.join("turn-attempt.hs")).ok();
         return Err(TurnFailure {
-            error: offer.retain_failure(output_dir, &cmd, &output.stderr, error),
+            error: run.retain_failure(error),
             attempted_source,
         });
     }
 
     let decoded = decode_admitted_turn_output(&run, None);
     let mut result = decoded.map_err(|error| TurnFailure {
-        error: offer.retain_failure(
-            output_dir,
-            &cmd,
-            &output.stderr,
-            match error {
-                CompileError::ExtractFailed(detail) if !stderr.trim().is_empty() => {
-                    CompileError::ExtractFailed(format!("{detail}\nworker stderr:\n{stderr}"))
-                }
-                other => other,
-            },
-        ),
+        error: run.retain_failure(match error {
+            CompileError::ExtractFailed(detail) if !stderr.trim().is_empty() => {
+                CompileError::ExtractFailed(format!("{detail}\nworker stderr:\n{stderr}"))
+            }
+            other => other,
+        }),
         attempted_source: std::fs::read_to_string(output_dir.join("turn-attempt.hs"))
             .ok()
             .or_else(|| {

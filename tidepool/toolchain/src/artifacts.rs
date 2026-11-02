@@ -701,6 +701,8 @@ impl AppliedModuleCandidateOffer {
             run,
             turn,
             native,
+            issued: self.selected,
+            command: self.command,
         })
     }
 }
@@ -2651,15 +2653,41 @@ fn ensure_no_uncertified_globals(artifacts: &CompiledArtifacts) -> Result<(), Co
 
 /// Outputs of one actual admitted execution. The source and native proof were
 /// sealed before this owning directory became observable by the caller.
-#[derive(Debug)]
 pub struct AdmittedTurnOutput {
     directory: Arc<TempDir>,
     run: tidepool_extract_cmd::ExtractRun,
     turn: Option<Arc<[u8]>>,
     native: Option<NativeTurnOutput>,
+    issued: SelectedModuleCandidateOffer,
+    command: ExtractCmd,
+}
+
+impl std::fmt::Debug for AdmittedTurnOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmittedTurnOutput")
+            .field("directory", &self.directory)
+            .field("run", &self.run)
+            .field("turn", &self.turn)
+            .field("native", &self.native)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AdmittedTurnOutput {
+    /// Diagnose post-execution decoding against the actual issued request, after
+    /// its transport leases have transferred to transaction settlement.
+    pub fn retain_failure(&self, error: CompileError) -> CompileError {
+        self.issued.retain_failure(
+            self.directory(),
+            &self.command,
+            &self.run.output.stderr,
+            error,
+        )
+    }
+    pub fn activation_preview_unavailable(&self) -> Result<bool, CompileError> {
+        self.issued.activation_preview_unavailable(self.directory())
+    }
+
     pub fn directory(&self) -> &Path {
         self.directory.path()
     }
