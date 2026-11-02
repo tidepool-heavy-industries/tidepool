@@ -2,7 +2,7 @@
 //! mutable cache record that a later compilation may have replaced.
 use super::*;
 
-impl CandidateSet {
+impl CandidateInventory {
     pub(crate) fn retain_evidence_diagnostics(&self, destination: &Path) -> std::io::Result<()> {
         let root = destination.join("selected-candidate-evidence");
         fs::create_dir_all(&root)?;
@@ -66,7 +66,7 @@ impl CandidateSet {
         }
         let index = serde_json::to_vec_pretty(&serde_json::json!({
             "scope":"transaction-selected original evidence; diagnostic only; never compiler authority",
-            "manifest":self.manifest_path,"unique_artifact_bytes":bytes as u64 + inputs.bytes_written(),
+            "unique_artifact_bytes":bytes as u64 + inputs.bytes_written(),
             "input_artifact_bytes":inputs.bytes_written(),"owners":owners,
         }))?;
         Ok(tidepool_atomic_write::write_best_effort(

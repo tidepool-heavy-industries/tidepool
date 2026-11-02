@@ -418,14 +418,27 @@ impl CandidateBundle {
     }
 }
 
+/// Certified candidate facts used by admission and retained native availability.
+/// Request transport is a separate owner and cannot be reconstructed from this inventory.
 #[derive(Debug)]
-pub(crate) struct CandidateSet {
-    pub manifest_path: PathBuf,
+pub(crate) struct CandidateInventory {
     pub by_owner: BTreeMap<(String, String), CandidateBundle>,
     pub(crate) contextual_native_availability:
         Vec<crate::recovery_artifacts::CertifiedRecoveryProduct>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CandidateSet {
+    pub(crate) inventory: CandidateInventory,
     manifest: inventory::CandidateManifest,
     acquisition: crate::declaration_context::original_inputs::OriginalInputAcquisition,
+}
+
+impl std::ops::Deref for CandidateSet {
+    type Target = CandidateInventory;
+    fn deref(&self) -> &CandidateInventory {
+        &self.inventory
+    }
 }
 
 impl CandidateSet {
@@ -467,7 +480,6 @@ struct CandidatePreparation {
     contextual_native_availability: Vec<crate::recovery_artifacts::CertifiedRecoveryProduct>,
     transport: CandidateInputTransport,
     producer: Vec<u8>,
-    manifest_path: PathBuf,
 }
 impl CandidatePreparation {
     fn finish(self) -> Result<Option<CandidateSet>, crate::CompileError> {
@@ -502,11 +514,12 @@ impl CandidatePreparation {
             }
         };
         Ok(Some(CandidateSet {
-            manifest_path: self.manifest_path,
             manifest: self.manifest,
             acquisition,
-            by_owner: self.by_owner,
-            contextual_native_availability: self.contextual_native_availability,
+            inventory: CandidateInventory {
+                by_owner: self.by_owner,
+                contextual_native_availability: self.contextual_native_availability,
+            },
         }))
     }
 }
@@ -2875,7 +2888,6 @@ fn prepare_records<R: Into<CandidateRecord>>(
         contextual_native_availability,
         transport,
         producer: endpoint_identity.to_vec(),
-        manifest_path: scratch.join("module-candidates.cbor"),
     })
 }
 
@@ -2908,7 +2920,9 @@ fn candidate_owned_acquisition(
     };
     use crate::owned_input_arena::OwnedInputPayload;
     let failure = |message: &str| crate::CompileError::ExtractFailed(message.into());
-    let mut table = OriginalInputArenaTable::default();
+    let mut table = OriginalInputArenaTable::with_byte_limit(
+        tidepool_repr::execution_schema::InventoryDecodeLimits::default().max_bytes as u64,
+    );
     let mut images = Vec::new();
     let mut graph_payloads = BTreeMap::<[u8; 32], OwnedInputPayload>::new();
     let producer =
@@ -3357,13 +3371,24 @@ pub(crate) mod tests {
                 output.join(format!("candidate-{}.tpmod", hex(&original_version)));
             assert_eq!(fs::read(&original_product_path).unwrap(), original_products);
             assert_eq!(fs::read(&input).unwrap(), input_bytes);
+            // Diagnostic artifacts use the persistent aliases emitted alongside
+            // the selected metadata, not request-scoped descriptor paths.
+            let (manifest_bytes, ()) = selected
+                .manifest
+                .clone()
+                .encode_with_acquisition(|_| {
+                    Ok((Value::Array(vec![Value::Text("fresh-files".into())]), ()))
+                })
+                .unwrap();
+            let manifest_path = output.join("module-candidates.cbor");
+            fs::write(&manifest_path, manifest_bytes).unwrap();
             fs::write(
                 output.join("emitter-result.json"),
                 serde_json::to_vec_pretty(&serde_json::json!({
                     "scope": "production ordinary emitter; not exact closure or worker admission",
                     "record": input,
                     "record_sha256": sha(&input_bytes),
-                    "manifest": selected.manifest_path,
+                    "manifest": manifest_path,
                     "module": bundle.owner.module,
                     "group_rows": bundle.product.groups.len(),
                     "module_version": hex(&original_version),
@@ -4467,8 +4492,13 @@ pub(crate) mod tests {
             selected.by_owner.keys().cloned().collect::<Vec<_>>(),
             vec![("u".into(), "D".into())]
         );
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let manifest_path = selected
+            .materialize(&mut resources)
+            .unwrap()
+            .expect("bounded fixture");
         let manifest: Value =
-            ciborium::de::from_reader(fs::File::open(&selected.manifest_path).unwrap()).unwrap();
+            ciborium::de::from_reader(fs::File::open(&manifest_path).unwrap()).unwrap();
         let fields = manifest.as_array().unwrap();
         assert_eq!(fields[1].as_text(), Some("12"));
         let row = fields[4].as_array().unwrap()[0].as_array().unwrap();
@@ -4626,8 +4656,13 @@ pub(crate) mod tests {
             a.products
         );
 
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let manifest_path = selected
+            .materialize(&mut resources)
+            .unwrap()
+            .expect("bounded fixture");
         let manifest: Value =
-            ciborium::de::from_reader(fs::File::open(&selected.manifest_path).unwrap()).unwrap();
+            ciborium::de::from_reader(fs::File::open(&manifest_path).unwrap()).unwrap();
         let fields = manifest.as_array().unwrap();
         assert_eq!(fields.len(), 8);
         assert_eq!(fields[1].as_text(), Some("12"));
@@ -4638,7 +4673,11 @@ pub(crate) mod tests {
         let descriptor = descriptors[0].as_array().unwrap();
         assert_eq!(descriptor.len(), 2);
         let graph_path = Path::new(descriptor[1].as_text().unwrap());
-        assert_eq!(graph_path.parent(), selected.manifest_path.parent());
+        assert_eq!(
+            graph_path.parent(),
+            Some(scratch.path()),
+            "graph alias remains in its original captured directory"
+        );
         let captured = fs::read(graph_path).unwrap();
         assert_eq!(descriptor[0].as_text(), Some(sha(&captured).as_str()));
         assert_eq!(captured, a.execution_source.as_ref().unwrap().bytes());
@@ -5432,7 +5471,12 @@ pub(crate) mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let selected = select_in(root.path(), scratch.path()).unwrap();
         assert!(selected.by_owner.is_empty());
-        let manifest = fs::read(&selected.manifest_path).unwrap();
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let manifest_path = selected
+            .materialize(&mut resources)
+            .unwrap()
+            .expect("bounded fixture");
+        let manifest = fs::read(&manifest_path).unwrap();
         let Value::Array(fields) =
             ciborium::de::from_reader::<Value, _>(manifest.as_slice()).unwrap()
         else {
@@ -5528,9 +5572,13 @@ pub(crate) mod tests {
         );
         let selected = select_in(root.path(), scratch.path()).unwrap();
         assert_eq!(selected.by_owner.len(), 1);
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let manifest_path = selected
+            .materialize(&mut resources)
+            .unwrap()
+            .expect("bounded fixture");
         let manifest: Value =
-            ciborium::de::from_reader(fs::read(&selected.manifest_path).unwrap().as_slice())
-                .unwrap();
+            ciborium::de::from_reader(fs::read(&manifest_path).unwrap().as_slice()).unwrap();
         let fields = manifest.as_array().unwrap();
         let candidate = fields[4].as_array().unwrap()[0].as_array().unwrap();
         let imported = candidate[9].as_array().unwrap()[0].as_array().unwrap();

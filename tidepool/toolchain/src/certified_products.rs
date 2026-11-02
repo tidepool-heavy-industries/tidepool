@@ -49,7 +49,7 @@ pub use finalized_module::{
 };
 
 use crate::cache::{DependencyEvidence, ProductAvailability};
-use crate::module_candidates::CandidateSet;
+use crate::module_candidates::CandidateInventory;
 use crate::prepared_artifact::BoundPackageProgram;
 use crate::recovery_artifacts::PackageInterfaceValidation;
 use crate::CompileError;
@@ -1799,7 +1799,7 @@ impl CertifiedSegmentOriginals {
         producer: &[u8],
         include: &[PathBuf],
         authored: Option<&crate::declaration_join::NativeAuthoredDeclarationAdmission>,
-        candidates: Option<&CandidateSet>,
+        candidates: Option<&CandidateInventory>,
         selected_values: &crate::artifacts::SelectedSessionValueOwners,
         produced: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
         package_interfaces: &PackageInterfaceCustody,
@@ -7815,7 +7815,7 @@ impl CertifiedSourceSelection {
 fn current_module_interface<'a>(
     owner: &CachedHomeOwner,
     origin: ProductOrigin,
-    candidates: Option<&'a CandidateSet>,
+    candidates: Option<&'a CandidateInventory>,
     finalized: &'a [CertifiedModuleInterface],
     inherited: &'a [CertifiedModuleInterface],
 ) -> CertResult<&'a CertifiedModuleInterface> {
@@ -13680,7 +13680,7 @@ fn receipt_module_index(
 
 #[cfg(test)]
 fn validate_exact_cached_closure(
-    candidates: Option<&CandidateSet>,
+    candidates: Option<&CandidateInventory>,
     receipt: &CertifiedReceipt,
     context: &crate::declaration_context::ExactDeclarationContext,
     evidence: &DependencyEvidence,
@@ -13711,7 +13711,7 @@ fn validate_exact_cached_closure(
 }
 
 fn validate_exact_cached_closure_with_validation(
-    candidates: Option<&CandidateSet>,
+    candidates: Option<&CandidateInventory>,
     receipt: &CertifiedReceipt,
     context: &crate::declaration_context::ExactDeclarationContext,
     metadata: &crate::artifact_inventory::CompilerArtifactMetadata,
@@ -14049,7 +14049,7 @@ fn validate_exact_cached_closure_with_validation(
 /// of the source path used to authenticate dependency and source evidence.
 #[cfg(test)]
 pub(crate) fn certify_products(
-    candidates: Option<&CandidateSet>,
+    candidates: Option<&CandidateInventory>,
     receipt: &CertifiedReceipt,
     fresh_products: &ParsedModuleProducts,
     source: &crate::artifacts::SourceEvidenceAdmission<'_>,
@@ -14086,7 +14086,7 @@ struct OriginalIssuanceWork {
 }
 
 pub(crate) fn certify_products_with_validation(
-    candidates: Option<&CandidateSet>,
+    candidates: Option<&CandidateInventory>,
     receipt: &CertifiedReceipt,
     fresh_products: &ParsedModuleProducts,
     source: &crate::artifacts::SourceEvidenceAdmission<'_>,
@@ -22050,15 +22050,13 @@ pub(crate) mod tests {
                 let baseline = context.compiler_source_support().clone();
                 let root = tempfile::tempdir().unwrap();
                 for (step, available) in [true, false, true, false].into_iter().enumerate() {
-                    let candidates = crate::module_candidates::CandidateSet {
-                        manifest_path: root.path().join("not-read-by-receiver"),
+                    let candidates = crate::module_candidates::CandidateInventory {
                         by_owner: BTreeMap::new(),
                         contextual_native_availability: if available {
                             vec![replacement.clone()]
                         } else {
                             vec![]
                         },
-                        input_transport: Vec::new(),
                     };
                     let private =
                         OriginalCompilerInputs::from_candidates(&context, producer, &candidates)
@@ -22777,7 +22775,6 @@ pub(crate) mod tests {
             OriginalCompilerInputs,
         };
         use crate::CompileError;
-        use std::path::PathBuf;
         const PRODUCER: &[u8] = b"request-selected-issuer-history";
         let product = |module: &str, version| {
             let raw = fixture_finalized_product(
@@ -23079,15 +23076,13 @@ pub(crate) mod tests {
                     exact_groups(baseline.compiler_inputs().artifacts()),
                     b_groups
                 );
-                let candidates = crate::module_candidates::CandidateSet {
-                    manifest_path: PathBuf::from("native-issuance-does-not-read-manifest"),
+                let candidates = crate::module_candidates::CandidateInventory {
                     by_owner: BTreeMap::new(),
                     contextual_native_availability: if mixed_fresh {
                         vec![native.clone(), fresh.clone()]
                     } else {
                         vec![native.clone()]
                     },
-                    input_transport: Vec::new(),
                 };
                 let reused =
                     OriginalCompilerInputs::from_candidates(&context, producer, &candidates)
@@ -23228,11 +23223,9 @@ pub(crate) mod tests {
                     .unwrap()
                     .extend_issued_compiler_support(&issued)
                     .unwrap();
-                let candidates = crate::module_candidates::CandidateSet {
-                    manifest_path: PathBuf::from("selected-fragment-native-issuance-only"),
+                let candidates = crate::module_candidates::CandidateInventory {
                     by_owner: BTreeMap::new(),
                     contextual_native_availability: vec![native.clone()],
-                    input_transport: Vec::new(),
                 };
                 OriginalCompilerInputs::from_candidates(&context, producer, &candidates)
                     .unwrap()
@@ -33148,7 +33141,7 @@ pub(crate) mod tests {
     fn cached_closure_pair(
         root: &Path,
     ) -> (
-        CandidateSet,
+        CandidateInventory,
         CertifiedReceipt,
         DependencyEvidence,
         crate::recovery_artifacts::CertifiedRecoveryProduct,
@@ -33183,9 +33176,7 @@ pub(crate) mod tests {
         assert!(a.evidence.valid(&a.target_source));
         let current = (*a.evidence).clone();
         (
-            CandidateSet {
-                input_transport: Vec::new(),
-                manifest_path: root.join("unused.cbor"),
+            CandidateInventory {
                 by_owner: BTreeMap::from([
                     (("main".into(), "A".into()), a),
                     (("main".into(), "B".into()), b),
@@ -34386,12 +34377,17 @@ pub(crate) mod tests {
                         .unwrap()
                         .unwrap();
                 assert_eq!(fixture.by_owner.len(), 2);
-                let manifest = std::fs::read(&fixture.manifest_path).unwrap();
+                let mut fixture_resources = tidepool_extract_cmd::CompilerInputResources::default();
+                let manifest_path = fixture
+                    .materialize(&mut fixture_resources)
+                    .unwrap()
+                    .expect("bounded fixture");
+                let manifest = std::fs::read(&manifest_path).unwrap();
                 std::fs::write(output.join("module-candidates.cbor"), &manifest).unwrap();
                 std::fs::write(output.join("fixture.json"), serde_json::to_vec_pretty(&serde_json::json!({
                     "scope": "production Rust issuer/publication/record-selection/TPMCAN12 encoder; synthetic native/interface bytes; decoder-only cross-language fixture, not GHC semantic admission",
                     "raw_producer_hex": hex(&producer), "canonical_producer_sha256": hex(&crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(&producer).sha256()),
-                    "manifest_sha256": hex(&sha(&manifest)), "live_root": root.path(), "manifest_live_path": fixture.manifest_path,
+                    "manifest_sha256": hex(&sha(&manifest)), "live_root": root.path(), "manifest_issued_path": manifest_path,
                     "owners": fixture.by_owner.values().map(|bundle| serde_json::json!({
                         "module": bundle.owner.module, "module_version": hex(&bundle.owner.module_version.0),
                         "interface": bundle.iface_path, "packages": bundle.package_imports_path,

@@ -5998,11 +5998,9 @@ fn candidate_availability_preserves_interface_only_with_historical_dependency() 
                     .entries
             );
         }
-        let candidates = crate::module_candidates::CandidateSet {
-            manifest_path: PathBuf::from("availability-only-does-not-read-manifest"),
+        let candidates = crate::module_candidates::CandidateInventory {
             by_owner: BTreeMap::new(),
             contextual_native_availability: vec![products[2].clone()],
-            input_transport: Vec::new(),
         };
         let input = OriginalCompilerInputs::from_candidates(&context, producer, &candidates)
             .expect("available B cannot compete with the incoming compiler roles")
@@ -6335,11 +6333,9 @@ fn candidate_availability_keeps_partial_same_owner_input_permissions() {
     .into_iter()
     .enumerate()
     {
-        let candidates = crate::module_candidates::CandidateSet {
-            manifest_path: PathBuf::from("partial-input-availability"),
+        let candidates = crate::module_candidates::CandidateInventory {
             by_owner: BTreeMap::new(),
             contextual_native_availability: availability,
-            input_transport: Vec::new(),
         };
         let input = OriginalCompilerInputs::from_candidates(&context, producer, &candidates)
             .unwrap()
@@ -6550,11 +6546,9 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
         .descriptor
         .id;
     for products in [Vec::new(), vec![unrelated.clone()]] {
-        let candidates = crate::module_candidates::CandidateSet {
-            manifest_path: PathBuf::from("authored-reuse-custody-only"),
+        let candidates = crate::module_candidates::CandidateInventory {
             by_owner: BTreeMap::new(),
             contextual_native_availability: products,
-            input_transport: Vec::new(),
         };
         let received = OriginalCompilerInputs::from_candidates(&context, producer, &candidates)
             .unwrap()
@@ -6616,11 +6610,9 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
                 "the receiving context retains B before step={step} available={available}"
             );
         }
-        let candidates = crate::module_candidates::CandidateSet {
-            manifest_path: PathBuf::from("retained-authored-availability-history"),
+        let candidates = crate::module_candidates::CandidateInventory {
             by_owner: BTreeMap::new(),
             contextual_native_availability: products,
-            input_transport: Vec::new(),
         };
         let received = OriginalCompilerInputs::from_candidates(&history, producer, &candidates)
             .unwrap()
@@ -6741,7 +6733,7 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
     request
         .validate_artifacts()
         .expect("issued-groups transport row keeps a valid native anchor");
-    assert!(request_resources.file_count() > 0);
+    assert!(request_resources_3.file_count() > 0);
     let availability = request
         .compiler_inputs()
         .native_availability(authored_id)
@@ -7043,11 +7035,9 @@ fn native_availability_preserves_ambiguity_and_explicit_selection_refuses_confli
         &mut offer_validation,
     );
     changed = changed.rebuild(|facts| facts.compiler_support = support);
-    let candidates = crate::module_candidates::CandidateSet {
-        manifest_path: PathBuf::from("ambiguous-availability-only"),
+    let candidates = crate::module_candidates::CandidateInventory {
         by_owner: BTreeMap::new(),
         contextual_native_availability: vec![first.clone()],
-        input_transport: Vec::new(),
     };
     let owner = identity(first.owner().unit.as_str(), first.owner().module.as_str());
     assert!(
@@ -7458,11 +7448,9 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
                 .is_none(),
             "body custody alone does not grant a selected authored root"
         );
-        let availability = crate::module_candidates::CandidateSet {
-            manifest_path: PathBuf::from("authored-winner-availability"),
+        let availability = crate::module_candidates::CandidateInventory {
             by_owner: BTreeMap::new(),
             contextual_native_availability: vec![current.clone()],
-            input_transport: Vec::new(),
         };
         let received = OriginalCompilerInputs::from_candidates(&context, producer, &availability)
             .unwrap()
@@ -7550,11 +7538,9 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
         assert!(private
             .native_availability()
             .same_acquisition(context.compiler_source_support().native_availability()));
-        let available_b = crate::module_candidates::CandidateSet {
-            manifest_path: PathBuf::from("authored-other-availability"),
+        let available_b = crate::module_candidates::CandidateInventory {
             by_owner: BTreeMap::new(),
             contextual_native_availability: vec![products[1].clone()],
-            input_transport: Vec::new(),
         };
         let competing_native = entries[1].descriptor.id;
         let received_b = OriginalCompilerInputs::from_candidates(&context, producer, &available_b)
@@ -11060,7 +11046,7 @@ fn private_input_consumers_preserve_role_issuer_over_historical_canonical_custod
 
     let root = tempfile::tempdir().unwrap();
     let mut issue_resources = tidepool_extract_cmd::CompilerInputResources::default();
-    let issue = |context, name: &str| {
+    let mut issue = |context, name: &str| {
         ExactCompileContext::new(context)
             .prepare_compilation(&root.path().join(name), PRODUCER)
             .unwrap()
@@ -11583,11 +11569,9 @@ fn candidate_native_availability_preserves_unselected_historical_offers() {
         .issue_native_offer(&entry.descriptor.owner, None, &mut offer_validation)
         .unwrap();
     let baseline = type_context(&[historical, fresh.clone()]);
-    let candidates = crate::module_candidates::CandidateSet {
-        manifest_path: PathBuf::from("candidate-manifest-not-consumed-by-native-issuance"),
+    let candidates = crate::module_candidates::CandidateInventory {
         by_owner: BTreeMap::new(),
         contextual_native_availability: vec![fresh],
-        input_transport: Vec::new(),
     };
     let mut histories = 0;
     for offers in [
@@ -11949,15 +11933,13 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
                 "{history} preserves exact recorded choices"
             );
             for mixed_fresh in [false, true] {
-                let candidates = crate::module_candidates::CandidateSet {
-                    manifest_path: PathBuf::from("candidate-native-issuance-only"),
+                let candidates = crate::module_candidates::CandidateInventory {
                     by_owner: BTreeMap::new(),
                     contextual_native_availability: if mixed_fresh {
                         vec![native.clone(), fresh.clone()]
                     } else {
                         vec![native.clone()]
                     },
-                    input_transport: Vec::new(),
                 };
                 let reused =
                     OriginalCompilerInputs::from_candidates(&context, producer, &candidates)
@@ -12649,11 +12631,9 @@ fn candidate_custody_preserves_issued_availability_without_selecting_execution()
         .unwrap()
         .descriptor
         .id;
-    let candidates = crate::module_candidates::CandidateSet {
-        manifest_path: PathBuf::from("candidate-native-issuance-only"),
+    let candidates = crate::module_candidates::CandidateInventory {
         by_owner: BTreeMap::new(),
         contextual_native_availability: vec![fresh],
-        input_transport: Vec::new(),
     };
     let assert_candidate_custody = |context: &ExactDeclarationContext| {
         let before = context.artifact_view().capture_graph_selection();

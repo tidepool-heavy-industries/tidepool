@@ -1793,12 +1793,6 @@ impl ModuleCandidateOffer {
         Ok(applied)
     }
 
-    pub fn manifest_path(&self) -> Option<&Path> {
-        self.selected
-            .as_ref()
-            .map(|set| set.manifest_path.as_path())
-    }
-
     pub fn has_candidates(&self) -> bool {
         self.selected
             .as_ref()
@@ -2856,7 +2850,7 @@ fn seal_turn_outputs_with_validation(
     };
     timing::record_inventory_work("products.certify.before", output_dir, &validation.inventory);
     let products = certified_products::certify_products_with_validation(
-        offer.selected.as_deref(),
+        offer.selected.as_ref().map(|selected| &selected.inventory),
         ordinary_receipt,
         fresh_products,
         &source_admission,
@@ -4633,7 +4627,7 @@ fn compile_invocation_inner(
         invocation_timing.advance("product_certification");
         let certified = if let Some(valid) = valid_evidence {
             let certified = certified_products::certify_products_with_validation(
-                candidate_set.as_ref(),
+                candidate_set.as_ref().map(|selected| &selected.inventory),
                 &receipt,
                 &fresh_products,
                 &source_admission,
@@ -6093,11 +6087,8 @@ mod module_product_tests {
             );
             command.inject_vals(names);
             let offer = unexecuted_offer(scratch.path());
-            let mut expected_command = command.clone();
-            if let Some(manifest) = offer.manifest_path() {
-                expected_command.module_candidates(manifest);
-            }
-            let expected = expected_command.request_bytes();
+            assert!(offer.selected.is_none());
+            let expected = command.request_bytes();
             let error = offer
                 .apply_to(command.clone(), scratch.path())
                 .err()
@@ -7438,6 +7429,13 @@ mod module_product_tests {
                     },
                 )?;
                 let applied = offer.prepare_admitted_turn(command, &scratch)?;
+                let retained_preview = applied.activation_preview.as_ref().unwrap();
+                let retained_preview = crate::activation_preview::ActivationPreviewOffer {
+                    specification: retained_preview.specification.clone(),
+                    prototype: retained_preview.prototype.clone(),
+                    display_context: retained_preview.display_context.clone(),
+                };
+                let exact = applied.exact.as_ref().unwrap().clone();
                 let completed = applied.execute_admitted_turn(endpoint, settlement)?;
                 let output = completed.compiler_output();
                 crate::diag::decode_extract_result(
@@ -7472,9 +7470,9 @@ mod module_product_tests {
                     imports.take_preview_sources().is_none(),
                     "completed target must not retain transient preview authority"
                 );
-                let sealed = applied.activation_preview.as_ref().unwrap().seal(
+                let sealed = retained_preview.seal(
                     completed.directory(),
-                    applied.exact.as_ref().unwrap().receipt_admission(),
+                    exact.receipt_admission(),
                     native.source(),
                     &native.target_owned(),
                 )?;
@@ -10925,9 +10923,13 @@ mod completed_response_tests {
         let offer =
             ModuleCandidateOffer::select_admitted(&endpoint, &fixture.include, &output).unwrap();
         let selected = offer.selected.as_ref().expect("production candidate owner");
+        let mut inspection_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let manifest_path = selected
+            .materialize(&mut inspection_resources)
+            .unwrap()
+            .expect("bounded fixture");
         let envelope: Value =
-            ciborium::de::from_reader(std::fs::read(&selected.manifest_path).unwrap().as_slice())
-                .unwrap();
+            ciborium::de::from_reader(std::fs::read(&manifest_path).unwrap().as_slice()).unwrap();
         let acquisition = envelope.as_array().unwrap()[7].as_array().unwrap();
         assert_eq!(acquisition[0].as_text(), Some("continue-originals"));
         let mut aliases = BTreeSet::new();
@@ -10944,6 +10946,7 @@ mod completed_response_tests {
             }
         }
         assert!(aliases.len() >= 5);
+        drop(inspection_resources);
         let input = root.join("ResponseConsumer.hs");
         std::fs::write(&input, CONSUMER).unwrap();
         let mut command = ExtractCmd::new().unwrap();

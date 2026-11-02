@@ -1614,7 +1614,7 @@ impl OriginalCompilerInputs {
     pub(crate) fn from_candidates(
         context: &ExactDeclarationContext,
         producer: CanonicalProducerIdentity,
-        candidates: &crate::module_candidates::CandidateSet,
+        candidates: &crate::module_candidates::CandidateInventory,
     ) -> Result<Option<Self>, CompileError> {
         let carried = Self::reuse_selected_authored(context)?;
         if candidates.contextual_native_availability.is_empty() {
@@ -15082,7 +15082,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
     // boundary: see CELL-PREPARATION-BOUNDARY.md
     fn issue_segment_originals(
         self,
-        candidates: Option<&crate::module_candidates::CandidateSet>,
+        candidates: Option<&crate::module_candidates::CandidateInventory>,
         produced: &crate::checked_cell::ProducedValueTypeInterfaces,
         validation: &mut PackageInterfaceValidation,
         continuation: WorldProgramContinuation,
@@ -38149,7 +38149,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             selected(prepared.compiler_inputs())
         );
         let mut duplicate = physical.clone();
-        duplicate.artifacts.push(duplicate.artifacts[0].clone());
+        let duplicate_artifact = duplicate.artifacts[0].clone();
+        duplicate.artifacts.push(duplicate_artifact);
         assert!(duplicate
             .program_admission()
             .in_program_context(context.clone())
@@ -39749,11 +39750,9 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         );
         // Opaque availability survives type-only roles independently of
         // executable group demand. A redundant private support offer is optional.
-        let available = crate::module_candidates::CandidateSet {
-            manifest_path: root.join("unused-candidate-manifest"),
+        let available = crate::module_candidates::CandidateInventory {
             by_owner: BTreeMap::new(),
             contextual_native_availability: configured_support.clone(),
-            input_transport: Vec::new(),
         };
         let availability =
             OriginalCompilerInputs::from_candidates(&dependent_context, producer, &available)

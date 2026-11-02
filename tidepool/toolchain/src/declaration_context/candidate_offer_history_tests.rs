@@ -88,11 +88,9 @@ fn candidate_availability_preserves_roles_and_historical_custody() {
                 template_imports: None,
             })
         };
-    let candidates = crate::module_candidates::CandidateSet {
-        manifest_path: PathBuf::from("candidate-history-does-not-read-manifest"),
+    let candidates = crate::module_candidates::CandidateInventory {
         by_owner: BTreeMap::new(),
         contextual_native_availability: vec![products[1].clone()],
-        input_transport: Vec::new(),
     };
     let assert_candidate = |context: ExactDeclarationContext, historical_expected: bool| {
         assert!(
