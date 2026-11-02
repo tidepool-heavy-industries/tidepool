@@ -553,6 +553,9 @@ fn cell_module_preamble(
 #[cfg(test)]
 mod failure_diagnostic_tests;
 
+/// Default native evaluation allowance for one notebook or display invocation.
+pub const DEFAULT_CELL_CPU_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Trusted source environment supplied by actor deployment. The canonical
 /// `ActorEffects` alias itself lives in the imported Haskell facade; Rust does
 /// not reflect or authorize its row entries.
@@ -1045,7 +1048,7 @@ impl ActorWorkbenchSource {
     pub fn new(preamble: impl Into<Arc<str>>, base_include: Vec<PathBuf>) -> Self {
         Self {
             preamble: preamble.into(),
-            cell_cpu_limit: std::time::Duration::from_secs(60),
+            cell_cpu_limit: DEFAULT_CELL_CPU_LIMIT,
             observation_preamble: None,
             toolset_support: base_include.clone().into(),
             toolset_support_manifests: Default::default(),
@@ -1128,9 +1131,13 @@ impl ActorWorkbenchSource {
     /// Set the run-selected native CPU allowance for each notebook invocation.
     /// Cloned source configurations preserve this policy for child actors.
     #[must_use]
-    pub fn with_cell_cpu_limit(mut self, limit: std::time::Duration) -> Self {
+    pub fn with_cell_cpu_limit(
+        mut self,
+        limit: std::time::Duration,
+    ) -> Result<Self, tidepool_codegen::execution_cpu::CpuBudgetConfigError> {
+        tidepool_codegen::execution_cpu::ExecutionCpuBudget::new(limit)?;
         self.cell_cpu_limit = limit;
-        self
+        Ok(self)
     }
 
     pub fn cell_cpu_limit(&self) -> std::time::Duration {
