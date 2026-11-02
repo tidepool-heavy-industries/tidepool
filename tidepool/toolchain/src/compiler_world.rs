@@ -605,7 +605,7 @@ impl CompilerWorldCellOperand {
             producer,
             images: BTreeMap::new(),
             rows: BTreeMap::new(),
-            arenas: Default::default(),
+            arenas: crate::declaration_context::original_inputs::OriginalInputArenaTable::with_byte_limit(capture_allowance()?),
             diagnostics: None,
         };
         let mut remaining = capture_allowance()?;
@@ -2828,7 +2828,7 @@ impl CompilerWorld {
             producer: prior.producer,
             images: BTreeMap::new(),
             rows: BTreeMap::new(),
-            arenas: Default::default(),
+            arenas: crate::declaration_context::original_inputs::OriginalInputArenaTable::with_byte_limit(capture_allowance()?),
             diagnostics: None,
         };
         let mut runtime_materializer = Materializer::new(&prior.runtime_context_blocks);
@@ -3020,7 +3020,7 @@ impl CompilerWorld {
             producer: prior.producer,
             images: BTreeMap::new(),
             rows: BTreeMap::new(),
-            arenas: Default::default(),
+            arenas: crate::declaration_context::original_inputs::OriginalInputArenaTable::with_byte_limit(capture_allowance()?),
             diagnostics: None,
         };
         let mut materializer = Materializer::new(&prior.primary_blocks);
@@ -4250,7 +4250,10 @@ pub(crate) fn world_context_fixture(
         producer,
         images: BTreeMap::new(),
         rows: BTreeMap::new(),
-        arenas: Default::default(),
+        arenas:
+            crate::declaration_context::original_inputs::OriginalInputArenaTable::with_byte_limit(
+                capture_allowance()?,
+            ),
         diagnostics: None,
     };
     let mut remaining = capture_allowance()?;
@@ -5099,7 +5102,7 @@ impl WorldInputResources {
             producer,
             images: BTreeMap::new(),
             rows: BTreeMap::new(),
-            arenas: Default::default(),
+            arenas: crate::declaration_context::original_inputs::OriginalInputArenaTable::with_byte_limit(capture_allowance()?),
             diagnostics: crate::artifacts::CompilerDiagnosticCapture::input_artifacts(
                 self.directory.path(),
             ),

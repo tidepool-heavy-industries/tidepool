@@ -70,45 +70,91 @@ pub(crate) struct OriginalInputPart {
     pub transport: crate::owned_input_arena::OwnedInputPayload,
 }
 
-/// Transport-neutral offsets into one request's packed arena. Allocation keys
-/// deduplicate byte storage only; image, row and selection identities stay separate.
-#[derive(Default)]
+/// Transport-neutral offsets into bounded request arenas. Allocation keys
+/// deduplicate bytes only; image, row and selection identities stay separate.
 pub(crate) struct OriginalInputArenaTable {
-    offsets: BTreeMap<usize, u64>,
+    offsets: BTreeMap<usize, (u64, u64)>,
+    arenas: Vec<PlannedInputArena>,
+    extent: u64,
+    byte_limit: Option<u64>,
+    arena_limit: u64,
+}
+#[derive(Clone, Debug, Default)]
+struct PlannedInputArena {
     payloads: Vec<crate::owned_input_arena::OwnedInputPayload>,
     extent: u64,
 }
+impl Default for OriginalInputArenaTable {
+    fn default() -> Self {
+        Self {
+            offsets: BTreeMap::new(),
+            arenas: Vec::new(),
+            extent: 0,
+            byte_limit: None,
+            arena_limit: tidepool_repr::execution_schema::InventoryDecodeLimits::default().max_bytes
+                as u64,
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub(crate) struct OriginalInputAcquisition {
-    payloads: Vec<crate::owned_input_arena::OwnedInputPayload>,
-    extent: u64,
+    arenas: Vec<PlannedInputArena>,
+    arena_limit: u64,
     images: Vec<Value>,
     #[cfg(test)]
     durable: bool,
 }
 impl OriginalInputArenaTable {
+    /// Preserve the caller's aggregate acquisition budget independently of the
+    /// per-arena allocation bound. Exact inherited custody may span arenas.
+    pub(crate) fn with_byte_limit(limit: u64) -> Self {
+        Self {
+            byte_limit: Some(limit),
+            ..Self::default()
+        }
+    }
     fn location(
         &mut self,
         payload: &crate::owned_input_arena::OwnedInputPayload,
     ) -> Result<Value, CompileError> {
-        let offset = match self.offsets.get(&payload.allocation()) {
-            Some(offset) => *offset,
+        let (index, offset) = match self.offsets.get(&payload.allocation()) {
+            Some(location) => *location,
             None => {
-                let offset = self.extent;
-                self.extent = self
+                let attempted = self
                     .extent
                     .checked_add(payload.len())
-                    .ok_or_else(|| super::failure("original input arena size overflow"))?;
-                if self.extent > i64::MAX as u64 {
-                    return Err(super::failure("original input arena exceeds bound"));
+                    .ok_or_else(|| super::failure("original input acquisition size overflow"))?;
+                if let Some(limit) = self.byte_limit {
+                    if attempted > limit {
+                        return Err(super::failure(format!("original input acquisition exceeds byte budget: observed {attempted}, limit {limit}")));
+                    }
                 }
-                self.offsets.insert(payload.allocation(), offset);
-                self.payloads.push(payload.clone());
-                offset
+                if payload.len() > self.arena_limit {
+                    return Err(super::failure(format!(
+                        "original input payload exceeds arena byte budget: observed {}, limit {}",
+                        payload.len(),
+                        self.arena_limit
+                    )));
+                }
+                if self
+                    .arenas
+                    .last()
+                    .is_none_or(|arena| arena.extent > self.arena_limit - payload.len())
+                {
+                    self.arenas.push(PlannedInputArena::default());
+                }
+                let index = (self.arenas.len() - 1) as u64;
+                let arena = self.arenas.last_mut().expect("new arena for payload");
+                let offset = arena.extent;
+                arena.extent += payload.len();
+                arena.payloads.push(payload.clone());
+                self.extent = attempted;
+                self.offsets.insert(payload.allocation(), (index, offset));
+                (index, offset)
             }
         };
         Ok(Value::Array(vec![
-            Value::Integer(0u64.into()),
+            Value::Integer(index.into()),
             Value::Integer(offset.into()),
         ]))
     }
@@ -117,8 +163,8 @@ impl OriginalInputArenaTable {
         images: Vec<Value>,
     ) -> Result<OriginalInputAcquisition, CompileError> {
         Ok(OriginalInputAcquisition {
-            payloads: self.payloads,
-            extent: self.extent,
+            arenas: self.arenas,
+            arena_limit: self.arena_limit,
             images,
             #[cfg(test)]
             durable: false,
@@ -129,8 +175,9 @@ impl OriginalInputAcquisition {
     #[cfg(test)]
     pub(crate) fn durable_files() -> Self {
         Self {
-            payloads: Vec::new(),
-            extent: 0,
+            arenas: Vec::new(),
+            arena_limit: tidepool_repr::execution_schema::InventoryDecodeLimits::default().max_bytes
+                as u64,
             images: Vec::new(),
             durable: true,
         }
@@ -143,14 +190,17 @@ impl OriginalInputAcquisition {
         if self.durable {
             return Ok(Value::Array(vec![super::text("fresh-files")]));
         }
-        let descriptors = if self.payloads.is_empty() {
-            Vec::new()
-        } else {
-            let mut builder = crate::owned_input_arena::OwnedInputArenaBuilder::new(self.extent)?;
-            let mut pending = Vec::with_capacity(self.payloads.len());
-            for payload in &self.payloads {
+        let mut descriptors = Vec::with_capacity(self.arenas.len());
+        for planned in &self.arenas {
+            let mut builder =
+                crate::owned_input_arena::OwnedInputArenaBuilder::new(self.arena_limit)?;
+            let mut first = None;
+            for payload in &planned.payloads {
                 crate::host_work::checkpoint()?;
-                pending.push(payload.append_to(&mut builder)?);
+                let pending = payload.append_to(&mut builder)?;
+                if first.is_none() {
+                    first = Some(pending);
+                }
             }
             let arena = builder.finish()?;
             crate::host_work::record_host_work(
@@ -159,17 +209,15 @@ impl OriginalInputAcquisition {
             );
             crate::host_work::record_host_work(
                 crate::host_work::HostWorkCounter::InputArenaPayloadByte,
-                self.extent,
+                planned.extent,
             );
-            let first =
-                arena.issue_slice(pending.into_iter().next().expect("nonempty acquisition"))?;
-            let descriptor = Value::Array(vec![
+            let first = arena.issue_slice(first.expect("nonempty acquisition arena"))?;
+            descriptors.push(Value::Array(vec![
                 super::path_value(first.endpoint())?,
                 Value::Integer(arena.len().into()),
-            ]);
+            ]));
             resources.add_file(first.compiler_file_lease());
-            vec![descriptor]
-        };
+        }
         Ok(Value::Array(vec![
             super::text("continue-originals"),
             Value::Array(descriptors),
@@ -409,6 +457,60 @@ pub(crate) fn encode_image(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn request_arenas_partition_without_restricting_inherited_aggregate() {
+        use crate::owned_input_arena::OwnedInputPayload;
+        let payload = |bytes: &[u8]| OwnedInputPayload::from_bytes(Arc::from(bytes)).unwrap();
+        let a = payload(b"first");
+        let b = payload(b"second");
+        let mut table = OriginalInputArenaTable {
+            arena_limit: 8,
+            ..Default::default()
+        };
+        assert_eq!(
+            table.location(&a).unwrap(),
+            Value::Array(vec![0u64.into(), 0u64.into()])
+        );
+        assert_eq!(
+            table.location(&b).unwrap(),
+            Value::Array(vec![1u64.into(), 0u64.into()])
+        );
+        assert_eq!(
+            table.location(&a).unwrap(),
+            Value::Array(vec![0u64.into(), 0u64.into()])
+        );
+        let acquisition = table.acquisition(vec![]).unwrap();
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let value = acquisition.materialize(&mut resources).unwrap();
+        let arenas = value.as_array().unwrap()[1].as_array().unwrap();
+        assert_eq!(arenas.len(), 2);
+        assert_eq!(resources.file_count(), 2);
+        let endpoints = arenas
+            .iter()
+            .map(|arena| PathBuf::from(arena.as_array().unwrap()[0].as_text().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(std::fs::read(&endpoints[0]).unwrap(), a.bytes());
+        assert_eq!(std::fs::read(&endpoints[1]).unwrap(), b.bytes());
+        drop(resources);
+        assert!(endpoints.iter().all(|endpoint| !endpoint.exists()));
+        let mut limited = OriginalInputArenaTable {
+            arena_limit: 8,
+            ..OriginalInputArenaTable::with_byte_limit(10)
+        };
+        limited.location(&a).unwrap();
+        let error = limited.location(&b).unwrap_err().to_string();
+        assert!(error.contains("observed 11, limit 10"));
+        assert_eq!(
+            limited.extent, 5,
+            "refused bytes never enter the request plan"
+        );
+        assert_eq!(limited.arenas.len(), 1);
+        // Allocation sharing alone permits byte reuse; it never combines the
+        // separate original image rows or their exact authority.
+        limited.location(&a).unwrap();
+        assert_eq!(limited.extent, 5);
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

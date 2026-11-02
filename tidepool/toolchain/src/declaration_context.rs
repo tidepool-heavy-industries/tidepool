@@ -18434,6 +18434,21 @@ impl ExactDeclarationContext {
             .collect::<Vec<_>>();
         let mut rows = BTreeMap::<ArtifactId, RetainedArtifactRow>::new();
         let mut pending_inputs = BTreeMap::new();
+        // Preserve the previous materialization arena's aggregate limit for
+        // newly copied rows and graphs; inherited issued custody is uncharged.
+        let copied_limit =
+            tidepool_repr::execution_schema::InventoryDecodeLimits::default().max_bytes as u64;
+        let mut copied_bytes = 0u64;
+        let mut charge_copied = |bytes: u64| -> Result<(), CompileError> {
+            let attempted = copied_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| failure("materialized input byte accounting overflow"))?;
+            if attempted > copied_limit {
+                return Err(failure(format!("materialized compiler inputs exceed byte budget: observed {attempted}, limit {copied_limit}")));
+            }
+            copied_bytes = attempted;
+            Ok(())
+        };
         let mut validation = PackageInterfaceValidation::default();
         let mut package_rows = parents
             .iter()
@@ -18481,6 +18496,7 @@ impl ExactDeclarationContext {
             }
 
             for (kind, payload) in original_inputs::entry_payloads_owned(entry)? {
+                charge_copied(payload.len())?;
                 pending_inputs.insert((entry.descriptor.id, kind), payload);
             }
         }
@@ -18613,6 +18629,7 @@ impl ExactDeclarationContext {
                         && !pending_graphs.contains_key(&graph.digest())
                     {
                         if !graph_transports.contains_key(&graph.digest()) {
+                            charge_copied(graph.bytes().len() as u64)?;
                             pending_graphs.insert(
                                 graph.digest(),
                                 crate::owned_input_arena::OwnedInputPayload::from_verified_bytes(
