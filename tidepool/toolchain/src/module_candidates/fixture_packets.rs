@@ -493,19 +493,34 @@ fn publish_fixture_candidates(
         *requested,
         "fixture must not silently decline a requested native owner or its interface closure"
     );
+    let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+    let issued = selected
+        .materialize(&mut resources)
+        .expect("candidate transport")
+        .expect("fixture within manifest bound");
     let destination = delivery.join("module-candidates.cbor");
-    assert_eq!(selected.manifest_path, destination);
+    retain_fixture_manifest(&issued, &destination);
     destination
 }
 
-fn write_fixture_scope_output(packet: &Path, manifest: &Path) {
+// DurableFiles inputs already belong to the packet. Its manifest must also
+// outlive the producer's operation resources and process.
+fn retain_fixture_manifest(issued: &Path, destination: &Path) {
+    let bytes = fs::read(issued).unwrap();
+    tidepool_atomic_write::write_best_effort(destination, &bytes).unwrap();
+}
+
+fn write_fixture_scope_output(packet: &Path, manifest: &Path) -> PathBuf {
+    let retained = packet.join("exact-declaration-scope.cbor");
+    retain_fixture_manifest(manifest, &retained);
     let result = Value::Array(vec![
         Value::Text("TPSOURCEBOOTDELIVERY1".into()),
-        Value::Text(manifest.to_str().expect("UTF-8 fixture scope path").into()),
+        Value::Text(retained.to_str().expect("UTF-8 fixture scope path").into()),
     ]);
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(&result, &mut bytes).unwrap();
     fs::write(packet.join("delivery.cbor"), bytes).unwrap();
+    retained
 }
 
 // TempDir::keep transfers cleanup to the Haskell scoped packet owner. Dropping
@@ -546,6 +561,7 @@ fn source_boot_candidate_packet_producer(context: FixtureProducerContext) {
     let request = fs::read(packet.join("request.cbor")).unwrap();
     assert!(request.len() <= MANIFEST_LIMIT);
     let completion = PacketCompletion::new(&packet, PacketProducer::OriginalProducts, &request);
+    let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
     let mut outputs = Vec::new();
     let request: Value = ciborium::de::from_reader(request.as_slice()).unwrap();
     let fields = request.as_array().expect("fixture request tuple");
@@ -739,9 +755,11 @@ fn source_boot_candidate_packet_producer(context: FixtureProducerContext) {
         let request_root = fresh_fixture_request_root(&packet);
         let scope = Arc::new(context)
             .prepare_fixture_compilation(&request_root, producer)
+            .unwrap()
+            .materialize(&mut resources)
             .unwrap();
-        write_fixture_scope_output(&packet, &scope.manifest);
-        outputs.extend([scope.manifest.clone(), packet.join("delivery.cbor")]);
+        let retained = write_fixture_scope_output(&packet, &scope.manifest);
+        outputs.extend([retained, packet.join("delivery.cbor")]);
     }
     completion.publish(&outputs);
     println!(
@@ -861,11 +879,14 @@ mod packet_helpers {
                         generation
                     }));
         let request_root = fresh_fixture_request_root(&packet);
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
         let scope = Arc::new(context)
             .prepare_fixture_compilation(&request_root, endpoint.identity().producer_bytes())
-            .expect("production authored scope delivery with original carrier association");
-        write_fixture_scope_output(&packet, &scope.manifest);
-        completion.publish(&[scope.manifest.clone(), packet.join("delivery.cbor")]);
+            .expect("production authored scope delivery with original carrier association")
+            .materialize(&mut resources)
+            .unwrap();
+        let retained = write_fixture_scope_output(&packet, &scope.manifest);
+        completion.publish(&[retained, packet.join("delivery.cbor")]);
         println!(
             "genuine authored fixture: reserved declaration certification, origin-preserving type-only projection and production scope delivery passed"
         );

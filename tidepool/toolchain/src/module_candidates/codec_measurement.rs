@@ -535,7 +535,12 @@ fn retained_shared_evidence_inventory_measurement() {
         selection_owners, 70,
         "all original production owners are offered"
     );
-    let manifest_bytes = fs::read(&selection.manifest_path).unwrap();
+    let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+    let manifest_path = selection
+        .materialize(&mut resources)
+        .expect("candidate transport")
+        .expect("fixture within manifest bound");
+    let manifest_bytes = fs::read(&manifest_path).unwrap();
     assert!(manifest_bytes.len() <= MANIFEST_LIMIT);
     let manifest: Value = ciborium::de::from_reader(manifest_bytes.as_slice()).unwrap();
     let fields = manifest.as_array().unwrap();

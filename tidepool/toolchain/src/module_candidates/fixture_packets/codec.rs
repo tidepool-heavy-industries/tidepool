@@ -324,6 +324,7 @@ fn source_boot_codec_packet_producer() {
     );
     let bytes = bounded_bytes(&root.join("request.cbor"), MANIFEST_LIMIT);
     let completion = super::PacketCompletion::new(&root, super::PacketProducer::Codec, &bytes);
+    let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
     let output = match packet_request(&bytes) {
         CodecRequest::Candidate(case) => {
             let mut bytes = vec![];
@@ -336,15 +337,24 @@ fn source_boot_codec_packet_producer() {
         CodecRequest::ScopeEmpty => {
             let producer = b"tidepool-structural-codec-scope";
             let context = Arc::new(super::empty_fixture_scope(Sha256::digest(producer).into()));
-            context
+            let manifest = context
                 .prepare_fixture_compilation(&root.join("scope"), producer)
                 .expect("owning empty scope serializer")
-                .manifest
+                .materialize(&mut resources)
+                .unwrap()
+                .manifest;
+            let retained = root.join("scope/exact-declaration-scope.cbor");
+            super::retain_fixture_manifest(&manifest, &retained);
+            retained
         }
         CodecRequest::ScopeOriginalResolutions => {
-            crate::certified_products::tests::issued_original_binding_census_fixture(
+            let manifest = crate::certified_products::tests::issued_original_binding_census_fixture(
                 &root.join("scope"),
-            )
+                &mut resources,
+            );
+            let retained = root.join("scope/exact-declaration-scope.cbor");
+            super::retain_fixture_manifest(&manifest, &retained);
+            retained
         }
         CodecRequest::WorldBlocks => {
             let store = fvm_ipld_blockstore::MemoryBlockstore::new();

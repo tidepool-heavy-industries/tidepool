@@ -147,9 +147,13 @@ fn native_census_transport_preserves_issued_bytes_after_scratch_removal() {
             transport,
         )
         .unwrap();
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let manifest_path = selected
+            .materialize(&mut resources)
+            .expect("candidate transport")
+            .expect("fixture within manifest bound");
         let manifest: Value =
-            ciborium::de::from_reader(fs::read(&selected.manifest_path).unwrap().as_slice())
-                .unwrap();
+            ciborium::de::from_reader(fs::read(&manifest_path).unwrap().as_slice()).unwrap();
         let fields = manifest.as_array().unwrap();
         assert_eq!(fields[1].as_text(), Some("12"));
         let row = fields[4].as_array().unwrap()[0].as_array().unwrap();
@@ -163,7 +167,12 @@ fn native_census_transport_preserves_issued_bytes_after_scratch_removal() {
             let mut builder =
                 crate::owned_input_arena::OwnedInputArenaBuilder::new(32 << 20).unwrap();
             let pending = builder.append(&fs::read(&path).unwrap()).unwrap();
-            builder.finish().unwrap().issue_slice(pending).unwrap()
+            let captured = builder.finish().unwrap().issue_slice(pending).unwrap();
+            (
+                captured.compiler_file_lease(),
+                captured.offset(),
+                captured.len(),
+            )
         } else {
             assert_eq!(acquisition[0].as_text(), Some("continue-originals"));
             let images = acquisition[2].as_array().unwrap();
@@ -179,31 +188,28 @@ fn native_census_transport_preserves_issued_bytes_after_scratch_removal() {
             let arena_index: usize = location[0].as_integer().unwrap().try_into().unwrap();
             let offset: u64 = location[1].as_integer().unwrap().try_into().unwrap();
             let length: u64 = part[3].as_integer().unwrap().try_into().unwrap();
+            assert_eq!(length, expected.len() as u64);
+            assert_eq!(part[2].as_text(), Some(sha(&expected).as_str()));
             let endpoint = acquisition[1].as_array().unwrap()[arena_index]
                 .as_array()
                 .unwrap()[0]
                 .as_text()
                 .unwrap();
-            selected
-                .input_transport
-                .iter()
-                .find(|slice| {
-                    slice.endpoint() == Path::new(endpoint)
-                        && slice.offset() == offset
-                        && slice.len() == length
-                        && slice.sha256() == &expected_sha
-                })
-                .unwrap()
-                .clone()
+            assert!(resources.file_count() > 0);
+            (Arc::new(fs::File::open(endpoint).unwrap()), offset, length)
         };
         fs::remove_dir_all(scratch.path()).unwrap();
         assert!(!path.exists());
-        let mut actual = vec![0; captured.len() as usize];
-        captured
-            .compiler_file_lease()
-            .read_exact_at(&mut actual, captured.offset())
-            .unwrap();
+        let (file, offset, length) = captured;
+        drop(resources);
+        assert!(
+            !manifest_path.exists(),
+            "the physical request directory is released"
+        );
+        let mut actual = vec![0; length as usize];
+        file.read_exact_at(&mut actual, offset).unwrap();
         assert_eq!(actual, expected);
+        assert_eq!(<[u8; 32]>::from(Sha256::digest(&actual)), expected_sha);
         assert_eq!(
             selected.by_owner[&("u".into(), "Library".into())].native_census_bytes(),
             expected
