@@ -2,7 +2,7 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldCellPlanReacquisition, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.GhcPipeline (WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
@@ -4462,6 +4462,56 @@ diagnosticCounterCapture = do
   unless (not ran && case invalid of Left (DiagnosticCounterSelectionInvalid _) -> True; _ -> False)
     (fail "invalid counter selection ran its action or returned ambiguous evidence")
 
+-- The retained World must own captured HOME bytes, not the request's open
+-- arena handles. Exercise actual GHC preparation in a later transaction.
+worldTransportRelease :: IO ()
+worldTransportRelease = withCapturedWorldContext $ \handles work producer profile parcel _ -> do
+  generatedRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
+    (fail "missing declared generated effects source resource") pure
+  generated <- captureWorldSourceFiles generatedRoot generatedRoot
+  (packet,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel generated
+  facts <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner packet
+  directory <- canonicalizePath work
+  let identity = worldInputsIdentity facts
+      template = unlines
+        ["{-# LANGUAGE DataKinds, FlexibleContexts #-}","{{CELL_PRAGMAS}}"
+        ,"module CellCheck where","import Prelude","import Control.Monad.Freer (Eff)"
+        ,"import qualified CanonicalSource","{{CELL_IMPORTS}}"
+        ,"__tidepoolInEffectRow :: Eff '[] value -> Eff '[] value"
+        ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
+        ,"__tidepool_cell_check :: Eff '[] ()"
+        ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
+      recipe = WorldCellRecipe "answer :: CanonicalSource.Answer\nanswer = 42" template []
+  withRootedCompilerEnvironment directory $ withQuietStdout $
+    withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" "134217728" $
+      withResidentCompilerScopes [] $ \scopes -> do
+        reference <- scopes (pure ()) $ \compiler -> do
+          outcome <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packet))
+          case outcome of
+            ExactInputsReady actual held WorldRetainedAtAdmission | actual == identity -> pure held
+            other -> fail ("transport-release fixture did not retain its World: " ++ show other)
+        released <- atomicModifyIORef' handles (\owned -> ([],owned))
+        unless (not (null released)) (fail "transport-release fixture owned no input arenas")
+        mapM_ hClose released
+        removeFile packet
+        scopes (pure ()) $ \compiler -> do
+          held <- scopedEnsureWorld compiler (ExactInputsRequest identity (ResidentExactInputs reference))
+          unless (held == ExactInputsReady identity reference WorldRetainedAtAdmission)
+            (fail "closing original transport lost the resident World")
+          planArgs <- decodeWorldArgs [WorldCellPlan
+            (WorldCellPlanRequest identity reference recipe Nothing (work </> "released-plan.cbor"))]
+          plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
+            >=> finishCompletion) runBoundWorldCellPlan
+          let question = WorldCellPrepareRequest identity reference recipe Nothing plan
+                (BS.replicate 32 48) 18 [(0,PlannedDeclaration 148)]
+                (work </> "released") (work </> "released.cbor")
+          args <- decodeWorldArgs [WorldCellPrepare question]
+          (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
+            >=> finishCompletion) $ \request -> do
+              completed <- prepareWorldCell request >>= either (fail . show) pure
+              unless (length completed == 1) (fail "released-transport World did not compile its declaration")
+              mapM_ (commitPreparedWorldDependencies request) completed
+
 -- A parser receipt crosses END; its receiving compilation must reacquire the
 -- same logical inputs without borrowing the old worker's realization.
 worldCellPlanReacquisition :: IO ()
@@ -4498,6 +4548,14 @@ worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer p
         reference <- acquire compiler
         bytes <- issue compiler reference
         pure (reference,bytes)
+      released <- atomicModifyIORef' handles (\owned -> ([],owned))
+      unless (not (null released)) (fail "reacquisition fixture owned no old transport")
+      mapM_ hClose released
+      removeFile packet
+      (replacementPacket,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel generated
+      replacement <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner replacementPacket
+      unless (replacementPacket == packet && worldInputsIdentity replacement == identity)
+        (fail "fresh transport changed the logical World identity")
       withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
         missing <- scopedEnsureWorld compiler (ExactInputsRequest identity (ResidentExactInputs oldReference))
         unless (missing == ExactInputsNeedsAcquisition identity WorldNotResidentOnThisWorker)

@@ -1,122 +1,87 @@
-# Shared native dependencies and contained Persona qualification
+# Persona repair wave: exact dispatch and bounded transport
 
-## Accepted scope
+Implementation base: `826fc85262`. The eight focused workflow controls passed;
+the subsequent 45-call natural exploration failed on full-Persona reply decoding
+and descriptor exhaustion. The stopped run's compiler retirement is unconfirmed.
+Do not restart that run or replay completed or pending effects.
 
-Replace expanded native dependency closures with shared immutable graphs while
-preserving existing behavior and exact runtime authority. Then qualify a fresh
-production Persona workflow before another natural DeepSeek exploration round.
-Exploration ends when the model reports or a real failure/resource boundary
-stops it; no arbitrary call quota or replay of interrupted effects.
+## Accepted implementation lanes
 
-The implementation base is `d57bf0081bd4b6a5cca09166dea7628d7c189469`.
-The interrupted run's runtime was `2399414a70`; it did not contain these fixes.
-Its request 27 was admitted before host loss and must not be resubmitted as a
-recovery action. The observed 83.27 GB host peak motivates containment; it does
-not establish that dependency expansion explains every byte or every delay.
+1. **Parked-request interpretation (runtime/bridge/actor).** Retain the actual
+   constructor declaration witness independently of reply-site and resume-runner
+   ownership. Issue decoding context only through the authenticated parked hole.
+   Replace global outer-constructor lookup, including early checks and installer
+   consumers. Preserve complete checked field metadata and reply-owner evidence
+   for nested/reverse Model, Context and Watch conversions. Do not confuse a
+   narrowed outer selection with a complete field table. Preserve typed missing,
+   ambiguous, malformed and unsupported failures; never select authority by
+   spelling, arity or insertion order. Both diagnostics and structural cleanup
+   are required. Actual full-Persona response acceptance remains a separate gate.
 
-## Ownership and deletion contracts
+2. **Temporary compiler transport (root/toolchain).** Retained rows, Worlds,
+   operands and candidates own immutable bytes and exact issuer/selection facts,
+   not open files or endpoint-bearing descriptors. Request lowering owns packed
+   arenas and descriptor directories, transferring both to the existing endpoint
+   transaction before submission. Confirmed END releases them; uncertain close
+   retains explicit debt. Migrate canonical TYPE transport, checked rows, exact
+   materializations/graphs, candidates and World/operand acquisition together.
+   Cold acquisition regenerates aliases with unchanged logical and compiler-input
+   identities; warm hits allocate none. Preserve independent leaf issuance without
+   inode-based authority. Remove positional re-decoding of candidate CBOR and
+   distinguish optional candidate absence from transport failure. No global pool
+   or descriptor-limit increase substitutes for this lifetime split.
 
-| Owner | Change | Required boundary |
-|---|---|---|
-| `tidepool-repr` | Generic immutable `SharedUnion<L>` | Data only; opaque graph nodes, iterative traversal, mapping and final release |
-| `tidepool-codegen` | Dependency-first SCC receipt and graph-backed `SiteDependencies` | Delete global fixed-point cloning and expanded causal-member sets; retain exact per-import dependencies |
-| `tidepool-runtime` | Graph-backed `NativeSourceCustody` and historical source selection | Preserve actual issuer identity, exact selected custody, and source fences |
-| `exomonad-node` / host | Opt-in diagnostic run resource profile | One child slice contains host and compiler before either starts; no automatic overload restart |
-| Runtime / actor | Phase and heap observations | Separate current old-space usage from last-collected live bytes; distinguish installation, execution, capture and collection |
+3. **Typed intentional shutdown (host/node).** Preserve execution and cleanup
+   outcomes before rendering. Publish an immutable exact-run/host-generation
+   receipt before selecting a dedicated expected-drain process exit status.
+   Systemd expected termination does not imply successful cleanup. Crash, OOM,
+   timeout and receipt-publication failure retain failure containment. After host
+   termination and lease release, canonical stop validates the receipt, continues
+   compiler retirement despite retained actor cleanup, and aggregates failures.
+   Missing process/receipt never proves retirement. No global draining latch.
 
-The shared graph has no cache, authority issuer, global registry or batch-wide
-arena that retains unrelated owners. Union preserves existing roots; a singleton
-union reuses its child and repeated identical immediate roots are deduplicated.
-One operation-scoped visitor tracks nodes across all discovered GC roots.
-Multi-root fallible mapping preserves root order and sharing and releases partial
-results on refusal. Deep traversal, remapping and final release must be stack-safe.
+4. **Operation-local native traversal (independent toolchain lane).** Visit each
+   exact closure-owner/occurrence pair once per operation. Preserve ordering,
+   disjoint roots, per-use validation, physical issuance, conflicts and cancellation.
+   Do not skip custody merges: late materialization can change their physical
+   owners. Counters measure actual visits; timing claims require matched runs.
 
-The codegen receipt contains dependency-first strongly connected components of
-validated nonliteral Source edges. Each component identifies its member programs
-and prior dependency components. Runtime folds direct source facts once per
-component. Native import slots still carry their target's exact evidence, not a
-blanket whole-batch selection. Parcel export/import remaps shared nodes once per
-operation and preserves exact program identity, rows and manifests.
+## Integration and acceptance
 
-Runtime missing keys are neutral; explicit Unknown remains sticky. Equal compiler
-facts do not merge distinct physical source issuers. Bulk selection produces a
-fresh selected leaf so unrelated owners can be released. Semantic comparison may
-materialize each operand once, never traverse the whole graph per selected key.
-Joined migration acceptance requires the historical-source repair's strong
-regression history as well as the graph-specific controls.
+Each lane uses an isolated checkout and admitted, counted tests. Root owns shared
+interfaces and reviews joined consumers. Preserve unrelated review WIP. Build
+concurrency follows measured memory/storage headroom and checkout leases.
 
-Successive World items carry completed native acquisition custody into later
-linking while retaining the stage's frozen TYPE, lexical and source selections.
-Exact occurrence and ordered-child checks remain authoritative; equal code alone
-cannot equate package acquisitions. Keep the same-stage overlapping HOME/PACKAGE
-history, both item orders and later-stage demand in joined qualification.
+- Dispatch: actual helper/full Persona requests, child tool execution, respond,
+  parent await/re-observation; historical/imported closures, distinct declaration,
+  site and runner owners, unrelated later alternatives, genuine ambiguity,
+  malformed/nested fields and recoverable attemptReply.
+- Transport: successive genuine publications and independent reacquisition while
+  retaining historical facts; descriptors grow with live requests/uncertain debt,
+  not history. Exercise real GHC reads after prior END, worker replacement,
+  cold retry, warm hits, pre-submit cancellation, uncertain END, final release,
+  seals/ranges and low-FD refusal. Keep effects already completed before failed
+  publication, with subsequent valid work still possible.
+- Shutdown: real systemd/compiler intentional stop with failed actor cleanup;
+  compiler retirement succeeds while aggregate result remains failed. Include
+  clean stop, active compiler work, stale/missing receipts, receipt-write failure,
+  multiple failures and real crash containment. Old unconfirmed evidence stays so.
+- Traversal: independent flat oracle, diamonds/disjoint roots, independent owners
+  with equal records, ordered-slot conflict, cancellation and mutation-sensitive
+  visited-key checks. Separate structural work reduction from measured speedup.
 
-## Diagnostic run contract
+Run an early joined production history before broad performance qualification:
+full child reply, historical helper, worker replacement/cold World, subsequent
+successful work and canonical shutdown with receipt inspection. Then start one
+fresh natural DeepSeek exploration, continuing until its report or a real failure
+or resource boundary. No arbitrary call quota and no uncertain-effect replay.
+Retain exact source/artifact identities, selected/executed test counts, resource
+peaks, typed outcomes and cleanup evidence. No supported behavior cuts.
 
-Ordinary production launch behavior stays unchanged. The selected diagnostic
-profile admits one exact per-run child slice before initial compiler creation:
-24 GiB aggregate `MemoryHigh` and `MemoryMax`, zero swap, and four CPU equivalents.
-Both diagnostic units inherit the manager's normal shutdown grace, use
-`OOMPolicy=kill`, disable automatic restart, and route failure to one run-owned systemd target that stops the aggregate slice.
-Register and verify that target before starting the initial compiler. This is
-manager-driven fail-stop after a service failure, not atomic kernel group kill.
-The failure target is a stop signal, not an irreversible latch: host launch
-depends on the exact once-only compiler scope through `BindsTo` and `After`,
-and forward verification checks its active invocation and daemon epoch. A late
-host launch after compiler failure must execute no workload. Same-run diagnostic
-re-arming after a terminal resource failure remains unsupported.
-The installed systemd manager resets direct slice `memory.oom.group` writes when
-realizing child services; those writes cannot establish a stable launch contract.
-The owner reads back limits, cgroup identity, process membership, and the exact
-failure target's loaded path and stop dependency. A stopped or killed owner
-retains its real cleanup uncertainty; absence of a process is not a close receipt.
-Reports and journals survive outside the run's resource group. Recovery is an
-explicit operation, never an automatic replay of requests or tools.
+## Evidence and open qualification
 
-The 24 GiB ceiling is an operational diagnostic budget, not a supported-program
-size limit or a forecast of steady-state memory. Compare measured usage and
-retained graph size before proposing a different budget.
-
-## Remaining acceptance and integration
-
-Keep the qualified compiler/runtime boundaries intact during the live gate:
-
-- Historical helpers retain their defining compiler's complete typed-site
-  companions through publication, recovery and actual parked-site consumption.
-  Direct calls, monomorphic helpers and effect-polymorphic helpers must agree.
-- Original display context stays distinct from result/progress type evidence.
-  Two participating original contexts must not silently become one renderer.
-- A sealed pure preview may authorize its actual private Source imports from
-  its original display graph and exact request support. Generic TYPE-only/private
-  Full custody and explicit-empty Original choices remain insufficient root
-  authority. The preview's transient choice proof ends at native selection.
-- Source identity and epoch remain those of the actual producer. Fenced sources,
-  foreign targets, explicit preview heap inputs and mismatched native plans
-  remain refusals; metadata observation does not re-admit completed checked work.
-- Parser plans bind the logical World, producer, recipe and operand across END
-  and worker replacement. Preparation validates its current physical realization
-  separately and reparses the original receipt. Reacquisition keeps the existing
-  runtime plan allocation, reservation digest and one-shot admission unchanged.
-
-The component gate's exact binaries, seven executed controls, independent review
-and confirmed compiler/process cleanup are recorded in
-`/srv/swarm/evidence/inanna/native-dependency-sharing-20261101/root-diagnostics/preview-authority-acceptance.json`.
-This is not a live Persona qualification receipt.
-The parser reacquisition regression, reservation controls and prepared-program
-corpus evidence are retained alongside it in `plan-reacquisition-acceptance.json`.
-
-Build one matched production runtime after these repairs. In a fresh workspace,
-run the prepared request/await history through actual child execution and parent
-continuation, with admitted effects, output and cleanup checked. Record actual
-worker rotations between parser END and preparation and verify that the original
-reservation reaches compilation after World reacquisition. Then start
-natural DeepSeek exploration under the diagnostic profile. Component passes alone
-do not qualify this final workflow. Record native phase timings and process/cgroup
-peaks; linear graph storage does not by itself establish live speedup or explain
-the previous 83 GB peak.
-
-Evidence root:
-`/srv/swarm/evidence/inanna/persona-blockers-20261031/workflow/exploration-repaired-20261101`.
-Keep immutable candidate OIDs, actual artifact identities, executed counts and
-terminal receipts with the evidence. Update this plan by removing completed
-obligations rather than appending checkpoint narratives.
+Prior evidence is retained under
+`/srv/swarm/evidence/inanna/native-dependency-sharing-20261101/root-diagnostics`
+and the `qualification-9daaf7810a` execution directory named in its handoff.
+No implementation in this new wave is qualified yet. Source-discovery and
+introspection usability observations are follow-ups, not established blockers.
