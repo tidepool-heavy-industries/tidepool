@@ -53,6 +53,8 @@ nix_haskell_toolchain(
         "root//bridge/haskell:haskell_prepared_formatting_double_source",
         "root//bridge/haskell:haskell_prepared_time_source",
         "root//bridge/haskell:haskell_host_command_types_source",
+        "root//bridge/haskell:haskell_bash_quote_source",
+        "root//bridge/haskell:haskell_text_source",
     ],
     visibility = ["PUBLIC"],
 )

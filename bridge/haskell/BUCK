@@ -66,6 +66,20 @@ export_file(
 )
 
 export_file(
+    name = "haskell_bash_quote_source",
+    src = "lib/Tidepool/QQ/Bash.hs",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_text_source",
+    src = "lib/Tidepool/Data/Text.hs",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
     name = "extract_request_source",
     src = "src/Tidepool/ExtractRequest.hs",
     out = "ExtractRequest.hs",
