@@ -1,5 +1,6 @@
 """Resolve profile policy through the real rule functions without starting Buck."""
 
+import ast
 import configparser
 from pathlib import Path
 import unittest
@@ -196,6 +197,48 @@ class BuckProfileConfiguration(unittest.TestCase):
             package_dir="tidepool/heap", version="0.1.0", rustc_flags=["--test"],
         )
         self.assertEqual(calls[0][1]["rustc_flags"], ["-Copt-level=0", "--test"])
+
+    def test_generated_host_unit_binary_is_incremental_only_in_fast_dev(self):
+        tree = ast.parse((ROOT / "exomonad/host/BUCK").read_text())
+        rules = [statement.value for statement in tree.body
+                 if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+                 and isinstance(statement.value.func, ast.Name)
+                 and statement.value.func.id == "tidepool_rust_binary"]
+        arguments = [{keyword.arg: ast.literal_eval(keyword.value) for keyword in rule.keywords}
+                     for rule in rules]
+        selected = [rule for rule in arguments if rule["name"] == "exomonad_host_unit_tests"]
+        self.assertEqual(len(selected), 1)
+        for profile in ("fast-dev", "debug", "production"):
+            with self.subTest(profile=profile):
+                namespace, calls = resolve(profile)
+                namespace["tidepool_rust_binary"](**selected[0])
+                self.assertEqual(calls[0][1]["incremental_enabled"], profile == "fast-dev")
+                self.assertIn("--test", calls[0][1]["rustc_flags"])
+                self.assertNotIn("RUSTC_BOOTSTRAP", calls[0][1]["env"])
+
+    def test_incremental_policy_excludes_libraries_other_binaries_and_dependencies(self):
+        for profile in ("fast-dev", "debug", "production"):
+            for package, name, flags in (
+                ("exomonad-host", "exomonad_host", ["--test"]),
+                ("exomonad-host", "run_map_binary", ["--test"]),
+                ("harness", "exomonad_host_unit_tests", ["--test"]),
+                ("exomonad-host", "exomonad_host_unit_tests", []),
+            ):
+                with self.subTest(profile=profile, package=package, name=name, flags=flags):
+                    namespace, calls = resolve(profile)
+                    namespace["tidepool_rust_binary"](
+                        name=name, package_name=package, package_dir="owned", version="0.1.0",
+                        rustc_flags=flags,
+                    )
+                    self.assertFalse(calls[0][1]["incremental_enabled"])
+            for wrapper in ("tidepool_rust_library", "tidepool_cargo_rust_library",
+                            "tidepool_cargo_rust_binary"):
+                namespace, calls = resolve(profile)
+                arguments = {"name": "exomonad_host_unit_tests", "rustc_flags": ["--test"]}
+                if wrapper == "tidepool_rust_library":
+                    arguments.update(package_name="exomonad-host", package_dir="owned", version="0.1.0")
+                namespace[wrapper](**arguments)
+                self.assertNotIn("incremental_enabled", calls[0][1])
 
     def test_haskell_policy_retains_production_optimization(self):
         for profile, expected in (("fast-dev", []), ("debug", []), ("production", ["-O2"])):

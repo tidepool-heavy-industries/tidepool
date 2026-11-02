@@ -88,6 +88,14 @@ change its optimization. Production selects O3 throughout and GHC `-O2`; debug
 selects O0 throughout. Third-party Rust targets retain the pinned toolchain's
 existing optimization policy.
 
+Only the `exomonad-host` unit-test binary also enables rustc incremental
+compilation in fast-dev. Prelude retains its declared incremental state in
+this checkout's Buck outputs, runs that action locally and forbids shared-cache
+uploads. Other Rust targets, and every production or debug build, keep their
+existing nonincremental policy. Initial state creation costs time and scratch
+space; changed-source reuse and storage growth require separate measurement.
+Output maintenance or checkout retirement can discard this disposable state.
+
 Native linking retains the pinned GCC driver and selects the declared Nix LLD
 output through its rooted binary directory. Configure refuses a missing LLD
 executable and retains that output with the generation; ambient linkers do not

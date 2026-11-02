@@ -24,6 +24,14 @@ def rust_optimization_level(package_name, is_library):
 def haskell_optimization_flags():
     return ["-O2"] if selected_native_profile() == "production" else []
 
+def host_test_incremental_enabled(package_name, target_name, rustc_flags):
+    return (
+        selected_native_profile() == "fast-dev"
+        and package_name == "exomonad-host"
+        and target_name == "exomonad_host_unit_tests"
+        and "--test" in rustc_flags
+    )
+
 
 def rust_optimization_flags(level, flags):
     for flag in flags:
