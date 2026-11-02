@@ -62,16 +62,16 @@ agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects, Subset effect
   => AgentSpec (PersonaTools effects) effects
 agentSpec = defaultSpec { specTools = PersonaTools
   { read_file = presentWith presentJson $ syncTool
-      "Read a workspace file and its version. Optional expectedVersion detects drift; range uses inclusive 1-based lines."
+      "Read a workspace file and its version. The returned file object contains its resolved absolute path; reuse that complete object unchanged for edits or replacement. Optional expectedVersion detects drift; range uses inclusive 1-based lines."
       Files.readFileTool
   , write_file = presentWith presentJson $ syncTool
-      "Create a new file, or replace an earlier-read file reference. Stale versions refuse publication."
+      "Choose Create or Replace inside operation. For Replace, reuse the complete file object returned by read_file unchanged. Stale versions refuse publication."
       (\(WriteFileInput intent) -> Files.writeFileTool intent)
   , edit_file = presentWith presentJson $ syncTool
-      "Apply exact text replacements to an earlier-read file reference. Each oldText must occur exactly once; stale versions refuse publication."
+      "Apply sequential literal text replacements. Reuse the complete file object returned by read_file unchanged. Each oldText must occur exactly once in the result of preceding edits; stale versions refuse publication."
       Files.editFileTool
   , preview_edit = presentWith presentJson $ syncTool
-      "Preview exact replacements without writing. Use the file reference returned by read_file."
+      "Preview sequential literal text replacements without writing. Reuse the complete file object returned by read_file unchanged; each oldText must occur exactly once in the result of preceding edits."
       Files.previewEditTool
   , shell = CommandTools.tools
   , haskell = haskellTool "Use the persistent Haskell notebook to recall and save memory, search the web, use forms, and compose reusable functions, Jev judgments, actors and workflows. Use the installed file tools for direct source reads and edits, including when a notebook cell will not compile. Inspect active source separately from drafts; explicitly validate and reload edits before relying on them. Bind evidence before displaying selections."

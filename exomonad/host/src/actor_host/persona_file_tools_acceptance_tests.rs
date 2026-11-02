@@ -123,12 +123,26 @@ async fn installed_file_tools_repair_a_draft_after_notebook_refusal_without_comp
             next_hosted_child_round(&mut requests, &mut pending, &child_identity.actor, &root, "file-repair-request")).await.unwrap();
         let stale_ref = published(&read.settled_output("replace-draft"), &path, SECOND);
         read.function("read-draft", "read_file", json!({"path":DRAFT,"expectedVersion":stale_ref["version"],"range":null}));
-        let preview = host.while_operation_succeeds(&repair,
+        let mut preview = host.while_operation_succeeds(&repair,
             next_hosted_child_round(&mut requests, &mut pending, &child_identity.actor, &root, "file-repair-request")).await.unwrap();
         let read = preview.settled_output("read-draft");
         assert_eq!(read["items"][0]["value"]["Right"]["content"], SECOND, "{read}");
-        assert_eq!(read["items"][0]["value"]["Right"]["file"], stale_ref);
-        let edit = json!({"file":stale_ref,"edits":[{"oldText":"False + 1","newText":"True"}]});
+        let read_ref = read["items"][0]["value"]["Right"]["file"].clone();
+        assert_eq!(read_ref, stale_ref);
+        assert_ne!(read_ref["path"], DRAFT, "relative read returns the resolved destination");
+        let relative_ref = json!({"path":DRAFT,"version":read_ref["version"]});
+        for (call_id, tool) in [("relative-preview-refused", "preview_edit"), ("relative-edit-refused", "edit_file")] {
+            preview.function(call_id, tool, json!({"file":relative_ref,"edits":[{"oldText":"False + 1","newText":"True"}]}));
+            preview = host.while_operation_succeeds(&repair,
+                next_hosted_child_round(&mut requests, &mut pending, &child_identity.actor, &root, "file-repair-request")).await.unwrap();
+            let refused = preview.settled_output(call_id);
+            let rejected = &refused["items"][0]["value"]["Left"];
+            assert_eq!(rejected["tag"], "PatchRejected", "{refused}");
+            assert_eq!(rejected["contents"]["tag"], "PathMismatch", "{refused}");
+            assert_eq!(rejected["contents"]["contents"], json!([relative_ref, read_ref]), "{refused}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), SECOND, "path mismatch publishes no edit");
+        }
+        let edit = json!({"file":read_ref,"edits":[{"oldText":"False + 1","newText":"True"}]});
         preview.function("preview-draft", "preview_edit", edit.clone());
         let edit_round = host.while_operation_succeeds(&repair,
             next_hosted_child_round(&mut requests, &mut pending, &child_identity.actor, &root, "file-repair-request")).await.unwrap();
