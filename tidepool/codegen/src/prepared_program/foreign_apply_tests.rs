@@ -1031,9 +1031,80 @@ mod measurements {
         (wall_ns, cpu_ns, result.collections)
     }
 
+    fn measure_cpu_cutoff(
+        code: &std::sync::Arc<CompiledProgram>,
+        machine_options: PreparedMachineOptions,
+        fixture: &str,
+        interval: u16,
+        iterations: u64,
+    ) {
+        use crate::execution_cpu::{CpuAccountingFailure, ExecutionCpuBudget};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let mut overshoots = Vec::new();
+        for repetition in 0..3 {
+            let (mut machine, id) =
+                PreparedMachine::new_shared(code.clone(), machine_options).unwrap();
+            let state = machine.machine.clone();
+            state.with_test_cpu_poll_interval(interval, || {
+                let _ = measured_cpu_call(&mut machine, id, iterations);
+                let budget = Arc::new(ExecutionCpuBudget::new(Duration::from_millis(10)).unwrap());
+                machine.set_invocation_cpu_budget(Some(budget.clone()));
+                let wall = Instant::now();
+                let cpu = measurement_thread_cpu_ns();
+                let result = machine.run_entry(id, ValueId(0), &[iterations], PreparedCallOptions {
+                    observation_budget: 10, collect_before_observation: false,
+                }, RealmId::ROOT);
+                let cpu_ns = measurement_thread_cpu_ns().checked_sub(cpu).unwrap();
+                let wall_ns = u64::try_from(wall.elapsed().as_nanos()).unwrap();
+                let Err(ExecutionError::Runtime(failure)) = result else {
+                    panic!("finite measured workload must exceed the short CPU allowance");
+                };
+                assert_eq!(failure.disposition, crate::machine_state::MachineDisposition::Reusable);
+                let crate::host_fns::RuntimeError::CpuAccounting(CpuAccountingFailure::Exceeded(first)) = failure.cause else {
+                    panic!("cutoff must be the typed CPU refusal");
+                };
+                let total = budget.snapshot();
+                let overshoot = total.consumed_ns.checked_sub(total.limit_ns).unwrap();
+                assert!(total.consumed_ns >= first.consumed_ns);
+                assert_eq!(machine.handle_count(), 0);
+                overshoots.push(overshoot);
+                // A short next entry has far fewer polls than every sweep
+                // cadence: mandatory entry/final sampling must still charge it.
+                let next_budget = Arc::new(ExecutionCpuBudget::new(Duration::from_secs(3600)).unwrap());
+                machine.set_invocation_cpu_budget(Some(next_budget.clone()));
+                let _ = measured_cpu_call(&mut machine, id, 1);
+                let next = next_budget.snapshot();
+                assert!(next.consumed_ns > 0);
+                assert_eq!(next_budget.failure(), None);
+                eprintln!("cpu-budget-cutoff fixture={fixture} interval={interval} repetition={repetition} iterations={iterations} limit_ns={} first_cutoff_ns={} charged_after_unwind_ns={} overshoot_ns={overshoot} wall_ns={wall_ns} thread_cpu_ns={cpu_ns} next_result=42 next_charged_ns={}",
+                    total.limit_ns, first.consumed_ns, total.consumed_ns, next.consumed_ns);
+            });
+        }
+        overshoots.sort_unstable();
+        eprintln!("cpu-budget-cutoff-summary fixture={fixture} interval={interval} repetitions=3 overshoot_median_ns={} overshoot_max_ns={}", overshoots[1], overshoots[2]);
+        // Observed cooperative overshoot is not a hard latency bound; an
+        // indivisible native operation or collector can finish between samples.
+    }
+
     #[test]
     #[ignore = "manual CPU-accounting overhead observation; run with --run-ignored only --no-capture"]
     fn execution_cpu_budget_paired_overhead() {
+        measure_cpu_budget_intervals(&[256], 9, true, false);
+    }
+
+    #[test]
+    #[ignore = "manual CPU-accounting cadence sweep; run with --run-ignored only --no-capture"]
+    fn execution_cpu_budget_interval_sweep() {
+        measure_cpu_budget_intervals(&[256, 4096, 32768], 5, false, true);
+    }
+
+    fn measure_cpu_budget_intervals(
+        intervals: &[u16],
+        pairs: usize,
+        diagnostics: bool,
+        cutoff: bool,
+    ) {
         use crate::execution_cpu::{test_cpu_clock_reads, with_test_cpu_clock, ExecutionCpuBudget};
         use std::sync::Arc;
         use std::time::Duration;
@@ -1065,77 +1136,94 @@ mod measurements {
                 .min(100_000_000) as u64;
             }
             drop(calibration);
-            let mut off_wall = Vec::new();
-            let mut on_wall = Vec::new();
-            let mut off_cpu = Vec::new();
-            let mut on_cpu = Vec::new();
-            let mut pair_cpu_percent = Vec::new();
-            let mut pair_wall_percent = Vec::new();
-            let mut synthetic_wall = Vec::new();
-            let mut synthetic_cpu = Vec::new();
-            let mut synthetic_minus_off_percent = Vec::new();
-            let mut real_minus_synthetic_percent = Vec::new();
-            for pair in 0..9 {
-                let mut times = [(0, 0); 2];
-                for active in if pair % 2 == 0 {
-                    [false, true]
-                } else {
-                    [true, false]
-                } {
-                    let (mut machine, id) =
-                        PreparedMachine::new_shared(code.clone(), machine_options).unwrap();
-                    if active {
-                        machine.set_invocation_cpu_budget(Some(Arc::new(
-                            ExecutionCpuBudget::new(Duration::from_secs(3600)).unwrap(),
-                        )));
+            for &interval in intervals {
+                let mut off_wall = Vec::new();
+                let mut on_wall = Vec::new();
+                let mut off_cpu = Vec::new();
+                let mut on_cpu = Vec::new();
+                let mut pair_cpu_percent = Vec::new();
+                let mut pair_wall_percent = Vec::new();
+                let mut synthetic_wall = Vec::new();
+                let mut synthetic_cpu = Vec::new();
+                let mut synthetic_minus_off_percent = Vec::new();
+                let mut real_minus_synthetic_percent = Vec::new();
+                for pair in 0..pairs {
+                    let mut times = [(0, 0); 2];
+                    for active in if pair % 2 == 0 {
+                        [false, true]
+                    } else {
+                        [true, false]
+                    } {
+                        let (mut machine, id) =
+                            PreparedMachine::new_shared(code.clone(), machine_options).unwrap();
+                        if active {
+                            machine.set_invocation_cpu_budget(Some(Arc::new(
+                                ExecutionCpuBudget::new(Duration::from_secs(3600)).unwrap(),
+                            )));
+                        }
+                        let state = machine.machine.clone();
+                        let (wall_ns, cpu_ns, collections) =
+                            state.with_test_cpu_poll_interval(interval, || {
+                                let _ = measured_cpu_call(&mut machine, id, iterations);
+                                measured_cpu_call(&mut machine, id, iterations)
+                            });
+                        if allocate {
+                            assert!(collections > 0, "allocating fixture must execute actual GC");
+                        }
+                        times[usize::from(active)] = (wall_ns, cpu_ns);
+                        eprintln!("cpu-budget-sample fixture={fixture} interval={interval} pair={pair} active={active} iterations={iterations} result=42 wall_ns={wall_ns} thread_cpu_ns={cpu_ns} collections={collections}");
                     }
-                    let _ = measured_cpu_call(&mut machine, id, iterations);
-                    let (wall_ns, cpu_ns, collections) =
-                        measured_cpu_call(&mut machine, id, iterations);
-                    if allocate {
-                        assert!(collections > 0, "allocating fixture must execute actual GC");
-                    }
-                    times[usize::from(active)] = (wall_ns, cpu_ns);
-                    eprintln!("cpu-budget-sample fixture={fixture} pair={pair} active={active} iterations={iterations} result=42 wall_ns={wall_ns} thread_cpu_ns={cpu_ns} collections={collections}");
-                }
-                let [(wall_off, cpu_off), (wall_on, cpu_on)] = times;
-                off_wall.push(wall_off as f64);
-                on_wall.push(wall_on as f64);
-                off_cpu.push(cpu_off as f64);
-                on_cpu.push(cpu_on as f64);
-                pair_cpu_percent.push(100.0 * (cpu_on as f64 / cpu_off as f64 - 1.0));
-                pair_wall_percent.push(100.0 * (wall_on as f64 / wall_off as f64 - 1.0));
+                    let [(wall_off, cpu_off), (wall_on, cpu_on)] = times;
+                    off_wall.push(wall_off as f64);
+                    on_wall.push(wall_on as f64);
+                    off_cpu.push(cpu_off as f64);
+                    on_cpu.push(cpu_on as f64);
+                    pair_cpu_percent.push(100.0 * (cpu_on as f64 / cpu_off as f64 - 1.0));
+                    pair_wall_percent.push(100.0 * (wall_on as f64 / wall_off as f64 - 1.0));
 
-                // Keep the real off/on pair adjacent and unchanged. This third
-                // arm diagnoses its cost; it is never an acceptance baseline.
-                let (mut machine, id) =
-                    PreparedMachine::new_shared(code.clone(), machine_options).unwrap();
-                let diagnostic_budget =
-                    Arc::new(ExecutionCpuBudget::new(Duration::from_secs(3600)).unwrap());
-                machine.set_invocation_cpu_budget(Some(diagnostic_budget.clone()));
-                let ((wall_ns, cpu_ns, collections), clock_reads) =
-                    with_test_cpu_clock(&[Ok(0)], || {
-                        let _ = measured_cpu_call(&mut machine, id, iterations);
-                        let before = test_cpu_clock_reads();
-                        let observed = measured_cpu_call(&mut machine, id, iterations);
-                        (observed, test_cpu_clock_reads() - before)
-                    });
-                assert!(clock_reads > 0);
-                assert_eq!(diagnostic_budget.snapshot().consumed_ns, 0);
-                if allocate {
-                    assert!(collections > 0, "diagnostic fixture must execute actual GC");
+                    if diagnostics {
+                        // Keep the real off/on pair adjacent and unchanged. This third
+                        // arm diagnoses its cost; it is never an acceptance baseline.
+                        let (mut machine, id) =
+                            PreparedMachine::new_shared(code.clone(), machine_options).unwrap();
+                        let diagnostic_budget =
+                            Arc::new(ExecutionCpuBudget::new(Duration::from_secs(3600)).unwrap());
+                        machine.set_invocation_cpu_budget(Some(diagnostic_budget.clone()));
+                        let ((wall_ns, cpu_ns, collections), clock_reads) = machine
+                            .machine
+                            .clone()
+                            .with_test_cpu_poll_interval(interval, || {
+                                with_test_cpu_clock(&[Ok(0)], || {
+                                    let _ = measured_cpu_call(&mut machine, id, iterations);
+                                    let before = test_cpu_clock_reads();
+                                    let observed = measured_cpu_call(&mut machine, id, iterations);
+                                    (observed, test_cpu_clock_reads() - before)
+                                })
+                            });
+                        assert!(clock_reads > 0);
+                        assert_eq!(diagnostic_budget.snapshot().consumed_ns, 0);
+                        if allocate {
+                            assert!(collections > 0, "diagnostic fixture must execute actual GC");
+                        }
+                        synthetic_wall.push(wall_ns as f64);
+                        synthetic_cpu.push(cpu_ns as f64);
+                        synthetic_minus_off_percent
+                            .push(100.0 * (cpu_ns as f64 / cpu_off as f64 - 1.0));
+                        real_minus_synthetic_percent
+                            .push(100.0 * (cpu_on as f64 - cpu_ns as f64) / cpu_off as f64);
+                        eprintln!("cpu-budget-diagnostic fixture={fixture} interval={interval} pair={pair} clock=constant_zero iterations={iterations} result=42 wall_ns={wall_ns} thread_cpu_ns={cpu_ns} collections={collections} accounting_clock_reads={clock_reads}");
+                    }
                 }
-                synthetic_wall.push(wall_ns as f64);
-                synthetic_cpu.push(cpu_ns as f64);
-                synthetic_minus_off_percent.push(100.0 * (cpu_ns as f64 / cpu_off as f64 - 1.0));
-                real_minus_synthetic_percent
-                    .push(100.0 * (cpu_on as f64 - cpu_ns as f64) / cpu_off as f64);
-                eprintln!("cpu-budget-diagnostic fixture={fixture} pair={pair} clock=constant_zero iterations={iterations} result=42 wall_ns={wall_ns} thread_cpu_ns={cpu_ns} collections={collections} accounting_clock_reads={clock_reads}");
-            }
-            eprintln!("cpu-budget-summary fixture={fixture} pairs=9 iterations={iterations} off_wall_median_ns={} on_wall_median_ns={} off_cpu_median_ns={} on_cpu_median_ns={} paired_cpu_median_percent={} paired_wall_median_percent={}",
+                eprintln!("cpu-budget-summary fixture={fixture} interval={interval} pairs={pairs} iterations={iterations} off_wall_median_ns={} on_wall_median_ns={} off_cpu_median_ns={} on_cpu_median_ns={} paired_cpu_median_percent={} paired_wall_median_percent={}",
                 median(off_wall), median(on_wall), median(off_cpu), median(on_cpu), median(pair_cpu_percent), median(pair_wall_percent));
-            eprintln!("cpu-budget-diagnostic-summary fixture={fixture} pairs=9 iterations={iterations} synthetic_wall_median_ns={} synthetic_cpu_median_ns={} synthetic_minus_off_cpu_median_percent={} real_minus_synthetic_cpu_median_percent={}",
+                if diagnostics {
+                    eprintln!("cpu-budget-diagnostic-summary fixture={fixture} interval={interval} pairs={pairs} iterations={iterations} synthetic_wall_median_ns={} synthetic_cpu_median_ns={} synthetic_minus_off_cpu_median_percent={} real_minus_synthetic_cpu_median_percent={}",
                 median(synthetic_wall), median(synthetic_cpu), median(synthetic_minus_off_percent), median(real_minus_synthetic_percent));
+                }
+                if cutoff {
+                    measure_cpu_cutoff(&code, machine_options, fixture, interval, iterations);
+                }
+            }
         }
         // This isolates enabled accounting from disabled accounting in CURRENT
         // code, not overhead against prechange code without the poll/depth branch.

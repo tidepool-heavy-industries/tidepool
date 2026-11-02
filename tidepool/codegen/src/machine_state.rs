@@ -380,6 +380,8 @@ pub struct MachineState {
     cpu_segment_depth: Cell<usize>,
     cpu_polls_remaining: Cell<u16>,
     #[cfg(test)]
+    cpu_test_poll_interval: Cell<u16>,
+    #[cfg(test)]
     prepared_test_failure: RefCell<Option<PreparedTestFailure>>,
     stack_map_registry: RefCell<Vec<*const StackMapRegistry>>,
     /// Weak association only: a thread-bound native scope owns the mapping.
@@ -563,6 +565,8 @@ impl MachineState {
             cpu_segment: RefCell::new(None),
             cpu_segment_depth: Cell::new(0),
             cpu_polls_remaining: Cell::new(256),
+            #[cfg(test)]
+            cpu_test_poll_interval: Cell::new(256),
             #[cfg(test)]
             prepared_test_failure: RefCell::new(None),
             stack_map_registry: RefCell::new(Vec::new()),
@@ -772,6 +776,53 @@ impl MachineState {
         *self.invocation_cpu_budget.borrow_mut() = budget;
     }
 
+    #[inline]
+    fn cpu_poll_interval(&self) -> u16 {
+        #[cfg(test)]
+        {
+            self.cpu_test_poll_interval.get()
+        }
+        #[cfg(not(test))]
+        {
+            256
+        }
+    }
+
+    /// Test-local cadence experiment. Production has neither this field nor an
+    /// override; scope entry/final sampling and ordinary cancellation are unchanged.
+    #[cfg(test)]
+    pub(crate) fn with_test_cpu_poll_interval<T>(
+        &self,
+        interval: u16,
+        operation: impl FnOnce() -> T,
+    ) -> T {
+        assert!(interval > 0);
+        assert_eq!(self.cpu_segment_depth.get(), 0);
+        struct Restore<'a> {
+            machine: &'a MachineState,
+            interval: u16,
+            remaining: u16,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.machine.cpu_test_poll_interval.set(self.interval);
+                self.machine.cpu_polls_remaining.set(self.remaining);
+            }
+        }
+        let _restore = Restore {
+            machine: self,
+            interval: self.cpu_test_poll_interval.replace(interval),
+            remaining: self.cpu_polls_remaining.replace(interval),
+        };
+        let result = operation();
+        assert_eq!(
+            self.cpu_segment_depth.get(),
+            0,
+            "CPU scope escaped cadence experiment"
+        );
+        result
+    }
+
     pub(crate) fn enter_cpu_segment(&self) -> Result<MachineCpuScope<'_>, RuntimeError> {
         if self.cpu_segment_depth.get() != 0 {
             self.sample_cpu_segment()?;
@@ -794,7 +845,7 @@ impl MachineState {
         })?;
         *self.cpu_segment.borrow_mut() = Some(segment);
         self.cpu_segment_depth.set(1);
-        self.cpu_polls_remaining.set(256);
+        self.cpu_polls_remaining.set(self.cpu_poll_interval());
         Ok(MachineCpuScope {
             machine: self,
             active: true,
@@ -879,7 +930,7 @@ impl MachineState {
         if self.cpu_segment_depth.get() != 0 {
             let remaining = self.cpu_polls_remaining.get() - 1;
             if remaining == 0 {
-                self.cpu_polls_remaining.set(256);
+                self.cpu_polls_remaining.set(self.cpu_poll_interval());
                 let _ = self.sample_cpu_segment();
             } else {
                 self.cpu_polls_remaining.set(remaining);
