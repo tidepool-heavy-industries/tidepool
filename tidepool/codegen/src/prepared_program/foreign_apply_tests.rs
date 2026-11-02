@@ -1034,7 +1034,7 @@ mod measurements {
     #[test]
     #[ignore = "manual CPU-accounting overhead observation; run with --run-ignored only --no-capture"]
     fn execution_cpu_budget_paired_overhead() {
-        use crate::execution_cpu::ExecutionCpuBudget;
+        use crate::execution_cpu::{test_cpu_clock_reads, with_test_cpu_clock, ExecutionCpuBudget};
         use std::sync::Arc;
         use std::time::Duration;
         fn median(mut values: Vec<f64>) -> f64 {
@@ -1071,6 +1071,10 @@ mod measurements {
             let mut on_cpu = Vec::new();
             let mut pair_cpu_percent = Vec::new();
             let mut pair_wall_percent = Vec::new();
+            let mut synthetic_wall = Vec::new();
+            let mut synthetic_cpu = Vec::new();
+            let mut synthetic_minus_off_percent = Vec::new();
+            let mut real_minus_synthetic_percent = Vec::new();
             for pair in 0..9 {
                 let mut times = [(0, 0); 2];
                 for active in if pair % 2 == 0 {
@@ -1101,12 +1105,44 @@ mod measurements {
                 on_cpu.push(cpu_on as f64);
                 pair_cpu_percent.push(100.0 * (cpu_on as f64 / cpu_off as f64 - 1.0));
                 pair_wall_percent.push(100.0 * (wall_on as f64 / wall_off as f64 - 1.0));
+
+                // Keep the real off/on pair adjacent and unchanged. This third
+                // arm diagnoses its cost; it is never an acceptance baseline.
+                let (mut machine, id) =
+                    PreparedMachine::new_shared(code.clone(), machine_options).unwrap();
+                let diagnostic_budget =
+                    Arc::new(ExecutionCpuBudget::new(Duration::from_secs(3600)).unwrap());
+                machine.set_invocation_cpu_budget(Some(diagnostic_budget.clone()));
+                let ((wall_ns, cpu_ns, collections), clock_reads) =
+                    with_test_cpu_clock(&[Ok(0)], || {
+                        let _ = measured_cpu_call(&mut machine, id, iterations);
+                        let before = test_cpu_clock_reads();
+                        let observed = measured_cpu_call(&mut machine, id, iterations);
+                        (observed, test_cpu_clock_reads() - before)
+                    });
+                assert!(clock_reads > 0);
+                assert_eq!(diagnostic_budget.snapshot().consumed_ns, 0);
+                if allocate {
+                    assert!(collections > 0, "diagnostic fixture must execute actual GC");
+                }
+                synthetic_wall.push(wall_ns as f64);
+                synthetic_cpu.push(cpu_ns as f64);
+                synthetic_minus_off_percent.push(100.0 * (cpu_ns as f64 / cpu_off as f64 - 1.0));
+                real_minus_synthetic_percent
+                    .push(100.0 * (cpu_on as f64 - cpu_ns as f64) / cpu_off as f64);
+                eprintln!("cpu-budget-diagnostic fixture={fixture} pair={pair} clock=constant_zero iterations={iterations} result=42 wall_ns={wall_ns} thread_cpu_ns={cpu_ns} collections={collections} accounting_clock_reads={clock_reads}");
             }
             eprintln!("cpu-budget-summary fixture={fixture} pairs=9 iterations={iterations} off_wall_median_ns={} on_wall_median_ns={} off_cpu_median_ns={} on_cpu_median_ns={} paired_cpu_median_percent={} paired_wall_median_percent={}",
                 median(off_wall), median(on_wall), median(off_cpu), median(on_cpu), median(pair_cpu_percent), median(pair_wall_percent));
+            eprintln!("cpu-budget-diagnostic-summary fixture={fixture} pairs=9 iterations={iterations} synthetic_wall_median_ns={} synthetic_cpu_median_ns={} synthetic_minus_off_cpu_median_percent={} real_minus_synthetic_cpu_median_percent={}",
+                median(synthetic_wall), median(synthetic_cpu), median(synthetic_minus_off_percent), median(real_minus_synthetic_percent));
         }
         // This isolates enabled accounting from disabled accounting in CURRENT
         // code, not overhead against prechange code without the poll/depth branch.
+        // The synthetic arm retains countdown/sample/atomic-check work but adds
+        // its test-clock branch and charges zero deltas. Its meter is independent
+        // libc thread CPU time; real-minus-synthetic is only a clock-path estimate,
+        // not exact syscall attribution or evidence of a production optimization.
         // Neither an ordinary-test threshold nor an end-to-end performance claim.
     }
 
