@@ -655,11 +655,7 @@ impl CompilerWorldCellOperand {
             artifact.owner().gen.0.into(),
             world_blob(row_fact_cid.to_bytes()),
         ]);
-        let semantic_sha256 = world_digest(&world_bytes(&world_array(vec![
-            world_text("TPCWCELLOPERANDIDENTITY1"),
-            exposure_tag.clone(),
-            reference.clone(),
-        ]))?);
+        let semantic_sha256 = world_operand_identity(&exposure_tag, &reference)?;
         let descriptor = crate::declaration_context::original_inputs::OriginalInputDescriptor::new(
             vec![
                 world_text("TPCWCELLOPERAND2"),
@@ -722,6 +718,19 @@ impl CompilerWorldCellOperand {
             semantic_sha256: self.semantic_sha256,
         })
     }
+}
+
+// Identity commits the already-issued exact reference, never physical arena
+// offsets or descriptor paths. The worker independently checks the same fields.
+fn world_operand_identity(
+    exposure: &ciborium::value::Value,
+    reference: &ciborium::value::Value,
+) -> Result<[u8; 32], CompileError> {
+    Ok(world_digest(&world_bytes(&world_array(vec![
+        world_text("TPCWCELLOPERANDIDENTITY1"),
+        exposure.clone(),
+        reference.clone(),
+    ]))?))
 }
 
 /// The current occurrence table, coupled to genuine checked rows by its
@@ -10154,6 +10163,58 @@ mod answer_tests {
             next.restoration.prepare_cold().unwrap().logical_id,
             next.restoration.logical_id
         );
+    }
+
+    #[test]
+    fn operand_semantic_identity_matches_independent_canonical_vector() {
+        use ciborium::value::Value;
+        let mut cid = vec![0x01, 0x71, 0x12, 0x20];
+        cid.extend([4; 32]);
+        let reference = world_array(vec![
+            world_array(vec![
+                world_text("main"),
+                world_text("Tidepool.Session.Val.G7"),
+                world_text("value"),
+                world_text("supplied"),
+                Value::Null,
+            ]),
+            77u64.into(),
+            19u64.into(),
+            7u64.into(),
+            world_blob(cid),
+        ]);
+        let expected = [
+            "254fffd3a70a49dd95f1eac0c0d3c6263c44bc2c943319978d62909d101884b9",
+            "338e94ccf269d39d4637a80abc442047825f2a7ac3016abcf92a3f1fad8fe501",
+        ];
+        for (exposure, expected) in expected.iter().enumerate() {
+            let exposure = Value::Integer((exposure as u64).into());
+            assert_eq!(
+                world_hex(&world_operand_identity(&exposure, &reference).unwrap()),
+                *expected
+            );
+            let mut variants = Vec::new();
+            for index in 0..5 {
+                let mut changed = reference.as_array().unwrap().clone();
+                if index == 0 {
+                    let Value::Array(symbol) = &mut changed[index] else {
+                        unreachable!()
+                    };
+                    symbol[3] = world_text("different");
+                } else if index == 4 {
+                    changed[index] = world_blob([9; 36]);
+                } else {
+                    changed[index] = 999u64.into();
+                }
+                variants.push(world_array(changed));
+            }
+            for changed in variants {
+                assert_ne!(
+                    world_hex(&world_operand_identity(&exposure, &changed).unwrap()),
+                    *expected
+                );
+            }
+        }
     }
 
     #[test]
