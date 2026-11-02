@@ -4493,7 +4493,10 @@ where
         .await
     }
 
-    async fn prepare_actor_generation_in(
+    // Allocate preparation before callers compose its polling state. The native
+    // poll stack must not contain a copy of this future at every async wrapper.
+    #[inline(never)]
+    fn prepare_actor_generation_in(
         &self,
         context: crate::ActorSessionContext,
         descriptor: crate::ActorDescriptor,
@@ -4501,83 +4504,87 @@ where
         installation: InstalledToolLease,
         prompts: tidepool_runtime::session::ComposedPromptSnapshot,
         unpublished: Option<tidepool_runtime::session::UnpublishedNotebookScope>,
-    ) -> Result<PreparedActorGeneration, ResidentActorWorkbenchError> {
-        if context.actor != installation.actor()
-            || expected_snapshot.installation().actor() != context.actor
-        {
-            return Err(ResidentActorWorkbenchError::ActorProtocol(
-                "generation preparation actor does not own installation".into(),
-            ));
-        }
-        let mut observed = installation
-            .observe_generation()
-            .map_err(ResidentActorWorkbenchError::ActorProtocol)?;
-        let configuration_digest = observed.configuration_digest;
-        let expected = expected_snapshot.generation().cloned();
-        let checkout_context = context.clone();
-        // Erasing the generic registry retains its actual allocation identity.
-        let machine_owner = {
-            let owner: Arc<dyn std::any::Any + Send + Sync> = self.access.machines.clone();
-            Arc::downgrade(&owner)
-        };
-        let source = expected
-            .as_ref()
-            .and_then(|_| observed.lease.tools.as_ref())
-            .and_then(|tools| tools._source_original.clone());
-        let preparing = self
-            .access
-            .with_continuation_machine(context, move |session, context, _, _| {
-                let _source_claim = context.source_dependency().claim()?;
-                let mut next_context = context.clone();
-                let prerequisite = expected.as_ref().map_or_else(
-                    || match context.source_dependency() {
-                        generation_admission::SourceDependency::World(world) => {
-                            world.prerequisite().clone()
-                        }
-                        generation_admission::SourceDependency::Generation(parent) => {
-                            Some(parent.clone())
-                        }
-                        generation_admission::SourceDependency::Unqualified => None,
-                    },
-                    |generation| generation.dependency().prerequisite().clone(),
-                );
-                let scope = if let Some(owner) = &unpublished {
-                    owner.lease().clone()
-                } else if expected.is_some() {
-                    let retained = session
-                        .mint_notebook_scope_with_lease(
-                            prerequisite
-                                .as_ref()
-                                .map(|dependency| dependency.runtime_lease().clone()),
-                        )
-                        .map_err(ResidentError::Session)?;
-                    next_context.placement.lexical_scope = retained.scope();
-                    // A replacement notebook inherits no notebook facades, bindings or imports.
-                    next_context.source_imports = crate::ActorSourceImports::default();
-                    retained
-                } else {
-                    adopt_initial_actor_facades(session, context)?;
-                    session
-                        .adopt_initial_notebook_scope_with_source(
-                            context.placement.lexical_scope,
-                            prerequisite
-                                .as_ref()
-                                .map(|dependency| dependency.runtime_lease().clone()),
-                        )
-                        .map_err(ResidentError::Session)?
-                };
-                session.validate_lexical_scope_lease(scope.scope(), &scope)?;
-                let mut installation;
-                #[cfg(test)]
-                let installation_work;
-                let commit = match descriptor.persistence_policy() {
-                    crate::ActorPersistencePolicy::Ephemeral => {
-                        #[cfg(test)]
-                        {
-                            installation_work = observed.work;
-                        }
-                        installation = observed.lease;
-                        PreparingGenerationCommit::Ephemeral {
+    ) -> futures_util::future::BoxFuture<
+        '_,
+        Result<PreparedActorGeneration, ResidentActorWorkbenchError>,
+    > {
+        Box::pin(async move {
+            if context.actor != installation.actor()
+                || expected_snapshot.installation().actor() != context.actor
+            {
+                return Err(ResidentActorWorkbenchError::ActorProtocol(
+                    "generation preparation actor does not own installation".into(),
+                ));
+            }
+            let mut observed = installation
+                .observe_generation()
+                .map_err(ResidentActorWorkbenchError::ActorProtocol)?;
+            let configuration_digest = observed.configuration_digest;
+            let expected = expected_snapshot.generation().cloned();
+            let checkout_context = context.clone();
+            // Erasing the generic registry retains its actual allocation identity.
+            let machine_owner = {
+                let owner: Arc<dyn std::any::Any + Send + Sync> = self.access.machines.clone();
+                Arc::downgrade(&owner)
+            };
+            let source = expected
+                .as_ref()
+                .and_then(|_| observed.lease.tools.as_ref())
+                .and_then(|tools| tools._source_original.clone());
+            let preparing = self
+                .access
+                .with_continuation_machine(context, move |session, context, _, _| {
+                    let _source_claim = context.source_dependency().claim()?;
+                    let mut next_context = context.clone();
+                    let prerequisite = expected.as_ref().map_or_else(
+                        || match context.source_dependency() {
+                            generation_admission::SourceDependency::World(world) => {
+                                world.prerequisite().clone()
+                            }
+                            generation_admission::SourceDependency::Generation(parent) => {
+                                Some(parent.clone())
+                            }
+                            generation_admission::SourceDependency::Unqualified => None,
+                        },
+                        |generation| generation.dependency().prerequisite().clone(),
+                    );
+                    let scope = if let Some(owner) = &unpublished {
+                        owner.lease().clone()
+                    } else if expected.is_some() {
+                        let retained = session
+                            .mint_notebook_scope_with_lease(
+                                prerequisite
+                                    .as_ref()
+                                    .map(|dependency| dependency.runtime_lease().clone()),
+                            )
+                            .map_err(ResidentError::Session)?;
+                        next_context.placement.lexical_scope = retained.scope();
+                        // A replacement notebook inherits no notebook facades, bindings or imports.
+                        next_context.source_imports = crate::ActorSourceImports::default();
+                        retained
+                    } else {
+                        adopt_initial_actor_facades(session, context)?;
+                        session
+                            .adopt_initial_notebook_scope_with_source(
+                                context.placement.lexical_scope,
+                                prerequisite
+                                    .as_ref()
+                                    .map(|dependency| dependency.runtime_lease().clone()),
+                            )
+                            .map_err(ResidentError::Session)?
+                    };
+                    session.validate_lexical_scope_lease(scope.scope(), &scope)?;
+                    let mut installation;
+                    #[cfg(test)]
+                    let installation_work;
+                    let commit = match descriptor.persistence_policy() {
+                        crate::ActorPersistencePolicy::Ephemeral => {
+                            #[cfg(test)]
+                            {
+                                installation_work = observed.work;
+                            }
+                            installation = observed.lease;
+                            PreparingGenerationCommit::Ephemeral {
                             source,
                             id: expected
                                 .as_ref()
@@ -4589,132 +4596,140 @@ where
                                     ResidentActorWorkbenchError::ActorProtocol(error.to_string())
                                 })?,
                         }
-                    }
-                    crate::ActorPersistencePolicy::Durable => {
-                        let owner = descriptor
-                            .actor_path()
-                            .and_then(|path| {
-                                tidepool_runtime::session::RecoveryPublicOwner::new(
-                                    path,
-                                    context.actor.incarnation.0,
-                                )
-                            })
-                            .ok_or_else(|| {
-                                ResidentActorWorkbenchError::ActorProtocol(
-                                    "durable generation has no canonical actor owner".into(),
-                                )
-                            })?;
-                        let restored = if expected.is_none() {
-                            session
-                                .active_notebook_generation(&owner)
-                                .map_err(ResidentError::Session)?
-                        } else {
-                            None
-                        };
-                        if let Some(selected) = restored {
-                            observed
-                                .verify_restored(&selected.references, &prompts)
-                                .map_err(ResidentActorWorkbenchError::ActorProtocol)?;
-                            let readiness = session
-                                .durable_public_readiness(&selected.owner, scope.scope())
-                                .map_err(ResidentError::Session)?;
-                            #[cfg(test)]
-                            {
-                                installation_work = observed.work;
-                            }
-                            installation = observed.lease;
-                            PreparingGenerationCommit::Restored {
-                                selected,
-                                readiness,
-                            }
-                        } else {
-                            let encoded = observed
-                                .into_durable_references(prompts.clone())
-                                .map_err(ResidentActorWorkbenchError::ActorProtocol)?;
-                            #[cfg(test)]
-                            {
-                                installation_work = encoded.work;
-                            }
-                            installation = encoded.lease;
-                            let references = encoded.references;
-                            let prepared = session
-                                .prepare_notebook_generation(
-                                    scope.scope(),
-                                    &owner,
-                                    expected
-                                        .as_ref()
-                                        .and_then(|generation| generation.durable.clone()),
-                                    references,
-                                    source,
-                                )
-                                .map_err(ResidentError::Session)?;
-                            let selected = prepared.selection();
-                            PreparingGenerationCommit::Durable { prepared, selected }
                         }
-                    }
-                };
-                let native_owner = match &commit {
-                    PreparingGenerationCommit::Ephemeral { .. } => None,
-                    PreparingGenerationCommit::Restored { selected, .. } => Some(&selected.owner),
-                    PreparingGenerationCommit::Durable { prepared, .. } => Some(prepared.owner()),
-                };
-                let generation = match &commit {
-                    PreparingGenerationCommit::Ephemeral { id, .. } => *id,
-                    PreparingGenerationCommit::Restored { selected, .. }
-                    | PreparingGenerationCommit::Durable { selected, .. } => selected.generation(),
-                };
-                let dependency = if unpublished.is_some() {
-                    match context.source_dependency() {
-                        generation_admission::SourceDependency::Generation(dependency)
-                            if dependency.generation() == generation
-                                && Arc::ptr_eq(dependency.runtime_lease(), &scope) =>
-                        {
-                            generation_admission::SourceDependency::Generation(dependency.clone())
+                        crate::ActorPersistencePolicy::Durable => {
+                            let owner = descriptor
+                                .actor_path()
+                                .and_then(|path| {
+                                    tidepool_runtime::session::RecoveryPublicOwner::new(
+                                        path,
+                                        context.actor.incarnation.0,
+                                    )
+                                })
+                                .ok_or_else(|| {
+                                    ResidentActorWorkbenchError::ActorProtocol(
+                                        "durable generation has no canonical actor owner".into(),
+                                    )
+                                })?;
+                            let restored = if expected.is_none() {
+                                session
+                                    .active_notebook_generation(&owner)
+                                    .map_err(ResidentError::Session)?
+                            } else {
+                                None
+                            };
+                            if let Some(selected) = restored {
+                                observed
+                                    .verify_restored(&selected.references, &prompts)
+                                    .map_err(ResidentActorWorkbenchError::ActorProtocol)?;
+                                let readiness = session
+                                    .durable_public_readiness(&selected.owner, scope.scope())
+                                    .map_err(ResidentError::Session)?;
+                                #[cfg(test)]
+                                {
+                                    installation_work = observed.work;
+                                }
+                                installation = observed.lease;
+                                PreparingGenerationCommit::Restored {
+                                    selected,
+                                    readiness,
+                                }
+                            } else {
+                                let encoded = observed
+                                    .into_durable_references(prompts.clone())
+                                    .map_err(ResidentActorWorkbenchError::ActorProtocol)?;
+                                #[cfg(test)]
+                                {
+                                    installation_work = encoded.work;
+                                }
+                                installation = encoded.lease;
+                                let references = encoded.references;
+                                let prepared = session
+                                    .prepare_notebook_generation(
+                                        scope.scope(),
+                                        &owner,
+                                        expected
+                                            .as_ref()
+                                            .and_then(|generation| generation.durable.clone()),
+                                        references,
+                                        source,
+                                    )
+                                    .map_err(ResidentError::Session)?;
+                                let selected = prepared.selection();
+                                PreparingGenerationCommit::Durable { prepared, selected }
+                            }
                         }
-                        _ => {
-                            return Err(
+                    };
+                    let native_owner = match &commit {
+                        PreparingGenerationCommit::Ephemeral { .. } => None,
+                        PreparingGenerationCommit::Restored { selected, .. } => {
+                            Some(&selected.owner)
+                        }
+                        PreparingGenerationCommit::Durable { prepared, .. } => {
+                            Some(prepared.owner())
+                        }
+                    };
+                    let generation = match &commit {
+                        PreparingGenerationCommit::Ephemeral { id, .. } => *id,
+                        PreparingGenerationCommit::Restored { selected, .. }
+                        | PreparingGenerationCommit::Durable { selected, .. } => {
+                            selected.generation()
+                        }
+                    };
+                    let dependency = if unpublished.is_some() {
+                        match context.source_dependency() {
+                            generation_admission::SourceDependency::Generation(dependency)
+                                if dependency.generation() == generation
+                                    && Arc::ptr_eq(dependency.runtime_lease(), &scope) =>
+                            {
+                                generation_admission::SourceDependency::Generation(
+                                    dependency.clone(),
+                                )
+                            }
+                            _ => return Err(
                                 generation_admission::GenerationAdmissionError::StaleSourceLease
                                     .into(),
-                            )
+                            ),
                         }
-                    }
-                } else {
-                    generation_admission::SourceDependency::Generation(
-                        generation_admission::GenerationDependency::new(
-                            context.actor,
-                            generation,
-                            installation.source().clone(),
+                    } else {
+                        generation_admission::SourceDependency::Generation(
+                            generation_admission::GenerationDependency::new(
+                                context.actor,
+                                generation,
+                                installation.source().clone(),
+                                &scope,
+                                prerequisite,
+                            ),
+                        )
+                    };
+                    installation.dependency = dependency.clone();
+                    next_context.source_dependency = dependency;
+                    let public_owner =
+                        crate::resident_actor::WorkbenchPublicOwner::prepare_generation(
+                            &next_context,
+                            &descriptor,
                             &scope,
-                            prerequisite,
-                        ),
-                    )
-                };
-                installation.dependency = dependency.clone();
-                next_context.source_dependency = dependency;
-                let public_owner = crate::resident_actor::WorkbenchPublicOwner::prepare_generation(
-                    &next_context,
-                    &descriptor,
-                    &scope,
-                    native_owner,
-                )?;
-                Ok(PreparingActorGeneration {
-                    unpublished,
-                    machine_owner,
-                    checkout_context,
-                    expected: expected_snapshot,
-                    prompts,
-                    configuration_digest,
-                    #[cfg(test)]
-                    installation_work,
-                    installation,
-                    context: next_context,
-                    scope,
-                    commit,
-                    public_owner,
+                            native_owner,
+                        )?;
+                    Ok(PreparingActorGeneration {
+                        unpublished,
+                        machine_owner,
+                        checkout_context,
+                        expected: expected_snapshot,
+                        prompts,
+                        configuration_digest,
+                        #[cfg(test)]
+                        installation_work,
+                        installation,
+                        context: next_context,
+                        scope,
+                        commit,
+                        public_owner,
+                    })
                 })
-            })
-            .await?;
-        self.complete_actor_generation_world(preparing).await
+                .await?;
+            self.complete_actor_generation_world(preparing).await
+        })
     }
 
     async fn complete_actor_generation_world(
@@ -26811,11 +26826,17 @@ let private = Arc::new(private);
         ).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn compiled_quoted_tools_preserve_ephemeral_replacement_and_refuse_fresh_imports() {
-        with_test_compiler_owner(|preparation_client|
-            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(preparation_client.clone(), Some(crate::ActorPersistencePolicy::Ephemeral), None),
-        ).await
+        // Poll actual generation preparation on a default-sized worker stack,
+        // rather than on the test harness thread that drives block_on.
+        tokio::spawn(async {
+            with_test_compiler_owner(|preparation_client|
+                compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(preparation_client.clone(), Some(crate::ActorPersistencePolicy::Ephemeral), None),
+            ).await
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -26965,6 +26986,33 @@ let private = Arc::new(private);
                     )
                 },
             ),
+        );
+        observed.insert(
+            "prepare_actor_generation_in",
+            output_size(
+                |(workbench, context, descriptor, expected, installation, prompts): (
+                    &'static Workbench,
+                    crate::ActorSessionContext,
+                    crate::ActorDescriptor,
+                    ActorRequestSnapshot,
+                    InstalledToolLease,
+                    Prompts,
+                )| {
+                    workbench.prepare_actor_generation_in(
+                        context,
+                        descriptor,
+                        expected,
+                        installation,
+                        prompts,
+                        None,
+                    )
+                },
+            ),
+        );
+        assert_eq!(
+            observed["prepare_actor_generation_in"],
+            2 * std::mem::size_of::<usize>(),
+            "generation callers must retain only the owned future handle"
         );
         observed.insert(
             "complete_actor_generation_world",
