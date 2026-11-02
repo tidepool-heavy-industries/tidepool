@@ -2573,6 +2573,25 @@
       "contract": {
         "binary": "//tidepool/codegen:tidepool_codegen_unit_tests_binary",
         "families": {
+          "cpu_measurements": {
+            "compiler": "none",
+            "disposition": "manual_measurement",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "exact": [
+                "prepared_program::foreign_apply_tests::measurements::execution_cpu_budget_paired_overhead",
+                "prepared_program::foreign_apply_tests::measurements::execution_cpu_budget_interval_sweep"
+              ],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": []
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
           "measurements": {
             "compiler": "none",
             "disposition": "manual_measurement",
@@ -2580,7 +2599,10 @@
             "isolation": "process",
             "members": {
               "exact": [],
-              "exclude_exact": [],
+              "exclude_exact": [
+                "prepared_program::foreign_apply_tests::measurements::execution_cpu_budget_paired_overhead",
+                "prepared_program::foreign_apply_tests::measurements::execution_cpu_budget_interval_sweep"
+              ],
               "exclude_modules": [],
               "modules": [
                 "prepared_program::foreign_apply_tests::measurements"
@@ -2588,7 +2610,6 @@
             },
             "resource_env": [
               "TIDEPOOL_FREER_RESUME_FIXTURE_DIR",
-              "TIDEPOOL_FREER_RETENTION_FIXTURE_DIR",
               "TIDEPOOL_TEST_SYSTEMCTL",
               "TIDEPOOL_TEST_SYSTEMD_RUN"
             ]
@@ -2632,6 +2653,10 @@
         "schema": 1
       },
       "targets": {
+        "cpu_measurements": {
+          "disposition": "manual_measurement",
+          "target": "//tidepool/codegen:tidepool_codegen_cpu_measurements_tests"
+        },
         "measurements": {
           "disposition": "manual_measurement",
           "target": "//tidepool/codegen:tidepool_codegen_measurements_tests"

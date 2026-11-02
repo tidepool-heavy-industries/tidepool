@@ -329,6 +329,60 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
             self.assertNotIn("resources", guard)
             self.assertIn("execution_contract", guard)
 
+    def test_codegen_numeric_measurements_do_not_inherit_compiler_fixtures(self):
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cpu = self.rule("tidepool/codegen", "tidepool_codegen_cpu_measurements_tests", "tidepool_rust_test_cases")
+        compiler = self.rule("tidepool/codegen", "tidepool_codegen_measurements_tests", "tidepool_rust_test_cases")
+        self.assertEqual(cpu["binary"], compiler["binary"])
+        self.assertNotIn("resources", cpu)
+        self.assertNotIn("resource_env", cpu)
+        self.assertNotIn("haskell_worker", cpu)
+        cpu_family = self.family_for_rule("tidepool/codegen", cpu)
+        self.assertEqual(cpu_family["compiler"], "none")
+        self.assertEqual(cpu_family["disposition"], "manual_measurement")
+        self.assertEqual(set(cpu_family["resource_env"]),
+                         {"TIDEPOOL_TEST_SYSTEMCTL", "TIDEPOOL_TEST_SYSTEMD_RUN"})
+        self.assertEqual(compiler["resources"], ["//bridge/haskell:freer_resume_prepared"])
+        self.assertEqual(compiler["resource_env"], {
+            "TIDEPOOL_FREER_RESUME_FIXTURE_DIR": "$(location //bridge/haskell:freer_resume_prepared)",
+        })
+        # Both groups reuse the shared Rust harness. Runtime fixture ownership
+        # must stay outside its compile/link inputs, not move into the binary.
+        binary = self.rule("tidepool/codegen", "tidepool_codegen_unit_tests", "tidepool_rust_isolated_test")
+        for key in ("resources", "resource_env", "haskell_worker"):
+            self.assertNotIn(key, binary)
+        self.assertFalse(any("//bridge/haskell:" in dependency for dependency in binary.get("deps", [])))
+        self.assertEqual(binary["named_deps"]["prepared_md5_native"], ":prepared_md5_native")
+
+    def test_codegen_measurement_discovery_assigns_exactly_one_resource_owner(self):
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        spec = importlib.util.spec_from_file_location(
+            "codegen_family_contract", GENERATOR.parent.parent / "build/rust/execution-contract.py")
+        owner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(owner)
+        contract = owner.validate_contract(self.family_contract("tidepool/codegen", "tidepool_codegen_unit_tests_binary"))
+        prefix = "prepared_program::foreign_apply_tests::measurements::"
+        numeric = [prefix + "execution_cpu_budget_paired_overhead", prefix + "execution_cpu_budget_interval_sweep"]
+        compiler = prefix + "foreign_dispatch_cost_on_freer_artifact"
+        # Supply a minimal discovered member for each ordinary module. The
+        # existing discovery consumer checks the real generated family contract.
+        names = [module + "::fixture" for module in contract["families"]["ordinary"]["members"]["modules"]]
+        assignment = owner.validate_discovery(contract, names + numeric + [compiler])
+        self.assertEqual({name: assignment[name] for name in numeric},
+                         {name: "cpu_measurements" for name in numeric})
+        self.assertEqual(assignment[compiler], "measurements")
+        self.assertTrue(all(assignment[name] == "ordinary" for name in names))
+        crossed = json.loads(json.dumps(contract))
+        crossed["families"]["measurements"]["members"]["exclude_exact"] = []
+        with self.assertRaisesRegex(ValueError, "must match exactly one family"):
+            owner.validate_discovery(crossed, names + numeric + [compiler])
+        orphaned = json.loads(json.dumps(contract))
+        del orphaned["families"]["cpu_measurements"]
+        with self.assertRaisesRegex(ValueError, "must match exactly one family"):
+            owner.validate_discovery(orphaned, names + numeric + [compiler])
+
     def test_hosted_aliases_share_the_canonical_setup_and_only_narrow_selection(self):
         result = self.generate("--package", "exomonad-host")
         self.assertEqual(result.returncode, 0, result.stderr)

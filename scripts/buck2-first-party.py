@@ -1204,9 +1204,21 @@ def unit_families(package, target):
     if package == "tidepool-codegen":
         manual = "prepared_program::foreign_apply_tests::measurements"
         modules = ["binding_table", "descriptor_bridge", "entry_abi", "execution_cpu", "host_fns", "machine_state", "native_stack", "old_space", "pipeline", "prepared_program", "resource_ledger", "scope", "stack_map", "suspension"]
+        cpu_measurements = [
+            manual + "::execution_cpu_budget_paired_overhead",
+            manual + "::execution_cpu_budget_interval_sweep",
+        ]
+        resume_env, resume_resource = PREPARED_FIXTURE_RESOURCES["Resume"]
+        compiler_measurement_inputs = RuntimeInputs(
+            resource_env={resume_env: "$(location " + resume_resource + ")"},
+            resources=[resume_resource],
+        )
         return {
             "ordinary": TestFamily(CompilerOwnership.NONE, base, {"modules": modules, "exclude_modules": [manual]}),
-            "measurements": TestFamily(CompilerOwnership.NONE, base, {"modules": [manual]}, FamilyDisposition.MANUAL),
+            "measurements": TestFamily(CompilerOwnership.NONE, compiler_measurement_inputs,
+                {"modules": [manual], "exclude_exact": cpu_measurements}, FamilyDisposition.MANUAL),
+            "cpu_measurements": TestFamily(CompilerOwnership.NONE, pure_inputs(),
+                {"exact": cpu_measurements}, FamilyDisposition.MANUAL),
         }
     if package == "exomonad-node":
         manual = ["host_command::tests::measurements", "command_resources::tests::measurements"]
