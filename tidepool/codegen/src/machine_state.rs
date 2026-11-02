@@ -378,6 +378,7 @@ pub struct MachineState {
     invocation_cpu_budget: RefCell<Option<Arc<crate::execution_cpu::ExecutionCpuBudget>>>,
     cpu_segment: RefCell<Option<crate::execution_cpu::CpuSegment>>,
     cpu_segment_depth: Cell<usize>,
+    // Zero is inactive; only an admitted outer CPU segment arms this countdown.
     cpu_polls_remaining: Cell<u16>,
     #[cfg(test)]
     cpu_test_poll_interval: Cell<u16>,
@@ -564,7 +565,7 @@ impl MachineState {
             invocation_cpu_budget: RefCell::new(None),
             cpu_segment: RefCell::new(None),
             cpu_segment_depth: Cell::new(0),
-            cpu_polls_remaining: Cell::new(256),
+            cpu_polls_remaining: Cell::new(0),
             #[cfg(test)]
             cpu_test_poll_interval: Cell::new(256),
             #[cfg(test)]
@@ -812,7 +813,7 @@ impl MachineState {
         let _restore = Restore {
             machine: self,
             interval: self.cpu_test_poll_interval.replace(interval),
-            remaining: self.cpu_polls_remaining.replace(interval),
+            remaining: self.cpu_polls_remaining.get(),
         };
         let result = operation();
         assert_eq!(
@@ -874,6 +875,7 @@ impl MachineState {
         if depth != 1 {
             return self.sample_cpu_segment();
         }
+        self.cpu_polls_remaining.set(0);
         let segment = self.cpu_segment.borrow_mut().take();
         segment
             .map_or(Ok(()), |segment| segment.finish())
@@ -927,8 +929,9 @@ impl MachineState {
         if self.cancel_requested() {
             self.set_first_cause(RuntimeError::Cancelled);
         }
-        if self.cpu_segment_depth.get() != 0 {
-            let remaining = self.cpu_polls_remaining.get() - 1;
+        let remaining = self.cpu_polls_remaining.get();
+        if remaining != 0 {
+            let remaining = remaining - 1;
             if remaining == 0 {
                 self.cpu_polls_remaining.set(self.cpu_poll_interval());
                 let _ = self.sample_cpu_segment();
@@ -5424,15 +5427,48 @@ mod cpu_accounting_tests {
     use std::time::Duration;
 
     #[test]
+    fn inactive_cpu_countdown_stays_zero_under_scoped_cadence() {
+        let machine = MachineState::new();
+        assert_eq!(machine.cpu_polls_remaining.get(), 0);
+        machine.with_test_cpu_poll_interval(4096, || {
+            let scope = machine.enter_cpu_segment().unwrap();
+            for _ in 0..4097 {
+                assert_eq!(
+                    machine.poll_prepared(PreparedSafepoint::Backedge),
+                    CallStatus::Success
+                );
+            }
+            assert_eq!(machine.cpu_polls_remaining.get(), 0);
+            scope.finish().unwrap();
+            assert_eq!(machine.cpu_polls_remaining.get(), 0);
+        });
+        assert_eq!(machine.cpu_polls_remaining.get(), 0);
+        assert_eq!(machine.cpu_test_poll_interval.get(), 256);
+    }
+
+    #[test]
     fn nested_cpu_scopes_charge_one_interval_and_finish_before_return() {
         with_test_cpu_clock(&[Ok(0), Ok(10), Ok(20), Ok(40)], || {
             let machine = MachineState::new();
             let budget = Arc::new(ExecutionCpuBudget::new(Duration::from_nanos(100)).unwrap());
             machine.set_invocation_cpu_budget(Some(budget.clone()));
+            assert_eq!(machine.cpu_polls_remaining.get(), 0);
             let outer = machine.enter_cpu_segment().unwrap();
+            assert_eq!(machine.cpu_polls_remaining.get(), 256);
+            assert_eq!(
+                machine.poll_prepared(PreparedSafepoint::Backedge),
+                CallStatus::Success
+            );
             let inner = machine.enter_cpu_segment().unwrap();
+            assert_eq!(machine.cpu_polls_remaining.get(), 255);
             inner.finish().unwrap();
+            assert_eq!(
+                machine.cpu_polls_remaining.get(),
+                255,
+                "nested completion keeps the outer countdown armed"
+            );
             outer.finish().unwrap();
+            assert_eq!(machine.cpu_polls_remaining.get(), 0);
             assert_eq!(budget.snapshot().consumed_ns, 40);
             assert_eq!(
                 test_cpu_clock_reads(),
@@ -5469,6 +5505,13 @@ mod cpu_accounting_tests {
                     _
                 )))
             ));
+            assert_eq!(machine.cpu_polls_remaining.get(), 0);
+            assert!(machine.enter_cpu_segment().is_err());
+            assert_eq!(
+                machine.cpu_polls_remaining.get(),
+                0,
+                "refused admission cannot arm polling"
+            );
             machine.restore_prepared_raise(Some("must not replace CPU refusal".into()));
             assert_eq!(machine.prepared_call_status(), CallStatus::Cancelled);
             assert_eq!(machine.disposition(), MachineDisposition::Reusable);
@@ -5494,13 +5537,18 @@ mod cpu_accounting_tests {
             ],
             || {
                 assert!(catch_unwind(AssertUnwindSafe(|| {
-                    let _scope = machine.enter_cpu_segment().unwrap();
-                    panic!("test unwind");
+                    machine.with_test_cpu_poll_interval(4096, || {
+                        let _scope = machine.enter_cpu_segment().unwrap();
+                        assert_eq!(machine.cpu_polls_remaining.get(), 4096);
+                        panic!("test unwind");
+                    });
                 }))
                 .is_err());
             },
         );
         assert_eq!(machine.cpu_segment_depth.get(), 0);
+        assert_eq!(machine.cpu_polls_remaining.get(), 0);
+        assert_eq!(machine.cpu_test_poll_interval.get(), 256);
         assert!(machine.cpu_segment.borrow().is_none());
         assert_eq!(
             budget.failure(),
