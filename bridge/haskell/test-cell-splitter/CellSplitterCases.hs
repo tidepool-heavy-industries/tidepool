@@ -735,7 +735,7 @@ programOriginalImportsCompilation = bracket temporary removeDirectoryRecursive $
           (fail "refined demand changed the captured source qualification requests")
         projectedQuery <- liftIO (moduleInputOccurrences environment demandScope projectedDemand)
         unless (projectedQuery == Right [("b",())])
-          (fail "demand query did not consume the same chronological declaration imports as final checking")
+          (fail ("demand query did not consume the same chronological declaration imports as final checking: " ++ show projectedQuery))
         liftIO $ do
           let changedSource = rawSource ++ "\n-- distinct captured bytes\n"
           (_,changedDemand) <- bracket_ (writeFile target changedSource) (writeFile target rawSource)
