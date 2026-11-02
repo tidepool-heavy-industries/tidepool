@@ -10007,27 +10007,36 @@ impl ArtifactView {
         self.validate_issued_merge(other)?;
         let namespace = self.namespace();
         let roots = self.roots().iter().copied().collect::<BTreeSet<_>>();
-        let joined = self.merge_validated_namespace(other, namespace.clone())?;
-        let custody = joined
+        let issuing_payloads = self.merge_payload_custody(other, &namespace)?;
+        // Preserve explicit custody even when it overlaps selected roots. Only
+        // incoming execution roots need conversion to custody in this receiver.
+        let custody = self
             .custody_roots()
             .iter()
+            .chain(other.custody_roots())
             .copied()
             .chain(
-                joined
+                other
                     .roots()
                     .iter()
                     .copied()
                     .filter(|node| !roots.contains(node)),
             )
             .collect::<BTreeSet<_>>();
-        let retained = joined.inventory().retain(
+        let mut retained = self.retain_merged_selection(
+            other,
+            &namespace,
             roots.into_iter().collect(),
             custody.into_iter().collect(),
-            Vec::new(),
-            Vec::new(),
-        );
-        let mut retained = joined.retain_projected_materializations(retained)?;
-        retained.replace_namespace(&namespace);
+            issuing_payloads,
+        )?;
+        if retained.has_retained_nodes() {
+            let mut materializations = Vec::new();
+            let mut visited = BTreeSet::new();
+            self.collect_materializations(&mut materializations, &mut visited)?;
+            other.collect_materializations(&mut materializations, &mut visited)?;
+            retained.attach_projected_materializations(&materializations)?;
+        }
         Ok(retained)
     }
 
