@@ -27,12 +27,14 @@ fn planned_history_property_config() -> Config {
 
 pub(super) struct PendingOriginal {
     pub(super) request: ExactCompilationRequest,
+    _input_resources: tidepool_extract_cmd::CompilerInputResources,
     pub(super) source: ExactSourceAdmission,
     pub(super) certified: PendingProducts,
 }
 
 pub(super) struct IssuedOriginal {
     pub(super) request: ExactCompilationRequest,
+    _input_resources: tidepool_extract_cmd::CompilerInputResources,
     pub(super) source: ExactSourceAdmission,
     pub(super) certified: CapturedProducts,
 }
@@ -48,6 +50,7 @@ impl PendingOriginal {
         .unwrap();
         IssuedOriginal {
             request: self.request,
+            _input_resources: self._input_resources,
             source: self.source,
             certified,
         }
@@ -221,6 +224,8 @@ pub(super) fn issue_planned_original_with_retained_child(
             producer,
         )
         .unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
+    let request = request.materialize(&mut request_resources).unwrap();
     let receipt_root = source_root.join(".exact-compilations").join("source");
     std::fs::create_dir_all(&receipt_root).unwrap();
     let snapshot = receipt_root.join("source.hs");
@@ -370,6 +375,7 @@ pub(super) fn issue_planned_original_with_retained_child(
     .map_err(|error| crate::CompileError::CompilerEvidence(Box::new(error)))?;
     Ok(PendingOriginal {
         request,
+        _input_resources: request_resources,
         source: source_admission,
         certified,
     })
@@ -444,6 +450,8 @@ fn issue_planned_original_with_groups(
     let request = context
         .prepare_compilation(&root.join(format!("inputs-{source_tag}")), producer)
         .unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
+    let request = request.materialize(&mut request_resources).unwrap();
     let receipt_root = source_root.join(".exact-compilations").join("source");
     std::fs::create_dir_all(&receipt_root).unwrap();
     let snapshot = receipt_root.join("source.hs");
@@ -546,6 +554,7 @@ fn issue_planned_original_with_groups(
     );
     PendingOriginal {
         request,
+        _input_resources: request_resources,
         source: source_admission,
         certified,
     }

@@ -792,6 +792,8 @@ fn replay_native_transport_history(
         return;
     }
     let request = request.unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
+    let request = request.materialize(&mut request_resources).unwrap();
     coverage.joined_preparations += 1;
     let inputs = request.compiler_inputs();
     assert_eq!(

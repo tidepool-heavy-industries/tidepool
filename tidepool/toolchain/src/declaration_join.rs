@@ -3384,6 +3384,13 @@ mod authored_tests {
             Arc::new(ExactCompileContext::new(Arc::clone(&hidden))),
         )
         .unwrap();
+        let mut command = tidepool_extract_cmd::ExtractCmd::with_bin(
+            tidepool_extract_cmd::ResolvedExtractBin::assume_resolved("unused-fixture-extractor"),
+        );
+        command.input(&path);
+        let private_offer = private_offer
+            .apply_to(command, &root.path().join("hidden-native-offer"))
+            .unwrap();
         let packet: ciborium::value::Value = ciborium::de::from_reader(
             std::fs::read(private_offer.exact_scope_path().unwrap())
                 .unwrap()

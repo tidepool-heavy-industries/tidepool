@@ -22631,6 +22631,11 @@ pub(crate) mod tests {
                                     Some(completed),
                                 )
                                 .unwrap();
+                            let mut next_request_resources =
+                                tidepool_extract_cmd::CompilerInputResources::default();
+                            let next_request = next_request
+                                .materialize(&mut next_request_resources)
+                                .unwrap();
                             let bytes = std::fs::read(&next_request.manifest).unwrap();
                             let scope: Value = ciborium::de::from_reader(bytes.as_slice()).unwrap();
                             let scope = scope.as_array().unwrap();
@@ -23617,6 +23622,8 @@ pub(crate) mod tests {
                     Some(private),
                 )
                 .unwrap();
+            let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let request = request.materialize(&mut request_resources).unwrap();
             assert!(request.groups.is_empty(), "{label}");
             assert!(request
                 .compiler_inputs()
@@ -26335,6 +26342,8 @@ pub(crate) mod tests {
             let request = ExactCompileContext::new(Arc::new(context))
                 .prepare_compilation(root.path(), producer_bytes)
                 .unwrap();
+            let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let request = request.materialize(&mut request_resources).unwrap();
             if mode == "full" {
                 assert!(request
                     .compiler_inputs()
@@ -26577,6 +26586,11 @@ pub(crate) mod tests {
                 let no_offer_request = ExactCompileContext::new(Arc::new(no_offer_context))
                     .prepare_compilation(no_offer_root.path(), producer_bytes)
                     .unwrap();
+                let mut no_offer_request_resources =
+                    tidepool_extract_cmd::CompilerInputResources::default();
+                let no_offer_request = no_offer_request
+                    .materialize(&mut no_offer_request_resources)
+                    .unwrap();
                 assert!(
                     !no_offer_request
                         .compiler_inputs()
@@ -26667,6 +26681,8 @@ pub(crate) mod tests {
             let request = ExactCompileContext::new(context.clone())
                 .prepare_compilation(&root.path().join("initial"), producer_bytes)
                 .unwrap();
+            let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let request = request.materialize(&mut request_resources).unwrap();
             let inventory = request.compiler_inputs().artifacts().inventory();
             let expected = match mode {
                 "full" | "current" => value_array([value_text("full-carrier")]),
@@ -26791,6 +26807,8 @@ pub(crate) mod tests {
                         Some(private),
                     )
                     .unwrap();
+                let mut next_resources = tidepool_extract_cmd::CompilerInputResources::default();
+                let next = next.materialize(&mut next_resources).unwrap();
                 let actual_mode = wire_mode(&next);
                 if actual_mode != expected {
                     unexpected.push(format!("mode={mode} broaden={broaden} expected={expected:?} actual={actual_mode:?}"));
@@ -27494,6 +27512,8 @@ pub(crate) mod tests {
                 Some(completed),
             )
             .unwrap();
+        let mut next_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let next = next.materialize(&mut next_resources).unwrap();
         assert_eq!(
             next.compiler_inputs().artifacts().selected_native_groups(),
             selected
@@ -28712,6 +28732,8 @@ pub(crate) mod tests {
                     private,
                 )
                 .unwrap();
+            let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let request = request.materialize(&mut request_resources).unwrap();
             let wire: Value =
                 ciborium::de::from_reader(std::fs::read(&request.manifest).unwrap().as_slice())
                     .unwrap();
@@ -29085,6 +29107,8 @@ pub(crate) mod tests {
                     Some(private),
                 )
                 .unwrap();
+            let mut next_resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let next = next.materialize(&mut next_resources).unwrap();
             assert!(next
                 .compiler_inputs()
                 .metadata()
@@ -33799,6 +33823,8 @@ pub(crate) mod tests {
         let request = context
             .prepare_compilation(&root.path().join("exact-inputs"), &producer)
             .unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let request = request.materialize(&mut request_resources).unwrap();
         if exact_mode {
             admitted.modules.push(crate::cache::ModuleEvidence {
                 unit: "main".into(),
@@ -34676,6 +34702,8 @@ pub(crate) mod tests {
             let request = Arc::new(context.clone())
                 .prepare_compilation(&directory.join("inputs"), &producer)
                 .unwrap();
+            let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let request = request.materialize(&mut request_resources).unwrap();
             assert!(request.compiler_original_products().unwrap().is_empty());
             assert!(request
                 .artifacts
@@ -35901,6 +35929,8 @@ None,
                     Some(private_input.clone()),
                 )
                 .unwrap();
+            let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let request = request.materialize(&mut request_resources).unwrap();
             assert!(request.groups.is_empty());
             assert!(request
                 .compiler_inputs()
@@ -36136,6 +36166,8 @@ None,
                             Some(private),
                         )
                         .unwrap();
+                let mut next_resources = tidepool_extract_cmd::CompilerInputResources::default();
+                let next = next.materialize(&mut next_resources).unwrap();
                 let scope: Value =
                     ciborium::de::from_reader(std::fs::read(&next.manifest).unwrap().as_slice())
                         .unwrap();
@@ -36361,6 +36393,11 @@ None,
                         None,
                         Some(private_input.clone()),
                     )
+                    .unwrap();
+                let mut cached_request_resources =
+                    tidepool_extract_cmd::CompilerInputResources::default();
+                let cached_request = cached_request
+                    .materialize(&mut cached_request_resources)
                     .unwrap();
                 assert!(cached_request.groups.is_empty());
                 assert!(cached_request
@@ -38906,14 +38943,21 @@ None,
 
     #[test]
     fn issued_original_binding_overlay_preserves_exact_child_graph() {
-        issued_original_binding_history(None);
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        issued_original_binding_history(None, &mut resources);
     }
 
-    pub(crate) fn issued_original_binding_census_fixture(root: &Path) -> PathBuf {
-        issued_original_binding_history(Some(root)).expect("durable census fixture")
+    pub(crate) fn issued_original_binding_census_fixture(
+        root: &Path,
+        resources: &mut tidepool_extract_cmd::CompilerInputResources,
+    ) -> PathBuf {
+        issued_original_binding_history(Some(root), resources).expect("durable census fixture")
     }
 
-    fn issued_original_binding_history(fixture_root: Option<&Path>) -> Option<PathBuf> {
+    fn issued_original_binding_history(
+        fixture_root: Option<&Path>,
+        resources: &mut tidepool_extract_cmd::CompilerInputResources,
+    ) -> Option<PathBuf> {
         use crate::artifact_inventory::{
             ArtifactEntry, ArtifactInventory, CompilerInputProjection, NativeGroupKey,
         };
@@ -39148,6 +39192,8 @@ None,
             context
                 .prepare_fixture_compilation(root, PRODUCER)
                 .unwrap()
+                .materialize(resources)
+                .unwrap()
                 .manifest
         });
         // The next ordinary request observes available physical globals even
@@ -39161,6 +39207,8 @@ None,
                 Some(physical.captured_stage().compiler_inputs().as_ref().clone()),
             )
             .unwrap();
+        let mut next_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let next = next.materialize(&mut next_resources).unwrap();
         let wire: Value =
             ciborium::de::from_reader(std::fs::File::open(&next.manifest).unwrap()).unwrap();
         let fields = wire.as_array().unwrap();

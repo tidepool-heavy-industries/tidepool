@@ -754,6 +754,8 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
             }
             let exact_request = ExactCompileContext::new(Arc::new(context.clone()))
                 .prepare_compilation(&request_scratch.path().join(format!("published-wire-{step}")), producer_bytes).unwrap();
+            let mut exact_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let exact_request = exact_request.materialize(&mut exact_request_resources).unwrap();
             let bytes = std::fs::read(&exact_request.manifest).unwrap();
             let scope: Value = ciborium::de::from_reader(bytes.as_slice()).unwrap();
             let scope = scope.as_array().unwrap();

@@ -203,6 +203,8 @@ fn offered_native_owners(context: &Arc<ExactDeclarationContext>) -> Vec<String> 
     let request = ExactCompileContext::new(context.clone())
         .prepare_compilation_with_private_input(scratch.path(), PRODUCER, None, private)
         .unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
+    let request = request.materialize(&mut request_resources).unwrap();
     request.validate_artifacts().unwrap();
     assert_eq!(context.lexical_graph(), lexical);
     assert_eq!(context.compiler_input_roles(), roles);
