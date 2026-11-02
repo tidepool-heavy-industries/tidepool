@@ -1308,6 +1308,7 @@
                 "exomonad::workspace::tests",
                 "exomonad::workspace::source_capture_tests",
                 "exomonad::production_restart_acceptance_tests::process_helpers",
+                "exomonad::host_shutdown::tests::process_helpers",
                 "exomonad::tests::measurements"
               ],
               "modules": [
@@ -1605,7 +1606,8 @@
               "exclude_modules": [],
               "modules": [
                 "actor_host::embedded_recovery_tests::process_helpers",
-                "exomonad::production_restart_acceptance_tests::process_helpers"
+                "exomonad::production_restart_acceptance_tests::process_helpers",
+                "exomonad::host_shutdown::tests::process_helpers"
               ]
             },
             "resource_env": [
@@ -1992,7 +1994,8 @@
               "exclude_exact": [],
               "exclude_modules": [
                 "host_command::tests::measurements",
-                "command_resources::tests::measurements"
+                "command_resources::tests::measurements",
+                "systemd_slice::run_resources::tests::process_helpers"
               ],
               "modules": [
                 "copy_admission",
@@ -2012,6 +2015,25 @@
               "TIDEPOOL_TEST_SYSTEMCTL",
               "TIDEPOOL_TEST_SYSTEMD_RUN"
             ]
+          },
+          "process_helpers": {
+            "compiler": "none",
+            "disposition": "support_process",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "exact": [],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "systemd_slice::run_resources::tests::process_helpers"
+              ]
+            },
+            "resource_env": [
+              "EXOMONAD_INBOX_DIRECTORY_FAULT_LIBRARY",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
           }
         },
         "schema": 1
@@ -2024,6 +2046,10 @@
         "ordinary": {
           "disposition": "ordinary",
           "target": "//exomonad/node:exomonad_node_ordinary_tests"
+        },
+        "process_helpers": {
+          "disposition": "support_process",
+          "target": "//exomonad/node:exomonad_node_process_helpers_tests"
         }
       }
     },
