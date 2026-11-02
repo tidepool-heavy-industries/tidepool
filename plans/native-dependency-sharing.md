@@ -125,16 +125,16 @@ refusal. No declaration-time execution snapshot or second metadata registry is
 needed.
 
 Resolve the retained-display HOME membership boundary before release. The exact
-preview request carries the private native Original, but `ValidatedHomeContracts`
-currently runs before the target's authenticated import selection and accepts
-only current, prior-program and compiler-role input membership. Reorder these
-existing owners so each annotation is authenticated against its own target's
-exact selected physical group and ordered package links. The selection key must
-include the target; a module-wide scan of available private Originals cannot
-supply this authority. Preserve validation of unused supplied annotations, exact
-versions and ordinals, ambiguity refusal and failure atomicity. First review the
-existing target-closure selector's use at this earlier boundary; no new wire
-format or parallel selection owner is yet justified.
+preview request carries a private native Original chosen by the request's
+`AdvertisedNativeOriginals`, independently of compiler namespace roles.
+Authenticate conditional HOME membership through that exact advertised artifact
+and the existing recorded group choice; retain its issued binding and ordered
+package-slot checks. Broad native custody cannot substitute for the advertised
+choice. Keep ingress ordering: unused annotations must authenticate even without
+executable demand. Later target applicability still compares the exact selected
+physical group, allowing lawful target-specific historical alternatives. Preserve
+compiler-role precedence, version and ordinal checks, ambiguity refusal, and
+failure atomicity. No new wire format or parallel selection owner is needed.
 
 Finish the historical helper controls through actual declaration publication:
 each monomorphic or effect-polymorphic declaration needs its own checked-item

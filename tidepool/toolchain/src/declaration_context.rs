@@ -3461,12 +3461,13 @@ impl NativeOwnerCandidates {
 }
 
 impl AdvertisedNativeOriginals {
-    pub(crate) fn receipt_original<'a>(
+    /// Borrow the unique direct body chosen by this request owner. Conditional
+    /// HOME metadata can authenticate this choice without demanding execution.
+    pub(crate) fn selected_original<'a>(
         &self,
         availability: &'a RequestNativeAvailability,
         unit: &str,
         module: &str,
-        version: &tidepool_repr::execution_schema::ModuleVersion,
     ) -> Result<Option<&'a NativeTransportAvailability>, CompileError> {
         let Some(id) = self.0.get(&identity(unit, module)) else {
             return Ok(None);
@@ -3475,13 +3476,27 @@ impl AdvertisedNativeOriginals {
             .0
             .get(id)
             .ok_or_else(|| failure("advertised native original lost its issued row"))?;
-        Ok(
-            (row.classification == NativeInputClassification::PrivateInput
-                && row.original_owner().unit == unit
-                && row.original_owner().module == module
-                && &row.original_owner().module_version == version)
-                .then_some(row.as_ref()),
-        )
+        if row.original_artifact_id() != *id
+            || row.original_owner().unit != unit
+            || row.original_owner().module != module
+        {
+            return Err(failure(
+                "advertised native original differs from its issued choice",
+            ));
+        }
+        Ok((row.classification == NativeInputClassification::PrivateInput).then_some(row.as_ref()))
+    }
+
+    pub(crate) fn receipt_original<'a>(
+        &self,
+        availability: &'a RequestNativeAvailability,
+        unit: &str,
+        module: &str,
+        version: &tidepool_repr::execution_schema::ModuleVersion,
+    ) -> Result<Option<&'a NativeTransportAvailability>, CompileError> {
+        Ok(self
+            .selected_original(availability, unit, module)?
+            .filter(|row| &row.original_owner().module_version == version))
     }
 }
 

@@ -664,34 +664,55 @@ impl CertifiedSourceSelection {
             Arc<IssuedSelectedNativeGroup>,
         )>,
     > {
-        let Some(ReceiptSourceSelection::Native { interface, native }) =
-            self.modules.get(&(key.unit.clone(), key.module.clone()))
-        else {
-            return Ok(None);
-        };
-        let ReceiptNativeState::Input(row) = &native.state else {
-            return Ok(None);
-        };
-        if !matches!(native.version(), ReceiptSourceVersion::Original) {
-            return Err(CertificationError::Mismatch("HOME input Original version"));
-        }
+        let (row, owner, interface, original) =
+            match self.modules.get(&(key.unit.clone(), key.module.clone())) {
+                Some(ReceiptSourceSelection::Native { interface, native }) => {
+                    let ReceiptNativeState::Input(row) = &native.state else {
+                        return Ok(None);
+                    };
+                    if !matches!(native.version(), ReceiptSourceVersion::Original) {
+                        return Err(CertificationError::Mismatch("HOME input Original version"));
+                    }
+                    (
+                        row.as_ref(),
+                        &native.owner,
+                        *interface,
+                        native.original_artifact_id()?,
+                    )
+                }
+                Some(ReceiptSourceSelection::InterfaceOnly { interface }) => {
+                    let Some(row) = self
+                        .private_advertised
+                        .selected_original(&self.private_native, &key.unit, &key.module)
+                        .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?
+                    else {
+                        return Ok(None);
+                    };
+                    (
+                        row,
+                        row.original_owner(),
+                        *interface,
+                        row.original_artifact_id(),
+                    )
+                }
+                None => return Ok(None),
+            };
         let CertifiedInputOrigin::Continuation(source) = &self.input_origin else {
             return Err(CertificationError::Mismatch(
                 "HOME input lacks request owner",
             ));
         };
-        let original = native.original_artifact_id()?;
         let entry = row
-            .target_original(&native.owner)
+            .target_original(owner)
             .ok_or(CertificationError::Mismatch("HOME input Original custody"))?;
         let crate::artifact_inventory::ArtifactPayload::Original(product) = &entry.payload else {
             return Err(CertificationError::Mismatch("HOME input Original payload"));
         };
         if entry.descriptor.id != original
-            || product.owner() != &native.owner
+            || product.owner() != owner
             || crate::artifact_inventory::ArtifactEntry::canonical_artifact_id(
                 product.module_interface(),
-            ) != *interface
+            ) != interface
         {
             return Err(CertificationError::Mismatch(
                 "HOME input exact owner and canonical",
@@ -708,8 +729,8 @@ impl CertifiedSourceSelection {
                     artifact: original,
                     original_ordinal: key.original_ordinal,
                 },
-                crate::declaration_context::NativeGroupChoiceIdentity::CompilerRole(*interface),
-                &native.owner,
+                crate::declaration_context::NativeGroupChoiceIdentity::CompilerRole(interface),
+                owner,
                 operation,
             )
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?
@@ -722,7 +743,7 @@ impl CertifiedSourceSelection {
                 .issued_group()
                 .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?,
         );
-        if issued.product().owner() != &native.owner
+        if issued.product().owner() != owner
             || issued.product().group().original_ordinal() != key.original_ordinal
         {
             return Err(CertificationError::Mismatch(
@@ -17600,7 +17621,7 @@ pub(crate) mod tests {
             &[],
         )
         .unwrap();
-        let request = ExactCompileContext::new(Arc::new(context))
+        let request = ExactCompileContext::new(Arc::new(context.clone()))
             .prepare_compilation(&directory.path().join("request"), producer_bytes)
             .unwrap();
         let selection =
@@ -17639,6 +17660,114 @@ pub(crate) mod tests {
                 stage.issued_artifacts(),
             ),
             (1, 1)
+        );
+
+        // The compiler sees only the interface, but the request owner still
+        // chooses an exact private body from its retained issued support.
+        let private_support = context
+            .compiler_source_support()
+            .for_source_owners(&BTreeSet::new())
+            .unwrap();
+        let private_context = ExactDeclarationContext::new(&[], &[], vec![])
+            .unwrap()
+            .extend_issued_compiler_support(&private_support)
+            .unwrap();
+        let private_request = ExactCompileContext::new(Arc::new(private_context))
+            .prepare_compilation(&directory.path().join("private-request"), producer_bytes)
+            .unwrap();
+        let private_selection = CertifiedSourceSelection::from_compiler_inputs(
+            private_request.compiler_inputs(),
+            &operation,
+        )
+        .unwrap();
+        assert!(private_selection
+            .modules
+            .values()
+            .all(|row| row.native().is_none()));
+        let issue_private = |receipt: &CertifiedReceipt, selection: &CertifiedSourceSelection| {
+            ValidatedHomeContracts::issue(
+                receipt,
+                selection,
+                &IssuedGroupCandidates::empty(),
+                &operation,
+            )
+        };
+        let contracts = issue_private(&receipt, &private_selection).expect(
+            "private HOME uses the request's chosen Original without a native compiler role",
+        );
+        assert!(matches!(
+            &contracts.memberships[0].1,
+            HomeMembership::InputOriginal { .. }
+        ));
+        let key = receipt.package_links.home_roots.keys().next().unwrap();
+        let mut unused = receipt.clone();
+        Arc::make_mut(&mut unused.package_links.home_roots).insert(
+            PackageHomeRootKey {
+                original_ordinal: 11,
+                ..key.clone()
+            },
+            Vec::new(),
+        );
+        assert_eq!(
+            issue_private(&unused, &private_selection)
+                .unwrap()
+                .memberships
+                .len(),
+            2
+        );
+        Arc::make_mut(&mut unused.package_links.home_roots)
+            .get_mut(&PackageHomeRootKey {
+                original_ordinal: 11,
+                ..key.clone()
+            })
+            .unwrap()
+            .push(PackageLink::Local { occurrence: 0 });
+        assert!(matches!(
+            issue_private(&unused, &private_selection),
+            Err(CertificationError::Mismatch(
+                "HOME package link count differs from its globals"
+            ))
+        ));
+        let mut reordered = receipt.clone();
+        Arc::make_mut(&mut reordered.package_links.home_roots)
+            .get_mut(key)
+            .unwrap()
+            .swap(0, 1);
+        assert!(matches!(
+            issue_private(&reordered, &private_selection),
+            Err(CertificationError::Mismatch("HOME ordered package import"))
+        ));
+        let mut crossed_role = private_selection.clone();
+        Arc::make_mut(&mut crossed_role.modules).insert(
+            (key.unit.clone(), key.module.clone()),
+            ReceiptSourceSelection::InterfaceOnly {
+                interface: entry.descriptor.id,
+            },
+        );
+        assert!(matches!(
+            issue_private(&receipt, &crossed_role),
+            Err(CertificationError::Mismatch(
+                "HOME input exact owner and canonical"
+            ))
+        ));
+        let mut absent_role = private_selection.clone();
+        Arc::make_mut(&mut absent_role.modules).remove(&(key.unit.clone(), key.module.clone()));
+        assert!(matches!(
+            issue_private(&receipt, &absent_role),
+            Err(CertificationError::Mismatch(
+                "prior HOME lacks its exact program issuer"
+            ))
+        ));
+        let mut unchosen = private_selection.clone();
+        unchosen.private_advertised = Default::default();
+        assert!(
+            matches!(
+                issue_private(&receipt, &unchosen),
+                Err(CertificationError::Mismatch(
+                    "prior HOME lacks its exact program issuer"
+                ))
+            ),
+            "retained private bytes alone cannot authenticate HOME membership"
         );
     }
     fn full_native_fixture(
