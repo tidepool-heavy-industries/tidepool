@@ -840,6 +840,265 @@ fn cancellation_at_every_poll_of_a_foreign_excess_call_is_reusable_and_retries()
 mod measurements {
     use super::*;
 
+    fn cpu_measurement_program(allocate: bool) -> CompiledProgram {
+        let int = RuntimeRep::Int(64);
+        let integer = |value: i64| {
+            Atom::Scalar(ScalarLiteral::Int {
+                bits: 64,
+                bytes: value.to_be_bytes().to_vec(),
+            })
+        };
+        let mut wire = testing::wire_program();
+        wire.signatures = vec![
+            Signature {
+                arguments: vec![int],
+                results: ResultContract::Returns(vec![int]),
+            },
+            Signature {
+                arguments: vec![int, int],
+                results: ResultContract::Returns(vec![int]),
+            },
+        ];
+        wire.operations.push(OperationDecl {
+            identity: OperationIdentity::PrimOp("-#".into()),
+            signature: SignatureId(1),
+        });
+        wire.expressions.nodes = vec![
+            ExprFrame::Return(vec![integer(42)]),
+            ExprFrame::Operation {
+                operation: OperationId(0),
+                arguments: vec![local(if allocate { 22 } else { 10 }), integer(1)],
+            },
+            ExprFrame::Jump {
+                join: JoinId(0),
+                arguments: vec![local(11)],
+            },
+            ExprFrame::Case {
+                scrutinee: 1,
+                binder: ValueId(11),
+                scrutinee_results: ResultContract::Returns(vec![int]),
+                kind: CaseKind::Primitive(int),
+                alternatives: vec![Alternative {
+                    pattern: AlternativePattern::Default,
+                    binders: vec![],
+                    body: 2,
+                }],
+            },
+            ExprFrame::Return(vec![local(10)]),
+            ExprFrame::Case {
+                scrutinee: 4,
+                binder: ValueId(12),
+                scrutinee_results: ResultContract::Returns(vec![int]),
+                kind: CaseKind::Primitive(int),
+                alternatives: vec![
+                    Alternative {
+                        pattern: AlternativePattern::Literal(ScalarLiteral::Int {
+                            bits: 64,
+                            bytes: 0_i64.to_be_bytes().to_vec(),
+                        }),
+                        binders: vec![],
+                        body: 0,
+                    },
+                    Alternative {
+                        pattern: AlternativePattern::Default,
+                        binders: vec![],
+                        body: if allocate { 10 } else { 3 },
+                    },
+                ],
+            },
+            ExprFrame::Jump {
+                join: JoinId(0),
+                arguments: vec![local(1)],
+            },
+            ExprFrame::LetJoins {
+                bindings: Group::Recursive(vec![JoinBinding {
+                    id: JoinId(0),
+                    signature: SignatureId(0),
+                    parameters: vec![ValueId(10)],
+                    body: 5,
+                }]),
+                body: 6,
+            },
+        ];
+        if allocate {
+            let family = testing::identity("CpuMeasurement", "Counter");
+            wire.constructors.push(ConstructorDecl {
+                identity: testing::constructor_identity(family.clone(), family.clone()),
+                host_id: DataConId(999),
+                result_rep: RuntimeRep::LiftedRef,
+                tag: 1,
+                family_size: 1,
+                field_reps: vec![int],
+                strict_fields: vec![true],
+                layout: CheckedLayout {
+                    fields: vec![FieldLayout {
+                        rep: int,
+                        offset: 0,
+                    }],
+                    alignment: 8,
+                    payload_size: 8,
+                    root_mask: vec![false],
+                },
+            });
+            wire.expressions.nodes.extend([
+                ExprFrame::Return(vec![local(20)]),
+                ExprFrame::Case {
+                    scrutinee: 8,
+                    binder: ValueId(21),
+                    scrutinee_results: ResultContract::Returns(vec![RuntimeRep::LiftedRef]),
+                    kind: CaseKind::Algebraic(testing::type_identity(family)),
+                    alternatives: vec![Alternative {
+                        pattern: AlternativePattern::Constructor(ConstructorId(0)),
+                        binders: vec![ValueId(22)],
+                        body: 3,
+                    }],
+                },
+                ExprFrame::Let {
+                    bindings: Group::NonRecursive(HeapBinding {
+                        id: ValueId(20),
+                        rhs: HeapRhs::Constructor {
+                            constructor: ConstructorId(0),
+                            fields: vec![local(10)],
+                        },
+                    }),
+                    body: 9,
+                },
+            ]);
+        }
+        wire.bindings = vec![top(0, 0, vec![ValueId(1)], 7)];
+        compile(wire)
+    }
+
+    fn measurement_thread_cpu_ns() -> u64 {
+        let mut value = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // An independent observation, not the accounting budget's own meter.
+        let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut value) };
+        assert_eq!(
+            status,
+            0,
+            "thread CPU clock unavailable: {}",
+            std::io::Error::last_os_error()
+        );
+        u64::try_from(value.tv_sec)
+            .unwrap()
+            .checked_mul(1_000_000_000)
+            .unwrap()
+            .checked_add(u64::try_from(value.tv_nsec).unwrap())
+            .unwrap()
+    }
+
+    fn measured_cpu_call(
+        machine: &mut PreparedMachine<'_>,
+        program: ProgramId,
+        iterations: u64,
+    ) -> (u64, u64, u64) {
+        let wall = std::time::Instant::now();
+        let cpu = measurement_thread_cpu_ns();
+        let result = machine
+            .run_entry(
+                program,
+                ValueId(0),
+                &[iterations],
+                PreparedCallOptions {
+                    observation_budget: 10,
+                    collect_before_observation: false,
+                },
+                RealmId::ROOT,
+            )
+            .unwrap();
+        let cpu_ns = measurement_thread_cpu_ns().checked_sub(cpu).unwrap();
+        let wall_ns = u64::try_from(wall.elapsed().as_nanos()).unwrap();
+        assert!(matches!(
+            result.values.as_slice(),
+            [tidepool_bridge::HaskellValue::Lit(
+                tidepool_repr::Literal::LitInt(42)
+            )]
+        ));
+        (wall_ns, cpu_ns, result.collections)
+    }
+
+    #[test]
+    #[ignore = "manual CPU-accounting overhead observation; run with --run-ignored only --no-capture"]
+    fn execution_cpu_budget_paired_overhead() {
+        use crate::execution_cpu::ExecutionCpuBudget;
+        use std::sync::Arc;
+        use std::time::Duration;
+        fn median(mut values: Vec<f64>) -> f64 {
+            values.sort_by(f64::total_cmp);
+            values[values.len() / 2]
+        }
+        for allocate in [false, true] {
+            let fixture = if allocate {
+                "allocating_countdown"
+            } else {
+                "scalar_countdown"
+            };
+            let code = Arc::new(cpu_measurement_program(allocate));
+            let machine_options = PreparedMachineOptions {
+                nursery_bytes: 64 * 1024,
+            };
+            // Calibration, installation and warmup are outside every reported interval.
+            let (mut calibration, id) =
+                PreparedMachine::new_shared(code.clone(), machine_options).unwrap();
+            let mut iterations = if allocate { 10_000 } else { 1_000_000 };
+            for _ in 0..4 {
+                let (_, cpu_ns, _) = measured_cpu_call(&mut calibration, id, iterations);
+                if cpu_ns >= 150_000_000 || iterations == 100_000_000 {
+                    break;
+                }
+                iterations = ((u128::from(iterations) * 200_000_000)
+                    .div_ceil(u128::from(cpu_ns.max(1))))
+                .min(100_000_000) as u64;
+            }
+            drop(calibration);
+            let mut off_wall = Vec::new();
+            let mut on_wall = Vec::new();
+            let mut off_cpu = Vec::new();
+            let mut on_cpu = Vec::new();
+            let mut pair_cpu_percent = Vec::new();
+            let mut pair_wall_percent = Vec::new();
+            for pair in 0..9 {
+                let mut times = [(0, 0); 2];
+                for active in if pair % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                } {
+                    let (mut machine, id) =
+                        PreparedMachine::new_shared(code.clone(), machine_options).unwrap();
+                    if active {
+                        machine.set_invocation_cpu_budget(Some(Arc::new(
+                            ExecutionCpuBudget::new(Duration::from_secs(3600)).unwrap(),
+                        )));
+                    }
+                    let _ = measured_cpu_call(&mut machine, id, iterations);
+                    let (wall_ns, cpu_ns, collections) =
+                        measured_cpu_call(&mut machine, id, iterations);
+                    if allocate {
+                        assert!(collections > 0, "allocating fixture must execute actual GC");
+                    }
+                    times[usize::from(active)] = (wall_ns, cpu_ns);
+                    eprintln!("cpu-budget-sample fixture={fixture} pair={pair} active={active} iterations={iterations} result=42 wall_ns={wall_ns} thread_cpu_ns={cpu_ns} collections={collections}");
+                }
+                let [(wall_off, cpu_off), (wall_on, cpu_on)] = times;
+                off_wall.push(wall_off as f64);
+                on_wall.push(wall_on as f64);
+                off_cpu.push(cpu_off as f64);
+                on_cpu.push(cpu_on as f64);
+                pair_cpu_percent.push(100.0 * (cpu_on as f64 / cpu_off as f64 - 1.0));
+                pair_wall_percent.push(100.0 * (wall_on as f64 / wall_off as f64 - 1.0));
+            }
+            eprintln!("cpu-budget-summary fixture={fixture} pairs=9 iterations={iterations} off_wall_median_ns={} on_wall_median_ns={} off_cpu_median_ns={} on_cpu_median_ns={} paired_cpu_median_percent={} paired_wall_median_percent={}",
+                median(off_wall), median(on_wall), median(off_cpu), median(on_cpu), median(pair_cpu_percent), median(pair_wall_percent));
+        }
+        // This isolates enabled accounting from disabled accounting in CURRENT
+        // code, not overhead against prechange code without the poll/depth branch.
+        // Neither an ordinary-test threshold nor an end-to-end performance claim.
+    }
+
     #[test]
     #[ignore = "manual compilation cost observation; run with --run-ignored only --no-capture"]
     fn foreign_dispatch_cost_on_freer_artifact() {
