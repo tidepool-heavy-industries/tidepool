@@ -9452,110 +9452,116 @@ where
         })))
     }
 
-    async fn run_receiver(
-        &mut self,
-        kernel: &KernelContext,
-        context: &ActorSessionContext,
+    #[inline(never)]
+    fn run_receiver<'a>(
+        &'a mut self,
+        kernel: &'a KernelContext,
+        context: &'a ActorSessionContext,
         caller: Option<ActorRef>,
-        ancestry: &crate::CallAncestry,
+        ancestry: &'a crate::CallAncestry,
         request: MailboxValue,
-    ) -> Result<(Option<MailboxValue>, KernelStep<()>), ResidentActorWorkbenchError> {
-        let receiver = match std::mem::replace(&mut self.standing, ResidentStanding::Boot) {
-            ResidentStanding::Receiving(receiver) => receiver,
-            standing => {
-                self.standing = standing;
-                return Err(ResidentActorWorkbenchError::ActorProtocol(
-                    "actor has no installed mailbox receiver".into(),
-                ));
-            }
-        };
-        let request = self
-            .environment
-            .runner
-            .transfer_mailbox_value(
-                context.clone(),
-                request,
-                context.placement.session,
-                context.placement.resource_scope,
-            )
-            .await?;
-        let request = Arc::new(request.into_custody());
-
-        let handler_realm = RealmId::fresh();
-        let mut outcome = self
-            .environment
-            .runner
-            .run_rooted_application(
-                context.clone(),
-                Arc::clone(&receiver.handler),
-                request,
-                handler_realm,
-            )
-            .await?;
-        if caller.is_some() {
-            // The synchronous RPC remains owned while the handler performs
-            // effects. Its first suspension need not be the eventual reply.
-            while self
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<(Option<MailboxValue>, KernelStep<()>), ResidentActorWorkbenchError>,
+    > {
+        Box::pin(async move {
+            let receiver = match std::mem::replace(&mut self.standing, ResidentStanding::Boot) {
+                ResidentStanding::Receiving(receiver) => receiver,
+                standing => {
+                    self.standing = standing;
+                    return Err(ResidentActorWorkbenchError::ActorProtocol(
+                        "actor has no installed mailbox receiver".into(),
+                    ));
+                }
+            };
+            let request = self
                 .environment
                 .runner
-                .kernel_boundary(context.clone(), &outcome)
-                .await?
-                .is_none()
-            {
-                let boundary = self
+                .transfer_mailbox_value(
+                    context.clone(),
+                    request,
+                    context.placement.session,
+                    context.placement.resource_scope,
+                )
+                .await?;
+            let request = Arc::new(request.into_custody());
+
+            let handler_realm = RealmId::fresh();
+            let mut outcome = self
+                .environment
+                .runner
+                .run_rooted_application(
+                    context.clone(),
+                    Arc::clone(&receiver.handler),
+                    request,
+                    handler_realm,
+                )
+                .await?;
+            if caller.is_some() {
+                // The synchronous RPC remains owned while the handler performs
+                // effects. Its first suspension need not be the eventual reply.
+                while self
                     .environment
-                    .boundary_runner()
-                    .capture_boundary(context.clone(), outcome, handler_realm)
-                    .await?;
-                outcome = self
-                    .resolve_effect(
+                    .runner
+                    .kernel_boundary(context.clone(), &outcome)
+                    .await?
+                    .is_none()
+                {
+                    let boundary = self
+                        .environment
+                        .boundary_runner()
+                        .capture_boundary(context.clone(), outcome, handler_realm)
+                        .await?;
+                    outcome = self
+                        .resolve_effect(
+                            kernel,
+                            context,
+                            self.actor_effect_owner(context.actor)?,
+                            ancestry,
+                            boundary,
+                        )
+                        .await?;
+                }
+            }
+            if caller.is_none()
+                && self
+                    .environment
+                    .runner
+                    .kernel_boundary(context.clone(), &outcome)
+                    .await?
+                    .is_none()
+            {
+                let step = self
+                    .advance_cast_handler(
                         kernel,
                         context,
-                        self.actor_effect_owner(context.actor)?,
                         ancestry,
-                        boundary,
+                        SuspendedCast {
+                            receiver: receiver.clone(),
+                            handler_realm,
+                            cleanup: None,
+                        },
+                        outcome,
                     )
                     .await?;
+                return Ok((None, step));
             }
-        }
-        if caller.is_none()
-            && self
-                .environment
-                .runner
-                .kernel_boundary(context.clone(), &outcome)
-                .await?
-                .is_none()
-        {
-            let step = self
-                .advance_cast_handler(
-                    kernel,
-                    context,
+            self.finish_receiver(
+                kernel,
+                context,
+                ReceiverSettlement {
+                    caller,
                     ancestry,
-                    SuspendedCast {
-                        receiver: receiver.clone(),
+                    suspended: SuspendedCast {
+                        receiver,
                         handler_realm,
                         cleanup: None,
                     },
                     outcome,
-                )
-                .await?;
-            return Ok((None, step));
-        }
-        self.finish_receiver(
-            kernel,
-            context,
-            ReceiverSettlement {
-                caller,
-                ancestry,
-                suspended: SuspendedCast {
-                    receiver,
-                    handler_realm,
-                    cleanup: None,
                 },
-                outcome,
-            },
-        )
-        .await
+            )
+            .await
+        })
     }
 
     async fn finish_receiver(
@@ -9662,108 +9668,112 @@ where
         Ok((reply, step))
     }
 
-    async fn advance_cast_handler(
-        &mut self,
-        kernel: &KernelContext,
-        context: &ActorSessionContext,
-        ancestry: &crate::CallAncestry,
+    #[inline(never)]
+    fn advance_cast_handler<'a>(
+        &'a mut self,
+        kernel: &'a KernelContext,
+        context: &'a ActorSessionContext,
+        ancestry: &'a crate::CallAncestry,
         suspended: SuspendedCast,
         mut outcome: ResidentOutcome,
-    ) -> Result<KernelStep<()>, ResidentActorWorkbenchError> {
-        loop {
-            if self
-                .environment
-                .runner
-                .kernel_boundary(context.clone(), &outcome)
-                .await?
-                .is_some()
-            {
-                let (_, step) = self
-                    .finish_receiver(
-                        kernel,
-                        context,
-                        ReceiverSettlement {
-                            caller: None,
-                            ancestry,
-                            suspended,
-                            outcome,
-                        },
-                    )
-                    .await?;
-                return Ok(step);
-            }
-            let boundary = self
-                .environment
-                .boundary_runner()
-                .capture_boundary(context.clone(), outcome, suspended.handler_realm)
-                .await?;
-            match boundary {
-                ResidentActorBoundary::AgentSession(session) => {
-                    let parked = self
-                        .park_interactive(kernel, context, session, None)
-                        .await?;
-                    if let InteractivePark::Cancelled(request) = parked {
-                        let claim = self
-                            .environment
-                            .requests
-                            .begin_cancellation_acknowledgement(context.actor, request)
-                            .map_err(|error| {
-                                ResidentActorWorkbenchError::ActorProtocol(format!(
-                                    "queued cancellation acknowledgement failed: {error:?}"
-                                ))
-                            })?;
-                        let retired = self
-                            .environment
-                            .runner
-                            .retire_cast_handler(
-                                context.clone(),
-                                suspended.receiver.continuation.clone(),
-                                suspended.handler_realm,
-                            )
-                            .await;
-                        match retired {
-                            Ok(()) => {
-                                self.set_standing(
-                                    context.actor,
-                                    ResidentStanding::Receiving(suspended.receiver),
-                                );
-                                let notifications = self
-                                    .environment
-                                    .requests
-                                    .finish_cancellation_acknowledgement(claim);
-                                self.publish_watch_notifications(notifications).await;
-                                return Ok(KernelStep::Continue(()));
-                            }
-                            Err(error) => {
-                                self.suspended_cast = Some(suspended);
-                                self.environment
-                                    .requests
-                                    .rollback_cancellation_acknowledgement(claim);
-                                return Err(error);
-                            }
-                        }
-                    }
-                    if self.suspended_cast.replace(suspended).is_some() {
-                        return Err(ResidentActorWorkbenchError::ActorProtocol(
-                            "actor parked a second mailbox handler before resuming the first"
-                                .into(),
-                        ));
-                    }
-                    return Ok(KernelStep::Continue(()));
-                }
-                boundary => {
-                    outcome = self
-                        .resolve_effect(
+    ) -> futures_util::future::BoxFuture<'a, Result<KernelStep<()>, ResidentActorWorkbenchError>>
+    {
+        Box::pin(async move {
+            loop {
+                if self
+                    .environment
+                    .runner
+                    .kernel_boundary(context.clone(), &outcome)
+                    .await?
+                    .is_some()
+                {
+                    let (_, step) = self
+                        .finish_receiver(
                             kernel,
                             context,
-                            self.actor_effect_owner(context.actor)?,
-                            ancestry,
-                            boundary,
+                            ReceiverSettlement {
+                                caller: None,
+                                ancestry,
+                                suspended,
+                                outcome,
+                            },
                         )
                         .await?;
+                    return Ok(step);
+                }
+                let boundary = self
+                    .environment
+                    .boundary_runner()
+                    .capture_boundary(context.clone(), outcome, suspended.handler_realm)
+                    .await?;
+                match boundary {
+                    ResidentActorBoundary::AgentSession(session) => {
+                        let parked = self
+                            .park_interactive(kernel, context, session, None)
+                            .await?;
+                        if let InteractivePark::Cancelled(request) = parked {
+                            let claim = self
+                                .environment
+                                .requests
+                                .begin_cancellation_acknowledgement(context.actor, request)
+                                .map_err(|error| {
+                                    ResidentActorWorkbenchError::ActorProtocol(format!(
+                                        "queued cancellation acknowledgement failed: {error:?}"
+                                    ))
+                                })?;
+                            let retired = self
+                                .environment
+                                .runner
+                                .retire_cast_handler(
+                                    context.clone(),
+                                    suspended.receiver.continuation.clone(),
+                                    suspended.handler_realm,
+                                )
+                                .await;
+                            match retired {
+                                Ok(()) => {
+                                    self.set_standing(
+                                        context.actor,
+                                        ResidentStanding::Receiving(suspended.receiver),
+                                    );
+                                    let notifications = self
+                                        .environment
+                                        .requests
+                                        .finish_cancellation_acknowledgement(claim);
+                                    self.publish_watch_notifications(notifications).await;
+                                    return Ok(KernelStep::Continue(()));
+                                }
+                                Err(error) => {
+                                    self.suspended_cast = Some(suspended);
+                                    self.environment
+                                        .requests
+                                        .rollback_cancellation_acknowledgement(claim);
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        if self.suspended_cast.replace(suspended).is_some() {
+                            return Err(ResidentActorWorkbenchError::ActorProtocol(
+                                "actor parked a second mailbox handler before resuming the first"
+                                    .into(),
+                            ));
+                        }
+                        return Ok(KernelStep::Continue(()));
+                    }
+                    boundary => {
+                        outcome = self
+                            .resolve_effect(
+                                kernel,
+                                context,
+                                self.actor_effect_owner(context.actor)?,
+                                ancestry,
+                                boundary,
+                            )
+                            .await?;
+                    }
                 }
             }
-        }
+        })
     }
 
     fn settle_fragment_effects<'a>(
@@ -15633,6 +15643,55 @@ async fn tracked_stopped_projection(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn receiver_operations_heap_own_their_state() {
+        use super::*;
+        fn output_size<A, F: std::future::Future>(_: impl FnOnce(A) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        type Behavior = ResidentKernelBehavior<frunk::HNil, tidepool_mcp::CapturedOutput>;
+        type Inputs = (
+            &'static mut Behavior,
+            &'static KernelContext,
+            &'static ActorSessionContext,
+            &'static crate::CallAncestry,
+        );
+        let receive = output_size(
+            |(behavior, kernel, context, ancestry, request): (
+                &'static mut Behavior,
+                &'static KernelContext,
+                &'static ActorSessionContext,
+                &'static crate::CallAncestry,
+                MailboxValue,
+            )| behavior.run_receiver(kernel, context, None, ancestry, request),
+        );
+        let advance = output_size(
+            |((behavior, kernel, context, ancestry), suspended, outcome): (
+                Inputs,
+                SuspendedCast,
+                ResidentOutcome,
+            )| {
+                behavior.advance_cast_handler(kernel, context, ancestry, suspended, outcome)
+            },
+        );
+        let handle_size = std::mem::size_of::<futures_util::future::BoxFuture<'static, ()>>();
+        assert_eq!(
+            receive, handle_size,
+            "fresh receiver callers retain only its future handle"
+        );
+        assert_eq!(
+            advance, handle_size,
+            "fresh and resumed casts retain only the handler future handle"
+        );
+        println!(
+            "receiver={receive} advance={advance} boundary={} outcome={} message={} error={}",
+            std::mem::size_of::<ResidentActorBoundary>(),
+            std::mem::size_of::<ResidentOutcome>(),
+            std::mem::size_of::<crate::KernelMessage>(),
+            std::mem::size_of::<KernelBehaviorError>()
+        );
+    }
+
     #[test]
     fn finalization_failure_receipt_consumes_output_once_without_success() {
         use super::*;
