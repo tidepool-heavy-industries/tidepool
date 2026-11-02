@@ -26826,17 +26826,11 @@ let private = Arc::new(private);
         ).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[tokio::test]
     async fn compiled_quoted_tools_preserve_ephemeral_replacement_and_refuse_fresh_imports() {
-        // Poll actual generation preparation on a default-sized worker stack,
-        // rather than on the test harness thread that drives block_on.
-        tokio::spawn(async {
-            with_test_compiler_owner(|preparation_client|
-                compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(preparation_client.clone(), Some(crate::ActorPersistencePolicy::Ephemeral), None),
-            ).await
-        })
-        .await
-        .unwrap();
+        with_test_compiler_owner(|preparation_client|
+            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(preparation_client.clone(), Some(crate::ActorPersistencePolicy::Ephemeral), None),
+        ).await;
     }
 
     #[test]
