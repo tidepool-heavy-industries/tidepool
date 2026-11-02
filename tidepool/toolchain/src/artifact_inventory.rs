@@ -22,8 +22,10 @@ mod native_occurrence_conflict;
 pub(crate) use compiler_projection::assert_occurrence_merge_diagnostics;
 pub(crate) use compiler_projection::ExpectedCheckedValueClosure;
 pub use native_occurrence_conflict::{
-    NativeOccurrenceConflict, NativeOccurrenceConflictEvidence, NativeOccurrenceConflictSite,
-    NativeOccurrenceOrigin, NativeOccurrenceWitness, NativeSlotDifference, NativeSlotEvidence,
+    AcquiredHomeComparison, AcquiredHomeConflict, AcquiredHomeConflictReason,
+    AcquiredHomeProductOrigin, AcquiredHomeWitness, NativeOccurrenceConflict,
+    NativeOccurrenceConflictEvidence, NativeOccurrenceConflictSite, NativeOccurrenceOrigin,
+    NativeOccurrenceWitness, NativeSlotDifference, NativeSlotEvidence,
 };
 mod native_availability;
 pub(crate) use compiler_projection::{
@@ -1739,6 +1741,8 @@ pub enum ProgramExtensionRefusal {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArtifactInventoryFailure {
     #[error("{conflict}")]
+    AcquiredHomeConflict { conflict: Box<AcquiredHomeConflict> },
+    #[error("{conflict}")]
     NativeOccurrenceConflict {
         conflict: Box<NativeOccurrenceConflict>,
     },
@@ -2111,6 +2115,14 @@ impl ArtifactInventoryError {
     /// Only immutable evidence from the refused admission is retained. Reading
     /// these diagnostics cannot admit either artifact or change its scope.
     pub(crate) fn retain_owner_conflict(&self, root: &std::path::Path) -> std::io::Result<()> {
+        if let ArtifactInventoryFailure::AcquiredHomeConflict { conflict } = &self.failure {
+            let root = root.join("owner-conflict");
+            std::fs::create_dir(&root)?;
+            return std::fs::write(
+                root.join("index.json"),
+                serde_json::to_vec_pretty(conflict).map_err(std::io::Error::other)?,
+            );
+        }
         if let ArtifactInventoryFailure::NativeOccurrenceConflict { conflict } = &self.failure {
             let root = root.join("owner-conflict");
             std::fs::create_dir(&root)?;

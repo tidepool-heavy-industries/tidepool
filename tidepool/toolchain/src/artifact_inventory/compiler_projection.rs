@@ -715,6 +715,65 @@ impl AcquiredNativeClosures {
         else {
             return Err(failure("acquired HOME lookup changed occurrence kind"));
         };
+        let conflict = |reason| {
+            let comparison = held.compare_issuance(product);
+            let rows = prior.issued_home_row().zip(incoming.issued_home_row());
+            let imports = rows.map(|(held, row)| held.compare_imports(row));
+            let witness =
+                |binding,
+                 product: &crate::certified_products::PendingCertifiedGroup,
+                 code: &crate::linked_native::AcquiredNativeCode| {
+                    let origin = match product.origin() {
+                        crate::certified_products::ProductOrigin::Fresh => {
+                            AcquiredHomeProductOrigin::Fresh
+                        }
+                        crate::certified_products::ProductOrigin::Cached => {
+                            AcquiredHomeProductOrigin::Cached
+                        }
+                        crate::certified_products::ProductOrigin::RetainedCore => {
+                            AcquiredHomeProductOrigin::RetainedCore
+                        }
+                    };
+                    AcquiredHomeWitness {
+                        binding,
+                        origin,
+                        module_version: product.owner().module_version.0,
+                        interface_sha256: product.owner().skinny_iface_sha256,
+                        product_sha256: product.owner().product_sha256,
+                        code: *code.code().id().as_bytes(),
+                        closure: *code.closure().identity(),
+                    }
+                };
+            let conflict = AcquiredHomeConflict {
+                reason,
+                existing: witness(held_binding, held, prior),
+                incoming: witness(binding, product, incoming),
+                comparison: AcquiredHomeComparison {
+                    same_origin: comparison.same_origin,
+                    same_owner: comparison.same_owner,
+                    same_group_allocation: comparison.same_group_allocation,
+                    same_pending_imports_allocation: comparison.same_pending_imports_allocation,
+                    same_site_metadata: comparison.same_site_metadata,
+                    groups_equal: comparison.groups_equal,
+                    pending_imports_equal: comparison.pending_imports_equal,
+                    existing_selected_row: prior.issued_home_row().is_some(),
+                    incoming_selected_row: incoming.issued_home_row().is_some(),
+                    same_selected_issuance: rows
+                        .map(|(held, row)| held.same_selected_issuance(row)),
+                    selected_imports_equal: imports
+                        .as_ref()
+                        .map(|facts| facts.selected_imports_equal),
+                    original_imports_equal: imports
+                        .as_ref()
+                        .map(|facts| facts.original_imports_equal),
+                },
+            };
+            tracing::warn!(target: "tidepool::artifact_inventory::occurrence_conflict",
+                conflict_json = %conflict.compact_evidence(), "acquired HOME comparison refused");
+            admission_failure(ArtifactInventoryFailure::AcquiredHomeConflict {
+                conflict: Box::new(conflict),
+            })
+        };
         if held_binding != binding
             || !held.same_issuance(product)
             || !prior
@@ -722,12 +781,17 @@ impl AcquiredNativeClosures {
                 .zip(incoming.issued_home_row())
                 .is_some_and(|(held, row)| held.same_selected_issuance(row))
         {
-            return Err(failure(
-                "acquired HOME binding has competing physical occurrences",
-            ));
+            let reason = if held_binding != binding {
+                AcquiredHomeConflictReason::Binding
+            } else if !held.same_issuance(product) {
+                AcquiredHomeConflictReason::PhysicalIssuance
+            } else {
+                AcquiredHomeConflictReason::SelectedRow
+            };
+            return Err(conflict(reason));
         }
         if prior.code().id() != incoming.code().id() {
-            return Err(failure("acquired HOME binding has competing linked code"));
+            return Err(conflict(AcquiredHomeConflictReason::LinkedCode));
         }
         Ok(())
     }
@@ -8204,8 +8268,12 @@ mod tests {
                     .same_selected_issuance(right.issued_home_row().unwrap()));
             }
             assert!(
-                matches!(held.append(&incoming), Err(CompileError::ExtractFailed(detail))
-                if detail.ends_with("acquired HOME binding has competing physical occurrences"))
+                matches!(held.append(&incoming), Err(CompileError::ArtifactInventory(error))
+                if matches!(&error.failure, ArtifactInventoryFailure::AcquiredHomeConflict { conflict }
+                    if conflict.reason == AcquiredHomeConflictReason::PhysicalIssuance
+                    && conflict.existing.binding == conflict.incoming.binding
+                    && conflict.existing.code == conflict.incoming.code
+                    && conflict.comparison.same_selected_issuance == Some(false)))
             );
             let mut held_support = CompilerSourceSupport::empty().reopen();
             held_support.append_acquired_closures(&held).unwrap();

@@ -2433,8 +2433,14 @@ pub(crate) struct NativeGroupIssuanceComparison {
     pub(crate) same_owner: bool,
     pub(crate) same_group_allocation: bool,
     pub(crate) same_pending_imports_allocation: bool,
+    pub(crate) same_site_metadata: bool,
     pub(crate) groups_equal: bool,
     pub(crate) pending_imports_equal: bool,
+}
+
+pub(crate) struct SelectedNativeImportsComparison {
+    pub(crate) selected_imports_equal: bool,
+    pub(crate) original_imports_equal: bool,
 }
 
 impl PendingCertifiedGroup {
@@ -2459,6 +2465,7 @@ impl PendingCertifiedGroup {
             same_owner: self.owner == other.owner,
             same_group_allocation: Arc::ptr_eq(&self.group, &other.group),
             same_pending_imports_allocation: Arc::ptr_eq(&self.imports, &other.imports),
+            same_site_metadata: self.site_metadata == other.site_metadata,
             groups_equal: self.group == other.group,
             pending_imports_equal: self.imports == other.imports,
         }
@@ -12221,6 +12228,13 @@ impl AcquiredHomeCodeGrant {
 }
 
 impl IssuedSelectedNativeGroup {
+    pub(crate) fn compare_imports(&self, other: &Self) -> SelectedNativeImportsComparison {
+        SelectedNativeImportsComparison {
+            selected_imports_equal: self.imports == other.imports,
+            original_imports_equal: self.original_imports == other.original_imports,
+        }
+    }
+
     /// Physical issuance and its ordered selected destinations are inseparable.
     pub(crate) fn same_selected_issuance(&self, other: &Self) -> bool {
         self.matches_selected_product(&other.product, &other.imports)

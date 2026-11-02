@@ -551,9 +551,40 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
                     let refusal_roles = context.compiler_input_roles();
                     let stale = context.clone().with_published_source_originals(&pre_recovery_publication)
                         .map(|_| ());
-                    prop_assert!(matches!(&stale, Err(CompileError::ExtractFailed(detail))
-                        if detail == "artifact inventory: acquired HOME binding has competing physical occurrences"),
+                    prop_assert!(matches!(&stale, Err(CompileError::ArtifactInventory(error))
+                        if matches!(&error.failure, crate::artifact_inventory::ArtifactInventoryFailure::AcquiredHomeConflict { conflict }
+                            if conflict.reason == crate::artifact_inventory::AcquiredHomeConflictReason::PhysicalIssuance)),
                         "pre-recovery publication remains a distinct acquired owner: {stale:?}");
+                    let error = stale.unwrap_err();
+                    let diagnostic = crate::failclass::classify_compile(&error);
+                    prop_assert_eq!(diagnostic.class, crate::failclass::FailureClass::VersionSkew);
+                    let CompileError::ArtifactInventory(error) = error else { unreachable!() };
+                    let crate::artifact_inventory::ArtifactInventoryFailure::AcquiredHomeConflict { conflict } = &error.failure else { unreachable!() };
+                    prop_assert_eq!(conflict.existing.binding, conflict.incoming.binding);
+                    prop_assert_eq!(conflict.existing.code, conflict.incoming.code);
+                    prop_assert!(conflict.comparison.same_origin && conflict.comparison.same_owner
+                        && conflict.comparison.same_site_metadata && conflict.comparison.groups_equal
+                        && conflict.comparison.pending_imports_equal);
+                    prop_assert!(!conflict.comparison.same_group_allocation
+                        || !conflict.comparison.same_pending_imports_allocation);
+                    prop_assert_eq!(conflict.comparison.same_selected_issuance, Some(false));
+                    prop_assert_eq!(conflict.comparison.selected_imports_equal, Some(true));
+                    prop_assert_eq!(conflict.comparison.original_imports_equal, Some(true));
+                    let operation = InventoryOperation::new(Default::default());
+                    for (source, observed) in [(&context, &conflict.existing), (pre_recovery_publication.context().as_ref(), &conflict.incoming)] {
+                        let acquired = source.compiler_source_support().acquired_native_closures()
+                            .group_owner(observed.binding, &operation).unwrap().expect("reported occurrence belongs to actual failed side");
+                        let crate::linked_native::NativeCodeGrant::Home { binding, product } = acquired.grant() else { unreachable!() };
+                        prop_assert_eq!(observed.binding, binding);
+                        prop_assert_eq!(observed.module_version, product.owner().module_version.0);
+                        prop_assert_eq!(observed.interface_sha256, product.owner().skinny_iface_sha256);
+                        prop_assert_eq!(observed.product_sha256, product.owner().product_sha256);
+                        prop_assert_eq!(observed.code, *acquired.code().id().as_bytes());
+                        prop_assert_eq!(observed.closure, *acquired.closure().identity());
+                    }
+                    prop_assert!(matches!(diagnostic.cause,
+                        Some(crate::failclass::CompileFailureCause::ArtifactInventory { failure, native_refusal: None })
+                        if failure == error.failure), "classification preserves exact typed HOME conflict");
                     prop_assert!(context.same_authenticated_context(&before_refusal));
                     prop_assert_eq!(context.artifact_view().capture_graph_selection(), refusal_graph);
                     prop_assert_eq!(context.compiler_input_roles(), refusal_roles);

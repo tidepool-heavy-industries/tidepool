@@ -8,6 +8,90 @@ use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum AcquiredHomeConflictReason {
+    Binding,
+    PhysicalIssuance,
+    SelectedRow,
+    LinkedCode,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcquiredHomeProductOrigin {
+    Fresh,
+    Cached,
+    RetainedCore,
+}
+
+/// Fixed observations of one already acquired HOME occurrence, without its
+/// code, selected imports, source or physical acquisition owner.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcquiredHomeWitness {
+    pub binding: NativeGroupBinding,
+    pub origin: AcquiredHomeProductOrigin,
+    pub module_version: [u8; 32],
+    pub interface_sha256: [u8; 32],
+    pub product_sha256: [u8; 32],
+    pub code: [u8; 32],
+    pub closure: [u8; 32],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcquiredHomeComparison {
+    pub same_origin: bool,
+    pub same_owner: bool,
+    pub same_group_allocation: bool,
+    pub same_pending_imports_allocation: bool,
+    pub same_site_metadata: bool,
+    pub groups_equal: bool,
+    pub pending_imports_equal: bool,
+    pub existing_selected_row: bool,
+    pub incoming_selected_row: bool,
+    pub same_selected_issuance: Option<bool>,
+    pub selected_imports_equal: Option<bool>,
+    pub original_imports_equal: Option<bool>,
+}
+
+/// Diagnostic facts from the failed comparison, never a replacement issuer.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcquiredHomeConflict {
+    pub reason: AcquiredHomeConflictReason,
+    pub existing: AcquiredHomeWitness,
+    pub incoming: AcquiredHomeWitness,
+    pub comparison: AcquiredHomeComparison,
+}
+
+impl AcquiredHomeConflict {
+    pub fn compact_evidence(&self) -> serde_json::Value {
+        use serde_json::json;
+        fn witness(value: &AcquiredHomeWitness) -> serde_json::Value {
+            json!({
+                "artifact":Hex(&value.binding.binding.artifact().0).to_string(),
+                "selection":Hex(&value.binding.binding.selection().0).to_string(),
+                "ordinal":value.binding.original_ordinal, "origin":value.origin,
+                "module_version":Hex(&value.module_version).to_string(),
+                "interface_sha256":Hex(&value.interface_sha256).to_string(),
+                "product_sha256":Hex(&value.product_sha256).to_string(),
+                "code":Hex(&value.code).to_string(), "closure":Hex(&value.closure).to_string(),
+            })
+        }
+        json!({"reason":self.reason, "existing":witness(&self.existing),
+            "incoming":witness(&self.incoming), "comparison":self.comparison})
+    }
+}
+
+impl fmt::Display for AcquiredHomeConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let encoded = serde_json::to_string(&self.compact_evidence()).map_err(|_| fmt::Error)?;
+        write!(f, "acquired HOME conflict {encoded}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NativeOccurrenceConflictSite {
     HeldPackageDependency,
     SelectedHomeHistory,
@@ -380,5 +464,83 @@ mod tests {
             1,
             "no code or source dump"
         );
+    }
+
+    #[test]
+    fn acquired_home_conflict_preserves_typed_reason_and_bounded_metadata() {
+        let NativeOccurrenceId::Home(binding) = maximal_conflict().occurrence else {
+            unreachable!()
+        };
+        let witness = AcquiredHomeWitness {
+            binding,
+            origin: AcquiredHomeProductOrigin::RetainedCore,
+            module_version: [255; 32],
+            interface_sha256: [255; 32],
+            product_sha256: [255; 32],
+            code: [255; 32],
+            closure: [255; 32],
+        };
+        for reason in [
+            AcquiredHomeConflictReason::Binding,
+            AcquiredHomeConflictReason::PhysicalIssuance,
+            AcquiredHomeConflictReason::SelectedRow,
+            AcquiredHomeConflictReason::LinkedCode,
+        ] {
+            let conflict = AcquiredHomeConflict {
+                reason,
+                existing: witness.clone(),
+                incoming: witness.clone(),
+                comparison: AcquiredHomeComparison {
+                    same_origin: true,
+                    same_owner: true,
+                    same_group_allocation: false,
+                    same_pending_imports_allocation: false,
+                    same_site_metadata: true,
+                    groups_equal: true,
+                    pending_imports_equal: true,
+                    existing_selected_row: true,
+                    incoming_selected_row: true,
+                    same_selected_issuance: Some(false),
+                    selected_imports_equal: Some(true),
+                    original_imports_equal: Some(true),
+                },
+            };
+            assert!(serde_json::to_vec(&conflict).unwrap().len() <= 8192);
+            assert!(conflict.to_string().len() <= 4096);
+            let compact = conflict.compact_evidence();
+            assert_eq!(compact["existing"]["artifact"], Hex(&[255; 32]).to_string());
+            assert_eq!(
+                compact["incoming"]["selection"],
+                Hex(&[255; 32]).to_string()
+            );
+            assert_eq!(compact["existing"]["ordinal"], u32::MAX);
+            let failure = ArtifactInventoryFailure::AcquiredHomeConflict {
+                conflict: Box::new(conflict.clone()),
+            };
+            let error = admission_failure(failure.clone());
+            let diagnostic = crate::failclass::classify_compile(&error);
+            let cause = diagnostic.cause.as_ref().unwrap();
+            let decoded: crate::failclass::CompileFailureCause =
+                serde_json::from_slice(&serde_json::to_vec(cause).unwrap()).unwrap();
+            assert_eq!(&decoded, cause);
+            assert_eq!(
+                diagnostic.class,
+                crate::failclass::FailureClass::VersionSkew
+            );
+            assert!(matches!(diagnostic.cause,
+                Some(crate::failclass::CompileFailureCause::ArtifactInventory { failure: observed, native_refusal: None })
+                if observed == failure));
+            let crate::CompileError::ArtifactInventory(error) = error else {
+                unreachable!()
+            };
+            let root = tempfile::tempdir().unwrap();
+            error.retain_owner_conflict(root.path()).unwrap();
+            let directory = root.path().join("owner-conflict");
+            let restored: AcquiredHomeConflict =
+                serde_json::from_slice(&std::fs::read(directory.join("index.json")).unwrap())
+                    .unwrap();
+            assert_eq!(restored, conflict);
+            assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+        }
     }
 }
