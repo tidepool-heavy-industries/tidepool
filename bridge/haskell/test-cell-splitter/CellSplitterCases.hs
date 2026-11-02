@@ -648,13 +648,13 @@ programOriginalImportsCompilation = bracket temporary removeDirectoryRecursive $
   writeFile first (unlines
     [ "{-# LANGUAGE DuplicateRecordFields #-}"
     , "module Tidepool.Session.Lib.G1 (a,T(..),RecordA(..),RecordB(..)) where"
-    , "data T = Old", "data RecordA = RecordA {field :: Int}", "data RecordB = RecordB {field :: Int}"
+    , "data T = Old", "data RecordA = RecordA {field :: Int}", "data RecordB = RecordB {field :: Int, summary :: Int}"
     , "a :: Int", "a = 1", "__result = (0 :: Int)" ])
   writeFile second "module Tidepool.Session.Lib.G2 (b,c) where\nb :: Int\nb = 2\nc :: Int\nc = 3\n__result = (0 :: Int)\n"
   writeFile shadow (unlines
-    [ "module Tidepool.Session.Lib.G3 (a,T(..),RecordA(..)) where"
+    [ "module Tidepool.Session.Lib.G3 (a,T(..),RecordA(..),summary) where"
     , "data T = New", "data RecordA = RecordA {field :: Bool}"
-    , "a :: Bool", "a = True", "__result = (0 :: Int)" ])
+    , "a :: Bool", "a = True", "summary :: Int -> Int", "summary value = value + 1", "__result = (0 :: Int)" ])
   writeFile facade (unlines
     [ "module Tidepool.Session.Lib.G0 (module Tidepool.Session.Lib.G1,module Tidepool.Session.Lib.G2) where"
     , "import Tidepool.Session.Lib.G1", "import Tidepool.Session.Lib.G2" ])
@@ -685,7 +685,7 @@ programOriginalImportsCompilation = bracket temporary removeDirectoryRecursive $
         exports <- interfaceExports environment iface
         pure (mi_module iface,mi_iface_hash (mi_final_exts iface),exports))
         ["Tidepool.Session.Lib.G0","Tidepool.Session.Lib.G3"]
-      writeFile target (source "(a,Tidepool.Session.Lib.G1.a + b + c + Restricted.b)")
+      writeFile target (source "(a,Tidepool.Session.Lib.G1.a + b + c + Restricted.b + summary 4 + Tidepool.Session.Lib.G1.summary (RecordB 6 7))")
       libdir <- getLibdir
       transformed <- runGhc (Just libdir) $ do
         setSession environment
