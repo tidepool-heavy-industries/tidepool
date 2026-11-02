@@ -105,7 +105,8 @@ fn decoding_refuses_ambiguous_authority_before_shape() {
     let beta_value = HaskellValue::Con(beta_id, vec![dummy.clone(), dummy]);
     assert!(matches!(
         Alpha::from_value(&beta_value, &table),
-        Err(BridgeError::UnknownDataCon(id)) if id == beta_id
+        Err(BridgeError::AmbiguousDataConNameArity { candidates, .. })
+            if candidates.contains(&table.get(beta_id).unwrap().identity)
     ));
 }
 
@@ -241,4 +242,42 @@ fn unknown_name_reports_arity() {
         }
         other => panic!("expected UnknownDataConNameArity, got {:?}", other),
     }
+}
+
+#[derive(Debug, PartialEq, Eq, FromHaskell)]
+enum AmbiguousThenUnique {
+    #[haskell(name = "Read")]
+    Read(i64),
+    Accepted,
+}
+
+#[test]
+fn unrelated_ambiguous_variant_does_not_hide_a_later_unique_constructor() {
+    let (mut table, _, _) = ambiguous_table();
+    let id = DataConId(300);
+    table
+        .insert_checked(DataCon {
+            identity: tidepool_repr::execution_schema::testing::metadata_identity(
+                tidepool_repr::execution_schema::SymbolIdentity {
+                    unit: "fixture".into(),
+                    module: "Independent".into(),
+                    namespace: "constructor".into(),
+                    occurrence: "Accepted".into(),
+                    record_parent: None,
+                },
+                "Unique",
+            ),
+            id,
+            name: "Accepted".into(),
+            tag: 1,
+            rep_arity: 0,
+            field_bangs: Vec::new(),
+            qualified_name: Some("Independent.Accepted".into()),
+            type_name: "Unique".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        AmbiguousThenUnique::from_value(&HaskellValue::Con(id, Vec::new()), &table).unwrap(),
+        AmbiguousThenUnique::Accepted
+    );
 }

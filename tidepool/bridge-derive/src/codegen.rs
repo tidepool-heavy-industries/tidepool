@@ -214,8 +214,9 @@ pub fn generate_from_haskell(info: &EnumInfo) -> TokenStream {
         // from this compilation's table, even when the value being decoded is
         // a LATER variant whose constructor IS present. Matching on the bare
         // `Result` instead means a missing constructor just skips to the next
-        // variant; only `Err(UnknownDataCon)` after every variant has had a
-        // turn is a genuine decode failure.
+        // variant. Ambiguity that includes the actual constructor remains a
+        // typed refusal; ambiguity for an unrelated variant must not prevent
+        // a later unique constructor from matching.
         let lookup = emit_datacon_lookup(
             haskell_module,
             haskell_name,
@@ -225,8 +226,8 @@ pub fn generate_from_haskell(info: &EnumInfo) -> TokenStream {
         );
 
         match_arms.push(quote! {
-            if let Ok(variant_id) = #lookup {
-                if *id == variant_id {
+            match #lookup {
+                Ok(variant_id) if *id == variant_id => {
                     if fields.len() != #haskell_arity {
                         return Err(tidepool_bridge::BridgeError::ArityMismatch {
                             con: *id,
@@ -236,6 +237,14 @@ pub fn generate_from_haskell(info: &EnumInfo) -> TokenStream {
                     }
                     return Ok(#construction);
                 }
+                Err(source) => {
+                    if let tidepool_bridge::BridgeError::AmbiguousDataConNameArity { candidates, .. } = &source {
+                        if table.get(*id).is_some_and(|actual| candidates.contains(&actual.identity)) {
+                            return Err(source);
+                        }
+                    }
+                }
+                _ => {}
             }
         });
     }
