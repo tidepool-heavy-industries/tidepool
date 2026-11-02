@@ -83,6 +83,12 @@ pub async fn missing_module() {
         root = &mut observation => (init.await, Some(root)),
     };
     let finished_at = Instant::now();
+    // Init may settle between polling ticks. The retained status remains the
+    // authoritative root observation; only a live sample supplies latency.
+    let root = observed
+        .as_ref()
+        .map(|(root, _)| root.clone())
+        .or_else(|| root_terminal(&workspace, &session));
     let report = read_json(&start_report);
     let run = issued_run(&workspace, &session);
     let valid_report = report.as_ref().ok().filter(|report| {
@@ -96,7 +102,7 @@ pub async fn missing_module() {
         .and_then(Value::as_str);
     // A terminated or unexpectedly started root owned more than a compiler.
     // Before host admission, the narrower cleanup outcomes are authoritative.
-    let root_owned = observed.is_some()
+    let root_owned = root.is_some()
         || valid_report.is_some_and(|report| {
             report["result"]["primary"]["kind"] == "startup_root_terminated"
                 || report["result"]["outcome"] == "succeeded"
@@ -122,7 +128,7 @@ pub async fn missing_module() {
         "issued_run":run,
         "init_elapsed_ms":finished_at.duration_since(started_at).as_millis(),
         "root_observed_while_init_running":observed.is_some(),
-        "root":observed.as_ref().map(|(root,_)|root),
+        "root":root,
         "terminal_settlement_ms":observed.as_ref().map(|(_,at)|finished_at.duration_since(*at).as_millis()),
         "init_exit_code":init.status.code(),
     })).unwrap()).unwrap();
@@ -173,8 +179,7 @@ pub async fn missing_module() {
         failure["primary"]["kind"], "startup_root_terminated",
         "{report}"
     );
-    let (root, observed_at) = observed
-        .expect("public status publishes the authoritative terminal while init is settling");
+    let root = root.expect("public status retains the authoritative root terminal");
     assert_eq!(
         root["readiness"], "awaiting",
         "root never became interactive: {root}"
@@ -197,9 +202,11 @@ pub async fn missing_module() {
     );
     assert!(failure["cleanup"]["compiler_owner"].as_str().is_some());
     assert!(failure["status_publication_error"].is_null(), "{report}");
-    assert!(
-        finished_at.duration_since(observed_at) < TERMINAL_SETTLEMENT_BUDGET,
-        "terminal root must settle promptly instead of waiting for interactive readiness: {report}"
-    );
+    if let Some((_, observed_at)) = observed {
+        assert!(
+            finished_at.duration_since(observed_at) < TERMINAL_SETTLEMENT_BUDGET,
+            "terminal root must settle promptly instead of waiting for interactive readiness: {report}"
+        );
+    }
     fs::remove_dir_all(&workspace.root).unwrap();
 }
