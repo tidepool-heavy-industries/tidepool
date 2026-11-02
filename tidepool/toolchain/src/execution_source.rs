@@ -2406,6 +2406,9 @@ impl CertifiedExecutionSourceGraph {
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }
+    pub(crate) fn bytes_owned(&self) -> Arc<[u8]> {
+        Arc::clone(&self.bytes)
+    }
     /// Capture unchanged graph bytes beside a request's metadata envelope.
     /// The descriptor path transports this already authenticated digest.
     pub(crate) fn capture_descriptor(&self, root: &Path) -> std::io::Result<PathBuf> {

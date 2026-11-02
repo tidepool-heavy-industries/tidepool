@@ -499,7 +499,6 @@ impl OriginalDraft {
 #[derive(Clone, Debug)]
 pub struct CertifiedJoinedInterface {
     facts: Arc<JoinedInterfaceBytes>,
-    type_transport: Arc<crate::declaration_context::original_inputs::TypeInputTransportMemo>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JoinedInterfaceBytes {
@@ -531,18 +530,37 @@ impl CertifiedJoinedInterface {
     ) -> Result<
         Vec<(
             crate::declaration_context::original_inputs::OriginalInputKind,
-            crate::owned_input_arena::OwnedInputSlice,
+            crate::owned_input_arena::OwnedInputPayload,
         )>,
         crate::owned_input_arena::ArenaError,
     > {
         use crate::declaration_context::original_inputs::OriginalInputKind as K;
-        self.type_transport.acquire(
-            &[
-                (K::Interface, self.interface_bytes()),
-                (K::Packages, self.package_imports_bytes()),
-            ],
-            max_bytes,
-        )
+        let parts = vec![
+            (
+                K::Interface,
+                self.interface_bytes.clone(),
+                self.lexical_descriptor.interface_sha256,
+            ),
+            (
+                K::Packages,
+                self.package_imports_bytes.clone(),
+                self.lexical_descriptor.package_imports_sha256,
+            ),
+        ];
+        let length = parts
+            .iter()
+            .try_fold(0u64, |n, (_, bytes, _)| n.checked_add(bytes.len() as u64))
+            .ok_or(crate::owned_input_arena::ArenaError::RangeOverflow)?;
+        if length > max_bytes {
+            return Err(crate::owned_input_arena::ArenaError::RangeOutsideArena);
+        }
+        parts
+            .into_iter()
+            .map(|(kind, bytes, seal)| {
+                crate::owned_input_arena::OwnedInputPayload::from_verified_bytes(bytes, seal)
+                    .map(|payload| (kind, payload))
+            })
+            .collect()
     }
 
     pub(crate) fn from_certification(
@@ -600,7 +618,6 @@ impl CertifiedJoinedInterface {
         let value_descriptor =
             make_descriptor(crate::artifact_inventory::ArtifactKind::ValueInterface);
         Ok(Self {
-            type_transport: Arc::default(),
             facts: Arc::new(JoinedInterfaceBytes {
                 toolchain_identity_sha256: producer,
                 unit,

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::CompileError;
 use ciborium::value::Value;
@@ -40,74 +40,6 @@ impl OriginalInputKind {
     }
 }
 
-/// Physical transport for one immutable TYPE issuer. The memo does not keep
-/// files alive; receiving Worlds and in-flight transactions own their leases.
-#[derive(Debug, Default)]
-pub(crate) struct TypeInputTransportMemo {
-    slices: Mutex<
-        Vec<(
-            OriginalInputKind,
-            crate::owned_input_arena::WeakOwnedInputSlice,
-        )>,
-    >,
-}
-
-impl TypeInputTransportMemo {
-    pub(crate) fn acquire(
-        &self,
-        parts: &[(OriginalInputKind, &[u8])],
-        max_bytes: u64,
-    ) -> Result<
-        Vec<(OriginalInputKind, crate::owned_input_arena::OwnedInputSlice)>,
-        crate::owned_input_arena::ArenaError,
-    > {
-        use crate::owned_input_arena::{ArenaError, OwnedInputArenaBuilder};
-        if max_bytes > i64::MAX as u64 {
-            return Err(ArenaError::InvalidLimit);
-        }
-        let length = parts.iter().try_fold(0u64, |total, (_, bytes)| {
-            total
-                .checked_add(bytes.len() as u64)
-                .ok_or(ArenaError::RangeOverflow)
-        })?;
-        if length > max_bytes {
-            return Err(ArenaError::RangeOutsideArena);
-        }
-        // Hold through construction so concurrent cold captures share one
-        // generation. Failed construction leaves the memo retryable.
-        // An unwind can only leave the previous sealed memo or no memo: the
-        // replacement is published after construction completes in full.
-        let mut memo = self
-            .slices
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !memo.is_empty() {
-            if let Some(slices) = memo
-                .iter()
-                .map(|(kind, slice)| slice.upgrade().map(|slice| (*kind, slice)))
-                .collect::<Option<Vec<_>>>()
-            {
-                return Ok(slices);
-            }
-        }
-        let mut builder = OwnedInputArenaBuilder::new(max_bytes)?;
-        let pending = parts
-            .iter()
-            .map(|(kind, bytes)| builder.append(bytes).map(|slice| (*kind, slice)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let arena = builder.finish()?;
-        let slices = pending
-            .into_iter()
-            .map(|(kind, pending)| arena.issue_slice(pending).map(|slice| (kind, slice)))
-            .collect::<Result<Vec<_>, _>>()?;
-        *memo = slices
-            .iter()
-            .map(|(kind, slice)| (*kind, slice.downgrade()))
-            .collect();
-        Ok(slices)
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct OriginalInputOrigin {
     pub kind: OriginalInputKind,
@@ -135,48 +67,216 @@ pub(crate) struct OriginalInputPart {
     pub path: PathBuf,
     pub sha256: String,
     pub bytes: u64,
-    pub transport: crate::owned_input_arena::OwnedInputSlice,
+    pub transport: crate::owned_input_arena::OwnedInputPayload,
 }
 
+/// Transport-neutral offsets into one request's packed arena. Allocation keys
+/// deduplicate byte storage only; image, row and selection identities stay separate.
 #[derive(Default)]
-pub(crate) struct OriginalInputArenaTable(BTreeMap<PathBuf, (usize, u64)>);
-
+pub(crate) struct OriginalInputArenaTable {
+    offsets: BTreeMap<usize, u64>,
+    payloads: Vec<crate::owned_input_arena::OwnedInputPayload>,
+    extent: u64,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct OriginalInputAcquisition {
+    payloads: Vec<crate::owned_input_arena::OwnedInputPayload>,
+    extent: u64,
+    images: Vec<Value>,
+    #[cfg(test)]
+    durable: bool,
+}
 impl OriginalInputArenaTable {
     fn location(
         &mut self,
-        slice: &crate::owned_input_arena::OwnedInputSlice,
+        payload: &crate::owned_input_arena::OwnedInputPayload,
     ) -> Result<Value, CompileError> {
-        let next = self.0.len();
-        if next >= 4096 && !self.0.contains_key(slice.endpoint()) {
-            return Err(super::failure("original input arena table exceeds bound"));
-        }
-        let (index, extent) = self
-            .0
-            .entry(slice.endpoint().to_owned())
-            .or_insert((next, slice.arena_len()));
-        if *extent != slice.arena_len() {
-            return Err(super::failure("conflicting original input arena extent"));
-        }
+        let offset = match self.offsets.get(&payload.allocation()) {
+            Some(offset) => *offset,
+            None => {
+                let offset = self.extent;
+                self.extent = self
+                    .extent
+                    .checked_add(payload.len())
+                    .ok_or_else(|| super::failure("original input arena size overflow"))?;
+                if self.extent > i64::MAX as u64 {
+                    return Err(super::failure("original input arena exceeds bound"));
+                }
+                self.offsets.insert(payload.allocation(), offset);
+                self.payloads.push(payload.clone());
+                offset
+            }
+        };
         Ok(Value::Array(vec![
-            Value::Integer((*index as u64).into()),
-            Value::Integer(slice.offset().into()),
+            Value::Integer(0u64.into()),
+            Value::Integer(offset.into()),
         ]))
     }
-
-    pub(crate) fn acquisition(self, images: Vec<Value>) -> Result<Value, CompileError> {
-        let mut descriptors = vec![Value::Null; self.0.len()];
-        for (endpoint, (index, extent)) in self.0 {
-            descriptors[index] = Value::Array(vec![
-                super::path_value(&endpoint)?,
-                Value::Integer(extent.into()),
-            ]);
+    pub(crate) fn acquisition(
+        self,
+        images: Vec<Value>,
+    ) -> Result<OriginalInputAcquisition, CompileError> {
+        Ok(OriginalInputAcquisition {
+            payloads: self.payloads,
+            extent: self.extent,
+            images,
+            #[cfg(test)]
+            durable: false,
+        })
+    }
+}
+impl OriginalInputAcquisition {
+    #[cfg(test)]
+    pub(crate) fn durable_files() -> Self {
+        Self {
+            payloads: Vec::new(),
+            extent: 0,
+            images: Vec::new(),
+            durable: true,
         }
+    }
+    pub(crate) fn materialize(
+        &self,
+        resources: &mut tidepool_extract_cmd::CompilerInputResources,
+    ) -> Result<Value, CompileError> {
+        #[cfg(test)]
+        if self.durable {
+            return Ok(Value::Array(vec![super::text("fresh-files")]));
+        }
+        let descriptors = if self.payloads.is_empty() {
+            Vec::new()
+        } else {
+            let mut builder = crate::owned_input_arena::OwnedInputArenaBuilder::new(self.extent)?;
+            let mut pending = Vec::with_capacity(self.payloads.len());
+            for payload in &self.payloads {
+                crate::host_work::checkpoint()?;
+                pending.push(payload.append_to(&mut builder)?);
+            }
+            let arena = builder.finish()?;
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::InputArenaMaterialization,
+                1,
+            );
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::InputArenaPayloadByte,
+                self.extent,
+            );
+            let first =
+                arena.issue_slice(pending.into_iter().next().expect("nonempty acquisition"))?;
+            let descriptor = Value::Array(vec![
+                super::path_value(first.endpoint())?,
+                Value::Integer(arena.len().into()),
+            ]);
+            resources.add_file(first.compiler_file_lease());
+            vec![descriptor]
+        };
         Ok(Value::Array(vec![
             super::text("continue-originals"),
             Value::Array(descriptors),
-            Value::Array(images),
+            Value::Array(self.images.clone()),
         ]))
     }
+}
+
+/// A descriptor's immutable semantic fields surround the acquisition slot.
+/// Physical paths are emitted only for one compiler request.
+#[derive(Clone, Debug)]
+pub(crate) struct OriginalInputDescriptor {
+    before: Vec<Value>,
+    acquisition: OriginalInputAcquisition,
+    after: Vec<Value>,
+}
+pub(crate) struct MaterializedInputDescriptor {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub digest: [u8; 32],
+}
+impl OriginalInputDescriptor {
+    pub(crate) fn new(
+        before: Vec<Value>,
+        acquisition: OriginalInputAcquisition,
+        after: Vec<Value>,
+    ) -> Self {
+        Self {
+            before,
+            acquisition,
+            after,
+        }
+    }
+    pub(crate) fn materialize(
+        &self,
+        name: &str,
+        resources: &mut tidepool_extract_cmd::CompilerInputResources,
+    ) -> Result<MaterializedInputDescriptor, CompileError> {
+        let directory = Arc::new(crate::artifacts::compiler_scratch_directory()?);
+        let mut fields = self.before.clone();
+        fields.push(self.acquisition.materialize(resources)?);
+        fields.extend(self.after.iter().cloned());
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&Value::Array(fields), &mut bytes).map_err(super::failure)?;
+        let path = directory.path().join(name);
+        std::fs::write(&path, &bytes)?;
+        resources.add_directory(directory);
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+        Ok(MaterializedInputDescriptor {
+            path,
+            sha256: super::super::hex(&digest),
+            digest,
+        })
+    }
+}
+
+pub(crate) struct EncodedOriginalInputImage {
+    value: Value,
+    id: [u8; 32],
+}
+impl EncodedOriginalInputImage {
+    pub(crate) fn image_id(&self) -> [u8; 32] {
+        self.id
+    }
+    pub(crate) fn into_value(self) -> Value {
+        self.value
+    }
+}
+
+pub(crate) fn entry_payloads_owned(
+    entry: &crate::artifact_inventory::ArtifactEntry,
+) -> Result<
+    Vec<(
+        OriginalInputKind,
+        crate::owned_input_arena::OwnedInputPayload,
+    )>,
+    CompileError,
+> {
+    use crate::artifact_inventory::ArtifactPayload;
+    let mut parts = match &entry.payload {
+        ArtifactPayload::PackageCode(_) => return Ok(Vec::new()),
+        ArtifactPayload::Original(product) => product
+            .module_interface()
+            .compiler_type_transport(u64::MAX)?,
+        ArtifactPayload::Canonical(interface) => interface.compiler_type_transport(u64::MAX)?,
+        ArtifactPayload::Interface(interface, _) => interface.compiler_type_transport(u64::MAX)?,
+    };
+    if let ArtifactPayload::Original(product) = &entry.payload {
+        let anchors = product.original_byte_anchors();
+        for (kind, bytes) in [
+            (OriginalInputKind::Native, anchors[1]),
+            (OriginalInputKind::Census, anchors[3]),
+        ] {
+            let seal = match kind {
+                OriginalInputKind::Native => product.owner().product_sha256,
+                _ => <sha2::Sha256 as sha2::Digest>::digest(bytes.as_ref()).into(),
+            };
+            parts.push((
+                kind,
+                crate::owned_input_arena::OwnedInputPayload::from_verified_bytes(
+                    Arc::clone(bytes),
+                    seal,
+                )?,
+            ));
+        }
+    }
+    Ok(parts)
 }
 
 pub(crate) fn entry_payloads(
@@ -228,7 +328,7 @@ pub(crate) fn encode_image(
     mut parts: Vec<OriginalInputPart>,
     origins: Option<&OwnedOriginalInputOrigins>,
     arenas: &mut OriginalInputArenaTable,
-) -> Result<Value, CompileError> {
+) -> Result<EncodedOriginalInputImage, CompileError> {
     use super::{failure, hex, path_value, sha256, text};
     parts.sort_by(|a, b| (a.kind, &a.sha256).cmp(&(b.kind, &b.sha256)));
     if parts.is_empty()
@@ -268,37 +368,41 @@ pub(crate) fn encode_image(
     ]);
     let mut encoded = Vec::new();
     ciborium::ser::into_writer(&identity, &mut encoded).map_err(failure)?;
-    Ok(Value::Array(vec![
-        text(producer),
-        text(unit),
-        text(module),
-        text(sha256(&encoded)),
-        Value::Array(
-            parts
-                .into_iter()
-                .map(|part| {
-                    let protected = origins
-                        .into_iter()
-                        .flat_map(OwnedOriginalInputOrigins::origins)
-                        .filter(|origin| {
-                            origin.kind == part.kind
-                                && hex(&origin.sha256) == part.sha256
-                                && origin.bytes == part.bytes
-                        })
-                        .map(|origin| path_value(&origin.path))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Ok(Value::Array(vec![
-                        text(part.kind.wire_tag()),
-                        path_value(&part.path)?,
-                        text(part.sha256),
-                        Value::Integer(part.bytes.into()),
-                        Value::Array(protected),
-                        arenas.location(&part.transport)?,
-                    ]))
-                })
-                .collect::<Result<Vec<_>, CompileError>>()?,
-        ),
-    ]))
+    let id: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&encoded).into();
+    Ok(EncodedOriginalInputImage {
+        id,
+        value: Value::Array(vec![
+            text(producer),
+            text(unit),
+            text(module),
+            text(sha256(&encoded)),
+            Value::Array(
+                parts
+                    .into_iter()
+                    .map(|part| {
+                        let protected = origins
+                            .into_iter()
+                            .flat_map(OwnedOriginalInputOrigins::origins)
+                            .filter(|origin| {
+                                origin.kind == part.kind
+                                    && hex(&origin.sha256) == part.sha256
+                                    && origin.bytes == part.bytes
+                            })
+                            .map(|origin| path_value(&origin.path))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok(Value::Array(vec![
+                            text(part.kind.wire_tag()),
+                            path_value(&part.path)?,
+                            text(part.sha256),
+                            Value::Integer(part.bytes.into()),
+                            Value::Array(protected),
+                            arenas.location(&part.transport)?,
+                        ]))
+                    })
+                    .collect::<Result<Vec<_>, CompileError>>()?,
+            ),
+        ]),
+    })
 }
 
 #[cfg(test)]
@@ -308,58 +412,76 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn type_transport_memo_serializes_misses_and_releases_last_lease() {
-        use std::os::unix::fs::{FileExt, MetadataExt};
-        let memo = Arc::new(TypeInputTransportMemo::default());
-        let parts = [
-            (OriginalInputKind::Interface, b"interface".as_slice()),
-            (OriginalInputKind::Packages, b"packages".as_slice()),
-        ];
-        assert!(matches!(
-            memo.acquire(&[(OriginalInputKind::Interface, b"".as_slice())], 17),
-            Err(crate::owned_input_arena::ArenaError::EmptyPart)
-        ));
-        for _ in 0..3 {
-            let barrier = Arc::new(std::sync::Barrier::new(8));
-            let threads = (0..8)
-                .map(|_| {
-                    let memo = Arc::clone(&memo);
-                    let barrier = Arc::clone(&barrier);
-                    std::thread::spawn(move || {
-                        barrier.wait();
-                        memo.acquire(&parts, 17).unwrap()
-                    })
+    fn immutable_inputs_pack_once_per_request_and_release_with_resources() {
+        use crate::owned_input_arena::OwnedInputPayload;
+        fn owned_fds() -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+                .filter(|path| {
+                    path.to_string_lossy()
+                        .contains("memfd:tidepool-owned-compiler-inputs")
                 })
-                .collect::<Vec<_>>();
-            let batches = threads
-                .into_iter()
-                .map(|thread| thread.join().unwrap())
-                .collect::<Vec<_>>();
-            let file = batches[0][0].1.compiler_file_lease();
-            let inode = file.metadata().unwrap().ino();
-            assert!(batches.iter().flatten().all(|(_, slice)| {
-                let other = slice.compiler_file_lease();
-                Arc::ptr_eq(&file, &other) && other.metadata().unwrap().ino() == inode
-            }));
-            assert!(
-                matches!(
-                    memo.acquire(&parts, 16),
-                    Err(crate::owned_input_arena::ArenaError::RangeOutsideArena)
-                ),
-                "reuse preserves caller byte admission"
-            );
-            let weak = Arc::downgrade(&file);
-            drop(batches);
-            // A transaction may retain only the exported file, not arena metadata.
-            let reused = memo.acquire(&parts, 17).unwrap();
-            assert!(Arc::ptr_eq(&file, &reused[0].1.compiler_file_lease()));
-            let mut bytes = [0; 17];
-            file.read_exact_at(&mut bytes, 0).unwrap();
-            assert_eq!(&bytes, b"interfacepackages");
-            drop(reused);
-            drop(file);
-            assert!(weak.upgrade().is_none());
+                .count()
         }
+        let baseline = owned_fds();
+        let bytes: Arc<[u8]> = Arc::from(b"interface".as_slice());
+        let payload = OwnedInputPayload::from_bytes(bytes.clone()).unwrap();
+        let mut table = OriginalInputArenaTable::default();
+        let make = |path: &str| OriginalInputPart {
+            kind: OriginalInputKind::Interface,
+            path: path.into(),
+            sha256: super::super::hex(payload.sha256()),
+            bytes: payload.len(),
+            transport: payload.clone(),
+        };
+        let first = encode_image(
+            &"01".repeat(32),
+            "unit",
+            "First",
+            vec![make("/first.hi")],
+            None,
+            &mut table,
+        )
+        .unwrap();
+        let second = encode_image(
+            &"01".repeat(32),
+            "unit",
+            "Second",
+            vec![make("/second.hi")],
+            None,
+            &mut table,
+        )
+        .unwrap();
+        let ids = [first.image_id(), second.image_id()];
+        assert_ne!(ids[0], ids[1], "byte sharing does not merge image owners");
+        let plan = table
+            .acquisition(vec![first.into_value(), second.into_value()])
+            .unwrap();
+        let retained = (0..1024).map(|_| plan.clone()).collect::<Vec<_>>();
+        assert_eq!(owned_fds(), baseline, "retained facts have no descriptor");
+        for plan in &retained {
+            let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let value = plan.materialize(&mut resources).unwrap();
+            assert_eq!(resources.file_count(), 1);
+            assert_eq!(owned_fds(), baseline + 1);
+            let fields = value.as_array().unwrap();
+            let arena = fields[1].as_array().unwrap()[0].as_array().unwrap();
+            let endpoint = arena[0].as_text().unwrap();
+            assert_eq!(std::fs::read(endpoint).unwrap(), bytes.as_ref());
+            assert_eq!(
+                fields[2].as_array().unwrap()[0].as_array().unwrap()[3],
+                super::super::text(super::super::hex(&ids[0]))
+            );
+            drop(resources);
+            assert_eq!(
+                owned_fds(),
+                baseline,
+                "request lease does not survive in the retained plan"
+            );
+        }
+        assert_eq!(payload.bytes(), b"interface");
     }
 
     proptest! {
@@ -372,18 +494,15 @@ mod tests {
         ) {
             let seal = super::super::sha256(&bytes);
             let producer = "07".repeat(32);
-            let mut builder = crate::owned_input_arena::OwnedInputArenaBuilder::new(1024).unwrap();
-            let pending = builder.append(&bytes).unwrap();
-            let arena = builder.finish().unwrap();
-            let transport = arena.issue_slice(pending).unwrap();
+            let transport = crate::owned_input_arena::OwnedInputPayload::from_bytes(bytes.clone().into()).unwrap();
             let mut arenas = OriginalInputArenaTable::default();
             let part = |path: &str| OriginalInputPart {kind:OriginalInputKind::Interface,
                 path:PathBuf::from(path),sha256:seal.clone(),bytes:bytes.len() as u64,transport:transport.clone()};
             let image = encode_image(&producer,"home",&module,vec![part("/original.hi")],None,&mut arenas).unwrap();
             let relocated = encode_image(&producer,"home",&module,vec![part(&format!("/receiving-{alias}.hi"))],None,&mut arenas).unwrap();
-            let identity = |image: &Value| image.as_array().unwrap()[3].clone();
+            let identity = |image: &EncodedOriginalInputImage| image.image_id();
             prop_assert_eq!(identity(&image),identity(&relocated));
-            prop_assert_ne!(&image.as_array().unwrap()[4],&relocated.as_array().unwrap()[4]);
+            prop_assert_ne!(&image.value.as_array().unwrap()[4],&relocated.value.as_array().unwrap()[4]);
             let other_owner = encode_image(&producer,"other-home",&module,vec![part("/original.hi")],None,&mut arenas).unwrap();
             prop_assert_ne!(identity(&image),identity(&other_owner));
             let other_producer = encode_image(&"08".repeat(32),"home",&module,vec![part("/original.hi")],None,&mut arenas).unwrap();

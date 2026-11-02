@@ -788,6 +788,7 @@ pub fn load_selected_production_entry(
     };
     let offer = SelectedModuleCandidateOffer {
         offer,
+        exact: None,
         selected_session_values: SelectedSessionValueOwners::capture(std::iter::empty())
             .expect("validated retained-entry format has no session selections"),
     };

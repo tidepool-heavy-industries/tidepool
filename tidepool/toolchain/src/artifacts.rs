@@ -72,19 +72,13 @@ pub fn issue_host_binding_interface(
     let bound = command.bind().map_err(CompileError::CompilerEndpoint)?;
     let endpoint = crate::toolchain::AdmittedCompilerEndpoint::from_bound(bound)
         .map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
-    let offer = prototype.prepare_interface_offer(
+    let mut offer = prototype.prepare_interface_offer(
         endpoint.identity().producer_bytes(),
         admission,
         generation,
         binding,
     )?;
-    let root = offer
-        .request
-        .manifest
-        .parent()
-        .expect("owned interface input directory")
-        .parent()
-        .expect("owned interface directory");
+    let root = offer.directory.0.path();
     let manifest = root.join("host-binding-interface.cbor");
     let receipt = root.join("host-binding-interface-receipt.cbor");
     std::fs::write(&manifest, &offer.encoded)?;
@@ -96,9 +90,9 @@ pub fn issue_host_binding_interface(
         .declaration_join_out(&receipt);
     crate::paths::apply_admitted_build_products_dir(&mut command, &endpoint);
     HOST_BINDING_INTERFACE_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let run = endpoint.execute_with_input_files(
+    let run = endpoint.execute_with_input_resources(
         &command,
-        offer.request.input_transport_files(),
+        std::mem::take(&mut offer.input_resources),
         |close| settlement(close),
     )?;
     crate::diag::decode_extract_result(
@@ -153,11 +147,11 @@ pub fn check_source(
     crate::paths::apply_admitted_build_products_dir(&mut command, &endpoint);
     let offer =
         ModuleCandidateOffer::select_admitted(&endpoint, request.include, directory.path())?;
-    let offer = offer.apply_to(command, directory.path())?;
-    let command = offer.command();
-    let diagnostics = CompilerDiagnosticCapture::start(directory.path(), command);
+    let mut offer = offer.apply_to(command, directory.path())?;
+    let command = offer.command().clone();
+    let diagnostics = CompilerDiagnosticCapture::start(directory.path(), &command);
     let run = endpoint
-        .execute_with_input_files(&command, offer.input_transport_files(), |close| {
+        .execute_with_input_resources(&command, offer.take_input_resources()?, |close| {
             settlement(close)
         })
         .map_err(|error| offer.retain_execution_failure(directory.path(), &command, error))?;
@@ -595,7 +589,7 @@ pub struct ModuleCandidateOffer {
     selected: Option<Arc<module_candidates::CandidateSet>>,
     producer: Vec<u8>,
     include: Vec<PathBuf>,
-    exact: Option<crate::declaration_context::ExactCompilationRequest>,
+    exact: Option<crate::declaration_context::ExactCompilationPlan>,
     checked_values: Option<Arc<crate::checked_cell::CheckedValueInputs>>,
     activation_preview: Option<crate::activation_preview::ActivationPreviewOffer>,
 }
@@ -604,6 +598,7 @@ pub struct ModuleCandidateOffer {
 /// Construction is restricted to live request application and validated retained entries.
 pub struct SelectedModuleCandidateOffer {
     offer: ModuleCandidateOffer,
+    exact: Option<crate::declaration_context::ExactCompilationRequest>,
     selected_session_values: SelectedSessionValueOwners,
 }
 
@@ -620,6 +615,7 @@ pub struct AppliedModuleCandidateOffer {
     selected: SelectedModuleCandidateOffer,
     command: ExtractCmd,
     output_owner: Option<Arc<TempDir>>,
+    input_resources: Option<tidepool_extract_cmd::CompilerInputResources>,
 }
 
 impl std::ops::Deref for AppliedModuleCandidateOffer {
@@ -634,8 +630,16 @@ impl AppliedModuleCandidateOffer {
         &self.command
     }
 
+    pub fn take_input_resources(
+        &mut self,
+    ) -> Result<tidepool_extract_cmd::CompilerInputResources, CompileError> {
+        self.input_resources.take().ok_or_else(|| {
+            CompileError::ExtractFailed("applied request transport was already submitted".into())
+        })
+    }
+
     pub fn execute_admitted_turn(
-        &self,
+        mut self,
         endpoint: crate::toolchain::AdmittedCompilerEndpoint,
         settlement: &mut dyn FnMut(tidepool_extract_cmd::CompilerTransactionClose),
     ) -> Result<AdmittedTurnOutput, CompileError> {
@@ -656,10 +660,9 @@ impl AppliedModuleCandidateOffer {
             ));
         }
         let diagnostics = CompilerDiagnosticCapture::start(directory.path(), &self.command);
+        let input_resources = self.take_input_resources()?;
         let run = endpoint
-            .execute_with_input_files(&self.command, self.input_transport_files(), |close| {
-                settlement(close)
-            })
+            .execute_with_input_resources(&self.command, input_resources, |close| settlement(close))
             .map_err(|error| {
                 self.retain_execution_failure(directory.path(), &self.command, error)
             })?;
@@ -1385,24 +1388,6 @@ impl ModuleCandidateOffer {
         )
     }
 
-    /// Physical transport leases carry no selection or compiler authority.
-    /// Execution transfers these exact files into the compiler close owner.
-    pub fn input_transport_files(&self) -> Vec<Arc<std::fs::File>> {
-        let mut files = self
-            .exact
-            .as_ref()
-            .map_or_else(Vec::new, |request| request.input_transport_files());
-        if let Some(selected) = &self.selected {
-            files.extend(
-                selected
-                    .input_transport
-                    .iter()
-                    .map(|slice| slice.compiler_file_lease()),
-            );
-        }
-        files
-    }
-
     pub fn select_admitted(
         endpoint: &crate::toolchain::AdmittedCompilerEndpoint,
         include: &[PathBuf],
@@ -1665,24 +1650,6 @@ impl ModuleCandidateOffer {
 
     /// Read the compiler's distinct no-program result after a successful
     /// preview request. Missing native display evidence cannot become Opaque.
-    pub fn activation_preview_unavailable(&self, root: &Path) -> Result<bool, CompileError> {
-        match &self.activation_preview {
-            Some(preview) => {
-                let exact = self.exact.as_ref().expect("preview has exact offer");
-                exact.validate_artifacts()?;
-                preview.unavailable(root, &exact.request_sha256)
-            }
-            _ => {
-                if root.join("activation-preview-unavailable.cbor").exists() {
-                    return Err(CompileError::ExtractFailed(
-                        "non-preview output advertised preview evidence".into(),
-                    ));
-                }
-                Ok(false)
-            }
-        }
-    }
-
     /// Retained checked-cell artifact root. Only the sealed request manifest
     /// authorizes inputs from this directory; new directory members do not.
     pub fn checked_value_root(&self) -> Option<&Path> {
@@ -1699,7 +1666,7 @@ impl ModuleCandidateOffer {
         stderr: &[u8],
         error: CompileError,
     ) -> CompileError {
-        retain_compiler_failure_inner(directory, Some(stderr), error, Some(self), command)
+        retain_compiler_failure_inner(directory, Some(stderr), error, Some(self), None, command)
     }
 
     /// Preserve the typed request and selected inputs when transport fails
@@ -1710,7 +1677,7 @@ impl ModuleCandidateOffer {
         command: &ExtractCmd,
         error: CompileError,
     ) -> CompileError {
-        retain_compiler_failure_inner(directory, None, error, Some(self), command)
+        retain_compiler_failure_inner(directory, None, error, Some(self), None, command)
     }
 
     fn retain_checked_inputs(&self, destination: &Path) -> std::io::Result<()> {
@@ -1732,8 +1699,14 @@ impl ModuleCandidateOffer {
             timing::InvocationTiming::start_scoped("products.offer.apply", "diagnostics_preparing");
         let capture = CompilerDiagnosticCapture::preparing(preparation_directory, &command);
         timing.advance("apply_exact_input");
+        let mut input_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let result = (|| {
-            if let Some(exact) = &self.exact {
+            let physical_exact = self
+                .exact
+                .as_ref()
+                .map(|plan| plan.materialize(&mut input_resources))
+                .transpose()?;
+            if let Some(exact) = &physical_exact {
                 let retained_policy = if self.activation_preview.is_some() {
                     crate::declaration_context::RetainedGenerationPolicy::PureActivationPreview
                 } else {
@@ -1745,20 +1718,24 @@ impl ModuleCandidateOffer {
             if let Some(manifest) = self.manifest_path() {
                 command.module_candidates(manifest);
             }
-            SelectedSessionValueOwners::from_command(&command).map_err(CompileError::from)
+            let selection =
+                SelectedSessionValueOwners::from_command(&command).map_err(CompileError::from)?;
+            Ok((selection, physical_exact))
         })();
         match result {
-            Ok(selected_session_values) => {
+            Ok((selected_session_values, exact)) => {
                 timing.advance("diagnostics_prepared");
                 capture.prepared(preparation_directory, &command);
                 timing.finish(true);
                 Ok(AppliedModuleCandidateOffer {
                     selected: SelectedModuleCandidateOffer {
                         offer: self,
+                        exact,
                         selected_session_values,
                     },
                     command,
                     output_owner: None,
+                    input_resources: Some(input_resources),
                 })
             }
             Err(error) => {
@@ -1811,6 +1788,70 @@ impl ModuleCandidateOffer {
         Ok(applied)
     }
 
+    pub fn manifest_path(&self) -> Option<&Path> {
+        self.selected
+            .as_ref()
+            .map(|set| set.manifest_path.as_path())
+    }
+
+    pub fn has_candidates(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|set| !set.by_owner.is_empty())
+    }
+}
+
+impl SelectedModuleCandidateOffer {
+    pub fn retain_failure(
+        &self,
+        directory: &Path,
+        command: &ExtractCmd,
+        stderr: &[u8],
+        error: CompileError,
+    ) -> CompileError {
+        retain_compiler_failure_inner(
+            directory,
+            Some(stderr),
+            error,
+            Some(&self.offer),
+            self.exact.as_ref(),
+            command,
+        )
+    }
+    pub fn retain_execution_failure(
+        &self,
+        directory: &Path,
+        command: &ExtractCmd,
+        error: CompileError,
+    ) -> CompileError {
+        retain_compiler_failure_inner(
+            directory,
+            None,
+            error,
+            Some(&self.offer),
+            self.exact.as_ref(),
+            command,
+        )
+    }
+
+    pub fn activation_preview_unavailable(&self, root: &Path) -> Result<bool, CompileError> {
+        match &self.activation_preview {
+            Some(preview) => {
+                let exact = self.exact.as_ref().expect("preview has exact offer");
+                exact.validate_artifacts()?;
+                preview.unavailable(root, &exact.request_sha256)
+            }
+            _ => {
+                if root.join("activation-preview-unavailable.cbor").exists() {
+                    return Err(CompileError::ExtractFailed(
+                        "non-preview output advertised preview evidence".into(),
+                    ));
+                }
+                Ok(false)
+            }
+        }
+    }
+
     pub fn exact_scope_path(&self) -> Option<&Path> {
         self.exact
             .as_ref()
@@ -1843,20 +1884,6 @@ impl ModuleCandidateOffer {
         request.validate_outputs(source_directory)
     }
 
-    pub fn manifest_path(&self) -> Option<&Path> {
-        self.selected
-            .as_ref()
-            .map(|set| set.manifest_path.as_path())
-    }
-
-    pub fn has_candidates(&self) -> bool {
-        self.selected
-            .as_ref()
-            .is_some_and(|set| !set.by_owner.is_empty())
-    }
-}
-
-impl SelectedModuleCandidateOffer {
     fn read_admitted_turn(
         &self,
         directory: &Path,
@@ -4108,7 +4135,7 @@ fn compile_invocation_inner(
         cmd.certify_home_products();
     }
     invocation_timing.advance("exact_input_preparation");
-    let exact_request = if let Some(ref context) = exact_context {
+    let exact_plan = if let Some(ref context) = exact_context {
         let endpoint = cmd.bind().map_err(CompileError::CompilerEndpoint)?;
         crate::toolchain::admit_bound_endpoint(&endpoint)
             .map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
@@ -4135,10 +4162,6 @@ fn compile_invocation_inner(
                 private,
             )?;
         let request = request.with_source_search_context(inv.include);
-        request.apply_to(
-            &mut cmd,
-            crate::declaration_context::RetainedGenerationPolicy::PreserveCertifiedDemand,
-        )?;
         Some(request)
     } else {
         None
@@ -4189,6 +4212,15 @@ fn compile_invocation_inner(
                 _ => crate::paths::apply_build_products_dir(&mut cmd, &endpoint),
             }
 
+            let mut input_resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let exact_request = exact_plan
+                .as_ref()
+                .map(|plan| plan.materialize(&mut input_resources))
+                .transpose()
+                .map_err(CompileAttemptError::Diagnostic)?;
+            if let Some(request) = &exact_request {
+                request.apply_to(&mut cmd, crate::declaration_context::RetainedGenerationPolicy::PreserveCertifiedDemand).map_err(CompileAttemptError::Diagnostic)?;
+            }
             invocation_timing.advance("candidate_selection");
             let candidate_set = if allow_candidates {
                 module_candidates::select_configured(
@@ -4217,6 +4249,7 @@ fn compile_invocation_inner(
                         None,
                         error,
                         None,
+                        exact_request.as_ref(),
                         &cmd,
                     ))
                 })?;
@@ -4242,20 +4275,14 @@ fn compile_invocation_inner(
                     settlement: recipient,
                     ..
                 } => {
-                    let mut files = exact_request
-                        .as_ref()
-                        .map_or_else(Vec::new, |request| request.input_transport_files());
                     if let Some(selected) = &candidate_set {
-                        files.extend(
-                            selected
-                                .input_transport
-                                .iter()
-                                .map(|slice| slice.compiler_file_lease()),
-                        );
+                        for slice in &selected.input_transport {
+                            input_resources.add_file(slice.compiler_file_lease());
+                        }
                     }
-                    CompileError::compiler_invocation_result(endpoint.execute_with_input_files(
+                    CompileError::compiler_invocation_result(endpoint.execute_with_input_resources(
                         &cmd,
-                        files,
+                        input_resources,
                         |close| recipient(close),
                     ))
                 }
@@ -4285,6 +4312,7 @@ fn compile_invocation_inner(
                     producer,
                     candidate_set,
                     deployment,
+                    exact_request,
                 )
             })
         },
@@ -4305,7 +4333,8 @@ fn compile_invocation_inner(
             return Err(error.into_compile_error());
         }
     };
-    let (cmd, selected_session_values, run, producer, candidate_set, deployment) = attempt;
+    let (cmd, selected_session_values, run, producer, candidate_set, deployment, exact_request) =
+        attempt;
     invocation_timing.advance("output_acquisition");
 
     if let Some(request) = exact_request.as_ref() {
@@ -4445,6 +4474,7 @@ fn compile_invocation_inner(
                 .admit_build_action(source_path, inv.include, inv.source)?;
             }
             let offer = SelectedModuleCandidateOffer {
+                exact: None,
                 offer: ModuleCandidateOffer {
                     selected: candidate_set.map(Arc::new),
                     producer: producer.to_vec(),
@@ -4880,7 +4910,7 @@ pub fn retain_compiler_failure(
     stderr: &[u8],
     error: CompileError,
 ) -> CompileError {
-    retain_compiler_failure_inner(directory, Some(stderr), error, None, command)
+    retain_compiler_failure_inner(directory, Some(stderr), error, None, None, command)
 }
 
 fn retain_compiler_failure_inner(
@@ -4888,12 +4918,13 @@ fn retain_compiler_failure_inner(
     stderr: Option<&[u8]>,
     error: CompileError,
     offer: Option<&ModuleCandidateOffer>,
+    exact: Option<&crate::declaration_context::ExactCompilationRequest>,
     command: &ExtractCmd,
 ) -> CompileError {
     if std::env::var("TIDEPOOL_KEEP_TEST_LOGS").as_deref() != Ok("1") {
         return error;
     }
-    match retain_failed_compiler_artifacts(directory, offer, command) {
+    match retain_failed_compiler_artifacts(directory, offer, exact, command) {
         Ok(retained) => {
             if let Some(stderr) = stderr {
                 if let Err(failure) = std::fs::write(retained.join("compiler.stderr"), stderr) {
@@ -4934,6 +4965,7 @@ fn retain_compiler_failure_inner(
 fn retain_failed_compiler_artifacts(
     directory: &Path,
     offer: Option<&ModuleCandidateOffer>,
+    exact: Option<&crate::declaration_context::ExactCompilationRequest>,
     command: &ExtractCmd,
 ) -> std::io::Result<PathBuf> {
     let retained_root = match std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT") {
@@ -4944,13 +4976,13 @@ fn retain_failed_compiler_artifacts(
     std::fs::create_dir_all(&retained_root)?;
     let retained = TempDir::new_in(&retained_root)?;
     let mut source_retention_issues = Vec::new();
-    if let Some(offer) = offer {
-        if let Some(exact) = &offer.exact {
-            if let Err(failure) = exact.retain_input_diagnostics(retained.path()) {
-                tracing::warn!(%failure, "could not retain original exact request diagnostics");
-                source_retention_issues.push(format!("exact request diagnostics: {failure}"));
-            }
+    if let Some(exact) = exact {
+        if let Err(failure) = exact.retain_input_diagnostics(retained.path()) {
+            tracing::warn!(%failure, "could not retain original exact request diagnostics");
+            source_retention_issues.push(format!("exact request diagnostics: {failure}"));
         }
+    }
+    if let Some(offer) = offer {
         if let Some(selected) = &offer.selected {
             if let Err(failure) = selected.retain_evidence_diagnostics(retained.path()) {
                 tracing::warn!(%failure, "could not retain original selected candidate evidence");

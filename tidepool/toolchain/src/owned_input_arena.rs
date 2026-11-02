@@ -36,6 +36,60 @@ pub(crate) enum ArenaError {
     Io(#[from] io::Error),
 }
 
+/// Immutable payload custody. Exact row and selection authority remains with
+/// the issuing artifact; this owner carries bytes, never a descriptor.
+#[derive(Clone)]
+pub(crate) struct OwnedInputPayload {
+    bytes: Arc<[u8]>,
+    sha256: [u8; 32],
+}
+impl std::fmt::Debug for OwnedInputPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedInputPayload")
+            .field("bytes", &self.len())
+            .field("sha256", &self.sha256)
+            .finish()
+    }
+}
+impl OwnedInputPayload {
+    pub(crate) fn from_bytes(bytes: Arc<[u8]>) -> Result<Self, ArenaError> {
+        if bytes.is_empty() {
+            return Err(ArenaError::EmptyPart);
+        }
+        let sha256 = Sha256::digest(&bytes).into();
+        Ok(Self { bytes, sha256 })
+    }
+    /// The caller owns the already verified immutable byte/seal pairing. This
+    /// transports that seal; receiving compiler admission still validates bytes.
+    pub(crate) fn from_verified_bytes(
+        bytes: Arc<[u8]>,
+        sha256: [u8; 32],
+    ) -> Result<Self, ArenaError> {
+        if bytes.is_empty() {
+            return Err(ArenaError::EmptyPart);
+        }
+        Ok(Self { bytes, sha256 })
+    }
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub(crate) fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    pub(crate) fn sha256(&self) -> &[u8; 32] {
+        &self.sha256
+    }
+    pub(crate) fn allocation(&self) -> usize {
+        self.bytes.as_ptr() as usize
+    }
+    pub(crate) fn append_to(
+        &self,
+        builder: &mut OwnedInputArenaBuilder,
+    ) -> Result<PendingInputSlice, ArenaError> {
+        builder.append_hashed(&self.bytes, self.sha256)
+    }
+}
+
 /// A generation is mutable only while this affine builder owns it. Empty
 /// generations may be sealed, but empty input parts are explicitly refused.
 #[derive(Debug)]
@@ -148,6 +202,14 @@ impl OwnedInputArenaBuilder {
     }
 
     pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<PendingInputSlice, ArenaError> {
+        self.append_hashed(bytes, Sha256::digest(bytes).into())
+    }
+
+    fn append_hashed(
+        &mut self,
+        bytes: &[u8],
+        sha256: [u8; 32],
+    ) -> Result<PendingInputSlice, ArenaError> {
         if self.incomplete_write {
             return Err(ArenaError::IncompleteWrite);
         }
@@ -160,7 +222,7 @@ impl OwnedInputArenaBuilder {
             generation: Arc::clone(&self.generation),
             offset: self.extent,
             length,
-            sha256: Sha256::digest(bytes).into(),
+            sha256,
         };
         self.extent = end;
         Ok(pending)

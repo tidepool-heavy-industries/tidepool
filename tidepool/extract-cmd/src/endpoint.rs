@@ -1652,6 +1652,52 @@ impl Drop for DirectEndpoint {
     }
 }
 
+/// Request transport resources transferred together to the existing compiler
+/// transaction before submission. They carry no artifact or selection authority.
+#[derive(Default)]
+pub struct CompilerInputResources {
+    files: Vec<Arc<File>>,
+    directories: Vec<Arc<tempfile::TempDir>>,
+}
+impl std::fmt::Debug for CompilerInputResources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompilerInputResources")
+            .field("files", &self.files.len())
+            .field("directories", &self.directories.len())
+            .finish()
+    }
+}
+impl CompilerInputResources {
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+    pub fn add_file(&mut self, file: Arc<File>) {
+        self.files.push(file);
+    }
+    pub fn add_directory(&mut self, directory: Arc<tempfile::TempDir>) {
+        self.directories.push(directory);
+    }
+    pub fn extend(&mut self, other: Self) {
+        self.files.extend(other.files);
+        self.directories.extend(other.directories);
+    }
+    pub fn retain_in_transaction(self) -> Result<(), Self> {
+        TRANSACTION_SCOPE.with(|scope| {
+            let mut scope = scope.borrow_mut();
+            let Some(scope) = scope.as_mut() else {
+                return Err(self);
+            };
+            for file in self.files {
+                scope.input_custody.insert(file);
+            }
+            for directory in self.directories {
+                scope.input_custody.insert_directory(directory);
+            }
+            Ok(())
+        })
+    }
+}
+
 impl CompilerEndpoint {
     #[tracing::instrument(
         target = "exomonad_harness::timing",
@@ -2004,6 +2050,21 @@ impl CompilerEndpoint {
         self.invoke_with_input_files(cmd, input_files, close_sink, |endpoint| {
             endpoint.execute(cmd)
         })
+    }
+
+    pub fn execute_with_input_resources(
+        self,
+        cmd: &ExtractCmd,
+        resources: CompilerInputResources,
+        close_sink: impl FnOnce(CompilerTransactionClose),
+    ) -> CompilerTransactionOutcome<Result<ExtractRun, SpawnError>> {
+        self.invoke_with_input_resources(
+            cmd,
+            resources.files,
+            resources.directories,
+            close_sink,
+            |endpoint| endpoint.execute(cmd),
+        )
     }
 
     /// Keep path-based compiler inputs under their issuing temporary directory.

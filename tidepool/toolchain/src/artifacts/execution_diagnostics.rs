@@ -62,8 +62,8 @@ impl InputArtifactDiagnostics {
         Ok(serde_json::json!({"file": name, "sha256": sha256, "bytes": bytes.len()}))
     }
 
-    /// Observe the issued sealed ranges through their retained file owners,
-    /// before transaction END can close descriptors. Paths are labels only.
+    /// Observe retained immutable payloads. Physical request leases are separate;
+    /// receiving paths are diagnostic labels, never selection authority.
     pub(crate) fn original_parts(
         &mut self,
         producer: &[u8; 32],
@@ -72,11 +72,9 @@ impl InputArtifactDiagnostics {
         parts: &[crate::declaration_context::original_inputs::OriginalInputPart],
     ) -> io::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::{FileExt, MetadataExt};
         let result = (|| {
             for part in parts {
                 let receiving_alias = diagnostic_path(&part.path)?;
-                let transport_endpoint = diagnostic_path(part.transport.endpoint())?;
                 if self.part_records >= ENTRY_LIMIT || part.bytes > self.remaining {
                     return Err(io::Error::other(
                         "owned input observations exceed diagnostic bound",
@@ -90,11 +88,6 @@ impl InputArtifactDiagnostics {
                     part.sha256.len(),
                     part.kind.wire_tag().len(),
                     part.path.as_os_str().as_encoded_bytes().len(),
-                    part.transport
-                        .endpoint()
-                        .as_os_str()
-                        .as_encoded_bytes()
-                        .len(),
                 ]
                 .into_iter()
                 .try_fold(0u64, |n, len| n.checked_add(len as u64))
@@ -110,32 +103,22 @@ impl InputArtifactDiagnostics {
                         "owned input bytes and metadata exceed diagnostic bound",
                     ));
                 }
-                let file = part.transport.compiler_file_lease();
-                let meta = file.metadata()?;
-                let offset = part.transport.offset();
-                if meta.len() != part.transport.arena_len()
-                    || offset
-                        .checked_add(part.bytes)
-                        .is_none_or(|end| end > meta.len())
-                    || part.bytes != part.transport.len()
-                {
+                if part.bytes != part.transport.len() {
                     return Err(io::Error::other(
-                        "issued input range differs from its actual file",
+                        "issued input differs from immutable payload",
                     ));
                 }
-                let mut bytes = vec![0; usize::try_from(part.bytes).map_err(io::Error::other)?];
-                file.read_exact_at(&mut bytes, offset)?;
+                let bytes = part.transport.bytes();
                 if crate::checked_cell::hash(&bytes) != part.sha256 {
                     return Err(io::Error::other(
                         "issued input observation has a different hash",
                     ));
                 }
                 let body = self.bytes(part.kind.wire_tag(), &bytes)?;
-                let record = serde_json::json!({"schema":1,"authority":false,
+                let record = serde_json::json!({"schema":2,"authority":false,
                     "producer":producer,"unit":unit,"module":module,"kind":part.kind.wire_tag(),
-                    "receiving_alias":receiving_alias,"transport_endpoint":transport_endpoint,
-                    "device":meta.dev(),"inode":meta.ino(),"arena_bytes":meta.len(),
-                    "offset":offset,"length":part.bytes,"expected_sha256":part.sha256,
+                    "receiving_alias":receiving_alias,"storage":"immutable-payload",
+                    "length":part.bytes,"expected_sha256":part.sha256,
                     "captured":body});
                 let mut encoded = serde_json::to_vec(&record).map_err(io::Error::other)?;
                 encoded.push(b'\n');

@@ -185,7 +185,7 @@ impl SelectedTypeInterfaces {
         &self,
         root: &Path,
         producer: &[u8],
-    ) -> Result<ExactCompilationRequest, CompileError> {
+    ) -> Result<ExactCompilationPlan, CompileError> {
         Arc::new(self.materialization_context()).prepare_compilation(root, producer)
     }
     pub(crate) fn with_host_value_interfaces(
@@ -6258,7 +6258,7 @@ impl ExactCompileContext {
         &self,
         root: &Path,
         producer: &[u8],
-    ) -> Result<ExactCompilationRequest, CompileError> {
+    ) -> Result<ExactCompilationPlan, CompileError> {
         self.prepare_compilation_with_authorization(root, producer, None)
     }
 
@@ -6267,7 +6267,7 @@ impl ExactCompileContext {
         root: &Path,
         producer: &[u8],
         authorization: Option<Value>,
-    ) -> Result<ExactCompilationRequest, CompileError> {
+    ) -> Result<ExactCompilationPlan, CompileError> {
         self.prepare_compilation_with_private_input(root, producer, authorization, None)
     }
 
@@ -6277,7 +6277,7 @@ impl ExactCompileContext {
         producer: &[u8],
         authorization: Option<Value>,
         private: Option<OriginalCompilerInputs>,
-    ) -> Result<ExactCompilationRequest, CompileError> {
+    ) -> Result<ExactCompilationPlan, CompileError> {
         self.declarations.prepare_compilation_with_scaffold(
             root,
             producer,
@@ -7942,7 +7942,7 @@ pub(crate) struct RetainedArtifactMaterialization {
 /// retains the issuing directory through worker use, including detached captures.
 struct OwnedExecutionGraphFile {
     path: PathBuf,
-    transport: crate::owned_input_arena::OwnedInputSlice,
+    transport: crate::owned_input_arena::OwnedInputPayload,
     _directory: Arc<tempfile::TempDir>,
 }
 
@@ -8116,7 +8116,7 @@ impl CheckedValueTypeProduct {
     pub(crate) fn checked_value_interface(&self) -> &ExactIfaceArtifact {
         self.leaf.row.checked_value_interface()
     }
-    pub(crate) fn checked_value_transport(&self) -> &crate::owned_input_arena::OwnedInputSlice {
+    pub(crate) fn checked_value_transport(&self) -> &crate::owned_input_arena::OwnedInputPayload {
         self.leaf.row.checked_value_transport()
     }
 }
@@ -8961,7 +8961,7 @@ impl RetainedPackageCodeRow {
 pub(crate) struct RetainedArtifactRow {
     value_custody: ValueRowCustody,
     owned_inputs:
-        BTreeMap<original_inputs::OriginalInputKind, crate::owned_input_arena::OwnedInputSlice>,
+        BTreeMap<original_inputs::OriginalInputKind, crate::owned_input_arena::OwnedInputPayload>,
     _directory: Arc<tempfile::TempDir>,
     interface: ExactIfaceArtifact,
     interface_evidence: Value,
@@ -9126,29 +9126,9 @@ impl RetainedArtifactRow {
             validation,
         )
         .map_err(materialization_failure)?;
-        let payloads = original_inputs::entry_payloads(&entry);
-        let length = payloads
-            .iter()
-            .try_fold(0u64, |total, (_, bytes)| {
-                total.checked_add(bytes.len() as u64)
-            })
-            .ok_or_else(|| failure("checked value row size overflow"))?;
-        let mut builder = crate::owned_input_arena::OwnedInputArenaBuilder::new(length)
-            .map_err(CompileError::from)?;
-        let pending = payloads
+        let owned_inputs = original_inputs::entry_payloads_owned(&entry)?
             .into_iter()
-            .map(|(kind, bytes)| Ok((kind, builder.append(bytes).map_err(CompileError::from)?)))
-            .collect::<Result<Vec<_>, CompileError>>()?;
-        let arena = builder.finish().map_err(CompileError::from)?;
-        let owned_inputs = pending
-            .into_iter()
-            .map(|(kind, pending)| {
-                Ok((
-                    kind,
-                    arena.issue_slice(pending).map_err(CompileError::from)?,
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>, CompileError>>()?;
+            .collect();
         let row = RetainedArtifactRow {
             value_custody,
             owned_inputs,
@@ -9179,13 +9159,13 @@ impl RetainedArtifactRow {
             decoded_bytes: after.decoded_bytes - before.decoded_bytes,
         };
         tracing::info!(target: "tidepool_toolchain::artifacts", phase = "checked_value_row_issue",
-                        fresh_rows = 1, arena_bytes = arena.len(),
+                        fresh_rows = 1, payload_bytes = row.owned_inputs.values().map(|payload| payload.len()).sum::<u64>(),
                         promoted_bytes = work.written_bytes, promotion_read_bytes = work.read_bytes,
                         promotion_hash_bytes = work.hash_bytes, "issued value-sized immutable input row");
         Ok(row)
     }
 
-    pub(crate) fn checked_value_transport(&self) -> &crate::owned_input_arena::OwnedInputSlice {
+    pub(crate) fn checked_value_transport(&self) -> &crate::owned_input_arena::OwnedInputPayload {
         &self.owned_inputs[&original_inputs::OriginalInputKind::Interface]
     }
 
@@ -9315,11 +9295,9 @@ pub(crate) enum RetainedGenerationPolicy {
 }
 
 #[derive(Clone)]
-pub(crate) struct ExactCompilationRequest {
+pub(crate) struct ExactRequestFacts {
     inputs: Arc<ExactRequestInputs>,
     transport_metadata: Arc<CompilerArtifactMetadata>,
-    pub(crate) manifest: PathBuf,
-    pub(crate) request_sha256: String,
     // Checked-prefix identity is the persistent declaration baseline. The
     // encoded manifest/request hash additionally binds protected native roles.
     pub(crate) semantic_sha256: [u8; 32],
@@ -9331,6 +9309,77 @@ pub(crate) struct ExactCompilationRequest {
     source_search_include: Option<Arc<[PathBuf]>>,
     checked_value_imports: crate::checked_cell::CheckedValueImportAuthority,
     generated_scaffold_imports: Vec<GeneratedScaffoldImportAuthority>,
+}
+
+/// Durable selected facts and descriptor recipe; contains no transport lease.
+#[derive(Clone)]
+pub(crate) struct ExactCompilationPlan {
+    facts: ExactRequestFacts,
+    fields: Vec<Value>,
+    execution_scope: Option<Value>,
+    authorization: Option<Value>,
+    published: Value,
+    acquisition: original_inputs::OriginalInputAcquisition,
+    original_resolutions: Value,
+    operation: Arc<tidepool_repr::execution_schema::InventoryOperation>,
+}
+impl std::ops::Deref for ExactCompilationPlan {
+    type Target = ExactRequestFacts;
+    fn deref(&self) -> &Self::Target {
+        &self.facts
+    }
+}
+impl std::ops::DerefMut for ExactCompilationPlan {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.facts
+    }
+}
+/// One issued physical request. Its immutable hash stays paired with output
+/// admission after the transaction has released the separate transport resources.
+#[derive(Clone)]
+pub(crate) struct ExactCompilationRequest {
+    facts: ExactRequestFacts,
+    pub(crate) manifest: PathBuf,
+    pub(crate) request_sha256: String,
+    encoded_manifest: Arc<[u8]>,
+}
+impl std::ops::Deref for ExactCompilationRequest {
+    type Target = ExactRequestFacts;
+    fn deref(&self) -> &Self::Target {
+        &self.facts
+    }
+}
+impl std::ops::DerefMut for ExactCompilationRequest {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.facts
+    }
+}
+impl ExactCompilationPlan {
+    pub(crate) fn materialize(
+        &self,
+        resources: &mut tidepool_extract_cmd::CompilerInputResources,
+    ) -> Result<ExactCompilationRequest, CompileError> {
+        let acquisition = self.acquisition.materialize(resources)?;
+        let bytes = encode_scope_manifest_with_published(
+            self.fields.clone(),
+            self.execution_scope.clone(),
+            self.authorization.clone(),
+            self.published.clone(),
+            acquisition,
+            self.original_resolutions.clone(),
+            &self.operation,
+        )?;
+        let directory = Arc::new(crate::artifacts::compiler_scratch_directory()?);
+        let manifest = directory.path().join("exact-declaration-scope.cbor");
+        std::fs::write(&manifest, &bytes)?;
+        resources.add_directory(directory);
+        Ok(ExactCompilationRequest {
+            facts: self.facts.clone(),
+            manifest,
+            request_sha256: sha256(&bytes),
+            encoded_manifest: bytes.into(),
+        })
+    }
 }
 
 /// Source authority accumulated from authenticated same-program outputs.
@@ -11987,109 +12036,17 @@ impl ExactCompilationRequest {
         }
     }
 
-    pub(crate) fn input_transport_files(&self) -> Vec<Arc<std::fs::File>> {
-        crate::host_work::record_host_work(
-            crate::host_work::HostWorkCounter::InputFdEnumeration,
-            1,
-        );
-        let materialization = &self.materialization;
-        let metadata = &self.transport_metadata;
-        let mut files = BTreeMap::new();
-        let mut slice_visits = 0usize;
-        let selected_rows = materialization.selected_rows(metadata);
-        let selected_row_visits = selected_rows.len();
-        for row in selected_rows.into_values() {
-            crate::host_work::record_host_work(
-                crate::host_work::HostWorkCounter::InputFdSelectedRowVisit,
-                1,
-            );
-            for slice in row.owned_inputs.values() {
-                crate::host_work::record_host_work(
-                    crate::host_work::HostWorkCounter::InputFdSliceVisit,
-                    1,
-                );
-                slice_visits += 1;
-                let file = slice.compiler_file_lease();
-                files.insert(Arc::as_ptr(&file) as usize, file);
-            }
-        }
-        let selected_graphs = metadata
-            .entries
-            .values()
-            .filter_map(|entry| {
-                crate::host_work::record_host_work(
-                    crate::host_work::HostWorkCounter::InputFdMetadataVisit,
-                    1,
-                );
-                match &entry.payload {
-                    ArtifactPayload::Original(product) => {
-                        product.execution_source().map(|graph| graph.digest())
-                    }
-                    _ => None,
-                }
-            })
-            .collect::<BTreeSet<_>>();
-        let graph_paths = materialization.selected_graph_path_refs(&selected_graphs);
-        crate::host_work::record_host_work(
-            crate::host_work::HostWorkCounter::InputFdSelectedGraphTransport,
-            graph_paths.len() as u64,
-        );
-        for owned in graph_paths.values() {
-            let file = owned.transport.compiler_file_lease();
-            files.insert(Arc::as_ptr(&file) as usize, file);
-        }
-        tracing::debug!(target: "tidepool_toolchain::artifacts", phase = "exact_input_transport_files",
-            selected_row_visits, slice_visits, selected_graph_transports = graph_paths.len(),
-            metadata_entry_visits = metadata.entries.len(), exported_files = files.len(),
-            "enumerated exact immutable input file leases");
-        crate::host_work::record_host_work(
-            crate::host_work::HostWorkCounter::InputFdExport,
-            files.len() as u64,
-        );
-        files.into_values().collect()
-    }
-
-    pub(crate) fn context(&self) -> &Arc<ExactDeclarationContext> {
-        &self.inputs.context
-    }
-
-    pub(crate) fn compiler_inputs(&self) -> &RequestCompilerInputs {
-        &self.inputs.compiler
-    }
-
     /// Validate the issued request roles, including private native availability.
     /// Persistent declarations retain their independent lexical and type roles.
     /// The transported view owns product evidence: an advertised original
     /// replaces the compiler's canonical role for the same owner there.
-    pub(crate) fn validate_artifacts(&self) -> Result<(), CompileError> {
-        let rows = self.materialization.selected_rows(&self.transport_metadata);
-        self.context().validate_artifacts_with_owned_rows(
-            &self.artifacts,
-            &self.transport_metadata,
-            &rows,
-        )
-    }
 
     /// Original offers authenticated by this request's compiler namespace.
     /// Full retained recovery custody is deliberately a separate inventory.
-    pub(crate) fn compiler_original_products(
-        &self,
-    ) -> Result<Vec<CertifiedRecoveryProduct>, CompileError> {
-        Ok(self
-            .compiler_inputs()
-            .metadata
-            .entries
-            .values()
-            .filter_map(|entry| match &entry.payload {
-                ArtifactPayload::Original(product) => Some(product.clone()),
-                _ => None,
-            })
-            .collect())
-    }
+
     /// Capture metadata from this still-live offer, never from reconstructed
     /// source or current cache state. The copy is diagnostic, not authority.
     pub(crate) fn retain_input_diagnostics(&self, destination: &Path) -> std::io::Result<()> {
-        use std::io::Read;
         #[derive(serde::Serialize)]
         struct Facts<'a> {
             scope: &'static str,
@@ -12120,17 +12077,9 @@ impl ExactCompilationRequest {
                 Ok(())
             }
         }
-        // Read with a limit so a changed/growing manifest cannot cause an
-        // unbounded diagnostic allocation. Keep its actual bytes and hash.
-        let mut bytes = Vec::new();
-        std::fs::File::open(&self.manifest)?
-            .take((EXACT_SCOPE_BYTES_LIMIT + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > EXACT_SCOPE_BYTES_LIMIT {
-            return Err(std::io::Error::other(
-                "exact request manifest exceeds four MiB",
-            ));
-        }
+        // Retain the exact issued descriptor bytes even after confirmed END has
+        // released its request directory. This snapshot is diagnostic evidence.
+        let bytes = &self.encoded_manifest;
         let directory = destination.join("exact-request");
         std::fs::create_dir(&directory)?;
         std::fs::write(directory.join("manifest.cbor"), &bytes)?;
@@ -12194,11 +12143,6 @@ impl ExactCompilationRequest {
         )
     }
 
-    pub(crate) fn with_source_search_context(mut self, include: &[PathBuf]) -> Self {
-        self.source_search_include = Some(Arc::from(include));
-        self
-    }
-
     pub(crate) fn apply_to(
         &self,
         command: &mut tidepool_extract_cmd::ExtractCmd,
@@ -12226,69 +12170,6 @@ impl ExactCompilationRequest {
         }
         command.session_artifacts(&self.manifest);
         Ok(())
-    }
-
-    pub(crate) fn with_checked_value_imports(
-        mut self,
-        authority: crate::checked_cell::CheckedValueImportAuthority,
-    ) -> Self {
-        self.checked_value_imports = authority;
-        self
-    }
-    pub(crate) fn with_initial_template_interfaces(
-        mut self,
-        initial: Arc<ExactDeclarationContext>,
-        templates: &[String],
-    ) -> Result<Self, CompileError> {
-        let selected = initial.selected_template_imports(templates)?;
-        if selected.roots.is_empty() {
-            return Ok(self);
-        }
-        if initial.owner.facts.producer != self.producer_sha256 {
-            return Err(failure("checked template interface producer differs"));
-        }
-        let entries = self.context().artifact_view().entries();
-        for (owner, node) in &selected.graph {
-            if !entries.iter().any(|entry| {
-                entry.descriptor.owner == *owner
-                    && entry.descriptor.interface_sha256 == node.interface_sha256
-            }) || self
-                .context()
-                .lexical_graph()
-                .iter()
-                .any(|current| current.owner == *owner && current.imports != node.imports)
-            {
-                return Err(failure(
-                    "checked template interface differs from its initial selection",
-                ));
-            }
-            if initial
-                .owner
-                .facts
-                .template_imports
-                .as_ref()
-                .and_then(|retained| retained.graph.get(owner))
-                .is_some_and(|retained| {
-                    !entries
-                        .iter()
-                        .any(|entry| entry.descriptor.id == retained.canonical)
-                })
-            {
-                return Err(failure(
-                    "checked template canonical original differs from its retained selection",
-                ));
-            }
-        }
-        self.generated_scaffold_imports
-            .push(GeneratedScaffoldImportAuthority {
-                role: GeneratedScaffoldRole::InitialTemplateInterfaces {
-                    producer: initial.owner.facts.producer,
-                    roots: selected.roots,
-                    graph: Arc::new(selected.graph),
-                },
-                protected_templates: templates.to_vec().into(),
-            });
-        Ok(self)
     }
 
     pub(crate) fn admit_program_segment(
@@ -12456,6 +12337,105 @@ pub(crate) struct ProgramAdmissionContinuation {
     inputs: Arc<ExactRequestInputs>,
     groups: Arc<CertifiedArtifactGroupBindings>,
     program: ProgramSourceSupportState,
+}
+
+impl ExactRequestFacts {
+    pub(crate) fn context(&self) -> &Arc<ExactDeclarationContext> {
+        &self.inputs.context
+    }
+    pub(crate) fn compiler_inputs(&self) -> &RequestCompilerInputs {
+        &self.inputs.compiler
+    }
+    pub(crate) fn validate_artifacts(&self) -> Result<(), CompileError> {
+        let rows = self.materialization.selected_rows(&self.transport_metadata);
+        self.context().validate_artifacts_with_owned_rows(
+            &self.artifacts,
+            &self.transport_metadata,
+            &rows,
+        )
+    }
+    pub(crate) fn compiler_original_products(
+        &self,
+    ) -> Result<Vec<CertifiedRecoveryProduct>, CompileError> {
+        Ok(self
+            .compiler_inputs()
+            .metadata
+            .entries
+            .values()
+            .filter_map(|entry| match &entry.payload {
+                ArtifactPayload::Original(product) => Some(product.clone()),
+                _ => None,
+            })
+            .collect())
+    }
+}
+impl ExactCompilationPlan {
+    pub(crate) fn with_source_search_context(mut self, include: &[PathBuf]) -> Self {
+        self.source_search_include = Some(Arc::from(include));
+        self
+    }
+    pub(crate) fn with_checked_value_imports(
+        mut self,
+        authority: crate::checked_cell::CheckedValueImportAuthority,
+    ) -> Self {
+        self.checked_value_imports = authority;
+        self
+    }
+    pub(crate) fn with_initial_template_interfaces(
+        mut self,
+        initial: Arc<ExactDeclarationContext>,
+        templates: &[String],
+    ) -> Result<Self, CompileError> {
+        let selected = initial.selected_template_imports(templates)?;
+        if selected.roots.is_empty() {
+            return Ok(self);
+        }
+        if initial.owner.facts.producer != self.producer_sha256 {
+            return Err(failure("checked template interface producer differs"));
+        }
+        let entries = self.context().artifact_view().entries();
+        for (owner, node) in &selected.graph {
+            if !entries.iter().any(|entry| {
+                entry.descriptor.owner == *owner
+                    && entry.descriptor.interface_sha256 == node.interface_sha256
+            }) || self
+                .context()
+                .lexical_graph()
+                .iter()
+                .any(|current| current.owner == *owner && current.imports != node.imports)
+            {
+                return Err(failure(
+                    "checked template interface differs from its initial selection",
+                ));
+            }
+            if initial
+                .owner
+                .facts
+                .template_imports
+                .as_ref()
+                .and_then(|retained| retained.graph.get(owner))
+                .is_some_and(|retained| {
+                    !entries
+                        .iter()
+                        .any(|entry| entry.descriptor.id == retained.canonical)
+                })
+            {
+                return Err(failure(
+                    "checked template canonical original differs from its retained selection",
+                ));
+            }
+        }
+        self.generated_scaffold_imports
+            .push(GeneratedScaffoldImportAuthority {
+                role: GeneratedScaffoldRole::InitialTemplateInterfaces {
+                    producer: initial.owner.facts.producer,
+                    roots: selected.roots,
+                    graph: Arc::new(selected.graph),
+                },
+                protected_templates: templates.to_vec().into(),
+            });
+        Ok(self)
+    }
 }
 
 impl ProgramAdmissionContinuation {
@@ -18272,7 +18252,7 @@ impl ExactDeclarationContext {
         self: &Arc<Self>,
         root: &Path,
         producer: &[u8],
-    ) -> Result<ExactCompilationRequest, CompileError> {
+    ) -> Result<ExactCompilationPlan, CompileError> {
         self.prepare_compilation_with_authorization(root, producer, None)
     }
 
@@ -18293,13 +18273,13 @@ impl ExactDeclarationContext {
         self: &Arc<Self>,
         root: &Path,
         producer: &[u8],
-    ) -> Result<ExactCompilationRequest, CompileError> {
+    ) -> Result<ExactCompilationPlan, CompileError> {
         let scaffold = ProtectedScaffoldRequirements::default();
         let compiler = scaffold.compiler_inputs(self, None)?;
         let inputs = ExactRequestInputs::issue(self.clone(), scaffold, None, compiler);
         NativeCompilerTransport::lower(inputs)?
             .prepare(root, producer, None, RequestInputTransport::DurableFiles)?
-            .into_request()
+            .into_plan()
     }
 
     pub(crate) fn prepare_compilation_with_authorization(
@@ -18307,7 +18287,7 @@ impl ExactDeclarationContext {
         root: &Path,
         producer: &[u8],
         authorization: Option<Value>,
-    ) -> Result<ExactCompilationRequest, CompileError> {
+    ) -> Result<ExactCompilationPlan, CompileError> {
         self.prepare_compilation_with_private_input(root, producer, authorization, None)
     }
 
@@ -18317,7 +18297,7 @@ impl ExactDeclarationContext {
         producer: &[u8],
         authorization: Option<Value>,
         private: Option<OriginalCompilerInputs>,
-    ) -> Result<ExactCompilationRequest, CompileError> {
+    ) -> Result<ExactCompilationPlan, CompileError> {
         self.prepare_compilation_with_scaffold(
             root,
             producer,
@@ -18334,7 +18314,7 @@ impl ExactDeclarationContext {
         authorization: Option<Value>,
         scaffold: &ProtectedScaffoldRequirements,
         private: Option<OriginalCompilerInputs>,
-    ) -> Result<ExactCompilationRequest, CompileError> {
+    ) -> Result<ExactCompilationPlan, CompileError> {
         let inputs = scaffold.compiler_inputs(self, private.as_ref())?;
 
         let inputs = ExactRequestInputs::issue(self.clone(), scaffold.clone(), private, inputs);
@@ -18345,7 +18325,7 @@ impl ExactDeclarationContext {
                 authorization,
                 RequestInputTransport::OwnedArena,
             )?
-            .into_request()
+            .into_plan()
     }
 
     /// Bind authorization and the request to one observation of this immutable
@@ -18356,7 +18336,7 @@ impl ExactDeclarationContext {
         root: &Path,
         producer: &[u8],
         authorize: impl FnOnce([u8; 32]) -> Result<Value, CompileError>,
-    ) -> Result<ExactCompilationRequest, CompileError> {
+    ) -> Result<ExactCompilationPlan, CompileError> {
         self.prepare_compilation_authorizing_with_scaffold(
             root,
             producer,
@@ -18373,7 +18353,7 @@ impl ExactDeclarationContext {
         authorize: impl FnOnce(
             [u8; 32],
         ) -> Result<(Value, Option<OriginalCompilerInputs>), CompileError>,
-    ) -> Result<ExactCompilationRequest, CompileError> {
+    ) -> Result<ExactCompilationPlan, CompileError> {
         let baseline = scaffold.compiler_inputs(self, None)?;
 
         let (authorization, private) = authorize(self.semantic_sha256())?;
@@ -18390,7 +18370,7 @@ impl ExactDeclarationContext {
                 Some(authorization),
                 RequestInputTransport::OwnedArena,
             )?
-            .into_request()
+            .into_plan()
     }
 
     fn materialize_retained_artifacts(
@@ -18422,10 +18402,6 @@ impl ExactDeclarationContext {
             .cloned()
             .collect::<Vec<_>>();
         let mut rows = BTreeMap::<ArtifactId, RetainedArtifactRow>::new();
-        let mut arena_builder = crate::owned_input_arena::OwnedInputArenaBuilder::new(
-            tidepool_repr::execution_schema::InventoryDecodeLimits::default().max_bytes as u64,
-        )
-        .map_err(CompileError::from)?;
         let mut pending_inputs = BTreeMap::new();
         let mut validation = PackageInterfaceValidation::default();
         let mut package_rows = parents
@@ -18473,11 +18449,8 @@ impl ExactDeclarationContext {
                 continue;
             }
 
-            for (kind, bytes) in original_inputs::entry_payloads(entry) {
-                pending_inputs.insert(
-                    (entry.descriptor.id, kind),
-                    arena_builder.append(bytes).map_err(CompileError::from)?,
-                );
+            for (kind, payload) in original_inputs::entry_payloads_owned(entry)? {
+                pending_inputs.insert((entry.descriptor.id, kind), payload);
             }
         }
         let shared_entries = new_entries
@@ -18611,30 +18584,24 @@ impl ExactDeclarationContext {
                         if !graph_transports.contains_key(&graph.digest()) {
                             pending_graphs.insert(
                                 graph.digest(),
-                                arena_builder
-                                    .append(graph.bytes())
-                                    .map_err(CompileError::from)?,
+                                crate::owned_input_arena::OwnedInputPayload::from_verified_bytes(
+                                    graph.bytes_owned(),
+                                    graph.digest(),
+                                )?,
                             );
                         }
                     }
                 }
             }
         }
-        let arena = arena_builder.finish().map_err(CompileError::from)?;
         for ((id, kind), pending) in pending_inputs {
             rows.get_mut(&id)
                 .expect("new materialization row")
                 .owned_inputs
-                .insert(
-                    kind,
-                    arena.issue_slice(pending).map_err(CompileError::from)?,
-                );
+                .insert(kind, pending);
         }
         for (digest, pending) in pending_graphs {
-            graph_transports.insert(
-                digest,
-                arena.issue_slice(pending).map_err(CompileError::from)?,
-            );
+            graph_transports.insert(digest, pending);
         }
         let work = validation.work();
         tracing::info!(target: "tidepool_toolchain::artifacts", phase = "exact_immutable_materialization",
@@ -18681,21 +18648,22 @@ impl ExactDeclarationContext {
 }
 
 impl PreparedNativeCompilerTransport {
-    fn into_request(self) -> Result<ExactCompilationRequest, CompileError> {
+    fn into_plan(self) -> Result<ExactCompilationPlan, CompileError> {
         let PreparedNativeCompilerTransport {
-            root,
+            root: _,
             producer,
             authorization,
             inputs,
             metadata: transport_metadata,
             retained,
             delivery,
-            reused,
+            reused: _,
         } = self;
         let context = inputs.context();
         let compiler = inputs.compiler();
-        let operation =
-            tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+        let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
+            Default::default(),
+        ));
         let metadata = &transport_metadata;
         let compiler_metadata = &compiler.metadata;
         let semantic_sha256 = context.semantic_sha256();
@@ -18905,7 +18873,9 @@ impl PreparedNativeCompilerTransport {
             .unwrap_or_default();
         let acquisition = match delivery {
             #[cfg(test)]
-            RequestInputTransport::DurableFiles => Value::Array(vec![text("fresh-files")]),
+            RequestInputTransport::DurableFiles => {
+                original_inputs::OriginalInputAcquisition::durable_files()
+            }
             RequestInputTransport::OwnedArena => {
                 let image_producer = producer.hex();
                 let mut arenas = original_inputs::OriginalInputArenaTable::default();
@@ -18940,36 +18910,16 @@ impl PreparedNativeCompilerTransport {
                             None,
                             &mut arenas,
                         )
+                        .map(|image| image.into_value())
                     })
                     .collect::<Result<Vec<_>, CompileError>>()?;
                 arenas.acquisition(images)?
             }
         };
-        let bytes = encode_scope_manifest_with_published(
-            fields,
-            execution_scope,
-            authorization,
-            context.published_scope_value()?,
-            acquisition,
-            compiler
-                .native_selection
-                .original_census_resolutions(metadata, &operation)?,
-            &operation,
-        )?;
-        crate::host_work::record_host_work(
-            crate::host_work::HostWorkCounter::ScopeEncodedByte,
-            bytes.len() as u64,
-        );
-        let manifest = root.join("exact-declaration-scope.cbor");
-        use std::io::Write;
-        let mut output = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&manifest)?;
-        output.write_all(&bytes)?;
-        tracing::info!(target: "tidepool_toolchain::artifacts", phase = "exact_request_references",
-            reused_materialization = reused, manifest_written_bytes = bytes.len() as u64,
-            selected_artifacts = artifacts.len(), "exact request references retained immutable products");
+        let published = context.published_scope_value()?;
+        let original_resolutions = compiler
+            .native_selection
+            .original_census_resolutions(metadata, &operation)?;
         let generated_scaffold_imports = inputs
             .protected_scaffold
             .native
@@ -18979,20 +18929,27 @@ impl PreparedNativeCompilerTransport {
                 protected_templates: Arc::clone(templates),
             })
             .collect();
-        Ok(ExactCompilationRequest {
-            inputs,
-            transport_metadata,
-            manifest,
-            request_sha256: sha256(&bytes),
-            semantic_sha256,
-            producer_sha256: producer.sha256(),
-            artifacts,
-            groups,
-            materialization: retained,
-            program: ProgramSourceSupportState::default(),
-            source_search_include: None,
-            checked_value_imports: Default::default(),
-            generated_scaffold_imports,
+        Ok(ExactCompilationPlan {
+            fields,
+            execution_scope,
+            authorization,
+            published,
+            acquisition,
+            original_resolutions,
+            operation,
+            facts: ExactRequestFacts {
+                inputs,
+                transport_metadata,
+                semantic_sha256,
+                producer_sha256: producer.sha256(),
+                artifacts,
+                groups,
+                materialization: retained,
+                program: ProgramSourceSupportState::default(),
+                source_search_include: None,
+                checked_value_imports: Default::default(),
+                generated_scaffold_imports,
+            },
         })
     }
 }

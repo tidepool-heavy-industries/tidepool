@@ -1280,7 +1280,7 @@ struct ValueInterfaceBytes {
 }
 
 #[derive(Debug)]
-struct ValueInterfaceDirectory(tempfile::TempDir);
+pub(crate) struct ValueInterfaceDirectory(pub(crate) Arc<tempfile::TempDir>);
 
 impl PartialEq for ValueInterfaceDirectory {
     fn eq(&self, other: &Self) -> bool {
@@ -1520,14 +1520,17 @@ impl ExactHostBindingPrototype {
                 "host interface offer differs from its original producer or reservation",
             ));
         }
-        let directory = Arc::new(ValueInterfaceDirectory(
+        let directory = Arc::new(ValueInterfaceDirectory(Arc::new(
             tempfile::Builder::new()
                 .prefix("tidepool-host-interface-")
                 .tempdir()?,
-        ));
+        )));
+        let mut input_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        input_resources.add_directory(Arc::clone(&directory.0));
         let request = self
             .type_interfaces
-            .prepare_compilation(&directory.0.path().join("inputs"), producer)?;
+            .prepare_compilation(&directory.0.path().join("inputs"), producer)?
+            .materialize(&mut input_resources)?;
         let value = array([
             text("TPHOSTBINDINGINTERFACE"),
             text("2"),
@@ -1549,6 +1552,7 @@ impl ExactHostBindingPrototype {
             prototype: self.clone(),
             directory,
             request,
+            input_resources,
             encoded,
             admission,
             generation,
@@ -1559,8 +1563,9 @@ impl ExactHostBindingPrototype {
 
 pub(crate) struct HostBindingInterfaceOffer {
     prototype: Arc<ExactHostBindingPrototype>,
-    directory: Arc<ValueInterfaceDirectory>,
+    pub(crate) directory: Arc<ValueInterfaceDirectory>,
     pub(crate) request: crate::declaration_context::ExactCompilationRequest,
+    pub(crate) input_resources: tidepool_extract_cmd::CompilerInputResources,
     pub(crate) encoded: Vec<u8>,
     admission: [u8; 32],
     generation: u64,
@@ -1964,7 +1969,8 @@ impl CheckedValueInputs {
         let directory = Arc::new(ValueInterfaceDirectory(
             tempfile::Builder::new()
                 .prefix("tidepool-checked-values-")
-                .tempdir()?,
+                .tempdir()?
+                .into(),
         ));
         let mut baseline = Vec::with_capacity(values.len());
         let initial_bytes = 0;
@@ -2007,7 +2013,8 @@ impl CheckedValueInputs {
         let directory = Arc::new(ValueInterfaceDirectory(
             tempfile::Builder::new()
                 .prefix("tidepool-checked-values-")
-                .tempdir()?,
+                .tempdir()?
+                .into(),
         ));
         let mut baseline = Vec::with_capacity(values.len());
         let mut initial_bytes = 0;
@@ -2099,8 +2106,7 @@ impl CheckedValueInputs {
                 CapturedValueInterface::Certified { original, .. } => {
                     let transport = original.row.checked_value_transport();
                     Some(serde_json::json!({
-                        "endpoint": transport.endpoint(), "offset": transport.offset(),
-                        "length": transport.len(), "arena_bytes": transport.arena_len(),
+                        "storage": "immutable-payload", "length": transport.len(),
                         "sha256_bytes": transport.sha256(),
                     }))
                 }

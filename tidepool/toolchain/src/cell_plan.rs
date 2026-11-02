@@ -604,7 +604,7 @@ pub(crate) fn admit_world_plan(
         world.logical_id(),
         &recipe,
         producer,
-        operand.as_ref().map(|operand| operand.request().sha256),
+        operand.as_ref().map(|operand| operand.semantic_sha256()),
         &receipt,
     )?;
     Ok(Arc::new(CompilerWorldCellPlan {
@@ -643,7 +643,7 @@ fn admit_world_parser_receipt(
             _ => Err(failure("world parser hash")),
         }
     };
-    if text(&fields[0])? != "TPCELLPLAN8"
+    if text(&fields[0])? != "TPCELLPLAN9"
         || hash(&fields[1])? != *expected_world
         || hash(&fields[2])? != producer
         || hash(&fields[3])? != <[u8; 32]>::from(Sha256::digest(recipe.source.as_bytes()))
@@ -656,7 +656,7 @@ fn admit_world_parser_receipt(
     match (operand_sha256, &fields[8]) {
         (None, Value::Null) => {}
         (Some(expected), value) if hash(value)? == expected => {}
-        _ => return Err(failure("world parser operand descriptor differs")),
+        _ => return Err(failure("world parser operand identity differs")),
     }
     let templates = list(&fields[5], 256)?;
     if templates.len() != recipe.turn_templates.len() {
@@ -1129,7 +1129,7 @@ mod tests {
         let hash = |bytes: &[u8]| Value::Bytes(Sha256::digest(bytes).to_vec());
         let fields = legacy.as_array().unwrap();
         let receipt = Value::Array(vec![
-            Value::Text("TPCELLPLAN8".into()),
+            Value::Text("TPCELLPLAN9".into()),
             Value::Bytes(world.to_vec()),
             Value::Bytes(producer.to_vec()),
             hash(recipe.source.as_bytes()),

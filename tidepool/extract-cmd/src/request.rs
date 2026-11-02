@@ -3,8 +3,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(crate) const WORKER_REQUEST_FLAG: &str = "--worker-request-v30";
-const MAGIC: &[u8; 8] = b"TPREQ030";
+pub(crate) const WORKER_REQUEST_FLAG: &str = "--worker-request-v31";
+const MAGIC: &[u8; 8] = b"TPREQ031";
 
 /// A probe flag deliberately outside the versioned request grammar above: it
 /// asks a worker binary to print the request flag it was built against and
@@ -333,7 +333,10 @@ impl WorldCellRecipe {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldCellOperandRequest {
     pub descriptor: PathBuf,
+    /// Integrity of this physical request descriptor.
     pub sha256: [u8; 32],
+    /// Stable checked operand identity, independent of transport endpoints.
+    pub semantic_sha256: [u8; 32],
 }
 
 impl WorldCellOperandRequest {
@@ -341,7 +344,7 @@ impl WorldCellOperandRequest {
         valid_cell_path(&self.descriptor)
     }
     fn encoded_len(&self) -> usize {
-        4 + self.descriptor.as_os_str().len() + 32
+        4 + self.descriptor.as_os_str().len() + 64
     }
 }
 
@@ -350,7 +353,7 @@ pub struct WorldCellPlanRequest {
     pub world: String,
     pub realization: WorldRealizationRef,
     pub recipe: Arc<WorldCellRecipe>,
-    pub operand: Option<WorldCellOperandRequest>,
+    pub operand: Option<[u8; 32]>,
     pub output: PathBuf,
 }
 
@@ -380,15 +383,11 @@ impl WorldCellPlanRequest {
     pub fn validate_borrowed(
         world: &str,
         recipe: &WorldCellRecipe,
-        operand: Option<&WorldCellOperandRequest>,
+        operand: Option<&[u8; 32]>,
         output: &Path,
         realization: Option<&WorldRealizationRef>,
     ) -> Result<(), ProtocolError> {
-        if !valid_world_identity(world)
-            || !recipe.valid()
-            || operand.is_some_and(|operand| !operand.valid())
-            || !valid_cell_path(output)
-        {
+        if !valid_world_identity(world) || !recipe.valid() || !valid_cell_path(output) {
             return Err(ProtocolError::InvalidWorldCell);
         }
         check_world_cell_bytes(
@@ -401,7 +400,7 @@ impl WorldCellPlanRequest {
                 })
                 + recipe.encoded_len()
                 + 1
-                + operand.map_or(0, WorldCellOperandRequest::encoded_len)
+                + operand.map_or(0, |_| 32)
                 + 4
                 + output.as_os_str().len(),
         )
@@ -1227,10 +1226,7 @@ impl ExtractRequest {
                     let recipe = Arc::new(decoder.world_cell_recipe()?);
                     let operand = match decoder.byte()? {
                         0 => None,
-                        1 => Some(WorldCellOperandRequest {
-                            descriptor: PathBuf::from(decoder.cell_string(65536)?),
-                            sha256: decoder.fixed()?,
-                        }),
+                        1 => Some(decoder.fixed()?),
                         _ => return Err(ProtocolError::InvalidWorldCell),
                     };
                     let output = PathBuf::from(decoder.cell_string(65536)?);
@@ -1252,6 +1248,7 @@ impl ExtractRequest {
                         1 => Some(WorldCellOperandRequest {
                             descriptor: PathBuf::from(decoder.cell_string(65536)?),
                             sha256: decoder.fixed()?,
+                            semantic_sha256: decoder.fixed()?,
                         }),
                         _ => return Err(ProtocolError::InvalidWorldCell),
                     };
@@ -2196,8 +2193,7 @@ fn encode_field(out: &mut Vec<u8>, field: &Field) {
                 None => out.push(0),
                 Some(operand) => {
                     out.push(1);
-                    push_frame(out, operand.descriptor.as_os_str());
-                    out.extend_from_slice(&operand.sha256);
+                    out.extend_from_slice(operand);
                 }
             }
             push_frame(out, request.output.as_os_str());
@@ -2213,6 +2209,7 @@ fn encode_field(out: &mut Vec<u8>, field: &Field) {
                     out.push(1);
                     push_frame(out, operand.descriptor.as_os_str());
                     out.extend_from_slice(&operand.sha256);
+                    out.extend_from_slice(&operand.semantic_sha256);
                 }
             }
             push_u32(out, request.plan.len());
@@ -3347,7 +3344,7 @@ mod tests {
         };
         let mut request = ExtractRequest::default();
         request.world_query(query.clone());
-        let bytes = unhex("5450524551303330000100000001000000010000003a400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37000109000000446174612e4c69737401030000006d617001000000000000000c000000646973706c61792d6f6e6c790a000000616e737765722e62696e").unwrap();
+        let bytes = unhex("5450524551303331000100000001000000010000003a400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37000109000000446174612e4c69737401030000006d617001000000000000000c000000646973706c61792d6f6e6c790a000000616e737765722e62696e").unwrap();
         assert_eq!(request.encode(), bytes);
         let WorldQueryQuestion::PublicInfo(public) = &query.question else {
             panic!("public fixture")
@@ -3464,8 +3461,8 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&plan.recipe, &prepare.recipe));
         assert!(Arc::ptr_eq(&plan.recipe, &plan.clone().recipe));
-        let plan_bytes = unhex("5450524551303330000100000001000000010000003b400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72").unwrap();
-        let prepare_bytes = unhex("5450524551303330000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e64207768657265000c000000706c616e2d7265636569707462626262626262626262626262626262626262626262626262626262626262621300000000000000020000000000000000000000020700000000000000010000000000000003090000006f7065726174696f6e0d00000070726570617265642e63626f72").unwrap();
+        let plan_bytes = unhex("5450524551303331000100000001000000010000003b400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72").unwrap();
+        let prepare_bytes = unhex("5450524551303331000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e64207768657265000c000000706c616e2d7265636569707462626262626262626262626262626262626262626262626262626262626262621300000000000000020000000000000000000000020700000000000000010000000000000003090000006f7065726174696f6e0d00000070726570617265642e63626f72").unwrap();
         let mut plan_request = ExtractRequest::default();
         plan_request.world_cell_plan(plan.clone()).unwrap();
         let mut prepare_request = ExtractRequest::default();
@@ -3504,13 +3501,14 @@ mod tests {
                 }
             }
         }
-        // The optional descriptor and target scope survive both independent operations.
+        // Planning carries only semantic identity; preparation additionally carries physical integrity.
         let operand = WorldCellOperandRequest {
             descriptor: "operand.cbor".into(),
             sha256: [37; 32],
+            semantic_sha256: [38; 32],
         };
         let mut with_operand = plan.clone();
-        with_operand.operand = Some(operand.clone());
+        with_operand.operand = Some(operand.semantic_sha256);
         let mut request = ExtractRequest::default();
         request.world_cell_plan(with_operand.clone()).unwrap();
         let bytes = request.encode();
@@ -3528,10 +3526,11 @@ mod tests {
             panic!("prepare");
         };
         assert_eq!(actual, &with_operand);
-        let mut invalid = plan.clone();
+        let mut invalid = prepare.clone();
         invalid.operand = Some(WorldCellOperandRequest {
             descriptor: "".into(),
             sha256: [0; 32],
+            semantic_sha256: [0; 32],
         });
         assert_eq!(
             invalid.validate_transport(),
@@ -3755,7 +3754,7 @@ mod tests {
         };
         let request = make(resident.clone());
         // Independent fixed bytes also checked by the maintained Haskell codec case.
-        let bytes = unhex("5450524551303330000100000001000000010000003940000000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610042000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37").unwrap();
+        let bytes = unhex("5450524551303331000100000001000000010000003940000000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610042000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37").unwrap();
         assert_eq!(request.encode(), bytes);
         assert_eq!(
             ExtractRequest::decode(&bytes).unwrap().mode(),

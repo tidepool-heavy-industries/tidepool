@@ -167,8 +167,13 @@ byte observation or proof memo.
 
 Private materialization issues each immutable row and graph file once behind an
 `Arc`. Detached physical custody clones those fact handles, which retain their
-actual directory and arena slices without retaining a compilation or sibling
-metadata. Complete compilation inputs preserve their exact owner frontier;
+actual directory and immutable byte payloads without retaining a compilation,
+file descriptor, or sibling metadata. Physical compiler requests pack those
+payloads into request-owned arenas and move the arenas and descriptor directories
+into the existing transaction before submission. Confirmed END releases transport;
+uncertain settlement retains it. Cold rematerialization changes physical descriptor
+identity, never logical World, row, or operand identity. Complete compilation inputs
+preserve their exact owner frontier;
 only subsets of the same issued fact handles may be removed. Selection keeps
 source precedence, and a whole owner containing any excluded or shadowed fact
 must yield only its selected facts. Equal paths, hashes or artifact IDs cannot

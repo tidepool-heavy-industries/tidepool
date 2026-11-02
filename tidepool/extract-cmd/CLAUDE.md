@@ -23,7 +23,8 @@ and toolchain validation belong to `tidepool-toolchain`.
 `ExtractCmd::bind()` resolves one opaque compiler endpoint before callers use
 its identity. A daemon is preflighted and epoch-bound; an unavailable daemon
 before submission binds direct. `CompilerEndpoint` owns library execution;
-requests with input descriptors and owned lookup directories use `execute_with_input_files`, while plain
+requests with input descriptors and owned lookup directories move one
+`CompilerInputResources` through `execute_with_input_resources`, while plain
 requests use `execute`. An epoch/stamp rejection is known unsubmitted and may
 be rebound and re-keyed; after acceptance, a lost response is indeterminate
 and is never replayed.

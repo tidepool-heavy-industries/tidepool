@@ -696,6 +696,18 @@ impl AdmittedCompilerEndpoint {
     /// uncertainty preserves the completed action and close evidence together.
     /// The sink must outlive an unwinding standalone invocation; scoped work
     /// retains evidence through its enclosing transaction's existing sink.
+    pub fn execute_with_input_resources(
+        self,
+        command: &tidepool_extract_cmd::ExtractCmd,
+        resources: tidepool_extract_cmd::CompilerInputResources,
+        close_sink: impl FnOnce(tidepool_extract_cmd::CompilerTransactionClose),
+    ) -> Result<tidepool_extract_cmd::ExtractRun, crate::CompileError> {
+        crate::CompileError::compiler_invocation_result(
+            self.endpoint
+                .execute_with_input_resources(command, resources, close_sink),
+        )
+    }
+
     pub fn execute_with_input_files(
         self,
         command: &tidepool_extract_cmd::ExtractCmd,

@@ -534,9 +534,8 @@ pub struct CompilerWorldCellOperand {
     defining_scope: u64,
     row: Arc<CheckedValueArtifact>,
     row_fact_cid: cid::Cid,
-    request: tidepool_extract_cmd::WorldCellOperandRequest,
-    directory: Arc<tempfile::TempDir>,
-    input_files: Vec<Arc<std::fs::File>>,
+    semantic_sha256: [u8; 32],
+    descriptor: crate::declaration_context::original_inputs::OriginalInputDescriptor,
 }
 
 impl CompilerWorldCellOperand {
@@ -602,10 +601,8 @@ impl CompilerWorldCellOperand {
             occurrence: name.into(),
             record_parent: None,
         };
-        let directory = Arc::new(crate::artifacts::compiler_scratch_directory()?);
         let mut rows = WorldColdRows {
             producer,
-            files: BTreeMap::new(),
             images: BTreeMap::new(),
             rows: BTreeMap::new(),
             arenas: Default::default(),
@@ -640,35 +637,41 @@ impl CompilerWorldCellOperand {
         let acquisition = rows
             .arenas
             .acquisition(rows.images.into_values().collect())?;
-        let descriptor = world_array(vec![
-            world_text("TPCWCELLOPERAND2"),
-            match exposure {
-                WorldCellOperandExposure::Input => 0u64,
-                WorldCellOperandExposure::SessionInput => 1,
-            }
-            .into(),
+        let exposure_tag: ciborium::value::Value = match exposure {
+            WorldCellOperandExposure::Input => 0u64,
+            WorldCellOperandExposure::SessionInput => 1,
+        }
+        .into();
+        let reference = world_array(vec![
             world_array(vec![
-                world_array(vec![
-                    world_text(&symbol.unit),
-                    world_text(&symbol.module),
-                    world_text(&symbol.namespace),
-                    world_text(&symbol.occurrence),
-                    ciborium::value::Value::Null,
-                ]),
-                var.into(),
-                defining_scope.into(),
-                artifact.owner().gen.0.into(),
-                world_blob(row_fact_cid.to_bytes()),
+                world_text(&symbol.unit),
+                world_text(&symbol.module),
+                world_text(&symbol.namespace),
+                world_text(&symbol.occurrence),
+                ciborium::value::Value::Null,
             ]),
-            world_array(blocks),
-            offered,
-            world_array(offered_dependencies),
-            acquisition,
+            var.into(),
+            defining_scope.into(),
+            artifact.owner().gen.0.into(),
+            world_blob(row_fact_cid.to_bytes()),
         ]);
-        let bytes = world_bytes(&descriptor)?;
-        let sha256 = world_digest(&bytes);
-        let path = directory.path().join("cell-operand.cbor");
-        std::fs::write(&path, bytes).map_err(|error| source_failure(error.to_string()))?;
+        let semantic_sha256 = world_digest(&world_bytes(&world_array(vec![
+            world_text("TPCWCELLOPERANDIDENTITY1"),
+            exposure_tag.clone(),
+            reference.clone(),
+        ]))?);
+        let descriptor = crate::declaration_context::original_inputs::OriginalInputDescriptor::new(
+            vec![
+                world_text("TPCWCELLOPERAND2"),
+                exposure_tag,
+                reference,
+                world_array(blocks),
+                offered,
+                world_array(offered_dependencies),
+            ],
+            acquisition,
+            Vec::new(),
+        );
         Ok(Arc::new(Self {
             exposure,
             symbol,
@@ -676,12 +679,8 @@ impl CompilerWorldCellOperand {
             defining_scope,
             row: artifact,
             row_fact_cid,
-            request: tidepool_extract_cmd::WorldCellOperandRequest {
-                descriptor: path,
-                sha256,
-            },
-            directory,
-            input_files: rows.files.into_values().collect(),
+            semantic_sha256,
+            descriptor,
         }))
     }
 
@@ -706,17 +705,22 @@ impl CompilerWorldCellOperand {
     pub fn checked_row(&self) -> &Arc<CheckedValueArtifact> {
         &self.row
     }
-    pub(crate) fn request(&self) -> &tidepool_extract_cmd::WorldCellOperandRequest {
-        &self.request
+    pub(crate) fn semantic_sha256(&self) -> [u8; 32] {
+        self.semantic_sha256
     }
 
-    fn retain_for_request(&self) -> Result<Vec<Arc<std::fs::File>>, CompileError> {
-        if !tidepool_extract_cmd::retain_compiler_input_directory(Arc::clone(&self.directory)) {
-            return Err(source_failure(
-                "cell operand requires its compiler transaction",
-            ));
-        }
-        Ok(self.input_files.clone())
+    fn materialize_request(
+        &self,
+        resources: &mut tidepool_extract_cmd::CompilerInputResources,
+    ) -> Result<tidepool_extract_cmd::WorldCellOperandRequest, CompileError> {
+        let materialized = self
+            .descriptor
+            .materialize("cell-operand.cbor", resources)?;
+        Ok(tidepool_extract_cmd::WorldCellOperandRequest {
+            sha256: materialized.digest,
+            descriptor: materialized.path,
+            semantic_sha256: self.semantic_sha256,
+        })
     }
 }
 
@@ -1466,8 +1470,7 @@ pub struct CompilerWorldRestoration {
     lexical_root: cid::Cid,
     producer: [u8; 32],
     profile: [u8; 32],
-    descriptor: PathBuf,
-    input_files: imbl::Vector<Arc<std::fs::File>>,
+    descriptor: crate::declaration_context::original_inputs::OriginalInputDescriptor,
     successor: Option<WorldSuccessorAcquisition>,
 }
 
@@ -1503,7 +1506,6 @@ impl WorldRealizationObservation {
 struct WorldSuccessorAcquisition {
     predecessor: [u8; 32],
     realization: Arc<Mutex<Option<WorldRealizationObservation>>>,
-    files: Vec<Arc<std::fs::File>>,
     cold: Mutex<Option<Arc<CompilerWorldRestoration>>>,
 }
 
@@ -2820,7 +2822,6 @@ impl CompilerWorld {
         inputs.directory = directory.clone();
         let mut rows = WorldColdRows {
             producer: prior.producer,
-            files: BTreeMap::new(),
             images: BTreeMap::new(),
             rows: BTreeMap::new(),
             arenas: Default::default(),
@@ -2921,23 +2922,21 @@ impl CompilerWorld {
             &prior.profile,
             inputs.bindings.query_scope,
         )?;
-        let files: Vec<_> = rows.files.into_values().collect();
         let acquisition = rows
             .arenas
             .acquisition(rows.images.into_values().collect())?;
-        let descriptor = directory.path().join("successor.cbor");
-        std::fs::write(
-            &descriptor,
-            world_bytes(&world_array(vec![
+        let descriptor = crate::declaration_context::original_inputs::OriginalInputDescriptor::new(
+            vec![
                 world_text("TPCWSUCC6"),
                 world_blob(&product),
                 world_array(changed_blocks),
                 world_array(primary_changes),
                 world_array(Vec::new()),
                 world_array(Vec::new()),
-                acquisition,
-            ]))?,
-        )?;
+            ],
+            acquisition,
+            Vec::new(),
+        );
         let restoration = Arc::new(CompilerWorldRestoration {
             logical_id,
             compiler_input_identity,
@@ -2955,11 +2954,9 @@ impl CompilerWorld {
             producer: prior.producer,
             profile: prior.profile,
             descriptor,
-            input_files: files.iter().cloned().collect(),
             successor: Some(WorldSuccessorAcquisition {
                 predecessor: *self.logical_id(),
                 realization: self.realization.clone(),
-                files,
                 cold: Mutex::new(None),
             }),
         });
@@ -3017,7 +3014,6 @@ impl CompilerWorld {
         let mut remaining_rows = capture_allowance()?;
         let mut rows = WorldColdRows {
             producer: prior.producer,
-            files: BTreeMap::new(),
             images: BTreeMap::new(),
             rows: BTreeMap::new(),
             arenas: Default::default(),
@@ -3180,14 +3176,11 @@ impl CompilerWorld {
             &prior.profile,
             inputs.bindings.query_scope,
         )?;
-        let files: Vec<_> = rows.files.into_values().collect();
         let acquisition = rows
             .arenas
             .acquisition(rows.images.into_values().collect())?;
-        let descriptor = directory.path().join("successor.cbor");
-        std::fs::write(
-            &descriptor,
-            world_bytes(&world_array(vec![
+        let descriptor = crate::declaration_context::original_inputs::OriginalInputDescriptor::new(
+            vec![
                 world_text("TPCWSUCC6"),
                 world_blob(&product),
                 world_array(changed_blocks),
@@ -3201,12 +3194,10 @@ impl CompilerWorld {
                         .collect(),
                 ),
                 world_array(dependency_changes),
-                acquisition,
-            ]))?,
-        )?;
-        // Only the changed transport is retained. Each current immutable row
-        // owns the bytes needed for cold recovery after every ancestor drops.
-        let input_files = files.iter().cloned().collect();
+            ],
+            acquisition,
+            Vec::new(),
+        );
         let restoration = Arc::new(CompilerWorldRestoration {
             logical_id,
             compiler_input_identity,
@@ -3224,11 +3215,9 @@ impl CompilerWorld {
             producer: prior.producer,
             profile: prior.profile,
             descriptor,
-            input_files,
             successor: Some(WorldSuccessorAcquisition {
                 predecessor: *self.logical_id(),
                 realization: self.realization.clone(),
-                files,
                 cold: Mutex::new(None),
             }),
         });
@@ -3873,7 +3862,6 @@ fn settle_dependency_rows(
 
 struct WorldColdRows {
     producer: [u8; 32],
-    files: BTreeMap<PathBuf, Arc<std::fs::File>>,
     images: BTreeMap<(String, String, String), ciborium::value::Value>,
     rows: BTreeMap<(String, String, String), ciborium::value::Value>,
     arenas: crate::declaration_context::original_inputs::OriginalInputArenaTable,
@@ -3979,11 +3967,6 @@ impl WorldColdRows {
             world_text(packages.sha256.clone()),
             evidence,
         ]);
-        for part in &parts {
-            self.files
-                .entry(part.transport.endpoint().to_owned())
-                .or_insert_with(|| part.transport.compiler_file_lease());
-        }
         let image = encode_image(
             &world_hex(&self.producer),
             &owner.unit,
@@ -3992,26 +3975,13 @@ impl WorldColdRows {
             None,
             &mut self.arenas,
         )?;
-        let Value::Array(fields) = &image else {
-            unreachable!()
-        };
-        let Value::Text(image_id) = &fields[3] else {
-            unreachable!()
-        };
-        let image_id = image_id.clone();
-        let key = (owner.unit.clone(), owner.module.clone(), image_id.clone());
-        let mut digest = [0; 32];
-        for (slot, pair) in digest.iter_mut().zip(image_id.as_bytes().chunks_exact(2)) {
-            *slot = u8::from_str_radix(
-                std::str::from_utf8(pair).map_err(|e| source_failure(e.to_string()))?,
-                16,
-            )
-            .map_err(|e| source_failure(e.to_string()))?;
-        }
+        let digest = image.image_id();
+        let image_id = world_hex(&digest);
+        let key = (owner.unit.clone(), owner.module.clone(), image_id);
         // Equal immutable type content shares the original receiving aliases.
         // Its independently issued historical runtime receipt remains in visibility.
         let row = self.receiving_aliases(key.clone(), interface_row)?;
-        self.images.entry(key).or_insert(image);
+        self.images.entry(key).or_insert(image.into_value());
         Ok((world_array(vec![row, world_blob(digest)]), digest))
     }
     fn receiving_aliases(
@@ -4274,7 +4244,6 @@ pub(crate) fn world_context_fixture(
     let mut materializer = Materializer::new(&store);
     let mut rows = WorldColdRows {
         producer,
-        files: BTreeMap::new(),
         images: BTreeMap::new(),
         rows: BTreeMap::new(),
         arenas: Default::default(),
@@ -5133,7 +5102,6 @@ impl WorldInputResources {
         );
         let mut rows = WorldColdRows {
             producer,
-            files: BTreeMap::new(),
             images: BTreeMap::new(),
             rows: BTreeMap::new(),
             arenas: Default::default(),
@@ -5254,29 +5222,30 @@ impl WorldInputResources {
         )?;
         let source_path = self.directory.path().join("sources.bin");
         std::fs::write(&source_path, self.sources.encoded())?;
-        let files = rows.files.into_values().collect();
         let acquisition = rows
             .arenas
             .acquisition(rows.images.into_values().collect())?;
-        let descriptor = self.directory.path().join("world.cbor");
-        let encoded = world_bytes(&world_array(vec![
-            world_text("TPCWORLD"),
-            6u64.into(),
-            world_blob(&product),
-            world_path(&source_path)?,
-            world_blob(producer),
-            world_blob(profile),
-            world_array(vec![
-                world_array(base),
-                world_array(visible),
-                world_array(dependency_changes),
-            ]),
+        let descriptor = crate::declaration_context::original_inputs::OriginalInputDescriptor::new(
+            vec![
+                world_text("TPCWORLD"),
+                6u64.into(),
+                world_blob(&product),
+                world_path(&source_path)?,
+                world_blob(producer),
+                world_blob(profile),
+                world_array(vec![
+                    world_array(base),
+                    world_array(visible),
+                    world_array(dependency_changes),
+                ]),
+            ],
             acquisition,
-            world_blob(&visibility),
-            world_blob(primary_associations.root().cid().to_bytes()),
-            world_array(blocks),
-        ]))?;
-        std::fs::write(&descriptor, encoded)?;
+            vec![
+                world_blob(&visibility),
+                world_blob(primary_associations.root().cid().to_bytes()),
+                world_array(blocks),
+            ],
+        );
         Ok(Arc::new(CompilerWorldRestoration {
             logical_id,
             compiler_input_identity,
@@ -5294,7 +5263,6 @@ impl WorldInputResources {
             producer,
             profile,
             descriptor,
-            input_files: files,
             successor: None,
         }))
     }
@@ -5337,9 +5305,13 @@ fn world_command(
 fn world_execute(
     cmd: &tidepool_extract_cmd::ExtractCmd,
     endpoint: tidepool_extract_cmd::CompilerEndpoint,
-    files: Vec<Arc<std::fs::File>>,
+    resources: tidepool_extract_cmd::CompilerInputResources,
 ) -> Result<tidepool_extract_cmd::ExtractRun, CompileError> {
-    CompileError::compiler_invocation_result(endpoint.execute_with_input_files(cmd, files, |_| {}))
+    CompileError::compiler_invocation_result(endpoint.execute_with_input_resources(
+        cmd,
+        resources,
+        |_| {},
+    ))
 }
 
 enum WorldAcquisitionOutcome {
@@ -5378,7 +5350,7 @@ fn cold_world_acquisition(
 ) -> Result<
     (
         tidepool_extract_cmd::ExactInputsAcquisition,
-        Vec<Arc<std::fs::File>>,
+        tidepool_extract_cmd::CompilerInputResources,
     ),
     CompileError,
 > {
@@ -5393,15 +5365,19 @@ fn cold_world_acquisition(
                 *cached = Some(restoration.prepare_cold()?);
             }
             let cold = cached.as_ref().expect("checked successor cold restoration");
-            Ok((
-                A::Complete(cold.descriptor.clone()),
-                cold.input_files.iter().cloned().collect(),
-            ))
+            let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+            resources.add_directory(cold.inputs.directory.clone());
+            let descriptor = cold.descriptor.materialize("world.cbor", &mut resources)?;
+            Ok((A::Complete(descriptor.path), resources))
         }
-        None => Ok((
-            A::Complete(restoration.descriptor.clone()),
-            restoration.input_files.iter().cloned().collect(),
-        )),
+        None => {
+            let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+            resources.add_directory(restoration.inputs.directory.clone());
+            let descriptor = restoration
+                .descriptor
+                .materialize("world.cbor", &mut resources)?;
+            Ok((A::Complete(descriptor.path), resources))
+        }
     }
 }
 
@@ -5438,7 +5414,8 @@ fn ensure_world(
             crate::host_work::HostWorkCounter::WorldEnsureResidentProbe,
             1,
         );
-        match world_acquisition_outcome(world_execute(&cmd, endpoint, Vec::new())?, &root)? {
+        match world_acquisition_outcome(world_execute(&cmd, endpoint, Default::default())?, &root)?
+        {
             WorldAcquisitionOutcome::Ready(ready) => {
                 crate::host_work::record_host_work(
                     crate::host_work::HostWorkCounter::WorldEnsureResidentHit,
@@ -5479,15 +5456,22 @@ fn ensure_world(
         .transpose()?
         .flatten();
     let (acquisition, files, is_successor) = match (&restoration.successor, &predecessor) {
-        (Some(successor), Some(previous)) => (
-            A::Successor {
-                predecessor: world_hex(&successor.predecessor),
-                realization: previous.reference.clone(),
-                descriptor: restoration.descriptor.clone(),
-            },
-            successor.files.clone(),
-            true,
-        ),
+        (Some(successor), Some(previous)) => {
+            let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+            resources.add_directory(restoration.inputs.directory.clone());
+            let descriptor = restoration
+                .descriptor
+                .materialize("successor.cbor", &mut resources)?;
+            (
+                A::Successor {
+                    predecessor: world_hex(&successor.predecessor),
+                    realization: previous.reference.clone(),
+                    descriptor: descriptor.path,
+                },
+                resources,
+                true,
+            )
+        }
         _ => {
             let (acquisition, files) = cold_world_acquisition(restoration)?;
             (acquisition, files, false)
@@ -5498,7 +5482,7 @@ fn ensure_world(
         .or(predecessor.as_ref())
         .and_then(|previous| previous.location.as_ref());
     let submit = |acquisition,
-                  files: Vec<Arc<std::fs::File>>|
+                  files: tidepool_extract_cmd::CompilerInputResources|
      -> Result<WorldAcquisitionOutcome, CompileError> {
         let (mut cmd, endpoint) = world_command(identity, affinity)?;
         cmd.ensure_exact_inputs(ExactInputsRequest {
@@ -5507,7 +5491,7 @@ fn ensure_world(
         });
         crate::host_work::record_host_work(
             crate::host_work::HostWorkCounter::InputFdExport,
-            files.len() as u64,
+            files.file_count() as u64,
         );
         crate::host_work::record_host_work(
             crate::host_work::HostWorkCounter::WorldEnsureComplete,
@@ -5579,7 +5563,7 @@ pub(crate) fn assert_actual_world_reference_pairing(
         root: root.clone(),
         acquisition: ExactInputsAcquisition::Resident(before.reference.clone()),
     });
-    let mut run = world_execute(&cmd, endpoint, Vec::new())?;
+    let mut run = world_execute(&cmd, endpoint, Default::default())?;
     assert!(before
         .reference
         .matches_location(run.worker_location.as_ref().expect("actual BEGIN")));
@@ -5767,11 +5751,14 @@ pub fn plan_cell(
                 "world cell planning requires its compiler scope",
             ));
         }
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        resources.add_directory(directory.clone());
+        let operand_identity = operand.as_ref().map(|operand| operand.semantic_sha256());
         let world_id = world_hex(world.logical_id());
         tidepool_extract_cmd::WorldCellPlanRequest::validate_borrowed(
             &world_id,
             &recipe,
-            operand.as_ref().map(|operand| operand.request()),
+            operand_identity.as_ref(),
             &output,
             None,
         )
@@ -5780,7 +5767,7 @@ pub fn plan_cell(
             world: world_id,
             realization: ensure_world(world, endpoint.identity())?,
             recipe: Arc::clone(&recipe),
-            operand: operand.as_ref().map(|operand| operand.request().clone()),
+            operand: operand_identity,
             output: output.clone(),
         };
         let (mut command, bound) = world_command(endpoint.identity(), None)?;
@@ -5789,12 +5776,7 @@ pub fn plan_cell(
             .map_err(|error| source_failure(error.to_string()))?;
         let diagnostics =
             crate::artifacts::CompilerDiagnosticCapture::start(directory.path(), &command);
-        let files = operand
-            .as_ref()
-            .map(|operand| operand.retain_for_request())
-            .transpose()?
-            .unwrap_or_default();
-        let result = world_execute(&command, bound, files)?;
+        let result = world_execute(&command, bound, resources)?;
         diagnostics.completed(
             directory.path(),
             &command,
@@ -7134,12 +7116,18 @@ fn world_native_request(
     }
     let directory = Arc::new(crate::artifacts::compiler_scratch_directory()?);
     let output = directory.path().join("cell-prepared.cbor");
+    let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+    resources.add_directory(directory.clone());
+    let operand_request = plan
+        .operand()
+        .map(|operand| operand.materialize_request(&mut resources))
+        .transpose()?;
     let world_id = world_hex(plan.world().logical_id());
     tidepool_extract_cmd::WorldCellPrepareRequest::validate_borrowed(
         &world_id,
         None,
         plan.recipe(),
-        plan.operand().map(|operand| operand.request()),
+        operand_request.as_ref(),
         plan.receipt(),
         reservation
             .items()
@@ -7159,7 +7147,7 @@ fn world_native_request(
         world: world_id,
         realization: ensure_world(plan.world(), endpoint.identity())?,
         recipe: plan.recipe_owned(),
-        operand: plan.operand().map(|operand| operand.request().clone()),
+        operand: operand_request,
         plan: plan.receipt_owned(),
         admission: *reservation.admission_digest(),
         defining_scope: reservation.defining_scope(),
@@ -7176,18 +7164,9 @@ fn world_native_request(
     command
         .world_cell_prepare(request)
         .map_err(|error| source_failure(error.to_string()))?;
-    let files = plan
-        .operand()
-        .map(|operand| operand.retain_for_request())
-        .transpose()?
-        .unwrap_or_default();
-    for file in files {
-        if !tidepool_extract_cmd::retain_compiler_input_file(file) {
-            return Err(source_failure(
-                "native preparation lost its compiler input scope",
-            ));
-        }
-    }
+    resources
+        .retain_in_transaction()
+        .map_err(|_| source_failure("native preparation lost its compiler input scope"))?;
     Ok(WorldNativeRequest {
         directory,
         output,
@@ -8655,7 +8634,7 @@ fn query_world_transport(
         question,
         output: output.clone(),
     });
-    let run = world_execute(&cmd, endpoint, Vec::new())?;
+    let run = world_execute(&cmd, endpoint, Default::default())?;
     crate::diag::decode_extract_result(run.success(), &run.output.stdout, &run.output.stderr)?;
     let file = std::fs::File::open(&output).map_err(world_response_io_error)?;
     let allowance = capture_allowance()?;
@@ -10692,7 +10671,6 @@ mod answer_tests {
         let mut materializer = Materializer::new(&store);
         let new_rows = || WorldColdRows {
             producer,
-            files: BTreeMap::new(),
             images: BTreeMap::new(),
             rows: BTreeMap::new(),
             arenas: Default::default(),
@@ -10953,7 +10931,6 @@ mod answer_tests {
         };
         let mut rows = WorldColdRows {
             producer: [0; 32],
-            files: BTreeMap::new(),
             images: BTreeMap::new(),
             rows: BTreeMap::new(),
             arenas: Default::default(),
