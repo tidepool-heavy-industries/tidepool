@@ -9377,6 +9377,10 @@ impl ExactCompilationPlan {
             self.original_resolutions.clone(),
             &self.operation,
         )?;
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::ScopeEncodedByte,
+            bytes.len() as u64,
+        );
         let directory = Arc::new(crate::artifacts::compiler_scratch_directory()?);
         let manifest = directory.path().join("exact-declaration-scope.cbor");
         std::fs::write(&manifest, &bytes)?;
