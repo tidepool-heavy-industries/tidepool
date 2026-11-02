@@ -1439,39 +1439,6 @@ async fn published_reflect_example_preserves_boundary_results() {
         .await;
 }
 
-fn introspection_probe_script() -> &'static str {
-    concat!(
-        "import qualified Tidepool.Introspection as I\n",
-        "queryTag error = case error of\n",
-        "  I.UnknownIdentifier _ -> \"UnknownIdentifier\"\n",
-        "  I.AmbiguousIdentifier _ _ -> \"AmbiguousIdentifier\"\n",
-        "  I.UnknownModule _ -> \"UnknownModule\"\n",
-        "  I.UnsupportedDeclaration _ -> \"UnsupportedDeclaration\"\n",
-        "  I.CompilerUnavailable _ -> \"CompilerUnavailable\"\n",
-        "  I.ScopeChanged _ _ -> \"ScopeChanged\"\n",
-        "  I.ExpressionRejected _ -> \"ExpressionRejected\"\n",
-        "describe detail =\n",
-        "  let resolved = I.inspectedIdentifier detail\n",
-        "      identity = I.identifierModule resolved <> \"|\" <> I.identifierName resolved <> \"|\" <> tshow (I.identifierNamespace resolved)\n",
-        "  in case I.identifierDeclaration detail of\n",
-        "       I.ValueDeclaration expression -> \"value|\" <> identity <> \"|\" <> I.typeCanonical expression\n",
-        "       I.DataDeclaration parameters constructors -> \"data|\" <> identity <> \"|\" <> tshow (length parameters) <> \"|\" <> tshow (length constructors)\n",
-        "       I.NewtypeDeclaration parameters constructor -> \"newtype|\" <> identity <> \"|\" <> tshow (length parameters) <> \"|\" <> I.identifierName (I.constructorRef constructor)\n",
-        "       I.TypeSynonymDeclaration parameters expression -> \"synonym|\" <> identity <> \"|\" <> tshow (length parameters) <> \"|\" <> I.typeCanonical expression\n",
-        "       I.ClassDeclaration parameters superclasses methods -> \"class|\" <> identity <> \"|\" <> tshow (length parameters) <> \"|\" <> tshow (length superclasses) <> \"|\" <> tshow (length methods)\n",
-        "       I.ConstructorDeclaration parent constructor -> \"constructor|\" <> identity <> \"|\" <> I.identifierModule parent <> \"|\" <> I.identifierName parent\n",
-        "       I.RecordSelectorDeclaration parent expression -> \"selector|\" <> identity <> \"|\" <> I.typeCanonical expression\n",
-        "probe label query = do\n",
-        "  result <- I.info query\n",
-        "  case result of\n",
-        "    Left error -> display (label <> \"|refused|\" <> queryTag error)\n",
-        "    Right detail -> display (label <> \"|\" <> describe detail)\n",
-        "probe \"readFile\" (I.NameQuery I.CurrentScope I.ValueName \"readFile\")\n",
-        "probe \"wrongName\" (I.NameQuery I.CurrentScope I.ValueName \"readFilePath\")\n",
-        "probe \"wrongKind\" (I.NameQuery (I.PublicModule \"Tidepool.Introspection\") I.TypeName \"IdentifierInfo\")\n",
-    )
-}
-
 #[tokio::test]
 async fn published_introspection_example_returns_structured_declaration() {
     let campaign = TestCampaign::start_with_config(
@@ -1527,15 +1494,19 @@ async fn published_introspection_example_returns_structured_declaration() {
                     "{named}"
                 );
 
-                // Project the structured fields explicitly rather than relying
-                // on rendering. The negative controls use spellings containing
-                // `readFile` so an implementation that echoes its query cannot
-                // satisfy the exact outcomes asserted here.
-                let probed = displayed(campaign, root.as_ref(), introspection_probe_script()).await;
+                // Inspect identity and declaration structure independently of
+                // type prettyprinting. The unknown-name query contains
+                // `readFile`, so echoing its query cannot satisfy the control.
+                let probed = displayed(
+                    campaign,
+                    root.as_ref(),
+                    include_str!("fixtures/introspection-probes.hs"),
+                )
+                .await;
                 assert_eq!(
                     explicit_display_texts(&probed),
                     vec![
-                        "readFile|value|Tidepool.Effects.Core|readFile|ValueIdentifier|forall effs. Member FsRead effs => FilePath -> Eff effs (Either FsError Text)",
+                        "readFile|value|Tidepool.Effects.Core|readFile|ValueIdentifier|1|1|True",
                         "wrongName|refused|UnknownIdentifier",
                         "wrongKind|data|Tidepool.Effects.Core|IdentifierInfo|TypeIdentifier|0|1",
                     ],
@@ -1582,7 +1553,7 @@ async fn published_introspection_example_returns_structured_declaration() {
                 assert!(rows[1][4].parse::<usize>().is_ok_and(|limit| limit > 0), "{composed}");
                 assert_eq!(rows[1][5], pin, "{composed}");
                 assert_eq!(rows[2], ["operation", "Tidepool.Effects.Core", "readFile", "ValueIdentifier",
-                    "forall effs. Member FsRead effs => FilePath -> Eff effs (Either FsError Text)"], "{composed}");
+                    "TypeMatchExact"], "{composed}");
                 assert_eq!(rows[3], ["fit", "Tidepool.Effects.Core", "readFile", "FitAvailable", pin], "{composed}");
                 assert_eq!(rows[4], ["expression", "queryEcho", "ProbeToken -> ProbeToken", "FitAvailable", pin], "{composed}");
                 assert_eq!(rows[5], ["search", "queryEcho", "ProbeToken -> ProbeToken", "TypeMatchExact", "FitAvailable", pin], "{composed}");

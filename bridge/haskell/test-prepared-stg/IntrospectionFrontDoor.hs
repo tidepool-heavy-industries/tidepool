@@ -80,11 +80,24 @@ frontDoor path = do
 
   operation <- answer "info readFile" =<< I.info (I.NameQuery I.CurrentScope I.ValueName "readFile")
   let operationRef = I.inspectedIdentifier operation
-      operationType = I.typeCanonical (valueType operation)
+      operationType = valueType operation
   require (operationRef == I.IdentifierRef "Tidepool.Effects.Core" "readFile" I.ValueIdentifier)
     "discovered the wrong ordinary operation"
-  require (operationType == "forall effs. Member FsRead effs => FilePath -> Eff effs (Either FsError Text)"
+  require (length (I.typeVariables operationType) == 1
+    && length (I.typeConstraints operationType) == 1
+    && not (Text.null (I.typeCanonical operationType))
     && I.identifierProvenance operation == view) "wrong readFile declaration or source"
+
+  -- The expected signature is compiled and compared by GHC's type equality.
+  -- Its presentation may retain inferred binder kinds or wrap across lines.
+  operationMatches <- answer "typeSearch readFile signature" =<< I.typeSearch (Just view)
+    "forall effs. Member FsRead effs => FilePath -> Eff effs (Either FsError Text)"
+  operationMatch <- case filter ((== operationRef) . I.typeMatchReference) (I.typeMatches operationMatches) of
+    [found] -> pure found
+    _ -> error "type search lost the discovered ordinary operation"
+  require (I.typeMatchQuality operationMatch == I.TypeMatchExact
+    && I.typeMatchesProvenance operationMatches == view)
+    "wrong readFile type or search source"
 
   fit <- answer "rowFit" =<< I.rowFit (Just view) operationRef
   require (I.fitIdentifier fit == operationRef && I.fitAvailability fit == I.FitAvailable
@@ -147,7 +160,8 @@ frontDoor path = do
         <> Text.pack (show (I.refsObserved bindings)) <> "|"
         <> Text.pack (show (I.refsLimit bindings)) <> "|" <> fingerprint (I.refListProvenance bindings)
     , "operation|" <> I.identifierModule operationRef <> "|" <> I.identifierName operationRef
-        <> "|" <> Text.pack (show (I.identifierNamespace operationRef)) <> "|" <> operationType
+        <> "|" <> Text.pack (show (I.identifierNamespace operationRef)) <> "|"
+        <> Text.pack (show (I.typeMatchQuality operationMatch))
     , "fit|" <> I.identifierModule (I.fitIdentifier fit) <> "|"
         <> I.identifierName (I.fitIdentifier fit) <> "|" <> Text.pack (show (I.fitAvailability fit))
         <> "|" <> fingerprint (I.fitProvenance fit)

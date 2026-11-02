@@ -880,6 +880,7 @@ rust_filegroup(
         "src/actor_host/fixtures/harness_usecase_publish.hs": "exomonad/host/src/actor_host/fixtures/harness_usecase_publish.hs",
         "src/actor_host/fixtures/inspect_selected_result.hs": "exomonad/host/src/actor_host/fixtures/inspect_selected_result.hs",
         "src/actor_host/fixtures/introspection-discovery.hs": "exomonad/host/src/actor_host/fixtures/introspection-discovery.hs",
+        "src/actor_host/fixtures/introspection-probes.hs": "exomonad/host/src/actor_host/fixtures/introspection-probes.hs",
         "src/actor_host/fixtures/m3_fresh_default_cleanup.hs": "exomonad/host/src/actor_host/fixtures/m3_fresh_default_cleanup.hs",
         "src/actor_host/fixtures/m3_fresh_default_request.hs": "exomonad/host/src/actor_host/fixtures/m3_fresh_default_request.hs",
         "src/actor_host/fixtures/m3_recursive_child.hs": "exomonad/host/src/actor_host/fixtures/m3_recursive_child.hs",
@@ -4497,6 +4498,7 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/harness_usecase_publish.hs": "src/actor_host/fixtures/harness_usecase_publish.hs",
         "exomonad/host/src/actor_host/fixtures/inspect_selected_result.hs": "src/actor_host/fixtures/inspect_selected_result.hs",
         "exomonad/host/src/actor_host/fixtures/introspection-discovery.hs": "src/actor_host/fixtures/introspection-discovery.hs",
+        "exomonad/host/src/actor_host/fixtures/introspection-probes.hs": "src/actor_host/fixtures/introspection-probes.hs",
         "exomonad/host/src/actor_host/fixtures/m3_fresh_default_cleanup.hs": "src/actor_host/fixtures/m3_fresh_default_cleanup.hs",
         "exomonad/host/src/actor_host/fixtures/m3_fresh_default_request.hs": "src/actor_host/fixtures/m3_fresh_default_request.hs",
         "exomonad/host/src/actor_host/fixtures/m3_recursive_child.hs": "src/actor_host/fixtures/m3_recursive_child.hs",
@@ -5676,6 +5678,13 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f696e74726f7370656374696f6e2d646973636f766572792e6873",
     src = "src/actor_host/fixtures/introspection-discovery.hs",
     out = "introspection-discovery.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f696e74726f7370656374696f6e2d70726f6265732e6873",
+    src = "src/actor_host/fixtures/introspection-probes.hs",
+    out = "introspection-probes.hs",
     visibility = ["PUBLIC"],
 )
 
