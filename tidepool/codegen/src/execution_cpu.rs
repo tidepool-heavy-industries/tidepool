@@ -275,6 +275,21 @@ mod tests {
     }
 
     #[test]
+    fn real_thread_cpu_segment_excludes_sleep_time() {
+        let limit = Duration::from_millis(50);
+        let budget = Arc::new(ExecutionCpuBudget::new(limit).unwrap());
+        let segment = CpuSegment::enter(budget.clone()).unwrap();
+        let wall_start = std::time::Instant::now();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(wall_start.elapsed() > limit);
+        segment
+            .finish()
+            .expect("sleeping beyond the allowance consumes wall time, not thread CPU");
+        assert!(budget.snapshot().consumed_ns < budget.snapshot().limit_ns);
+        assert_eq!(budget.failure(), None);
+    }
+
+    #[test]
     fn concurrent_charges_cannot_lose_usage_or_wrap() {
         let budget = Arc::new(ExecutionCpuBudget::new(Duration::from_nanos(1000)).unwrap());
         std::thread::scope(|scope| {

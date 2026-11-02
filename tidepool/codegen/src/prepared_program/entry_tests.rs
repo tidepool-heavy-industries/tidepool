@@ -1028,6 +1028,37 @@ fn cpu_backedge_cutoff_unwinds_a_real_native_thunk_twice() {
     use crate::execution_cpu::{with_test_cpu_clock, CpuAccountingFailure, ExecutionCpuBudget};
     use crate::suspension::RealmId;
     use std::time::Duration;
+    let (mut machine, id) = PreparedMachine::new(
+        cpu_loop_and_success_program(),
+        PreparedMachineOptions {
+            nursery_bytes: 4096,
+        },
+    )
+    .unwrap();
+    for _ in 0..2 {
+        machine.set_invocation_cpu_budget(Some(Arc::new(
+            ExecutionCpuBudget::new(Duration::from_nanos(100)).unwrap(),
+        )));
+        with_test_cpu_clock(&[Ok(0), Ok(100)], || {
+            let result = machine.run_entry_retained(
+                id,
+                ValueId(0),
+                &[],
+                PreparedCallOptions {
+                    observation_budget: 100,
+                    collect_before_observation: false,
+                },
+                RealmId::ROOT,
+            );
+            assert!(matches!(result, Err(ExecutionError::Runtime(ref failure))
+                if matches!(failure.cause, RuntimeError::CpuAccounting(CpuAccountingFailure::Exceeded(_)))
+                    && failure.disposition == crate::machine_state::MachineDisposition::Reusable));
+        });
+        assert_eq!(machine.handle_count(), 0);
+    }
+}
+
+fn cpu_loop_and_success_program() -> CompiledProgram {
     let mut wire = testing::wire_program();
     wire.signatures[0].results = ResultContract::Returns(vec![RuntimeRep::LiftedRef]);
     wire.expressions.nodes = vec![
@@ -1058,33 +1089,71 @@ fn cpu_backedge_cutoff_unwinds_a_real_native_thunk_twice() {
         captures: vec![],
         body: 2,
     };
+    wire.signatures.push(Signature {
+        arguments: vec![],
+        results: ResultContract::Returns(vec![RuntimeRep::Int(64)]),
+    });
+    wire.expressions
+        .nodes
+        .push(ExprFrame::Return(vec![Atom::Scalar(ScalarLiteral::Int {
+            bits: 64,
+            bytes: 42_i64.to_be_bytes().to_vec(),
+        })]));
+    wire.bindings.push(Group::NonRecursive(TopBinding {
+        identity: testing::identity("CpuBudget", "success"),
+        binding: HeapBinding {
+            id: ValueId(1),
+            rhs: HeapRhs::Function {
+                signature: SignatureId(1),
+                parameters: vec![],
+                captures: vec![],
+                body: 3,
+            },
+        },
+    }));
     let linked = link_program(testing::prepare(wire).unwrap(), &MachineImports::default()).unwrap();
+    CompiledProgram::compile(&linked).unwrap()
+}
+
+#[test]
+fn real_thread_cpu_budget_interrupts_native_loop_and_allows_next_entry() {
+    use super::{ExecutionError, PreparedCallOptions, PreparedMachine, PreparedMachineOptions};
+    use crate::execution_cpu::{CpuAccountingFailure, ExecutionCpuBudget};
+    use crate::suspension::RealmId;
+    use std::time::Duration;
     let (mut machine, id) = PreparedMachine::new(
-        CompiledProgram::compile(&linked).unwrap(),
+        cpu_loop_and_success_program(),
         PreparedMachineOptions {
             nursery_bytes: 4096,
         },
     )
     .unwrap();
-    for _ in 0..2 {
-        machine.set_invocation_cpu_budget(Some(Arc::new(
-            ExecutionCpuBudget::new(Duration::from_nanos(100)).unwrap(),
-        )));
-        with_test_cpu_clock(&[Ok(0), Ok(100)], || {
-            let result = machine.run_entry_retained(
-                id,
-                ValueId(0),
-                &[],
-                PreparedCallOptions {
-                    observation_budget: 100,
-                    collect_before_observation: false,
-                },
-                RealmId::ROOT,
-            );
-            assert!(matches!(result, Err(ExecutionError::Runtime(ref failure))
-                if matches!(failure.cause, RuntimeError::CpuAccounting(CpuAccountingFailure::Exceeded(_)))
-                    && failure.disposition == crate::machine_state::MachineDisposition::Reusable));
-        });
-        assert_eq!(machine.handle_count(), 0);
-    }
+    let budget = Arc::new(ExecutionCpuBudget::new(Duration::from_millis(10)).unwrap());
+    machine.set_invocation_cpu_budget(Some(budget.clone()));
+    let options = PreparedCallOptions {
+        observation_budget: 100,
+        collect_before_observation: false,
+    };
+    // No synthetic clock or cancellation flag: generated backedges must sample
+    // CLOCK_THREAD_CPUTIME_ID. The owning test process timeout bounds regressions.
+    let failure = machine
+        .run_entry_retained(id, ValueId(0), &[], options, RealmId::ROOT)
+        .expect_err("the real thread CPU budget must stop the nonallocating loop");
+    assert!(matches!(failure, ExecutionError::Runtime(ref failure)
+        if matches!(failure.cause, RuntimeError::CpuAccounting(CpuAccountingFailure::Exceeded(_)))
+            && failure.disposition == crate::machine_state::MachineDisposition::Reusable));
+    let snapshot = budget.snapshot();
+    assert!(snapshot.consumed_ns >= snapshot.limit_ns);
+    assert_eq!(machine.handle_count(), 0);
+    machine.set_invocation_cpu_budget(None);
+    let next = machine
+        .run_entry(id, ValueId(1), &[], options, RealmId::ROOT)
+        .unwrap();
+    assert!(matches!(
+        next.values.as_slice(),
+        [tidepool_bridge::HaskellValue::Lit(
+            tidepool_repr::Literal::LitInt(42)
+        )]
+    ));
+    assert_eq!(machine.handle_count(), 0);
 }
