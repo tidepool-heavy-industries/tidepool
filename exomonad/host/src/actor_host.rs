@@ -1819,23 +1819,43 @@ async fn await_host_lease_release(
 }
 
 async fn acknowledge_completed_run_release(
-    outcome: Result<(), crate::exomonad::HostCommandError>,
+    outcome: Result<
+        crate::exomonad::host_shutdown::HostCompletion,
+        crate::exomonad::HostCommandError,
+    >,
     mut released: watch::Receiver<host_incarnation::HostLeaseRelease>,
-) -> Result<(), crate::exomonad::HostCommandError> {
+) -> Result<crate::exomonad::host_shutdown::HostCompletion, crate::exomonad::HostCommandError> {
     // Resource-bearing failures retain their original owner and error type.
     // Only successful completion may promise physical run release.
-    outcome?;
-    await_host_lease_release(&mut released, APPLICATION_SHUTDOWN_TIMEOUT)
-        .await
-        .map_err(runtime_error)
-        .map_err(crate::exomonad::HostCommandError::other)
+    use crate::exomonad::host_shutdown::{Component, HostCompletion};
+    let mut outcome = outcome?;
+    match &mut outcome {
+        HostCompletion::Completed { .. } => {
+            await_host_lease_release(&mut released, APPLICATION_SHUTDOWN_TIMEOUT)
+                .await
+                .map_err(runtime_error)
+                .map_err(crate::exomonad::HostCommandError::other)?;
+        }
+        HostCompletion::IntentionalDrain { cleanup, retained } if cleanup.is_confirmed() => {
+            if let Err(detail) =
+                await_host_lease_release(&mut released, APPLICATION_SHUTDOWN_TIMEOUT).await
+            {
+                cleanup.settlement = Component::Unconfirmed {
+                    detail: detail.clone(),
+                };
+                *retained = Some(runtime_error(detail));
+            }
+        }
+        HostCompletion::IntentionalDrain { .. } => {}
+    }
+    Ok(outcome)
 }
 
 pub(crate) async fn run(
     config: ActorHostConfig,
     readiness: mpsc::UnboundedSender<ActorHostReadiness>,
     host_incarnation: HostIncarnationLease,
-) -> Result<(), crate::exomonad::HostCommandError> {
+) -> Result<crate::exomonad::host_shutdown::HostCompletion, crate::exomonad::HostCommandError> {
     let released = host_incarnation.release_observation();
     let outcome = run_owned(
         config,
@@ -1859,7 +1879,7 @@ pub(crate) async fn run_with_test_hooks(
     readiness: mpsc::UnboundedSender<ActorHostReadiness>,
     host_incarnation: HostIncarnationLease,
     hooks: HostTestHooks,
-) -> Result<(), crate::exomonad::HostCommandError> {
+) -> Result<crate::exomonad::host_shutdown::HostCompletion, crate::exomonad::HostCommandError> {
     let released = host_incarnation.release_observation();
     let outcome = run_owned(config, readiness, host_incarnation, None, Some(hooks)).await;
     acknowledge_completed_run_release(outcome, released).await
@@ -1871,7 +1891,7 @@ async fn run_with_test_transport(
     readiness: mpsc::UnboundedSender<ActorHostReadiness>,
     host_incarnation: HostIncarnationLease,
     transport: Arc<dyn harness::engine::ResponsesTransport>,
-) -> Result<(), crate::exomonad::HostCommandError> {
+) -> Result<crate::exomonad::host_shutdown::HostCompletion, crate::exomonad::HostCommandError> {
     let released = host_incarnation.release_observation();
     let outcome = run_owned(config, readiness, host_incarnation, Some(transport), None).await;
     acknowledge_completed_run_release(outcome, released).await
@@ -1884,7 +1904,7 @@ async fn run_owned(
     host_incarnation: HostIncarnationLease,
     #[cfg(test)] test_transport: Option<Arc<dyn harness::engine::ResponsesTransport>>,
     #[cfg(test)] mut test_hooks: Option<hosted_test_context::HostTestHooks>,
-) -> Result<(), crate::exomonad::HostCommandError> {
+) -> Result<crate::exomonad::host_shutdown::HostCompletion, crate::exomonad::HostCommandError> {
     let settings = config
         .embedded
         .as_ref()
@@ -2602,14 +2622,47 @@ async fn run_owned(
     } else {
         Ok(())
     };
-    finish_normal_shutdown(
+    use crate::exomonad::host_shutdown::{Component, DrainCleanup, ForestCleanup, HostCompletion};
+    let forest_observation = forest_shutdown.iter().map(ForestCleanup::from).collect();
+    let application_observation = match &cleanup {
+        Ok(()) => Component::Confirmed,
+        Err(error) => Component::Unconfirmed {
+            detail: error.to_string(),
+        },
+    };
+    let settled = finish_normal_shutdown(
         application_owners,
         applications_task,
         forest_shutdown,
         cleanup,
         result,
-    )
-    .map_err(crate::exomonad::HostCommandError::other)
+    );
+    if host_stopped {
+        let settlement = match &settled {
+            Ok(()) => Component::Confirmed,
+            Err(error) => Component::Unconfirmed {
+                detail: error.to_string(),
+            },
+        };
+        Ok(HostCompletion::IntentionalDrain {
+            cleanup: DrainCleanup {
+                forest: forest_observation,
+                applications: application_observation,
+                settlement,
+            },
+            retained: settled.err(),
+        })
+    } else {
+        settled
+            .map(|()| HostCompletion::Completed {
+                cleanup: DrainCleanup {
+                    forest: forest_observation,
+                    applications: application_observation,
+                    settlement: Component::Confirmed,
+                },
+            })
+            .map_err(crate::exomonad::HostCommandError::other)
+    }
 }
 
 /// An embedded application has no independently running native process.

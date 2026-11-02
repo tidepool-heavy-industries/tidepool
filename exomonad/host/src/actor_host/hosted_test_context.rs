@@ -1839,6 +1839,11 @@ impl HostedTestRuntime {
                             run_owned(config, ready, lease, transport, Some(hooks))
                                 .await
                                 .map_err(|error| error.to_string())
+                                .and_then(|outcome| {
+                                    outcome
+                                        .into_cleanup_result()
+                                        .map_err(|error| error.to_string())
+                                })
                         })
                     });
                 let _ = complete.send(result);

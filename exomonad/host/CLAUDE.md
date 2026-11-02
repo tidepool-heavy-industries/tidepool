@@ -29,3 +29,16 @@ selection and the shared prompt prefix. Context publication, integration,
 delivery and recipient incorporation are separate outcomes; unavailable or
 unconfirmed evidence must remain visible. Use the provider owner's tracing
 for cache diagnostics.
+
+Intentional host drain and successful resource cleanup are separate outcomes.
+The host publishes an immutable receipt for its exact issued generation before
+using the dedicated expected process exit. Systemd accepts that exit without
+crash/OOM failure coupling. Natural application completion publishes the same
+generation receipt with a distinct reason and retains process exit zero.
+Canonical stop still validates the receipt, physical
+host lease release and compiler retirement independently. Retained actor cleanup
+keeps the final stop result failed while independent eligible owners settle.
+Optional resource-observation publication failure joins that aggregate after
+authenticated compiler selection; it never prevents independent cleanup.
+Missing receipts, failed publication and lost compiler owners never become
+success through process absence.

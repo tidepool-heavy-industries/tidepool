@@ -20,6 +20,8 @@ pub enum HostFailurePolicy {
 
 /// EX_CONFIG: deterministic host admission refusal requires operator action.
 pub const HOST_BOOT_REFUSAL_EXIT: i32 = 78;
+/// The host durably published intentional drain evidence. Cleanup may be retained.
+pub const HOST_EXPECTED_DRAIN_EXIT: i32 = 79;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -187,6 +189,7 @@ impl SystemdSlice {
             "--expand-environment=no".into(),
             format!("--slice={}", self.as_str()),
             "--property=Delegate=yes".into(),
+            format!("--property=SuccessExitStatus={HOST_EXPECTED_DRAIN_EXIT}"),
         ];
         match failure {
             HostFailurePolicy::Automatic => args.extend([
@@ -366,6 +369,12 @@ mod tests {
             .args
             .contains(&"--property=StartLimitBurst=5".into()));
         assert!(wrapped.args.contains(&"--wait".into()));
+        assert!(wrapped
+            .args
+            .contains(&"--property=SuccessExitStatus=79".into()));
+        assert!(!wrapped
+            .args
+            .contains(&"--property=SuccessExitStatus=1".into()));
         assert!(wrapped.args.contains(&"--setenv=PATH".into()));
         assert!(wrapped
             .args

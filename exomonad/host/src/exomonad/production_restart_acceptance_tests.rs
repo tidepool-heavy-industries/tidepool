@@ -252,7 +252,16 @@ mod process_helpers {
                     drop(context);
                 }
             }
-            host.await.unwrap();
+            match host.await {
+                Ok(()) => {},
+                Err(HostCommandError::IntentionalDrain { receipt, retained }) => {
+                    assert!(retained.is_none(), "clean fixture retained cleanup: {retained:?}");
+                    assert!(receipt.path().exists(), "expected exit requires durable receipt");
+                    write_json(&evidence(&root, &phase, "released.json"), &json!({"host_returned":true,"shutdown_receipt":receipt}));
+                    std::process::exit(exomonad_node::systemd_slice::HOST_EXPECTED_DRAIN_EXIT);
+                },
+                Err(error) => panic!("host failed: {error}"),
+            }
             write_json(&evidence(&root, &phase, "released.json"), &json!({"host_returned":true}));
         });
     }
@@ -305,7 +314,10 @@ impl Process {
             .status()
             .unwrap()
             .success());
-        assert!(self.wait().await.success());
+        assert_eq!(
+            self.wait().await.code(),
+            Some(exomonad_node::systemd_slice::HOST_EXPECTED_DRAIN_EXIT)
+        );
     }
     async fn crash(&mut self) {
         self.0.kill().unwrap();

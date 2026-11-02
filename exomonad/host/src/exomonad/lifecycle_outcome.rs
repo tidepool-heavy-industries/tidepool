@@ -69,6 +69,7 @@ pub struct CleanupEvidence {
     pub compiler_retired: bool,
     pub tmux_removed: bool,
     pub compiler_owner: PathBuf,
+    pub host_shutdown_receipt: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_slice_retired: Option<exomonad_node::systemd_slice::SystemdSlice>,
 }
@@ -80,8 +81,13 @@ impl CleanupEvidence {
             compiler_retired: true,
             tmux_removed: true,
             compiler_owner: compiler_owner.into(),
+            host_shutdown_receipt: None,
             run_slice_retired: None,
         }
+    }
+    pub(super) fn with_host_receipt(mut self, receipt: Option<PathBuf>) -> Self {
+        self.host_shutdown_receipt = receipt;
+        self
     }
     pub(super) fn with_run_slice(
         mut self,
@@ -143,6 +149,10 @@ enum Cleanup {
         confirmed_stages: Vec<RunCleanupStage>,
         message: String,
         compiler_owner: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_failures: Vec<super::RunCleanupStageFailure>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_shutdown_receipt: Option<PathBuf>,
     },
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -156,6 +166,10 @@ struct Failure {
 impl Failure {
     fn observe(error: &HostCommandError) -> Self {
         match error {
+            HostCommandError::IntentionalDrain { receipt, .. } => Self::other(format!(
+                "host intentionally drained; receipt: {}",
+                receipt.display()
+            )),
             HostCommandError::StartupSettlement(failure) => {
                 let mut observed = Self::observe(&failure.primary);
                 observed.cleanup = match &failure.cleanup {
@@ -233,6 +247,15 @@ fn cleanup_failure(error: &RunCleanupFailure, compiler_owner: Option<PathBuf>) -
         confirmed_stages: error.confirmed_stages.clone(),
         message: error.source.to_string(),
         compiler_owner: compiler_owner.or_else(|| Some(error.compiler_owner.clone())),
+        additional_failures: error
+            .additional_failures
+            .iter()
+            .map(|failure| super::RunCleanupStageFailure {
+                stage: failure.stage,
+                message: failure.message.clone(),
+            })
+            .collect(),
+        host_shutdown_receipt: error.host_shutdown_receipt.clone(),
     }
 }
 
@@ -743,6 +766,8 @@ mod tests {
             HostCommandError::StartupSettlement(Box::new(super::super::StartupSettlementFailure {
                 primary,
                 cleanup: Err(RunCleanupFailure {
+                    additional_failures: Vec::new(),
+                    host_shutdown_receipt: None,
                     stage: RunCleanupStage::CompilerRetirement,
                     confirmed_stages: vec![RunCleanupStage::HostStop, RunCleanupStage::HostRelease],
                     compiler_owner: directory.path().join("compiler-owner"),
@@ -906,6 +931,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("stop.json");
         let error: HostCommandError = RunCleanupFailure {
+            additional_failures: Vec::new(),
+            host_shutdown_receipt: None,
             stage: RunCleanupStage::HostRelease,
             confirmed_stages: vec![RunCleanupStage::HostStop],
             compiler_owner: directory.path().join("selected-compiler"),
@@ -924,6 +951,44 @@ mod tests {
         assert_eq!(
             value["result"]["cleanup"]["confirmed_stages"],
             serde_json::json!(["host_stop"])
+        );
+        let aggregate_path = directory.path().join("aggregate-stop.json");
+        let receipt_path = directory.path().join("host-shutdown/1.json");
+        let aggregate: HostCommandError = RunCleanupFailure {
+            stage: RunCleanupStage::ResourceObservation,
+            source: std::io::Error::other("optional observation publication failed").into(),
+            additional_failures: vec![super::super::RunCleanupStageFailure {
+                stage: RunCleanupStage::HostCleanup,
+                message: "actor retained".into(),
+            }],
+            host_shutdown_receipt: Some(receipt_path.clone()),
+            confirmed_stages: vec![
+                RunCleanupStage::HostStop,
+                RunCleanupStage::HostRelease,
+                RunCleanupStage::CompilerRetirement,
+            ],
+            compiler_owner: directory.path().join("selected-compiler"),
+        }
+        .into();
+        assert!(ReportSink::reserve(&aggregate_path)
+            .unwrap()
+            .finish(Operation::Stop, Err(aggregate))
+            .is_err());
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(aggregate_path).unwrap()).unwrap();
+        assert_eq!(
+            value["result"]["cleanup"]["additional_failures"],
+            serde_json::json!([
+                {"stage":"host_cleanup", "message":"actor retained"}
+            ])
+        );
+        assert_eq!(
+            value["result"]["cleanup"]["host_shutdown_receipt"],
+            serde_json::json!(receipt_path)
+        );
+        assert_eq!(
+            value["result"]["cleanup"]["confirmed_stages"],
+            serde_json::json!(["host_stop", "host_release", "compiler_retirement"])
         );
     }
 }

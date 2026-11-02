@@ -24,6 +24,8 @@ pub(crate) const STATUS_VERSION: u32 = 5;
 // Root startup includes up to five minutes of resource admission before launch.
 const INTERACTIVE_START_TIMEOUT: Duration = Duration::from_secs(420);
 mod compiler_service;
+pub(crate) mod host_shutdown;
+pub use host_shutdown::PublishedReceipt as PublishedHostShutdownReceipt;
 mod inference_selection;
 mod launch_preflight;
 pub mod lifecycle_outcome;
@@ -135,7 +137,7 @@ impl RunLaunchCoordinates {
             _ => {
                 return Err(runtime_error(
                     "unsupported run launch selection format; use its matching binary",
-                ))
+                ));
             }
         }
         let value: Self = serde_json::from_value(wire)?;
@@ -197,6 +199,12 @@ pub use exomonad_node::systemd_slice::HOST_BOOT_REFUSAL_EXIT;
 /// Host admission policy survives until the process reporting boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum HostCommandError {
+    #[error("host intentionally drained; shutdown evidence: {}", receipt.display())]
+    IntentionalDrain {
+        receipt: PublishedHostShutdownReceipt,
+        #[source]
+        retained: Option<Box<dyn std::error::Error>>,
+    },
     #[error("{0}")]
     BootRefusal(#[from] HostBootRefusal),
     #[error("{0}")]
@@ -223,6 +231,7 @@ pub enum HostCommandError {
 impl HostCommandError {
     pub fn exit_code(&self) -> i32 {
         match self {
+            Self::IntentionalDrain { .. } => exomonad_node::systemd_slice::HOST_EXPECTED_DRAIN_EXIT,
             Self::BootRefusal(_) => HOST_BOOT_REFUSAL_EXIT,
             Self::CheckOwnerExit { code, .. } => *code,
             Self::StartupSettlement(failure) => failure.primary.exit_code(),
@@ -247,8 +256,10 @@ impl HostCommandError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunCleanupStage {
+    ResourceObservation,
     HostStop,
     HostRelease,
+    HostCleanup,
     CompilerRetirement,
     TmuxRemoval,
     RunSliceRetirement,
@@ -257,8 +268,10 @@ pub enum RunCleanupStage {
 impl std::fmt::Display for RunCleanupStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::ResourceObservation => "diagnostic resource observation publication",
             Self::HostStop => "host stop",
             Self::HostRelease => "physical host release",
+            Self::HostCleanup => "host cleanup receipt",
             Self::CompilerRetirement => "compiler retirement",
             Self::TmuxRemoval => "tmux removal",
             Self::RunSliceRetirement => "run slice retirement",
@@ -266,14 +279,91 @@ impl std::fmt::Display for RunCleanupStage {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("{stage}: {source}")]
+#[derive(Debug)]
 pub struct RunCleanupFailure {
     pub stage: RunCleanupStage,
     pub confirmed_stages: Vec<RunCleanupStage>,
     pub compiler_owner: PathBuf,
-    #[source]
     pub source: Box<dyn std::error::Error>,
+    pub additional_failures: Vec<RunCleanupStageFailure>,
+    pub host_shutdown_receipt: Option<PathBuf>,
+}
+
+impl std::fmt::Display for RunCleanupFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.stage, self.source)?;
+        for failure in &self.additional_failures {
+            write!(
+                formatter,
+                "; additionally {}: {}",
+                failure.stage, failure.message
+            )?;
+        }
+        if let Some(receipt) = &self.host_shutdown_receipt {
+            write!(formatter, "; host shutdown receipt: {}", receipt.display())?;
+        }
+        write!(
+            formatter,
+            "; compiler owner evidence: {}",
+            self.compiler_owner.display()
+        )
+    }
+}
+
+impl std::error::Error for RunCleanupFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RunCleanupStageFailure {
+    pub stage: RunCleanupStage,
+    pub message: String,
+}
+
+#[derive(Default)]
+struct RunCleanupLedger {
+    confirmed: Vec<RunCleanupStage>,
+    failures: Vec<(RunCleanupStage, Box<dyn std::error::Error>)>,
+    host_shutdown_receipt: Option<PathBuf>,
+}
+impl RunCleanupLedger {
+    fn record(
+        &mut self,
+        stage: RunCleanupStage,
+        result: Result<(), Box<dyn std::error::Error>>,
+    ) -> bool {
+        match result {
+            Ok(()) => {
+                self.confirmed.push(stage);
+                true
+            }
+            Err(error) => {
+                self.failures.push((stage, error));
+                false
+            }
+        }
+    }
+    fn finish(self, compiler_owner: &Path) -> Result<Option<PathBuf>, RunCleanupFailure> {
+        let mut failures = self.failures.into_iter();
+        match failures.next() {
+            None => Ok(self.host_shutdown_receipt),
+            Some((stage, source)) => Err(RunCleanupFailure {
+                stage,
+                source,
+                confirmed_stages: self.confirmed,
+                compiler_owner: compiler_owner.into(),
+                additional_failures: failures
+                    .map(|(stage, error)| RunCleanupStageFailure {
+                        stage,
+                        message: error.to_string(),
+                    })
+                    .collect(),
+                host_shutdown_receipt: self.host_shutdown_receipt,
+            }),
+        }
+    }
 }
 
 /// Startup policy and settlement evidence remain independent until reporting.
@@ -289,8 +379,16 @@ impl std::fmt::Display for StartupSettlementFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.primary)?;
         match &self.cleanup {
-            Ok(()) => write!(f, "; startup resources settled; compiler owner evidence: {}", self.compiler_owner.display())?,
-            Err(cleanup) => write!(f, "; additionally startup cleanup failed during {cleanup}; remaining processes and compiler owner evidence retained at {}", self.compiler_owner.display())?,
+            Ok(()) => write!(
+                f,
+                "; startup resources settled; compiler owner evidence: {}",
+                self.compiler_owner.display()
+            )?,
+            Err(cleanup) => write!(
+                f,
+                "; additionally startup cleanup failed during {cleanup}; remaining processes and compiler owner evidence retained at {}",
+                self.compiler_owner.display()
+            )?,
         }
         if let Some(publication) = &self.status_publication {
             write!(
@@ -1579,7 +1677,7 @@ async fn init_outcome(
                     &compiler_service,
                     HostCommandError::other(error),
                 )
-                .await)
+                .await);
             }
         };
         retain_run_resource_observation(&run_root, Ok(observation))?;
@@ -1860,7 +1958,7 @@ async fn restart_outcome(
                     &compiler_service,
                     HostCommandError::other(error),
                 )
-                .await)
+                .await);
             }
         };
         retain_run_resource_observation(&run_root, Ok(observation))?;
@@ -1898,7 +1996,7 @@ async fn restart_outcome(
         Err(error) => {
             return Err(
                 settle_startup_failure(&run_root, &coordinates, &compiler_service, error).await,
-            )
+            );
         }
     };
     Ok(lifecycle_outcome::Success::started(&run_root, interactive))
@@ -2125,20 +2223,27 @@ async fn stop_admitted_run_outcome(
     coordinates: &RunLaunchCoordinates,
 ) -> Result<lifecycle_outcome::Success, HostCommandError> {
     let _administration = crate::actor_host::HostRunLock::administrative(root)?;
-    if let Some(resources) = &coordinates.run_resources {
-        retain_run_resource_observation(root, resources.observe().await.map(Into::into))?;
-    }
     let compiler = compiler_service::CompilerService::read(root)?;
-    stop_run_resources(root, coordinates, &compiler).await?;
+    let observation = match &coordinates.run_resources {
+        Some(resources) => Some(retain_run_resource_observation(
+            root,
+            resources.observe().await.map(Into::into),
+        )),
+        None => None,
+    };
+    let host_shutdown_receipt =
+        stop_run_resources(root, coordinates, &compiler, observation).await?;
     Ok(lifecycle_outcome::Success::Stopped {
         run_id: coordinates.run_id.clone(),
         run_root: root.into(),
-        cleanup: lifecycle_outcome::CleanupEvidence::complete(compiler.owner()).with_run_slice(
-            coordinates
-                .run_resources
-                .as_ref()
-                .map(|resources| resources.slice().clone()),
-        ),
+        cleanup: lifecycle_outcome::CleanupEvidence::complete(compiler.owner())
+            .with_host_receipt(host_shutdown_receipt)
+            .with_run_slice(
+                coordinates
+                    .run_resources
+                    .as_ref()
+                    .map(|resources| resources.slice().clone()),
+            ),
     })
 }
 
@@ -2146,55 +2251,69 @@ async fn stop_run_resources(
     root: &Path,
     coordinates: &RunLaunchCoordinates,
     compiler: &compiler_service::CompilerService,
-) -> Result<(), RunCleanupFailure> {
-    let mut confirmed_stages = Vec::new();
-    let failure = |stage, source, confirmed_stages: &Vec<RunCleanupStage>| RunCleanupFailure {
-        stage,
-        source,
-        confirmed_stages: confirmed_stages.clone(),
-        compiler_owner: compiler.owner().to_path_buf(),
-    };
-    stop_host_unit(
-        Path::new("systemctl"),
-        &format!("exomonad-host-{}.service", coordinates.run_id),
-    )
-    .await
-    .map_err(|source| failure(RunCleanupStage::HostStop, source, &confirmed_stages))?;
-    confirmed_stages.push(RunCleanupStage::HostStop);
-    wait_for_host_release(root)
-        .await
-        .map_err(|source| failure(RunCleanupStage::HostRelease, source, &confirmed_stages))?;
-    confirmed_stages.push(RunCleanupStage::HostRelease);
-    compiler.stop().await.map_err(|source| {
-        failure(
-            RunCleanupStage::CompilerRetirement,
-            source,
-            &confirmed_stages,
-        )
-    })?;
-    confirmed_stages.push(RunCleanupStage::CompilerRetirement);
-    let tmux_failure = |source: exomonad_node::TmuxNodeError| {
-        failure(
-            RunCleanupStage::TmuxRemoval,
-            source.into(),
-            &confirmed_stages,
-        )
-    };
-    let tmux = TmuxSession::new(coordinates.session.clone()).map_err(tmux_failure)?;
-    if tmux.exists().await.map_err(tmux_failure)? {
-        tmux.kill().await.map_err(tmux_failure)?;
+    resource_observation: Option<Result<(), Box<dyn std::error::Error>>>,
+) -> Result<Option<PathBuf>, RunCleanupFailure> {
+    let mut observations = RunCleanupLedger::default();
+    if let Some(observation) = resource_observation {
+        observations.record(RunCleanupStage::ResourceObservation, observation);
     }
-    confirmed_stages.push(RunCleanupStage::TmuxRemoval);
-    if let Some(resources) = &coordinates.run_resources {
-        resources.stop().await.map_err(|source| {
-            failure(
+    let host_stopped = observations.record(
+        RunCleanupStage::HostStop,
+        stop_host_unit(
+            Path::new("systemctl"),
+            &format!("exomonad-host-{}.service", coordinates.run_id),
+        )
+        .await,
+    );
+    // Both confirmed process stop and released lifetime lease gate compiler
+    // closure. A lease can be free before startup claims it or before exit.
+    let host_released = observations.record(
+        RunCleanupStage::HostRelease,
+        wait_for_host_release(root).await,
+    );
+    if !host_stopped || !host_released {
+        return observations.finish(compiler.owner());
+    }
+    // Failed actor cleanup is retained while independent resource owners settle.
+    let host_cleanup = match crate::actor_host::HostIncarnationLease::last_issued(root) {
+        Ok(Some(generation)) => host_shutdown::read(root, &coordinates.run_id, generation.0)
+            .map_err(Box::<dyn std::error::Error>::from)
+            .and_then(|(path, cleanup)| {
+                observations.host_shutdown_receipt = Some(path);
+                if cleanup.is_confirmed() {
+                    Ok(())
+                } else {
+                    Err(runtime_error(format!(
+                        "host shutdown retained cleanup: {cleanup:?}"
+                    )))
+                }
+            }),
+        Ok(None) => Ok(()), // No host epoch was ever admitted.
+        Err(error) => Err(error.into()),
+    };
+    observations.record(RunCleanupStage::HostCleanup, host_cleanup);
+    let compiler_retired =
+        observations.record(RunCleanupStage::CompilerRetirement, compiler.stop().await);
+    // The compiler's tmux controller and run slice both carry its process
+    // lifetime. Neither is independent cleanup while retirement is unconfirmed.
+    if compiler_retired {
+        let tmux_result = async {
+            let tmux = TmuxSession::new(coordinates.session.clone())?;
+            if tmux.exists().await? {
+                tmux.kill().await?;
+            }
+            Ok(())
+        }
+        .await;
+        observations.record(RunCleanupStage::TmuxRemoval, tmux_result);
+        if let Some(resources) = &coordinates.run_resources {
+            observations.record(
                 RunCleanupStage::RunSliceRetirement,
-                source.into(),
-                &confirmed_stages,
-            )
-        })?;
+                resources.stop().await.map_err(Into::into),
+            );
+        }
     }
-    Ok(())
+    observations.finish(compiler.owner())
 }
 
 async fn wait_for_host_release(run_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -2385,7 +2504,9 @@ async fn settle_startup_failure(
     compiler: &compiler_service::CompilerService,
     primary: HostCommandError,
 ) -> HostCommandError {
-    let cleanup = stop_run_resources(run_root, coordinates, compiler).await;
+    let cleanup = stop_run_resources(run_root, coordinates, compiler, None)
+        .await
+        .map(|_| ());
     publish_startup_settlement_failure(
         &run_root.join("status.json"),
         &coordinates.run_id,
@@ -2552,13 +2673,91 @@ async fn host_owned(
         resource_endpoint,
     )
     .await;
-    let settled = settle_host_result(result, &options, generation);
-    if let Err(error) = &settled {
+    let settled = settle_host_completion(result, &options, generation);
+    if let Err(HostCommandError::IntentionalDrain { receipt, retained }) = &settled {
+        if let Some(error) = retained {
+            tracing::warn!(run_id = %options.run_id, receipt = %receipt.display(), %error, "Exomonad actor host intentionally drained with retained cleanup");
+        } else {
+            tracing::info!(run_id = %options.run_id, receipt = %receipt.display(), "Exomonad actor host intentionally drained");
+        }
+    } else if let Err(error) = &settled {
         tracing::error!(run_id = %options.run_id, error = %error, "Exomonad actor host failed");
     } else {
         tracing::info!(run_id = %options.run_id, "Exomonad actor host stopped");
     }
     settled
+}
+
+fn settle_host_completion(
+    result: Result<host_shutdown::HostCompletion, HostCommandError>,
+    options: &AdmittedHost,
+    generation: u64,
+) -> Result<(), HostCommandError> {
+    match result {
+        Ok(host_shutdown::HostCompletion::Completed { cleanup }) => {
+            match write_host_terminal_status(&options, generation, RunPhase::Exited) {
+                Err(source) => Err(HostCommandError::other(host_shutdown::PublicationFailure {
+                    stage: host_shutdown::PublicationStage::TerminalStatus,
+                    source,
+                    cleanup,
+                    retained: None,
+                })),
+                Ok(()) => match host_shutdown::publish_natural(
+                    &options.run_root,
+                    &options.run_id,
+                    generation,
+                    cleanup.clone(),
+                ) {
+                    Ok(_) => Ok(()),
+                    Err(source) => {
+                        Err(HostCommandError::other(host_shutdown::PublicationFailure {
+                            stage: host_shutdown::PublicationStage::Receipt,
+                            source: source.into(),
+                            cleanup,
+                            retained: None,
+                        }))
+                    }
+                },
+            }
+        }
+        Ok(host_shutdown::HostCompletion::IntentionalDrain { cleanup, retained }) => {
+            let phase = if cleanup.is_confirmed() {
+                RunPhase::Exited
+            } else {
+                RunPhase::Failed {
+                    error: retained
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "intentional host drain retained cleanup".into()),
+                }
+            };
+            match write_host_terminal_status(&options, generation, phase) {
+                Err(source) => Err(HostCommandError::other(host_shutdown::PublicationFailure {
+                    stage: host_shutdown::PublicationStage::TerminalStatus,
+                    source,
+                    cleanup,
+                    retained,
+                })),
+                Ok(()) => match host_shutdown::publish(
+                    &options.run_root,
+                    &options.run_id,
+                    generation,
+                    cleanup.clone(),
+                ) {
+                    Ok(receipt) => Err(HostCommandError::IntentionalDrain { receipt, retained }),
+                    Err(source) => {
+                        Err(HostCommandError::other(host_shutdown::PublicationFailure {
+                            stage: host_shutdown::PublicationStage::Receipt,
+                            source: source.into(),
+                            cleanup,
+                            retained,
+                        }))
+                    }
+                },
+            }
+        }
+        Err(error) => settle_host_result(Err(error), &options, generation),
+    }
 }
 
 async fn run_host(
@@ -2568,7 +2767,7 @@ async fn run_host(
     run_directory: tidepool_atomic_write::DirectoryAnchor,
     #[cfg(test)] hooks: Option<crate::actor_host::HostTestHooks>,
     #[cfg(test)] resource_endpoint: Option<PathBuf>,
-) -> Result<(), HostCommandError> {
+) -> Result<host_shutdown::HostCompletion, HostCommandError> {
     let admission = run_admission::RunSourceAdmission::reopen(
         run_directory,
         options.workspace.clone(),
@@ -2663,7 +2862,10 @@ async fn run_host(
         resources::connect(configuration.resources, resource_identity, &slice).await?
     };
     if host_generation > 1 {
-        let notice = format!("Host replacement attempt [{}:{}]. Reopened accepted source {} after the command resource owner confirmed predecessor cleanup. Prior process-local computations and bindings, if any, are unavailable. Unresolved tool calls are not replayed. Inspect durable actor and command observations before starting new work.", options.run_id, host_generation, accepted_source);
+        let notice = format!(
+            "Host replacement attempt [{}:{}]. Reopened accepted source {} after the command resource owner confirmed predecessor cleanup. Prior process-local computations and bindings, if any, are unavailable. Unresolved tool calls are not replayed. Inspect durable actor and command observations before starting new work.",
+            options.run_id, host_generation, accepted_source
+        );
         tidepool_atomic_write::write_durable(
             &options.run_root.join("host-recovery-notice.txt"),
             notice.as_bytes(),
@@ -2957,6 +3159,24 @@ fn settle_host_result(
             error: failure.to_string(),
         },
     };
+    match (
+        result,
+        write_host_terminal_status(options, host_generation, phase),
+    ) {
+        (result, Ok(())) => result,
+        (Ok(()), Err(status_error)) => Err(status_error.into()),
+        (Err(run_error), Err(status_error)) => {
+            tracing::error!(error = %status_error, "could not publish terminal Exomonad status");
+            Err(run_error)
+        }
+    }
+}
+
+fn write_host_terminal_status(
+    options: &AdmittedHost,
+    host_generation: u64,
+    phase: RunPhase,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut status = RunStatus::new(
         &options.run_id,
         &options.workspace,
@@ -2977,14 +3197,7 @@ fn settle_host_result(
             status.resource_service = previous.resource_service;
         }
     }
-    match (result, write_status(&options.status_path, &status)) {
-        (result, Ok(())) => result,
-        (Ok(()), Err(status_error)) => Err(status_error.into()),
-        (Err(run_error), Err(status_error)) => {
-            tracing::error!(error = %status_error, "could not publish terminal Exomonad status");
-            Err(run_error)
-        }
-    }
+    write_status(&options.status_path, &status)
 }
 
 async fn preflight(workspace: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -4105,7 +4318,10 @@ mod tests {
                 toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
             assert_eq!(round_trip.defaults, config.defaults);
         }
-        for source in ["", "[launch.embedded]\nprovider = 'chatgpt_plan'\nlisten = '127.0.0.1:0'\ncompaction_input_tokens = 2_048\n"] {
+        for source in [
+            "",
+            "[launch.embedded]\nprovider = 'chatgpt_plan'\nlisten = '127.0.0.1:0'\ncompaction_input_tokens = 2_048\n",
+        ] {
             let error = toml::from_str::<ExomonadConfig>(source).unwrap_err();
             assert!(error.to_string().contains("declare [defaults]"), "{error}");
         }
@@ -5968,6 +6184,8 @@ mod tests {
                     };
                     let cleanup = if cleanup_failed {
                         Err(RunCleanupFailure {
+                            additional_failures: Vec::new(),
+                            host_shutdown_receipt: None,
                             stage: RunCleanupStage::CompilerRetirement,
                             confirmed_stages: Vec::new(),
                             compiler_owner: PathBuf::from("/retained/compiler-owner"),
@@ -6061,6 +6279,8 @@ mod tests {
             "run-1",
             HostCommandError::BootRefusal(boot_refusal("selected primary")),
             Err(RunCleanupFailure {
+                additional_failures: Vec::new(),
+                host_shutdown_receipt: None,
                 stage: RunCleanupStage::HostRelease,
                 confirmed_stages: Vec::new(),
                 compiler_owner: PathBuf::from("/retained/compiler-owner"),

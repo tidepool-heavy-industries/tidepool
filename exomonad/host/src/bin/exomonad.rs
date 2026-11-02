@@ -258,7 +258,14 @@ enum OperatorCommand {
 /// Print operator diagnostics through Display and preserve permanent host refusal exits.
 fn main() {
     if let Err(error) = try_main() {
-        eprintln!("Error: {error}");
+        match &error {
+            HostCommandError::IntentionalDrain {
+                retained: Some(detail),
+                ..
+            } => eprintln!("{error}; retained cleanup: {detail}"),
+            HostCommandError::IntentionalDrain { .. } => eprintln!("{error}"),
+            _ => eprintln!("Error: {error}"),
+        }
         std::process::exit(error.exit_code());
     }
 }

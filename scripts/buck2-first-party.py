@@ -1131,7 +1131,7 @@ def unit_families(package, target):
             "actor_host::scripted_three_actor_performance",
         ]
         live = ["actor_host::jev_tests::live_tests"]
-        support = ["actor_host::embedded_recovery_tests::process_helpers", "exomonad::production_restart_acceptance_tests::process_helpers"]
+        support = ["actor_host::embedded_recovery_tests::process_helpers", "exomonad::production_restart_acceptance_tests::process_helpers", "exomonad::host_shutdown::tests::process_helpers"]
         browser = ["actor_host::m1_host_tests::browser_tests"]
         launch_inputs_cases = [
             "actor_host::test_campaign::shared_launch_admission_preserves_selection_and_refuses_lost_history",
@@ -1146,7 +1146,7 @@ def unit_families(package, target):
             "pure": TestFamily(CompilerOwnership.NONE, host_pure_inputs(), {"modules": pure, "exclude_modules": ["actor_host::embedded_policy::operation_settlement_tests::installed_owner_tests"]}),
             "launch_inputs": TestFamily(CompilerOwnership.NONE, launch_inputs, {"exact": launch_inputs_cases}),
             "hosted": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(), {"modules": [*hosted_modules, *owned_exomonad], "exclude_exact": launch_inputs_cases, "exclude_modules": [*measurements, *live, "actor_host::embedded_recovery_tests::process_helpers", *browser]}, delegated=True),
-            "cli": TestFamily(CompilerOwnership.ROOTED, host_inputs(), {"modules": ["exomonad"], "exclude_modules": [*owned_exomonad, "exomonad::production_restart_acceptance_tests::process_helpers", "exomonad::tests::measurements"]}, delegated=True),
+            "cli": TestFamily(CompilerOwnership.ROOTED, host_inputs(), {"modules": ["exomonad"], "exclude_modules": [*owned_exomonad, "exomonad::production_restart_acceptance_tests::process_helpers", "exomonad::host_shutdown::tests::process_helpers", "exomonad::tests::measurements"]}, delegated=True),
             "browser": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(browser=True), {"modules": browser}, delegated=True, timeout=900),
             "measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, measurement_inputs, {"modules": measurements, "exclude_modules": ["actor_host::scripted_three_actor_performance::roster_tests"]}, FamilyDisposition.MANUAL, True, 1800),
             "storage_measurements": TestFamily(CompilerOwnership.NONE, host_pure_inputs(), {"modules": ["exomonad::tests::measurements"]}, FamilyDisposition.MANUAL),
