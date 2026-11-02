@@ -1203,7 +1203,7 @@ def unit_families(package, target):
         }
     if package == "tidepool-codegen":
         manual = "prepared_program::foreign_apply_tests::measurements"
-        modules = ["binding_table", "descriptor_bridge", "entry_abi", "host_fns", "machine_state", "native_stack", "old_space", "pipeline", "prepared_program", "resource_ledger", "scope", "stack_map", "suspension"]
+        modules = ["binding_table", "descriptor_bridge", "entry_abi", "execution_cpu", "host_fns", "machine_state", "native_stack", "old_space", "pipeline", "prepared_program", "resource_ledger", "scope", "stack_map", "suspension"]
         return {
             "ordinary": TestFamily(CompilerOwnership.NONE, base, {"modules": modules, "exclude_modules": [manual]}),
             "measurements": TestFamily(CompilerOwnership.NONE, base, {"modules": [manual]}, FamilyDisposition.MANUAL),

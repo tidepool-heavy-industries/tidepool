@@ -2607,6 +2607,7 @@
                 "binding_table",
                 "descriptor_bridge",
                 "entry_abi",
+                "execution_cpu",
                 "host_fns",
                 "machine_state",
                 "native_stack",
