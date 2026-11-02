@@ -9,6 +9,7 @@ pub mod context;
 pub mod debug;
 pub mod descriptor_bridge;
 pub mod entry_abi;
+pub mod execution_cpu;
 pub mod gc;
 pub mod host_fns;
 pub mod layout;
