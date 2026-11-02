@@ -424,7 +424,51 @@ pub(crate) struct CandidateSet {
     pub by_owner: BTreeMap<(String, String), CandidateBundle>,
     pub(crate) contextual_native_availability:
         Vec<crate::recovery_artifacts::CertifiedRecoveryProduct>,
-    pub(crate) input_transport: Vec<crate::owned_input_arena::OwnedInputSlice>,
+    manifest: inventory::CandidateManifest,
+    acquisition: crate::declaration_context::original_inputs::OriginalInputAcquisition,
+}
+
+impl CandidateSet {
+    pub(crate) fn materialize(
+        &self,
+        resources: &mut tidepool_extract_cmd::CompilerInputResources,
+    ) -> Result<PathBuf, crate::CompileError> {
+        let acquisition = self.acquisition.materialize(resources)?;
+        let (bytes, ()) = self.manifest.clone().encode_with_acquisition(|_| Ok((acquisition, ())))
+            .map_err(|error| crate::CompileError::ExtractFailed(format!("candidate manifest encoding: {error:?}")))?;
+        let directory = Arc::new(crate::artifacts::compiler_scratch_directory()?);
+        let path = directory.path().join("module-candidates.cbor");
+        tidepool_atomic_write::write_best_effort(&path, &bytes)?;
+        resources.add_directory(directory);
+        Ok(path)
+    }
+}
+
+struct CandidatePreparation {
+    manifest: inventory::CandidateManifest,
+    graph_paths: BTreeMap<[u8; 32], PathBuf>,
+    by_owner: BTreeMap<(String, String), CandidateBundle>,
+    contextual_native_availability: Vec<crate::recovery_artifacts::CertifiedRecoveryProduct>,
+    transport: CandidateInputTransport,
+    producer: Vec<u8>,
+    manifest_path: PathBuf,
+}
+impl CandidatePreparation {
+    fn finish(self) -> Result<CandidateSet, crate::CompileError> {
+        let acquisition = match self.transport {
+            CandidateInputTransport::OwnedArena => candidate_owned_acquisition(
+                &self.manifest.selected_metadata(), &self.graph_paths, &self.by_owner, &self.producer)?,
+            #[cfg(test)]
+            CandidateInputTransport::DurableFiles => crate::declaration_context::original_inputs::OriginalInputAcquisition::durable_files(),
+        };
+        Ok(CandidateSet {
+            manifest_path: self.manifest_path,
+            manifest: self.manifest,
+            acquisition,
+            by_owner: self.by_owner,
+            contextual_native_availability: self.contextual_native_availability,
+        })
+    }
 }
 
 /// The original version recipe is retained, never inferred from a later offer.
@@ -1939,7 +1983,7 @@ pub(crate) fn select_configured(
     endpoint_identity: &[u8],
     include: &[PathBuf],
     scratch: &Path,
-) -> Result<Option<CandidateSet>, std::io::Error> {
+) -> Result<Option<CandidateSet>, crate::CompileError> {
     select(endpoint_identity, include, scratch, None)
 }
 
@@ -1948,14 +1992,15 @@ pub(crate) fn select(
     include: &[PathBuf],
     scratch: &Path,
     context: Option<&ExactCandidateContext>,
-) -> Result<Option<CandidateSet>, std::io::Error> {
+) -> Result<Option<CandidateSet>, crate::CompileError> {
     crate::host_work::checkpoint()?;
     let records = ordinary_records(endpoint_identity, include, context.is_some())
         .unwrap_or_default()
         .into_iter()
         .map(|record| (CandidateRecord::Encoded(record), CandidateOrigin::Ordinary))
         .collect();
-    let selected = select_records_inner(endpoint_identity, include, scratch, records, context);
+    let selected = prepare_records(endpoint_identity, include, scratch, records, context, CandidateInputTransport::OwnedArena)
+        .map(CandidatePreparation::finish).transpose()?;
     crate::host_work::checkpoint()?;
     Ok(selected)
 }
@@ -1976,6 +2021,7 @@ enum CandidateInputTransport {
     DurableFiles,
 }
 
+#[cfg(test)]
 fn select_records_inner<R: Into<CandidateRecord>>(
     endpoint_identity: &[u8],
     include: &[PathBuf],
@@ -1993,14 +2039,24 @@ fn select_records_inner<R: Into<CandidateRecord>>(
     )
 }
 
+#[cfg(test)]
 fn select_records_inner_with_transport<R: Into<CandidateRecord>>(
+    endpoint_identity: &[u8], include: &[PathBuf], scratch: &Path,
+    records: Vec<(R, CandidateOrigin)>, context: Option<&ExactCandidateContext>,
+    transport: CandidateInputTransport,
+) -> Option<CandidateSet> {
+    prepare_records(endpoint_identity, include, scratch, records, context, transport)
+        .map(CandidatePreparation::finish).transpose().expect("candidate input preparation")
+}
+
+fn prepare_records<R: Into<CandidateRecord>>(
     endpoint_identity: &[u8],
     include: &[PathBuf],
     scratch: &Path,
     records: Vec<(R, CandidateOrigin)>,
     context: Option<&ExactCandidateContext>,
     transport: CandidateInputTransport,
-) -> Option<CandidateSet> {
+) -> Option<CandidatePreparation> {
     let include = context_paths(include)?;
     let requirements = crate::prepared_artifact::production_requirements().ok()?;
     let mut evidence_validation = shared_evidence::ValidationStage::acquisition();
@@ -2750,30 +2806,14 @@ fn select_records_inner_with_transport<R: Into<CandidateRecord>>(
         )
         .hex(),
     );
-    let (encoded, input_transport) = value.encode_with_acquisition(|value| {
-        (match transport {
-        #[cfg(test)]
-        CandidateInputTransport::DurableFiles => Some((
-            Value::Array(vec![Value::Text("fresh-files".into())]),
-            Vec::new(),
-        )),
-        CandidateInputTransport::OwnedArena => {
-            tracing::debug!(target: "tidepool_toolchain::module_candidates", phase = "candidate_owned_acquisition", owners = by_owner.len());
-            candidate_owned_acquisition(value, &graph_paths, &by_owner, endpoint_identity).or_else(|| {
-                tracing::warn!(target: "tidepool_toolchain::module_candidates", "candidate owned acquisition refused");
-                None
-            })
-        }
-        }).ok_or(inventory::InventoryEncodingError::Acquisition)
-    }).ok()?;
-    crate::host_work::checkpoint().ok()?;
-    let manifest_path = scratch.join("module-candidates.cbor");
-    tidepool_atomic_write::write_best_effort(&manifest_path, &encoded).ok()?;
-    Some(CandidateSet {
-        manifest_path,
+    Some(CandidatePreparation {
+        manifest: value,
+        graph_paths,
         by_owner,
         contextual_native_availability,
-        input_transport,
+        transport,
+        producer: endpoint_identity.to_vec(),
+        manifest_path: scratch.join("module-candidates.cbor"),
     })
 }
 
@@ -2797,111 +2837,45 @@ fn candidate_owned_acquisition(
     graphs: &BTreeMap<[u8; 32], PathBuf>,
     bundles: &BTreeMap<(String, String), CandidateBundle>,
     producer: &[u8],
-) -> Option<(Value, Vec<crate::owned_input_arena::OwnedInputSlice>)> {
-    use crate::declaration_context::original_inputs::{
-        encode_image, OriginalInputArenaTable, OriginalInputKind as Kind, OriginalInputPart,
-    };
-    let mut builder = crate::owned_input_arena::OwnedInputArenaBuilder::new(
-        tidepool_repr::execution_schema::InventoryDecodeLimits::default().max_bytes as u64,
-    )
-    .inspect_err(|error| { tracing::warn!(target: "tidepool_toolchain::module_candidates", line = line!(), ?error, "candidate arena operation failed"); }).ok()?;
-    let mut pending = Vec::new();
-    let mut pending_graphs = BTreeMap::new();
-    let mut graph_receivers = BTreeMap::<[u8; 32], Vec<(String, String)>>::new();
-    let mut acquired = BTreeMap::new();
-    let mut aliases = BTreeMap::new();
+) -> Result<crate::declaration_context::original_inputs::OriginalInputAcquisition, crate::CompileError> {
+    use crate::declaration_context::original_inputs::{encode_image, OriginalInputArenaTable, OriginalInputKind as Kind, OriginalInputPart};
+    use crate::owned_input_arena::OwnedInputPayload;
+    let failure = |message: &str| crate::CompileError::ExtractFailed(message.into());
+    let mut table = OriginalInputArenaTable::default();
+    let mut images = Vec::new();
+    let mut graph_payloads = BTreeMap::<[u8; 32], OwnedInputPayload>::new();
+    let producer = crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(producer).hex();
     for row in rows {
         let key = (row.unit.clone(), row.module.clone());
-        let bundle = &bundles[&key];
+        let bundle = bundles.get(&key).ok_or_else(|| failure("candidate metadata lacks its selected owner"))?;
         let canonical = &bundle.original_module_interface;
-        let mut parts = vec![
-            (
-                Kind::Census,
-                row.census.clone(),
-                bundle.native_census_bytes(),
-            ),
-            (
-                Kind::Interface,
-                row.interface.clone(),
-                canonical.interface_bytes(),
-            ),
-            (
-                Kind::Packages,
-                row.packages.clone(),
-                canonical.package_imports_bytes(),
-            ),
-            (Kind::Native, row.product.clone(), bundle.product.bytes()),
-            (
-                Kind::Certificate,
-                row.certificate.clone(),
-                canonical.certificate_bytes(),
-            ),
-            (Kind::Core, row.core.clone(), canonical.core_bytes()?),
+        let inputs = [
+            (Kind::Census, &row.census, bundle.native_census_bytes()),
+            (Kind::Interface, &row.interface, canonical.interface_bytes()),
+            (Kind::Packages, &row.packages, canonical.package_imports_bytes()),
+            (Kind::Native, &row.product, bundle.product.bytes()),
+            (Kind::Certificate, &row.certificate, canonical.certificate_bytes()),
+            (Kind::Core, &row.core, canonical.core_bytes().ok_or_else(|| failure("selected candidate lacks Core bytes"))?),
         ];
+        let mut parts = Vec::new();
+        for (kind, path, bytes) in inputs {
+            let payload = OwnedInputPayload::from_bytes(Arc::from(bytes))?;
+            parts.push(OriginalInputPart { kind, path: path.clone(), sha256: hex(payload.sha256()), bytes: payload.len(), transport: payload });
+        }
         if bundle.execution_admitted {
             if let Some(execution) = &bundle.original_execution {
-                let graph_path = graphs.get(&execution.graph.digest())?.clone();
-                parts.push((Kind::Graph, graph_path, execution.graph.bytes()));
+                let digest = execution.graph.digest();
+                let path = graphs.get(&digest).ok_or_else(|| failure("selected candidate lacks its graph alias"))?;
+                let payload = match graph_payloads.entry(digest) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(OwnedInputPayload::from_bytes(Arc::from(execution.graph.bytes()))?).clone(),
+                };
+                parts.push(OriginalInputPart { kind: Kind::Graph, path: path.clone(), sha256: hex(payload.sha256()), bytes: payload.len(), transport: payload });
             }
         }
-        for (kind, path, bytes) in parts {
-            aliases.insert((key.clone(), kind), path);
-            if kind == Kind::Graph {
-                let digest = bundle.original_execution.as_ref()?.graph.digest();
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    pending_graphs.entry(digest)
-                {
-                    entry.insert(builder.append(bytes).inspect_err(|error| { tracing::warn!(target: "tidepool_toolchain::module_candidates", line = line!(), ?error, "candidate arena operation failed"); }).ok()?);
-                }
-                graph_receivers.entry(digest).or_default().push(key.clone());
-            } else {
-                pending.push((key.clone(), kind, builder.append(bytes).inspect_err(|error| { tracing::warn!(target: "tidepool_toolchain::module_candidates", line = line!(), ?error, "candidate arena operation failed"); }).ok()?));
-            }
-        }
+        images.push(encode_image(&producer, &key.0, &key.1, parts, None, &mut table)?.into_value());
     }
-    let arena = builder.finish().inspect_err(|error| { tracing::warn!(target: "tidepool_toolchain::module_candidates", line = line!(), ?error, "candidate arena operation failed"); }).ok()?;
-    for (key, kind, pending) in pending {
-        acquired.insert((key, kind), arena.issue_slice(pending).inspect_err(|error| { tracing::warn!(target: "tidepool_toolchain::module_candidates", line = line!(), ?error, "candidate arena operation failed"); }).ok()?);
-    }
-    for (digest, pending) in pending_graphs {
-        let slice = arena.issue_slice(pending).inspect_err(|error| { tracing::warn!(target: "tidepool_toolchain::module_candidates", line = line!(), ?error, "candidate arena operation failed"); }).ok()?;
-        for key in graph_receivers.remove(&digest)? {
-            acquired.insert((key, Kind::Graph), slice.clone());
-        }
-    }
-    let mut table = OriginalInputArenaTable::default();
-    let mut leases = Vec::new();
-    let producer =
-        crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(producer).hex();
-    let mut images = Vec::new();
-    for key in bundles.keys() {
-        let parts = acquired
-            .iter()
-            .filter(|((owner, _), _)| owner == key)
-            .map(|((owner, kind), slice)| {
-                leases.push(slice.clone());
-                OriginalInputPart {
-                    kind: *kind,
-                    path: aliases[&(owner.clone(), *kind)].clone(),
-                    sha256: hex(slice.sha256()),
-                    bytes: slice.len(),
-                    transport: slice.clone(),
-                }
-            })
-            .collect();
-        images.push(
-            encode_image(
-                &producer,
-                &key.0,
-                &key.1,
-                parts,
-                None,
-                &mut table,
-            )
-            .inspect_err(|error| { tracing::warn!(target: "tidepool_toolchain::module_candidates", line = line!(), ?error, "candidate arena operation failed"); }).ok()?,
-        );
-    }
-    Some((table.acquisition(images).inspect_err(|error| { tracing::warn!(target: "tidepool_toolchain::module_candidates", line = line!(), ?error, "candidate arena operation failed"); }).ok()?, leases))
+    table.acquisition(images)
 }
 
 /// Encoding data is separate from the retained executable candidate set.

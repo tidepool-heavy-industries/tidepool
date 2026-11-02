@@ -247,6 +247,7 @@ pub(super) fn manifest_source_evidence<T>(
     Some((digest?, matching_module()?))
 }
 
+#[derive(Clone, Debug)]
 struct WireTables {
     symbols: Value,
     globals: Value,
@@ -254,6 +255,7 @@ struct WireTables {
 
 /// Semantic candidate fields contain no inventory indices. The inventory owner
 /// alone supplies the matching group-reference row after metadata preparation.
+#[derive(Clone, Debug)]
 pub(super) struct CandidateManifestMetadata {
     pub(super) unit: String,
     pub(super) module: String,
@@ -319,6 +321,7 @@ impl CandidateManifestMetadata {
     }
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct FinishedCandidateManifest {
     tables: WireTables,
     rows: Vec<(CandidateManifestMetadata, Value)>,
@@ -340,6 +343,7 @@ impl FinishedCandidateManifest {
     }
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct CandidateManifest {
     inventory: FinishedCandidateManifest,
     graphs: Vec<Value>,
@@ -348,6 +352,10 @@ pub(super) struct CandidateManifest {
 }
 
 impl CandidateManifest {
+    pub(super) fn selected_metadata(&self) -> Vec<&CandidateManifestMetadata> {
+        self.inventory.rows.iter().map(|(metadata, _)| metadata).collect()
+    }
+
     /// Acquisition consumes the selected semantic metadata, never a decoding of
     /// our own wire representation. Only this owner assembles the wire envelope.
     pub(super) fn encode_with_acquisition<U>(

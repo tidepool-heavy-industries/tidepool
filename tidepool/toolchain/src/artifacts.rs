@@ -1715,8 +1715,8 @@ impl ModuleCandidateOffer {
                 exact.apply_to(&mut command, retained_policy)?;
             }
             timing.advance("select_session_value_owners");
-            if let Some(manifest) = self.manifest_path() {
-                command.module_candidates(manifest);
+            if let Some(selected) = &self.selected {
+                command.module_candidates(selected.materialize(&mut input_resources)?);
             }
             let selection =
                 SelectedSessionValueOwners::from_command(&command).map_err(CompileError::from)?;
@@ -4228,13 +4228,13 @@ fn compile_invocation_inner(
                     inv.include,
                     output_owner.path(),
                 )
-                .map_err(|error| CompileAttemptError::Diagnostic(CompileError::Io(error)))?
+                .map_err(CompileAttemptError::Diagnostic)?
             } else {
                 None
             };
 
             if let Some(selected) = &candidate_set {
-                cmd.module_candidates(&selected.manifest_path);
+                cmd.module_candidates(selected.materialize(&mut input_resources).map_err(CompileAttemptError::Diagnostic)?);
             }
             let producer = endpoint.identity().producer_bytes().to_vec();
 
@@ -4275,11 +4275,6 @@ fn compile_invocation_inner(
                     settlement: recipient,
                     ..
                 } => {
-                    if let Some(selected) = &candidate_set {
-                        for slice in &selected.input_transport {
-                            input_resources.add_file(slice.compiler_file_lease());
-                        }
-                    }
                     CompileError::compiler_invocation_result(endpoint.execute_with_input_resources(
                         &cmd,
                         input_resources,
