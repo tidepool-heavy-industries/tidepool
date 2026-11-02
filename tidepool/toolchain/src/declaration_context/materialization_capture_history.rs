@@ -85,8 +85,11 @@ fn captured_materialization_context(
 fn check_materialized_capture_history(length: usize, first: usize, second: usize, warm: bool) {
     let (mut context, producer) = metadata_fixture();
     let scratch = tempfile::tempdir().unwrap();
+    let mut base_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let base = context
         .prepare_compilation(&scratch.path().join("base"), &producer)
+        .unwrap()
+        .materialize(&mut base_resources)
         .unwrap();
     let mut issued_row_counts = vec![base.materialization.rows.len()];
     let mut previous_artifacts = base.artifacts.clone();
@@ -162,8 +165,11 @@ fn check_materialized_capture_history(length: usize, first: usize, second: usize
                 .descriptor
                 .id,
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation(&scratch.path().join(format!("item-{index}")), &producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let owner = &request.materialization;
         assert_eq!(
@@ -252,13 +258,20 @@ fn check_materialized_capture_history(length: usize, first: usize, second: usize
         .fold((0, 0), |left, right| (left.0 + right.0, left.1 + right.1));
     let issued_rows = issued_row_counts.iter().sum::<usize>();
     let captured = captured_materialization_context(&context, vec![ids[first], ids[second]]);
+    let mut expected_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let expected = context
         .prepare_compilation(&scratch.path().join("expected"), &producer)
         .unwrap()
-        .artifacts;
+        .materialize(&mut expected_resources)
+        .unwrap()
+        .artifacts
+        .clone();
     if warm {
+        let mut request_resources_2 = tidepool_extract_cmd::CompilerInputResources::default();
         let request = captured
             .prepare_compilation(&scratch.path().join("capture"), &producer)
+            .unwrap()
+            .materialize(&mut request_resources_2)
             .unwrap();
         assert_eq!(request.materialization.payload_work.written_bytes, 0);
         assert!(request
@@ -307,8 +320,11 @@ fn check_materialized_capture_history(length: usize, first: usize, second: usize
             "reselection retains only its required directory"
         );
     }
+    let mut request_resources_3 = tidepool_extract_cmd::CompilerInputResources::default();
     let request = fork
         .prepare_compilation(&scratch.path().join("fork"), &producer)
+        .unwrap()
+        .materialize(&mut request_resources_3)
         .unwrap();
     assert_eq!(request.artifacts.len(), 1);
     assert_eq!(request.materialization.payload_work.written_bytes, 0);
@@ -343,8 +359,11 @@ proptest::proptest! {
 fn selected_rows_keep_same_issuance_directory_files_until_last_capture() {
     let (mut context, producer) = metadata_fixture();
     let scratch = tempfile::tempdir().unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = context
         .prepare_compilation(&scratch.path().join("full"), &producer)
+        .unwrap()
+        .materialize(&mut request_resources)
         .unwrap();
     let directory = request.materialization.directory().path().to_path_buf();
     let before = private_directory_census(&directory);
@@ -372,8 +391,11 @@ fn selected_rows_keep_same_issuance_directory_files_until_last_capture() {
         before,
         "same-directory extra files retain their issuance owner's lifetime"
     );
+    let mut request_resources_2 = tidepool_extract_cmd::CompilerInputResources::default();
     let request = capture
         .prepare_compilation(&scratch.path().join("selected"), &producer)
+        .unwrap()
+        .materialize(&mut request_resources_2)
         .unwrap();
     assert_eq!(request.artifacts.len(), 1);
     assert!(
@@ -401,17 +423,21 @@ fn selected_rows_keep_same_issuance_directory_files_until_last_capture() {
 }
 
 #[test]
-fn demanded_rows_match_full_postorder_and_preserve_exported_file_leases() {
-    use crate::host_work::{HostWorkCounter, HostWorkObservation};
-    use std::os::unix::fs::FileExt;
+fn demanded_rows_match_full_postorder_and_preserve_immutable_payloads() {
     let (mut first, producer) = metadata_fixture();
     let (mut second, _) = metadata_fixture();
     let scratch = tempfile::tempdir().unwrap();
+    let mut first_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let first_request = first
         .prepare_compilation(&scratch.path().join("first"), &producer)
+        .unwrap()
+        .materialize(&mut first_request_resources)
         .unwrap();
+    let mut second_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let second_request = second
         .prepare_compilation(&scratch.path().join("second"), &producer)
+        .unwrap()
+        .materialize(&mut second_request_resources)
         .unwrap();
     first = Arc::new(
         first
@@ -499,8 +525,11 @@ fn demanded_rows_match_full_postorder_and_preserve_exported_file_leases() {
         root_override.selected_rows(&narrow_metadata)[&beta],
         first_owner.rows[&beta].as_ref()
     ));
+    let mut selected_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let selected_request = narrow
         .prepare_compilation(&scratch.path().join("selected"), &producer)
+        .unwrap()
+        .materialize(&mut selected_request_resources)
         .unwrap();
     assert!(std::ptr::eq(
         selected_request
@@ -508,47 +537,20 @@ fn demanded_rows_match_full_postorder_and_preserve_exported_file_leases() {
             .selected_rows(&selected_request.transport_metadata)[&beta],
         second_owner.rows[&beta].as_ref(),
     ));
-    let observation = HostWorkObservation::new();
-    let files = observation.scope(|| selected_request.input_transport_files());
-    let mut expected = BTreeMap::new();
-    for slice in second_owner.rows[&beta].owned_inputs.values() {
-        let file = slice.compiler_file_lease();
-        expected.insert(Arc::as_ptr(&file) as usize, file);
-    }
-    assert_eq!(
-        files
-            .iter()
-            .map(|file| Arc::as_ptr(file) as usize)
-            .collect::<Vec<_>>(),
-        expected.keys().copied().collect::<Vec<_>>()
-    );
-    assert_eq!(
-        observation
-            .snapshot()
-            .get(HostWorkCounter::InputFdSelectedRowVisit),
-        1
-    );
-    assert_eq!(
-        observation.snapshot().get(HostWorkCounter::InputFdExport),
-        files.len() as u64
-    );
-    assert_eq!(
-        observation
-            .snapshot()
-            .get(HostWorkCounter::InputFdSelectedGraphTransport),
-        0
-    );
-    assert!(!files.is_empty());
-    let read_file = |file: &std::fs::File| {
-        let mut bytes = vec![0; file.metadata().unwrap().len() as usize];
-        file.read_exact_at(&mut bytes, 0).unwrap();
-        bytes
-    };
-    let expected_file_bytes = files.iter().map(|file| read_file(file)).collect::<Vec<_>>();
-    assert!(expected_file_bytes.iter().all(|bytes| !bytes.is_empty()));
-
-    let weak_files = files.iter().map(Arc::downgrade).collect::<Vec<_>>();
-    drop(expected);
+    let payloads = second_owner.rows[&beta]
+        .owned_inputs
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    let selected_rows = selected_request.test_selected_row_owners();
+    assert_eq!(selected_rows.len(), 1);
+    assert!(selected_rows[0].ptr_eq(&Arc::downgrade(&second_owner.rows[&beta])));
+    assert!(!payloads.is_empty());
+    let expected_bytes = payloads
+        .iter()
+        .map(|payload| payload.bytes().to_vec())
+        .collect::<Vec<_>>();
+    assert!(expected_bytes.iter().all(|bytes| !bytes.is_empty()));
     drop(selected_request);
     drop(diamond);
     drop(root_override);
@@ -559,13 +561,18 @@ fn demanded_rows_match_full_postorder_and_preserve_exported_file_leases() {
     drop(second_request);
     drop(first);
     drop(second);
+    drop(first_request_resources);
+    drop(second_request_resources);
+    drop(selected_request_resources);
+    assert!(selected_rows.iter().all(|row| row.upgrade().is_none()));
     assert_eq!(
-        files.iter().map(|file| read_file(file)).collect::<Vec<_>>(),
-        expected_file_bytes,
-        "exact exported leases preserve bytes after their issuing row owners are released"
+        payloads
+            .iter()
+            .map(|payload| payload.bytes().to_vec())
+            .collect::<Vec<_>>(),
+        expected_bytes,
+        "immutable bytes survive release of exact row owners and physical request resources"
     );
-    drop(files);
-    assert!(weak_files.iter().all(|file| file.upgrade().is_none()));
 }
 
 #[test]
@@ -574,11 +581,17 @@ fn materialization_frontier_preserves_issuer_precedence_and_narrow_release() {
     let (second, second_producer) = metadata_fixture();
     assert_eq!(producer, second_producer);
     let scratch = tempfile::tempdir().unwrap();
+    let mut first_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let first_request = first
         .prepare_compilation(&scratch.path().join("first"), &producer)
+        .unwrap()
+        .materialize(&mut first_request_resources)
         .unwrap();
+    let mut second_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let second_request = second
         .prepare_compilation(&scratch.path().join("second"), &producer)
+        .unwrap()
+        .materialize(&mut second_request_resources)
         .unwrap();
     let first_owner = &first_request.materialization;
     let second_owner = &second_request.materialization;
@@ -953,7 +966,7 @@ fn captured_dependency_graph_files_keep_their_issued_directories() {
     let a_directory = current.directory().path().to_path_buf();
     let weak_a = Arc::downgrade(&current);
     assert_eq!(current.graph_path_refs().len(), 2);
-    let graph_files = {
+    let graph_payloads = {
         use crate::host_work::{HostWorkCounter, HostWorkObservation};
         let overlay = |parents, paths| {
             Arc::new(RetainedArtifactMaterialization {
@@ -1071,11 +1084,9 @@ fn captured_dependency_graph_files_keep_their_issued_directories() {
         println!("demanded-graph retained=2 selected=1 full_probes=2 selected_probes=1 missing_probes=1 empty_probes=0");
         selected
             .values()
-            .map(|graph| graph.transport.compiler_file_lease())
+            .map(|graph| graph.transport.clone())
             .collect::<Vec<_>>()
     };
-    let graph_weak = graph_files.iter().map(Arc::downgrade).collect::<Vec<_>>();
-    let graph_offset = independent_b_graph.transport.offset();
     assert_eq!(
         independent_b_graph.transport.len(),
         graph_b.bytes().len() as u64
@@ -1083,22 +1094,11 @@ fn captured_dependency_graph_files_keep_their_issued_directories() {
     drop(independent_b_graph);
     assert!(
         !independent_directory.exists(),
-        "exported memfd leases do not retain historical directory metadata"
+        "immutable graph payloads do not retain historical directory metadata"
     );
-    assert!(graph_files
-        .iter()
-        .all(|file| file.metadata().unwrap().len() > 0));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        let mut bytes = vec![0; graph_b.bytes().len()];
-        graph_files[0]
-            .read_exact_at(&mut bytes, graph_offset)
-            .unwrap();
-        assert_eq!(bytes, graph_b.bytes());
-    }
-    drop(graph_files);
-    assert!(graph_weak.iter().all(|file| file.upgrade().is_none()));
+    assert_eq!(graph_payloads.len(), 1);
+    assert_eq!(graph_payloads[0].bytes(), graph_b.bytes());
+    drop(graph_payloads);
     let captured =
         captured_materialization_context(&context, vec![a.descriptor.id, b.descriptor.id]);
     drop(current);
@@ -1445,11 +1445,17 @@ fn compiler_support_merge_keeps_preferred_physical_rows_after_donor_drop() {
         let (second, second_producer) = metadata_fixture();
         assert_eq!(producer, second_producer);
         let scratch = tempfile::tempdir().unwrap();
+        let mut first_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let first_request = first
             .prepare_compilation(&scratch.path().join("first"), &producer)
+            .unwrap()
+            .materialize(&mut first_request_resources)
             .unwrap();
+        let mut second_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let second_request = second
             .prepare_compilation(&scratch.path().join("second"), &producer)
+            .unwrap()
+            .materialize(&mut second_request_resources)
             .unwrap();
         let (left, left_request, right_request) = if reverse {
             (&second, &second_request, &first_request)
@@ -1477,8 +1483,11 @@ fn compiler_support_merge_keeps_preferred_physical_rows_after_donor_drop() {
         let merged = Arc::new(left.as_ref().clone().rebuild(|facts| {
             facts.compiler_support = support;
         }));
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = merged
             .prepare_compilation(&scratch.path().join("merged"), &producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         assert_eq!(
             request

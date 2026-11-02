@@ -231,14 +231,17 @@ mod program_source_support_history {
                 )
                 .unwrap(),
             );
+            let mut original_resources = tidepool_extract_cmd::CompilerInputResources::default();
             let original = empty
                 .prepare_compilation(&root.join("request"), PROGRAM_TEST_PRODUCER)
+                .unwrap()
+                .materialize(&mut original_resources)
                 .unwrap()
                 .program_admission()
                 .in_program_context(public.clone())
                 .unwrap();
             assert_eq!(original.compiler_inputs().metadata.entries.len(), 20);
-            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
             let before_promotion = REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.get());
             let request = original
                 .in_program_context_with_private_input(public.clone(), &input)

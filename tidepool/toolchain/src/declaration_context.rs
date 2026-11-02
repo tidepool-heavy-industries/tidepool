@@ -22519,8 +22519,11 @@ mod tests {
         );
         let product = support_product("Hidden");
         let offer = support_offer(std::slice::from_ref(&product));
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = empty
             .prepare_compilation(&directory.path().join("request-1"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let native = request
             .admit_fixture_support(empty.clone(), &offer, &[], None)
@@ -22542,8 +22545,11 @@ mod tests {
             .unwrap(),
             artifacts: offer.artifacts().clone(),
         };
+        let mut request_resources_2 = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = empty
             .prepare_compilation(&directory.path().join("request-2"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources_2)
             .unwrap();
         let retained = request
             .admit_fixture_support(empty.clone(), &types, &[], None)
@@ -22559,8 +22565,11 @@ mod tests {
             support_product("InstanceOwner"),
             support_product("InstanceRelay"),
         ]);
+        let mut request_resources_3 = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = empty
             .prepare_compilation(&directory.path().join("request-3"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources_3)
             .unwrap();
         let admitted = request
             .admit_fixture_support(
@@ -22593,8 +22602,11 @@ mod tests {
             &mut PackageInterfaceValidation::default(),
         )
         .unwrap();
+        let mut request_resources_4 = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = empty
             .prepare_compilation(&directory.path().join("request-4"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources_4)
             .unwrap();
         let retained = request
             .admit_fixture_support(
@@ -22627,8 +22639,11 @@ mod tests {
         let before = empty.semantic_sha256();
         let selection = |fixture: &CompilerSupportFixture| fixture.source_selection().unwrap();
         let missing = support_offer(&[support_product("Hidden")]);
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = empty
             .prepare_compilation(&directory.path().join("request-5"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let refusal = request
             .admit_program_support_with_selection(
@@ -22804,11 +22819,14 @@ mod tests {
 
         for (unit, module) in [("foreign", "Consumer"), ("fixture", "AnotherConsumer")] {
             let offer = support_offer(&[support_product_in_unit(unit, module)]);
+            let mut request_resources_2 = tidepool_extract_cmd::CompilerInputResources::default();
             let mut request = empty
                 .prepare_compilation(
                     &directory.path().join(format!("request-{unit}-{module}")),
                     PROGRAM_TEST_PRODUCER,
                 )
+                .unwrap()
+                .materialize(&mut request_resources_2)
                 .unwrap();
             assert!(request
                 .admit_program_support_with_selection(
@@ -22837,8 +22855,11 @@ mod tests {
             .unwrap(),
         );
         let request_root = tempfile::tempdir_in(root).unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation(request_root.path(), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         support_admission_for_request(root, &request)
     }
@@ -24422,9 +24443,12 @@ mod tests {
             .published_source_original_selection("revision", &root)
             .unwrap();
         let scratch = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = selection
             .context()
             .prepare_compilation(scratch.path(), &fixture.producer_bytes)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let bytes = std::fs::read(&request.manifest).unwrap();
         let manifest: Value = ciborium::de::from_reader(bytes.as_slice()).unwrap();
@@ -26375,6 +26399,7 @@ mod tests {
             semantic_rows(artifacts.artifacts),
             semantic_rows(initial.materialize(&original_root).unwrap().artifacts)
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation_authorizing(
                 &directory.path().join("authorized"),
@@ -26384,6 +26409,8 @@ mod tests {
                     Ok(Value::Null)
                 },
             )
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         context.validate_artifacts(&request.artifacts).unwrap();
     }
@@ -28764,37 +28791,60 @@ mod tests {
     }
 
     #[test]
-    fn input_work_counts_encoded_scope_before_failed_write_and_empty_value_fold() {
+    fn input_work_counts_request_arena_materialization_and_empty_value_fold() {
         use crate::host_work::{HostWorkCounter, HostWorkObservation};
         let (context, producer) = metadata_fixture();
         let directory = tempfile::tempdir().unwrap();
         let initial = HostWorkObservation::new();
-        let request = initial
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let plan = initial
             .scope(|| context.prepare_compilation(directory.path(), &producer))
             .unwrap();
+        assert_eq!(initial.snapshot().get(HostWorkCounter::ScopeEncodedByte), 0);
+        let request = initial.scope(|| plan.materialize(&mut resources)).unwrap();
         let initial_work = initial.snapshot();
         assert_eq!(initial_work.get(HostWorkCounter::SemanticEncoding), 1);
         assert_eq!(
             initial_work.get(HostWorkCounter::ScopeEncodedByte),
-            std::fs::metadata(&request.manifest).unwrap().len(),
+            std::fs::metadata(&request.manifest).unwrap().len()
         );
-        let refused = HostWorkObservation::new();
-        let refusal = refused
-            .scope(|| context.prepare_compilation(directory.path(), &producer))
-            .err()
-            .expect("the already-created physical manifest refuses replacement");
-        assert!(matches!(refusal, CompileError::Io(error)
-            if error.kind() == std::io::ErrorKind::AlreadyExists));
-        assert!(refused.snapshot().get(HostWorkCounter::ScopeEncodedByte) > 0);
-        assert_eq!(refused.snapshot().get(HostWorkCounter::SemanticEncoding), 0);
-
-        let files = HostWorkObservation::new();
-        let exported = files.scope(|| request.input_transport_files());
-        assert!(!exported.is_empty());
-        assert_eq!(files.snapshot().get(HostWorkCounter::InputFdEnumeration), 1);
         assert_eq!(
-            files.snapshot().get(HostWorkCounter::InputFdExport),
-            exported.len() as u64,
+            initial_work.get(HostWorkCounter::InputArenaMaterialization),
+            1
+        );
+        assert!(initial_work.get(HostWorkCounter::InputArenaPayloadByte) > 0);
+        assert_eq!(resources.file_count(), 1);
+        let repeated = HostWorkObservation::new();
+        let mut repeated_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let next = repeated
+            .scope(|| {
+                context
+                    .prepare_compilation(directory.path(), &producer)
+                    .unwrap()
+                    .materialize(&mut repeated_resources)
+            })
+            .unwrap();
+        assert_eq!(next.semantic_sha256, request.semantic_sha256);
+        assert_ne!(next.manifest, request.manifest);
+        assert_eq!(
+            repeated.snapshot().get(HostWorkCounter::ScopeEncodedByte),
+            std::fs::metadata(&next.manifest).unwrap().len()
+        );
+        assert_eq!(
+            repeated.snapshot().get(HostWorkCounter::SemanticEncoding),
+            0
+        );
+        assert_eq!(
+            repeated
+                .snapshot()
+                .get(HostWorkCounter::InputArenaMaterialization),
+            1
+        );
+        assert_eq!(
+            repeated
+                .snapshot()
+                .get(HostWorkCounter::InputArenaPayloadByte),
+            initial_work.get(HostWorkCounter::InputArenaPayloadByte)
         );
 
         let lexical_count = context.lexical_graph().len();
@@ -28834,11 +28884,14 @@ mod tests {
         assert_eq!(context.owner.semantic_issuances.load(Ordering::Relaxed), 0);
 
         let directory = tempfile::tempdir().unwrap();
+        let mut physical_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let physical = context
             .prepare_compilation_authorizing(directory.path(), &producer, |digest| {
                 assert_eq!(context.owner.semantic_issuances.load(Ordering::Relaxed), 1);
                 Ok(text(hex(&digest)))
             })
+            .unwrap()
+            .materialize(&mut physical_resources)
             .unwrap();
         assert_eq!(physical.semantic_sha256, context.semantic_sha256());
         assert_eq!(context.owner.semantic_issuances.load(Ordering::Relaxed), 1);
@@ -28867,11 +28920,14 @@ mod tests {
         assert!(changed.owner.observations.get().is_none());
         assert_eq!(changed.owner.semantic_issuances.load(Ordering::Relaxed), 0);
 
+        let mut next_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let next = changed
             .prepare_compilation_authorizing(&directory.path().join("next"), &producer, |digest| {
                 assert_ne!(digest, physical.semantic_sha256);
                 Ok(text(hex(&digest)))
             })
+            .unwrap()
+            .materialize(&mut next_resources)
             .unwrap();
         assert_eq!(next.semantic_sha256, changed.semantic_sha256());
         assert_eq!(changed.owner.semantic_issuances.load(Ordering::Relaxed), 1);
@@ -28884,6 +28940,7 @@ mod tests {
         let expected = context.semantic_sha256();
         let expected_selection = context.artifact_view().capture_graph_selection();
         let lowering_before = NATIVE_TRANSPORT_LOWERINGS.with(std::cell::Cell::get);
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation_authorizing(directory.path(), &producer, |semantic_sha256| {
                 assert_eq!(semantic_sha256, expected);
@@ -28892,6 +28949,8 @@ mod tests {
                     text(hex(&semantic_sha256)),
                 ]))
             })
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         // Request closure can issue a new view; validate its exact graph before
         // measuring repeated observations of that issued owner.
@@ -28919,18 +28978,14 @@ mod tests {
         let before = view.inventory().metrics();
         let metadata = view.metadata_snapshot();
         let repeated_metadata = view.metadata_snapshot();
-        let files = request.input_transport_files();
-        let repeated_files = request.input_transport_files();
+        let file_count = request_resources.file_count();
+        let repeated_file_count = request_resources.file_count();
         let after = view.inventory().metrics();
         assert_eq!(after.graph_visits - before.graph_visits, 0);
         assert!(Arc::ptr_eq(&metadata, &repeated_metadata));
         assert!(Arc::ptr_eq(&metadata, &inputs.metadata.retained));
-        assert!(!files.is_empty());
-        assert_eq!(files.len(), repeated_files.len());
-        assert!(files
-            .iter()
-            .zip(&repeated_files)
-            .all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert!(file_count > 0);
+        assert_eq!(file_count, repeated_file_count);
         assert!(Arc::ptr_eq(&transport, &request.transport_metadata));
         assert_eq!(
             NATIVE_TRANSPORT_LOWERINGS.with(std::cell::Cell::get),
@@ -29019,9 +29074,13 @@ mod tests {
                     identity: OnceLock::new(),
                 };
                 let directory = tempfile::tempdir().unwrap();
+                let mut prepared_resources =
+                    tidepool_extract_cmd::CompilerInputResources::default();
                 let prepared = warm.then(|| {
                     types
                         .prepare_compilation(directory.path(), &producer)
+                        .unwrap()
+                        .materialize(&mut prepared_resources)
                         .unwrap()
                 });
                 let producer_owner = prepared
@@ -29129,8 +29188,11 @@ mod tests {
             }
             assert!(paths.iter().all(|path| path.is_file()));
             let directory = tempfile::tempdir().unwrap();
+            let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
             let request = consumer
                 .prepare_compilation(directory.path(), &producer)
+                .unwrap()
+                .materialize(&mut request_resources)
                 .unwrap();
             assert_eq!(
                 request.materialization.payload_work.written_bytes, 0,
@@ -29158,8 +29220,11 @@ mod tests {
                 .is_none()
         );
         let directory = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation(directory.path(), &producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let owner = request.materialization.clone();
         let retained = RetainedArtifactMaterialization::capture_type_custody(
@@ -29290,8 +29355,11 @@ mod tests {
     fn dedicated_value_row_refuses_independent_equal_payload_facts() {
         let (context, producer) = metadata_fixture();
         let scratch = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation(scratch.path(), &producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let entries = context
             .artifact_view()
@@ -29351,8 +29419,11 @@ mod tests {
     fn fixture_delivery_transfers_materialization_cleanup_to_packet_owner() {
         let (context, producer) = metadata_fixture();
         let packet = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_fixture_compilation(packet.path(), &producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let encoded = std::fs::read(&request.manifest).unwrap();
         let manifest: Value = ciborium::de::from_reader(encoded.as_slice()).unwrap();
@@ -29652,7 +29723,7 @@ mod tests {
             )
             .unwrap();
         assert!(prepared.reused, "reuse observes the actual cache winner");
-        let request = prepared.into_request().unwrap();
+        let request = prepared.into_plan().unwrap();
         assert!(
             Arc::ptr_eq(&request.inputs, &inputs),
             "lowering and manifest assembly preserve the exact request input owner"
@@ -29745,8 +29816,11 @@ mod tests {
             },
         ));
         let packet = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_fixture_compilation(packet.path(), producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         assert_eq!(
             request
@@ -29915,8 +29989,11 @@ mod tests {
             matches!(cold.action, Err(CompileError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted)
         );
         assert_eq!(cold.close, CompilerTransactionClose::NotStarted);
+        let mut first_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let first = context
             .prepare_compilation(&scratch.path().join("first"), &producer)
+            .unwrap()
+            .materialize(&mut first_resources)
             .unwrap();
         let retained = &first.materialization;
         let weak = Arc::downgrade(retained);
@@ -29945,7 +30022,7 @@ mod tests {
                         None,
                         RequestInputTransport::OwnedArena,
                     )?
-                    .into_request()
+                    .into_plan()
             },
         );
         assert!(
@@ -29982,7 +30059,7 @@ mod tests {
                     prepared.reused,
                     "fresh scope borrows this issued view's cache winner"
                 );
-                prepared.into_request()
+                prepared.into_plan()
             },
         );
         let recovered = fresh.action.unwrap();
@@ -30016,8 +30093,11 @@ mod tests {
         let (context, producer) = metadata_fixture();
         let scratch = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation(&scratch.path().join("request"), &producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let expected = request
             .compiler_inputs()
@@ -30276,7 +30356,7 @@ mod tests {
                     RequestInputTransport::OwnedArena,
                 )
                 .unwrap()
-                .into_request()
+                .into_plan()
                 .unwrap()
             };
         let first_request = prepare("first", first_inputs, first_private);
@@ -30798,7 +30878,7 @@ mod tests {
                 .unwrap(),
         );
         prepared.retained = inherited;
-        let request = prepared.into_request().unwrap();
+        let request = prepared.into_plan().unwrap();
         for (binding, row) in &issued {
             assert!(Arc::ptr_eq(
                 row,
@@ -30806,7 +30886,7 @@ mod tests {
             ));
         }
         assert_eq!(request.groups.imports(parent).unwrap(), expected);
-        let check_target = |phase: &str, request: &ExactCompilationRequest| {
+        let check_target = |phase: &str, request: &ExactRequestFacts| {
             // Consume the original request offer together with its materialized
             // baseline through the selected-row join used by target admission.
             let target = certify_artifact_view_groups(
@@ -30848,8 +30928,9 @@ mod tests {
             Arc::ptr_eq(&cold_owner, &cached.retained),
             "the control must hit the existing backing owner"
         );
-        check_target("cached", &cached.into_request().unwrap());
+        check_target("cached", &cached.into_plan().unwrap());
         let private = OriginalCompilerInputs::from_issued_support(cold.compiler_source_support());
+        let mut private_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let private_request = context
             .prepare_compilation_with_private_input(
                 &scratch.path().join("private"),
@@ -30857,6 +30938,8 @@ mod tests {
                 None,
                 Some(private),
             )
+            .unwrap()
+            .materialize(&mut private_request_resources)
             .unwrap();
         check_target("private", &private_request);
 
@@ -30888,7 +30971,7 @@ mod tests {
         }
         incompatible.retained = independent;
         assert!(
-            incompatible.into_request().is_err(),
+            incompatible.into_plan().is_err(),
             "equal cached bytes cannot replace the offered native issuer"
         );
     }
@@ -30897,8 +30980,11 @@ mod tests {
     fn retained_materialization_survives_request_scratch_and_releases_with_owner() {
         let (context, producer) = metadata_fixture();
         let scratch = tempfile::tempdir().unwrap();
+        let mut first_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let first = context
             .prepare_compilation(&scratch.path().join("first"), &producer)
+            .unwrap()
+            .materialize(&mut first_resources)
             .unwrap();
         let paths = first.artifacts.clone();
         let groups = Arc::clone(&first.groups);
@@ -30921,11 +31007,14 @@ mod tests {
             .into_iter()
             .map(|(id, row)| (id, row as *const RetainedArtifactRow as usize))
             .collect::<BTreeMap<_, _>>();
-        let file_identities = first
-            .input_transport_files()
-            .iter()
-            .map(|file| Arc::as_ptr(file) as usize)
+        let payload_identities = first
+            .materialization
+            .selected_rows(&first.transport_metadata)
+            .values()
+            .flat_map(|row| row.owned_inputs.values())
+            .map(|payload| (payload.allocation(), payload.len(), *payload.sha256()))
             .collect::<Vec<_>>();
+        let first_manifest = first.manifest.clone();
         let context = Arc::new(
             context
                 .as_ref()
@@ -30934,12 +31023,19 @@ mod tests {
                 .unwrap(),
         );
         drop(first);
-        std::fs::remove_dir_all(scratch.path().join("first")).unwrap();
+        drop(first_resources);
+        assert!(
+            !first_manifest.exists(),
+            "physical request storage closes independently of facts"
+        );
         assert!(paths
             .iter()
             .all(|artifact| artifact.interface.path.is_file()));
+        let mut second_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let second = context
             .prepare_compilation(&scratch.path().join("second"), &producer)
+            .unwrap()
+            .materialize(&mut second_resources)
             .unwrap();
         assert_eq!(second.artifacts, paths);
         assert_eq!(second.semantic_sha256, semantic);
@@ -30960,12 +31056,14 @@ mod tests {
         );
         assert_eq!(
             second
-                .input_transport_files()
-                .iter()
-                .map(|file| Arc::as_ptr(file) as usize)
+                .materialization
+                .selected_rows(&second.transport_metadata)
+                .values()
+                .flat_map(|row| row.owned_inputs.values())
+                .map(|payload| (payload.allocation(), payload.len(), *payload.sha256()))
                 .collect::<Vec<_>>(),
-            file_identities,
-            "a descendant request shares the exact input file leases"
+            payload_identities,
+            "the same issued rows share immutable payloads across physical requests"
         );
         assert_eq!(current.payload_work.written_bytes, 0);
         let manifest: Value =
@@ -31014,8 +31112,11 @@ mod tests {
                 })
                 .unwrap(),
         );
+        let mut completed_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let completed = descendant
             .prepare_compilation(&scratch.path().join("descendant"), &producer)
+            .unwrap()
+            .materialize(&mut completed_resources)
             .unwrap();
         let delta =
             scaffold_native_fixture(ancestor.owner.facts.producer, "fixture", "LatePrivate", 1);
@@ -31048,6 +31149,7 @@ mod tests {
                 .map(|stage| stage.compiler_inputs().as_ref().clone())
         })()
         .unwrap();
+        let mut late_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let late = ancestor
             .prepare_compilation_with_scaffold(
                 &scratch.path().join("late-private"),
@@ -31056,6 +31158,8 @@ mod tests {
                 &ProtectedScaffoldRequirements::default(),
                 Some(private),
             )
+            .unwrap()
+            .materialize(&mut late_resources)
             .unwrap();
         let late_file = late
             .artifacts
@@ -31113,6 +31217,7 @@ mod tests {
         let private_support =
             crate::artifact_inventory::CompilerSourceSupport::close_complete_output(&private)
                 .unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = next
             .prepare_compilation_with_scaffold(
                 &scratch.path().join("next-private"),
@@ -31121,6 +31226,8 @@ mod tests {
                 &ProtectedScaffoldRequirements::default(),
                 Some(private),
             )
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         request.validate_artifacts().unwrap();
         assert_ne!(
@@ -31199,8 +31306,11 @@ mod tests {
                 "unselected late source files retire"
             );
         }
+        let mut restored_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let restored = captured
             .prepare_compilation(&scratch.path().join("detached"), &producer)
+            .unwrap()
+            .materialize(&mut restored_resources)
             .unwrap();
         restored.validate_artifacts().unwrap();
         assert_eq!(restored.artifacts.len(), 1);
@@ -31252,13 +31362,19 @@ mod tests {
                 })
                 .unwrap(),
         );
+        let mut completed_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let completed = descendant
             .prepare_compilation(&scratch.path().join("descendant"), &producer)
+            .unwrap()
+            .materialize(&mut completed_resources)
             .unwrap();
         let owner = &completed.materialization;
         assert!(owner._parents.is_empty());
+        let mut late_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let late = ancestor
             .prepare_compilation(&scratch.path().join("late-ancestor"), &producer)
+            .unwrap()
+            .materialize(&mut late_resources)
             .unwrap();
         let delta = crate::certified_products::fixture_finalized_product(
             support_draft("Delta"),
@@ -31295,8 +31411,11 @@ mod tests {
                 })
                 .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = next
             .prepare_compilation(&scratch.path().join("next"), &producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let next_owner = &request.materialization;
         assert_eq!(next_owner.rows.len(), 1);
@@ -31316,8 +31435,11 @@ mod tests {
     fn retained_materialization_prefix_a_b_a_borrows_only_unchanged_entries() {
         let (a, producer) = metadata_fixture();
         let scratch = tempfile::tempdir().unwrap();
+        let mut first_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let first = a
             .prepare_compilation(&scratch.path().join("a1"), &producer)
+            .unwrap()
+            .materialize(&mut first_resources)
             .unwrap();
         let a_owner = &first.materialization;
         let a_directory = a_owner._directory.as_ref().unwrap();
@@ -31362,8 +31484,11 @@ mod tests {
                 })
                 .unwrap(),
         );
+        let mut second_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let second = b
             .prepare_compilation(&scratch.path().join("b"), &producer)
+            .unwrap()
+            .materialize(&mut second_resources)
             .unwrap();
         for artifact in &first.artifacts {
             assert!(
@@ -31407,8 +31532,11 @@ mod tests {
             .find(|artifact| artifact.interface.module == "Gamma")
             .unwrap();
         assert!(gamma.interface.path.starts_with(b_owner.directory().path()));
+        let mut third_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let third = a
             .prepare_compilation(&scratch.path().join("a2"), &producer)
+            .unwrap()
+            .materialize(&mut third_resources)
             .unwrap();
         assert_eq!(third.artifacts, first.artifacts);
         assert_eq!(third.semantic_sha256, first.semantic_sha256);
@@ -31538,8 +31666,11 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let native = product("Native", 7, 11);
         let base = extend(&initial, native.clone());
+        let mut base_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let base_request = base
             .prepare_compilation(&scratch.path().join("base"), &producer)
+            .unwrap()
+            .materialize(&mut base_request_resources)
             .unwrap();
         assert!(base_request.groups.is_empty());
         let demand = |request: &ExactCompilationRequest,
@@ -31689,11 +31820,17 @@ mod tests {
         let right_product = product("Right", 9, 13);
         let left = extend(&base, left_product.clone());
         let right = extend(&base, right_product.clone());
+        let mut left_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let left_request = left
             .prepare_compilation(&scratch.path().join("left"), &producer)
+            .unwrap()
+            .materialize(&mut left_request_resources)
             .unwrap();
+        let mut right_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let right_request = right
             .prepare_compilation(&scratch.path().join("right"), &producer)
+            .unwrap()
+            .materialize(&mut right_request_resources)
             .unwrap();
         let mut joined = left.as_ref().clone();
         let support = joined
@@ -31703,8 +31840,11 @@ mod tests {
         joined = joined.rebuild(|facts| facts.compiler_support = support);
         joined.normalize().unwrap();
         let joined = Arc::new(joined);
+        let mut joined_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let joined_request = joined
             .prepare_compilation(&scratch.path().join("joined"), &producer)
+            .unwrap()
+            .materialize(&mut joined_request_resources)
             .unwrap();
         assert_eq!(native_descriptor(&joined_request), base_descriptor);
         let joined_owner = &joined_request.materialization;
@@ -31843,8 +31983,12 @@ mod tests {
 
         let replacement_product = product("Native", 10, 22);
         let replacement = extend(&initial, replacement_product.clone());
+        let mut replacement_request_resources =
+            tidepool_extract_cmd::CompilerInputResources::default();
         let replacement_request = replacement
             .prepare_compilation(&scratch.path().join("replacement"), &producer)
+            .unwrap()
+            .materialize(&mut replacement_request_resources)
             .unwrap();
         assert!(replacement_request.groups.is_empty());
         let selected = demand(&replacement_request, &replacement_product).unwrap();
@@ -32224,8 +32368,11 @@ mod tests {
                 .unwrap(),
         );
         let scratch = tempfile::tempdir().unwrap();
+        let mut original_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let original = context
             .prepare_compilation(&scratch.path().join("original"), &producer)
+            .unwrap()
+            .materialize(&mut original_resources)
             .unwrap();
         assert!(
             original.groups.is_empty(),
@@ -32478,8 +32625,11 @@ mod tests {
         );
         // Cold authentication restores compiler facts and bytes, not an old
         // process's retained file owner. Exercise that independent request first.
+        let mut cold_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let cold_request = acquired
             .prepare_compilation(&scratch.path().join("cold"), &producer)
+            .unwrap()
+            .materialize(&mut cold_request_resources)
             .unwrap();
         assert!(cold_request.groups.is_empty());
         assert!(!cold_request.materialization.rows.is_empty());
@@ -32553,8 +32703,11 @@ mod tests {
         next.normalize().unwrap();
         assert!(next.compiler_input_roles().contains(&hidden_role));
         let next = Arc::new(next);
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = next
             .prepare_compilation(&scratch.path().join("projected"), &producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let projected_owner = &request.materialization;
         assert!(
@@ -32582,8 +32735,11 @@ mod tests {
         for artifact in &request.artifacts {
             assert!(original.artifacts.contains(artifact));
         }
+        let mut blocked_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let blocked = next
             .prepare_compilation(&scratch.path().join("request-7"), &producer)
+            .unwrap()
+            .materialize(&mut blocked_resources)
             .unwrap();
         let retained_refusal = blocked
             .validate_receipt(
@@ -32629,10 +32785,13 @@ mod tests {
         for descendants in [24, 100] {
             let (mut context, producer) = metadata_fixture();
             let scratch = tempfile::tempdir().unwrap();
+            let mut first_resources = tidepool_extract_cmd::CompilerInputResources::default();
             let first = context
                 .prepare_compilation(&scratch.path().join("base"), &producer)
+                .unwrap()
+                .materialize(&mut first_resources)
                 .unwrap();
-            let mut previous = first.artifacts;
+            let mut previous = first.artifacts.clone();
             let mut written_bytes = first.materialization.payload_work.written_bytes;
             let mut inherited_rows = 0;
             for index in 0..descendants {
@@ -32674,8 +32833,11 @@ mod tests {
                         })
                         .unwrap(),
                 );
+                let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
                 let request = context
                     .prepare_compilation(&scratch.path().join(format!("child{index}")), &producer)
+                    .unwrap()
+                    .materialize(&mut request_resources)
                     .unwrap();
                 for artifact in &previous {
                     assert!(request.artifacts.contains(artifact));
@@ -32707,7 +32869,7 @@ mod tests {
                 assert!(retained.payload_work.written_bytes > 0);
                 inherited_rows += previous.len();
                 written_bytes += retained.payload_work.written_bytes;
-                previous = request.artifacts;
+                previous = request.artifacts.clone();
             }
             assert_eq!(
                 inherited_rows,
@@ -32966,7 +33128,8 @@ mod tests {
         use tidepool_repr::execution_schema::{InventoryDecodeLimits, InventoryOperation};
 
         let directory = tempfile::tempdir().unwrap();
-        let (request, context, receipt) = source_selected_receipt(directory.path(), false, None);
+        let (request, context, receipt, _source_resources) =
+            source_selected_receipt(directory.path(), false, None);
         let mut include = (0..512)
             .map(|index| {
                 let mut root = directory.path().join(format!("absent-{index}"));
@@ -32977,7 +33140,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         include.push(directory.path().to_path_buf());
-        let request = request.with_source_search_context(&include);
+        let mut request = request;
+        request.source_search_include = Some(Arc::from(include.as_slice()));
         let candidates = |module: &str| {
             include
                 .iter()
@@ -33118,8 +33282,11 @@ mod tests {
             )
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = empty
             .prepare_compilation(&directory.path().join("request-8"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let receipt = support_receipt(directory.path(), &request);
         let original = read_receipt(&receipt);
@@ -33245,7 +33412,8 @@ mod tests {
     #[test]
     fn selected_source_proofs_qualify_consumption_without_granting_lexical_roots() {
         let directory = tempfile::tempdir().unwrap();
-        let (request, context, receipt) = source_selected_receipt(directory.path(), false, None);
+        let (request, context, receipt, _source_resources) =
+            source_selected_receipt(directory.path(), false, None);
         let original = read_receipt(&receipt);
         let supplied = context.compiler_metadata_snapshot().unwrap().entries;
         for mask in [1, 2, 4, 5, 6, 7] {
@@ -33297,8 +33465,11 @@ mod tests {
             )
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = empty
             .prepare_compilation(&directory.path().join("request-9"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let receipt = support_receipt(directory.path(), &request);
         let original = read_receipt(&receipt);
@@ -33439,8 +33610,11 @@ mod tests {
             )
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation(&directory.path().join("request-10"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let receipt = import_receipt(directory.path(), &request, "Unadmitted");
         let mut value = read_receipt(&receipt);
@@ -33506,8 +33680,11 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let (context, producer) = metadata_fixture();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation(&directory.path().join("request-11"), &producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let before_context = context.semantic_sha256();
         let before_graph = request
@@ -33645,8 +33822,11 @@ mod tests {
             )
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation(&directory.path().join("request-12"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let receipt = import_receipt(directory.path(), &request, "Unadmitted");
         let expected = std::fs::read(&receipt).unwrap();
@@ -33677,6 +33857,7 @@ mod tests {
         ExactCompilationRequest,
         Arc<ExactDeclarationContext>,
         PathBuf,
+        tidepool_extract_cmd::CompilerInputResources,
     ) {
         source_selected_receipt_with_sparse_history(root, dependency, shadow, false, None)
     }
@@ -33691,6 +33872,7 @@ mod tests {
         ExactCompilationRequest,
         Arc<ExactDeclarationContext>,
         PathBuf,
+        tidepool_extract_cmd::CompilerInputResources,
     ) {
         let offer_operation = std::sync::Arc::new(
             tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
@@ -33849,17 +34031,16 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .map(Path::to_path_buf)
             .chain(std::iter::once(root.to_path_buf()))
             .collect::<Vec<_>>();
-        // The caller's owned root retains this request manifest after the
-        // helper returns, including when another request uses the same root.
-        let request_root = tempfile::Builder::new()
-            .prefix("source-request-")
-            .tempdir_in(root)
-            .unwrap()
-            .keep();
+        // The returned resource owner retains this request manifest independently
+        // of later requests using the same source root.
+        let request_root = root.join("source-request");
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation(&request_root, SOURCE_TEST_PRODUCER)
             .unwrap()
-            .with_source_search_context(&include);
+            .with_source_search_context(&include)
+            .materialize(&mut request_resources)
+            .unwrap();
 
         let receipt = import_receipt_source_owner(
             root,
@@ -33957,7 +34138,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             text(serde_json::to_string(&evidence).unwrap()),
         ]);
         write_receipt(&receipt, &value);
-        (request, context, receipt)
+        (request, context, receipt, request_resources)
     }
 
     #[test]
@@ -33970,13 +34151,14 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             Some(b"old Core four".as_slice()),
         ] {
             let directory = tempfile::tempdir().unwrap();
-            let (request, context, receipt) = source_selected_receipt_with_sparse_history(
-                directory.path(),
-                true,
-                None,
-                true,
-                historical_core,
-            );
+            let (request, context, receipt, _source_resources) =
+                source_selected_receipt_with_sparse_history(
+                    directory.path(),
+                    true,
+                    None,
+                    true,
+                    historical_core,
+                );
             let roles = context.compiler_input_projection().clone();
             let before_graph = context.artifact_view().capture_graph_selection();
             let selected = context.compiler_metadata_snapshot().unwrap().entries;
@@ -34100,7 +34282,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         // fixtures and production admission owners. The staged World history
         // supplies the actual GHC and obsolete-value execution discriminator.
         let directory = tempfile::tempdir().unwrap();
-        let (_, old_context, receipt) = source_selected_receipt(directory.path(), false, None);
+        let (_, old_context, receipt, _source_resources) =
+            source_selected_receipt(directory.path(), false, None);
         let value_owner = tidepool_repr::SessionModule::val(tidepool_repr::Generation(1));
         let mounted = identity("main", &value_owner.module_name());
         let obsolete = identity(
@@ -34138,11 +34321,14 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             Arc::from(values[0].interface().interface_bytes()),
         )])
         .unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation(&directory.path().join("request-14"), SOURCE_TEST_PRODUCER)
             .unwrap()
             .with_checked_value_imports(inputs.import_authority())
             .with_source_search_context(&[directory.path().to_path_buf()]);
+        let request_plan = request;
+        let request = request_plan.materialize(&mut request_resources).unwrap();
 
         // Rebind the actual request identity, preserving every SOURCE row,
         // role and current-source proof from the original receipt.
@@ -34208,9 +34394,12 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             Arc::from(changed),
         )])
         .unwrap();
-        let mismatched_request = request
+        let mut mismatched_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let mismatched_request = request_plan
             .clone()
-            .with_checked_value_imports(mismatched.import_authority());
+            .with_checked_value_imports(mismatched.import_authority())
+            .materialize(&mut mismatched_resources)
+            .unwrap();
         assert!(matches!(
             (&mismatched_request)
                 .product_admission(&admission)
@@ -34223,9 +34412,12 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             Arc::from(values[0].interface().interface_bytes()),
         )])
         .unwrap();
-        let missing_request = request
+        let mut missing_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let missing_request = request_plan
             .clone()
-            .with_checked_value_imports(missing.import_authority());
+            .with_checked_value_imports(missing.import_authority())
+            .materialize(&mut missing_resources)
+            .unwrap();
         assert!(matches!(
             (&missing_request)
                 .product_admission(&admission)
@@ -34263,7 +34455,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
     #[test]
     fn source_selected_original_receipt_preserves_native_custody_and_requires_current_reproof() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut request, context, receipt) = source_selected_receipt(directory.path(), true, None);
+        let (mut request, context, receipt, _source_resources) =
+            source_selected_receipt(directory.path(), true, None);
         let admission = request.validate_receipt(&receipt, None, &context).unwrap();
         assert_eq!(admission.selected_originals.len(), 2);
         {
@@ -34443,7 +34636,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
     fn source_selected_original_receipt_refuses_canonical_identity_version_and_unreachable_claims()
     {
         let directory = tempfile::tempdir().unwrap();
-        let (request, context, receipt) = source_selected_receipt(directory.path(), false, None);
+        let (request, context, receipt, _source_resources) =
+            source_selected_receipt(directory.path(), false, None);
         let valid = read_receipt(&receipt);
         for index in 2..5 {
             let mut forged = valid.clone();
@@ -34497,7 +34691,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let directory = tempfile::tempdir().unwrap();
         let shadow = directory.path().join("earlier");
         std::fs::create_dir(&shadow).unwrap();
-        let (request, context, receipt) =
+        let (request, context, receipt, _source_resources) =
             source_selected_receipt(directory.path(), false, Some(&shadow));
         request.validate_receipt(&receipt, None, &context).unwrap();
         let valid = read_receipt(&receipt);
@@ -34541,7 +34735,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
     #[test]
     fn source_selected_original_receipt_requires_complete_current_source_import_closure() {
         let directory = tempfile::tempdir().unwrap();
-        let (request, context, receipt) = source_selected_receipt(directory.path(), true, None);
+        let (request, context, receipt, _source_resources) =
+            source_selected_receipt(directory.path(), true, None);
         let admission = request.validate_receipt(&receipt, None, &context).unwrap();
         assert_eq!(
             admission.consumed_home_adjacency()[&identity("main", "A")],
@@ -34581,7 +34776,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let mut offer_validation =
             crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
         let directory = tempfile::tempdir().unwrap();
-        let (original_request, native, receipt) =
+        let (original_request, native, receipt, _source_resources) =
             source_selected_receipt(directory.path(), true, None);
         let originals = native
             .artifact_view()
@@ -34617,6 +34812,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 lexical: crate::exact_context::ExactLexicalSnapshot::default(),
             },
         ));
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = context
             .prepare_compilation(
                 &directory.path().join("canonical-request"),
@@ -34628,7 +34824,9 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                     .source_search_include
                     .as_deref()
                     .expect("source fixture retains its actual include context"),
-            );
+            )
+            .materialize(&mut request_resources)
+            .unwrap();
         let mut wire = read_receipt(&receipt);
         wire.as_array_mut().unwrap()[2] = text(&request.request_sha256);
         wire.as_array_mut().unwrap()[3] = text(hex(&request.semantic_sha256));
@@ -34730,10 +34928,13 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             Arc::from(b"original thin interface".as_slice()),
         )])
         .unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation(&root.path().join("request-15"), PROGRAM_TEST_PRODUCER)
             .unwrap()
-            .with_checked_value_imports(inputs.import_authority());
+            .with_checked_value_imports(inputs.import_authority())
+            .materialize(&mut request_resources)
+            .unwrap();
         request.checked_value_imports.validate().unwrap();
         let receipt = import_receipt_owner(
             root.path(),
@@ -34905,8 +35106,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             )
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = baseline
             .prepare_compilation(&directory.path().join("request-17"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let support = interface_only_agent_ref_offer(program_test_producer_sha256(), "main");
         let context = request
@@ -34986,8 +35190,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             )
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = baseline
             .prepare_compilation(&directory.path().join("request-18"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let context = request
             .admit_fixture_support(
@@ -35082,8 +35289,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 .extend_program_value_interface(receiver_value_interface())
                 .unwrap_err(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = empty
             .prepare_compilation(&directory.path().join("request-19"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let wrong_owner = request
             .admit_fixture_support(
@@ -35104,8 +35314,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 .unwrap_err(),
         );
         let support = interface_only_agent_ref_offer(program_test_producer_sha256(), "main");
+        let mut request_resources_2 = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = empty
             .prepare_compilation(&directory.path().join("request-20"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources_2)
             .unwrap();
         let admission = interface_only_agent_ref_admission(directory.path(), &request, "main");
         let hidden = request
@@ -35136,8 +35349,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         .is_err());
         // A canonical certificate without consumed source grants type custody
         // while leaving authored names and source support unselected.
+        let mut request_resources_3 = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = empty
             .prepare_compilation(&directory.path().join("request-21"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources_3)
             .unwrap();
         let retained = request
             .admit_fixture_support(
@@ -35151,8 +35367,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         assert!(retained.lexical_graph().is_empty());
         assert!(request.program.program_support.is_none());
         assert!(request.program_source_lexical().is_empty());
+        let mut foreign_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut foreign = empty
             .prepare_compilation(&directory.path().join("request-22"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut foreign_resources)
             .unwrap();
         assert!(foreign
             .admit_fixture_support(
@@ -35377,6 +35596,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             scaffold_native_fixture(baseline.owner.facts.producer, "fixture", module, 1)
         });
         let offer = support_offer(&products);
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = baseline
             .prepare_compilation(
                 &directory.path().join("request-23"),
@@ -35387,6 +35607,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                     .identity()
                     .producer_bytes(),
             )
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
 
         let context = request
@@ -35471,7 +35693,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let original = work
             .scope(|| product_admission.prepare_execution_context(&issued))
             .unwrap()
-            .context;
+            .context
+            .clone();
         assert_eq!(
             work.snapshot()
                 .get(crate::host_work::HostWorkCounter::DeclarationContextFinish),
@@ -35566,8 +35789,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             })
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = baseline
             .prepare_compilation(&directory.path().join("request-24"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let admission = support_admission_for_request(directory.path(), &request);
         let context = request
@@ -35703,8 +35929,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             })
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = baseline
             .prepare_compilation(&directory.path().join("request-25"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let receipt = support_receipt(directory.path(), &request);
         let honest = request.validate_receipt(&receipt, None, &baseline).unwrap();
@@ -35750,6 +35979,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             })
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = (Arc::new(
             ExactDeclarationContext::from_authenticated_interfaces(
                 program_test_producer_sha256(),
@@ -35759,6 +35989,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap(),
         ))
         .prepare_compilation(&directory.path().join("request-26"), PROGRAM_TEST_PRODUCER)
+        .unwrap()
+        .materialize(&mut request_resources)
         .unwrap();
         let receipt = support_receipt(directory.path(), &request);
         let admitted = request
@@ -35808,8 +36040,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             )
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = empty
             .prepare_compilation(&directory.path().join("request-27"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let original = support_admission_for_request(directory.path(), &request);
         let receipt = support_receipt(directory.path(), &request);
@@ -35870,8 +36105,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .artifact_view()
             .entries_for_owners(std::iter::once(identity("fixture", "InstanceRelay")))
             .unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = context
             .prepare_compilation(&directory.path().join("request-28"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         request.program.program_support = Some(ProgramSourceSupport {
             compiler_support: context
@@ -36137,8 +36375,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             })
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = baseline
             .prepare_compilation(&directory.path().join("request-29"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let context = request
             .admit_fixture_support(
@@ -36315,8 +36556,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         }
         following.normalize().unwrap();
         let following = Arc::new(following);
+        let mut next_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let next = following
             .prepare_compilation(&directory.path().join("request-30"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut next_resources)
             .unwrap();
         assert!(next
             .validate_receipt(
@@ -36405,8 +36649,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             })
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = baseline
             .prepare_compilation(&directory.path().join("request-31"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let context = {
             let fixture = &support_offer(&[hidden.clone(), owner.clone(), relay.clone()]);
@@ -36656,8 +36903,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             })
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = context
             .prepare_compilation(&directory.path().join("request-32"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let support = support_offer(&[variant]);
         let assert_native_refusal = |error| {
@@ -36716,8 +36966,12 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             )
             .unwrap(),
         );
+        let mut canonical_request_resources =
+            tidepool_extract_cmd::CompilerInputResources::default();
         let mut canonical_request = canonical_context
             .prepare_compilation(&directory.path().join("request-33"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut canonical_request_resources)
             .unwrap();
         let promoted = canonical_request
             .admit_fixture_support(canonical_context, &unchanged_support, &[], None)
@@ -36736,7 +36990,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
 
         // A real validated current-source receipt cannot replace native identity
         // merely because the canonical interface agrees.
-        let (mut request, context, receipt) = source_selected_receipt(directory.path(), true, None);
+        let (mut request, context, receipt, _source_resources) =
+            source_selected_receipt(directory.path(), true, None);
         let admission = request.validate_receipt(&receipt, None, &context).unwrap();
         let products = context.recovery_products();
         let support = support_offer(
@@ -36772,8 +37027,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             )
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = baseline
             .prepare_compilation(&directory.path().join("request-34"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let receipt = support_receipt(directory.path(), &request);
         let mut value = read_receipt(&receipt);
@@ -36875,8 +37133,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .iter()
             .any(|node| node.owner == identity("main", "Tidepool.Internal.Resume")));
         assert!(context.lexical_graph().is_empty());
+        let mut next_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let next = context
             .prepare_compilation(&directory.path().join("request-35"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut next_resources)
             .unwrap();
         let receipt = import_receipt_owner(
             directory.path(),
@@ -36931,8 +37192,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             })
         });
         let baseline = Arc::new(baseline);
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = baseline
             .prepare_compilation(&directory.path().join("request-36"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let context = request
             .admit_fixture_support(
@@ -37022,8 +37286,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             )
             .unwrap(),
         );
+        let mut physical_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let physical = baseline
             .prepare_compilation(&directory.path().join("request-37"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut physical_resources)
             .unwrap();
         let before = std::fs::read_dir(directory.path())
             .unwrap()
@@ -37336,8 +37603,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 })
                 .unwrap(),
         );
+        let mut physical_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let physical = context
             .prepare_compilation_with_private_input(directory.path(), producer, None, None)
+            .unwrap()
+            .materialize(&mut physical_resources)
             .unwrap();
         let continued = physical.program_admission();
         let receipt = import_receipt(directory.path(), &physical, "Unadmitted");
@@ -37357,11 +37627,26 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         receipt.as_array_mut().unwrap()[6] = path_value(&snapshot).unwrap();
         write_receipt(&output.join("receipt.cbor"), &receipt);
         admit().expect("the original physical observation is intact");
-        let files = physical.input_transport_files();
-        assert!(!files.is_empty());
+        assert!(physical_resources.file_count() > 0);
+        let wire: Value =
+            ciborium::de::from_reader(std::fs::read(&physical.manifest).unwrap().as_slice())
+                .unwrap();
+        let acquisition = wire
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|value| {
+                let fields = value.as_array()?;
+                (fields.first()?.as_text()? == "continue-originals").then_some(fields)
+            })
+            .expect("actual request carries its original-input arena");
+        let descriptor = &acquisition[1].as_array().unwrap()[0];
+        let arena = PathBuf::from(descriptor.as_array().unwrap()[0].as_text().unwrap());
+        let arena_bytes = std::fs::read(&arena).unwrap();
+        assert!(!arena_bytes.is_empty());
         std::fs::remove_file(&physical.artifacts[0].interface.path).unwrap();
         admit().expect("actual owned input transport survives loss of its unconsumed path alias");
-        assert!(files.iter().all(|file| file.metadata().unwrap().len() > 0));
+        assert_eq!(std::fs::read(&arena).unwrap(), arena_bytes);
         let manifest = std::fs::read(&physical.manifest).unwrap();
         std::fs::write(&physical.manifest, b"changed manifest").unwrap();
         let refusal = admit()
@@ -37403,7 +37688,6 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
 
     #[test]
     fn prepare_compilation_materializes_and_checks_new_original() {
-        use std::os::unix::fs::FileExt;
         let producer = b"program-transport-fixture";
         let producer_sha256 =
             crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(producer)
@@ -37475,7 +37759,12 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("program-inputs");
         assert!(!root.exists());
-        let effective = context.prepare_compilation(&root, producer).unwrap();
+        let mut effective_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let effective = context
+            .prepare_compilation(&root, producer)
+            .unwrap()
+            .materialize(&mut effective_resources)
+            .unwrap();
         assert_eq!(effective.artifacts.len(), 1);
         assert!(effective.artifacts[0].interface.path.is_file());
         effective
@@ -37491,16 +37780,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .selected_rows(&effective.transport_metadata);
         let slice = &owned.values().next().unwrap().owned_inputs
             [&original_inputs::OriginalInputKind::Interface];
-        let file = slice.compiler_file_lease();
-        assert!(effective
-            .input_transport_files()
-            .iter()
-            .any(|held| Arc::ptr_eq(held, &file)));
-        let read_owned = || {
-            let mut bytes = vec![0; usize::try_from(slice.len()).unwrap()];
-            file.read_exact_at(&mut bytes, slice.offset()).unwrap();
-            bytes
-        };
+        assert!(effective_resources.file_count() > 0);
+        let read_owned = || slice.bytes().to_vec();
         assert_eq!(read_owned(), b"interface");
         std::fs::write(&effective.artifacts[0].interface.path, b"tampered").unwrap();
         assert_eq!(read_owned(), b"interface");
@@ -37533,8 +37814,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             })
             .unwrap(),
         );
+        let mut physical_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let physical = context
             .prepare_compilation(&directory.path().join("request-38"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut physical_resources)
             .unwrap();
         let baseline = physical.program_admission();
         REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.set(0));
@@ -37708,8 +37992,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             )
             .unwrap(),
         );
+        let mut physical_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let physical = context
             .prepare_compilation(&directory.path().join("request-39"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut physical_resources)
             .unwrap();
         assert!(!physical
             .compiler_inputs()
@@ -37795,8 +38082,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 .unwrap(),
         );
         let directory = tempfile::tempdir().unwrap();
+        let mut physical_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let physical = baseline
             .prepare_compilation(&directory.path().join("physical"), producer)
+            .unwrap()
+            .materialize(&mut physical_resources)
             .unwrap();
         let before = std::fs::read_dir(directory.path())
             .unwrap()
@@ -37823,8 +38113,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             continued.compiler_inputs().metadata.entries[&identity("fixture", "Support")].payload,
             ArtifactPayload::Original(_)
         ));
+        let mut prepared_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let prepared = context
             .prepare_compilation(&directory.path().join("actual-launch"), producer)
+            .unwrap()
+            .materialize(&mut prepared_resources)
             .unwrap();
         let selected = |inputs: &RequestCompilerInputs| {
             inputs
@@ -38093,8 +38386,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap()
             .entries
             .is_empty());
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = hidden
             .prepare_compilation(&directory.path().join("request-40"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let receipt = import_receipt(directory.path(), &request, "Unadmitted");
         let mut value = read_receipt(&receipt);
@@ -38553,8 +38849,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             )
             .unwrap(),
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = baseline
             .prepare_compilation(&directory.path().join("request-41"), PROGRAM_TEST_PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let source = "module Consumer where\n";
         let source_path = directory.path().join("Consumer.hs");
@@ -38768,8 +39067,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
 
         let source =
             "module Consumer where\nresult :: Int\nresult = 17\n__tidepool_inspect_0 = result\n";
-        let mut fixture = ExactSourceFixture::inspect(None, source, "result").unwrap();
-        fixture.repeat_same_request().unwrap();
+        let fixture = ExactSourceFixture::inspect_repeated(None, source, "result").unwrap();
         let request = fixture.request();
         let output = fixture.receipt_directory();
         let receipts = fixture.receipt_paths();
@@ -38911,8 +39209,11 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             &[source.to_owned()],
             &identity("main", "Tidepool.Internal.Resume")
         ));
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(public.clone())
             .prepare_compilation(&directory.path().join("scope"), producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         assert_eq!(request.semantic_sha256, public.semantic_sha256());
         assert!(request.compiler_original_products().unwrap().is_empty());
@@ -38970,7 +39271,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         module: tidepool_repr::SessionModule,
         original: &str,
         support: &str,
-        request: ExactCompilationRequest,
+        request: ExactCompilationPlan,
         endpoint: tidepool_extract_cmd::CompilerEndpoint,
         offer: crate::artifacts::ModuleCandidateOffer,
     ) {
@@ -39009,8 +39310,12 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .inspect_out(&inspection_output)
             .inspection_strict()
             .output_dir(&output);
-        let offer = offer.apply_to(command, &output).unwrap();
-        let command = offer.command();
+        let mut offer = offer.apply_to(command, &output).unwrap();
+        let request = offer
+            .exact_request()
+            .expect("selected physical request")
+            .clone();
+        let command = offer.command().clone();
         let request_bytes = command.request_bytes();
         let decoded = tidepool_extract_cmd::ExtractRequest::decode(&request_bytes).unwrap();
         assert!(decoded.target_names().is_empty());
@@ -39162,9 +39467,9 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             |_| {},
             || {
                 let run = crate::CompileError::compiler_invocation_result(
-                    endpoint.execute_with_input_files(
+                    endpoint.execute_with_input_resources(
                         &command,
-                        offer.input_transport_files(),
+                        offer.take_input_resources().unwrap(),
                         |_| {},
                     ),
                 )
@@ -39239,12 +39544,13 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                         .inspect_out(next_output.join("inspection.cbor"))
                         .inspection_strict()
                         .output_dir(&next_output);
-                    let applied = next_offer.apply_to(command, &next_output).unwrap();
+                    let mut applied = next_offer.apply_to(command, &next_output).unwrap();
+                    let command = applied.command().clone();
                     let next_cursor = trace_rows().len();
                     let next_run = crate::CompileError::compiler_invocation_result(
-                        next_endpoint.execute_with_input_files(
-                            applied.command(),
-                            applied.input_transport_files(),
+                        next_endpoint.execute_with_input_resources(
+                            &command,
+                            applied.take_input_resources().unwrap(),
                             |_| {},
                         ),
                     )
@@ -39449,6 +39755,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let selected_private = OriginalCompilerInputs::reuse_selected_authored(&dependent_context)
             .unwrap()
             .expect("complete selected authored original can reuse exact selected support");
+        let mut selected_request_resources =
+            tidepool_extract_cmd::CompilerInputResources::default();
         let selected_request = ExactCompileContext::new(Arc::new(dependent_context.clone()))
             .prepare_compilation_with_private_input(
                 &root.join("selected-authored-scope"),
@@ -39456,6 +39764,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 None,
                 Some(selected_private.clone()),
             )
+            .unwrap()
+            .materialize(&mut selected_request_resources)
             .unwrap();
         assert!(selected_request
             .context()
@@ -39496,6 +39806,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap();
         let configured_private = OriginalCompilerInputs::from_issued_support(&configured_output);
         let private = selected_private.merge(&configured_private).unwrap();
+        let mut private_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let private_request = ExactCompileContext::new(Arc::new(dependent_context.clone()))
             .prepare_compilation_with_private_input(
                 &root.join("configured-authored-scope"),
@@ -39503,6 +39814,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 None,
                 Some(private),
             )
+            .unwrap()
+            .materialize(&mut private_request_resources)
             .unwrap();
         assert!(private_request
             .context()
@@ -39605,13 +39918,19 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             "module Consumer where\n-- tidepool-preamble-imports-v1\nimport {}\n",
             owner.module_name()
         );
+        let mut ordinary_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let ordinary = ExactCompileContext::new(context.clone())
             .prepare_compilation(&directory.path().join("ordinary"), producer)
+            .unwrap()
+            .materialize(&mut ordinary_resources)
             .unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let mut request = ExactCompileContext::new(context.clone())
             .with_generated_planned_imports(Some(&certificate), [source.as_str()])
             .unwrap()
             .prepare_compilation(&directory.path().join("planned"), producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         assert_eq!(ordinary.semantic_sha256, request.semantic_sha256);
         assert_eq!(
@@ -39732,6 +40051,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .artifact_view()
             .selected_native_groups()
             .is_empty());
+        let mut private_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let private_request = ExactCompileContext::new(context.clone())
             .with_generated_planned_imports(Some(&certificate), [source.as_str()])
             .unwrap()
@@ -39742,6 +40062,8 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 None,
                 Some(available_private),
             )
+            .unwrap()
+            .materialize(&mut private_request_resources)
             .unwrap();
         assert_eq!(
             private_request
@@ -40604,15 +40926,24 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         std::fs::create_dir_all(&collision).unwrap();
         let collision_graph = collision.join(format!("execution-{}.cbor", hex(&graph.digest())));
         std::fs::write(&collision_graph, b"prior immutable capture").unwrap();
-        let collision_request = context.prepare_compilation(&collision, producer).unwrap();
+        let mut collision_request_resources =
+            tidepool_extract_cmd::CompilerInputResources::default();
+        let collision_request = context
+            .prepare_compilation(&collision, producer)
+            .unwrap()
+            .materialize(&mut collision_request_resources)
+            .unwrap();
         collision_request.validate_artifacts().unwrap();
         assert_eq!(
             std::fs::read(&collision_graph).unwrap(),
             b"prior immutable capture",
             "graph capture cannot replace or truncate an existing request artifact"
         );
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = context
             .prepare_compilation(&root.join("ordinary"), producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let bytes = std::fs::read(&request.manifest).unwrap();
         let value: Value = ciborium::de::from_reader(bytes.as_slice()).unwrap();
@@ -40626,13 +40957,18 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let graph_row = &fields[7].as_array().unwrap()[0].as_array().unwrap()[0];
         let graph_path = graph_row.as_array().unwrap()[1].as_text().unwrap();
         assert_eq!(std::fs::read(graph_path).unwrap(), graph.bytes());
-        assert!(context
+        let mut repeated_resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let repeated = context
             .prepare_compilation(&root.join("ordinary"), producer)
-            .is_err());
+            .unwrap()
+            .materialize(&mut repeated_resources)
+            .unwrap();
+        assert_ne!(repeated.manifest, request.manifest);
+        assert_eq!(repeated.semantic_sha256, request.semantic_sha256);
         assert_eq!(
             std::fs::read(graph_path).unwrap(),
             graph.bytes(),
-            "a reused request directory cannot truncate an already captured graph"
+            "a second physical request cannot truncate an already captured graph"
         );
         let mut inflated = fields[..7].to_vec();
         let interfaces = inflated[4].as_array_mut().unwrap();
@@ -40658,7 +40994,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         assert!(graph.bytes().len() + inflated_bytes.len() > EXACT_SCOPE_BYTES_LIMIT);
         let inflated_value: Value = ciborium::de::from_reader(inflated_bytes.as_slice()).unwrap();
         assert_eq!(inflated_value.as_array().unwrap()[7], fields[7]);
-        std::fs::write(root.join("ordinary/budget-scope.cbor"), &inflated_bytes).unwrap();
+        std::fs::write(root.join("budget-scope.cbor"), &inflated_bytes).unwrap();
         println!(
             "independent budgets: metadata={} graph={} combined={}",
             inflated_bytes.len(),

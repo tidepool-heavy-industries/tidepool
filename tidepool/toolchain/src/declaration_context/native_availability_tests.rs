@@ -212,8 +212,11 @@ fn census_transport_charges_projection_and_preflights_encoding() {
     use tidepool_repr::execution_schema::{InventoryDecodeLimits, InventoryOperation};
     let context = native_context(&product("CensusBudget", 35));
     let directory = tempfile::tempdir().unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = context
         .prepare_compilation(directory.path(), PRODUCER)
+        .unwrap()
+        .materialize(&mut request_resources)
         .unwrap();
     let operation = InventoryOperation::new(Default::default());
     assert_eq!(
@@ -1161,8 +1164,11 @@ fn issued_offer_retention_preserves_materialization_parent_precedence() {
             },
         ));
         let scratch = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = retained_context
             .prepare_compilation(scratch.path(), PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let original_native = &native_rows[winner];
         assert!(
@@ -1198,7 +1204,7 @@ fn issued_offer_retention_preserves_materialization_parent_precedence() {
             "the request retains its selected input files after external custody drops"
         );
         request.validate_artifacts().unwrap();
-        assert!(!request.input_transport_files().is_empty());
+        assert!(request_resources.file_count() > 0);
         for (path, bytes) in &files {
             assert_eq!(
                 std::fs::read(path).unwrap(),
@@ -1321,9 +1327,12 @@ fn selected_output_carries_baseline_type_dependency_without_granting_body() {
     let roots = baseline.artifact_view().selected_native_groups();
     let original = private.native_offers()[0].original();
     let root = tempfile::tempdir().unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = ExactCompileContext::new(baseline.clone())
         .prepare_compilation_with_private_input(root.path(), PRODUCER, None, Some(private.clone()))
-        .expect("the selected output carries the same closed baseline type evidence");
+        .expect("the selected output carries the same closed baseline type evidence")
+        .materialize(&mut request_resources)
+        .unwrap();
     let final_inputs = request.compiler_inputs();
     final_inputs
         .projection()
@@ -2645,8 +2654,11 @@ fn optional_baseline_census_preserves_competing_exact_private_issuances() {
             .unwrap();
             let private = OriginalCompilerInputs::from_issued_support(&support);
             let root = tempfile::tempdir().unwrap();
+            let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
             let request = ExactCompileContext::new(context.clone())
                 .prepare_compilation_with_private_input(root.path(), PRODUCER, None, Some(private))
+                .unwrap()
+                .materialize(&mut request_resources)
                 .unwrap();
             assert_eq!(wire_mode(&request, "OptionalCensus"), full_mode());
             assert!(request.groups.is_empty());
@@ -3162,8 +3174,11 @@ fn value_interface_append_keeps_materialized_inputs_until_last_context_release()
             .unwrap(),
     );
     let scratch = tempfile::tempdir().unwrap();
+    let mut completed_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let completed = context
         .prepare_compilation(scratch.path(), PRODUCER)
+        .unwrap()
+        .materialize(&mut completed_resources)
         .unwrap();
     let directory = completed.materialization._directory.as_ref().unwrap();
     let directory_owner = Arc::downgrade(directory);
@@ -3246,8 +3261,11 @@ fn custody_only_native_offer_keeps_materialized_inputs_after_issuer_release() {
             .unwrap(),
     );
     let scratch = tempfile::tempdir().unwrap();
+    let mut completed_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let completed = context
         .prepare_compilation(scratch.path(), PRODUCER)
+        .unwrap()
+        .materialize(&mut completed_resources)
         .unwrap();
     let materialization = &completed.materialization;
     let directory = materialization._directory.as_ref().unwrap();
@@ -3454,8 +3472,11 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
     ));
     let before = context.as_ref().clone();
     let root = tempfile::tempdir().unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = ExactCompileContext::new(context.clone())
         .prepare_compilation(root.path(), PRODUCER)
+        .unwrap()
+        .materialize(&mut request_resources)
         .unwrap();
     let inputs = request.compiler_inputs();
     let issued = inputs.native_availability(entry.descriptor.id).unwrap();
@@ -3656,6 +3677,7 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
         .roles()
         .iter()
         .all(|role| role.original().is_none()));
+    let mut next_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let next = ExactCompileContext::new(context.clone())
         .prepare_compilation_with_private_input(
             &root.path().join("next"),
@@ -3663,6 +3685,8 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
             None,
             Some(private),
         )
+        .unwrap()
+        .materialize(&mut next_resources)
         .unwrap();
     let next_inputs = next.compiler_inputs();
     let next_availability = next_inputs
@@ -3757,8 +3781,11 @@ fn interface_only_full_availability_requires_explicit_original_acquisition() {
             template_imports: None,
         },
     ));
+    let mut acquisition_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let acquisition = ExactCompileContext::new(reusable_context)
         .prepare_compilation(&root.path().join("explicit-original"), PRODUCER)
+        .unwrap()
+        .materialize(&mut acquisition_resources)
         .unwrap();
     let acquisition_inputs = acquisition.compiler_inputs();
     let acquired = acquisition
@@ -3926,8 +3953,11 @@ fn private_native_scope_artifacts_keep_their_product_anchor() {
         },
     ));
     let root = tempfile::tempdir().unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = ExactCompileContext::new(context)
         .prepare_compilation(root.path(), PRODUCER)
+        .unwrap()
+        .materialize(&mut request_resources)
         .unwrap();
     // The scope advertises the module as a full private-native carrier...
     assert_eq!(wire_mode(&request, "PrivateScopeProduct"), full_mode());
@@ -4131,8 +4161,11 @@ fn direct_native_advertisement_follows_canonical_binding_and_keeps_historical_pe
             .extend_issued_compiler_support(&joined)
             .unwrap();
         let root = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(Arc::new(context))
             .prepare_compilation(root.path(), PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let inputs = request.compiler_inputs();
         assert_eq!(
@@ -4392,8 +4425,11 @@ fn direct_native_advertisement_uses_descendant_contribution_without_sibling_cust
         .extend_issued_compiler_support(&types)
         .unwrap();
     let root = tempfile::tempdir().unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = ExactCompileContext::new(Arc::new(context))
         .prepare_compilation(root.path(), PRODUCER)
+        .unwrap()
+        .materialize(&mut request_resources)
         .unwrap();
     let inputs = request.compiler_inputs();
     assert_eq!(
@@ -5616,8 +5652,11 @@ fn equal_payload_full_offers_preserve_distinct_carrier_and_group_issuance() {
                 },
             ));
             let root = tempfile::tempdir().unwrap();
+            let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
             let request = ExactCompileContext::new(context)
                 .prepare_compilation(root.path(), PRODUCER)
+                .unwrap()
+                .materialize(&mut request_resources)
                 .unwrap();
             assert_eq!(wire_mode(&request, "EqualPrivateFull"), full_mode());
             assert!(wire_groups(&request)["EqualPrivateFull"].is_empty());
@@ -5994,9 +6033,12 @@ fn candidate_availability_preserves_interface_only_with_historical_dependency() 
             .artifact_ids()
             .contains(&entries[2].descriptor.id));
         let directory = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(Arc::new(context))
             .prepare_compilation_with_private_input(directory.path(), PRODUCER, None, Some(input))
-            .expect("the historical consumer remains usable beside available B");
+            .expect("the historical consumer remains usable beside available B")
+            .materialize(&mut request_resources)
+            .unwrap();
         let inputs = request.compiler_inputs();
         assert_eq!(inputs.projection(), baseline.projection());
         assert!(inputs
@@ -6310,6 +6352,7 @@ fn candidate_availability_keeps_partial_same_owner_input_permissions() {
             input.issued_offers(),
             context.compiler_source_support().native_offers()
         ));
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(context.clone())
             .prepare_compilation_with_private_input(
                 &root.path().join(index.to_string()),
@@ -6317,6 +6360,8 @@ fn candidate_availability_keeps_partial_same_owner_input_permissions() {
                 None,
                 Some(input),
             )
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let rows = wire_groups(&request);
         assert_eq!(rows["BaselineNative"], vec![7]);
@@ -6531,6 +6576,7 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
                 .map(|decisions| decisions.recorded_facts())
         );
         let directory = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(context.clone())
             .prepare_compilation_with_private_input(
                 directory.path(),
@@ -6538,6 +6584,8 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
                 None,
                 Some(received),
             )
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         assert!(request
             .compiler_inputs()
@@ -6605,6 +6653,7 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
             );
         }
         let directory = tempfile::tempdir().unwrap();
+        let mut request_resources_2 = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(Arc::new(history.clone()))
             .prepare_compilation_with_private_input(
                 directory.path(),
@@ -6612,6 +6661,8 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
                 None,
                 Some(received),
             )
+            .unwrap()
+            .materialize(&mut request_resources_2)
             .unwrap();
         assert!(request
             .compiler_inputs()
@@ -6650,8 +6701,11 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
         history = history.rebuild(|facts| facts.compiler_support = retained);
     }
     let root = tempfile::tempdir().unwrap();
+    let mut request_resources_3 = tidepool_extract_cmd::CompilerInputResources::default();
     let request = ExactCompileContext::new(context.clone())
         .prepare_compilation_with_private_input(root.path(), PRODUCER, None, Some(input))
+        .unwrap()
+        .materialize(&mut request_resources_3)
         .unwrap();
     let rows = wire_groups(&request);
     assert_eq!(rows[&module], Vec::<u32>::new());
@@ -6687,7 +6741,7 @@ fn selected_authored_private_offer_carries_issued_type_only_dependency_groups() 
     request
         .validate_artifacts()
         .expect("issued-groups transport row keeps a valid native anchor");
-    assert!(!request.input_transport_files().is_empty());
+    assert!(request_resources.file_count() > 0);
     let availability = request
         .compiler_inputs()
         .native_availability(authored_id)
@@ -6848,12 +6902,15 @@ fn initial_private_native_offer_reaches_wire_without_lexical_or_instance_authori
     let before = context.as_ref().clone();
     let compiler = ExactCompileContext::new(context.clone());
     let root = tempfile::tempdir().unwrap();
+    let mut baseline_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let baseline = compiler
         .prepare_compilation_with_authorization(
             &root.path().join("baseline"),
             PRODUCER,
             Some(text("same-authorization")),
         )
+        .unwrap()
+        .materialize(&mut baseline_resources)
         .unwrap();
     let input = (|| -> Result<OriginalCompilerInputs, CompileError> {
         let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER);
@@ -6882,6 +6939,7 @@ fn initial_private_native_offer_reaches_wire_without_lexical_or_instance_authori
             .map(|stage| stage.compiler_inputs().as_ref().clone())
     })()
     .unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = compiler
         .prepare_compilation_with_private_input(
             &root.path().join("native"),
@@ -6889,6 +6947,8 @@ fn initial_private_native_offer_reaches_wire_without_lexical_or_instance_authori
             Some(text("same-authorization")),
             Some(input),
         )
+        .unwrap()
+        .materialize(&mut request_resources)
         .unwrap();
     assert!(context.same_authenticated_context(&before));
     assert!(request.context().same_authenticated_context(&before));
@@ -7045,6 +7105,7 @@ fn native_availability_preserves_ambiguity_and_explicit_selection_refuses_confli
         .iter()
         .all(|role| role.original().is_none()));
     let root = tempfile::tempdir().unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = ExactCompileContext::new(Arc::new(ambiguous.clone()))
         .prepare_compilation_with_private_input(
             &root.path().join("available"),
@@ -7052,6 +7113,8 @@ fn native_availability_preserves_ambiguity_and_explicit_selection_refuses_confli
             None,
             Some(received),
         )
+        .unwrap()
+        .materialize(&mut request_resources)
         .unwrap();
     for entry in &entries {
         if let Some(row) = request
@@ -7091,6 +7154,7 @@ fn native_availability_preserves_ambiguity_and_explicit_selection_refuses_confli
     ambiguous = ambiguous.rebuild(|facts| facts.compiler_support = support);
     let explicit_a =
         OriginalCompilerInputs::from_issued_support(ambiguous.compiler_source_support());
+    let mut accepted_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let accepted = ExactCompileContext::new(Arc::new(ambiguous.clone()))
         .prepare_compilation_with_private_input(
             &root.path().join("selected-a"),
@@ -7098,6 +7162,8 @@ fn native_availability_preserves_ambiguity_and_explicit_selection_refuses_confli
             None,
             Some(explicit_a),
         )
+        .unwrap()
+        .materialize(&mut accepted_resources)
         .unwrap();
     assert_eq!(accepted.compiler_inputs().projection(), &projection);
     assert!(accepted
@@ -7285,8 +7351,11 @@ fn activation_reuses_exact_empty_sparse_and_full_authored_offers() {
             std::slice::from_ref(&offer)
         ));
         let directory = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(Arc::new(context.clone()))
             .prepare_compilation_with_private_input(directory.path(), PRODUCER, None, Some(inputs))
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let prepared = request.compiler_inputs();
         let carried = prepared.native_availability(entry.descriptor.id).unwrap();
@@ -7533,6 +7602,7 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
                 ArtifactInventoryFailure::CompilerOriginalOfferConflict { existing, incoming, .. }
                     if existing == current_native && incoming == competing_native)));
         let root = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(Arc::new(context.clone()))
             .prepare_compilation_with_private_input(
                 root.path(),
@@ -7540,6 +7610,8 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
                 None,
                 Some(private.clone()),
             )
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         assert_eq!(
             request.compiler_original_products().unwrap(),
@@ -7655,6 +7727,14 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
             Arc::new(ExactCompileContext::new(Arc::new(context.clone()))),
         )
         .unwrap();
+        let offer = offer
+            .apply_to(
+                tidepool_extract_cmd::ExtractCmd::with_bin(
+                    tidepool_extract_cmd::ResolvedExtractBin::assume_resolved("must-not-run"),
+                ),
+                root.path(),
+            )
+            .unwrap();
         let wire: Value = ciborium::de::from_reader(
             std::fs::read(offer.exact_scope_path().unwrap())
                 .unwrap()
@@ -7975,6 +8055,7 @@ fn availability_refuses_wrong_external_group_before_advertising_binders() {
             );
         } else {
             let root = tempfile::tempdir().unwrap();
+            let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
             let request = ExactCompileContext::new(context.clone())
                 .prepare_compilation_with_private_input(
                     &root.path().join(index.to_string()),
@@ -7982,6 +8063,8 @@ fn availability_refuses_wrong_external_group_before_advertising_binders() {
                     None,
                     Some(selected.unwrap()),
                 )
+                .unwrap()
+                .materialize(&mut request_resources)
                 .unwrap();
             assert_eq!(wire_mode(&request, "DependentNative"), full_mode());
             assert_eq!(wire_mode(&request, "RequiredNative"), full_mode());
@@ -8039,6 +8122,14 @@ pub(crate) fn assert_selected_authored_private_inputs(
             Arc::new(ExactCompileContext::new(Arc::new(context.clone()))),
         )
         .expect("actual exact offer preserves the issued canonical context");
+        let offer = offer
+            .apply_to(
+                tidepool_extract_cmd::ExtractCmd::with_bin(
+                    tidepool_extract_cmd::ResolvedExtractBin::assume_resolved("must-not-run"),
+                ),
+                root,
+            )
+            .unwrap();
         let scope: Value = ciborium::de::from_reader(
             std::fs::read(offer.exact_scope_path().unwrap())
                 .unwrap()
@@ -8095,6 +8186,7 @@ pub(crate) fn assert_selected_authored_private_inputs(
     let native = OriginalCompilerInputs::reuse_selected_authored(&native_context)
         .unwrap()
         .expect("actual authored selection supplies private native availability");
+    let mut native_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let native_request = ExactCompileContext::new(Arc::new(native_context.clone()))
         .prepare_compilation_with_private_input(
             &root.join("selected-authored-scope"),
@@ -8102,6 +8194,8 @@ pub(crate) fn assert_selected_authored_private_inputs(
             None,
             Some(native),
         )
+        .unwrap()
+        .materialize(&mut native_request_resources)
         .unwrap();
     assert!(native_request
         .compiler_original_products()
@@ -8208,6 +8302,7 @@ pub(crate) fn assert_selected_authored_private_inputs(
     let private = OriginalCompilerInputs::reuse_selected_authored(&captured)
         .unwrap()
         .expect("complete issued authored group custody keeps private availability");
+    let mut captured_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let captured_request = ExactCompileContext::new(Arc::new(captured.clone()))
         .prepare_compilation_with_private_input(
             &root.join("custodied-authored-scope"),
@@ -8215,6 +8310,8 @@ pub(crate) fn assert_selected_authored_private_inputs(
             None,
             Some(private),
         )
+        .unwrap()
+        .materialize(&mut captured_request_resources)
         .unwrap();
     assert!(captured_request
         .compiler_original_products()
@@ -8415,6 +8512,7 @@ pub(crate) fn assert_selected_authored_private_inputs(
             Some(authored_root)
         );
         let before = partial.clone();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(Arc::new(partial.clone()))
             .prepare_compilation_with_private_input(
                 &root.join(format!("partial-authored-input-{selection_index}")),
@@ -8422,6 +8520,8 @@ pub(crate) fn assert_selected_authored_private_inputs(
                 None,
                 Some(private),
             )
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let inputs = request.compiler_inputs();
         let row = inputs.native_availability(authored_root).unwrap();
@@ -8538,8 +8638,11 @@ fn independent_original_without_issued_groups_keeps_empty_availability() {
         },
     ));
     let root = tempfile::tempdir().unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = ExactCompileContext::new(context)
         .prepare_compilation(root.path(), PRODUCER)
+        .unwrap()
+        .materialize(&mut request_resources)
         .unwrap();
     let inputs = request.compiler_inputs();
     let issued = inputs.native_availability(original).unwrap();
@@ -8703,6 +8806,7 @@ fn request_subset_and_empty_availability_cannot_borrow_custody_during_target_adm
                 template_imports: None,
             },
         ));
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(context)
             .prepare_compilation_with_private_input(
                 &root.path().join(format!("{ordinal:?}")),
@@ -8710,6 +8814,8 @@ fn request_subset_and_empty_availability_cannot_borrow_custody_during_target_adm
                 None,
                 Some(private),
             )
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let inputs = request.compiler_inputs();
         let mut validation = PackageInterfaceValidation::default();
@@ -9180,6 +9286,7 @@ fn recovered_native_offer_preserves_full_partial_and_empty_issuance_modes() {
                 | (NativeOfferSnapshotBody::Empty(_), 2) => true,
                 _ => false,
             });
+            let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
             let request = ExactCompileContext::new(Arc::new(restored))
                 .prepare_compilation(
                     &root
@@ -9187,6 +9294,8 @@ fn recovered_native_offer_preserves_full_partial_and_empty_issuance_modes() {
                         .join(format!("restored-{index}-{interface_only}")),
                     PRODUCER,
                 )
+                .unwrap()
+                .materialize(&mut request_resources)
                 .unwrap();
             let physical_rows = request.compiler_inputs().private_native_availability();
             assert_eq!(
@@ -10021,8 +10130,11 @@ fn complete_snapshot_recovery_keeps_proof_only_native_offer_scopes() {
             assert!(Arc::ptr_eq(proof.proof(), acquired.proof()));
         }
         let scratch = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(Arc::new(restored))
             .prepare_compilation(scratch.path(), &fixture.producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let row = request.compiler_inputs().native_availability(id).unwrap();
         assert_eq!(
@@ -10196,8 +10308,11 @@ fn public_bound_recovery_preserves_selected_full_offer_after_execution_withdrawa
         );
         assert!(restored.artifact_view().selected_native_groups().is_empty());
         assert!(restored.lexical_graph().is_empty());
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(Arc::new(restored))
             .prepare_compilation(&root.path().join(format!("request-{index}")), PRODUCER)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let availability =
             &request.compiler_inputs().native_selection.availability.0[&entry.descriptor.id];
@@ -10715,11 +10830,15 @@ fn historical_canonical_offer_histories_preserve_selected_request_and_recovery()
                             published.projection(),
                             publication_context.compiler_input_projection()
                         );
+                        let mut request_resources =
+                            tidepool_extract_cmd::CompilerInputResources::default();
                         let request = ExactCompileContext::new(Arc::new(restored))
                             .prepare_compilation(
                                 &root.path().join(format!("request-{histories}")),
                                 PRODUCER,
                             )
+                            .unwrap()
+                            .materialize(&mut request_resources)
                             .unwrap();
                         assert!(request
                             .compiler_inputs()
@@ -10940,9 +11059,12 @@ fn private_input_consumers_preserve_role_issuer_over_historical_canonical_custod
     ));
 
     let root = tempfile::tempdir().unwrap();
+    let mut issue_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let issue = |context, name: &str| {
         ExactCompileContext::new(context)
             .prepare_compilation(&root.path().join(name), PRODUCER)
+            .unwrap()
+            .materialize(&mut issue_resources)
             .unwrap()
     };
     let request = issue(context(vec![offer], &mut offer_validation), "custodied");
@@ -11539,8 +11661,11 @@ fn candidate_native_availability_preserves_unselected_historical_offers() {
             .artifact_ids()
             .contains(&fresh_entry.descriptor.id));
         let directory = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(Arc::new(context.clone()))
             .prepare_compilation_with_private_input(directory.path(), PRODUCER, None, Some(inputs))
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         assert!(request
             .compiler_inputs()
@@ -11573,8 +11698,11 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
         .unwrap();
     let published = publication.context();
     let initial_request_root = tempfile::tempdir().unwrap();
+    let mut initial_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let initial_request = published
         .prepare_compilation(initial_request_root.path(), &fixture.producer)
+        .unwrap()
+        .materialize(&mut initial_request_resources)
         .unwrap();
     // Request closing issues the exact executable choices. The retained
     // publication independently carries its source policy and native bytes.
@@ -11847,6 +11975,7 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
                         if choices == &expected_choices
                 ));
                 let directory = tempfile::tempdir().unwrap();
+                let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
                 let request = ExactCompileContext::new(Arc::new(context.clone()))
                     .prepare_compilation_with_private_input(
                         directory.path(),
@@ -11854,6 +11983,8 @@ fn candidate_reuse_keeps_full_availability_separate_from_withdrawn_demand() {
                         None,
                         Some(reused),
                     )
+                    .unwrap()
+                    .materialize(&mut request_resources)
                     .unwrap();
                 let inputs = request.compiler_inputs();
                 assert_eq!(
@@ -12189,11 +12320,14 @@ fn authored_fallback_does_not_requalify_unrelated_selected_published_owner() {
 
     // A remains a valid exact historical Source selection in its own request.
     // The refusal below is scoped to the current request selecting B.
+    let mut historical_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let historical_request = ExactCompileContext::new(historical_source.clone())
         .prepare_compilation(
             &directory.path().join("historical-request"),
             endpoint.identity().producer_bytes(),
         )
+        .unwrap()
+        .materialize(&mut historical_request_resources)
         .unwrap();
     let historical_canonical = ArtifactEntry::canonical_artifact_id(historical.module_interface());
     assert!(matches!(
@@ -12316,6 +12450,7 @@ fn authored_fallback_does_not_requalify_unrelated_selected_published_owner() {
             .native_offers()
             .iter()
             .any(|offer| offer.original() == old.descriptor.id));
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(Arc::new(mixed.clone()))
             .prepare_compilation(
                 &directory
@@ -12323,6 +12458,8 @@ fn authored_fallback_does_not_requalify_unrelated_selected_published_owner() {
                     .join(format!("current-request-{published}")),
                 endpoint.identity().producer_bytes(),
             )
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let support = request.compiler_inputs().compiler_source_support();
         let current_canonical = ArtifactEntry::canonical_artifact_id(current.module_interface());
@@ -13120,8 +13257,11 @@ fn source_support_preserves_distinct_root_dependency_subsets() {
                 .extend_issued_compiler_support(current)
                 .unwrap();
             let directory = tempfile::tempdir().unwrap();
+            let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
             let request = ExactCompileContext::new(Arc::new(context))
                 .prepare_compilation(directory.path(), PRODUCER)
+                .unwrap()
+                .materialize(&mut request_resources)
                 .unwrap();
             let available = request.compiler_inputs().private_native_availability();
             let helper = available.issued_row(helper_id).unwrap();
@@ -13218,8 +13358,11 @@ fn source_support_demotes_only_standalone_dependency_availability() {
         .extend_issued_compiler_support(&narrowed)
         .unwrap();
     let directory = tempfile::tempdir().unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = ExactCompileContext::new(Arc::new(receiving))
         .prepare_compilation(directory.path(), &fixture.producer_bytes)
+        .unwrap()
+        .materialize(&mut request_resources)
         .unwrap();
     let consumed = request.compiler_inputs().private_native_availability();
     let retained = consumed
@@ -13304,8 +13447,11 @@ fn source_support_demotes_only_standalone_dependency_availability() {
         .extend_issued_compiler_support(&narrowed)
         .unwrap();
     let scratch = tempfile::tempdir().unwrap();
+    let mut request_resources_2 = tidepool_extract_cmd::CompilerInputResources::default();
     let request = ExactCompileContext::new(Arc::new(receiving))
         .prepare_compilation(scratch.path(), &fixture.producer_bytes)
+        .unwrap()
+        .materialize(&mut request_resources_2)
         .unwrap();
     assert!(!request
         .compiler_inputs()
@@ -13600,8 +13746,11 @@ fn source_support_retains_every_original_in_a_shared_native_contribution() {
         .iter()
         .all(|offer| !offer.is_full()));
     let directory = tempfile::tempdir().unwrap();
+    let mut warm_request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let warm_request = ExactCompileContext::new(Arc::new(warm))
         .prepare_compilation(directory.path(), PRODUCER)
+        .unwrap()
+        .materialize(&mut warm_request_resources)
         .unwrap();
     assert!(warm_request
         .compiler_inputs()
@@ -13619,8 +13768,11 @@ fn source_support_retains_every_original_in_a_shared_native_contribution() {
         template_imports: None,
     });
     let directory = tempfile::tempdir().unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = ExactCompileContext::new(Arc::new(context))
         .prepare_compilation(directory.path(), PRODUCER)
+        .unwrap()
+        .materialize(&mut request_resources)
         .unwrap();
     let permissions = request.compiler_inputs().private_native_availability();
     for (id, ordinal, product) in [(*left_id, 7, &products[0]), (*right_id, 11, &products[1])] {
@@ -13981,8 +14133,11 @@ fn retained_template_capture_preserves_normalized_input_modes_with_broader_proof
         }
         previous = Some((evidence.clone(), exported.clone()));
         let root = tempfile::tempdir().unwrap();
+        let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
         let request = ExactCompileContext::new(Arc::new(exported.clone()))
             .prepare_compilation(root.path(), &fixture.producer)
+            .unwrap()
+            .materialize(&mut request_resources)
             .unwrap();
         let row = request
             .compiler_inputs()
@@ -14218,8 +14373,11 @@ fn completed_request_carries_exact_entries_without_reconstruction() {
             .unwrap(),
     );
     let scratch = tempfile::tempdir().unwrap();
+    let mut request_resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = context
         .prepare_compilation(scratch.path(), PRODUCER)
+        .unwrap()
+        .materialize(&mut request_resources)
         .unwrap();
     let directory = request.materialization._directory.as_ref().unwrap();
     let directory_owner = Arc::downgrade(directory);
