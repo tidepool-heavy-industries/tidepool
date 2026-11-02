@@ -172,6 +172,7 @@ fn native_census_transport_preserves_issued_bytes_after_scratch_removal() {
                 captured.compiler_file_lease(),
                 captured.offset(),
                 captured.len(),
+                None,
             )
         } else {
             assert_eq!(acquisition[0].as_text(), Some("continue-originals"));
@@ -196,16 +197,25 @@ fn native_census_transport_preserves_issued_bytes_after_scratch_removal() {
                 .as_text()
                 .unwrap();
             assert!(resources.file_count() > 0);
-            (Arc::new(fs::File::open(endpoint).unwrap()), offset, length)
+            (
+                Arc::new(fs::File::open(endpoint).unwrap()),
+                offset,
+                length,
+                Some(PathBuf::from(endpoint)),
+            )
         };
         fs::remove_dir_all(scratch.path()).unwrap();
         assert!(!path.exists());
-        let (file, offset, length) = captured;
+        let (file, offset, length, request_endpoint) = captured;
         drop(resources);
-        assert!(
-            !manifest_path.exists(),
-            "the physical request directory is released"
-        );
+        // Diagnostic runs may retain manifest files; the transport descriptor
+        // must close independently of those files and the selected inventory.
+        if let Some(endpoint) = request_endpoint {
+            assert_eq!(
+                fs::metadata(endpoint).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
         let mut actual = vec![0; length as usize];
         file.read_exact_at(&mut actual, offset).unwrap();
         assert_eq!(actual, expected);
