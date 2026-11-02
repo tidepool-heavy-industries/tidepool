@@ -3193,8 +3193,15 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
     ));
     drop(imported);
     drop(receiver);
+    // Completed checked outputs still own their resolved input loans.
+    drop(checked);
+    drop(receiver_code);
+    drop(receiver_reservation);
+    drop(producer_reservation);
+    drop(fixture);
     source.set_run_context(source.public_context()).unwrap();
     source.retire_scope(execution.private_scope());
+    drop(execution);
     assert_eq!(source.outstanding_custody(), 0);
     assert_eq!(source.parked_count(), 0);
     assert_eq!(destination.outstanding_custody(), 0);
@@ -3827,8 +3834,13 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
     drop(receiver);
     drop(payload);
     drop(values);
+    // Release the completed prefixes before observing final custody cleanup.
+    drop(checked);
+    drop(outputs);
+    drop(fixture);
     source.set_run_context(source.public_context()).unwrap();
     source.retire_scope(execution.private_scope());
+    drop(execution);
     assert_eq!(source.outstanding_custody(), 0);
     assert_eq!(destination.outstanding_custody(), 0);
     assert!(source.parked_holes().is_empty());
