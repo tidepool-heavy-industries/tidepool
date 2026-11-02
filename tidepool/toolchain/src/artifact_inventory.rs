@@ -10624,6 +10624,8 @@ mod view_read_properties;
 mod tests {
     use super::*;
 
+    mod custody_projection_tests;
+
     #[test]
     fn materialization_projection_preserves_receiving_payload_custody() {
         let inventory = ArtifactInventory::default();
