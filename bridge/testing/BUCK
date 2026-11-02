@@ -360,6 +360,7 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/independent_peer_setup.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f696e646570656e64656e745f706565725f73657475702e6873",
         "exomonad/host/src/actor_host/fixtures/independent_worker_setup.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f696e646570656e64656e745f776f726b65725f73657475702e6873",
         "exomonad/host/src/actor_host/fixtures/inspect_selected_result.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f696e73706563745f73656c65637465645f726573756c742e6873",
+        "exomonad/host/src/actor_host/fixtures/introspection-discovery.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f696e74726f7370656374696f6e2d646973636f766572792e6873",
         "exomonad/host/src/actor_host/fixtures/invalid_configured_bootstrap_spec.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f696e76616c69645f636f6e666967757265645f626f6f7473747261705f737065632e6873",
         "exomonad/host/src/actor_host/fixtures/jev-recording-reload.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f6a65762d7265636f7264696e672d72656c6f61642e6873",
         "exomonad/host/src/actor_host/fixtures/m3_fresh_default_cleanup.hs": "//exomonad/host:haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f6d335f66726573685f64656661756c745f636c65616e75702e6873",

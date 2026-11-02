@@ -37,7 +37,8 @@ composed function, a batch, or an interacting set of actors. Tuples and local
 types are sufficient for one-off work; a type earns its place by making a useful
 relationship available to computation. Let the notebook be a place to try and
 revise these compositions. Existing helpers and compiled examples provide parts
-to adapt. Load `exomonad-workbench` for Kleisli composition and optics,
+to adapt. Load `exomonad-workbench` for notebook bindings, API discovery,
+Kleisli composition and optics,
 `exomonad-define-actors` for small stateful interpreters, and `exomonad-jev`
 for semantic glue. The shared API guide describes typed agent requests and
 applicative waits.

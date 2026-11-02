@@ -1503,19 +1503,28 @@ async fn published_introspection_example_returns_structured_declaration() {
             Box::pin(async move {
                 let root = campaign.root_installation.policy.clone();
 
-                // The published fence displays the raw result. Generated
-                // introspection records have no specialized `Display` instance,
-                // so that rendering carries no declaration fields; executing it
-                // proves the published example still runs through the real tool.
                 let published = displayed(
                     campaign,
                     root.as_ref(),
                     PublishedExample::Introspection.source(),
                 )
                 .await;
-                assert!(
-                    explicit_display_output(&published)["text"].is_string(),
-                    "{published}"
+                let output = explicit_display_output(&published);
+                let text = output["text"].as_str().unwrap();
+                for piece in ["requestWithReplyTool", "forall", "Eff", "Request"] {
+                    assert!(text.contains(piece), "{published}");
+                }
+
+                let named = displayed(
+                    campaign,
+                    root.as_ref(),
+                    include_str!("fixtures/introspection-discovery.hs"),
+                )
+                .await;
+                assert_eq!(
+                    explicit_display_texts(&named),
+                    vec!["True", "True", "True", "True"],
+                    "{named}"
                 );
 
                 // Project the structured fields explicitly rather than relying

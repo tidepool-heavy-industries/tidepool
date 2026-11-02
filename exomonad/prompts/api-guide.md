@@ -285,11 +285,14 @@ When the admitted notebook lists `Introspection`, use qualified
 `Tidepool.Introspection.info` and `Tidepool.Introspection.typeOf` to inspect a
 name's structured declaration or canonical type. A `NameQuery` carries a scope
 (`CurrentScope` or `PublicModule "Project.Work"`), a namespace (`AnyName`,
-`ValueName`, `TypeName`, or `ConstructorName`), and the name. Use
+`ValueName`, `TypeName`, or `ConstructorName`), and the name.
 `currentScopeView` observes the current view's provenance, `scopeBindings`
 enumerates one admitted scope's published value bindings, `rowFit` observes an
 identifier's fit against the executing actor's row, and `typeOfExpression` or
-`typeSearch` runs compiled probes. `scopeBindings` reports the binding count of
+`typeSearch` runs compiled probes. Prefer `info` or `typeOf` for a named
+function's polymorphic signature; an expression probe may require concrete
+effect and result types. Bind an effectful query with `<-`, then display its
+result. `scopeBindings` reports the binding count of
 that admitted scope in `refsObserved` and may truncate `refs` at
 `refsLimit`; `typeSearch` stops at its limit, so a count equal to the limit is
 a lower bound. Enumerating a public module's exports is deliberately absent
@@ -301,8 +304,8 @@ module with `info`.
 ```haskell source=introspection
 import qualified Tidepool.Introspection as Introspection
 detail <- Introspection.info
-  (Introspection.NameQuery Introspection.CurrentScope Introspection.ValueName "readFile")
-display detail
+  (Introspection.inModule "Tidepool.Actors.Exomonad" "requestWithReplyTool")
+display (show detail)
 ```
 
 The fence above is the compiled `info` example. The five query verbs
