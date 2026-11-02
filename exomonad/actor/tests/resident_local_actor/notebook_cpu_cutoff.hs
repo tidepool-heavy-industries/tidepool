@@ -1,9 +1,4 @@
-{-# NOINLINE cpuSpin #-}
-cpuSpin :: Int -> Int
-cpuSpin n
-  | n < 0 = n
-  | otherwise = cpuSpin (if n == maxBound then 0 else n + 1)
-
+{-# LANGUAGE BangPatterns #-}
 cpuUnpublished :: Int
 cpuUnpublished = 7
 
@@ -16,5 +11,9 @@ x <- do
   case result of
     Left failure -> error (tshow failure)
     Right _ -> pure (11 :: Int)
-cpuRunaway <- pure (cpuSpin cpuPrefix)
+cpuRunaway <- pure (
+  let go !remaining !total
+        | remaining <= 0 = total
+        | otherwise = go (remaining - 1) (total + remaining)
+  in go (maxBound - cpuPrefix) (0 :: Int))
 cpuRunaway `seq` pure ()
