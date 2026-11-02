@@ -2708,22 +2708,25 @@ fn select_records_inner_with_transport<R: Into<CandidateRecord>>(
             graph_bytes, limit = crate::execution_source::GRAPH_BYTES_LIMIT, "candidate offer omitted because its execution provenance exceeds the retained graph bound");
         return None;
     }
+    let graph_paths = by_owner
+        .values()
+        .filter(|bundle| bundle.execution_admitted)
+        .filter_map(|bundle| bundle.original_execution.as_ref())
+        .map(|proof| (proof.graph.digest(), &proof.graph))
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
+        .map(|(digest, graph)| Some((digest, graph.capture_descriptor(&scratch).ok()?)))
+        .collect::<Option<BTreeMap<_, _>>>()?;
     let value = manifest.into_manifest(
-        by_owner
-            .values()
-            .filter(|bundle| bundle.execution_admitted)
-            .filter_map(|bundle| bundle.original_execution.as_ref())
-            .map(|proof| (proof.graph.digest(), &proof.graph))
-            .collect::<BTreeMap<_, _>>()
-            .into_iter()
-            .map(|(digest, graph)| {
-                let path = graph.capture_descriptor(&scratch).ok()?;
-                Some(Value::Array(vec![
-                    Value::Text(hex(&digest)),
+        graph_paths
+            .iter()
+            .map(|(digest, path)| {
+                Value::Array(vec![
+                    Value::Text(hex(digest)),
                     Value::Text(path.to_string_lossy().into_owned()),
-                ]))
+                ])
             })
-            .collect::<Option<Vec<_>>>()?,
+            .collect(),
         by_owner
             .values()
             .filter_map(|bundle| {
@@ -2756,7 +2759,7 @@ fn select_records_inner_with_transport<R: Into<CandidateRecord>>(
         )),
         CandidateInputTransport::OwnedArena => {
             tracing::debug!(target: "tidepool_toolchain::module_candidates", phase = "candidate_owned_acquisition", owners = by_owner.len());
-            candidate_owned_acquisition(value, &by_owner, endpoint_identity).or_else(|| {
+            candidate_owned_acquisition(value, &graph_paths, &by_owner, endpoint_identity).or_else(|| {
                 tracing::warn!(target: "tidepool_toolchain::module_candidates", "candidate owned acquisition refused");
                 None
             })
@@ -2790,16 +2793,14 @@ fn encode_candidate_manifest(value: &Value) -> Option<Vec<u8>> {
 /// Close only compatible protected roots. Native dependencies retain full
 /// original owners; canonical requirements may need private support interfaces.
 fn candidate_owned_acquisition(
-    envelope: &Value,
+    rows: &[&inventory::CandidateManifestMetadata],
+    graphs: &BTreeMap<[u8; 32], PathBuf>,
     bundles: &BTreeMap<(String, String), CandidateBundle>,
     producer: &[u8],
 ) -> Option<(Value, Vec<crate::owned_input_arena::OwnedInputSlice>)> {
     use crate::declaration_context::original_inputs::{
         encode_image, OriginalInputArenaTable, OriginalInputKind as Kind, OriginalInputPart,
     };
-    let fields = envelope.as_array()?;
-    let rows = fields[4].as_array()?;
-    let graphs = fields[5].as_array()?[0].as_array()?;
     let mut builder = crate::owned_input_arena::OwnedInputArenaBuilder::new(
         tidepool_repr::execution_schema::InventoryDecodeLimits::default().max_bytes as u64,
     )
@@ -2810,51 +2811,36 @@ fn candidate_owned_acquisition(
     let mut acquired = BTreeMap::new();
     let mut aliases = BTreeMap::new();
     for row in rows {
-        let row = row.as_array()?;
-        let key = (row[0].as_text()?.to_owned(), row[1].as_text()?.to_owned());
+        let key = (row.unit.clone(), row.module.clone());
         let bundle = &bundles[&key];
         let canonical = &bundle.original_module_interface;
-        let evidence = row[15].as_array()?;
-        let census = row[16].as_array()?;
         let mut parts = vec![
             (
                 Kind::Census,
-                PathBuf::from(census[1].as_text()?),
+                row.census.clone(),
                 bundle.native_census_bytes(),
             ),
             (
                 Kind::Interface,
-                PathBuf::from(row[4].as_text()?),
+                row.interface.clone(),
                 canonical.interface_bytes(),
             ),
             (
                 Kind::Packages,
-                PathBuf::from(row[11].as_text()?),
+                row.packages.clone(),
                 canonical.package_imports_bytes(),
             ),
-            (
-                Kind::Native,
-                PathBuf::from(row[13].as_text()?),
-                bundle.product.bytes(),
-            ),
+            (Kind::Native, row.product.clone(), bundle.product.bytes()),
             (
                 Kind::Certificate,
-                PathBuf::from(evidence[1].as_text()?),
+                row.certificate.clone(),
                 canonical.certificate_bytes(),
             ),
-            (
-                Kind::Core,
-                PathBuf::from(evidence[3].as_text()?),
-                canonical.core_bytes()?,
-            ),
+            (Kind::Core, row.core.clone(), canonical.core_bytes()?),
         ];
         if bundle.execution_admitted {
             if let Some(execution) = &bundle.original_execution {
-                let digest = hex(&execution.graph.digest());
-                let graph_path = graphs.iter().find_map(|row| {
-                    let row = row.as_array()?;
-                    (row[0].as_text()? == digest).then(|| PathBuf::from(row[1].as_text().unwrap()))
-                })?;
+                let graph_path = graphs.get(&execution.graph.digest())?.clone();
                 parts.push((Kind::Graph, graph_path, execution.graph.bytes()));
             }
         }

@@ -210,7 +210,7 @@ impl<T> PreparedInventory<T> {
                         unreachable!("prepared groups are an array")
                     };
                     check_budget(InventoryResource::GroupCount, entries.len(), LIST_LIMIT)?;
-                    rows.push(metadata.with_groups(groups))
+                    rows.push((metadata, groups))
                 }
                 (Some(_), ManifestDisposition::Omit)
                 | (None, ManifestDisposition::AvailabilityOnly) => {}
@@ -321,7 +321,7 @@ impl CandidateManifestMetadata {
 
 pub(super) struct FinishedCandidateManifest {
     tables: WireTables,
-    rows: Vec<Value>,
+    rows: Vec<(CandidateManifestMetadata, Value)>,
 }
 
 impl FinishedCandidateManifest {
@@ -332,36 +332,53 @@ impl FinishedCandidateManifest {
         producer: &str,
     ) -> CandidateManifest {
         CandidateManifest {
-            value: Value::Array(vec![
-                Value::Text("TPMCAN".into()),
-                Value::Text("12".into()),
-                self.tables.symbols,
-                self.tables.globals,
-                Value::Array(self.rows),
-                Value::Array(vec![Value::Array(graphs), Value::Array(owners)]),
-                Value::Text(producer.into()),
-                Value::Array(vec![Value::Text("fresh-files".into())]),
-            ]),
+            inventory: self,
+            graphs,
+            owners,
+            producer: producer.into(),
         }
     }
 }
 
 pub(super) struct CandidateManifest {
-    value: Value,
+    inventory: FinishedCandidateManifest,
+    graphs: Vec<Value>,
+    owners: Vec<Value>,
+    producer: String,
 }
 
 impl CandidateManifest {
-    /// Acquisition may inspect the completed manifest and supplies only its
-    /// transport descriptor. Tables and candidate rows cannot be replaced.
+    /// Acquisition consumes the selected semantic metadata, never a decoding of
+    /// our own wire representation. Only this owner assembles the wire envelope.
     pub(super) fn encode_with_acquisition<U>(
         self,
-        acquire: impl FnOnce(&Value) -> Result<(Value, U), InventoryEncodingError>,
+        acquire: impl FnOnce(
+            &[&CandidateManifestMetadata],
+        ) -> Result<(Value, U), InventoryEncodingError>,
     ) -> Result<(Vec<u8>, U), InventoryEncodingError> {
-        let (acquisition, transport) = acquire(&self.value)?;
-        let Value::Array(mut fields) = self.value else {
-            unreachable!("manifest owner constructs an array")
-        };
-        fields[7] = acquisition;
+        let selected = self
+            .inventory
+            .rows
+            .iter()
+            .map(|(metadata, _)| metadata)
+            .collect::<Vec<_>>();
+        let (acquisition, transport) = acquire(&selected)?;
+        let fields = vec![
+            Value::Text("TPMCAN".into()),
+            Value::Text("12".into()),
+            self.inventory.tables.symbols,
+            self.inventory.tables.globals,
+            Value::Array(
+                self.inventory
+                    .rows
+                    .into_iter()
+                    .map(|(metadata, groups)| metadata.with_groups(groups))
+                    .collect(),
+            ),
+            Value::Array(vec![Value::Array(self.graphs), Value::Array(self.owners)]),
+            Value::Text(self.producer),
+            acquisition,
+        ];
         let mut encoded = Vec::new();
         ciborium::ser::into_writer(&Value::Array(fields), &mut encoded)
             .map_err(|_| InventoryEncodingError::Encoding)?;
