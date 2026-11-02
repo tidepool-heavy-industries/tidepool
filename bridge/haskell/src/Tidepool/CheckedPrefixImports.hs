@@ -167,7 +167,7 @@ transformCompletedValueAliases (CompletedValueAliases owners aliases) env (Nativ
 data RefinementOwner = RefinementOwner
   { refinementOwner :: Module
   , refinementFingerprint :: Fingerprint
-  , refinementNames :: [ExportIdentity]
+  , refinementOccurrences :: [OccName]
   , refinementReadback :: Maybe (ModIface, StableName ModIface)
   }
 
@@ -192,7 +192,8 @@ refineProgramDeclarationImports originals env = mapPrefixImports $ \parsed -> do
   owners <- mapM (\(owner,fingerprint,groups) -> originalRefinement env owner fingerprint
     (concatMap (\group -> exportHead group : exportChildren group) groups)) originals
   bindings <- bindCapturedImports owners parsed
-  let headWinners = Map.fromList [(lexicalKey (exportHead group),owner)
+  let shadowOccurrences = Set.fromList (concatMap refinementOccurrences owners)
+      headWinners = Map.fromList [(lexicalKey (exportHead group),owner)
         | (owner,_,groups) <- originals, group <- groups]
       originalWinners = [(lexicalKey name,owner)
         | (owner,_,groups) <- originals, group <- groups
@@ -201,9 +202,8 @@ refineProgramDeclarationImports originals env = mapPrefixImports $ \parsed -> do
       winners = Map.fromList originalWinners
       bound occurrence = [owner | (root,owner) <- bindings
         , root == importOccurrenceRoot (importOccurrenceId occurrence)]
-      shadowKeys = Set.fromList (map lexicalKey (concatMap refinementNames owners))
   verified <- refineUnqualifiedImports (\occurrence _ -> not (null (bound occurrence)))
-    (pure . (`Set.notMember` shadowKeys) . lexicalKey . exportIdentity) env parsed
+    (unshadowedImportedName env shadowOccurrences) env parsed
   let select occurrence located = case [owner | owner <- bound occurrence
           , ideclQualified (unLoc located) == NotQualified] of
         [] -> pure KeepImport
@@ -227,7 +227,8 @@ originalRefinement env owner fingerprint names = do
   unless (sort (nub names) == sort (nub (map exportIdentity
       (concatMap availNames (mi_exports (hm_iface original)))))) $
     fail "planned import refinement lacks its complete original export inventory"
-  pure (RefinementOwner owner fingerprint names Nothing)
+  pure (RefinementOwner owner fingerprint
+    (map nameOccName (concatMap availNames (mi_exports (hm_iface original)))) Nothing)
 
 currentOwner :: HscEnv -> Module -> Fingerprint -> IO HomeModInfo
 currentOwner env owner fingerprint = case lookupHpt (hsc_HPT env) (moduleName owner) of
