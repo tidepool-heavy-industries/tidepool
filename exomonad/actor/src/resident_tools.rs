@@ -103,6 +103,17 @@ impl std::fmt::Display for WorkbenchCancellationCause {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CpuBudgetAdmissionError {
+    #[error(transparent)]
+    InvalidLimit(#[from] tidepool_codegen::execution_cpu::CpuBudgetConfigError),
+    #[error("invocation CPU policy changed from {selected:?} to {requested:?}")]
+    PolicyMismatch {
+        selected: std::time::Duration,
+        requested: std::time::Duration,
+    },
+}
+
 pub struct WorkbenchExecutionControl {
     pub(crate) invocation: Option<WorkbenchCallKey>,
     pub(crate) provider_finalization: Arc<ProviderFinalization>,
@@ -112,10 +123,7 @@ pub struct WorkbenchExecutionControl {
     generation_supersession:
         std::sync::OnceLock<Arc<crate::local_actor::run_control::CommittedGenerationSupersession>>,
     native_cancel: Arc<std::sync::atomic::AtomicBool>,
-    cpu_budget: std::sync::OnceLock<(
-        std::time::Duration,
-        Arc<tidepool_codegen::execution_cpu::ExecutionCpuBudget>,
-    )>,
+    cpu_budget: std::sync::OnceLock<Arc<tidepool_codegen::execution_cpu::ExecutionCpuBudget>>,
     cancellation_cause: std::sync::OnceLock<WorkbenchCancellationCause>,
     pending_cancellation_cause: std::sync::OnceLock<WorkbenchCancellationCause>,
     reservation_attempt: crate::request::WorkbenchReservationAttempt,
@@ -376,15 +384,17 @@ impl WorkbenchExecutionControl {
     pub(crate) fn bind_cpu_budget_limit(
         &self,
         limit: std::time::Duration,
-    ) -> Result<Arc<tidepool_codegen::execution_cpu::ExecutionCpuBudget>, String> {
-        if self.cpu_budget.get().is_none() {
-            let budget = tidepool_codegen::execution_cpu::ExecutionCpuBudget::new(limit)
-                .map_err(|error| error.to_string())?;
-            let _ = self.cpu_budget.set((limit, Arc::new(budget)));
-        }
-        let (selected, budget) = self.cpu_budget.get().expect("CPU budget selected above");
-        if *selected != limit {
-            return Err("invocation CPU policy differs from its admitted source".into());
+    ) -> Result<Arc<tidepool_codegen::execution_cpu::ExecutionCpuBudget>, CpuBudgetAdmissionError>
+    {
+        let requested = tidepool_codegen::execution_cpu::ExecutionCpuBudget::new(limit)?;
+        let requested_ns = requested.snapshot().limit_ns;
+        let budget = self.cpu_budget.get_or_init(|| Arc::new(requested));
+        let selected_ns = budget.snapshot().limit_ns;
+        if selected_ns != requested_ns {
+            return Err(CpuBudgetAdmissionError::PolicyMismatch {
+                selected: std::time::Duration::from_nanos(selected_ns),
+                requested: limit,
+            });
         }
         Ok(budget.clone())
     }
@@ -393,9 +403,7 @@ impl WorkbenchExecutionControl {
     /// publication arbiter decides whether this exhaustion wins cancellation.
     pub(crate) fn observe_cpu_budget(&self) {
         if let Some(tidepool_codegen::execution_cpu::CpuAccountingFailure::Exceeded(snapshot)) =
-            self.cpu_budget
-                .get()
-                .and_then(|(_, budget)| budget.failure())
+            self.cpu_budget.get().and_then(|budget| budget.failure())
         {
             self.request_cancellation_with_cause(WorkbenchCancellationCause::CpuBudgetExceeded(
                 snapshot,
@@ -2039,7 +2047,9 @@ mod tests {
                 &budget,
                 &control.bind_cpu_budget_limit(limit).unwrap()
             ));
-            assert!(control.bind_cpu_budget_limit(limit + limit).is_err());
+            assert!(matches!(control.bind_cpu_budget_limit(limit + limit),
+                Err(CpuBudgetAdmissionError::PolicyMismatch { selected, requested })
+                    if selected == limit && requested == limit + limit));
             if let Some(cause) = prior {
                 assert!(control.request_cancellation_with_cause(cause));
             }

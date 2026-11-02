@@ -286,6 +286,7 @@ impl ResidentActorWorkbenchError {
                 reply_refusal: Some((*request, refusal.clone())),
                 ..WorkbenchFailureFacts::new(Cause::RequestAdmission)
             },
+            Self::CpuBudgetAdmission(error) => WorkbenchFailureFacts::new(Cause::CpuBudgetAdmission(*error)),
             Self::InvocationCancelled(_) => WorkbenchFailureFacts {
                 execution: Some(tidepool_runtime::session::PreparedFailureKind::Cancelled),
                 ..WorkbenchFailureFacts::new(Cause::InvocationCancelled)

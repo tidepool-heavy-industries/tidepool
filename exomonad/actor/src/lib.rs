@@ -182,6 +182,7 @@ pub use resident_actor::{
 };
 pub use resident_interactive::{ResidentInteractivePolicy, HASKELL_TOOL};
 pub use resident_tools::{
+    CpuBudgetAdmissionError,
     HostedCheckpointAttachment, HostedCheckpointCapture, HostedCheckpointCaptureError,
     HostedCheckpointContext, HostedOperationFinalization, HostedOperationSettlement,
     HostedOperationTerminal, ProviderFinalizationKind, ResidentToolDispatchFuture,

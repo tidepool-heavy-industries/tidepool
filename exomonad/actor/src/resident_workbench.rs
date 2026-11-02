@@ -2685,6 +2685,7 @@ pub(crate) enum ActorPublicationFailureCause {
     ContinuationHandoff,
     ActorRetired,
     InvocationCancelled,
+    CpuBudgetAdmission(crate::CpuBudgetAdmissionError),
     CompileView,
     Checkout,
     Compilation,
@@ -8952,6 +8953,8 @@ pub enum ResidentActorWorkbenchError {
     #[error("native cancellation requires the execution's winning cancellation")]
     NoWinningCancellation,
     #[error(transparent)]
+    CpuBudgetAdmission(#[from] crate::CpuBudgetAdmissionError),
+    #[error(transparent)]
     CompileView(#[from] ActorCompileViewError),
     #[error("resident machine checkout failed: {0}")]
     Checkout(CheckoutError<String>),
@@ -9547,7 +9550,7 @@ where
                     .map(|control| {
                         control
                             .bind_cpu_budget_limit(source.cell_cpu_limit())
-                            .map_err(ResidentActorWorkbenchError::ActorProtocol)
+                            .map_err(ResidentActorWorkbenchError::CpuBudgetAdmission)
                     })
                     .transpose()?;
                 let budgeted = |session: &mut ResidentSession<H, O>| match budget.as_ref() {
