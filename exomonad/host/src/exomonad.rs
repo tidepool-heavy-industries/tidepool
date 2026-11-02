@@ -2658,21 +2658,7 @@ async fn host_owned(
         .admit(options.run_root);
     let host_incarnation = crate::actor_host::HostIncarnationLease::claim(&run_directory)?;
     let generation = host_incarnation.incarnation().0;
-    if generation > 1 {
-        let mut status = RunStatus::new(
-            &options.run_id,
-            &options.workspace,
-            &options.session,
-            options.agent.clone(),
-            RunPhase::Recovering {
-                stage: RecoveryStage::ReopeningSource,
-                restored_source: None,
-            },
-        )
-        .at_generation(generation);
-        status.lost_state = recovery_lost_state(generation);
-        write_status(&options.status_path, &status)?;
-    }
+    write_host_startup_status(&options, &host_incarnation)?;
     let log_path = exomonad_log_path(&options.workspace, &options.run_id);
 
     tracing::info!(
@@ -3206,31 +3192,75 @@ fn settle_host_result(
     }
 }
 
-fn write_host_terminal_status(
+fn read_retained_run_status(path: &Path) -> Result<Option<RunStatus>, Box<dyn std::error::Error>> {
+    match std::fs::read(path) {
+        Ok(bytes) => decode_run_status(&bytes).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_host_startup_status(
     options: &AdmittedHost,
-    host_generation: u64,
-    phase: RunPhase,
+    lease: &crate::actor_host::HostIncarnationLease,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if !lease.owns_run(&options.run_root)? {
+        return Err(runtime_error(
+            "startup status belongs to another host lease",
+        ));
+    }
+    let generation = lease.incarnation().0;
+    if let Some(previous) = read_retained_run_status(&options.status_path)? {
+        if previous.run_id != options.run_id || previous.host_generation >= generation {
+            return Err(runtime_error(
+                "startup status belongs to another run or an already observed host generation",
+            ));
+        }
+    }
     let mut status = RunStatus::new(
         &options.run_id,
         &options.workspace,
         &options.session,
         options.agent.clone(),
-        phase,
-    );
-    status.host_generation = host_generation;
-    if let Ok(previous) = std::fs::read(&options.status_path)
-        .map_err(Box::<dyn std::error::Error>::from)
-        .and_then(|bytes| decode_run_status(&bytes))
-    {
-        if previous.host_generation == host_generation {
-            status.unavailable_actors = previous.unavailable_actors;
-            status.recovered_actors = previous.recovered_actors;
-            status.actors = previous.actors;
-            status.lost_state = previous.lost_state;
-            status.resource_service = previous.resource_service;
-        }
+        if generation == 1 {
+            RunPhase::Starting
+        } else {
+            RunPhase::Recovering {
+                stage: RecoveryStage::ReopeningSource,
+                restored_source: None,
+            }
+        },
+    )
+    .at_generation(generation);
+    status.lost_state = recovery_lost_state(generation);
+    write_status(&options.status_path, &status)
+}
+
+fn write_host_terminal_status(
+    options: &AdmittedHost,
+    host_generation: u64,
+    phase: RunPhase,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let previous = read_retained_run_status(&options.status_path)?;
+    if previous.as_ref().is_some_and(|status| {
+        status.run_id != options.run_id || status.host_generation > host_generation
+    }) {
+        return Err(runtime_error(
+            "terminal status belongs to another run or a newer host generation",
+        ));
     }
+    let mut status = match previous {
+        Some(status) if status.host_generation == host_generation => status,
+        _ => RunStatus::new(
+            &options.run_id,
+            &options.workspace,
+            &options.session,
+            options.agent.clone(),
+            phase.clone(),
+        )
+        .at_generation(host_generation),
+    };
+    status.phase = phase;
     write_status(&options.status_path, &status)
 }
 
@@ -3291,6 +3321,78 @@ async fn preflight(workspace: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+async fn read_matching_startup_status(
+    status_path: &Path,
+    run_id: &str,
+    minimum_generation: u64,
+) -> Result<Option<RunStatus>, HostCommandError> {
+    let status = match tokio::fs::read(status_path).await {
+        Ok(bytes) => {
+            Some(decode_run_status(&bytes).map_err(HostCommandError::StartupObservationFailed)?)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(HostCommandError::StartupObservationFailed(error.into())),
+    };
+    Ok(status
+        .filter(|status| status.run_id == run_id && status.host_generation >= minimum_generation))
+}
+
+async fn observe_startup(
+    status_path: &Path,
+    run_id: &str,
+    minimum_generation: u64,
+    pane: &TmuxPaneId,
+    pane_observation: impl std::future::Future<
+        Output = Result<Option<exomonad_node::TmuxPaneStatus>, exomonad_node::TmuxNodeError>,
+    >,
+) -> Result<Option<RunStatus>, HostCommandError> {
+    let initial = read_matching_startup_status(status_path, run_id, minimum_generation).await?;
+    if let Some(failure) = initial.as_ref().and_then(RunStatus::startup_root_failure) {
+        return Err(failure);
+    }
+    let fallback = match pane_observation.await {
+        Ok(Some(observed)) if !observed.dead => None,
+        Ok(Some(observed)) => Some(HostCommandError::StartupHostExited {
+            pane: pane.clone(),
+            exit_status: observed.exit_status,
+        }),
+        Ok(None) => Some(HostCommandError::StartupObservationLost { pane: pane.clone() }),
+        Err(error) => Some(HostCommandError::StartupObservationFailed(error.into())),
+    };
+    if let Some(fallback) = fallback {
+        // A terminal may have been published while pane observation was pending.
+        // Failed refresh is not evidence against the original observation error.
+        let terminal = read_matching_startup_status(status_path, run_id, minimum_generation)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|status| status.startup_root_failure());
+        return Err(terminal.unwrap_or(fallback));
+    }
+    // Readiness can also change during pane observation, including replacement
+    // of the selected root. Never return cached predecessor readiness.
+    let Some(status) =
+        read_matching_startup_status(status_path, run_id, minimum_generation).await?
+    else {
+        return Ok(None);
+    };
+    if let Some(failure) = status.startup_root_failure() {
+        return Err(failure);
+    }
+    match &status.phase {
+        RunPhase::AwaitingBinding { .. }
+        | RunPhase::Ready { .. }
+        | RunPhase::EmbeddedReady { .. } => Ok(Some(status)),
+        RunPhase::Failed { error } => Err(HostCommandError::other(runtime_error(format!(
+            "Exomonad host failed: {error}"
+        )))),
+        RunPhase::Exited => Err(HostCommandError::other(runtime_error(
+            "Exomonad host exited before becoming interactive",
+        ))),
+        RunPhase::Starting | RunPhase::Recovering { .. } => Ok(None),
+    }
+}
+
 async fn wait_until_interactive(
     tmux: &TmuxSession,
     pane: &TmuxPaneId,
@@ -3301,48 +3403,16 @@ async fn wait_until_interactive(
 ) -> Result<RunStatus, HostCommandError> {
     tokio::time::timeout(timeout, async {
         loop {
-            let status = match tokio::fs::read(status_path).await {
-                Ok(bytes) => Some(
-                    decode_run_status(&bytes)
-                        .map_err(HostCommandError::StartupObservationFailed)?,
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(HostCommandError::StartupObservationFailed(error.into())),
-            }
-            .filter(|status| {
-                status.run_id == run_id && status.host_generation >= minimum_generation
-            });
-            if let Some(failure) = status.as_ref().and_then(RunStatus::startup_root_failure) {
-                return Err(failure);
-            }
-            let observed = tmux
-                .pane_status(pane)
-                .await
-                .map_err(|source| HostCommandError::StartupObservationFailed(source.into()))?
-                .ok_or_else(|| HostCommandError::StartupObservationLost { pane: pane.clone() })?;
-            if observed.dead {
-                return Err(HostCommandError::StartupHostExited {
-                    pane: pane.clone(),
-                    exit_status: observed.exit_status,
-                });
-            }
-            if let Some(status) = status {
-                match &status.phase {
-                    RunPhase::AwaitingBinding { .. }
-                    | RunPhase::Ready { .. }
-                    | RunPhase::EmbeddedReady { .. } => return Ok(status),
-                    RunPhase::Failed { error } => {
-                        return Err(HostCommandError::other(runtime_error(format!(
-                            "Exomonad host failed: {error}"
-                        ))))
-                    }
-                    RunPhase::Exited => {
-                        return Err(HostCommandError::other(runtime_error(
-                            "Exomonad host exited before becoming interactive",
-                        )))
-                    }
-                    RunPhase::Starting | RunPhase::Recovering { .. } => {}
-                }
+            if let Some(status) = observe_startup(
+                status_path,
+                run_id,
+                minimum_generation,
+                pane,
+                tmux.pane_status(pane),
+            )
+            .await?
+            {
+                return Ok(status);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -5711,6 +5781,118 @@ mod tests {
     }
 
     #[test]
+    fn first_host_generation_admits_root_observation_and_terminal_status_retains_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let anchor = reopen_run_directory(directory.path()).unwrap();
+        let coordinates = RunLaunchCoordinates {
+            version: RUN_LAUNCH_VERSION,
+            run_id: "run-1".into(),
+            workspace: directory.path().into(),
+            session: "test-startup".into(),
+            agent: test_agent_defaults(),
+            run_resources: None,
+        };
+        coordinates.publish(directory.path()).unwrap();
+        let options = RunLaunchCoordinates::read(directory.path(), "run-1")
+            .unwrap()
+            .admit(directory.path().into());
+        let initial = RunStatus::new(
+            "run-1",
+            directory.path(),
+            "test-startup",
+            test_agent_defaults(),
+            RunPhase::Starting,
+        );
+        write_status(&options.status_path, &initial).unwrap();
+        let lease = crate::actor_host::HostIncarnationLease::claim(&anchor).unwrap();
+        assert_eq!(lease.incarnation().0, 1);
+        write_host_startup_status(&options, &lease).unwrap();
+        let started = decode_run_status(&std::fs::read(&options.status_path).unwrap()).unwrap();
+        assert_eq!(started.host_generation, 1);
+        assert_eq!(started.phase, RunPhase::Starting);
+        let root = ActorRef::first(exomonad_actor::ActorId(7));
+        let terminal = exomonad_actor::ActorTerminal {
+            kind: exomonad_actor::ActorExitKind::Failed,
+            summary: "root preparation failed".into(),
+            diagnostic: Some("Missing.Authored.Module".into()),
+        };
+        let observation = root_observation(root, Some(terminal), vec![]);
+        assert!(!write_actor_observations(
+            &options.status_path,
+            "another-run",
+            1,
+            observation.clone()
+        )
+        .unwrap());
+        assert!(
+            !write_actor_observations(&options.status_path, "run-1", 0, observation.clone())
+                .unwrap()
+        );
+        assert!(write_actor_observations(&options.status_path, "run-1", 1, observation).unwrap());
+        let mut expected =
+            decode_run_status(&std::fs::read(&options.status_path).unwrap()).unwrap();
+        assert!(expected.startup_root_failure().is_some());
+        expected.lost_state.push("retained observation".into());
+        write_status(&options.status_path, &expected).unwrap();
+        write_host_terminal_status(&options, 1, RunPhase::Exited).unwrap();
+        let terminal_status =
+            decode_run_status(&std::fs::read(&options.status_path).unwrap()).unwrap();
+        expected.phase = RunPhase::Exited;
+        expected.run_storage = terminal_status.run_storage.clone();
+        assert_eq!(
+            terminal_status, expected,
+            "terminal publication retains the entire matching observation"
+        );
+        assert!(terminal_status.startup_root_failure().is_some());
+        assert!(write_host_terminal_status(&options, 0, RunPhase::Exited).is_err());
+        drop(lease);
+        let lease = crate::actor_host::HostIncarnationLease::claim(&anchor).unwrap();
+        assert_eq!(lease.incarnation().0, 2);
+        write_host_startup_status(&options, &lease).unwrap();
+        let recovered = decode_run_status(&std::fs::read(&options.status_path).unwrap()).unwrap();
+        assert!(matches!(
+            recovered.phase,
+            RunPhase::Recovering {
+                stage: RecoveryStage::ReopeningSource,
+                ..
+            }
+        ));
+        assert!(recovered.root.is_none());
+        assert_eq!(recovered.lost_state, recovery_lost_state(2));
+        for wrong_run in [false, true] {
+            let mut conflicting = recovered.clone();
+            if wrong_run {
+                conflicting.run_id = "another-run".into();
+            } else {
+                conflicting.host_generation = 3;
+            }
+            write_status(&options.status_path, &conflicting).unwrap();
+            let before = std::fs::read(&options.status_path).unwrap();
+            assert!(write_host_startup_status(&options, &lease).is_err());
+            assert!(write_host_terminal_status(&options, 2, RunPhase::Exited).is_err());
+            assert_eq!(std::fs::read(&options.status_path).unwrap(), before);
+        }
+        std::fs::write(&options.status_path, b"corrupt JSON").unwrap();
+        assert!(write_host_startup_status(&options, &lease).is_err());
+        assert!(write_host_terminal_status(&options, 2, RunPhase::Exited).is_err());
+        assert_eq!(
+            std::fs::read(&options.status_path).unwrap(),
+            b"corrupt JSON"
+        );
+        std::fs::remove_file(&options.status_path).unwrap();
+        std::fs::create_dir(&options.status_path).unwrap();
+        assert!(write_host_terminal_status(&options, 2, RunPhase::Exited).is_err());
+        std::fs::remove_dir(&options.status_path).unwrap();
+        write_host_startup_status(&options, &lease).unwrap();
+        assert_eq!(
+            decode_run_status(&std::fs::read(&options.status_path).unwrap())
+                .unwrap()
+                .host_generation,
+            2
+        );
+    }
+
+    #[test]
     fn legacy_ready_status_is_invalidated_by_new_selected_root() {
         let root = ActorRef::first(exomonad_actor::ActorId(7));
         let next = ActorRef::first(exomonad_actor::ActorId(8));
@@ -5887,6 +6069,148 @@ mod tests {
             .unwrap();
             path
         }
+    }
+
+    #[tokio::test]
+    async fn startup_observation_refreshes_terminal_and_root_selection_after_pane_await() {
+        #[derive(Clone, Copy)]
+        enum Refresh {
+            Terminal,
+            OtherRun,
+            StaleGeneration,
+            Missing,
+            Malformed,
+            Unreadable,
+        }
+        let pane = TmuxPaneId::parse("%1").unwrap();
+        let root = ActorRef::first(exomonad_actor::ActorId(7));
+        let terminal = exomonad_actor::ActorTerminal {
+            kind: exomonad_actor::ActorExitKind::Failed,
+            summary: "root preparation failed".into(),
+            diagnostic: None,
+        };
+        for pane_failure in 0..3 {
+            for refresh in [
+                Refresh::Terminal,
+                Refresh::OtherRun,
+                Refresh::StaleGeneration,
+                Refresh::Missing,
+                Refresh::Malformed,
+                Refresh::Unreadable,
+            ] {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("status.json");
+                let initial = RunStatus::new(
+                    "run-1",
+                    directory.path(),
+                    "test",
+                    test_agent_defaults(),
+                    RunPhase::Starting,
+                )
+                .at_generation(2);
+                write_status(&path, &initial).unwrap();
+                let failure = observe_startup(&path, "run-1", 2, &pane, async {
+                    let mut published = initial;
+                    published.replace_actor_observations(
+                        2,
+                        root_observation(root, Some(terminal.clone()), vec![]),
+                    );
+                    match refresh {
+                        Refresh::Terminal => write_status(&path, &published).unwrap(),
+                        Refresh::OtherRun => {
+                            published.run_id = "other-run".into();
+                            write_status(&path, &published).unwrap();
+                        }
+                        Refresh::StaleGeneration => {
+                            published.host_generation = 1;
+                            write_status(&path, &published).unwrap();
+                        }
+                        Refresh::Missing => std::fs::remove_file(&path).unwrap(),
+                        Refresh::Malformed => std::fs::write(&path, b"not JSON").unwrap(),
+                        Refresh::Unreadable => {
+                            std::fs::remove_file(&path).unwrap();
+                            std::fs::create_dir(&path).unwrap();
+                        }
+                    }
+                    match pane_failure {
+                        0 => Ok(Some(exomonad_node::TmuxPaneStatus {
+                            dead: true,
+                            exit_status: Some(37),
+                        })),
+                        1 => Ok(None),
+                        _ => Err(exomonad_node::TmuxNodeError::Io {
+                            operation: "test pane observation",
+                            source: std::io::Error::other("original pane failure"),
+                        }),
+                    }
+                })
+                .await
+                .unwrap_err();
+                if matches!(refresh, Refresh::Terminal) {
+                    assert!(
+                        matches!(failure, HostCommandError::StartupRootTerminated { root: observed, terminal: retained } if observed == root && retained == terminal)
+                    );
+                } else {
+                    match pane_failure {
+                        0 => assert!(matches!(
+                            failure,
+                            HostCommandError::StartupHostExited {
+                                exit_status: Some(37),
+                                ..
+                            }
+                        )),
+                        1 => assert!(matches!(
+                            failure,
+                            HostCommandError::StartupObservationLost { .. }
+                        )),
+                        _ => assert!(
+                            matches!(failure, HostCommandError::StartupObservationFailed(error) if error.to_string().contains("original pane failure"))
+                        ),
+                    }
+                }
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("status.json");
+        let mut initial = RunStatus::new(
+            "run-1",
+            directory.path(),
+            "test",
+            test_agent_defaults(),
+            RunPhase::EmbeddedReady {
+                root_actor: root,
+                browser_address: "127.0.0.1:1234".parse().unwrap(),
+            },
+        )
+        .at_generation(2);
+        initial.replace_actor_observations(2, root_observation(root, None, vec![]));
+        write_status(&path, &initial).unwrap();
+        let next = ActorRef {
+            incarnation: exomonad_actor::Incarnation(root.incarnation.0 + 1),
+            ..root
+        };
+        let observed = observe_startup(&path, "run-1", 2, &pane, async {
+            write_actor_observations(&path, "run-1", 2, root_observation(next, None, vec![]))
+                .unwrap();
+            Ok(Some(exomonad_node::TmuxPaneStatus {
+                dead: false,
+                exit_status: None,
+            }))
+        })
+        .await
+        .unwrap();
+        assert!(
+            observed.is_none(),
+            "replacement while pane observation awaited invalidates old readiness"
+        );
+        assert_eq!(
+            decode_run_status(&std::fs::read(&path).unwrap())
+                .unwrap()
+                .root
+                .unwrap()
+                .actor,
+            next
+        );
     }
 
     #[tokio::test]
