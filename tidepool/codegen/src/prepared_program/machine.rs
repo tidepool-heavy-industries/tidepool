@@ -2382,33 +2382,36 @@ impl<'code> PreparedMachine<'code> {
             .admit_entry(program.program.get().pipeline.native_frame_maximum())
             .map_err(runtime_error_without_machine)?;
         let cancel = self.handles.cancel_flag(realm);
-        // Accounting admission precedes the affine frame transfer, just like
-        // native-stack admission. A spent budget leaves the parked owner intact.
-        let cpu = self
-            .machine
-            .enter_cpu_segment()
-            .map_err(|cause| runtime_error(&self.machine, cause))?;
-        let (continuation, _) = take_parked_on(&self.machine, &mut self.handles, id)?;
-        let result = program.run_entry_retained(
-            admission,
-            evidence.resume_entry,
-            &[
-                PreparedInput::Managed(continuation),
-                PreparedInput::Managed(answer),
-            ],
-            options,
-            cancel,
-            realm,
-            &self.machine,
-            &mut self.vmctx,
-            &mut self.old_space,
-            &self.descriptors,
-            &mut self.handles,
-            &statics,
-            &self.descriptor_registry,
-        );
-        drop(self.handles.take_handle(continuation.raw));
-        let result = finish_retained_cpu_call(&self.machine, cpu, &mut self.handles, result);
+        // Settle reusable admission failures too, after accounting guards drop.
+        let result = (|| {
+            // Accounting admission precedes the affine frame transfer, just like
+            // native-stack admission. A spent budget leaves the parked owner intact.
+            let cpu = self
+                .machine
+                .enter_cpu_segment()
+                .map_err(|cause| runtime_error(&self.machine, cause))?;
+            let (continuation, _) = take_parked_on(&self.machine, &mut self.handles, id)?;
+            let result = program.run_entry_retained(
+                admission,
+                evidence.resume_entry,
+                &[
+                    PreparedInput::Managed(continuation),
+                    PreparedInput::Managed(answer),
+                ],
+                options,
+                cancel,
+                realm,
+                &self.machine,
+                &mut self.vmctx,
+                &mut self.old_space,
+                &self.descriptors,
+                &mut self.handles,
+                &statics,
+                &self.descriptor_registry,
+            );
+            drop(self.handles.take_handle(continuation.raw));
+            finish_retained_cpu_call(&self.machine, cpu, &mut self.handles, result)
+        })();
         self.machine.end_prepared_call();
         result.map(|batch| (realm, evidence, batch))
     }
@@ -4622,7 +4625,7 @@ mod tests {
         with_test_cpu_clock(&[Ok(0), Ok(100)], || {
             assert!(CpuSegment::enter(budget.clone()).unwrap().finish().is_err());
         });
-        machine.set_invocation_cpu_budget(Some(budget));
+        machine.set_invocation_cpu_budget(Some(budget.clone()));
         let before = (
             machine.parked_count(),
             machine.stowed_roots_count(),
@@ -4650,7 +4653,36 @@ mod tests {
             before
         );
         assert!(machine.parked(id).is_some());
+        // Refusal settles only the call cause. Cleanup must work immediately,
+        // while the invocation budget still retains its sticky failure.
+        let retired = machine.collect_major(machine.quiesce().unwrap()).unwrap();
+        assert!(retired.programs.is_empty());
+        assert!(matches!(
+            budget.failure(),
+            Some(CpuAccountingFailure::Exceeded(_))
+        ));
+        assert!(machine.parked(id).is_some());
         assert_eq!(machine.close_realm(realm), (1, 0));
+        machine.set_invocation_cpu_budget(None);
+        let next = machine
+            .run_entry_retained(
+                runner,
+                ValueId(0),
+                &[
+                    PreparedInput::Managed(answer),
+                    PreparedInput::Managed(answer),
+                ],
+                PreparedCallOptions {
+                    observation_budget: 100,
+                    collect_before_observation: false,
+                },
+                RealmId::ROOT,
+            )
+            .unwrap();
+        let [PreparedResult::Managed(returned)] = next.values.as_slice() else {
+            panic!("resume fixture returns the managed answer");
+        };
+        assert!(machine.release(*returned));
         assert!(machine.release(answer));
         assert_eq!(machine.parked_count(), 0);
         assert_eq!(machine.stowed_roots_count(), 0);
