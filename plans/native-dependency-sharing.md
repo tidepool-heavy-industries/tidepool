@@ -79,90 +79,25 @@ retained graph size before proposing a different budget.
 
 ## Remaining acceptance and integration
 
-Resolve the boundaries exposed by the joined request/await control before another
-exploration run:
+Keep the qualified compiler/runtime boundaries intact during the live gate:
 
-- Historical typed observers must carry their defining compiler's complete site
-  metadata. A selected executable site alone is insufficient: the actual parked
-  `result_type_witness` consumer must authenticate a previously published helper
-  as well as a direct call. Preserve the original canonical type and interface
-  evidence through publication and recovery; do not manufacture it from rendered
-  names or authorize all available sites. Include progress and activation input
-  consumers in the bounded transport audit.
+- Historical helpers retain their defining compiler's complete typed-site
+  companions through publication, recovery and actual parked-site consumption.
+  Direct calls, monomorphic helpers and effect-polymorphic helpers must agree.
+- Original display context stays distinct from result/progress type evidence.
+  Two participating original contexts must not silently become one renderer.
+- A sealed pure preview may authorize its actual private Source imports from
+  its original display graph and exact request support. Generic TYPE-only/private
+  Full custody and explicit-empty Original choices remain insufficient root
+  authority. The preview's transient choice proof ends at native selection.
+- Source identity and epoch remain those of the actual producer. Fenced sources,
+  foreign targets, explicit preview heap inputs and mismatched native plans
+  remain refusals; metadata observation does not re-admit completed checked work.
 
-For historical sites, put sealed per-group companions in the existing compiler
-module receipt and durable home certificate, then retain them with
-`OriginalNativeWitness` and select through `SelectedNativeSites`. Reuse the
-existing asks codec and original canonical signature bytes. Keep executable
-TPMOD/TPGRP bytes unchanged. New-format records must distinguish missing metadata
-from an authenticated empty census. Legacy no-site Originals may remain valid
-after checking their native census; legacy siteful records must not gain
-fabricated witnesses. Preserve their existing refusal unless a separate migration
-explicitly requires recompilation.
-Fresh native receipt rows require the complete companion census, including an
-authenticated empty census. Cached legacy absence must match the exact retained
-Original certificate; it cannot erase an existing companion. A merge involving
-unavailable metadata must retain any known metadata for conflict checks, so a
-later incompatible contribution refuses independently of merge order. Authenticate
-companions at every group issuer, including pending inherited groups and unused
-supplied groups.
-
-Result/progress observers need exact type evidence; activation rendering also
-needs its actual compiler output's instance and negative-evidence context.
-A composed output participating in a site must retain its own authentication;
-a genuinely absent site is neutral. Incomplete participation remains incomplete
-through later joins while preserving known contexts for conflict validation.
-The actual parked-site consumer refuses incomplete evidence before capture.
-Existing imported-site controls deliberately retain distinct execution contexts
-for two compiled outputs containing the same stable helper site. Do not infer a
-single definition-time display owner from the helper's name or native identity.
-A newly compiled output authenticates selected historical HOME metadata against
-its exact type interfaces and uses its own execution evidence. Already retained
-value provenance keeps its original execution owner. Independently, historical
-runtime source custody keeps its actual defining source and epoch. Verify these
-routes against later instance changes, exact source fencing and ambiguous-context
-refusal. No declaration-time execution snapshot or second metadata registry is
-needed.
-
-Resolve the retained-display HOME membership boundary before release. The exact
-preview request carries a private native Original chosen by the request's
-`AdvertisedNativeOriginals`, independently of compiler namespace roles.
-Authenticate conditional HOME membership through that exact advertised artifact
-and the existing recorded group choice; retain its issued binding and ordered
-package-slot checks. Broad native custody cannot substitute for the advertised
-choice. Keep ingress ordering: unused annotations must authenticate even without
-executable demand. Later target applicability still compares the exact selected
-physical group, allowing lawful target-specific historical alternatives. Preserve
-compiler-role precedence, version and ordinal checks, ambiguity refusal, and
-failure atomicity. No new wire format or parallel selection owner is needed.
-
-The preview's remaining executable-root gate is separate from conditional HOME
-validation. Interface-only/private Full availability intentionally lacks an
-independent root choice. Preserve the generic `verified_root_choice` refusal.
-At preview output admission, authenticate the actual preview completion before
-native target selection and carry exact external Source direct-use choices from
-the original display owner and the same request/operation. Reuse the existing
-native-demand owner for group certification, but retain direct roots separately
-from its transitive closure. Merely promoting compiler roles or carrying demanded
-source support does not issue those choices. Restrict this handoff to the original
-display graph and canonical/native acquisitions; current output retains its own
-issuer. Qualify with the real retained-prefix preview and generic private-Full
-root-refusal controls before rebuilding Persona.
-
-Finish the historical helper controls through actual declaration publication:
-each monomorphic or effect-polymorphic declaration needs its own checked-item
-completion. Repair the available-versus-selected test premise using real retained
-custody rather than demanding unrelated groups in a target's executable selection.
-Keep the original failures separate from the repaired fixture evidence.
-Read cached immutable provenance through the existing `TurnCode.provenance`
-owner; do not re-admit completed checked items to observe metadata. Alias-scope
-negative controls need fresh, unconsumed checked authority before their one
-successful run. The distinct-original-context fixture must establish both shared
-TYPE acquisition and the actual runtime source custody through production
-issuance before testing rendering ambiguity; compiler publication alone cannot
-transfer historical source custody. Its earlier independent-compilation setup
-remains unqualified, and speculative publication-based setup changes are withdrawn
-pending this fixture design.
+The component gate's exact binaries, seven executed controls, independent review
+and confirmed compiler/process cleanup are recorded in
+`/srv/swarm/evidence/inanna/native-dependency-sharing-20261101/root-diagnostics/preview-authority-acceptance.json`.
+This is not a live Persona qualification receipt.
 
 Build one matched production runtime after these repairs. In a fresh workspace,
 run the prepared request/await history through actual child execution and parent
