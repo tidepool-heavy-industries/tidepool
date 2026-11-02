@@ -97,12 +97,10 @@ pub fn runtime_generated_files() -> Vec<GeneratedFile> {
     out
 }
 
-/// The actor-runtime request decoder, generated into `exomonad-actor` so the
-/// actor kernel owns its orchestration boundary rather than teaching the
-/// transitional harness classifier about actor lifecycle.
+/// The schema roster for generated actor request decoding and runtime coverage.
 #[must_use]
-pub fn actor_generated_files() -> Vec<GeneratedFile> {
-    let effects: Vec<_> = vec![
+pub fn actor_request_effects() -> Vec<schema::Effect> {
+    vec![
         effects::actor::actor(),
         effects::resource_scope::resource_scopes(),
         effects::actor_context::actor_context(),
@@ -132,7 +130,15 @@ pub fn actor_generated_files() -> Vec<GeneratedFile> {
     ]
     .into_iter()
     .filter(|effect| !effect.verbs.is_empty())
-    .collect();
+    .collect()
+}
+
+/// The actor-runtime request decoder, generated into `exomonad-actor` so the
+/// actor kernel owns its orchestration boundary rather than teaching the
+/// transitional harness classifier about actor lifecycle.
+#[must_use]
+pub fn actor_generated_files() -> Vec<GeneratedFile> {
+    let effects = actor_request_effects();
     for e in &effects {
         if let Err(problems) = e.validate() {
             panic!("schema is invalid:\n  {}", problems.join("\n  "));

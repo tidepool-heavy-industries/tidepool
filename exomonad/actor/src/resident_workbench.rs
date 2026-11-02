@@ -24266,16 +24266,46 @@ let private = Arc::new(private);
     #[test]
     fn resident_schema_request_constructors_have_one_decoder() {
         let request_types = ResidentRequest::request_types();
+        let effects = tidepool_protocol::actor_request_effects();
+        let generated_types = effects
+            .iter()
+            .map(|effect| effect.req_enum)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            effects.len(),
+            generated_types.len(),
+            "generated request types are unique"
+        );
+        // These two families are handwritten. ContextReq is an alias, so
+        // request_types reports its generated ContextReadWriteReq identity.
+        let schema_members = request_types
+            .iter()
+            .filter(|(member, _)| !matches!(*member, "Replies" | "Watches"))
+            .copied()
+            .collect::<Vec<_>>();
+        let runtime_types = schema_members
+            .iter()
+            .map(|(_, request_type)| *request_type)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            schema_members.len(),
+            runtime_types.len(),
+            "runtime request types are unique"
+        );
+        assert_eq!(
+            runtime_types, generated_types,
+            "schema-owned runtime members must match the actor request generator roster"
+        );
+        let expected_members = schema_members
+            .iter()
+            .map(|(member, _)| *member)
+            .collect::<std::collections::BTreeSet<_>>();
         let mut recognized = std::collections::BTreeSet::new();
-        for effect in tidepool_protocol::effects::all() {
-            // Other schema owners (for example runtime Ask and concrete
-            // handlers) are intentionally outside this resident request sum.
-            let Some((expected, _)) = request_types
+        for effect in effects {
+            let (expected, _) = schema_members
                 .iter()
                 .find(|(_, name)| *name == effect.req_enum)
-            else {
-                continue;
-            };
+                .expect("every generated actor request family is registered");
             for verb in effect.verbs {
                 let (table, id) = request_constructor_fixture(
                     "Tidepool.Effects.Core",
@@ -24309,9 +24339,8 @@ let private = Arc::new(private);
             }
         }
         assert_eq!(
-            recognized.len(),
-            27,
-            "schema-owned resident families: {recognized:?}"
+            recognized, expected_members,
+            "every schema-owned runtime family must exercise its constructors"
         );
     }
 
