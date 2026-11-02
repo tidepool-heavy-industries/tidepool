@@ -341,7 +341,9 @@ impl InvocationSummary {
         }
         let sequence = f["sequence"]
             .as_str()
-            .filter(|s| matches!(*s, "cell.prepare" | "cell.seal"))
+            // Sequences name diagnostic scopes, not a closed execution policy.
+            // The shared emitter also owns runtime and opt-in nested summaries.
+            .filter(|s| !s.is_empty() && s.len() <= 128)
             .ok_or("invalid invocation sequence")?
             .to_owned();
         let outcome = match f["outcome"].as_str() {
@@ -1505,6 +1507,9 @@ mod tests {
             timing.advance("publish");
             timing.finish(true);
             InvocationTiming::start_summary("cell.seal", "refuse").finish(false);
+            InvocationTiming::start_summary("runtime.declaration_adoption", "validate_item")
+                .finish(true);
+            InvocationTiming::start_summary("new.owner_scope", "work").finish(true);
         });
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trace.jsonl");
@@ -1522,7 +1527,12 @@ mod tests {
             },
         );
         assert_eq!(report.read_health.rejected_summaries, 0, "{diagnostics:?}");
-        assert_eq!(report.invocations.len(), 2, "{diagnostics:?}");
+        assert_eq!(report.invocations.len(), 4, "{diagnostics:?}");
+        assert_eq!(
+            report.invocations[2].sequence,
+            "runtime.declaration_adoption"
+        );
+        assert_eq!(report.invocations[3].sequence, "new.owner_scope");
         let prepare = &report.invocations[0];
         assert!(matches!(prepare.outcome, InvocationOutcome::Complete));
         assert!(matches!(
@@ -1691,6 +1701,9 @@ mod tests {
     fn invocation_summary_refuses_unknown_schema_wrong_types_and_inconsistent_counts() {
         for (key, value) in [
             ("schema", serde_json::json!(3)),
+            ("sequence", serde_json::json!("")),
+            ("sequence", serde_json::json!("x".repeat(129))),
+            ("sequence", serde_json::json!(42)),
             ("thread_cpu_ns", serde_json::json!("0")),
             ("thread_cpu_ns", serde_json::json!({"invalid":0})),
             ("work_json", serde_json::json!(r#"{"UnknownCounter":0}"#)),
@@ -1721,6 +1734,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trace.jsonl");
         let fixture = invocation_fixture();
+        let mut bounded_label = fixture.clone();
+        bounded_label["fields"]["sequence"] = "x".repeat(128).into();
+        let encoded = serde_json::to_vec(&bounded_label).unwrap();
+        let record: Record<'_> = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            InvocationSummary::read(&record, 0, "bounded:1".into())
+                .unwrap()
+                .sequence
+                .len(),
+            128
+        );
         fs::write(&path, format!("{fixture}\n").repeat(257)).unwrap();
         let (summary, _) = read_trace(
             &path,

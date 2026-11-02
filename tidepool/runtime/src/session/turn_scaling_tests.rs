@@ -204,16 +204,8 @@ enum InvocationOutcome {
 }
 
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-enum CellTimingSequence {
-    #[serde(rename = "cell.prepare")]
-    Prepare,
-    #[serde(rename = "cell.seal")]
-    Seal,
-}
-
-#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct InvocationSummaryMeasurement {
-    sequence: CellTimingSequence,
+    sequence: String,
     outcome: InvocationOutcome,
     clock_domain: String,
     inclusive: bool,
@@ -285,6 +277,8 @@ impl HostTimingFields {
         if summary.clock_domain != "CLOCK_MONOTONIC"
             || summary.cpu_scope != "current_thread"
             || !summary.inclusive
+            || summary.sequence.is_empty()
+            || summary.sequence.len() > MAX_HOST_TIMING_LABEL_BYTES
         {
             return None;
         }
@@ -844,10 +838,20 @@ mod cell_request_observer_tests {
                 identified(1, 1);
                 tidepool_toolchain::timing::InvocationTiming::start_summary("cell.seal", "refuse")
                     .finish(false);
+                tidepool_toolchain::timing::InvocationTiming::start_summary(
+                    "runtime.declaration_adoption",
+                    "validate_item",
+                )
+                .finish(true);
+                tidepool_toolchain::timing::InvocationTiming::start_summary(
+                    "new.owner_scope",
+                    "work",
+                )
+                .finish(true);
                 tracing::info!(target: "exomonad_harness::timing", timing_kind = "invocation_summary", schema = 99_u64, "unknown summary");
                 tracing::info!(target: "exomonad_harness::timing", timing_kind = "invocation_summary", schema = 2_u64, sequence = "cell.prepare", outcome = "complete", phases_json = "[]", work_json = "{}", "incomplete summary");
                 let captured = cell.finish();
-                assert_eq!(captured.host_timings.len(), 2);
+                assert_eq!(captured.host_timings.len(), 4);
                 assert_eq!(captured.dropped_host_timings, 2);
                 assert_eq!(captured.host_timings[0].identified_request_count, 0);
                 assert_eq!(captured.host_timings[1].identified_request_count, 1);
@@ -856,7 +860,7 @@ mod cell_request_observer_tests {
                 else {
                     panic!("typed summary")
                 };
-                assert_eq!(summary.sequence, CellTimingSequence::Prepare);
+                assert_eq!(summary.sequence, "cell.prepare");
                 assert_eq!(summary.outcome, InvocationOutcome::Complete);
                 assert_eq!(summary.work["CellItemVisit"], 3);
                 assert_eq!(summary.phases.len(), 1);
@@ -866,9 +870,20 @@ mod cell_request_observer_tests {
                 else {
                     panic!("typed refusal summary")
                 };
-                assert_eq!(summary.sequence, CellTimingSequence::Seal);
+                assert_eq!(summary.sequence, "cell.seal");
                 assert_eq!(summary.outcome, InvocationOutcome::Error);
                 assert_eq!(summary.work["CellItemVisit"], 0);
+                for (row, expected) in captured.host_timings[2..]
+                    .iter()
+                    .zip(["runtime.declaration_adoption", "new.owner_scope"])
+                {
+                    let HostTimingMeasurement::InvocationSummary { summary } = &row.measurement
+                    else {
+                        panic!("owner scope summary")
+                    };
+                    assert_eq!(summary.sequence, expected);
+                    assert_eq!(summary.outcome, InvocationOutcome::Complete);
+                }
             },
         );
     }
@@ -899,6 +914,11 @@ mod cell_request_observer_tests {
         assert_eq!(summary.phase_thread_cpu_ns, None);
         assert_eq!(summary.unaccounted_thread_cpu_ns, None);
         assert_eq!(summary.wall_ns, 7);
+        for sequence in [String::new(), "x".repeat(MAX_HOST_TIMING_LABEL_BYTES + 1)] {
+            let mut invalid = fields();
+            invalid.summary.insert("sequence".into(), sequence.into());
+            assert!(invalid.invocation_summary().is_none());
+        }
         let mut unknown = fields();
         let mut unknown_work = work.clone();
         unknown_work.insert("UnissuedCounter".into(), 0);
