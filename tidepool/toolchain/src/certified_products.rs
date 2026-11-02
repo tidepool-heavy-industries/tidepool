@@ -34395,7 +34395,7 @@ pub(crate) mod tests {
                     })).collect::<Vec<_>>()
                 })).unwrap()).unwrap();
             }
-            let mut without_proof = selected;
+            let mut without_proof = selected.inventory;
             without_proof
                 .by_owner
                 .get_mut(&("main".into(), "Fresh".into()))
