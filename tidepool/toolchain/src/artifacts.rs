@@ -1691,7 +1691,7 @@ impl ModuleCandidateOffer {
     /// Apply all offer-owned fields, capture the complete selection, and freeze
     /// the physical request. Refusal diagnostics never claim worker execution.
     pub fn apply_to(
-        self,
+        mut self,
         mut command: ExtractCmd,
         preparation_directory: &Path,
     ) -> Result<AppliedModuleCandidateOffer, CompileError> {
@@ -1716,7 +1716,12 @@ impl ModuleCandidateOffer {
             }
             timing.advance("select_session_value_owners");
             if let Some(selected) = &self.selected {
-                command.module_candidates(selected.materialize(&mut input_resources)?);
+                match selected.materialize(&mut input_resources)? {
+                    Some(manifest) => {
+                        command.module_candidates(&manifest);
+                    }
+                    None => self.selected = None,
+                }
             }
             let selection =
                 SelectedSessionValueOwners::from_command(&command).map_err(CompileError::from)?;
@@ -4228,7 +4233,7 @@ fn compile_invocation_inner(
                 request.apply_to(&mut cmd, crate::declaration_context::RetainedGenerationPolicy::PreserveCertifiedDemand).map_err(CompileAttemptError::Diagnostic)?;
             }
             invocation_timing.advance("candidate_selection");
-            let candidate_set = if allow_candidates {
+            let mut candidate_set = if allow_candidates {
                 module_candidates::select_configured(
                     endpoint.identity().producer_bytes(),
                     inv.include,
@@ -4240,7 +4245,15 @@ fn compile_invocation_inner(
             };
 
             if let Some(selected) = &candidate_set {
-                cmd.module_candidates(selected.materialize(&mut input_resources).map_err(CompileAttemptError::Diagnostic)?);
+                match selected
+                    .materialize(&mut input_resources)
+                    .map_err(CompileAttemptError::Diagnostic)?
+                {
+                    Some(manifest) => {
+                        cmd.module_candidates(&manifest);
+                    }
+                    None => candidate_set = None,
+                }
             }
             let producer = endpoint.identity().producer_bytes().to_vec();
 
@@ -4280,13 +4293,11 @@ fn compile_invocation_inner(
                 | CompilationPolicy::RetainedEntry {
                     settlement: recipient,
                     ..
-                } => {
-                    CompileError::compiler_invocation_result(endpoint.execute_with_input_resources(
-                        &cmd,
-                        input_resources,
-                        |close| recipient(close),
-                    ))
-                }
+                } => CompileError::compiler_invocation_result(
+                    endpoint.execute_with_input_resources(&cmd, input_resources, |close| {
+                        recipient(close)
+                    }),
+                ),
                 CompilationPolicy::BuildAction { .. } => endpoint
                     .execute(&cmd)
                     .map_err(CompileError::CompilerEndpoint),

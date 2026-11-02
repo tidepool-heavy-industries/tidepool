@@ -353,7 +353,11 @@ pub(super) struct CandidateManifest {
 
 impl CandidateManifest {
     pub(super) fn selected_metadata(&self) -> Vec<&CandidateManifestMetadata> {
-        self.inventory.rows.iter().map(|(metadata, _)| metadata).collect()
+        self.inventory
+            .rows
+            .iter()
+            .map(|(metadata, _)| metadata)
+            .collect()
     }
 
     /// Acquisition consumes the selected semantic metadata, never a decoding of
