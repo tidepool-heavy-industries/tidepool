@@ -148,7 +148,13 @@ impl Workspace {
                 include_str!("reply_persona_workbench.hs"),
             )
             .unwrap();
-            fs::write(authored.join("AgentSpec.hs"), "{-# LANGUAGE FlexibleContexts, NoMonomorphismRestriction, TypeApplications #-}\nmodule AgentSpec (agentSpec) where\nimport qualified Persona.Spec as Persona\nagentSpec = Persona.agentSpec @Persona.PersonaEffects\n").unwrap();
+            // Root admission instantiates the catalog row; the child fixtures
+            // separately select their authored delegable rows.
+            fs::write(
+                authored.join("AgentSpec.hs"),
+                "module AgentSpec (agentSpec) where\nimport Persona.Spec (agentSpec)\n",
+            )
+            .unwrap();
         } else {
             fs::write(authored.join("AgentSpec.hs"), "{-# LANGUAGE FlexibleContexts, NoMonomorphismRestriction #-}\nmodule AgentSpec (agentSpec) where\nimport qualified Persona.Spec as Persona\nagentSpec = Persona.runtimeSpec\n").unwrap();
         }
