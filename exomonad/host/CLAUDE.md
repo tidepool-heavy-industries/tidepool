@@ -20,6 +20,11 @@ retained selection and never substitutes current project files. Lost accepted
 source or compiled originals refuse recovery. The source service owns explicit
 reload publication separately from boot selection.
 
+Validate authored browser policy before admitting run resources or issuing its
+compiler. Keep static origin/authentication-reference checks separate from
+run-time asset, credential and network observations; the host revalidates its
+captured concrete inputs before serving requests.
+
 Workspace capture, inspection and drift exclude the exact `.exomonad/state`
 tree used for durable memory. Other authored directories named `state` remain
 inputs. Keep accepted source, installed tools and shared writable files distinct.

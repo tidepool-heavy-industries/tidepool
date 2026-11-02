@@ -816,18 +816,42 @@ fn default_tailscale_localapi_socket() -> PathBuf {
     PathBuf::from("/var/run/tailscale/tailscaled.sock")
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum EmbeddedBrowserConfigurationError {
+    #[error("embedded Tailscale authentication requires an exact public_origin")]
+    MissingPublicOrigin,
+    #[error("{0}")]
+    InvalidPublicOrigin(&'static str),
+    #[error("embedded secret authentication requires session_secret_file")]
+    MissingSessionSecret,
+    #[error("embedded session_secret_file must be absolute")]
+    RelativeSessionSecret,
+    #[error("embedded Tailscale authentication does not use session_secret_file")]
+    UnexpectedSessionSecret,
+}
+
 impl EmbeddedBrowserAuth {
+    fn validate_configuration(
+        &self,
+        secret_file: Option<&Path>,
+    ) -> Result<(), EmbeddedBrowserConfigurationError> {
+        match (self, secret_file) {
+            (Self::Secret, None) => Err(EmbeddedBrowserConfigurationError::MissingSessionSecret),
+            (Self::Secret, Some(path)) if !path.is_absolute() => {
+                Err(EmbeddedBrowserConfigurationError::RelativeSessionSecret)
+            }
+            (Self::Tailscale { .. }, Some(_)) => {
+                Err(EmbeddedBrowserConfigurationError::UnexpectedSessionSecret)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn validate(&self, secret_file: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+        self.validate_configuration(secret_file)?;
         match self {
             Self::Secret => {
-                let path = secret_file.ok_or_else(|| {
-                    runtime_error("embedded secret authentication requires session_secret_file")
-                })?;
-                if !path.is_absolute() {
-                    return Err(runtime_error(
-                        "embedded session_secret_file must be absolute",
-                    ));
-                }
+                let path = secret_file.expect("validated secret file reference");
                 let secret = std::fs::read_to_string(path)?;
                 harness::server::SessionSecret::new(
                     secret.trim_end_matches(['\r', '\n']).to_owned(),
@@ -838,11 +862,6 @@ impl EmbeddedBrowserAuth {
                 allowed_user_ids,
                 localapi_socket,
             } => {
-                if secret_file.is_some() {
-                    return Err(runtime_error(
-                        "embedded Tailscale authentication does not use session_secret_file",
-                    ));
-                }
                 exomonad_node::network::TailscalePeerVerifier::new(
                     localapi_socket.clone(),
                     allowed_user_ids.clone(),
@@ -885,6 +904,24 @@ fn default_embedded_concurrent_jobs() -> usize {
 }
 
 impl EmbeddedLaunchConfig {
+    // These facts do not depend on run capture, asset materialization or the
+    // availability of credentials/network interfaces. Reject them before issuing
+    // the run and its compiler; the host still verifies the concrete inputs.
+    fn validate_browser_configuration(&self) -> Result<(), EmbeddedBrowserConfigurationError> {
+        if matches!(self.browser_auth, EmbeddedBrowserAuth::Tailscale { .. })
+            && self.public_origin.is_none()
+        {
+            return Err(EmbeddedBrowserConfigurationError::MissingPublicOrigin);
+        }
+        if let Some(origin) = &self.public_origin {
+            harness::server::ServerConfig::new(self.asset_root.clone())
+                .with_public_origin(origin.clone())
+                .map_err(EmbeddedBrowserConfigurationError::InvalidPublicOrigin)?;
+        }
+        self.browser_auth
+            .validate_configuration(self.session_secret_file.as_deref())
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
         if matches!(self.browser_auth, EmbeddedBrowserAuth::Tailscale { .. })
             && !exomonad_node::network::tailnet_address_is_local(self.listen.ip())?
@@ -893,18 +930,7 @@ impl EmbeddedLaunchConfig {
                 "embedded Tailscale authentication requires a listener assigned to tailscale0",
             ));
         }
-        if matches!(self.browser_auth, EmbeddedBrowserAuth::Tailscale { .. })
-            && self.public_origin.is_none()
-        {
-            return Err(runtime_error(
-                "embedded Tailscale authentication requires an exact public_origin",
-            ));
-        }
-        if let Some(origin) = &self.public_origin {
-            harness::server::ServerConfig::new(self.asset_root.clone())
-                .with_public_origin(origin.clone())
-                .map_err(runtime_error)?;
-        }
+        self.validate_browser_configuration()?;
         if !self.listen.ip().is_loopback()
             && !exomonad_node::network::tailnet_address_is_local(self.listen.ip())?
         {
@@ -1490,6 +1516,13 @@ async fn prepare_init(mut options: InitOptions) -> Result<PreparedInit, HostComm
         )
         .into());
     }
+    configuration
+        .launch
+        .embedded
+        .as_ref()
+        .ok_or_else(|| runtime_error("native host requires [launch.embedded]"))?
+        .validate_browser_configuration()
+        .map_err(HostCommandError::other)?;
     enter_workspace_budget(&configuration.launch.systemd_slice).await?;
     Ok(PreparedInit {
         options,
@@ -4208,7 +4241,8 @@ mod tests {
 
     #[test]
     fn embedded_compaction_uses_explicit_input_tokens_and_defaults_to_500000() {
-        let fields = "provider='deepseek'\nlisten='127.0.0.1:0'\n";
+        let fields =
+            "provider='deepseek'\nlisten='127.0.0.1:0'\nsession_secret_file='/unused/secret'\n";
         let default: EmbeddedLaunchConfig = toml::from_str(fields).unwrap();
         assert_eq!(default.compaction_input_tokens, 500_000);
         let low: EmbeddedLaunchConfig =
@@ -4310,6 +4344,26 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("tailscale0"));
+    }
+
+    #[test]
+    fn embedded_browser_configuration_validates_origin_and_secret_references_without_runtime_files()
+    {
+        let mut config: EmbeddedLaunchConfig = toml::from_str(
+            "provider='deepseek'\nlisten='127.0.0.1:49379'\npublic_origin='http://localhost:49379/path'\nsession_secret_file='/not-materialized/session-secret'\nasset_root='/not-materialized/browser-assets'\n",
+        ).unwrap();
+        assert!(matches!(
+            config.validate_browser_configuration(),
+            Err(EmbeddedBrowserConfigurationError::InvalidPublicOrigin(_))
+        ));
+        config.public_origin = Some("http://localhost:49379".into());
+        config.session_secret_file = Some("relative-secret".into());
+        assert_eq!(
+            config.validate_browser_configuration(),
+            Err(EmbeddedBrowserConfigurationError::RelativeSessionSecret)
+        );
+        config.session_secret_file = Some("/not-materialized/session-secret".into());
+        assert_eq!(config.validate_browser_configuration(), Ok(()));
     }
 
     #[test]
@@ -4996,6 +5050,129 @@ mod tests {
         );
         assert!(error.to_string().contains("exomonad new"), "{error}");
         assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 0);
+    }
+
+    // Native CLI cases run in separate processes, so this manager observation
+    // fixture can replace PATH without affecting another case or a real unit.
+    #[tokio::test]
+    async fn init_validates_browser_configuration_before_budget_or_compiler_admission() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let probe = root.path().join("manager-arguments");
+        let executable = root.path().join("systemctl");
+        let bash = std::env::var("TIDEPOOL_TEST_BASH").expect("declared Bash is required");
+        std::fs::write(
+            &executable,
+            format!("#!{bash}\nprintf '%s\\n' \"$@\" >> \"$EARLY_BROWSER_MANAGER_ARGUMENTS\"\nexit 77\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let old_path = std::env::var_os("PATH").expect("declared action PATH is required");
+        let old_probe = std::env::var_os("EARLY_BROWSER_MANAGER_ARGUMENTS");
+        let old_state = std::env::var_os("XDG_STATE_HOME");
+        let mut paths = vec![root.path().to_path_buf()];
+        paths.extend(std::env::split_paths(&old_path));
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        std::env::set_var("EARLY_BROWSER_MANAGER_ARGUMENTS", &probe);
+        std::env::set_var("XDG_STATE_HOME", root.path().join("state"));
+
+        for (name, origin, secret_mode, expected) in [
+            (
+                "missing-origin",
+                "",
+                false,
+                Some(EmbeddedBrowserConfigurationError::MissingPublicOrigin),
+            ),
+            (
+                "missing-secret",
+                "",
+                true,
+                Some(EmbeddedBrowserConfigurationError::MissingSessionSecret),
+            ),
+            (
+                "fixed-origin",
+                "public_origin='http://swarm-01:49379'\n",
+                false,
+                None,
+            ),
+        ] {
+            let workspace = root.path().join(name);
+            let config = workspace.join(EXOMONAD_CONFIG);
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            let auth = if secret_mode { "secret" } else { "tailscale" };
+            let allowlist = if secret_mode {
+                ""
+            } else {
+                "allowed_user_ids=[123]\n"
+            };
+            std::fs::write(
+                &config,
+                format!(
+                    "[defaults]\nmodel={{backend='deepseek',model='deepseek-flash'}}\nreasoning={{backend='deepseek',effort='high'}}\n[launch]\nbackend='embedded'\nsystemd_slice='early-browser-test.slice'\n[launch.embedded]\nprovider='deepseek'\nlisten='100.64.0.1:49379'\nasset_root='/not-materialized/browser-assets'\n{origin}[launch.embedded.browser_auth]\nmode='{auth}'\n{allowlist}"
+                ),
+            )
+            .unwrap();
+            let report = root.path().join(format!("{name}.json"));
+            let error = lifecycle_outcome::init(
+                InitOptions {
+                    workspace: Some(workspace.clone()),
+                    session: Some(name.into()),
+                    recreate: false,
+                    no_attach: true,
+                    model: None,
+                    reasoning: None,
+                    preflight: PreflightMode::Skip,
+                },
+                &report,
+            )
+            .await
+            .unwrap_err();
+            let HostCommandError::Other(cause) = error else {
+                panic!("unexpected launch result: {error}");
+            };
+            if let Some(expected) = expected {
+                assert_eq!(
+                    cause.downcast_ref::<EmbeddedBrowserConfigurationError>(),
+                    Some(&expected)
+                );
+                assert!(
+                    !probe.exists(),
+                    "invalid browser policy reached resource admission"
+                );
+            } else {
+                assert!(cause.downcast_ref::<std::io::Error>().is_some());
+                assert_eq!(
+                    std::fs::read_to_string(&probe)
+                        .unwrap()
+                        .lines()
+                        .collect::<Vec<_>>(),
+                    [
+                        "--user",
+                        "show",
+                        "early-browser-test.slice",
+                        "--property=LoadState,ControlGroup,MemoryHigh,MemoryMax,MemorySwapMax"
+                    ]
+                );
+            }
+            let retained: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+            assert_eq!(retained["result"]["outcome"], "failed");
+            assert_eq!(retained["result"]["cleanup"]["outcome"], "not_requested");
+            assert!(!workspace.join(".exomonad/sessions").exists());
+            assert!(!workspace.join(".exomonad/logs").exists());
+            assert!(!root.path().join("state").exists());
+        }
+        std::env::set_var("PATH", old_path);
+        for (name, previous) in [
+            ("EARLY_BROWSER_MANAGER_ARGUMENTS", old_probe),
+            ("XDG_STATE_HOME", old_state),
+        ] {
+            match previous {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
     }
 
     /// `resolve_workspace`'s cwd auto-detection (no `--workspace`) must look
