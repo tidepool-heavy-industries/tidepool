@@ -1608,6 +1608,83 @@ tidepool_rust_isolated_test(
     visibility = ["PUBLIC"],
 )
 
+rust_filegroup(
+    name = "run_map_sources",
+    mapped_srcs = {
+        "Cargo.toml": "exomonad/host/Cargo.toml",
+        "//bridge/protocol:generated[exomonad_host_src_generated_mod_rs]": "exomonad/host/src/generated/mod.rs",
+        "//bridge/protocol:generated[exomonad_host_src_generated_recipe_check_rs]": "exomonad/host/src/generated/recipe_check.rs",
+        "tests/run_map.rs": "exomonad/host/tests/run_map.rs",
+    },
+    visibility = ["PUBLIC"],
+)
+
+tidepool_rust_isolated_test(
+    name = "run_map",
+    package_name = "exomonad-host",
+    package_dir = "exomonad/host",
+    version = "0.1.0",
+    crate_root = "exomonad/host/tests/run_map.rs",
+    edition = "2021",
+    srcs_filegroup = ":run_map_sources",
+    deps = [
+        "//bridge/atomic-write:tidepool_atomic_write",
+        "//bridge/facade:tidepool",
+        "//bridge/handlers:tidepool_handlers",
+        "//bridge/mcp:tidepool_mcp",
+        "//bridge/testing:tidepool_testing",
+        "//exomonad/actor:exomonad_actor",
+        "//exomonad/model:exomonad_model",
+        "//exomonad/node:exomonad_node",
+        "//exomonad/tool:exomonad_tool",
+        "//exomonad/worktree:exomonad_worktree",
+        "//third-party/rust:async-trait",
+        "//third-party/rust:axum",
+        "//third-party/rust:blake3",
+        "//third-party/rust:clap",
+        "//third-party/rust:frunk",
+        "//third-party/rust:futures-util",
+        "//third-party/rust:glob",
+        "//third-party/rust:parking_lot",
+        "//third-party/rust:proptest",
+        "//third-party/rust:reqwest",
+        "//third-party/rust:rusqlite",
+        "//third-party/rust:rustix",
+        "//third-party/rust:serde",
+        "//third-party/rust:serde_json",
+        "//third-party/rust:tempfile",
+        "//third-party/rust:thiserror",
+        "//third-party/rust:tokio",
+        "//third-party/rust:tokio-tungstenite",
+        "//third-party/rust:toml",
+        "//third-party/rust:tracing",
+        "//third-party/rust:tracing-appender",
+        "//third-party/rust:tracing-subscriber",
+        "//third-party/rust:uuid",
+        "//tidepool/bridge-derive:tidepool_bridge_derive",
+        "//tidepool/bridge-effects:tidepool_bridge_effects",
+        "//tidepool/bridge:tidepool_bridge",
+        "//tidepool/codegen:tidepool_codegen",
+        "//tidepool/effect:tidepool_effect",
+        "//tidepool/extract-cmd:tidepool_extract_cmd",
+        "//tidepool/heap:tidepool_heap",
+        "//tidepool/repr:tidepool_repr",
+        "//tidepool/runtime:tidepool_runtime",
+        "//tidepool/toolchain:tidepool_toolchain",
+        ":exomonad_host",
+    ],
+    named_deps = {
+        "harness": "//third-party/rust:harness",
+    },
+    required_test_modules = [
+        "exomonad/host/tests/run_map.rs",
+    ],
+    execution_contract = ":run_map_binary_execution_contract",
+    execution_family = "ordinary",
+
+    visibility = ["PUBLIC"],
+)
+
 export_file(
     name = "workspace_pinned_check_source",
     src = "src/exomonad/workspace_pinned_check.hs",
@@ -4293,6 +4370,12 @@ test_execution_contract(
     visibility = ["PUBLIC"],
 )
 
+test_execution_contract(
+    name = "run_map_binary_execution_contract",
+    requirements_json = "{\"binary\": \"//exomonad/host:run_map_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"process\", \"members\": {\"all\": true}, \"resource_env\": [\"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"]}}, \"schema\": 1}",
+    visibility = ["PUBLIC"],
+)
+
 filegroup(
     name = "protocol_snapshot_sources",
     srcs = {"exomonad/host/" + source: source for source in glob(["src/generated/*"])},
@@ -4611,6 +4694,7 @@ filegroup(
         "exomonad/host/tests/exomonad_namespace_entry.rs": "tests/exomonad_namespace_entry.rs",
         "exomonad/host/tests/exomonad_workspace_check.rs": "tests/exomonad_workspace_check.rs",
         "exomonad/host/tests/host_protocol_acceptance.rs": "tests/host_protocol_acceptance.rs",
+        "exomonad/host/tests/run_map.rs": "tests/run_map.rs",
         "exomonad/host/tests/support/host_protocol/await_then_fail.hs": "tests/support/host_protocol/await_then_fail.hs",
         "exomonad/host/tests/support/host_protocol/operator_client.rs": "tests/support/host_protocol/operator_client.rs",
         "exomonad/host/tests/support/host_protocol/provider_http.rs": "tests/support/host_protocol/provider_http.rs",

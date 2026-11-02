@@ -760,6 +760,8 @@ def workspace_git_inputs():
 
 
 def test_runtime_inputs(package_name, target_name, unit=False):
+    if package_name == "exomonad-host" and target_name == "run_map" and not unit:
+        return RuntimeInputs()
     inputs = RuntimeInputs()
     env = inputs.env
     resource_env = inputs.resource_env

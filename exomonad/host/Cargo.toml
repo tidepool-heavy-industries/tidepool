@@ -25,6 +25,10 @@ test = false
 name = "host_protocol_acceptance"
 path = "tests/host_protocol_acceptance.rs"
 
+[[test]]
+name = "run_map"
+path = "tests/run_map.rs"
+
 [dependencies]
 tidepool.workspace = true
 async-trait = "0.1"

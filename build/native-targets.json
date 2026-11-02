@@ -1876,6 +1876,34 @@
         }
       }
     },
+    "//exomonad/host:run_map_binary": {
+      "aliases": {},
+      "contract": {
+        "binary": "//exomonad/host:run_map_binary",
+        "families": {
+          "ordinary": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "all": true
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          }
+        },
+        "schema": 1
+      },
+      "targets": {
+        "ordinary": {
+          "disposition": "ordinary",
+          "target": "//exomonad/host:run_map"
+        }
+      }
+    },
     "//exomonad/jev-integration:jev-integration_unit_tests_binary": {
       "aliases": {},
       "contract": {
@@ -4626,6 +4654,10 @@
         "host_protocol_acceptance": {
           "test": "//exomonad/host:host_protocol_acceptance",
           "test_build": "//exomonad/host:host_protocol_acceptance_binary"
+        },
+        "run_map": {
+          "test": "//exomonad/host:run_map",
+          "test_build": "//exomonad/host:run_map_binary"
         }
       },
       "libraries": {

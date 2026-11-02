@@ -1293,6 +1293,31 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.assertEqual(group["resource_env"]["EXOMONAD_NIX_BIN"],
                          "$(location toolchains//:exomonad_runtime_tools)/bin/nix")
 
+    def test_public_run_map_reader_uses_the_normal_library_without_runtime_resources(self):
+        metadata = json.loads(self.metadata.read_text())
+        facade = next(package for package in metadata["packages"] if package["name"] == "exomonad-host")
+        facade["targets"].append({
+            "name": "run_map", "kind": ["test"], "edition": "2021",
+            "src_path": str(self.root / "exomonad/host/tests/run_map.rs"),
+        })
+        self.metadata.write_text(json.dumps(metadata))
+        source = "#[test] fn partial_map() { let _ = exomonad_host::run_map::Limits::default(); }\n"
+        self.write("exomonad/host/tests/run_map.rs", source)
+        result = self.generate("--package", "exomonad-host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        group = self.rule("exomonad/host", "run_map", "tidepool_rust_isolated_test")
+        family = self.family_for_rule("exomonad/host", group)
+        self.assertEqual(family["compiler"], "none")
+        self.assertEqual(family["isolation"], "process")
+        self.assertEqual(group.get("resources", []), [])
+        self.assertEqual(group.get("resource_env", {}), {})
+        self.assertFalse(group.get("haskell_worker", False))
+        self.assertIn(":exomonad_host", group["deps"])
+        integration = self.rule("exomonad/host", "run_map_sources", "rust_filegroup")
+        self.assertEqual(set(integration["mapped_srcs"]), {"Cargo.toml", "tests/run_map.rs"})
+        library = self.rule("exomonad/host", "exomonad_host_sources", "rust_filegroup")
+        self.assertNotIn("tests/run_map.rs", library["mapped_srcs"])
+
     def test_public_protocol_driver_uses_one_bundle_without_outer_compiler(self):
         metadata = json.loads(self.metadata.read_text())
         facade = next(package for package in metadata["packages"] if package["name"] == "exomonad-host")
