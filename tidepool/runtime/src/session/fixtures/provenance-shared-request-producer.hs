@@ -1,1 +1,2 @@
-_ <- Shared.emit "original input"
+let sharedProducer :: Int -> Eff '[Replies] ()
+    sharedProducer _ = Shared.emit "original input"

@@ -2882,27 +2882,78 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
         include,
     ));
     let session = SessionId(1791);
-    let library = SessionLib::open(session, root.path(), ModuleEnv::standalone_default())
-        .unwrap()
-        .with_validation_include(recipe.include.clone());
-    let view = PersistentSession::new(Some(library), crate::DEFAULT_NURSERY_SIZE)
-        .compile_view_in(ScopeId::ROOT)
+    let mut source = InputFixture::fresh_in(session, &root, &recipe);
+    let actual_source = source.public_source.original_source().clone();
+    let execution = begin_fixture_execution(&mut source);
+    source
+        .set_run_context(SessionRunContext {
+            lexical_scope: execution.private_scope(),
+            ..source.public_context()
+        })
         .unwrap();
-    let producer = compiled(compile_turn(
-        &view,
-        &recipe,
+    let source_text = format!(
+        "{}\n{}",
+        include_str!("fixtures/provenance-shared-request-receiver.hs"),
         include_str!("fixtures/provenance-shared-request-producer.hs"),
-        &[],
+    );
+    let checked = check_fixture_cell(&mut source, &recipe, &source_text, execution.clone(), 0);
+    assert_eq!(checked.checked.items.len(), 2);
+    let (receiver_bound, receiver_code, receiver_reservation) =
+        checked.compile_binding(&mut source, 0);
+    assert_eq!(receiver_bound.len(), 3);
+    assert!(matches!(
+        source_action(&mut source, |source, settlement| {
+            source.run_projected_bind_with_sites(
+                "sharedSiteReceiver",
+                receiver_code.code(),
+                &receiver_bound,
+                receiver_reservation.value_generation().unwrap(),
+                settlement,
+            )
+        })
+        .unwrap(),
+        ResidentOutcome::BindingsCommitted { .. }
     ));
-    assert_startup_origin("shared-site producer", &producer, true);
-    let fixture = InputFixture {
-        root,
-        session,
-        recipe,
-        producer,
+    let receiver = source
+        .retain_visible_binding_custody("sharedReceiver")
+        .unwrap()
+        .unwrap();
+    let receiver_original = Arc::clone(&receiver.provenance);
+    let receiver_parcel = source.export_custody(receiver).unwrap();
+    let (producer_bound, producer, producer_reservation) = checked.compile_binding(&mut source, 1);
+    let [producer_binder] = producer_bound.as_slice() else {
+        panic!("one genuine request-producing callable")
     };
-    let mut source = fixture.fresh();
-    let reservation = fixture.start(&mut source);
+    assert!(matches!(
+        source_action(&mut source, |source, settlement| {
+            source.run_bind_with_sites(
+                "sharedSiteProducer",
+                producer.code(),
+                producer_binder,
+                producer_reservation.value_generation().unwrap(),
+                settlement,
+            )
+        })
+        .unwrap(),
+        ResidentOutcome::Completed { .. }
+    ));
+    let action = source
+        .retain_visible_binding_custody("sharedProducer")
+        .unwrap()
+        .unwrap();
+    let reservation = suspended(
+        source_action(&mut source, |source, settlement| {
+            source.run_rooted_entry(
+                "sharedSiteRequest",
+                action,
+                1,
+                RealmId::ROOT,
+                None,
+                settlement,
+            )
+        })
+        .unwrap(),
+    );
     let submission = settle_request_reservation(&mut source, reservation, 1);
     let payload = source
         .live_payload_handle(submission.cont_id())
@@ -2911,24 +2962,17 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
     let original = Arc::clone(&payload.provenance);
     let parcel = source.export_custody(payload).unwrap();
     let receiver_root = tempfile::tempdir().unwrap();
-    let library = SessionLib::open(
-        SessionId(1792),
-        receiver_root.path(),
-        ModuleEnv::standalone_default(),
-    )
-    .unwrap()
-    .with_validation_include(fixture.recipe.include.clone());
-    let mut destination = InputFixture::fresh_with_receiver(
-        library,
-        &fixture.recipe,
-        include_str!("fixtures/provenance-shared-request-receiver.hs"),
-        3,
-    );
+    let mut destination = InputFixture::fresh_in(SessionId(1792), &receiver_root, &recipe);
     let receiver = destination
-        .retain_visible_binding_custody("activationReceiver")
-        .unwrap()
+        .import_parcel(receiver_parcel, RealmId::ROOT)
         .unwrap();
-    let receiver_original = Arc::clone(&receiver.provenance);
+    assert!(Arc::ptr_eq(&receiver.provenance, &receiver_original));
+    let fixture = InputFixture {
+        root,
+        session,
+        recipe,
+        producer,
+    };
     let overlap = original
         .authenticated_inputs
         .iter()
@@ -2956,6 +3000,15 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
                 .same_authenticated_execution(&right.execution),
             "different original output environments survive issuance"
         );
+        for provenance in [&original, &receiver_original] {
+            assert!(
+                Arc::ptr_eq(
+                    &provenance.original_sources.require_unique(*site).unwrap(),
+                    &actual_source,
+                ),
+                "installed values retain the actual producing source"
+            );
+        }
     }
     let mut composed = (*receiver_original).clone();
     composed
@@ -3047,8 +3100,8 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
     ));
     assert!(unchanged.same_selected_acquisitions(&receiver_original));
 
-    drop(source);
     let imported = destination.import_parcel(parcel, RealmId::ROOT).unwrap();
+    assert!(Arc::ptr_eq(&imported.provenance, &original));
     let activation = suspended(
         source_action(&mut destination, |destination, settlement| {
             destination.run_rooted_application(
@@ -3069,6 +3122,14 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
     );
     let parked = destination.parked_program_provenance(&activation).unwrap();
     assert!(parked.same_selected_acquisitions(&composed));
+    assert!(Arc::ptr_eq(
+        &parked.original_sources.require_unique(demanded).unwrap(),
+        &actual_source,
+    ));
+    assert!(
+        !Arc::ptr_eq(&actual_source, destination.public_source.original_source(),),
+        "the receiving source cannot restamp the transferred site"
+    );
     let expected = parked.authenticated_inputs[&demanded]
         .execution
         .contexts()
@@ -3125,8 +3186,16 @@ fn shared_request_site_composes_but_demands_unique_original_preview_context() {
         fixture.resume_activation(&mut destination, activation),
         ResidentOutcome::Completed { .. }
     ));
+    assert!(matches!(
+        settle_request_submission(&mut source, submission),
+        ResidentOutcome::Completed { .. }
+    ));
     drop(imported);
     drop(receiver);
+    source.set_run_context(source.public_context()).unwrap();
+    source.retire_scope(execution.private_scope());
+    assert_eq!(source.outstanding_custody(), 0);
+    assert_eq!(source.parked_count(), 0);
     assert_eq!(destination.outstanding_custody(), 0);
     assert_eq!(destination.parked_count(), 0);
 }
@@ -3286,20 +3355,14 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
     let reobserved = outputs
         .iter()
         .map(|output| {
-            source_action(&mut source, |source, _| {
-                source
-                    .admit_turn_code_in(
-                        source.run_context.lexical_scope,
-                        output.code(),
-                        TurnInstallationAdmission::Compilation,
-                    )
-                    .and_then(|admission| {
-                        source
-                            .provenance_for(&admission)
-                            .map(|prepared| prepared.metadata)
-                    })
-                    .unwrap()
-            })
+            let code = output.code();
+            let mut metadata = code
+                .provenance
+                .get()
+                .expect("actual installation populated the immutable plan")
+                .instantiate(&source.display_owners);
+            Arc::make_mut(&mut metadata).original_sources = NativeSourceCustody::default();
+            metadata
         })
         .collect::<Vec<_>>();
     for (output, retained) in outputs.iter().zip(&reobserved) {
@@ -3413,54 +3476,20 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
         let [binder] = bound.as_slice() else {
             panic!("retained import control binds one alias");
         };
-        assert!(matches!(
-            source_action(&mut source, |source, settlement| source
-                .run_bind_with_sites(
-                    "retainedSiteAlias",
+        let before_run = source_action(&mut source, |source, _| {
+            source
+                .admit_turn_code_in(
+                    source.run_context.lexical_scope,
                     compiled.code(),
-                    binder,
-                    reservation.value_generation().unwrap(),
-                    settlement,
-                ))
-            .unwrap(),
-            ResidentOutcome::Completed { .. }
-        ));
-        let original = source
-            .state
-            .binding_provenance(binder.var_id)
-            .unwrap()
-            .clone();
-        assert_eq!(
-            original
-                .authenticated_inputs
-                .keys()
-                .copied()
-                .collect::<std::collections::BTreeSet<_>>(),
-            *expected_sites,
-            "implicit retained imports carry exactly their original authority"
-        );
-        assert!(
-            same_selected_input_contexts(
-                &source_action(&mut source, |source, _| {
+                    TurnInstallationAdmission::Compilation,
+                )
+                .and_then(|admission| {
                     source
-                        .admit_turn_code_in(
-                            source.run_context.lexical_scope,
-                            compiled.code(),
-                            TurnInstallationAdmission::Compilation,
-                        )
-                        .and_then(|admission| {
-                            source
-                                .provenance_for(&admission)
-                                .map(|prepared| prepared.metadata)
-                        })
-                        .unwrap()
-                        .authenticated_inputs
-                        .clone()
-                }),
-                &original.authenticated_inputs
-            ),
-            "warm immutable plans still instantiate current retained binding lineage"
-        );
+                        .provenance_for(&admission)
+                        .map(|prepared| prepared.metadata)
+                })
+                .unwrap()
+        });
         if index == 0 {
             let previous = source.run_context();
             let sibling = begin_fixture_execution(&mut source);
@@ -3530,11 +3559,48 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
                             .authenticated_inputs
                             .clone()
                     }),
-                    &original.authenticated_inputs
+                    &before_run.authenticated_inputs
                 ),
                 "failed and retired scope observations do not poison the immutable plan"
             );
         }
+        assert!(matches!(
+            source_action(&mut source, |source, settlement| source
+                .run_bind_with_sites(
+                    "retainedSiteAlias",
+                    compiled.code(),
+                    binder,
+                    reservation.value_generation().unwrap(),
+                    settlement,
+                ))
+            .unwrap(),
+            ResidentOutcome::Completed { .. }
+        ));
+        let original = source
+            .state
+            .binding_provenance(binder.var_id)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            original
+                .authenticated_inputs
+                .keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            *expected_sites,
+            "implicit retained imports carry exactly their original authority"
+        );
+        assert!(
+            compiled.code().provenance.get().is_some(),
+            "successful installation retains the already observed immutable plan"
+        );
+        assert!(
+            same_selected_input_contexts(
+                &before_run.authenticated_inputs,
+                &original.authenticated_inputs,
+            ),
+            "the one successful run retains its unconsumed admission's binding lineage"
+        );
     }
 
     let mut config = Config::default();
