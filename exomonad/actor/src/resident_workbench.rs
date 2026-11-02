@@ -221,11 +221,54 @@ fn compiler_owner_wrapper_size_does_not_scale_with_operation_state() {
     assert_eq!(std::mem::size_of_val(&large), std::mem::size_of_val(&small));
 }
 
+#[cfg(test)]
+#[test]
+fn execution_owner_scope_layout_is_independent_of_operation_state() {
+    fn output_size<A, F: std::future::Future>(_: impl FnOnce(A) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+    fn operation<const N: usize>() -> impl std::future::Future<Output = ()> {
+        let payload = [0_u8; N];
+        async move {
+            std::future::pending::<()>().await;
+            std::hint::black_box(payload);
+        }
+    }
+    // The large suspended state must be real, but never constructed or polled
+    // by this layout control. Native stack safety also needs hosted execution.
+    assert!(output_size(|()| operation::<65536>()) > output_size(|()| operation::<1>()));
+    macro_rules! check_owner {
+        ($owner:ty) => {
+            assert_eq!(
+                output_size(|owner: &'static $owner| owner.scope(operation::<1>())),
+                output_size(|owner: &'static $owner| owner.scope(operation::<65536>())),
+                concat!(
+                    stringify!($owner),
+                    " must heap-own child state before composing scopes"
+                ),
+            );
+        };
+    }
+    check_owner!(ActivationPrivateGuard);
+    check_owner!(NotebookExecutionRegistration);
+    check_owner!(ParkedHoleAbortRegistration);
+    assert_eq!(
+        output_size(|cancel| with_invocation_cancellation(cancel, operation::<1>())),
+        output_size(|cancel| with_invocation_cancellation(cancel, operation::<65536>())),
+        "cancellation scopes must not embed child operation state",
+    );
+    assert_eq!(
+        output_size(|control| with_execution_control(control, operation::<1>())),
+        output_size(|control| with_execution_control(control, operation::<65536>())),
+        "execution control must retain the bounded cancellation scope",
+    );
+}
+
 pub(crate) fn with_invocation_cancellation<T>(
     cancel: Arc<std::sync::atomic::AtomicBool>,
     operation: impl std::future::Future<Output = T>,
 ) -> impl std::future::Future<Output = T> {
-    INVOCATION_CANCEL.scope(cancel, operation)
+    INVOCATION_CANCEL.scope(cancel, Box::pin(operation))
 }
 
 pub(crate) fn with_execution_control<T>(
@@ -5046,10 +5089,17 @@ impl Drop for ActivationPrivateGuard {
 }
 
 impl ActivationPrivateGuard {
-    pub(crate) async fn scope<F: std::future::Future>(&self, operation: F) -> F::Output {
-        ACTIVATION_EXECUTION_OWNER
-            .scope(self.native.clone(), operation)
-            .await
+    #[inline(never)]
+    pub(crate) fn scope<'a, F: std::future::Future + 'a>(
+        &'a self,
+        operation: F,
+    ) -> impl std::future::Future<Output = F::Output> + 'a {
+        let operation = Box::pin(operation);
+        async move {
+            ACTIVATION_EXECUTION_OWNER
+                .scope(self.native.clone(), operation)
+                .await
+        }
     }
 }
 
@@ -6021,10 +6071,17 @@ impl NotebookExecutionRegistration {
         })
     }
 
-    pub(crate) async fn scope<F: std::future::Future>(&self, operation: F) -> F::Output {
-        self.compiler_owner
-            .scope(NOTEBOOK_EXECUTION_OWNER.scope(self.clone(), operation))
-            .await
+    #[inline(never)]
+    pub(crate) fn scope<'a, F: std::future::Future + 'a>(
+        &'a self,
+        operation: F,
+    ) -> impl std::future::Future<Output = F::Output> + 'a {
+        let operation = Box::pin(operation);
+        async move {
+            self.compiler_owner
+                .scope(NOTEBOOK_EXECUTION_OWNER.scope(self.clone(), operation))
+                .await
+        }
     }
 
     pub(crate) fn sync_scope<T>(&self, operation: impl FnOnce() -> T) -> T {
@@ -6300,12 +6357,19 @@ impl ParkedHoleAbortRegistration {
         }
     }
 
-    pub(crate) async fn scope<F: std::future::Future>(&self, operation: F) -> F::Output {
-        let compiler_owner = self.0.compiler_owner.get().cloned();
-        let scoped = SLOT_CONTINUATION_OWNER.scope(self.clone(), operation);
-        match compiler_owner {
-            Some(owner) => owner.scope(scoped).await,
-            None => scoped.await,
+    #[inline(never)]
+    pub(crate) fn scope<'a, F: std::future::Future + 'a>(
+        &'a self,
+        operation: F,
+    ) -> impl std::future::Future<Output = F::Output> + 'a {
+        let operation = Box::pin(operation);
+        async move {
+            let compiler_owner = self.0.compiler_owner.get().cloned();
+            let scoped = SLOT_CONTINUATION_OWNER.scope(self.clone(), operation);
+            match compiler_owner {
+                Some(owner) => owner.scope(scoped).await,
+                None => scoped.await,
+            }
         }
     }
 
@@ -19370,28 +19434,101 @@ pub(crate) mod request_tests {
             descriptor.session_context(crate::ActorRef::first(crate::ActorId(991))),
         );
         let registration = guard.registration();
+        let outer = crate::RetainedActorExit::new();
         let retained = crate::RetainedActorExit::new();
-        let operation = registration.scope(async {
-            crate::capabilities::CompilerOwnerScope::current()
-                .and_then(|scope| scope.admit_work())
-                .unwrap()
-        });
-        assert!(retained.compiler_close_observations().is_empty());
-        let guard = guard.with_compiler_owner(
-            services
-                .with_compiler_owner(CompilerCloseOwner::ActorLifecycle(retained.clone()))
-                .for_preparation(),
-        );
-        let ticket = operation.await;
-        assert!(crate::capabilities::CompilerOwnerScope::current().is_err());
-        assert!(matches!(
-            retained.compiler_close_observations().as_slice(),
-            [crate::termination::CompilerWorkClose::Pending]
-        ));
-        ticket.run(|close| {
-            close(tidepool_runtime::CompilerTransactionClose::NotStarted);
-        });
-        guard.disarm();
+        services
+            .with_compiler_owner(CompilerCloseOwner::ActorLifecycle(outer.clone()))
+            .for_preparation()
+            .scope(async {
+                let operation = registration.scope(async {
+                    crate::capabilities::CompilerOwnerScope::current()
+                        .and_then(|scope| scope.admit_work())
+                        .unwrap()
+                });
+                assert!(retained.compiler_close_observations().is_empty());
+                assert!(outer.compiler_close_observations().is_empty());
+                let guard = guard.with_compiler_owner(
+                    services
+                        .with_compiler_owner(CompilerCloseOwner::ActorLifecycle(retained.clone()))
+                        .for_preparation(),
+                );
+                let ticket = operation.await;
+                assert!(SLOT_CONTINUATION_OWNER.try_with(|_| ()).is_err());
+                assert!(matches!(
+                    retained.compiler_close_observations().as_slice(),
+                    [crate::termination::CompilerWorkClose::Pending]
+                ));
+                let outer_ticket = crate::capabilities::CompilerOwnerScope::current()
+                    .and_then(|scope| scope.admit_work())
+                    .unwrap();
+                assert!(matches!(
+                    outer.compiler_close_observations().as_slice(),
+                    [crate::termination::CompilerWorkClose::Pending]
+                ));
+                assert!(matches!(
+                    retained.compiler_close_observations().as_slice(),
+                    [crate::termination::CompilerWorkClose::Pending]
+                ));
+                outer_ticket
+                    .run(|close| close(tidepool_runtime::CompilerTransactionClose::NotStarted));
+                ticket.run(|close| close(tidepool_runtime::CompilerTransactionClose::NotStarted));
+                for owner in [&outer, &retained] {
+                    assert!(matches!(
+                        owner.compiler_close_observations().as_slice(),
+                        [crate::termination::CompilerWorkClose::Settled(
+                            tidepool_runtime::CompilerTransactionClose::NotStarted
+                        )]
+                    ));
+                }
+
+                struct Probe {
+                    registration: ParkedHoleAbortRegistration,
+                    polls: Arc<std::sync::atomic::AtomicUsize>,
+                    drops: Arc<std::sync::atomic::AtomicUsize>,
+                }
+                impl std::future::Future for Probe {
+                    type Output = ();
+                    fn poll(
+                        self: std::pin::Pin<&mut Self>,
+                        _: &mut std::task::Context<'_>,
+                    ) -> std::task::Poll<()> {
+                        SLOT_CONTINUATION_OWNER.with(|owner| {
+                            assert!(Arc::ptr_eq(&owner.0, &self.registration.0));
+                        });
+                        assert!(crate::capabilities::CompilerOwnerScope::current().is_ok());
+                        self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::task::Poll::Pending
+                    }
+                }
+                impl Drop for Probe {
+                    fn drop(&mut self) {
+                        self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                for poll_once in [false, true] {
+                    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let mut scoped = Box::pin(registration.scope(Probe {
+                        registration: registration.clone(),
+                        polls: polls.clone(),
+                        drops: drops.clone(),
+                    }));
+                    if poll_once {
+                        assert!(futures_util::poll!(scoped.as_mut()).is_pending());
+                    }
+                    assert!(SLOT_CONTINUATION_OWNER.try_with(|_| ()).is_err());
+                    assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 0);
+                    drop(scoped);
+                    assert_eq!(
+                        polls.load(std::sync::atomic::Ordering::SeqCst),
+                        usize::from(poll_once)
+                    );
+                    assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    assert!(SLOT_CONTINUATION_OWNER.try_with(|_| ()).is_err());
+                }
+                guard.disarm();
+            })
+            .await;
     }
 
     #[tokio::test]
