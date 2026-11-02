@@ -1221,10 +1221,11 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         family = self.family_for_rule("exomonad/host", group)
         self.assertEqual(family["compiler"], "none")
         self.assertEqual(family["isolation"], "delegated")
-        self.assertEqual(set(group["resources"]), {"//build/package:local_runtime", "//exomonad/examples/persona:seed"})
+        self.assertEqual(set(group["resources"]), {"//build/package:local_runtime", "//exomonad/examples/persona:seed", "toolchains//:jev_sources"})
         self.assertEqual(group["resource_env"], {
             "EXOMONAD_TEST_RUNTIME_BUNDLE": "$(location //build/package:local_runtime)",
             "EXOMONAD_PERSONA_SEED": "$(location //exomonad/examples/persona:seed)",
+            "TIDEPOOL_JEV_SOURCE_DIR": "$(location toolchains//:jev_sources)",
         })
         self.assertNotIn(":exomonad_host", group.get("deps", []))
         self.assertEqual(group["timeout"], 900)

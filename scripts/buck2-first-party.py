@@ -1309,7 +1309,8 @@ def homogeneous_execution_setup(package, directory, binary, target, *, execution
         inputs = RuntimeInputs(resource_env={
             "EXOMONAD_TEST_RUNTIME_BUNDLE": "$(location //build/package:local_runtime)",
             "EXOMONAD_PERSONA_SEED": "$(location //exomonad/examples/persona:seed)",
-        }, resources=["//build/package:local_runtime", "//exomonad/examples/persona:seed"])
+            "TIDEPOOL_JEV_SOURCE_DIR": "$(location toolchains//:jev_sources)",
+        }, resources=["//build/package:local_runtime", "//exomonad/examples/persona:seed", "toolchains//:jev_sources"])
         # Public init owns a 420s startup budget. Leave time for the bounded
         # 240s history and public stop before the runner's runaway safeguard.
         family = TestFamily(CompilerOwnership.NONE, inputs, {"all": True}, delegated=True, timeout=900)

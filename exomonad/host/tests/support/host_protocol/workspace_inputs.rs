@@ -65,13 +65,30 @@ impl Workspace {
             git,
         };
         workspace.git(&["init", "--quiet"]);
-        // An existing project flake belongs to its author. The selected history
-        // has no external Haskell source, so public new needs no network lock.
-        fs::write(
-            workspace.path.join("flake.nix"),
-            "{ outputs = { self }: {}; }\n",
-        )
-        .unwrap();
+        // The retained authored source imports Jev.Operators. Pin its core
+        // through the project's public flake source admission, using the
+        // source parcel declared by this test's execution contract.
+        let flake = if retained_reply_spec {
+            let source = PathBuf::from(
+                std::env::var_os("TIDEPOOL_JEV_SOURCE_DIR")
+                    .expect("declared Jev source parcel for retained Persona"),
+            )
+            .canonicalize()
+            .expect("declared Jev source directory");
+            assert!(
+                source.join("core/Jev/Core/Json.hs").is_file(),
+                "declared Jev parcel contains the imported core module"
+            );
+            let url = serde_json::to_string(&format!("path:{}", source.display()))
+                .unwrap()
+                .replace("${", "\\${");
+            format!(
+                "{{ inputs.jev-dsl = {{ url = {url}; flake = false; }}; outputs = _: {{}}; }}\n"
+            )
+        } else {
+            "{ outputs = { self }: {}; }\n".into()
+        };
+        fs::write(workspace.path.join("flake.nix"), flake).unwrap();
         workspace.cli(&["new"], None).await;
         let seed = PathBuf::from(
             std::env::var_os("EXOMONAD_PERSONA_SEED").expect("declared Persona source parcel"),
@@ -126,6 +143,11 @@ impl Workspace {
         let secret = workspace.root.join("browser-secret");
         fs::write(&secret, "public-protocol-session-secret-32-bytes").unwrap();
         let q = |path: &Path| toml::Value::String(path.to_string_lossy().into_owned()).to_string();
+        let flake_sources = if retained_reply_spec {
+            "[haskell.flake_sources]\njev-dsl = [\"core\"]\n"
+        } else {
+            ""
+        };
         let config = format!(
             r#"[defaults]
 model = {{ backend = "deepseek", model = "deepseek-flash" }}
@@ -134,7 +156,7 @@ reasoning = {{ backend = "deepseek", effort = "high" }}
 source_roots = [".", "workspace"]
 modules = ["AgentSpec", "Persona.FileTools", "Persona.Patch", "Persona.Memory", "Persona.Spec", "Persona.Orientation", "Persona.Context"]
 spec = "AgentSpec.agentSpec"
-[prompts]
+{flake_sources}[prompts]
 base = "prompts/base.md"
 agent = "prompts/agent.md"
 api_guide = "prompts/api-guide.md"

@@ -1859,6 +1859,7 @@
             "resource_env": [
               "EXOMONAD_PERSONA_SEED",
               "EXOMONAD_TEST_RUNTIME_BUNDLE",
+              "TIDEPOOL_JEV_SOURCE_DIR",
               "TIDEPOOL_TEST_SYSTEMCTL",
               "TIDEPOOL_TEST_SYSTEMD_RUN"
             ],

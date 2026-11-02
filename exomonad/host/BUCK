@@ -1587,10 +1587,12 @@ tidepool_rust_isolated_test(
     resources = [
         "//build/package:local_runtime",
         "//exomonad/examples/persona:seed",
+        "toolchains//:jev_sources",
     ],
     resource_env = {
         "EXOMONAD_PERSONA_SEED": "$(location //exomonad/examples/persona:seed)",
         "EXOMONAD_TEST_RUNTIME_BUNDLE": "$(location //build/package:local_runtime)",
+        "TIDEPOOL_JEV_SOURCE_DIR": "$(location toolchains//:jev_sources)",
     },
     jobs = 1,
     timeout = 900,
@@ -4279,7 +4281,7 @@ test_execution_contract(
 
 test_execution_contract(
     name = "host_protocol_acceptance_binary_execution_contract",
-    requirements_json = "{\"binary\": \"//exomonad/host:host_protocol_acceptance_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"delegated\", \"members\": {\"all\": true}, \"resource_env\": [\"EXOMONAD_PERSONA_SEED\", \"EXOMONAD_TEST_RUNTIME_BUNDLE\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"], \"service_slice\": \"tidepool-completion-build.slice\"}}, \"schema\": 1}",
+    requirements_json = "{\"binary\": \"//exomonad/host:host_protocol_acceptance_binary\", \"families\": {\"ordinary\": {\"compiler\": \"none\", \"disposition\": \"ordinary\", \"env\": {}, \"isolation\": \"delegated\", \"members\": {\"all\": true}, \"resource_env\": [\"EXOMONAD_PERSONA_SEED\", \"EXOMONAD_TEST_RUNTIME_BUNDLE\", \"TIDEPOOL_JEV_SOURCE_DIR\", \"TIDEPOOL_TEST_SYSTEMCTL\", \"TIDEPOOL_TEST_SYSTEMD_RUN\"], \"service_slice\": \"tidepool-completion-build.slice\"}}, \"schema\": 1}",
     visibility = ["PUBLIC"],
 )
 
