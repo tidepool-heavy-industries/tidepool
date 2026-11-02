@@ -42,3 +42,11 @@ Optional resource-observation publication failure joins that aggregate after
 authenticated compiler selection; it never prevents independent cleanup.
 Missing receipts, failed publication and lost compiler owners never become
 success through process absence.
+
+Startup observation carries the supervisor-selected root and its terminal result
+independently of browser attachment. The graph and exact retirement event feed
+the same snapshot owner. Root terminals are sticky for that incarnation; only
+explicit root replacement resets readiness. Persist the initial watch snapshot
+as well as changes, and check the latest selection before admitting queued
+readiness. A matching root terminal before readiness remains the typed primary
+startup cause through host exit and cleanup settlement.

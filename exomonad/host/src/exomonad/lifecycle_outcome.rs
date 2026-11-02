@@ -111,6 +111,10 @@ enum Cause {
     StartupObservationFailed {
         message: String,
     },
+    StartupRootTerminated {
+        root: exomonad_actor::ActorRef,
+        terminal: exomonad_actor::ActorTerminal,
+    },
     StartupHostExited {
         pane: String,
         exit_status: Option<i32>,
@@ -201,6 +205,12 @@ impl Failure {
             HostCommandError::StartupObservationFailed(error) => {
                 Self::cause(Cause::StartupObservationFailed {
                     message: error.to_string(),
+                })
+            }
+            HostCommandError::StartupRootTerminated { root, terminal } => {
+                Self::cause(Cause::StartupRootTerminated {
+                    root: *root,
+                    terminal: terminal.clone(),
                 })
             }
             HostCommandError::StartupHostExited { pane, exit_status } => {
@@ -759,40 +769,75 @@ mod tests {
     #[test]
     fn startup_report_keeps_primary_partial_cleanup_and_publication_independent() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("startup.json");
-        let primary =
-            HostCommandError::BootRefusal(super::super::boot_refusal("retained source absent"));
-        let failure =
-            HostCommandError::StartupSettlement(Box::new(super::super::StartupSettlementFailure {
-                primary,
-                cleanup: Err(RunCleanupFailure {
-                    additional_failures: Vec::new(),
-                    host_shutdown_receipt: None,
-                    stage: RunCleanupStage::CompilerRetirement,
-                    confirmed_stages: vec![RunCleanupStage::HostStop, RunCleanupStage::HostRelease],
+        for root_failure in [false, true] {
+            let path = directory
+                .path()
+                .join(format!("startup-{root_failure}.json"));
+            let primary = if root_failure {
+                HostCommandError::StartupRootTerminated {
+                    root: exomonad_actor::ActorRef::first(exomonad_actor::ActorId(7)),
+                    terminal: exomonad_actor::ActorTerminal {
+                        kind: exomonad_actor::ActorExitKind::Failed,
+                        summary: "root preparation failed".into(),
+                        diagnostic: Some(tidepool_toolchain::failclass::FailureEnvelope::new(
+                            tidepool_toolchain::failclass::FailureClass::UserHaskell,
+                            tidepool_toolchain::failclass::Phase::Compile,
+                            "Could not find module Missing.Authored.Module".into(),
+                        )),
+                    },
+                }
+            } else {
+                HostCommandError::BootRefusal(super::super::boot_refusal("retained source absent"))
+            };
+            let failure = HostCommandError::StartupSettlement(Box::new(
+                super::super::StartupSettlementFailure {
+                    primary,
+                    cleanup: Err(RunCleanupFailure {
+                        additional_failures: Vec::new(),
+                        host_shutdown_receipt: None,
+                        stage: RunCleanupStage::CompilerRetirement,
+                        confirmed_stages: vec![
+                            RunCleanupStage::HostStop,
+                            RunCleanupStage::HostRelease,
+                        ],
+                        compiler_owner: directory.path().join("compiler-owner"),
+                        source: std::io::Error::other("STOP observer lost").into(),
+                    }),
+                    status_publication: Some(std::io::Error::other("status write failed").into()),
                     compiler_owner: directory.path().join("compiler-owner"),
-                    source: std::io::Error::other("STOP observer lost").into(),
-                }),
-                status_publication: Some(std::io::Error::other("status write failed").into()),
-                compiler_owner: directory.path().join("compiler-owner"),
-            }));
-        let code = failure.exit_code();
-        let result = ReportSink::reserve(&path)
-            .unwrap()
-            .finish(Operation::Init, Err(failure));
-        assert_eq!(result.unwrap_err().exit_code(), code);
-        let report: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(report["result"]["primary"]["kind"], "boot_refusal");
-        assert_eq!(report["result"]["cleanup"]["stage"], "compiler_retirement");
-        assert_eq!(
-            report["result"]["cleanup"]["confirmed_stages"],
-            serde_json::json!(["host_stop", "host_release"])
-        );
-        assert_eq!(
-            report["result"]["status_publication_error"],
-            "status write failed"
-        );
+                },
+            ));
+            let code = failure.exit_code();
+            let result = ReportSink::reserve(&path)
+                .unwrap()
+                .finish(Operation::Init, Err(failure));
+            assert_eq!(result.unwrap_err().exit_code(), code);
+            let report: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                report["result"]["primary"]["kind"],
+                if root_failure {
+                    "startup_root_terminated"
+                } else {
+                    "boot_refusal"
+                }
+            );
+            if root_failure {
+                assert_eq!(
+                    report["result"]["primary"]["terminal"]["diagnostic"]["message"],
+                    "Could not find module Missing.Authored.Module"
+                );
+            }
+            assert_eq!(report["result"]["cleanup"]["stage"], "compiler_retirement");
+            assert_eq!(
+                report["result"]["cleanup"]["confirmed_stages"],
+                serde_json::json!(["host_stop", "host_release"])
+            );
+            assert_eq!(
+                report["result"]["status_publication_error"],
+                "status write failed"
+            );
+        }
     }
 
     #[test]

@@ -900,11 +900,25 @@ fn append_inheritance_authority(instructions: &mut String) {
     instructions.push_str("\nInherited parent bindings do not grant parent authority; the runtime policy above governs this actor.\n");
 }
 
+/// The selected root is observed before browser attachment filtering. Absence
+/// of a terminal is only absence of an observation, never proof of liveness.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RootActorObservation {
+    pub actor: ActorRef,
+    pub terminal: Option<ActorTerminal>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostActorObservation {
+    pub root: RootActorObservation,
+    pub actors: Vec<harness::server::HostActorProjection>,
+}
+
 #[derive(Debug, Clone)]
 pub enum ActorHostReadiness {
     /// Current actor availability is independent of browser listener readiness.
     ActorsObserved {
-        actors: watch::Receiver<Vec<harness::server::HostActorProjection>>,
+        actors: watch::Receiver<HostActorObservation>,
     },
     /// Coordination failed; the native application may still be alive.
     CoordinationFailed { root: ActorRef, error: String },

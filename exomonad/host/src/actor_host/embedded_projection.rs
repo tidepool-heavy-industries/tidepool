@@ -129,7 +129,7 @@ pub(super) struct EmbeddedProjection {
     // so a terminal actor remains linked to its exact history head in the snapshot.
     // Cold restart cannot reconstruct these associations from logical paths alone.
     conversations: HashMap<ActorRef, ConversationObservation>,
-    published_actors: Option<watch::Sender<Vec<HostActorProjection>>>,
+    published_actors: Option<watch::Sender<super::HostActorObservation>>,
 }
 
 struct ConversationObservation {
@@ -140,6 +140,71 @@ struct ConversationObservation {
 }
 
 impl EmbeddedProjection {
+    /// Root selection changes synchronously with the admitted installation,
+    /// before provider attachment can await or a queued readiness is consumed.
+    pub(super) fn select_root(
+        &mut self,
+        root: ActorRef,
+        terminal: Option<exomonad_actor::ActorTerminal>,
+        observation: &tokio::sync::mpsc::UnboundedSender<super::ActorHostReadiness>,
+    ) {
+        let actors = self
+            .published_actors
+            .as_ref()
+            .map(|sender| sender.borrow().actors.clone())
+            .unwrap_or_default();
+        self.publish_observation(
+            observation,
+            super::RootActorObservation {
+                actor: root,
+                terminal,
+            },
+            actors,
+        );
+    }
+
+    pub(super) fn observe_retired(
+        &mut self,
+        actor: ActorRef,
+        terminal: &exomonad_actor::ActorTerminal,
+        observation: &tokio::sync::mpsc::UnboundedSender<super::ActorHostReadiness>,
+    ) {
+        if self
+            .published_actors
+            .as_ref()
+            .is_some_and(|published| published.borrow().root.actor == actor)
+        {
+            self.select_root(actor, Some(terminal.clone()), observation);
+        }
+    }
+
+    fn publish_observation(
+        &mut self,
+        observation: &tokio::sync::mpsc::UnboundedSender<super::ActorHostReadiness>,
+        mut root: super::RootActorObservation,
+        actors: Vec<HostActorProjection>,
+    ) {
+        if let Some(published) = &self.published_actors {
+            published.send_if_modified(|previous| {
+                if previous.root.actor == root.actor && previous.root.terminal.is_some() {
+                    root.terminal = previous.root.terminal.clone();
+                }
+                let next = super::HostActorObservation { root, actors };
+                if *previous == next {
+                    return false;
+                }
+                *previous = next;
+                true
+            });
+        } else {
+            let (published, actors) = watch::channel(super::HostActorObservation { root, actors });
+            observation
+                .send(super::ActorHostReadiness::ActorsObserved { actors })
+                .ok();
+            self.published_actors = Some(published);
+        }
+    }
+
     pub(super) fn attached(&mut self, actor: ActorRef, identity: &HostIdentity) {
         self.conversations
             .entry(actor)
@@ -311,6 +376,7 @@ impl EmbeddedProjection {
         control: &ServerControl,
         observation: &tokio::sync::mpsc::UnboundedSender<super::ActorHostReadiness>,
         run: &str,
+        root: ActorRef,
         nodes: &[ActorGraphNode],
         states: &LifecycleState,
         active_round_for: impl Fn(ActorRef) -> Option<EmbeddedRoundId>,
@@ -318,6 +384,12 @@ impl EmbeddedProjection {
         inference_for: impl Fn(&HostIdentity) -> Result<HostInferenceState, harness::store::StoreError>,
         history_finished_for: impl Fn(ActorRef) -> bool,
     ) -> Result<(), harness::store::StoreError> {
+        let terminal = nodes
+            .iter()
+            .find(|node| node.actor == root)
+            .and_then(ActorGraphNode::terminal)
+            .cloned();
+        self.select_root(root, terminal.clone(), observation);
         for node in nodes {
             if let Some(observation) = self.conversations.get_mut(&node.actor) {
                 observation.inference = if node.terminal().is_some() || observation.frozen {
@@ -339,21 +411,14 @@ impl EmbeddedProjection {
             head_for,
             history_finished_for,
         )?;
-        if let Some(published) = &self.published_actors {
-            published.send_if_modified(|previous| {
-                if *previous == actors {
-                    return false;
-                }
-                previous.clone_from(&actors);
-                true
-            });
-        } else {
-            let (published, actors) = watch::channel(actors.clone());
-            observation
-                .send(super::ActorHostReadiness::ActorsObserved { actors })
-                .ok();
-            self.published_actors = Some(published);
-        }
+        self.publish_observation(
+            observation,
+            super::RootActorObservation {
+                actor: root,
+                terminal,
+            },
+            actors.clone(),
+        );
         control.update_host_projection(run.to_owned(), actors, conversations);
         Ok(())
     }
@@ -412,6 +477,147 @@ mod tests {
     }
 
     #[test]
+    fn retirement_observation_preserves_selected_root_diagnostic_and_refuses_child() {
+        let (observations, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut projection = EmbeddedProjection::default();
+        projection.select_root(actor(1), None, &observations);
+        let super::super::ActorHostReadiness::ActorsObserved { mut actors } =
+            received.try_recv().unwrap()
+        else {
+            panic!("missing snapshot")
+        };
+        actors.borrow_and_update();
+        let terminal = ActorTerminal {
+            kind: ActorExitKind::Failed,
+            summary: "root preparation failed".into(),
+            diagnostic: Some(tidepool_toolchain::failclass::FailureEnvelope::new(
+                tidepool_toolchain::failclass::FailureClass::UserHaskell,
+                tidepool_toolchain::failclass::Phase::Compile,
+                "Could not find module Missing.Authored.Module".into(),
+            )),
+        };
+        projection.observe_retired(actor(2), &terminal, &observations);
+        assert!(!actors.has_changed().unwrap());
+        projection.observe_retired(actor(1), &terminal, &observations);
+        assert!(actors.has_changed().unwrap());
+        assert_eq!(
+            actors.borrow_and_update().root.terminal,
+            Some(terminal.clone())
+        );
+        assert!(actors.borrow().actors.is_empty());
+        projection.select_root(actor(1), None, &observations);
+        assert!(!actors.has_changed().unwrap());
+        projection.select_root(actor(2), None, &observations);
+        actors.borrow_and_update();
+        projection.observe_retired(actor(1), &terminal, &observations);
+        assert!(!actors.has_changed().unwrap());
+        assert_eq!(actors.borrow().root.actor, actor(2));
+        assert!(actors.borrow().root.terminal.is_none());
+    }
+
+    #[test]
+    fn selected_root_terminal_precedes_browser_filter_and_projection_failure() {
+        let (_, control, _) = harness::server::server(std::path::PathBuf::new());
+        let (observations, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut projection = EmbeddedProjection::default();
+        let mut root = node(1, None, true);
+        let terminal = ActorTerminal {
+            kind: ActorExitKind::Failed,
+            summary: "root preparation failed".into(),
+            diagnostic: None,
+        };
+        root.lifecycle = Some(exomonad_actor::ActorLifecycle::Exited(terminal.clone()));
+        projection
+            .publish(
+                &control,
+                &observations,
+                "run",
+                actor(1),
+                &[root.clone()],
+                &LifecycleState::default(),
+                |_| None,
+                |_| Ok(None),
+                |_| Ok(HostInferenceState::Idle),
+                |_| true,
+            )
+            .unwrap();
+        let super::super::ActorHostReadiness::ActorsObserved { mut actors } =
+            received.try_recv().unwrap()
+        else {
+            panic!("missing snapshot")
+        };
+        let snapshot = actors.borrow_and_update().clone();
+        assert!(
+            snapshot.actors.is_empty(),
+            "unattached root remains omitted from browser rows"
+        );
+        assert_eq!(snapshot.root.terminal, Some(terminal.clone()));
+        projection
+            .publish(
+                &control,
+                &observations,
+                "run",
+                actor(1),
+                &[],
+                &LifecycleState::default(),
+                |_| None,
+                |_| Ok(None),
+                |_| Ok(HostInferenceState::Idle),
+                |_| true,
+            )
+            .unwrap();
+        assert!(
+            !actors.has_changed().unwrap(),
+            "missing graph row cannot erase a terminal"
+        );
+        projection.select_root(actor(2), None, &observations);
+        assert!(actors.has_changed().unwrap());
+        assert_eq!(actors.borrow_and_update().root.actor, actor(2));
+        assert!(actors.borrow().root.terminal.is_none());
+        // A child terminal is not the selected root's terminal.
+        projection
+            .publish(
+                &control,
+                &observations,
+                "run",
+                actor(2),
+                &[root.clone(), node(2, None, true)],
+                &LifecycleState::default(),
+                |_| None,
+                |_| Ok(None),
+                |_| Ok(HostInferenceState::Idle),
+                |_| true,
+            )
+            .unwrap();
+        assert!(actors.borrow().root.terminal.is_none());
+        projection.attached(
+            actor(3),
+            &HostIdentity {
+                run: "run".into(),
+                actor: AgentPath("/child".into()),
+                incarnation: "1".into(),
+            },
+        );
+        let mut next = node(2, None, true);
+        next.lifecycle = Some(exomonad_actor::ActorLifecycle::Exited(terminal.clone()));
+        let failed = projection.publish(
+            &control,
+            &observations,
+            "run",
+            actor(2),
+            &[next, node(3, Some(actor(2)), true)],
+            &LifecycleState::default(),
+            |_| None,
+            |_| Err(harness::store::StoreError::MissingRequest("corrupt".into())),
+            |_| Ok(HostInferenceState::Idle),
+            |_| false,
+        );
+        assert!(failed.is_err());
+        assert_eq!(actors.borrow().root.actor, actor(2));
+        assert_eq!(actors.borrow().root.terminal, Some(terminal));
+    }
+
+    #[test]
     fn host_observation_reports_actor_loss_and_suppresses_unchanged_projection() {
         let (_, control, _) = harness::server::server(std::path::PathBuf::new());
         let (observations, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -429,6 +635,7 @@ mod tests {
                     &control,
                     &observations,
                     "run",
+                    actor(1),
                     &[root.clone()],
                     &LifecycleState::default(),
                     |_| None,
@@ -443,9 +650,13 @@ mod tests {
         else {
             panic!("the projection must publish its typed actor observation");
         };
-        assert_eq!(actors.borrow()[0].lifecycle, HostActorLifecycle::Waiting);
+        actors.borrow_and_update();
         assert_eq!(
-            actors.borrow()[0].inference,
+            actors.borrow().actors[0].lifecycle,
+            HostActorLifecycle::Waiting
+        );
+        assert_eq!(
+            actors.borrow().actors[0].inference,
             Some((&HostInferenceState::Idle).into())
         );
         assert!(!actors.has_changed().unwrap());
@@ -461,6 +672,7 @@ mod tests {
                 &control,
                 &observations,
                 "run",
+                actor(1),
                 &[root.clone()],
                 &LifecycleState::default(),
                 |_| None,
@@ -476,14 +688,14 @@ mod tests {
         assert!(received.try_recv().is_err());
         assert!(actors.has_changed().unwrap());
         assert_eq!(
-            actors.borrow_and_update()[0].lifecycle,
+            actors.borrow_and_update().actors[0].lifecycle,
             HostActorLifecycle::Waiting
         );
         assert_eq!(
-            actors.borrow()[0].inference,
+            actors.borrow().actors[0].inference,
             Some((&HostInferenceState::Blocked { block }).into())
         );
-        assert!(actors.borrow()[0].terminal.is_none());
+        assert!(actors.borrow().actors[0].terminal.is_none());
         root.lifecycle = Some(exomonad_actor::ActorLifecycle::Exited(ActorTerminal {
             kind: ActorExitKind::Failed,
             summary: "runtime failed".into(),
@@ -494,6 +706,7 @@ mod tests {
                 &control,
                 &observations,
                 "run",
+                actor(1),
                 &[root],
                 &LifecycleState::default(),
                 |_| None,
@@ -504,7 +717,8 @@ mod tests {
             .unwrap();
         assert!(received.try_recv().is_err());
         assert!(actors.has_changed().unwrap());
-        let actors = actors.borrow_and_update();
+        let observation = actors.borrow_and_update();
+        let actors = &observation.actors;
         assert_eq!(actors[0].lifecycle, HostActorLifecycle::Lost);
         let terminal = actors[0].terminal.as_ref().expect("retained fatal cause");
         assert_eq!(

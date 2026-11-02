@@ -218,6 +218,11 @@ pub enum HostCommandError {
         pane: TmuxPaneId,
         exit_status: Option<i32>,
     },
+    #[error("root actor {root:?} terminated before becoming interactive: {}", terminal.summary)]
+    StartupRootTerminated {
+        root: ActorRef,
+        terminal: exomonad_actor::ActorTerminal,
+    },
     #[error("{0}")]
     Cleanup(#[from] RunCleanupFailure),
     #[error("{message}")]
@@ -243,6 +248,7 @@ impl HostCommandError {
             | Self::StartupObservationLost { .. }
             | Self::StartupObservationFailed(_)
             | Self::StartupHostExited { .. }
+            | Self::StartupRootTerminated { .. }
             | Self::Other(_) => 1,
         }
     }
@@ -1225,6 +1231,8 @@ pub struct RunStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Latest host-owned observation, retained after host exit.
     pub actors: Option<Vec<harness::server::HostActorProjection>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<RunRootObservation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lost_state: Vec<String>,
     #[serde(default)]
@@ -1236,6 +1244,21 @@ pub struct RunStatus {
     pub session: String,
     pub agent: ExomonadAgentDefaults,
     pub phase: RunPhase,
+}
+
+/// Readiness is admitted for this exact selection; replacement resets it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRootObservation {
+    pub actor: ActorRef,
+    pub terminal: Option<exomonad_actor::ActorTerminal>,
+    pub readiness: RootReadiness,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootReadiness {
+    Awaiting,
+    Interactive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2546,7 +2569,7 @@ fn write_coordination_failure(
     status_path: &Path,
     run_id: &str,
     host_generation: u64,
-    actors: Option<Vec<harness::server::HostActorProjection>>,
+    actors: Option<crate::actor_host::HostActorObservation>,
     error: &dyn std::fmt::Display,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut status = decode_run_status(&std::fs::read(status_path)?)?;
@@ -2555,12 +2578,12 @@ fn write_coordination_failure(
             "coordination failure belongs to another run or host generation",
         ));
     }
-    status.phase = RunPhase::Failed {
-        error: error.to_string(),
-    };
     if let Some(actors) = actors {
         status.replace_actor_observations(host_generation, actors);
     }
+    status.phase = RunPhase::Failed {
+        error: error.to_string(),
+    };
     persist_status(status_path, &status)
 }
 
@@ -2568,7 +2591,7 @@ fn write_actor_observations(
     status_path: &Path,
     run_id: &str,
     host_generation: u64,
-    actors: Vec<harness::server::HostActorProjection>,
+    actors: crate::actor_host::HostActorObservation,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let mut status = decode_run_status(&std::fs::read(status_path)?)?;
     if status.run_id != run_id || !status.replace_actor_observations(host_generation, actors) {
@@ -2778,7 +2801,7 @@ async fn run_host(
     let mut unavailable_actors = Vec::new();
     let mut actor_observations = None;
     let mut actor_observer: Option<
-        tokio::sync::watch::Receiver<Vec<harness::server::HostActorProjection>>,
+        tokio::sync::watch::Receiver<crate::actor_host::HostActorObservation>,
     > = None;
     let lost_state = recovery_lost_state(host_generation);
     let configuration = admission.frozen().config().map_err(boot_refusal)?;
@@ -2951,7 +2974,13 @@ async fn run_host(
             }
             readiness = readiness_rx.recv() => match readiness {
                 Some(crate::actor_host::ActorHostReadiness::ActorsObserved { mut actors }) => {
-                    actor_observations = Some(actors.borrow_and_update().clone());
+                    let initial = actors.borrow_and_update().clone();
+                    if let Err(error) = write_actor_observations(
+                        &options.status_path, &options.run_id, host_generation, initial.clone(),
+                    ) {
+                        tracing::error!(%error, "could not publish initial actor availability");
+                    }
+                    actor_observations = Some(initial);
                     actor_observer = Some(actors);
                 }
                 Some(crate::actor_host::ActorHostReadiness::CoordinationFailed { root, error }) => {
@@ -2975,28 +3004,33 @@ async fn run_host(
                     if let Some(observer) = actor_observer.as_mut() {
                         actor_observations = Some(observer.borrow_and_update().clone());
                     }
-                    let mut status = observe_run_runtime(RunStatus::new(
-                        &options.run_id,
-                        &options.workspace,
-                        &options.session,
-                        options.agent.clone(),
-                        RunPhase::EmbeddedReady {
-                            root_actor: root,
-                            browser_address: address,
-                        },
-                    ).at_generation(host_generation).with_unavailable_actors(unavailable_actors.clone()),
-                        &command_resources,
-                        &recovered_actors,
-                        &lost_state,
-                    ).await;
+                    let mut status = match std::fs::read(&options.status_path)
+                        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
+                        .and_then(|bytes| decode_run_status(&bytes)) {
+                        Ok(status) if status.run_id == options.run_id && status.host_generation == host_generation => status,
+                        Ok(_) => continue,
+                        Err(error) => {
+                            tracing::error!(%error, "could not read status for embedded readiness");
+                            continue;
+                        }
+                    };
+                    status = observe_run_runtime(status, &command_resources, &recovered_actors, &lost_state).await;
+                    // Resource observation awaits. Read the latest selection again before
+                    // admitting a readiness event that may have been queued for an old root.
+                    if let Some(observer) = actor_observer.as_mut() {
+                        actor_observations = Some(observer.borrow_and_update().clone());
+                    }
                     if let Some(actors) = &actor_observations {
                         status.replace_actor_observations(host_generation, actors.clone());
                     }
+                    let admitted = status.admit_embedded_ready(root, address);
                     if let Err(error) = write_status(&options.status_path, &status) {
                         tracing::error!(%error, "could not publish embedded readiness; host remains active");
                     }
-                    tracing::info!(run_id = %options.run_id, actor = ?root, %address,
-                        "Exomonad embedded browser service is ready");
+                    if admitted {
+                        tracing::info!(run_id = %options.run_id, actor = ?root, %address,
+                            "Exomonad embedded browser service is ready");
+                    }
                 }
                 Some(crate::actor_host::ActorHostReadiness::ActorRecovered { predecessor, actor }) => {
                     let observation = RecoveredActorObservation { predecessor, actor };
@@ -3267,6 +3301,20 @@ async fn wait_until_interactive(
 ) -> Result<RunStatus, HostCommandError> {
     tokio::time::timeout(timeout, async {
         loop {
+            let status = match tokio::fs::read(status_path).await {
+                Ok(bytes) => Some(
+                    decode_run_status(&bytes)
+                        .map_err(HostCommandError::StartupObservationFailed)?,
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(HostCommandError::StartupObservationFailed(error.into())),
+            }
+            .filter(|status| {
+                status.run_id == run_id && status.host_generation >= minimum_generation
+            });
+            if let Some(failure) = status.as_ref().and_then(RunStatus::startup_root_failure) {
+                return Err(failure);
+            }
             let observed = tmux
                 .pane_status(pane)
                 .await
@@ -3278,32 +3326,22 @@ async fn wait_until_interactive(
                     exit_status: observed.exit_status,
                 });
             }
-            match tokio::fs::read(status_path).await {
-                Ok(bytes) => {
-                    let status = decode_run_status(&bytes)
-                        .map_err(HostCommandError::StartupObservationFailed)?;
-                    if status.run_id == run_id && status.host_generation >= minimum_generation {
-                        match &status.phase {
-                            RunPhase::AwaitingBinding { .. }
-                            | RunPhase::Ready { .. }
-                            | RunPhase::EmbeddedReady { .. } => return Ok(status),
-                            RunPhase::Failed { error } => {
-                                return Err(HostCommandError::other(runtime_error(format!(
-                                    "Exomonad host failed: {error}"
-                                ))));
-                            }
-                            RunPhase::Exited => {
-                                return Err(HostCommandError::other(runtime_error(
-                                    "Exomonad host exited before becoming interactive",
-                                )));
-                            }
-                            RunPhase::Starting | RunPhase::Recovering { .. } => {}
-                        }
+            if let Some(status) = status {
+                match &status.phase {
+                    RunPhase::AwaitingBinding { .. }
+                    | RunPhase::Ready { .. }
+                    | RunPhase::EmbeddedReady { .. } => return Ok(status),
+                    RunPhase::Failed { error } => {
+                        return Err(HostCommandError::other(runtime_error(format!(
+                            "Exomonad host failed: {error}"
+                        ))))
                     }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(HostCommandError::StartupObservationFailed(error.into()));
+                    RunPhase::Exited => {
+                        return Err(HostCommandError::other(runtime_error(
+                            "Exomonad host exited before becoming interactive",
+                        )))
+                    }
+                    RunPhase::Starting | RunPhase::Recovering { .. } => {}
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3342,6 +3380,7 @@ impl RunStatus {
             unavailable_actors: Vec::new(),
             recovered_actors: Vec::new(),
             actors: None,
+            root: None,
             lost_state: Vec::new(),
             resource_service: ResourceServiceObservation::default(),
             run_storage: BoundedStorageObservation::default(),
@@ -3366,41 +3405,99 @@ impl RunStatus {
     fn replace_actor_observations(
         &mut self,
         host_generation: u64,
-        actors: Vec<harness::server::HostActorProjection>,
+        observation: crate::actor_host::HostActorObservation,
     ) -> bool {
-        if self.host_generation != host_generation || self.actors.as_ref() == Some(&actors) {
+        if self.host_generation != host_generation {
             return false;
         }
-        let root = match self.phase {
-            RunPhase::Ready { root_actor, .. } | RunPhase::EmbeddedReady { root_actor, .. } => {
-                Some(root_actor)
+        let before_root = self.root.clone();
+        let before_phase = self.phase.clone();
+        let actors_changed = self.actors.as_ref() != Some(&observation.actors);
+        let incoming = observation.root;
+        let same_root = self
+            .root
+            .as_ref()
+            .is_some_and(|root| root.actor == incoming.actor);
+        if !same_root {
+            let phase_root = match self.phase {
+                RunPhase::Ready { root_actor, .. }
+                | RunPhase::EmbeddedReady { root_actor, .. }
+                | RunPhase::AwaitingBinding { root_actor } => Some(root_actor),
+                _ => None,
+            };
+            let previous_ready = self.root.is_none()
+                && matches!(self.phase,
+                RunPhase::Ready { root_actor, .. } | RunPhase::EmbeddedReady { root_actor, .. }
+                if root_actor == incoming.actor);
+            if self
+                .root
+                .as_ref()
+                .map(|root| root.actor)
+                .or(phase_root)
+                .is_some_and(|previous| previous != incoming.actor)
+            {
+                self.phase = RunPhase::Starting;
             }
-            _ => None,
-        };
-        if let Some(root) = root {
-            if let Some(terminal) = actors.iter().find_map(|actor| {
-                let origin = actor.output_origin.as_ref()?;
-                if origin.run != self.run_id
-                    || origin.native_actor.get() != root.id.0
-                    || origin.incarnation.get() != root.incarnation.0
-                {
-                    return None;
-                }
-                actor.terminal.as_ref().filter(|terminal| {
-                    matches!(
-                        terminal.kind,
-                        harness::server::browser_contract::HostActorExitKind::Failed
-                            | harness::server::browser_contract::HostActorExitKind::Interrupted
-                    )
-                })
-            }) {
-                self.phase = RunPhase::Failed {
-                    error: terminal.summary.clone(),
-                };
+            self.root = Some(RunRootObservation {
+                actor: incoming.actor,
+                terminal: incoming.terminal,
+                readiness: if previous_ready {
+                    RootReadiness::Interactive
+                } else {
+                    RootReadiness::Awaiting
+                },
+            });
+        } else if let Some(root) = &mut self.root {
+            if root.terminal.is_none() {
+                root.terminal = incoming.terminal;
             }
         }
-        self.actors = Some(actors);
+        if let Some(root) = &self.root {
+            if let Some(terminal) = &root.terminal {
+                if root.readiness == RootReadiness::Awaiting
+                    || matches!(
+                        terminal.kind,
+                        exomonad_actor::ActorExitKind::Failed
+                            | exomonad_actor::ActorExitKind::Interrupted
+                    )
+                {
+                    self.phase = RunPhase::Failed {
+                        error: terminal.summary.clone(),
+                    };
+                }
+            }
+        }
+        self.actors = Some(observation.actors);
+        actors_changed || before_root != self.root || before_phase != self.phase
+    }
+
+    fn admit_embedded_ready(&mut self, root: ActorRef, address: std::net::SocketAddr) -> bool {
+        let Some(observed) = &mut self.root else {
+            return false;
+        };
+        if observed.actor != root
+            || observed.terminal.is_some()
+            || matches!(self.phase, RunPhase::Failed { .. } | RunPhase::Exited)
+        {
+            return false;
+        }
+        observed.readiness = RootReadiness::Interactive;
+        self.phase = RunPhase::EmbeddedReady {
+            root_actor: root,
+            browser_address: address,
+        };
         true
+    }
+
+    fn startup_root_failure(&self) -> Option<HostCommandError> {
+        let root = self.root.as_ref()?;
+        if root.readiness != RootReadiness::Awaiting {
+            return None;
+        }
+        Some(HostCommandError::StartupRootTerminated {
+            root: root.actor,
+            terminal: root.terminal.clone()?,
+        })
     }
 }
 
@@ -5469,6 +5566,7 @@ mod tests {
         object.remove("recovered_actors");
         object.remove("lost_state");
         object.remove("resource_service");
+        object.remove("root");
         let decoded = decode_run_status(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(decoded, current);
         assert_eq!(decoded.resource_service.healthy, None);
@@ -5481,6 +5579,20 @@ mod tests {
                 .contains(&format!(
                     "unsupported Exomonad run status version {version}"
                 )));
+        }
+    }
+
+    fn root_observation(
+        root: ActorRef,
+        terminal: Option<exomonad_actor::ActorTerminal>,
+        actors: Vec<harness::server::HostActorProjection>,
+    ) -> crate::actor_host::HostActorObservation {
+        crate::actor_host::HostActorObservation {
+            root: crate::actor_host::RootActorObservation {
+                actor: root,
+                terminal,
+            },
+            actors,
         }
     }
 
@@ -5513,15 +5625,19 @@ mod tests {
             .unwrap()
             .get("actors")
             .is_none());
-        assert!(status.replace_actor_observations(2, Vec::new()));
+        assert!(status.replace_actor_observations(2, root_observation(root, None, Vec::new())));
         assert_eq!(
             serde_json::to_value(&status).unwrap()["actors"],
             serde_json::json!([])
         );
-        assert!(status.replace_actor_observations(2, vec![lost.clone()]));
+        assert!(
+            status.replace_actor_observations(2, root_observation(root, None, vec![lost.clone()]))
+        );
         assert!(matches!(status.phase, RunPhase::EmbeddedReady { .. }));
-        assert!(!status.replace_actor_observations(1, Vec::new()));
-        assert!(!status.replace_actor_observations(2, vec![lost.clone()]));
+        assert!(!status.replace_actor_observations(1, root_observation(root, None, Vec::new())));
+        assert!(
+            !status.replace_actor_observations(2, root_observation(root, None, vec![lost.clone()]))
+        );
         let restored = decode_run_status(&serde_json::to_vec(&status).unwrap()).unwrap();
         assert_eq!(restored.actors, Some(vec![lost]));
         assert!(matches!(restored.phase, RunPhase::EmbeddedReady { .. }));
@@ -5530,52 +5646,94 @@ mod tests {
     #[test]
     fn root_terminal_failure_updates_persisted_phase_and_preserves_cause() {
         let root = ActorRef::first(exomonad_actor::ActorId(7));
-        for (run, native, incarnation, kind, fails_run) in [
-            ("run-1", "7", "1", "failed", true),
-            ("run-1", "7", "1", "interrupted", true),
-            ("run-1", "8", "1", "failed", false),
-            ("run-1", "7", "2", "failed", false),
-            ("another-run", "7", "1", "failed", false),
-            ("run-1", "7", "1", "cancelled", false),
-            ("run-1", "7", "1", "completed", false),
+        for (kind, fails_ready) in [
+            (exomonad_actor::ActorExitKind::Failed, true),
+            (exomonad_actor::ActorExitKind::Interrupted, true),
+            (exomonad_actor::ActorExitKind::Completed, false),
+            (exomonad_actor::ActorExitKind::Cancelled, false),
         ] {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("status.json");
-            let status = RunStatus::new(
-                "run-1",
-                directory.path(),
-                "test",
-                test_agent_defaults(),
+            for phase in [
+                RunPhase::Starting,
+                RunPhase::Recovering {
+                    stage: RecoveryStage::RestoringActors,
+                    restored_source: Some("retained source".into()),
+                },
                 RunPhase::EmbeddedReady {
                     root_actor: root,
                     browser_address: "127.0.0.1:1234".parse().unwrap(),
                 },
-            )
-            .at_generation(2);
-            write_status(&path, &status).unwrap();
-            let observed: harness::server::HostActorProjection =
-                serde_json::from_value(serde_json::json!({
-                    "identity":{"run":run,"actor":"/root","incarnation":incarnation},
-                    "outputOrigin":{"run":run,"nativeActor":native,"incarnation":incarnation},
-                    "parent":null,"kind":"model","lifecycle":"lost","modelConversation":"/root",
-                    "terminal":{"kind":kind,"summary":"original terminal cause"}
-                }))
-                .unwrap();
-            assert!(!write_actor_observations(&path, "run-1", 1, vec![observed.clone()]).unwrap());
-            assert!(write_actor_observations(&path, "run-1", 2, vec![observed.clone()]).unwrap());
-            let retained = decode_run_status(&std::fs::read(&path).unwrap()).unwrap();
-            assert_eq!(retained.actors, Some(vec![observed]));
-            if fails_run {
-                assert_eq!(
-                    retained.phase,
-                    RunPhase::Failed {
-                        error: "original terminal cause".into()
-                    }
+            ] {
+                let ready = matches!(phase, RunPhase::EmbeddedReady { .. });
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("status.json");
+                let status = RunStatus::new(
+                    "run-1",
+                    directory.path(),
+                    "test",
+                    test_agent_defaults(),
+                    phase,
+                )
+                .at_generation(2);
+                write_status(&path, &status).unwrap();
+                let terminal = exomonad_actor::ActorTerminal {
+                    kind,
+                    summary: "original terminal cause".into(),
+                    diagnostic: None,
+                };
+                let observed = root_observation(root, Some(terminal.clone()), vec![]);
+                assert!(!write_actor_observations(&path, "run-1", 1, observed.clone()).unwrap());
+                assert!(
+                    !write_actor_observations(&path, "another-run", 2, observed.clone()).unwrap()
                 );
-            } else {
-                assert!(matches!(retained.phase, RunPhase::EmbeddedReady { .. }));
+                // This is the initial snapshot: no browser attachment or later watch event is required.
+                assert!(write_actor_observations(&path, "run-1", 2, observed).unwrap());
+                let mut retained = decode_run_status(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(retained.actors, Some(vec![]));
+                assert_eq!(
+                    matches!(retained.phase, RunPhase::Failed { .. }),
+                    !ready || fails_ready
+                );
+                assert_eq!(retained.startup_root_failure().is_some(), !ready);
+                assert!(!retained.admit_embedded_ready(root, "127.0.0.1:1234".parse().unwrap()));
+                retained.replace_actor_observations(2, root_observation(root, None, vec![]));
+                assert_eq!(retained.root.as_ref().unwrap().terminal, Some(terminal));
+                let next = ActorRef {
+                    incarnation: exomonad_actor::Incarnation(root.incarnation.0 + 1),
+                    ..root
+                };
+                retained.replace_actor_observations(2, root_observation(next, None, vec![]));
+                assert_eq!(retained.phase, RunPhase::Starting);
+                assert!(retained.startup_root_failure().is_none());
+                assert!(!retained.admit_embedded_ready(root, "127.0.0.1:1234".parse().unwrap()));
+                assert!(retained.admit_embedded_ready(next, "127.0.0.1:1234".parse().unwrap()));
             }
         }
+    }
+
+    #[test]
+    fn legacy_ready_status_is_invalidated_by_new_selected_root() {
+        let root = ActorRef::first(exomonad_actor::ActorId(7));
+        let next = ActorRef::first(exomonad_actor::ActorId(8));
+        let mut status = RunStatus::new(
+            "run-1",
+            Path::new("/tmp/work"),
+            "test",
+            test_agent_defaults(),
+            RunPhase::EmbeddedReady {
+                root_actor: root,
+                browser_address: "127.0.0.1:1234".parse().unwrap(),
+            },
+        )
+        .at_generation(2);
+        assert!(status.root.is_none());
+        status.replace_actor_observations(2, root_observation(next, None, vec![]));
+        assert_eq!(status.phase, RunPhase::Starting);
+        assert_eq!(
+            status.root.as_ref().unwrap().readiness,
+            RootReadiness::Awaiting
+        );
+        assert!(!status.admit_embedded_ready(root, "127.0.0.1:1234".parse().unwrap()));
+        assert!(status.admit_embedded_ready(next, "127.0.0.1:1234".parse().unwrap()));
     }
 
     #[test]
@@ -5618,13 +5776,25 @@ mod tests {
         assert!(matches!(failed.phase, RunPhase::Failed { .. }));
         let mut lost = actor;
         lost.lifecycle = harness::server::HostActorLifecycle::Lost;
-        assert!(write_actor_observations(&path, "run-1", 2, vec![lost.clone()]).unwrap());
+        assert!(write_actor_observations(
+            &path,
+            "run-1",
+            2,
+            root_observation(root, None, vec![lost.clone()])
+        )
+        .unwrap());
         let latest = decode_run_status(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(latest.actors, Some(vec![lost]));
         assert_eq!(latest.host_generation, 2);
         assert!(matches!(latest.phase, RunPhase::Failed { .. }));
         let retained = std::fs::read(&path).unwrap();
-        assert!(!write_actor_observations(&path, "run-1", 1, Vec::new()).unwrap());
+        assert!(!write_actor_observations(
+            &path,
+            "run-1",
+            1,
+            root_observation(root, None, Vec::new())
+        )
+        .unwrap());
         assert!(write_coordination_failure(&path, "run-1", 1, None, &"stale host").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), retained);
     }
@@ -5717,6 +5887,72 @@ mod tests {
             .unwrap();
             path
         }
+    }
+
+    #[tokio::test]
+    async fn startup_root_terminal_wins_over_dead_pane() {
+        let fixture = StartupTmux::new().await;
+        let pane = fixture
+            .host("while [ ! -f exit-now ]; do sleep 0.01; done; exit 37")
+            .await;
+        let path = fixture.status("run-1", 2, RunPhase::Starting);
+        let root = ActorRef::first(exomonad_actor::ActorId(7));
+        let terminal = exomonad_actor::ActorTerminal {
+            kind: exomonad_actor::ActorExitKind::Failed,
+            summary: "root preparation failed: Missing.Authored.Module".into(),
+            diagnostic: None,
+        };
+        write_actor_observations(
+            &path,
+            "run-1",
+            2,
+            root_observation(root, Some(terminal.clone()), vec![]),
+        )
+        .unwrap();
+        std::fs::write(fixture.directory.path().join("exit-now"), b"").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if fixture
+                    .session
+                    .pane_status(&pane)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .dead
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let failure = wait_until_interactive(
+            &fixture.session,
+            &pane,
+            &path,
+            "run-1",
+            2,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&failure, HostCommandError::StartupRootTerminated { root: observed, terminal: retained } if *observed == root && *retained == terminal)
+        );
+        assert_eq!(failure.exit_code(), 1);
+        // The same terminal from another run or an older host is not authoritative.
+        let stale = wait_until_interactive(
+            &fixture.session,
+            &pane,
+            &path,
+            "run-1",
+            3,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(stale, HostCommandError::StartupHostExited { .. }));
     }
 
     #[tokio::test]

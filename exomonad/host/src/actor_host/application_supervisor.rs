@@ -178,6 +178,7 @@ pub(super) async fn run_interactive_applications(
                 &service.control,
                 &readiness,
                 &embedded_run,
+                root_identity,
                 &graph,
                 &embedded_projection::LifecycleState::default(),
                 |_| None,
@@ -233,6 +234,7 @@ pub(super) async fn run_interactive_applications(
                             &service.control,
                             &readiness,
                             &embedded_run,
+                            root_identity,
                             &graph,
                             &states,
                             |actor| conversations.get(&actor).and_then(|binding| binding.conversation()).and_then(|conversation| conversation.active_round()),
@@ -289,6 +291,7 @@ pub(super) async fn run_interactive_applications(
                         &service.control,
                         &readiness,
                         &embedded_run,
+                        root_identity,
                         &graph,
                         &(*embedded_lifecycle_rx.borrow()).clone(),
                         |actor| conversations.get(&actor).and_then(|binding| binding.conversation()).and_then(|conversation| conversation.active_round()),
@@ -524,6 +527,13 @@ pub(super) async fn run_interactive_applications(
                         );
                     }
                     LocalResidentDeployment::PolicyInstalled(installation) => {
+                        if installation.creator.is_none() {
+                            launch_context.config = root_config.borrow_and_update().clone();
+                            root_identity = installation.actor.identity();
+                            launch_context.root = root_identity;
+                            embedded_projection.select_root(root_identity,
+                                installation.actor.terminal().get(), &readiness);
+                        }
                         tracing::info!(target: "tidepool::actor_host::startup", actor = %installation.actor.identity(), "actor policy installed");
                         #[cfg(test)]
                         if let Some(observer) = &test_observer { observer.installed(&installation); }
@@ -543,11 +553,6 @@ pub(super) async fn run_interactive_applications(
                                 continue;
                             },
                         };
-                        if installation.creator.is_none() {
-                            launch_context.config = root_config.borrow_and_update().clone();
-                            root_identity = installation.actor.identity();
-                            launch_context.root = root_identity;
-                        }
                         if installation.creator.is_none() {
                             worktree_authority.install_grant(
                                 installation.actor.identity().into(),
@@ -834,6 +839,7 @@ pub(super) async fn run_interactive_applications(
                     }
 
                     LocalResidentDeployment::Retired { actor, terminal } => {
+                        embedded_projection.observe_retired(actor, &terminal, &readiness);
                         retire_interactive_application(
                             actor,
                             terminal,
