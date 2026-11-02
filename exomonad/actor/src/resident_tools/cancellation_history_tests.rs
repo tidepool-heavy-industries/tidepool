@@ -16,6 +16,12 @@ fn cause(code: u8) -> WorkbenchCancellationCause {
         3 => WorkbenchCancellationCause::Retirement,
         4 => WorkbenchCancellationCause::Unknown,
         5 => WorkbenchCancellationCause::RoundFailureCleanup,
+        6 => WorkbenchCancellationCause::CpuBudgetExceeded(
+            tidepool_codegen::execution_cpu::CpuBudgetSnapshot {
+                limit_ns: 100,
+                consumed_ns: 101,
+            },
+        ),
         _ => unreachable!("generated cause range"),
     }
 }
@@ -41,7 +47,7 @@ enum Event {
 }
 fn events() -> impl Strategy<Value = Event> {
     prop_oneof![
-        (0u8..6).prop_map(Event::Request),
+        (0u8..7).prop_map(Event::Request),
         Just(Event::Settle),
         Just(Event::ClaimPublication),
         Just(Event::ContinuePublication),

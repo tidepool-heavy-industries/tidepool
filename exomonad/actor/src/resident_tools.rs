@@ -80,6 +80,7 @@ pub enum WorkbenchCancellationCause {
     RoundFailureCleanup,
     ExplicitCancellation,
     Retirement,
+    CpuBudgetExceeded(tidepool_codegen::execution_cpu::CpuBudgetSnapshot),
     Unknown,
 }
 impl std::fmt::Display for WorkbenchCancellationCause {
@@ -91,6 +92,13 @@ impl std::fmt::Display for WorkbenchCancellationCause {
             Self::ExplicitCancellation => "explicit cancellation",
             Self::Retirement => "actor retirement",
             Self::Unknown => "cancellation with unavailable attribution",
+            Self::CpuBudgetExceeded(snapshot) => {
+                return write!(
+                    output,
+                    "CPU allowance exhausted ({} ns consumed; {} ns limit)",
+                    snapshot.consumed_ns, snapshot.limit_ns
+                )
+            }
         })
     }
 }
@@ -104,6 +112,10 @@ pub struct WorkbenchExecutionControl {
     generation_supersession:
         std::sync::OnceLock<Arc<crate::local_actor::run_control::CommittedGenerationSupersession>>,
     native_cancel: Arc<std::sync::atomic::AtomicBool>,
+    cpu_budget: std::sync::OnceLock<(
+        std::time::Duration,
+        Arc<tidepool_codegen::execution_cpu::ExecutionCpuBudget>,
+    )>,
     cancellation_cause: std::sync::OnceLock<WorkbenchCancellationCause>,
     pending_cancellation_cause: std::sync::OnceLock<WorkbenchCancellationCause>,
     reservation_attempt: crate::request::WorkbenchReservationAttempt,
@@ -232,6 +244,7 @@ impl WorkbenchExecutionControl {
             publication: PublicationDecision::new(),
             generation_supersession: std::sync::OnceLock::new(),
             native_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cpu_budget: std::sync::OnceLock::new(),
             cancellation_cause: std::sync::OnceLock::new(),
             pending_cancellation_cause: std::sync::OnceLock::new(),
             reservation_attempt: crate::request::WorkbenchReservationAttempt::fresh(),
@@ -358,6 +371,36 @@ impl WorkbenchExecutionControl {
 
     pub(crate) fn native_cancel(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.native_cancel)
+    }
+
+    pub(crate) fn bind_cpu_budget_limit(
+        &self,
+        limit: std::time::Duration,
+    ) -> Result<Arc<tidepool_codegen::execution_cpu::ExecutionCpuBudget>, String> {
+        if self.cpu_budget.get().is_none() {
+            let budget = tidepool_codegen::execution_cpu::ExecutionCpuBudget::new(limit)
+                .map_err(|error| error.to_string())?;
+            let _ = self.cpu_budget.set((limit, Arc::new(budget)));
+        }
+        let (selected, budget) = self.cpu_budget.get().expect("CPU budget selected above");
+        if *selected != limit {
+            return Err("invocation CPU policy differs from its admitted source".into());
+        }
+        Ok(budget.clone())
+    }
+
+    /// Native polling records evidence and unwinds first. The existing
+    /// publication arbiter decides whether this exhaustion wins cancellation.
+    pub(crate) fn observe_cpu_budget(&self) {
+        if let Some(tidepool_codegen::execution_cpu::CpuAccountingFailure::Exceeded(snapshot)) =
+            self.cpu_budget
+                .get()
+                .and_then(|(_, budget)| budget.failure())
+        {
+            self.request_cancellation_with_cause(WorkbenchCancellationCause::CpuBudgetExceeded(
+                snapshot,
+            ));
+        }
     }
 
     pub(crate) fn bind_context(&self, binding: Arc<dyn crate::HostedContextBinding>) {
@@ -1985,6 +2028,62 @@ mod tests {
             .settle_reply(Err(crate::KernelInvocationFailure::Cancelled { actor }))
             .unwrap_err();
         assert_eq!(failure.cancellation_cause(), None);
+
+        // The native owner issues real exhaustion evidence. Observing it after
+        // unwind must preserve the existing first-winner publication arbiter.
+        for prior in [None, Some(WorkbenchCancellationCause::DeliveredInput)] {
+            let control = WorkbenchExecutionControl::untracked();
+            let limit = std::time::Duration::from_nanos(1);
+            let budget = control.bind_cpu_budget_limit(limit).unwrap();
+            assert!(Arc::ptr_eq(
+                &budget,
+                &control.bind_cpu_budget_limit(limit).unwrap()
+            ));
+            assert!(control.bind_cpu_budget_limit(limit + limit).is_err());
+            if let Some(cause) = prior {
+                assert!(control.request_cancellation_with_cause(cause));
+            }
+            let segment =
+                tidepool_codegen::execution_cpu::CpuSegment::enter(budget.clone()).unwrap();
+            for value in 0..1024 {
+                std::hint::black_box(value);
+            }
+            let evidence = match segment.finish().unwrap_err() {
+                tidepool_codegen::execution_cpu::CpuAccountingFailure::Exceeded(snapshot) => {
+                    snapshot
+                }
+                other => panic!("CPU clock must be available for native execution: {other}"),
+            };
+            control.observe_cpu_budget();
+            let expected = prior.unwrap_or(WorkbenchCancellationCause::CpuBudgetExceeded(evidence));
+            let failure = control
+                .settle_reply(Err(crate::KernelInvocationFailure::Cancelled { actor }))
+                .unwrap_err();
+            assert_eq!(failure.cancellation_cause(), Some(expected));
+            if prior.is_none() {
+                assert_eq!(
+                    serde_json::to_value(expected).unwrap(),
+                    serde_json::json!({
+                        "cpu_budget_exceeded": {"limit_ns": evidence.limit_ns, "consumed_ns": evidence.consumed_ns}
+                    })
+                );
+            }
+            let next = WorkbenchExecutionControl::untracked()
+                .bind_cpu_budget_limit(limit)
+                .unwrap();
+            assert!(!Arc::ptr_eq(&budget, &next));
+            assert_eq!(next.snapshot().consumed_ns, 0);
+            assert_eq!(next.failure(), None);
+        }
+        let source = crate::ActorWorkbenchSource::new("module Fixture where", Vec::new());
+        assert_eq!(source.cell_cpu_limit(), crate::DEFAULT_CELL_CPU_LIMIT);
+        assert!(source
+            .clone()
+            .with_cell_cpu_limit(std::time::Duration::ZERO)
+            .is_err());
+        assert!(source
+            .with_cell_cpu_limit(std::time::Duration::MAX)
+            .is_err());
     }
 
     #[test]

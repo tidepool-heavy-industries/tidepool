@@ -338,6 +338,7 @@ pub struct PersistentSession {
     machine: Option<PreparedEngine>,
     /// Cancellation selected by the current invocation, including bootstrap.
     invocation_cancel: Option<Arc<AtomicBool>>,
+    invocation_cpu_budget: Option<Arc<tidepool_codegen::execution_cpu::ExecutionCpuBudget>>,
     /// Names native instance IDs within the exact machine lifetime, including
     /// while the engine is temporarily moved into a machine lease.
     machine_incarnation: Option<tidepool_repr::SessionId>,
@@ -638,6 +639,7 @@ impl PersistentSession {
             uncertain_source_scopes,
             machine: None,
             invocation_cancel: None,
+            invocation_cpu_budget: None,
             machine_incarnation: None,
             recovery_initialization: None,
             image_registry: None,
@@ -1066,6 +1068,7 @@ impl PersistentSession {
             .or(self.machine.as_mut())
             .expect("native machine exists or was constructed");
         engine.set_invocation_cancel(self.invocation_cancel.clone());
+        engine.set_invocation_cpu_budget(self.invocation_cpu_budget.clone());
         let staged = engine.install_native_turn(
             &resolved.instantiation,
             &resolved.sources,
@@ -1443,6 +1446,16 @@ impl PersistentSession {
         std::mem::replace(&mut self.invocation_cancel, cancel)
     }
 
+    pub(crate) fn replace_invocation_cpu_budget(
+        &mut self,
+        budget: Option<Arc<tidepool_codegen::execution_cpu::ExecutionCpuBudget>>,
+    ) -> Option<Arc<tidepool_codegen::execution_cpu::ExecutionCpuBudget>> {
+        if let Some(engine) = self.machine.as_mut() {
+            engine.set_invocation_cpu_budget(budget.clone());
+        }
+        std::mem::replace(&mut self.invocation_cpu_budget, budget)
+    }
+
     pub(super) fn mount_cancelled(&mut self, realm: RealmId) -> bool {
         self.invocation_cancel
             .as_ref()
@@ -1640,6 +1653,7 @@ impl PersistentSession {
                     self.image_registry.clone(),
                 )?;
                 engine.set_invocation_cancel(self.invocation_cancel.clone());
+                engine.set_invocation_cpu_budget(self.invocation_cpu_budget.clone());
                 self.machine = Some(engine);
                 self.ensure_machine_incarnation();
                 program

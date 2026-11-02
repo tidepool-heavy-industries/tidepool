@@ -4735,6 +4735,23 @@ where
         }
     }
 
+    /// Select one invocation's cumulative native CPU allowance. The allowance
+    /// survives native entry and resume boundaries; this scope only selects it.
+    /// Restore the previous selection on normal return and unwind.
+    pub fn with_invocation_cpu_budget<R>(
+        &mut self,
+        budget: Arc<tidepool_codegen::execution_cpu::ExecutionCpuBudget>,
+        action: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = self.state.replace_invocation_cpu_budget(Some(budget));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| action(self)));
+        self.state.replace_invocation_cpu_budget(previous);
+        match result {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
     pub fn materialize_facade(
         &self,
         surface: &super::ExactExportSurface,

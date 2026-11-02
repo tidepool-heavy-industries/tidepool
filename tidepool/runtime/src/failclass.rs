@@ -32,7 +32,25 @@ pub fn classify_prepared(error: &PreparedRuntimeError) -> FailureEnvelope {
         PreparedFailureStage::Install => Phase::Install,
         PreparedFailureStage::Run => Phase::Run,
     };
-    FailureEnvelope::new(FailureClass::Runtime, phase, error.to_string())
+    let class = match error {
+        PreparedRuntimeError::Run(tidepool_codegen::prepared_program::ExecutionError::Runtime(
+            failure,
+        ))
+        | PreparedRuntimeError::Install(
+            tidepool_codegen::prepared_program::ExecutionError::Runtime(failure),
+        ) if matches!(
+            failure.cause,
+            tidepool_codegen::host_fns::RuntimeError::CpuAccounting(
+                tidepool_codegen::execution_cpu::CpuAccountingFailure::ClockUnavailable(_)
+                    | tidepool_codegen::execution_cpu::CpuAccountingFailure::ClockRegressed
+            )
+        ) =>
+        {
+            FailureClass::Infra
+        }
+        _ => FailureClass::Runtime,
+    };
+    FailureEnvelope::new(class, phase, error.to_string())
 }
 
 /// The repl's declaration-accumulation path fails with a [`SessionError`]; its
@@ -612,12 +630,54 @@ mod tests {
                 false,
                 false,
             ),
+            (
+                Cause::CpuAccounting(
+                    tidepool_codegen::execution_cpu::CpuAccountingFailure::Exceeded(
+                        tidepool_codegen::execution_cpu::CpuBudgetSnapshot {
+                            limit_ns: 1,
+                            consumed_ns: 2,
+                        },
+                    ),
+                ),
+                MachineDisposition::Reusable,
+                Kind::Cancelled,
+                false,
+                false,
+            ),
+            (
+                Cause::CpuAccounting(
+                    tidepool_codegen::execution_cpu::CpuAccountingFailure::ClockUnavailable(5),
+                ),
+                MachineDisposition::Reusable,
+                Kind::Rejected,
+                false,
+                false,
+            ),
+            (
+                Cause::CpuAccounting(
+                    tidepool_codegen::execution_cpu::CpuAccountingFailure::ClockRegressed,
+                ),
+                MachineDisposition::Reusable,
+                Kind::Rejected,
+                false,
+                false,
+            ),
         ] {
+            let clock_failure = matches!(
+                cause,
+                Cause::CpuAccounting(
+                    tidepool_codegen::execution_cpu::CpuAccountingFailure::ClockUnavailable(_)
+                        | tidepool_codegen::execution_cpu::CpuAccountingFailure::ClockRegressed
+                )
+            );
             let error = ResidentError::Prepared(PreparedRuntimeError::Run(
                 ExecutionError::Runtime(MachineFailure { cause, disposition }),
             ));
             let facts = error.failure_facts();
             assert_eq!(facts.kind(), Some(kind));
+            if clock_failure {
+                assert_eq!(facts.diagnostic().unwrap().class, FailureClass::Infra);
+            }
             assert_eq!(facts.fallback().permits_presentation(), presentation);
             assert_eq!(facts.fallback().permits_preview_unavailable(), preview);
             assert!(!facts.requires_recovery());

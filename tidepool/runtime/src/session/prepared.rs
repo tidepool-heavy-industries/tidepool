@@ -775,8 +775,15 @@ impl PreparedRuntimeError {
                     } else if matches!(
                         failure.cause,
                         tidepool_codegen::host_fns::RuntimeError::Cancelled
+                            | tidepool_codegen::host_fns::RuntimeError::CpuAccounting(
+                                tidepool_codegen::execution_cpu::CpuAccountingFailure::Exceeded(_)
+                            )
                     ) {
                         PreparedFailureKind::Cancelled
+                    } else if matches!(failure.cause,
+                        tidepool_codegen::host_fns::RuntimeError::CpuAccounting(_)
+                    ) {
+                        PreparedFailureKind::Rejected
                     } else {
                         PreparedFailureKind::Language
                     }
@@ -4868,6 +4875,13 @@ impl PreparedEngine {
 
     pub(crate) fn set_invocation_cancel(&mut self, cancel: Option<Arc<AtomicBool>>) {
         self.machine.set_invocation_cancel(cancel);
+    }
+
+    pub(crate) fn set_invocation_cpu_budget(
+        &mut self,
+        budget: Option<Arc<tidepool_codegen::execution_cpu::ExecutionCpuBudget>>,
+    ) {
+        self.machine.set_invocation_cpu_budget(budget);
     }
 
     pub fn cancel_handle(&mut self, realm: RealmId) -> CancelHandle {

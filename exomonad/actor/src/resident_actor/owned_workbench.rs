@@ -881,17 +881,10 @@ where
                 .as_ref()
                 .expect("execution retains its cancellation owner")
                 .clone();
-            let cancel = owned
-                .state
-                .effects
-                .control
-                .as_ref()
-                .expect("execution retains its cancellation owner")
-                .native_cancel();
             let completed = {
                 let operation = run(&mut owned).instrument(span);
-                let running = crate::resident_workbench::with_invocation_cancellation(
-                    cancel,
+                let running = crate::resident_workbench::with_execution_control(
+                    control.clone(),
                     timing.scope(cleanup.scope(operation)),
                 );
                 join_execution_step(running, control.clone(), retirement, model.clone()).await
@@ -1450,15 +1443,8 @@ where
                             .clone()
                             .expect("original cancellation owner");
                         let retirement = owned.retirement.clone();
-                        let cancel = owned
-                            .state
-                            .effects
-                            .control
-                            .as_ref()
-                            .expect("execution retains its cancellation owner")
-                            .native_cancel();
-                        let advance = crate::resident_workbench::with_invocation_cancellation(
-                            cancel,
+                        let advance = crate::resident_workbench::with_execution_control(
+                            control.clone(),
                             timing.scope(cleanup.scope(behavior.execute_workbench(
                                 kernel,
                                 &mut owned.state,
@@ -2000,15 +1986,8 @@ where
                     .expect("original cancellation owner");
                 let model = owned.state.effects.model.clone();
                 let retirement = owned.retirement.clone();
-                let cancel = owned
-                    .state
-                    .effects
-                    .control
-                    .as_ref()
-                    .expect("original cancellation owner")
-                    .native_cancel();
-                let preparing = crate::resident_workbench::with_invocation_cancellation(
-                    cancel,
+                let preparing = crate::resident_workbench::with_execution_control(
+                    control.clone(),
                     timing.scope(cleanup.scope(command_presentation::prepare(
                         &environment.commands,
                         &owned.state.effects.context,

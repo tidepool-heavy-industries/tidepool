@@ -9460,6 +9460,7 @@ where
                 owner.actor == context.actor && owner.session == context.placement.session
             });
         let invocation_cancel = INVOCATION_CANCEL.try_with(Arc::clone).ok();
+        let execution_control = execution_control();
         self.with_host_machine(
             context.actor.to_string(),
             context.placement.session,
@@ -9541,10 +9542,26 @@ where
                     }
                     None => marked(session),
                 };
-                match invocation_cancel {
-                    Some(cancel) => session.with_invocation_cancel(cancel, retained),
+                let budget = execution_control
+                    .as_ref()
+                    .map(|control| {
+                        control
+                            .bind_cpu_budget_limit(source.cell_cpu_limit())
+                            .map_err(ResidentActorWorkbenchError::ActorProtocol)
+                    })
+                    .transpose()?;
+                let budgeted = |session: &mut ResidentSession<H, O>| match budget.as_ref() {
+                    Some(budget) => session.with_invocation_cpu_budget(budget.clone(), retained),
                     None => retained(session),
+                };
+                let result = match invocation_cancel {
+                    Some(cancel) => session.with_invocation_cancel(cancel, budgeted),
+                    None => budgeted(session),
+                };
+                if let Some(control) = execution_control {
+                    control.observe_cpu_budget();
                 }
+                result
             },
         )
         .instrument(compile_span)

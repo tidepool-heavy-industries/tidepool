@@ -193,13 +193,12 @@ pub use resident_workbench::request::{
     ContextCheckpointBoundary, WorkbenchRequest, WorkbenchToolCall,
 };
 pub use resident_workbench::{
-    DEFAULT_CELL_CPU_LIMIT,
     ActivationCompileStage, ActorInstallationRecoveryError, ActorMachineRegistry,
     ActorWorkbenchSource, BoundActorWorkbenchSource, ChildSessionFactory, InstalledToolLease,
     PersistedActorInstallation, PreparedSourceToolset, RequestWorkbenchScope, ResidentActorRunner,
     ResidentActorWorkbench, ResidentActorWorkbenchError, ResidentMachineMeasurement,
     SourceToolsetRecipe, SpecReplacementDefinition, SpecReplacementError, ToolDispatchError,
-    ToolDispatchReply,
+    ToolDispatchReply, DEFAULT_CELL_CPU_LIMIT,
 };
 pub use role::{render_child_budget, ActorCapabilities, ActorEffectKey, DescendantBudget};
 pub use runtime_observation::{
