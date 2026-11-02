@@ -215,8 +215,8 @@ pub fn generate_from_haskell(info: &EnumInfo) -> TokenStream {
         // a LATER variant whose constructor IS present. Matching on the bare
         // `Result` instead means a missing constructor just skips to the next
         // variant. Ambiguity that includes the actual constructor remains a
-        // typed refusal; ambiguity for an unrelated variant must not prevent
-        // a later unique constructor from matching.
+        // typed refusal if no variant matches uniquely. An ambiguous earlier
+        // variant must not prevent a later qualified match.
         let lookup = emit_datacon_lookup(
             haskell_module,
             haskell_name,
@@ -239,8 +239,8 @@ pub fn generate_from_haskell(info: &EnumInfo) -> TokenStream {
                 }
                 Err(source) => {
                     if let tidepool_bridge::BridgeError::AmbiguousDataConNameArity { candidates, .. } = &source {
-                        if table.get(*id).is_some_and(|actual| candidates.contains(&actual.identity)) {
-                            return Err(source);
+                        if ambiguity.is_none() && table.get(*id).is_some_and(|actual| candidates.contains(&actual.identity)) {
+                            ambiguity = Some(source);
                         }
                     }
                 }
@@ -256,8 +256,9 @@ pub fn generate_from_haskell(info: &EnumInfo) -> TokenStream {
             fn from_value(value: &tidepool_bridge::HaskellValue, table: &tidepool_repr::DataConTable) -> Result<Self, tidepool_bridge::BridgeError> {
                 match value {
                     tidepool_bridge::HaskellValue::Con(id, fields) => {
+                        let mut ambiguity = None;
                         #(#match_arms)*
-                        Err(tidepool_bridge::BridgeError::UnknownDataCon(*id))
+                        Err(ambiguity.unwrap_or(tidepool_bridge::BridgeError::UnknownDataCon(*id)))
                     }
                     _ => Err(tidepool_bridge::type_mismatch("Con", value)),
                 }

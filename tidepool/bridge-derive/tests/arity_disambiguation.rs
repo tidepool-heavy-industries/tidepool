@@ -281,3 +281,43 @@ fn unrelated_ambiguous_variant_does_not_hide_a_later_unique_constructor() {
         AmbiguousThenUnique::Accepted
     );
 }
+
+#[derive(Debug, PartialEq, Eq, FromHaskell)]
+enum UnqualifiedThenQualified {
+    #[haskell(name = "Read")]
+    Generic(i64),
+    #[haskell(module = "Pattern.File", name = "Read")]
+    Specific(i64, u64),
+}
+
+fn qualified_read_value(table: &DataConTable, id: DataConId) -> HaskellValue {
+    HaskellValue::Con(
+        id,
+        vec![
+            17_i64.to_value(table).unwrap(),
+            23_u64.to_value(table).unwrap(),
+        ],
+    )
+}
+
+#[test]
+fn qualified_variant_can_match_after_an_overlapping_ambiguous_variant() {
+    let (table, _, id) = ambiguous_table();
+    assert_eq!(
+        UnqualifiedThenQualified::from_value(&qualified_read_value(&table, id), &table).unwrap(),
+        UnqualifiedThenQualified::Specific(17, 23)
+    );
+}
+
+#[test]
+fn overlapping_variants_still_refuse_two_nominal_revisions_in_the_qualified_scope() {
+    let (mut table, _, id) = ambiguous_table();
+    let mut revised = table.get(id).unwrap().clone();
+    revised.id = DataConId(301);
+    revised.identity.family.version = tidepool_repr::execution_schema::TypeVersion::GhcAbi([3; 16]);
+    let revised_identity = revised.identity.clone();
+    table.insert_checked(revised).unwrap();
+    assert!(
+        matches!(UnqualifiedThenQualified::from_value(&qualified_read_value(&table, id), &table), Err(BridgeError::AmbiguousDataConNameArity { candidates, .. }) if candidates.contains(&table.get(id).unwrap().identity) && candidates.contains(&revised_identity))
+    );
+}

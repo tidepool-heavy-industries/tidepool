@@ -7656,6 +7656,43 @@ impl From<IntrospectionNameQuery> for tidepool_runtime::session::NameQuery {
     }
 }
 
+/// Failure evidence from the actual wire constructor, without retaining its
+/// potentially large or private payload. Lookup diagnostics remain typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResidentRequestObservation {
+    Known {
+        constructor: tidepool_repr::DataConId,
+        identity: tidepool_repr::execution_schema::ConstructorIdentity,
+        representation_arity: u32,
+        fields: usize,
+    },
+    Unknown {
+        constructor: tidepool_repr::DataConId,
+        fields: usize,
+    },
+    NotConstructor,
+}
+
+impl ResidentRequestObservation {
+    fn capture(request: &HaskellValue, table: &DataConTable) -> Box<Self> {
+        Box::new(match request {
+            HaskellValue::Con(id, fields) => match table.get(*id) {
+                Some(row) => Self::Known {
+                    constructor: *id,
+                    identity: row.identity.clone(),
+                    representation_arity: row.rep_arity,
+                    fields: fields.len(),
+                },
+                None => Self::Unknown {
+                    constructor: *id,
+                    fields: fields.len(),
+                },
+            },
+            _ => Self::NotConstructor,
+        })
+    }
+}
+
 /// The one nominal roster for requests interpreted at actor execution
 /// boundaries. Generated request enums own constructor recognition and field
 /// shape; this sum owns orchestration routing.
@@ -7669,15 +7706,27 @@ macro_rules! resident_request_roster {
                 table: &DataConTable,
             ) -> Result<Self, ResidentActorWorkbenchError> {
                 tracing::trace!(constructor = %request_constructor(request, table), "decoding resident request");
+                let mut ambiguity = None;
                 $(match <$request as FromHaskell>::from_value(request, table) {
                     Ok(decoded) => return Ok(Self::$variant(decoded)),
                     Err(BridgeError::UnknownDataCon(_)) => {}
+                    Err(source @ BridgeError::AmbiguousDataConNameArity { .. }) => {
+                        if ambiguity.is_none() { ambiguity = Some(source); }
+                    }
                     Err(source) => return Err(ResidentActorWorkbenchError::RequestDecode {
                         constructor: request_constructor(request, table), source,
+                        observed: ResidentRequestObservation::capture(request, table),
                     }),
                 })*
+                if let Some(source) = ambiguity {
+                    return Err(ResidentActorWorkbenchError::RequestDecode {
+                        constructor: request_constructor(request, table), source,
+                        observed: ResidentRequestObservation::capture(request, table),
+                    });
+                }
                 Err(ResidentActorWorkbenchError::UnsupportedRequest {
                     constructor: request_constructor(request, table),
+                    observed: ResidentRequestObservation::capture(request, table),
                 })
             }
 
@@ -8923,12 +8972,16 @@ pub enum ResidentActorWorkbenchError {
     Kernel(#[from] crate::KernelBehaviorError),
     #[error(transparent)]
     ToolDeclaration(#[from] exomonad_tool::ToolDeclarationError),
-    #[error("unsupported resident actor request `{constructor}`")]
-    UnsupportedRequest { constructor: String },
-    #[error("could not decode resident actor request `{constructor}`: {source}")]
+    #[error("unsupported resident actor request `{constructor}` ({observed:?})")]
+    UnsupportedRequest {
+        constructor: String,
+        observed: Box<ResidentRequestObservation>,
+    },
+    #[error("could not decode resident actor request `{constructor}` ({observed:?}): {source}")]
     RequestDecode {
         constructor: String,
         source: BridgeError,
+        observed: Box<ResidentRequestObservation>,
     },
     #[error("could not bridge an actor protocol value: {0}")]
     Bridge(#[from] tidepool_bridge::BridgeError),
@@ -24313,6 +24366,97 @@ let private = Arc::new(private);
         assert!(matches!(
             ResidentRequest::decode(&unknown, &table),
             Err(ResidentActorWorkbenchError::UnsupportedRequest { .. })
+        ));
+    }
+
+    #[test]
+    #[allow(dead_code, reason = "this local roster isolates overlapping request families, without exercising its effect-support helpers")]
+    fn roster_defers_candidate_ambiguity_until_a_later_qualified_member_can_match() {
+        #[derive(tidepool_bridge_derive::FromHaskell)]
+        enum General {
+            #[haskell(name = "Read")]
+            Read(i64),
+        }
+        #[derive(tidepool_bridge_derive::FromHaskell)]
+        enum Specific {
+            #[haskell(module = "Qualified.Request", name = "Read")]
+            Read(i64, u64),
+        }
+        resident_request_roster! {
+            General(General) => None,
+            Specific(Specific) => None,
+        }
+        let (mut table, _) = request_constructor_fixture("Other.Request", "Read", 1);
+        let (qualified, id) = request_constructor_fixture("Qualified.Request", "Read", 2);
+        let mut row = qualified.get(id).unwrap().clone();
+        row.id = tidepool_repr::DataConId(1001);
+        let id = row.id;
+        table.insert_checked(row).unwrap();
+        let request = HaskellValue::Con(
+            id,
+            vec![
+                17_i64.to_value(&table).unwrap(),
+                23_u64.to_value(&table).unwrap(),
+            ],
+        );
+        assert!(matches!(
+            ResidentRequest::decode(&request, &table),
+            Ok(ResidentRequest::Specific(Specific::Read(17, 23)))
+        ));
+    }
+
+    #[test]
+    fn known_request_miss_retains_its_actual_identity_and_representation() {
+        let (table, id) =
+            request_constructor_fixture("Tidepool.Agent.Reply.Internal", "ReplyWith", 4);
+        let request = HaskellValue::Con(id, vec![HaskellValue::Con(id, Vec::new()); 3]);
+        let Err(ResidentActorWorkbenchError::UnsupportedRequest { observed, .. }) =
+            ResidentRequest::decode(&request, &table)
+        else {
+            panic!("the known constructor has the wrong declared representation arity");
+        };
+        assert_eq!(
+            *observed,
+            ResidentRequestObservation::Known {
+                constructor: id,
+                identity: table.get(id).unwrap().identity.clone(),
+                representation_arity: 4,
+                fields: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn ambiguous_reply_is_a_typed_decode_failure_and_unrelated_watch_still_decodes() {
+        let (mut table, id) =
+            request_constructor_fixture("Tidepool.Agent.Reply.Internal", "ReplyWith", 3);
+        let mut other = table.get(id).unwrap().clone();
+        other.id = tidepool_repr::DataConId(1001);
+        other.identity.family.version =
+            tidepool_repr::execution_schema::TypeVersion::GhcAbi([9; 16]);
+        table.insert_checked(other).unwrap();
+        let request = HaskellValue::Con(id, vec![HaskellValue::Con(id, Vec::new()); 3]);
+        let Err(ResidentActorWorkbenchError::RequestDecode {
+            source, observed, ..
+        }) = ResidentRequest::decode(&request, &table)
+        else {
+            panic!("nominal ambiguity is not an unsupported constructor");
+        };
+        assert!(
+            matches!(source, BridgeError::AmbiguousDataConNameArity { candidates, .. } if candidates.len() == 2)
+        );
+        assert!(
+            matches!(*observed, ResidentRequestObservation::Known { constructor, representation_arity: 3, fields: 3, .. } if constructor == id)
+        );
+        let (watch_table, watch) =
+            request_constructor_fixture("Tidepool.Agent.Watch.Internal", "ListRoutesWith", 0);
+        let mut row = watch_table.get(watch).unwrap().clone();
+        row.id = tidepool_repr::DataConId(1002);
+        let watch = row.id;
+        table.insert_checked(row).unwrap();
+        assert!(matches!(
+            ResidentRequest::decode(&HaskellValue::Con(watch, Vec::new()), &table),
+            Ok(ResidentRequest::Watches(WatchesReq::ListRoutesWith))
         ));
     }
 
