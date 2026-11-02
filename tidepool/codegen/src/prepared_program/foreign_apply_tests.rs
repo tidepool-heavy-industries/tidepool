@@ -884,43 +884,8 @@ mod measurements {
                     body: 2,
                 }],
             },
-            ExprFrame::Return(vec![local(10)]),
-            ExprFrame::Case {
-                scrutinee: 4,
-                binder: ValueId(12),
-                scrutinee_results: ResultContract::Returns(vec![int]),
-                kind: CaseKind::Primitive(int),
-                alternatives: vec![
-                    Alternative {
-                        pattern: AlternativePattern::Literal(ScalarLiteral::Int {
-                            bits: 64,
-                            bytes: 0_i64.to_be_bytes().to_vec(),
-                        }),
-                        binders: vec![],
-                        body: 0,
-                    },
-                    Alternative {
-                        pattern: AlternativePattern::Default,
-                        binders: vec![],
-                        body: if allocate { 10 } else { 3 },
-                    },
-                ],
-            },
-            ExprFrame::Jump {
-                join: JoinId(0),
-                arguments: vec![local(1)],
-            },
-            ExprFrame::LetJoins {
-                bindings: Group::Recursive(vec![JoinBinding {
-                    id: JoinId(0),
-                    signature: SignatureId(0),
-                    parameters: vec![ValueId(10)],
-                    body: 5,
-                }]),
-                body: 6,
-            },
         ];
-        if allocate {
+        let next_iteration = if allocate {
             let family = testing::identity("CpuMeasurement", "Counter");
             wire.constructors.push(ConstructorDecl {
                 identity: testing::constructor_identity(family.clone(), family.clone()),
@@ -943,7 +908,7 @@ mod measurements {
             wire.expressions.nodes.extend([
                 ExprFrame::Return(vec![local(20)]),
                 ExprFrame::Case {
-                    scrutinee: 8,
+                    scrutinee: 4,
                     binder: ValueId(21),
                     scrutinee_results: ResultContract::Returns(vec![RuntimeRep::LiftedRef]),
                     kind: CaseKind::Algebraic(testing::type_identity(family)),
@@ -961,11 +926,57 @@ mod measurements {
                             fields: vec![local(10)],
                         },
                     }),
-                    body: 9,
+                    body: 5,
                 },
             ]);
-        }
-        wire.bindings = vec![top(0, 0, vec![ValueId(1)], 7)];
+            6
+        } else {
+            3
+        };
+        // The wire requires child-before-parent order even for branches. Join
+        // references provide the backedge without cyclic expression indices.
+        let counter = wire.expressions.nodes.len();
+        wire.expressions
+            .nodes
+            .push(ExprFrame::Return(vec![local(10)]));
+        let loop_body = wire.expressions.nodes.len();
+        wire.expressions.nodes.push(ExprFrame::Case {
+            scrutinee: counter,
+            binder: ValueId(12),
+            scrutinee_results: ResultContract::Returns(vec![int]),
+            kind: CaseKind::Primitive(int),
+            alternatives: vec![
+                Alternative {
+                    pattern: AlternativePattern::Literal(ScalarLiteral::Int {
+                        bits: 64,
+                        bytes: 0_i64.to_be_bytes().to_vec(),
+                    }),
+                    binders: vec![],
+                    body: 0,
+                },
+                Alternative {
+                    pattern: AlternativePattern::Default,
+                    binders: vec![],
+                    body: next_iteration,
+                },
+            ],
+        });
+        let initial_jump = wire.expressions.nodes.len();
+        wire.expressions.nodes.push(ExprFrame::Jump {
+            join: JoinId(0),
+            arguments: vec![local(1)],
+        });
+        let entry_body = wire.expressions.nodes.len();
+        wire.expressions.nodes.push(ExprFrame::LetJoins {
+            bindings: Group::Recursive(vec![JoinBinding {
+                id: JoinId(0),
+                signature: SignatureId(0),
+                parameters: vec![ValueId(10)],
+                body: loop_body,
+            }]),
+            body: initial_jump,
+        });
+        wire.bindings = vec![top(0, 0, vec![ValueId(1)], entry_body)];
         compile(wire)
     }
 
