@@ -455,6 +455,40 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.assertTrue(contract.family_matches(families['process_helpers'], fresh +
             'process_helpers::exact_recovery_fresh_process_child'))
 
+    def test_runtime_trace_observers_have_pure_resources_and_unique_ownership(self):
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        families = self.family_contract("tidepool/runtime", "tidepool_runtime_unit_tests")["families"]
+        pure = self.rule("tidepool/runtime", "tidepool_runtime_pure_tests", "tidepool_rust_test_cases")
+        for key in ("resources", "resource_env", "haskell_worker"):
+            self.assertNotIn(key, pure)
+        self.assertEqual(families["pure"]["compiler"], "none")
+        observer = "session::turn::scaling_tests::cell_request_observer_tests"
+        self.assertIn(observer, families["pure"]["members"]["modules"])
+        self.assertIn(observer, families["owned"]["members"]["exclude_modules"])
+        spec = importlib.util.spec_from_file_location(
+            "observer_family_contract", GENERATOR.parent.parent / "build/rust/execution-contract.py")
+        contract = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(contract)
+        cases = [
+            "publication_mode_capture_requires_scoped_join_and_excludes_transaction_wrappers",
+            "cell_capture_retains_existing_typed_host_timings_in_logical_order",
+            "cell_capture_decodes_info_invocation_summaries_and_refuses_unknown_schema",
+            "invocation_summary_decoder_preserves_missing_clocks_and_refuses_unknown_work",
+            "cell_capture_marks_wrong_typed_present_fields_incomplete",
+            "cell_capture_reports_bounded_or_unreadable_host_timings",
+            "cell_requests_belong_to_the_sequential_active_cell",
+            "cell_capture_preserves_empty_and_rejects_malformed_or_duplicate_requests",
+        ]
+        for case in cases:
+            name = observer + "::" + case
+            owners = [key for key, family in families.items() if contract.family_matches(family, name)]
+            self.assertEqual(owners, ["pure"], name)
+        # The surrounding compiler-backed scaling histories must remain owned.
+        adjacent = "session::turn::scaling_tests::guarded_integer_capture_rejects_wrong_native_result"
+        self.assertEqual([key for key, family in families.items()
+                          if contract.family_matches(family, adjacent)], ["owned"])
+
     def test_missing_contract_and_old_override_are_refused_by_macro_owner(self):
         namespace, _ = profile_rules("fast-dev")
         with self.assertRaisesRegex(ValueError, "declared family contract"):

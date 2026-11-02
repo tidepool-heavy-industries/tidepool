@@ -3823,6 +3823,7 @@
               "exclude_modules": [
                 "session::render",
                 "session::binding_table",
+                "session::turn::scaling_tests::cell_request_observer_tests",
                 "session::resident::exact_recovery_acceptance_tests",
                 "session::resident::activation_input_tests::world_disposal_history",
                 "session::turn::scaling_tests::direct_measurements",
@@ -3925,7 +3926,8 @@
                 "render",
                 "span_blocking",
                 "session::render",
-                "session::binding_table"
+                "session::binding_table",
+                "session::turn::scaling_tests::cell_request_observer_tests"
               ]
             },
             "resource_env": [

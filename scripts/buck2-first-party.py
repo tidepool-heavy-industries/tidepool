@@ -1154,7 +1154,8 @@ def unit_families(package, target):
             "process_helpers": TestFamily(CompilerOwnership.ROOTED, host_inputs(), {"modules": support}, FamilyDisposition.SUPPORT, True),
         }
     if package == "tidepool-runtime":
-        pure = ["failclass", "render", "span_blocking", "session::render", "session::binding_table"]
+        observer = "session::turn::scaling_tests::cell_request_observer_tests"
+        pure = ["failclass", "render", "span_blocking", "session::render", "session::binding_table", observer]
         fresh = "session::resident::exact_recovery_acceptance_tests"
         child = fresh + "::process_helpers"
         active_only = "session::resident::activation_input_tests::world_disposal_history"
@@ -1167,7 +1168,7 @@ def unit_families(package, target):
         durable_inputs.resource_env["TIDEPOOL_PERFORMANCE_WORKSPACE_ROOT"] = None
         return {
             "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": pure}),
-            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": ["session", "retained_core_receive_tests", "tests"], "exclude_modules": ["session::render", "session::binding_table", fresh, active_only, direct_measurements, durable_measurements, packet_replay]}, delegated=True),
+            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": ["session", "retained_core_receive_tests", "tests"], "exclude_modules": ["session::render", "session::binding_table", observer, fresh, active_only, direct_measurements, durable_measurements, packet_replay]}, delegated=True),
             "active_only": TestFamily(CompilerOwnership.OWNED_ROOTED, active_inputs, {"modules": [active_only]}, delegated=True),
             "direct_measurements": TestFamily(CompilerOwnership.PORTABLE, base, {"modules": [direct_measurements]}, FamilyDisposition.MANUAL),
             "durable_measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, durable_inputs, {"modules": [durable_measurements]}, FamilyDisposition.MANUAL, True),
