@@ -2683,11 +2683,49 @@ const SETTLE_CALL: PreparedCallOptions = PreparedCallOptions {
     collect_before_observation: false,
 };
 
+/// Immutable declarations issued for one actual observed request. The request
+/// constructor's declaring image is independent of the reply type's owner and
+/// the program whose resume entry runs the continuation. This proof is not a
+/// complete request ADT schema or a dictionary for decoding nested fields.
+#[derive(Clone)]
+pub struct PreparedRequestDeclaration {
+    declarations: Arc<DefinitionFacts>,
+    constructor: DataConId,
+    declaration: usize,
+    fields: usize,
+}
+
+impl std::fmt::Debug for PreparedRequestDeclaration {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedRequestDeclaration")
+            .field("constructor", &self.constructor)
+            .field("identity", &self.constructor_identity())
+            .field("fields", &self.fields)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedRequestDeclaration {
+    pub fn constructor_id(&self) -> DataConId {
+        self.constructor
+    }
+
+    pub fn constructor_identity(&self) -> &ConstructorIdentity {
+        &self.declarations.constructors[self.declaration].0
+    }
+
+    pub fn observed_fields(&self) -> usize {
+        self.fields
+    }
+}
+
 /// One suspension parked by [`PreparedEngine::park_suspension`]: the frame's
 /// id and the observed request.
 pub struct PreparedParked {
     pub id: ContinuationId,
     pub request: HaskellValue,
+    pub(crate) context: Arc<PreparedRequestDeclaration>,
 }
 
 /// A parked frame re-entered by [`PreparedEngine::resume_parked`]: the
@@ -3799,11 +3837,22 @@ impl PreparedEngine {
         Ok((program, settlement))
     }
 
+    #[cfg(test)]
     fn classify_reply(
         &self,
         request: &HaskellValue,
         table: &DataConTable,
     ) -> Result<PreparedReplyEvidence, PreparedRuntimeError> {
+        self.classify_request(request, table)
+            .map(|(_, reply)| reply)
+    }
+
+    fn classify_request(
+        &self,
+        request: &HaskellValue,
+        table: &DataConTable,
+    ) -> Result<(Arc<PreparedRequestDeclaration>, PreparedReplyEvidence), PreparedRuntimeError>
+    {
         let HaskellValue::Con(constructor, fields) = request else {
             return Err(PreparedRuntimeError::UntypedRequest {
                 constructor: "a non-constructor value".into(),
@@ -3820,61 +3869,80 @@ impl PreparedEngine {
             .ok_or(PreparedRuntimeError::Run(ExecutionError::UnknownProgram(
                 witness.owner,
             )))?;
-        match facts.constructor_replies[witness.row].1 {
-            ConstructorReply::Static(node) => Ok(PreparedReplyEvidence::Static {
-                owner: witness.owner,
+        let declarations = Arc::clone(&facts.definitions);
+        let declaration = declarations
+            .constructors
+            .iter()
+            .position(|(_, id)| id == constructor)
+            .ok_or(PreparedRuntimeError::MissingReplyEvidence {
                 constructor: *constructor,
-                node,
-            }),
-            ConstructorReply::StaticWithSite {
-                reply: node,
-                field,
-                payload_field,
-                capture_input,
-            } => {
-                let site = fields
-                    .get(field as usize)
-                    .and_then(|field| site_field(field, table))
-                    .ok_or(PreparedRuntimeError::MalformedRequestSite {
-                        constructor: *constructor,
-                    })?;
-                let selected = self
-                    .sites
-                    .get(&site)
-                    .ok_or(PreparedRuntimeError::UnknownSite { site })?;
-                let row = &self.programs[&selected.owner].sites[selected.row];
-                if capture_input.is_some_and(|input| row.inputs.len() != input as usize + 1) {
-                    return Err(PreparedRuntimeError::MalformedRequestSite {
-                        constructor: *constructor,
-                    });
-                }
-                Ok(PreparedReplyEvidence::StaticWithSite {
+            })?;
+        let reply: Result<PreparedReplyEvidence, PreparedRuntimeError> =
+            match facts.constructor_replies[witness.row].1 {
+                ConstructorReply::Static(node) => Ok(PreparedReplyEvidence::Static {
                     owner: witness.owner,
                     constructor: *constructor,
                     node,
-                    site_owner: selected.owner,
-                    site_row: selected.row,
+                }),
+                ConstructorReply::StaticWithSite {
+                    reply: node,
+                    field,
                     payload_field,
                     capture_input,
-                })
-            }
-            ConstructorReply::AtSite => {
-                let site = fields
-                    .first()
-                    .and_then(|field| site_field(field, table))
-                    .ok_or(PreparedRuntimeError::MalformedRequestSite {
+                } => {
+                    let site = fields
+                        .get(field as usize)
+                        .and_then(|field| site_field(field, table))
+                        .ok_or(PreparedRuntimeError::MalformedRequestSite {
+                            constructor: *constructor,
+                        })?;
+                    let selected = self
+                        .sites
+                        .get(&site)
+                        .ok_or(PreparedRuntimeError::UnknownSite { site })?;
+                    let row = &self.programs[&selected.owner].sites[selected.row];
+                    if capture_input.is_some_and(|input| row.inputs.len() != input as usize + 1) {
+                        return Err(PreparedRuntimeError::MalformedRequestSite {
+                            constructor: *constructor,
+                        });
+                    }
+                    Ok(PreparedReplyEvidence::StaticWithSite {
+                        owner: witness.owner,
                         constructor: *constructor,
-                    })?;
-                let witness = self
-                    .sites
-                    .get(&site)
-                    .ok_or(PreparedRuntimeError::UnknownSite { site })?;
-                Ok(PreparedReplyEvidence::AtSite {
-                    owner: witness.owner,
-                    row: witness.row,
-                })
-            }
-        }
+                        node,
+                        site_owner: selected.owner,
+                        site_row: selected.row,
+                        payload_field,
+                        capture_input,
+                    })
+                }
+                ConstructorReply::AtSite => {
+                    let site = fields
+                        .first()
+                        .and_then(|field| site_field(field, table))
+                        .ok_or(PreparedRuntimeError::MalformedRequestSite {
+                            constructor: *constructor,
+                        })?;
+                    let witness = self
+                        .sites
+                        .get(&site)
+                        .ok_or(PreparedRuntimeError::UnknownSite { site })?;
+                    Ok(PreparedReplyEvidence::AtSite {
+                        owner: witness.owner,
+                        row: witness.row,
+                    })
+                }
+            };
+        let reply = reply?;
+        Ok((
+            Arc::new(PreparedRequestDeclaration {
+                declarations,
+                constructor: *constructor,
+                declaration,
+                fields: fields.len(),
+            }),
+            reply,
+        ))
     }
 
     fn structural_reply(
@@ -4023,9 +4091,9 @@ impl PreparedEngine {
                 return Err(PreparedRuntimeError::Run(error));
             }
         };
-        let classified = self.classify_reply(&request, table);
-        let reply = match classified {
-            Ok(reply) => reply,
+        let classified = self.classify_request(&request, table);
+        let (context, reply) = match classified {
+            Ok(classified) => classified,
             Err(error) => {
                 self.machine.release(payload);
                 self.machine.release(continuation);
@@ -4109,7 +4177,11 @@ impl PreparedEngine {
                 },
             )
             .map_err(PreparedRuntimeError::Run)?;
-        Ok(PreparedParked { id, request })
+        Ok(PreparedParked {
+            id,
+            request,
+            context,
+        })
     }
 
     /// Retain one field of `payload` (the request Con `park_suspension` just
@@ -9613,6 +9685,57 @@ pub(super) mod tests {
         assert_eq!(engine.parked_site(id), Some(41));
         assert_eq!(engine.parked_capture_site(id), None);
         engine.abort_parked(id).unwrap();
+    }
+
+    #[test]
+    fn request_declaration_context_is_distinct_from_the_at_site_reply_owner() {
+        let first = attested_request_program(ConstructorReply::AtSite);
+        let mut second = prepared_data::wire_from_prepared(&first);
+        second.sites[0].site = 73;
+        let (mut engine, declaration_owner) = PreparedEngine::bootstrap(first).unwrap();
+        let reply_owner = engine
+            .install(
+                testing::prepare(second).unwrap(),
+                &BindingTable::new(),
+                &BindingIndex::new(),
+                &|_| None,
+            )
+            .unwrap();
+        assert_ne!(declaration_owner, reply_owner);
+        let (context, reply) = engine
+            .classify_request(
+                &HaskellValue::Con(DataConId(77), vec![HaskellValue::Lit(Literal::LitInt(73))]),
+                &DataConTable::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            reply,
+            PreparedReplyEvidence::AtSite {
+                owner: reply_owner,
+                row: 0
+            }
+        );
+        assert!(Arc::ptr_eq(
+            &context.declarations,
+            &engine.programs[&declaration_owner].definitions
+        ));
+        assert!(!Arc::ptr_eq(
+            &context.declarations,
+            &engine.programs[&reply_owner].definitions
+        ));
+        assert_eq!(context.constructor_id(), DataConId(77));
+        assert_eq!(context.constructor_identity().symbol.module, "Fixture");
+        assert_eq!(context.observed_fields(), 1);
+        let declarations = Arc::downgrade(&context.declarations);
+        assert!(engine.unpin(declaration_owner));
+        assert!(engine.unpin(reply_owner));
+        engine.quiesce_and_collect_now().unwrap();
+        assert!(!engine.programs.contains_key(&declaration_owner));
+        assert!(!engine.programs.contains_key(&reply_owner));
+        assert_eq!(context.constructor_identity().symbol.occurrence, "Request");
+        assert!(declarations.upgrade().is_some());
+        drop(context);
+        assert!(declarations.upgrade().is_none());
     }
 
     #[test]

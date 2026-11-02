@@ -533,7 +533,7 @@ fn run_installed_program<U, H: DispatchEffect<U>>(
                     resumed.settlement,
                 )?;
             }
-            PreparedRun::Suspended { id, request } => {
+            PreparedRun::Suspended { id, request, .. } => {
                 let constructor = request_constructor(&request, table);
                 // No handler claimed it and there is no resume path in a
                 // one-shot run: release the parked frame rather than leak it.

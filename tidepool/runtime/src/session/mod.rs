@@ -181,8 +181,8 @@ pub use planned_cell::{
 pub use prepared::{
     CancelHandle, CertifiedTargetOwnershipRefusal, MajorCollectionOutcome,
     MissingHistoricalNativeSource, PreparedEngine, PreparedFailureKind, PreparedFailureStage,
-    PreparedRuntimeError, PreparedSettlement, PreparedSourceEntry, RealmId,
-    RequestCompileAnnotations, RuntimeCompileInputs, SiteTypeEvidence,
+    PreparedRequestDeclaration, PreparedRuntimeError, PreparedSettlement, PreparedSourceEntry,
+    RealmId, RequestCompileAnnotations, RuntimeCompileInputs, SiteTypeEvidence,
 };
 pub use publication::{
     PublicationCancellation, PublicationClaim, PublicationDecision, PublicationPhase,

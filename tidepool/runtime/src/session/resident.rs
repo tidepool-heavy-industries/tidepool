@@ -3859,10 +3859,12 @@ pub(crate) enum PreparedRun {
     Suspended {
         id: ContinuationId,
         request: HaskellValue,
+        context: Arc<super::prepared::PreparedRequestDeclaration>,
     },
     Deferred {
         id: ContinuationId,
         request: HaskellValue,
+        context: Arc<super::prepared::PreparedRequestDeclaration>,
         work: DeferredEffect,
     },
 }
@@ -4406,6 +4408,7 @@ pub(crate) fn finish_prepared<H: DispatchEffect<O>, O>(
                 return Ok(PreparedRun::Suspended {
                     id: parked.id,
                     request: parked.request,
+                    context: parked.context,
                 });
             }
             EffectDispatch::Immediate(response) => response,
@@ -4413,6 +4416,7 @@ pub(crate) fn finish_prepared<H: DispatchEffect<O>, O>(
                 return Ok(PreparedRun::Deferred {
                     id: parked.id,
                     request: parked.request,
+                    context: parked.context,
                     work,
                 });
             }
@@ -4537,6 +4541,7 @@ pub enum TerminalTransferCompletion {
 struct ParkedContinuation {
     name: String,
     id: ContinuationId,
+    request_context: Arc<super::prepared::PreparedRequestDeclaration>,
     provenance: Arc<ProgramProvenance>,
     seed: HoleSeed,
     // The native frame owns this lease until exact retirement or machine loss.
@@ -6353,6 +6358,20 @@ where
             .iter()
             .find(|entry| entry.name == hole.cont_id())?;
         Some(Arc::clone(&entry.provenance))
+    }
+
+    /// The declaration context issued when this actual native frame parked.
+    /// It contains immutable facts, not a continuation or installation grant.
+    pub fn parked_request_declaration(
+        &self,
+        hole: &ResidentHole,
+    ) -> Option<&Arc<super::prepared::PreparedRequestDeclaration>> {
+        let entry = self
+            .parked
+            .iter()
+            .find(|entry| entry.name == hole.cont_id())?;
+        self.state.parked_realm(entry.id)?;
+        Some(&entry.request_context)
     }
 
     /// Retain source custody for the actual suspended site, including raw tools
@@ -10150,25 +10169,43 @@ where
                     .into_checked()?;
                 self.classify_parked(ParkedRun::CompletedProject, resumed, seed, provenance)
             }
-            PreparedRun::Suspended { id, request } => {
+            PreparedRun::Suspended {
+                id,
+                request,
+                context,
+            } => {
                 // The frame is parked in the machine's ledger; the hole
                 // carries the turn's completion obligation forward.
                 if let Some(checked) = checked.root() {
                     checked.park(lexical_scope)?;
                 }
                 self.classify_parked(
-                    ParkedRun::Suspended { id, request },
+                    ParkedRun::Suspended {
+                        id,
+                        request,
+                        context,
+                    },
                     resumed,
                     seed,
                     provenance,
                 )
             }
-            PreparedRun::Deferred { id, request, work } => {
+            PreparedRun::Deferred {
+                id,
+                request,
+                context,
+                work,
+            } => {
                 if let Some(checked) = checked.root() {
                     checked.park(lexical_scope)?;
                 }
                 self.classify_parked(
-                    ParkedRun::Deferred { id, request, work },
+                    ParkedRun::Deferred {
+                        id,
+                        request,
+                        context,
+                        work,
+                    },
                     resumed,
                     seed,
                     provenance,
@@ -11484,11 +11521,24 @@ where
         };
         if let Err(error) = cleanup {
             match run {
-                PreparedRun::Suspended { id, request }
-                | PreparedRun::Deferred { id, request, .. } => {
+                PreparedRun::Suspended {
+                    id,
+                    request,
+                    context,
+                }
+                | PreparedRun::Deferred {
+                    id,
+                    request,
+                    context,
+                    ..
+                } => {
                     if self.state.parked_ids().contains(&id) {
                         self.classify_parked(
-                            ParkedRun::Suspended { id, request },
+                            ParkedRun::Suspended {
+                                id,
+                                request,
+                                context,
+                            },
                             resumed,
                             seed,
                             provenance,
@@ -11547,7 +11597,11 @@ where
                     output: self.captured.drain(),
                 }
             }
-            ParkedRun::Suspended { id, request } => {
+            ParkedRun::Suspended {
+                id,
+                request,
+                context,
+            } => {
                 // A resume that re-suspended: the OLD hole is spent (the
                 // frame was consumed; a fresh frame parked under a FRESH id —
                 // ids are never reused) and the new one replaces it.
@@ -11556,6 +11610,7 @@ where
                 self.parked.push(ParkedContinuation {
                     name: cont_id.clone(),
                     id,
+                    request_context: context,
                     provenance,
                     seed,
                     resource_owners,
@@ -11571,12 +11626,18 @@ where
                     request,
                 }
             }
-            ParkedRun::Deferred { id, request, work } => {
+            ParkedRun::Deferred {
+                id,
+                request,
+                context,
+                work,
+            } => {
                 let cont_id = self.next_cont_id();
                 let hole = ResidentHole::mint(cont_id.clone(), &seed);
                 self.parked.push(ParkedContinuation {
                     name: cont_id.clone(),
                     id,
+                    request_context: context,
                     provenance,
                     seed,
                     resource_owners,
@@ -17117,10 +17178,12 @@ enum ParkedRun {
     Suspended {
         id: ContinuationId,
         request: HaskellValue,
+        context: Arc<super::prepared::PreparedRequestDeclaration>,
     },
     Deferred {
         id: ContinuationId,
         request: HaskellValue,
+        context: Arc<super::prepared::PreparedRequestDeclaration>,
         work: DeferredEffect,
     },
 }
