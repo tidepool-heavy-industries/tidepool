@@ -3501,57 +3501,74 @@ fn activation_authentication_follows_selected_native_sites_through_custody() {
                 })
                 .unwrap();
             let roots = source.persistent_roots_count();
-            let sibling_observation = source_action(&mut source, |source, _| {
-                source
-                    .admit_turn_code_in(
-                        source.run_context.lexical_scope,
-                        compiled.code(),
-                        TurnInstallationAdmission::Compilation,
-                    )
-                    .and_then(|admission| {
-                        source
-                            .provenance_for(&admission)
-                            .map(|prepared| prepared.metadata)
-                    })
+            let prefix = alias.prefix.snapshot();
+            let original_visibility =
+                source.public_visibility_snapshot_in(execution.private_scope());
+            let sibling_visibility = source.public_visibility_snapshot_in(sibling.private_scope());
+            let refused = source_action(&mut source, |source, settlement| {
+                source.run_bind_with_sites(
+                    "siblingAliasRefusal",
+                    compiled.code(),
+                    binder,
+                    reservation.value_generation().unwrap(),
+                    settlement,
+                )
             });
-            let observation = match &sibling_observation {
-                Ok(metadata) => format!(
-                    "metadata available: {} native sites, {} authenticated inputs",
-                    metadata.native_sites.ids().count(),
-                    metadata.authenticated_inputs.len(),
-                ),
+            let observation = match &refused {
+                Ok(_) => "execution admitted".to_owned(),
                 Err(error) => format!("{error:?}").chars().take(1024).collect(),
             };
             assert!(
                 matches!(
-                    sibling_observation,
-                    Err(ResidentError::Prepared(
-                        PreparedRuntimeError::MissingRetainedCertifiedOwner { .. }
-                    ))
+                    refused,
+                    Err(ResidentError::Session(SessionError::StaleStagedDeclaration))
                 ),
-                "a warm plan cannot select a sibling scope's unavailable retained value: {observation}"
+                "the checked execution requires its original lexical lease: {observation}"
             );
-            source.retire_scope(sibling.private_scope());
-            assert!(
-                matches!(
-                    source_action(&mut source, |source, _| source
-                        .admit_turn_code_in(
-                            source.run_context.lexical_scope,
-                            compiled.code(),
-                            TurnInstallationAdmission::Compilation,
-                        )
-                        .and_then(|admission| {
-                            source
-                                .provenance_for(&admission)
-                                .map(|prepared| prepared.metadata)
-                        })),
-                    Err(ResidentError::Prepared(
-                        PreparedRuntimeError::SourceScopeAdmission
-                    ))
-                ),
-                "a warm plan cannot retain runtime authority for a retired scope"
+            assert!(Arc::ptr_eq(&prefix, &alias.prefix.snapshot()));
+            assert_eq!(
+                source.public_visibility_snapshot_in(execution.private_scope()),
+                original_visibility
+            );
+            assert_eq!(
+                source.public_visibility_snapshot_in(sibling.private_scope()),
+                sibling_visibility
             );
             assert_eq!(source.persistent_roots_count(), roots);
+            assert!(source.state.binding_provenance(binder.var_id).is_none());
+            source.retire_scope(sibling.private_scope());
+            let retired_visibility =
+                source.public_visibility_snapshot_in(execution.private_scope());
+            let roots = source.persistent_roots_count();
+            let refused = source_action(&mut source, |source, settlement| {
+                source.run_bind_with_sites(
+                    "retiredAliasRefusal",
+                    compiled.code(),
+                    binder,
+                    reservation.value_generation().unwrap(),
+                    settlement,
+                )
+            });
+            let observation = match &refused {
+                Ok(_) => "execution admitted".to_owned(),
+                Err(error) => format!("{error:?}").chars().take(1024).collect(),
+            };
+            assert!(
+                matches!(
+                    refused,
+                    Err(ResidentError::Session(SessionError::SourceAdmission(
+                        super::super::SourceAdmissionError::MissingTargetLease { scope }
+                    ))) if scope == sibling.private_scope()
+                ),
+                "retired execution refuses at source target admission: {observation}"
+            );
+            assert!(Arc::ptr_eq(&prefix, &alias.prefix.snapshot()));
+            assert_eq!(
+                source.public_visibility_snapshot_in(execution.private_scope()),
+                retired_visibility
+            );
+            assert_eq!(source.persistent_roots_count(), roots);
+            assert!(source.state.binding_provenance(binder.var_id).is_none());
             source.set_run_context(previous).unwrap();
             assert!(
                 same_selected_input_contexts(
