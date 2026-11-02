@@ -220,7 +220,7 @@ impl OriginalInputDescriptor {
         let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
         Ok(MaterializedInputDescriptor {
             path,
-            sha256: super::super::hex(&digest),
+            sha256: super::hex(&digest),
             digest,
         })
     }
@@ -329,7 +329,7 @@ pub(crate) fn encode_image(
     origins: Option<&OwnedOriginalInputOrigins>,
     arenas: &mut OriginalInputArenaTable,
 ) -> Result<EncodedOriginalInputImage, CompileError> {
-    use super::{failure, hex, path_value, sha256, text};
+    use super::{failure, hex, path_value, text};
     parts.sort_by(|a, b| (a.kind, &a.sha256).cmp(&(b.kind, &b.sha256)));
     if parts.is_empty()
         || parts
@@ -375,7 +375,7 @@ pub(crate) fn encode_image(
             text(producer),
             text(unit),
             text(module),
-            text(sha256(&encoded)),
+            text(hex(&id)),
             Value::Array(
                 parts
                     .into_iter()

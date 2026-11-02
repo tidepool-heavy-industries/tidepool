@@ -1559,10 +1559,13 @@ impl CompilerWorldRestoration {
         destination: &Path,
     ) -> Result<(), CompileError> {
         use ciborium::value::Value;
-        use std::os::fd::AsRawFd;
         use std::os::unix::fs::FileExt;
         std::fs::create_dir_all(destination)?;
-        let bytes = std::fs::read(&self.descriptor)?;
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let physical = self
+            .descriptor
+            .materialize("observed-world.cbor", &mut resources)?;
+        let bytes = std::fs::read(&physical.path)?;
         let value: Value = ciborium::de::from_reader(bytes.as_slice())
             .map_err(|error| source_failure(error.to_string()))?;
         let fields = value
@@ -1608,15 +1611,7 @@ impl CompilerWorldRestoration {
             remaining = remaining
                 .checked_sub(extent)
                 .ok_or_else(source_size_failure)?;
-            let file = self
-                .input_files
-                .iter()
-                .find(|file| {
-                    endpoint == format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd())
-                })
-                .ok_or_else(|| {
-                    source_failure("observation arena has no actual retained file owner")
-                })?;
+            let file = std::fs::File::open(endpoint)?;
             if file.metadata()?.len() != extent {
                 return Err(source_failure("observation arena extent changed"));
             }
@@ -4141,7 +4136,7 @@ fn materialize_primary_type_row<BS: fvm_ipld_blockstore::Blockstore>(
             .ok_or_else(source_size_failure)?;
     }
     // Admission and logical byte charges apply to every receiving World, even
-    // when its immutable issuer lends an already-live physical transport.
+    // when its immutable issuer lends the same byte payload.
     let transport = match &entry.payload {
         ArtifactPayload::Original(product) => product
             .module_interface()
@@ -4260,9 +4255,11 @@ pub(crate) fn world_context_fixture(
     )?;
     let lexical = CompilerWorldLexicalSurface::from_import_lines(Vec::new(), None)?
         .materialize(context, &mut materializer)?;
+    let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
     let mut acquisition = rows
         .arenas
-        .acquisition(rows.images.into_values().collect())?;
+        .acquisition(rows.images.into_values().collect())?
+        .materialize(&mut resources)?;
     let Value::Array(fields) = &mut acquisition else {
         unreachable!()
     };
@@ -4281,10 +4278,7 @@ pub(crate) fn world_context_fixture(
             .as_integer()
             .and_then(|n| n.try_into().ok())
             .ok_or_else(|| source_failure("fixture arena extent"))?;
-        let file = rows
-            .files
-            .get(Path::new(endpoint))
-            .ok_or_else(|| source_failure("fixture arena owner"))?;
+        let file = std::fs::File::open(endpoint)?;
         let destination = directory.join(format!("world-arena-{index}"));
         let mut output = std::fs::OpenOptions::new()
             .write(true)
@@ -4455,11 +4449,7 @@ pub(crate) fn world_historical_value_transport_fixture(
                 &binder,
                 row,
             )?;
-            world_transport_fixture_value(
-                &operand.request.descriptor,
-                &operand.input_files,
-                &directory.join(name),
-            )
+            world_transport_fixture_value(&operand.descriptor, &directory.join(name))
         };
     world_bytes(&world_array(vec![
         world_text("TPCWHISTORICALTYPEFIXTURE1"),
@@ -4805,7 +4795,7 @@ fn world_value_transport_fixture_rows(
     }
     current = retain_step("distinct-shared", added)?;
     let removed_alias = current.project_bindings(0, [("left".into(), None)], None)?;
-    let descriptor = answer_cbor(&std::fs::read(&removed_alias.restoration.descriptor)?)?;
+    let descriptor = observed_world_descriptor(&removed_alias.restoration.descriptor)?;
     assert!(answer_array(&answer_array(&descriptor, 7)?[5], 0)?.is_empty());
     current = retain_step("remove-alias", removed_alias)?;
     let removed_first = current.project_bindings(0, [("right".into(), None)], None)?;
@@ -4833,7 +4823,7 @@ fn world_value_transport_fixture_rows(
         ],
         None,
     )?;
-    let descriptor = answer_cbor(&std::fs::read(&replaced.restoration.descriptor)?)?;
+    let descriptor = observed_world_descriptor(&replaced.restoration.descriptor)?;
     for edit in answer_array(&descriptor, 7)?[5]
         .as_array()
         .ok_or_else(|| source_failure("fixture dependency edits"))?
@@ -4856,7 +4846,7 @@ fn world_value_transport_fixture_rows(
         ],
         None,
     )?;
-    let descriptor = answer_cbor(&std::fs::read(&renamed.restoration.descriptor)?)?;
+    let descriptor = observed_world_descriptor(&renamed.restoration.descriptor)?;
     assert!(answer_array(&answer_array(&descriptor, 7)?[5], 0)?.is_empty());
     assert_eq!(
         left,
@@ -4886,7 +4876,7 @@ fn world_value_transport_fixture_rows(
         &[crate::declaration_context::SelectedTypeInterfaces::from_checked_value(&first)],
         Some(&lexical),
     )?;
-    let descriptor = answer_cbor(&std::fs::read(&primary_only.restoration.descriptor)?)?;
+    let descriptor = observed_world_descriptor(&primary_only.restoration.descriptor)?;
     assert!(
         !answer_array(&descriptor, 7)?[3]
             .as_array()
@@ -4898,7 +4888,7 @@ fn world_value_transport_fixture_rows(
     current = retain_step("primary-only", primary_only)?;
     let empty = current.project_bindings(0, [("renamed".into(), None)], None)?;
     assert!(empty.restoration.dependency_rows.is_empty());
-    let descriptor = answer_cbor(&std::fs::read(&empty.restoration.descriptor)?)?;
+    let descriptor = observed_world_descriptor(&empty.restoration.descriptor)?;
     assert_eq!(
         answer_array(&descriptor, 7)?[5]
             .as_array()
@@ -4928,11 +4918,7 @@ fn world_value_transport_fixture_rows(
         left,
         "operand and World use one complete row fact encoder"
     );
-    let operand = world_transport_fixture_value(
-        &operand.request.descriptor,
-        &operand.input_files,
-        &directory.join("operand"),
-    )?;
+    let operand = world_transport_fixture_value(&operand.descriptor, &directory.join("operand"))?;
     world_bytes(&world_array(vec![
         world_text("TPCWVALUETYPEFIXTURE1"),
         initial_packet,
@@ -4942,15 +4928,20 @@ fn world_value_transport_fixture_rows(
 }
 
 #[cfg(test)]
+fn observed_world_descriptor(
+    descriptor: &crate::declaration_context::original_inputs::OriginalInputDescriptor,
+) -> Result<ciborium::value::Value, CompileError> {
+    let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+    let physical = descriptor.materialize("observed-world.cbor", &mut resources)?;
+    answer_cbor(&std::fs::read(&physical.path)?)
+}
+
+#[cfg(test)]
 fn world_transport_fixture_descriptor(
     restoration: &CompilerWorldRestoration,
     directory: &Path,
 ) -> Result<ciborium::value::Value, CompileError> {
-    let mut value = world_transport_fixture_value(
-        &restoration.descriptor,
-        &restoration.input_files.iter().cloned().collect::<Vec<_>>(),
-        directory,
-    )?;
+    let mut value = world_transport_fixture_value(&restoration.descriptor, directory)?;
     if let ciborium::value::Value::Array(fields) = &mut value {
         if fields[0].as_text() == Some("TPCWORLD") {
             let source = directory.join("sources.bin");
@@ -4963,15 +4954,15 @@ fn world_transport_fixture_descriptor(
 
 #[cfg(test)]
 fn world_transport_fixture_value(
-    descriptor: &Path,
-    files: &[Arc<std::fs::File>],
+    descriptor: &crate::declaration_context::original_inputs::OriginalInputDescriptor,
     directory: &Path,
 ) -> Result<ciborium::value::Value, CompileError> {
     use ciborium::value::Value;
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileExt;
     std::fs::create_dir_all(directory)?;
-    let mut value = answer_cbor(&std::fs::read(descriptor)?)?;
+    let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+    let physical = descriptor.materialize("fixture-input.cbor", &mut resources)?;
+    let mut value = answer_cbor(&std::fs::read(&physical.path)?)?;
     let Value::Array(fields) = &mut value else {
         return Err(source_failure("fixture descriptor is not an array"));
     };
@@ -4997,12 +4988,7 @@ fn world_transport_fixture_value(
         remaining = remaining
             .checked_sub(extent)
             .ok_or_else(source_size_failure)?;
-        let file = files
-            .iter()
-            .find(|file| {
-                endpoint == format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd())
-            })
-            .ok_or_else(|| source_failure("fixture arena lacks its owned file"))?;
+        let file = std::fs::File::open(endpoint)?;
         if file.metadata()?.len() != extent {
             return Err(source_failure("fixture arena extent differs"));
         }
@@ -10144,22 +10130,22 @@ mod answer_tests {
             realization: Arc::new(Mutex::new(None)),
             position: None,
         });
-        let original_descriptor = std::fs::read(&predecessor.restoration.descriptor).unwrap();
+        let original_descriptor =
+            observed_world_descriptor(&predecessor.restoration.descriptor).unwrap();
         let next = predecessor.project_bindings(1, [], None).unwrap();
         assert_eq!(
-            std::fs::read(&predecessor.restoration.descriptor).unwrap(),
+            observed_world_descriptor(&predecessor.restoration.descriptor).unwrap(),
             original_descriptor
         );
         assert_ne!(
-            predecessor.restoration.descriptor,
-            next.restoration.descriptor
+            original_descriptor,
+            observed_world_descriptor(&next.restoration.descriptor).unwrap()
         );
         assert!(next.restoration.successor.is_none());
         assert_eq!(predecessor.restoration.inputs.bindings.query_scope, 0);
         assert_eq!(next.restoration.inputs.bindings.query_scope, 1);
         assert_ne!(predecessor.logical_id(), next.logical_id());
-        let descriptor =
-            answer_cbor(&std::fs::read(&next.restoration.descriptor).unwrap()).unwrap();
+        let descriptor = observed_world_descriptor(&next.restoration.descriptor).unwrap();
         assert_eq!(
             answer_text(&answer_array(&descriptor, 11).unwrap()[0]).unwrap(),
             "TPCWORLD"
@@ -10336,7 +10322,6 @@ mod answer_tests {
     fn live_type_candidates_share_dependency_custody_across_value_captures() {
         use crate::artifact_inventory::{ArtifactInventory, CompilerSourceSupport};
         use crate::declaration_context::{CheckedValueRowSource, RetainedArtifactMaterialization};
-        use std::os::unix::fs::{FileExt, MetadataExt};
 
         let (first, second) =
             crate::artifacts::test_support::prepare_checked_value_dependency_pair_fixture(601, 602);
@@ -10399,20 +10384,9 @@ mod answer_tests {
             .type_product()
             .dependencies()
             .iter()
-            .map(|(binding, dependency)| {
-                let parts = dependency.parts().unwrap();
-                let file = parts[0].transport.compiler_file_lease();
-                assert!(parts
-                    .iter()
-                    .all(|part| Arc::ptr_eq(&file, &part.transport.compiler_file_lease())));
-                (*binding, file)
-            })
+            .map(|(binding, dependency)| (*binding, dependency.test_row_owner()))
             .collect::<BTreeMap<_, _>>();
-        let origin_leaf = first.type_product().leaf_parts().unwrap()[0]
-            .transport
-            .compiler_file_lease();
-        let origin_leaf_weak = Arc::downgrade(&origin_leaf);
-        drop(origin_leaf);
+        let origin_leaf_weak = first.type_product().test_leaf_row_owner();
         assert!(
             first
                 .type_product()
@@ -10493,11 +10467,8 @@ mod answer_tests {
             .unwrap();
             for (binding, row) in product.dependencies() {
                 assert!(
-                    !Arc::ptr_eq(
-                        &expected[binding],
-                        &row.parts().unwrap()[0].transport.compiler_file_lease()
-                    ),
-                    "the pre-promotion TYPE projection must not already carry the dependency file"
+                    !std::sync::Weak::ptr_eq(&expected[binding], &row.test_row_owner()),
+                    "the pre-promotion TYPE projection must not already carry the dependency row"
                 );
             }
         }
@@ -10527,52 +10498,32 @@ mod answer_tests {
             )
             .unwrap();
             for (binding, dependency) in product.dependencies() {
-                for part in dependency.parts().unwrap() {
-                    let file = part.transport.compiler_file_lease();
-                    assert!(
-                        Arc::ptr_eq(&file, &expected[binding]),
-                        "live TYPE dependency was reissued instead of transferred"
-                    );
-                    assert_eq!(
-                        file.metadata().unwrap().ino(),
-                        expected[binding].metadata().unwrap().ino()
-                    );
-                }
+                assert!(
+                    std::sync::Weak::ptr_eq(&dependency.test_row_owner(), &expected[binding]),
+                    "live TYPE dependency row was reissued instead of transferred"
+                );
             }
             captures.push(product);
         }
         let mut leaves = std::collections::BTreeSet::new();
-        let mut all_inodes = std::collections::BTreeSet::new();
+        let mut all_rows = std::collections::BTreeSet::new();
         for product in &captures {
-            let leaf = product.leaf_parts().unwrap()[0]
-                .transport
-                .compiler_file_lease();
+            let leaf = product.test_leaf_row_owner();
             assert!(
-                leaves.insert(leaf.metadata().unwrap().ino()),
-                "fresh value leaves remain distinct"
+                leaves.insert(leaf.as_ptr() as usize),
+                "fresh value leaf issuers remain distinct"
             );
-            for part in product.leaf_parts().unwrap().into_iter().chain(
-                product
-                    .dependencies()
-                    .values()
-                    .flat_map(|row| row.parts().unwrap()),
-            ) {
-                all_inodes.insert(
-                    part.transport
-                        .compiler_file_lease()
-                        .metadata()
-                        .unwrap()
-                        .ino(),
-                );
+            all_rows.insert(leaf.as_ptr() as usize);
+            for row in product.dependencies().values() {
+                all_rows.insert(row.test_row_owner().as_ptr() as usize);
             }
         }
         assert_eq!(
-            all_inodes.len(),
+            all_rows.len(),
             captures.len() + expected.len(),
-            "retained descriptors grow by value leaves, not repeated dependency closures"
+            "immutable issued rows grow by distinct value leaves, not repeated dependency closures"
         );
-        let dependency_files = expected.values().map(Arc::downgrade).collect::<Vec<_>>();
-        drop(expected);
+        let dependency_rows = expected.into_values().collect::<Vec<_>>();
         drop(entries);
         drop(selected);
         drop(world);
@@ -10584,25 +10535,20 @@ mod answer_tests {
         );
         let last = captures.pop().unwrap();
         drop(captures);
-        assert!(dependency_files.iter().all(|file| file.upgrade().is_some()));
+        assert!(dependency_rows.iter().all(|row| row.upgrade().is_some()));
         for row in last.dependencies().values() {
             for part in row.parts().unwrap() {
-                if part.bytes > 0 {
-                    let mut byte = [0];
-                    assert_eq!(
-                        part.transport
-                            .compiler_file_lease()
-                            .read_at(&mut byte, part.transport.offset())
-                            .unwrap(),
-                        1
-                    );
-                }
+                assert_eq!(part.transport.bytes().len() as u64, part.bytes);
+                assert_eq!(
+                    crate::checked_cell::hash(part.transport.bytes()),
+                    part.sha256
+                );
             }
         }
         drop(last);
         assert!(
-            dependency_files.iter().all(|file| file.upgrade().is_none()),
-            "the final consumer must release shared dependency descriptors"
+            dependency_rows.iter().all(|row| row.upgrade().is_none()),
+            "the final consumer must release shared dependency rows"
         );
     }
 
@@ -10676,7 +10622,20 @@ mod answer_tests {
             arenas: Default::default(),
             diagnostics: None,
         };
-        use std::os::unix::fs::{FileExt, MetadataExt};
+        let fd_count = || {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    std::fs::read_link(entry.path()).is_ok_and(|target| {
+                        target
+                            .to_string_lossy()
+                            .contains("memfd:tidepool-owned-compiler-inputs")
+                    })
+                })
+                .count()
+        };
+        let baseline_fds = fd_count();
         let mut retained = Vec::new();
         let mut semantic = None;
         let mut expected_charge = None;
@@ -10700,38 +10659,41 @@ mod answer_tests {
                 remaining,
                 "shared physical bytes do not bypass per-World logical charges"
             );
-            retained.push(rows);
+            retained.push(
+                rows.arenas
+                    .acquisition(rows.images.into_values().collect())
+                    .unwrap(),
+            );
         }
-        let files = retained
-            .iter()
-            .flat_map(|rows| rows.files.values())
-            .collect::<Vec<_>>();
-        assert_eq!(files.len(), 32);
-        let file = files[0];
-        let inode = file.metadata().unwrap().ino();
-        assert!(
-            files
-                .iter()
-                .all(|other| Arc::ptr_eq(file, other) && other.metadata().unwrap().ino() == inode),
-            "retained overlapping Worlds share the actual sealed file allocation"
-        );
-        let weak = Arc::downgrade(file);
-        let mut expected_bytes = vec![0; file.metadata().unwrap().len() as usize];
-        file.read_exact_at(&mut expected_bytes, 0).unwrap();
         assert_eq!(
-            expected_bytes,
+            fd_count(),
+            baseline_fds,
+            "retaining genuine World TYPE plans must retain no arena descriptors"
+        );
+        let expected_bytes =
             crate::declaration_context::original_inputs::entry_payloads(selected.entry())
                 .into_iter()
-                .filter(|(kind, _)| !matches!(
-                    kind,
-                    crate::declaration_context::original_inputs::OriginalInputKind::Native
-                        | crate::declaration_context::original_inputs::OriginalInputKind::Census
-                        | crate::declaration_context::original_inputs::OriginalInputKind::Graph
-                ))
+                .filter(|(kind, _)| {
+                    !matches!(
+                        kind,
+                        crate::declaration_context::original_inputs::OriginalInputKind::Native
+                            | crate::declaration_context::original_inputs::OriginalInputKind::Census
+                            | crate::declaration_context::original_inputs::OriginalInputKind::Graph
+                    )
+                })
                 .flat_map(|(_, bytes)| bytes.iter().copied())
-                .collect::<Vec<_>>()
-        );
-        drop(files);
+                .collect::<Vec<_>>();
+        let first_identity = retained[0]
+            .materialize(&mut tidepool_extract_cmd::CompilerInputResources::default())
+            .unwrap()
+            .as_array()
+            .unwrap()[2]
+            .as_array()
+            .unwrap()[0]
+            .as_array()
+            .unwrap()[3]
+            .clone();
+        assert_eq!(fd_count(), baseline_fds);
         let mut old = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -10767,9 +10729,9 @@ mod answer_tests {
                     Err(error) => break error,
                 }
             };
-            // A still-live issuer is reusable without creating or reopening a
-            // descriptor. A distinct cold issuer still exercises true creation
-            // and mandatory endpoint-open failures at zero/one free descriptor.
+            // Logical capture remains descriptor-free for both exact issuers.
+            // Physical request materialization still requires creation and the
+            // mandatory endpoint-open check at zero/one free descriptor.
             for _ in 0..free_descriptors {
                 drop(fillers.pop());
             }
@@ -10785,7 +10747,7 @@ mod answer_tests {
                 )
             }));
             let mut cold_rows = new_rows();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let cold_plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 materialize_primary_type_row(
                     &distinct,
                     &producer,
@@ -10796,13 +10758,20 @@ mod answer_tests {
                     &mut capture_allowance().unwrap(),
                 )
             }));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                retained[0]
+                    .materialize(&mut tidepool_extract_cmd::CompilerInputResources::default())
+            }));
             // SAFETY: restore before assertions and before fixtures or directories are released.
             let restored = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &old) };
             drop(fillers);
             assert_eq!(restored, 0);
             reused
                 .unwrap()
-                .expect("live TYPE transport requires no new descriptor");
+                .expect("live TYPE planning requires no descriptor");
+            cold_plan
+                .unwrap()
+                .expect("independent TYPE planning requires no descriptor");
             assert_eq!(exhausted.raw_os_error(), Some(libc::EMFILE));
             let error = result.unwrap().unwrap_err();
             assert!(
@@ -10822,44 +10791,27 @@ mod answer_tests {
                 Some(crate::failclass::CompileFailureCause::Io)
             );
         }
+        // Each request gets a fresh arena even while all logical plans remain
+        // live; clean owner release leaves only immutable facts.
+        for plan in &retained {
+            let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let value = plan.materialize(&mut resources).unwrap();
+            let acquisition = value.as_array().unwrap();
+            assert_eq!(
+                acquisition[2].as_array().unwrap()[0].as_array().unwrap()[3],
+                first_identity
+            );
+            let arenas = acquisition[1].as_array().unwrap();
+            assert_eq!(arenas.len(), 1);
+            assert_eq!(resources.file_count(), 1);
+            assert_eq!(fd_count(), baseline_fds + 1);
+            let endpoint = arenas[0].as_array().unwrap()[0].as_text().unwrap();
+            assert_eq!(std::fs::read(endpoint).unwrap(), expected_bytes);
+            drop(resources);
+            assert_eq!(fd_count(), baseline_fds);
+        }
         drop(retained);
-        assert!(
-            weak.upgrade().is_none(),
-            "the semantic issuer must not pin transport after its final consumer"
-        );
-        let mut restored = new_rows();
-        materialize_primary_type_row(
-            &selected,
-            &producer,
-            directory.path(),
-            42,
-            &mut restored,
-            &mut materializer,
-            &mut capture_allowance().unwrap(),
-        )
-        .unwrap();
-        let mut restored_bytes = vec![0; expected_bytes.len()];
-        restored
-            .files
-            .values()
-            .next()
-            .unwrap()
-            .read_exact_at(&mut restored_bytes, 0)
-            .unwrap();
-        assert_eq!(
-            restored_bytes, expected_bytes,
-            "expired transport is reissued from the exact immutable owner"
-        );
-        materialize_primary_type_row(
-            &distinct,
-            &producer,
-            directory.path(),
-            43,
-            &mut new_rows(),
-            &mut materializer,
-            &mut capture_allowance().unwrap(),
-        )
-        .unwrap();
+        assert_eq!(fd_count(), baseline_fds);
     }
 
     #[test]

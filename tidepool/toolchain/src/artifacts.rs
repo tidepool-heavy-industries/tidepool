@@ -1802,6 +1802,12 @@ impl ModuleCandidateOffer {
 }
 
 impl SelectedModuleCandidateOffer {
+    #[cfg(test)]
+    pub(crate) fn exact_request(
+        &self,
+    ) -> Option<&crate::declaration_context::ExactCompilationRequest> {
+        self.exact.as_ref()
+    }
     pub fn retain_failure(
         &self,
         directory: &Path,
@@ -6443,7 +6449,8 @@ mod module_product_tests {
             .output_dir(scratch.path())
             .check_source();
         let request = command.request_bytes();
-        let retained = retain_failed_compiler_artifacts(scratch.path(), None, &command).unwrap();
+        let retained =
+            retain_failed_compiler_artifacts(scratch.path(), None, None, &command).unwrap();
         drop(scratch);
         let captured = std::fs::read(retained.join("compiler-request.bin")).unwrap();
         assert_eq!(captured, request);
@@ -7427,10 +7434,6 @@ mod module_product_tests {
                     &output.stdout,
                     &output.stderr,
                 )?;
-                assert!(
-                    !applied.activation_preview_unavailable(completed.directory())?,
-                    "ordinary original must issue available display evidence"
-                );
                 let native = completed
                     .native_output()
                     .expect("renderer completed native target admission");
@@ -8447,7 +8450,7 @@ mod module_product_tests {
             let mut predecessor_worlds = Vec::new();
             let mut predecessor_directories = Vec::new();
             let mut value_rows = Vec::new();
-            let mut value_files = Vec::new();
+            let mut value_physical_rows = Vec::new();
             let mut value_paths = Vec::new();
             let mut value_arena_bytes = Vec::new();
             for (ordinal, item) in program.items().iter().enumerate() {
@@ -8466,20 +8469,8 @@ mod module_product_tests {
                 let parts = row.type_product().leaf_parts().unwrap();
                 value_rows.push(Arc::downgrade(&row));
                 value_paths.push(parts.iter().find(|part| part.kind == crate::declaration_context::original_inputs::OriginalInputKind::Interface).unwrap().path.clone());
-                value_files.push(
-                    parts
-                        .iter()
-                        .map(|part| Arc::downgrade(&part.transport.compiler_file_lease()))
-                        .collect::<Vec<_>>(),
-                );
-                value_arena_bytes.push(
-                    parts
-                        .iter()
-                        .map(|part| (part.transport.endpoint(), part.transport.arena_len()))
-                        .collect::<BTreeMap<_, _>>()
-                        .values()
-                        .sum::<u64>(),
-                );
+                value_physical_rows.push(row.type_product().test_leaf_row_owner());
+                value_arena_bytes.push(parts.iter().map(|part| part.transport.len()).sum::<u64>());
                 let symbol = tidepool_repr::execution_schema::SymbolIdentity {
                     unit: entry.descriptor.owner.unit.clone(),
                     module: binder.module().into(),
@@ -8549,28 +8540,16 @@ mod module_product_tests {
                 .iter()
                 .filter(|row| row.upgrade().is_some())
                 .count();
-            let old_row_fds = value_files[..item_count - 1]
+            let old_physical_rows = value_physical_rows[..item_count - 1]
                 .iter()
-                .flatten()
-                .filter_map(std::sync::Weak::upgrade)
-                .map(|file| std::os::fd::AsRawFd::as_raw_fd(file.as_ref()))
-                .collect::<BTreeSet<_>>()
-                .len();
+                .filter(|row| row.upgrade().is_some())
+                .count();
             let old_directories = predecessor_directories
                 .iter()
                 .filter(|(directory, _)| directory.upgrade().is_some())
                 .count();
             let frontier = arena_fd_count();
-            let descriptor_bytes = std::fs::metadata(
-                current
-                    .restoration()
-                    .input_directory_for_test()
-                    .path()
-                    .join("successor.cbor"),
-            )
-            .unwrap()
-            .len();
-            eprintln!("world shadow lifetime: items={item_count}, live_bindings={}, old_rows={old_rows}, old_row_fds={old_row_fds}, predecessor_directories={old_directories}, owned_arena_fds={frontier}, current_row_arena_bytes={}, successor_descriptor_bytes={descriptor_bytes}", current.restoration().binding_names().count(), value_arena_bytes[item_count - 1]);
+            eprintln!("world shadow lifetime: items={item_count}, live_bindings={}, old_rows={old_rows}, old_physical_rows={old_physical_rows}, predecessor_directories={old_directories}, owned_arena_fds={frontier}, current_row_payload_bytes={}", current.restoration().binding_names().count(), value_arena_bytes[item_count - 1]);
             eprintln!(
                 "world shadow descriptor paths (weak owners observed): {:?}",
                 predecessor_directories
@@ -8595,19 +8574,20 @@ mod module_product_tests {
                 "independent shadowed values must release their dedicated rows"
             );
             assert!(
-                value_files[..item_count - 1]
+                value_physical_rows[..item_count - 1]
                     .iter()
-                    .flatten()
-                    .all(|file| file.upgrade().is_none()),
-                "old arena FDs must not survive through a predecessor transport frontier"
+                    .all(|row| row.upgrade().is_none()),
+                "old exact row issuers must not survive through a predecessor frontier"
             );
             assert!(value_paths[..item_count - 1]
                 .iter()
                 .all(|path| !path.exists()));
             assert!(value_rows[item_count - 1].upgrade().is_some());
-            assert!(value_files[item_count - 1]
-                .iter()
-                .all(|file| file.upgrade().is_some()));
+            assert!(value_physical_rows[item_count - 1].upgrade().is_some());
+            assert_eq!(
+                frontier, 0,
+                "settled Worlds retain immutable facts, not compiler input arenas"
+            );
             assert!(value_paths[item_count - 1].exists());
             assert_eq!(current.restoration().binding_names().count(), 1);
             if let Some(expected) = constant_frontier {
@@ -10961,12 +10941,11 @@ mod completed_response_tests {
             .target("result")
             .includes(&fixture.include)
             .output_dir(&output);
-        let offer = offer.apply_to(command, &output).unwrap();
+        let mut offer = offer.apply_to(command, &output).unwrap();
+        let resources = offer.take_input_resources().unwrap();
         let command = offer.command();
         let run = crate::artifacts::test_support::with_settlement(|recipient| {
-            endpoint.execute_with_input_files(&command, offer.input_transport_files(), |close| {
-                recipient(close)
-            })
+            endpoint.execute_with_input_resources(&command, resources, |close| recipient(close))
         })
         .unwrap();
         diag::decode_extract_result(run.success(), &run.output.stdout, &run.output.stderr)

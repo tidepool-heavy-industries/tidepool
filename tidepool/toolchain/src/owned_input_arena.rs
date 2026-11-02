@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -111,7 +111,7 @@ pub(crate) struct PendingInputSlice {
 }
 
 /// The physical owner accounts for one FD and `len()` immutable backing bytes.
-/// Requests and detached selections retain this same owner through their slices.
+/// Only physical request resources retain this owner through compiler settlement.
 #[derive(Debug)]
 pub(crate) struct OwnedInputArena {
     _file: Arc<File>,
@@ -126,36 +126,6 @@ pub(crate) struct OwnedInputSlice {
     offset: u64,
     length: u64,
     sha256: [u8; 32],
-}
-
-/// A memo retains sealed range facts without owning a descriptor. Upgrading
-/// borrows the actual file allocation, never a potentially recycled fd path.
-#[derive(Clone, Debug)]
-pub(crate) struct WeakOwnedInputSlice {
-    file: Weak<File>,
-    generation: Arc<()>,
-    endpoint: PathBuf,
-    extent: u64,
-    offset: u64,
-    length: u64,
-    sha256: [u8; 32],
-}
-
-impl WeakOwnedInputSlice {
-    pub(crate) fn upgrade(&self) -> Option<OwnedInputSlice> {
-        let file = self.file.upgrade()?;
-        Some(OwnedInputSlice {
-            arena: Arc::new(OwnedInputArena {
-                _file: file,
-                generation: Arc::clone(&self.generation),
-                endpoint: self.endpoint.clone(),
-                extent: self.extent,
-            }),
-            offset: self.offset,
-            length: self.length,
-            sha256: self.sha256,
-        })
-    }
 }
 
 fn checked_end(offset: u64, length: u64, extent: u64) -> Result<u64, ArenaError> {
@@ -295,18 +265,6 @@ impl OwnedInputArena {
 }
 
 impl OwnedInputSlice {
-    pub(crate) fn downgrade(&self) -> WeakOwnedInputSlice {
-        WeakOwnedInputSlice {
-            file: Arc::downgrade(&self.arena._file),
-            generation: Arc::clone(&self.arena.generation),
-            endpoint: self.arena.endpoint.clone(),
-            extent: self.arena.extent,
-            offset: self.offset,
-            length: self.length,
-            sha256: self.sha256,
-        }
-    }
-
     /// Keep only the sealed physical storage through the compiler transaction's
     /// confirmed close. This does not issue input selection or certificate
     /// authority, and clones the owner without duplicating its descriptor.

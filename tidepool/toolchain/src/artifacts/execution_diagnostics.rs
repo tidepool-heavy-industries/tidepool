@@ -619,22 +619,18 @@ mod tests {
     }
 
     #[test]
-    fn issued_slice_observation_survives_actual_file_owner_release() {
+    fn issued_payload_observation_survives_original_byte_owner_release() {
         use crate::declaration_context::original_inputs::{OriginalInputKind, OriginalInputPart};
         let retained = tempfile::tempdir().unwrap();
-        let mut builder = crate::owned_input_arena::OwnedInputArenaBuilder::new(1024).unwrap();
-        builder.append(b"prefix").unwrap();
-        let selected = builder.append(b"exact selected bytes").unwrap();
-        builder.append(b"suffix").unwrap();
-        let arena = builder.finish().unwrap();
-        let slice = arena.issue_slice(selected).unwrap();
-        let weak = std::sync::Arc::downgrade(&arena);
+        let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(&b"exact selected bytes"[..]);
+        let weak = std::sync::Arc::downgrade(&bytes);
+        let payload = crate::owned_input_arena::OwnedInputPayload::from_bytes(bytes).unwrap();
         let mut part = OriginalInputPart {
             kind: OriginalInputKind::Interface,
             path: PathBuf::from("/receiving/alias/that/does/not/exist"),
             sha256: crate::checked_cell::hash(b"exact selected bytes"),
-            bytes: slice.len(),
-            transport: slice,
+            bytes: payload.len(),
+            transport: payload,
         };
         let mut capture = InputArtifactDiagnostics::new(retained.path().to_owned()).unwrap();
         capture
@@ -647,7 +643,7 @@ mod tests {
                 .trim(),
         )
         .unwrap();
-        assert_eq!(record["offset"], 6);
+        assert_eq!(record["storage"], "immutable-payload");
         assert_eq!(record["length"], 20);
         let file = record["captured"]["file"].as_str().unwrap().to_owned();
         // A non-UTF8 receiving label must become incomplete diagnostics,
@@ -671,7 +667,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Other);
         capture.finish_original_parts().unwrap();
-        drop(arena);
         assert!(weak.upgrade().is_none());
         drop(capture);
         assert_eq!(

@@ -5509,8 +5509,9 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&row, &again));
         assert_eq!(produced.1.promotion_count(), 1);
-        assert!(std::fs::read(row.checked_value_transport().endpoint())
-            .unwrap()
+        assert!(row
+            .checked_value_transport()
+            .bytes()
             .starts_with(&produced.0.interface_bytes_owned()));
     }
 
@@ -5639,16 +5640,11 @@ mod tests {
         let (sibling, _) = crate::artifacts::test_support::prepare_checked_value_fixture(2);
         let sibling_path = sibling.interface.path.clone();
         let path = value.interface.path.clone();
-        let endpoint = value.row.checked_value_transport().endpoint().to_owned();
+
         let row = Arc::downgrade(&value.row);
         assert_eq!(
-            value.row.checked_value_transport().arena_len(),
-            (value.bytes_owned().len()
-                + value
-                    .certified_interface()
-                    .interface()
-                    .package_imports_bytes()
-                    .len()) as u64
+            value.row.checked_value_transport().len(),
+            value.bytes_owned().len() as u64
         );
         let inputs = CheckedValueInputs::capture_checked(
             vec![(value.owner(), value.bytes_owned().clone())],
@@ -5670,7 +5666,11 @@ mod tests {
         let expected = value.bytes_owned().clone();
         std::fs::write(&path, b"changed diagnostic alias").unwrap();
         authority.validate().unwrap();
-        assert!(std::fs::read(&endpoint).unwrap().starts_with(&expected));
+        assert!(value
+            .row
+            .checked_value_transport()
+            .bytes()
+            .starts_with(&expected));
         let diagnostics = tempfile::tempdir().unwrap();
         inputs.retain_diagnostics(diagnostics.path()).unwrap();
         let manifest: serde_json::Value = serde_json::from_slice(
@@ -5691,17 +5691,17 @@ mod tests {
         drop(value);
         assert!(row.upgrade().is_some());
         assert!(path.exists());
-        assert!(!std::fs::read(&endpoint).unwrap().is_empty());
+        assert!(!inputs.certified_artifacts()[0]
+            .row
+            .checked_value_transport()
+            .bytes()
+            .is_empty());
         authority.validate().unwrap();
         drop(inputs);
         assert!(path.exists(), "the import borrower retains its exact row");
         drop(authority);
         assert!(row.upgrade().is_none());
         assert!(!path.exists());
-        assert!(
-            !endpoint.exists(),
-            "last borrower closes the actual arena FD"
-        );
     }
 
     #[test]
@@ -5761,14 +5761,11 @@ mod tests {
             .interface
             .path
             .clone();
-        let broad_files = {
-            let files = broad.input_transport_files();
-            files.iter().map(Arc::downgrade).collect::<Vec<_>>()
-        };
+        let broad_rows = broad.test_selected_row_owners();
         assert_eq!(
-            broad_files.len(),
+            broad_rows.len(),
             2,
-            "two value rows have independent backing descriptors"
+            "two value rows have independent physical issuers"
         );
         let full_context = context;
         let selected = full_context
@@ -5786,9 +5783,9 @@ mod tests {
             .prepare_compilation(&scratch.path().join("narrow-before"), producer_bytes)
             .unwrap();
         assert_eq!(
-            before.input_transport_files().len(),
+            before.test_selected_row_owners().len(),
             1,
-            "V-only source owns only its own descriptor"
+            "V-only source owns only its exact row"
         );
         let support =
             crate::declaration_context::PreparedValueSourceSupport::new(context.clone(), &[])
@@ -5845,14 +5842,13 @@ mod tests {
         assert!(leaf_path.exists());
         assert!(broad_value.exists());
         assert!(!broad_sibling.exists());
-        let survivor_file = value.checked_value_transport().compiler_file_lease();
+        let survivor_row = value.test_leaf_row_owner();
         assert!(
-            broad_files.iter().all(|file| file
-                .upgrade()
-                .is_none_or(|file| Arc::ptr_eq(&file, &survivor_file))),
-            "only the original dedicated V descriptor survives sibling drop"
+            broad_rows
+                .iter()
+                .all(|row| row.upgrade().is_none() || std::sync::Weak::ptr_eq(row, &survivor_row)),
+            "only the original dedicated V issuer survives sibling drop"
         );
-        drop(survivor_file);
         let next = Arc::new(
             crate::declaration_context::ExactDeclarationContext::new(&[], &[], vec![])
                 .unwrap()
@@ -6038,10 +6034,7 @@ mod tests {
             .prepare_compilation(&scratch.path().join("base"), producer_bytes)
             .unwrap();
         let old_path = base.artifacts[0].interface.path.clone();
-        let old_files = {
-            let files = base.input_transport_files();
-            files.iter().map(Arc::downgrade).collect::<Vec<_>>()
-        };
+        let old_rows = base.test_selected_row_owners();
         let mut current = None;
         let mut values = Vec::new();
         for (index, (_inputs, owner, produced)) in staged.iter().enumerate() {
@@ -6088,7 +6081,7 @@ mod tests {
         }
         drop(base);
         assert!(!old_path.exists());
-        assert!(old_files.iter().all(|file| file.upgrade().is_none()));
+        assert!(old_rows.iter().all(|row| row.upgrade().is_none()));
         assert!(current
             .as_ref()
             .unwrap()

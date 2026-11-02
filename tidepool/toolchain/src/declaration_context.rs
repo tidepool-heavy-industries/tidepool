@@ -8008,6 +8008,10 @@ pub(crate) struct CheckedValueDependencyRow {
 }
 
 impl CheckedValueDependencyRow {
+    #[cfg(test)]
+    pub(crate) fn test_row_owner(&self) -> std::sync::Weak<RetainedArtifactRow> {
+        Arc::downgrade(&self.row)
+    }
     pub(crate) fn entry(&self) -> &Arc<ArtifactEntry> {
         &self.entry
     }
@@ -8028,6 +8032,10 @@ pub(crate) struct CheckedValueTypeProduct {
 }
 
 impl CheckedValueTypeProduct {
+    #[cfg(test)]
+    pub(crate) fn test_leaf_row_owner(&self) -> std::sync::Weak<RetainedArtifactRow> {
+        self.leaf.test_row_owner()
+    }
     pub(crate) fn leaf_binding(&self) -> ArtifactBinding {
         self.leaf_binding
     }
@@ -12340,6 +12348,25 @@ pub(crate) struct ProgramAdmissionContinuation {
 }
 
 impl ExactRequestFacts {
+    #[cfg(test)]
+    pub(crate) fn test_selected_row_owners(&self) -> Vec<std::sync::Weak<RetainedArtifactRow>> {
+        let selected = self
+            .transport_metadata
+            .entries
+            .values()
+            .map(|entry| entry.descriptor.id)
+            .collect::<BTreeSet<_>>();
+        let mut rows = BTreeMap::new();
+        self.materialization
+            .visit_owners(&mut BTreeSet::new(), &mut |owner| {
+                for (id, row) in &owner.rows {
+                    if selected.contains(id) {
+                        rows.insert(*id, Arc::downgrade(row));
+                    }
+                }
+            });
+        rows.into_values().collect()
+    }
     pub(crate) fn context(&self) -> &Arc<ExactDeclarationContext> {
         &self.inputs.context
     }

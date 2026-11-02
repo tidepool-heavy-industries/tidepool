@@ -4580,12 +4580,15 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let (endpoint, command, file) = standalone_input_fixture(directory.path(), phase);
             let weak = Arc::downgrade(&file);
+            let input_directory = Arc::new(tempfile::tempdir().unwrap());
+            let directory_weak = Arc::downgrade(&input_directory);
+            let mut resources = CompilerInputResources::default();
+            resources.add_directory(input_directory);
+            resources.add_file(file);
             let observed = RefCell::new(None);
-            let outcome = endpoint.execute_with_input_files(
-                &command,
-                vec![Arc::clone(&file), file],
-                |close| *observed.borrow_mut() = Some(close),
-            );
+            let outcome = endpoint.execute_with_input_resources(&command, resources, |close| {
+                *observed.borrow_mut() = Some(close)
+            });
             assert_eq!(outcome.close, CompilerTransactionClose::Clean);
             assert_eq!(observed.into_inner(), Some(outcome.close.clone()));
             let run = outcome.action.unwrap();
@@ -4596,6 +4599,7 @@ mod tests {
                 b"standalone compiler input"
             );
             assert!(weak.upgrade().is_none());
+            assert!(directory_weak.upgrade().is_none());
         }
     }
 
@@ -4604,9 +4608,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (endpoint, command, file) = standalone_input_fixture(directory.path(), 14);
         let weak = Arc::downgrade(&file);
+        let input_directory = Arc::new(tempfile::tempdir().unwrap());
+        let directory_weak = Arc::downgrade(&input_directory);
+        let mut resources = CompilerInputResources::default();
+        resources.add_directory(input_directory);
+        resources.add_file(file);
         let observed = RefCell::new(None);
         let before = crate::extract_spawn_count();
-        let outcome = endpoint.execute_with_input_files(&command, vec![file], |close| {
+        let outcome = endpoint.execute_with_input_resources(&command, resources, |close| {
             *observed.borrow_mut() = Some(close)
         });
         assert_eq!(crate::extract_spawn_count() - before, 1);
@@ -4621,11 +4630,14 @@ mod tests {
             CompilerTransactionCloseReason::FailedRequest
         );
         assert!(weak.upgrade().is_some());
+        assert!(directory_weak.upgrade().is_some());
         drop(outcome);
         let observed = observed.into_inner().unwrap();
         assert!(weak.upgrade().is_some());
+        assert!(directory_weak.upgrade().is_some());
         drop(observed);
         assert!(weak.upgrade().is_none());
+        assert!(directory_weak.upgrade().is_none());
     }
 
     #[test]
@@ -4633,8 +4645,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (endpoint, command, file) = standalone_input_fixture(directory.path(), 6);
         let weak = Arc::downgrade(&file);
+        let input_directory = Arc::new(tempfile::tempdir().unwrap());
+        let directory_weak = Arc::downgrade(&input_directory);
+        let mut resources = CompilerInputResources::default();
+        resources.add_directory(input_directory);
+        resources.add_file(file);
         let observed = RefCell::new(None);
-        let outcome = endpoint.execute_with_input_files(&command, vec![file], |close| {
+        let outcome = endpoint.execute_with_input_resources(&command, resources, |close| {
             *observed.borrow_mut() = Some(close)
         });
         let run = outcome.action.as_ref().unwrap();
@@ -4653,8 +4670,10 @@ mod tests {
         );
         drop(outcome);
         assert!(weak.upgrade().is_some());
+        assert!(directory_weak.upgrade().is_some());
         drop(observed.into_inner());
         assert!(weak.upgrade().is_none());
+        assert!(directory_weak.upgrade().is_none());
     }
 
     #[test]
@@ -4662,8 +4681,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (endpoint, command, file) = standalone_input_fixture(directory.path(), 16);
         let weak = Arc::downgrade(&file);
+        let input_directory = Arc::new(tempfile::tempdir().unwrap());
+        let directory_weak = Arc::downgrade(&input_directory);
+        let mut resources = CompilerInputResources::default();
+        resources.add_directory(input_directory);
+        resources.add_file(file);
         let observed = RefCell::new(None);
-        let outcome = endpoint.execute_with_input_files(&command, vec![file], |close| {
+        let outcome = endpoint.execute_with_input_resources(&command, resources, |close| {
             *observed.borrow_mut() = Some(close)
         });
         assert!(outcome.action.as_ref().unwrap().success());
@@ -4681,8 +4705,10 @@ mod tests {
         );
         drop(outcome);
         assert!(weak.upgrade().is_some());
+        assert!(directory_weak.upgrade().is_some());
         drop(observed.into_inner());
         assert!(weak.upgrade().is_none());
+        assert!(directory_weak.upgrade().is_none());
     }
 
     #[test]
@@ -4843,6 +4869,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (endpoint, command, file) = standalone_input_fixture(directory.path(), 5);
         let weak = Arc::downgrade(&file);
+        let input_directory = Arc::new(tempfile::tempdir().unwrap());
+        let directory_weak = Arc::downgrade(&input_directory);
+        let mut resources = CompilerInputResources::default();
+        resources.add_directory(input_directory);
+        resources.add_file(file);
         let observed = RefCell::new(None);
         let cancellation = CompilerTransactionCancellation::new();
         cancellation.cancel();
@@ -4850,7 +4881,7 @@ mod tests {
             cancellation,
             |close| *observed.borrow_mut() = Some(close),
             || {
-                let local = endpoint.execute_with_input_files(&command, vec![file], |_| {
+                let local = endpoint.execute_with_input_resources(&command, resources, |_| {
                     panic!("existing cancellation and close owner remain authoritative")
                 });
                 let error = local.action.unwrap_err();
@@ -4861,6 +4892,7 @@ mod tests {
         );
         assert_eq!(observed.into_inner(), Some(outer.close));
         assert!(weak.upgrade().is_none());
+        assert!(directory_weak.upgrade().is_none());
         assert!(!directory.path().join("observed-input").exists());
     }
 

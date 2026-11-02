@@ -1097,7 +1097,7 @@ fn same_view_a_b_a_materialization_reuses_only_the_exact_projection() {
         metadata_b.materialization_key()
     );
     assert_ne!(first.semantic_sha256, second.semantic_sha256);
-    let snapshots = |request: &crate::declaration_context::ExactCompilationRequest| {
+    let snapshots = |request: &crate::declaration_context::ExactCompilationPlan| {
         request
             .artifacts
             .iter()

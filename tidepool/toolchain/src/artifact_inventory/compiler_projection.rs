@@ -9558,16 +9558,17 @@ mod tests {
         );
         for (binding, dependency) in second.dependencies() {
             let original = &first.dependencies()[binding];
+            assert!(std::sync::Weak::ptr_eq(
+                &original.test_row_owner(),
+                &dependency.test_row_owner()
+            ));
             let before = original.parts().unwrap();
             let after = dependency.parts().unwrap();
             assert_eq!(before.len(), after.len());
             for (before, after) in before.iter().zip(&after) {
                 assert_eq!(before.kind, after.kind);
                 assert_eq!(before.path, after.path);
-                assert!(Arc::ptr_eq(
-                    &before.transport.compiler_file_lease(),
-                    &after.transport.compiler_file_lease()
-                ));
+                assert_eq!(before.transport.allocation(), after.transport.allocation());
             }
         }
     }
