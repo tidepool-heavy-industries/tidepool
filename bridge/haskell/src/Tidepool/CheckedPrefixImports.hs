@@ -211,8 +211,11 @@ refineProgramDeclarationImports originals env = mapPrefixImports $ \parsed -> do
           original <- currentOwner env (refinementOwner owner) (refinementFingerprint owner)
           selected <- either fail pure (selectedImportNames (mi_exports (hm_iface original))
             (ideclImportList (unLoc located)))
-          let retained = [name | name <- selected
+          let later = drop 1 (dropWhile ((/= refinementOwner owner) . refinementOwner) owners)
+              laterOccurrences = Set.fromList (concatMap refinementOccurrences later)
+              exactWinners = [name | name <- selected
                 , Map.lookup (lexicalKey (exportIdentity name)) winners == Just (refinementOwner owner)]
+          retained <- filterM (unshadowedImportedName env laterOccurrences) exactWinners
           pure $ if retained == selected then KeepImport else NarrowUnqualified (map importName retained)
         _ -> fail "program declaration owner is duplicated"
   mapRefinedImportsM select verified
