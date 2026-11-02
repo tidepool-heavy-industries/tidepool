@@ -3265,10 +3265,25 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 planArgs <- decodeWorldArgs [WorldCellPlan (WorldCellPlanRequest (worldInputsIdentity selectedFacts)
                   reference recipe (Just (operandRequestIdentity selectedOperand)) (directory </> "plan.cbor"))]
                 plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
+                -- Repack only after planning: both the sealed arena endpoint and
+                -- receiving TYPE paths change, while the exact row facts remain.
+                relocated <- aliasWorldValueOperand directory (head operandTerms)
+                relocatedExposure <- case relocated of
+                  TList (magic:_:fields) -> pure (TList (magic:TInt exposure:fields))
+                  _ -> fail "repacked operand lost its exposure field"
+                repacked <- sealWorldValueDescriptor handles relocatedExposure
+                let repackedPath = directory </> "repacked-operand.cbor"
+                    repackedBytes = encode repacked
+                    repackedSHA = SHA.hash repackedBytes
+                    repackedIdentity = operandIdentity repacked
+                    repackedOperand = WorldCellOperandRequest repackedPath repackedSHA repackedIdentity
+                unless (repackedSHA /= SHA.hash bytes && repackedIdentity == operandRequestIdentity selectedOperand)
+                  (fail "post-plan operand repacking did not separate physical and semantic identity")
+                BS.writeFile repackedPath repackedBytes
                 let ordinal = if null imports then 1 else 2
                 let slots = (if null imports then [] else [(0,PlannedPrologue 161)])
                       ++ [(fromIntegral (ordinal-1),PlannedDeclaration 162),(fromIntegral ordinal,PlannedExpression)]
-                    question = WorldCellPrepareRequest (worldInputsIdentity selectedFacts) reference recipe (Just selectedOperand)
+                    question = WorldCellPrepareRequest (worldInputsIdentity selectedFacts) reference recipe (Just repackedOperand)
                       plan (BS.replicate 32 25) 161 slots directory (directory </> "prepared.cbor")
                 when (label == "plain" && alias == "input") $ do
                   let refuseOperand selected expected = do
@@ -3277,7 +3292,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                         (refused,refusalLog) <- captureDiagnostics $ try $
                           (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest rejectedArgs)
                             >=> finishCompletion) $ \request ->
-                              boundWorldCellPreparation request >>= either (fail . show) (const (pure ()))
+                              boundWorldCellPreparation request >>= either throwIO (const (pure ()))
                         hPutStrLn stderr refusalLog
                         unless (case refused of
                             Left exception -> case fromException (exception :: SomeException) of
@@ -3291,11 +3306,24 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   bracket_ (BS.appendFile descriptor (BS8.pack "changed"))
                     (BS.writeFile descriptor bytes)
                     (refuseOperand selectedOperand WorldCellCorrupt)
+                  -- The same genuine input owners and valid physical seal cannot
+                  -- substitute another exposure under the already-issued plan.
+                  changedExposure <- case repacked of
+                    TList (magic:_:fields) -> pure (TList (magic:TInt 1:fields))
+                    _ -> fail "repacked operand lost its closed descriptor"
+                  let changedPath = directory </> "changed-exposure.cbor"
+                      changedBytes = encode changedExposure
+                  unless (operandIdentity changedExposure /= repackedIdentity)
+                    (fail "exposure negative control did not change semantic identity")
+                  BS.writeFile changedPath changedBytes
+                  refuseOperand (WorldCellOperandRequest changedPath (SHA.hash changedBytes) repackedIdentity) WorldCellCorrupt
+                  refuseOperand (WorldCellOperandRequest changedPath (SHA.hash changedBytes) (operandIdentity changedExposure)) WorldCellCorrupt
                 args <- decodeWorldArgs [WorldCellPrepare question]
                 (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
                   -- Bound request admission has already checked the plan and
                   -- captured this operand. Stages must consume that same owner.
                   removeFile descriptor
+                  removeFile repackedPath
                   completed <- (prepareWorldCell request >>= either (fail . show) pure)
                     `finally` BS.writeFile descriptor bytes
                   unless (length completed == length slots) (fail "operand expression lost a completed stage")
