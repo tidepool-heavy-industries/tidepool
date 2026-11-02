@@ -825,6 +825,25 @@ impl ConcurrentResident {
         markers: &[&str],
         observation: Option<std::sync::Arc<reload_uncertainty::SourceObservation>>,
     ) -> Self {
+        Self::new_configured(
+            bucket,
+            markers,
+            observation,
+            exomonad_actor::DEFAULT_CELL_CPU_LIMIT,
+        )
+        .await
+    }
+
+    async fn new_with_cpu_limit(bucket: u32, markers: &[&str], limit: std::time::Duration) -> Self {
+        Self::new_configured(bucket, markers, None, limit).await
+    }
+
+    async fn new_configured(
+        bucket: u32,
+        markers: &[&str],
+        observation: Option<std::sync::Arc<reload_uncertainty::SourceObservation>>,
+        cpu_limit: std::time::Duration,
+    ) -> Self {
         if std::env::var_os("TIDEPOOL_ACTOR_TEST_TRACE").is_some() {
             tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -881,6 +900,8 @@ impl ConcurrentResident {
         let compiled = compile_notebook_entry(&machine, &preamble, &include, root.path());
         let (mut forest, mut deployments) = ResidentForest::new(
             ActorWorkbenchSource::new(preamble, include)
+                .with_cell_cpu_limit(cpu_limit)
+                .expect("valid notebook CPU policy")
                 .with_spec("Tidepool.Agent.Contract.defaultWorkbenchSpec")
                 .with_installed_effect_support(
                     std::iter::once(exomonad_tool::ToolEffectKey::ContextReadWrite).chain(

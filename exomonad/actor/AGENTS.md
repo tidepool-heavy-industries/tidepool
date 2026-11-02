@@ -45,13 +45,13 @@ The normal actor and runtime libraries build transitively. Changes to public
 interfaces, upstream runtime or facade code, host CLI code, or integration tests
 also require their affected consumer checks.
 
-Then run the five-case notebook selection:
+Then run the focused notebook selection:
 
 ```sh
 swarm-build just test-native //exomonad/actor:actor_notebook_contract_tests
 ```
 
-This alias selects five cases from the canonical ordinary family of
+This alias selects notebook contract cases from the canonical ordinary family of
 `//exomonad/actor:actor`. That family owns the rooted compiler service, World
 inputs and process isolation for the actor integration executable; the alias
 adds no setup or authority. The cases install source-selected notebook policy and

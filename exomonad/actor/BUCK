@@ -688,6 +688,7 @@ rust_filegroup(
         "tests/resident_local_actor/green_reply_policy.hs": "exomonad/actor/tests/resident_local_actor/green_reply_policy.hs",
         "tests/resident_local_actor/interleaved_bind_cell.hs": "exomonad/actor/tests/resident_local_actor/interleaved_bind_cell.hs",
         "tests/resident_local_actor/join_base.hs": "exomonad/actor/tests/resident_local_actor/join_base.hs",
+        "tests/resident_local_actor/notebook_cpu_cutoff.hs": "exomonad/actor/tests/resident_local_actor/notebook_cpu_cutoff.hs",
         "tests/resident_local_actor/notebook_policy.hs": "exomonad/actor/tests/resident_local_actor/notebook_policy.hs",
         "tests/resident_local_actor/policy.hs": "exomonad/actor/tests/resident_local_actor/policy.hs",
         "tests/resident_local_actor/policy_failed_hook.hs": "exomonad/actor/tests/resident_local_actor/policy_failed_hook.hs",
@@ -897,8 +898,8 @@ tidepool_rust_test_cases(
         "TIDEPOOL_TEST_FIXTURE_ROOT": "$(location //bridge/testing:haskell_test_fixtures)",
     },
     haskell_worker = True,
-    exact_tests = ['resident_local_actor::completion_progress::parked_cell_does_not_block_another_calls_acknowledgement_or_control', 'resident_local_actor::reload_progress::invalid_authored_reload_arguments_release_the_invocation', 'resident_local_actor::reload_progress::unavailable_reload_leaves_parked_cells_and_control_independent', 'resident_local_actor::reload_uncertainty::unavailable_generation_does_not_recapture_source_or_discard_bindings', 'resident_local_actor::resident_captured_source_retains_the_parked_job_for_a_later_cell'],
-    expected_count = 5,
+    exact_tests = ['resident_local_actor::completion_progress::parked_cell_does_not_block_another_calls_acknowledgement_or_control', 'resident_local_actor::completion_progress::cpu_cutoff_retains_effects_discards_private_names_and_allows_next_cell', 'resident_local_actor::reload_progress::invalid_authored_reload_arguments_release_the_invocation', 'resident_local_actor::reload_progress::unavailable_reload_leaves_parked_cells_and_control_independent', 'resident_local_actor::reload_uncertainty::unavailable_generation_does_not_recapture_source_or_discard_bindings', 'resident_local_actor::resident_captured_source_retains_the_parked_job_for_a_later_cell'],
+    expected_count = 6,
     jobs = 1,
     timeout = 600,
     test_rule_timeout_ms = 14400000,
@@ -2327,6 +2328,7 @@ filegroup(
         "exomonad/actor/tests/resident_local_actor/green_reply_policy.hs": "tests/resident_local_actor/green_reply_policy.hs",
         "exomonad/actor/tests/resident_local_actor/interleaved_bind_cell.hs": "tests/resident_local_actor/interleaved_bind_cell.hs",
         "exomonad/actor/tests/resident_local_actor/join_base.hs": "tests/resident_local_actor/join_base.hs",
+        "exomonad/actor/tests/resident_local_actor/notebook_cpu_cutoff.hs": "tests/resident_local_actor/notebook_cpu_cutoff.hs",
         "exomonad/actor/tests/resident_local_actor/notebook_policy.hs": "tests/resident_local_actor/notebook_policy.hs",
         "exomonad/actor/tests/resident_local_actor/policy.hs": "tests/resident_local_actor/policy.hs",
         "exomonad/actor/tests/resident_local_actor/policy_failed_hook.hs": "tests/resident_local_actor/policy_failed_hook.hs",
@@ -2938,6 +2940,13 @@ export_file(
     name = "haskell_test_fixture_74657374732f7265736964656e745f6c6f63616c5f6163746f722f6a6f696e5f626173652e6873",
     src = "tests/resident_local_actor/join_base.hs",
     out = "join_base.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_74657374732f7265736964656e745f6c6f63616c5f6163746f722f6e6f7465626f6f6b5f6370755f6375746f66662e6873",
+    src = "tests/resident_local_actor/notebook_cpu_cutoff.hs",
+    out = "notebook_cpu_cutoff.hs",
     visibility = ["PUBLIC"],
 )
 

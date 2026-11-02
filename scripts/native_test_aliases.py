@@ -11,6 +11,7 @@ ALIASES = {'//bridge/testing:tidepool_testing_unit_tests_binary': {'testing_fixt
                                                                       'resident_local_actor::resident_failed_cell_discards_command_binding_and_retains_job_output'],
                                    'actor_notebook_acknowledgement_test': ['resident_local_actor::completion_progress::parked_cell_does_not_block_another_calls_acknowledgement_or_control'],
                                    'actor_notebook_contract_tests': ['resident_local_actor::completion_progress::parked_cell_does_not_block_another_calls_acknowledgement_or_control',
+                                                                     'resident_local_actor::completion_progress::cpu_cutoff_retains_effects_discards_private_names_and_allows_next_cell',
                                                                      'resident_local_actor::reload_progress::invalid_authored_reload_arguments_release_the_invocation',
                                                                      'resident_local_actor::reload_progress::unavailable_reload_leaves_parked_cells_and_control_independent',
                                                                      'resident_local_actor::reload_uncertainty::unavailable_generation_does_not_recapture_source_or_discard_bindings',

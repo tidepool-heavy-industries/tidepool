@@ -249,3 +249,92 @@ async fn parked_cell_does_not_block_another_calls_acknowledgement_or_control() {
         .await;
     fixture.shutdown(&markers).await;
 }
+
+#[tokio::test]
+#[ignore = "requires the dedicated rooted notebook contract execution group"]
+async fn cpu_cutoff_retains_effects_discards_private_names_and_allows_next_cell() {
+    let markers = ["cpu-cutoff-prefix"];
+    let limit = std::time::Duration::from_secs(1);
+    let mut fixture = ConcurrentResident::new_with_cpu_limit(195, &markers, limit).await;
+    fixture.read("cpu-seed", "x <- pure (0 :: Int)").await;
+    let mut call = fixture.spawn_cell(
+        markers[0],
+        include_str!("notebook_cpu_cutoff.hs").replace("MARKER", markers[0]),
+    );
+    let execution = fixture.wait_started(markers[0], &mut call).await;
+    assert!(
+        tokio::time::timeout(limit + std::time::Duration::from_millis(100), &mut call)
+            .await
+            .is_err(),
+        "the external wait does not spend the native CPU allowance"
+    );
+    fixture.release(markers[0]);
+    let error = ConcurrentResident::settle(call)
+        .await
+        .expect_err("nonallocating recursion exhausts CPU");
+    let exomonad_actor::ResidentToolError::Invocation(failure) = error else {
+        panic!("CPU failure retains its invocation evidence: {error:?}");
+    };
+    let Some(exomonad_actor::WorkbenchCancellationCause::CpuBudgetExceeded(cpu)) =
+        failure.cancellation_cause()
+    else {
+        panic!("the native CPU allowance owns the interruption: {failure:?}");
+    };
+    assert_eq!(u128::from(cpu.limit_ns), limit.as_nanos());
+    assert!(cpu.consumed_ns >= cpu.limit_ns, "{cpu:?}");
+    assert!(
+        matches!(
+            failure.publication(),
+            Some(
+                tidepool_runtime::session::WorkbenchPublicationOutcome::NotPublished {
+                    reason: tidepool_runtime::session::WorkbenchNotPublishedReason::Cancelled
+                }
+            )
+        ),
+        "{failure:?}"
+    );
+    let exomonad_actor::KernelInvocationFailure::WithCancellation { source, .. } = &failure else {
+        panic!("CPU cancellation keeps the native failure: {failure:?}");
+    };
+    assert!(
+        matches!(source.as_ref(), exomonad_actor::KernelInvocationFailure::Workbench(native)
+        if native.execution_failure_kind == Some(tidepool_runtime::session::PreparedFailureKind::Cancelled)),
+        "{failure:?}"
+    );
+    let receipts = failure.receipts();
+    assert_eq!(
+        receipts.last().expect("current unit receipt").status,
+        tidepool_runtime::session::WorkbenchItemStatus::Stopped
+    );
+    assert!(
+        receipts
+            .iter()
+            .flat_map(|receipt| &receipt.operations)
+            .any(|operation| operation.id.execution.as_str() == execution
+                && operation.disposition
+                    == tidepool_runtime::session::WorkbenchOperationDisposition::Committed),
+        "the completed external operation survives CPU failure: {failure:?}"
+    );
+    fixture.check_value("cpu-public-unchanged", "x == 0").await;
+    for (key, missing) in [
+        ("cpu-no-prefix", "cpuPrefix"),
+        ("cpu-no-declaration", "cpuUnpublished"),
+        ("cpu-no-runaway", "cpuRunaway"),
+    ] {
+        let rejected = ConcurrentResident::settle(fixture.spawn_cell(key, missing.into()))
+            .await
+            .expect("missing private name is a checked refusal");
+        assert_eq!(rejected["status"], "rejected", "{rejected:?}");
+    }
+    let next = fixture
+        .read("cpu-next", "afterCpu <- pure (41 :: Int)")
+        .await;
+    assert_eq!(
+        next["items"][0]["installedBindings"],
+        serde_json::json!(["afterCpu"])
+    );
+    fixture
+        .check_value("cpu-next-value", "afterCpu + 1 == 42 && x == 0")
+        .await;
+    fixture.shutdown(&markers).await;
+}
