@@ -85,6 +85,7 @@ pub struct FrozenWorkspace {
     pub(crate) models: BTreeMap<String, exomonad_actor::Model>,
     #[serde(default)]
     pub(crate) model_catalog: Option<super::model_catalog::ResolvedCatalog>,
+    pub(crate) execution: super::execution_policy::ExecutionPolicy,
     files: BTreeMap<PathBuf, String>,
     config: String,
     library_identity: String,
@@ -144,13 +145,18 @@ impl FrozenWorkspace {
         if selection.get("tools").is_some_and(|tools| !tools.is_null()) {
             return Err("frozen workspace uses obsolete [haskell] tools; migrate to spec = 'Module.agentSpec' with agentSpec = defaultSpec { specTools = yourTools }, then start a new run".into());
         }
-        if selection.get("version").and_then(serde_json::Value::as_u64) != Some(12) {
-            return Err("unsupported frozen workspace format; start a new run".into());
+        if selection.get("version").and_then(serde_json::Value::as_u64) != Some(13) {
+            return Err("unsupported frozen workspace format; start a new run or use the matching binary for this selection".into());
         }
         let frozen: Self = serde_json::from_value(selection).map_err(|error| {
             format!("invalid frozen workspace selection; start a new run: {error}")
         })?;
         let captured_config: super::ExomonadConfig = toml::from_str(&frozen.config)?;
+        if frozen.execution != captured_config.execution {
+            return Err(
+                "frozen execution policy differs from captured launch configuration".into(),
+            );
+        }
         if serde_json::to_value(&frozen.model_catalog)?
             != serde_json::to_value(captured_config.resolved_catalog()?)?
         {
@@ -427,7 +433,7 @@ impl FrozenWorkspace {
         }
         include.push(directory.join(resources_root));
         let frozen = Self {
-            version: 12,
+            version: 13,
             identity,
             include,
             modules: config.haskell.modules,
@@ -436,6 +442,7 @@ impl FrozenWorkspace {
             prompts,
             models: config.models,
             model_catalog,
+            execution: config.execution,
             files,
             config: config_text,
             library_identity,
@@ -450,6 +457,10 @@ impl FrozenWorkspace {
 
     pub(crate) fn runtime_orchestration(&self) -> PathBuf {
         self.runtime_orchestration.clone()
+    }
+
+    pub(crate) fn cell_cpu_limit(&self) -> std::time::Duration {
+        self.execution.cell_cpu_seconds.duration()
     }
 
     pub(crate) fn workspace_resources(&self) -> PathBuf {
@@ -1421,7 +1432,7 @@ mod tests {
         let manifest = run.path().join("workspace/selection.json");
         let mut selection: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
-        assert_eq!(selection["version"], 12);
+        assert_eq!(selection["version"], 13);
         selection["tools"] = serde_json::Value::Null;
         std::fs::write(&manifest, serde_json::to_vec(&selection).unwrap()).unwrap();
         let retained = FrozenWorkspace::reopen(run.path()).unwrap();
@@ -1435,6 +1446,55 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("then start a new run"), "{error}");
+    }
+
+    #[test]
+    fn execution_policy_is_frozen_and_old_or_tampered_selections_are_refused() {
+        let project = tempfile::tempdir().unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let next_run = tempfile::tempdir().unwrap();
+        let authored = project.path().join(".exomonad");
+        std::fs::create_dir_all(&authored).unwrap();
+        let config = authored.join("config.toml");
+        std::fs::write(&config, "[defaults]\nmodel = 'gpt-6-sol'\n").unwrap();
+        let selected = FrozenWorkspace::capture(project.path(), run.path()).unwrap();
+        assert_eq!(
+            selected.cell_cpu_limit(),
+            std::time::Duration::from_secs(60)
+        );
+        std::fs::write(
+            &config,
+            "[defaults]\nmodel = 'gpt-6-sol'\n[execution]\ncell_cpu_seconds = 15\n",
+        )
+        .unwrap();
+        let reopened = FrozenWorkspace::reopen(run.path()).unwrap();
+        assert_eq!(reopened.cell_cpu_limit(), selected.cell_cpu_limit());
+        let next = FrozenWorkspace::capture(project.path(), next_run.path()).unwrap();
+        assert_eq!(next.cell_cpu_limit(), std::time::Duration::from_secs(15));
+        assert_ne!(next.identity, selected.identity);
+
+        let manifest = run.path().join("workspace/selection.json");
+        let original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(original["version"], 13);
+        assert_eq!(original["execution"]["cell_cpu_seconds"], 60);
+        let mut tampered = original.clone();
+        tampered["execution"]["cell_cpu_seconds"] = serde_json::json!(120);
+        std::fs::write(&manifest, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(FrozenWorkspace::reopen(run.path())
+            .unwrap_err()
+            .to_string()
+            .contains("frozen execution policy differs"));
+        tampered = original.clone();
+        tampered.as_object_mut().unwrap().remove("execution");
+        std::fs::write(&manifest, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(FrozenWorkspace::reopen(run.path()).is_err());
+        tampered = original;
+        tampered["version"] = serde_json::json!(12);
+        std::fs::write(&manifest, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        let error = FrozenWorkspace::reopen(run.path()).unwrap_err().to_string();
+        assert!(error.contains("start a new run"), "{error}");
+        assert!(error.contains("matching binary"), "{error}");
     }
 
     #[test]

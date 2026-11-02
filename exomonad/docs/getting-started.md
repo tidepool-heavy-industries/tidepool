@@ -176,6 +176,28 @@ Restart reopens the run's retained source, configuration and compiled originals.
 Missing or changed retained inputs refuse restart; the host never replaces them
 with the current project files.
 
+Notebook cells have a cumulative CPU execution budget of 60 seconds by default.
+Select a different positive whole number of seconds before starting a run:
+
+```toml
+[execution]
+cell_cpu_seconds = 60
+```
+
+The run freezes this policy at startup and passes it to child actors. Cells,
+agent specs and source reload cannot override it. Each cell's items, resumed
+continuations and nested rendering share its budget; compiler work, waiting,
+publication and cleanup do not consume it. Independent child cells and later
+display expansions receive fresh budgets. Exhaustion fails the cell without
+publishing its new bindings; prior public state remains usable for the next
+cell. Enforcement is cooperative: collection and atomic native operations
+finish safely before the cutoff is reported, so the limit is not a hard
+wall-clock deadline. Limits must fit unsigned 64-bit nanosecond accounting.
+
+Frozen workspace selection format 13 records the resolved policy. Older
+selections require their matching binary or a fresh run; restart never adds a
+new policy to an existing selection.
+
 Select the embedded backend in the project's `.exomonad/config.toml`:
 
 ```toml

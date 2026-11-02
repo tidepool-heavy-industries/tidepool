@@ -3786,6 +3786,9 @@ fn host_workbench_source(
         .with_imports(WORKBENCH_SURFACE_MODULE)
         .with_imports("qualified Tidepool.Actor.Record as R")
         .with_imports("qualified Tidepool.Command as Cmd");
+    if let Some(inputs) = &config.workspace_inputs {
+        workbench = workbench.with_cell_cpu_limit(inputs.cell_cpu_limit())?;
+    }
     if jev {
         workbench = workbench
             .with_imports("qualified Jev.Operators as J")

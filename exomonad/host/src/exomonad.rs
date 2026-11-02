@@ -24,6 +24,7 @@ pub(crate) const STATUS_VERSION: u32 = 5;
 // Root startup includes up to five minutes of resource admission before launch.
 const INTERACTIVE_START_TIMEOUT: Duration = Duration::from_secs(420);
 mod compiler_service;
+mod execution_policy;
 pub(crate) mod host_shutdown;
 pub use host_shutdown::PublishedReceipt as PublishedHostShutdownReceipt;
 mod inference_selection;
@@ -475,6 +476,7 @@ pub(crate) struct ExomonadConfig {
     pub(crate) launch: LaunchConfig,
     compiler: CompilerConfig,
     pub(crate) resources: exomonad_node::command_resources::CommandResourcePolicy,
+    pub(crate) execution: execution_policy::ExecutionPolicy,
     pub(crate) defaults: ExomonadAgentDefaults,
     pub(crate) inference: Option<model_catalog::InferenceConfig>,
     #[serde(with = "inference_selection::models_config")]
@@ -492,6 +494,8 @@ struct ExomonadConfigInput {
     compiler: CompilerConfig,
     #[serde(default)]
     resources: exomonad_node::command_resources::CommandResourcePolicy,
+    #[serde(default)]
+    execution: execution_policy::ExecutionPolicy,
     defaults: Option<ExomonadAgentDefaults>,
     inference: Option<model_catalog::InferenceConfig>,
     #[serde(default, with = "inference_selection::models_config")]
@@ -519,6 +523,7 @@ impl TryFrom<ExomonadConfigInput> for ExomonadConfig {
             launch: input.launch,
             compiler: input.compiler,
             resources: input.resources,
+            execution: input.execution,
             defaults,
             inference: input.inference,
             models: input.models,
@@ -668,6 +673,7 @@ pub(crate) fn write_fixture_project_config(
         launch: LaunchConfig::default(),
         compiler: CompilerConfig::default(),
         resources: exomonad_node::command_resources::CommandResourcePolicy::default(),
+        execution: execution_policy::ExecutionPolicy::default(),
         defaults: ExomonadAgentDefaults {
             model: Model::for_backend(Backend::OpenAIPlan, model),
             reasoning: exomonad_actor::Reasoning::OpenAIReasoning(
