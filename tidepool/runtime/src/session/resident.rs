@@ -16507,9 +16507,21 @@ mod authored_publication_tests {
                 }
             })
             .unwrap();
-            let ResidentOutcome::Suspended { hole, .. } = outcome else {
+            let ResidentOutcome::Suspended { hole, request, .. } = outcome else {
                 panic!("the ordinary target must reach its real AgentTools request");
             };
+            let HaskellValue::Con(constructor, fields) = &request else {
+                panic!("the actual request has a constructor");
+            };
+            let declaration = session.parked_request_declaration(&hole).unwrap().clone();
+            assert_eq!(declaration.constructor_id(), *constructor);
+            assert_eq!(declaration.observed_fields(), fields.len());
+            assert_eq!(
+                declaration.constructor_identity(),
+                &session.data_con_table().get(*constructor).unwrap().identity
+            );
+            let retired_hole = hole.clone();
+            let declaration_weak = Arc::downgrade(&declaration);
             let original = session.parked_original_source(&hole).unwrap();
             assert!(Arc::ptr_eq(&original, source.original_source()));
             let parked = session
@@ -16547,6 +16559,13 @@ mod authored_publication_tests {
                 panic!("the admitted real effect must resume to completion");
             };
             assert_eq!(result.to_json(), serde_json::json!(42));
+            assert!(session.parked_request_declaration(&retired_hole).is_none());
+            assert_eq!(declaration.constructor_id(), *constructor);
+            drop(declaration);
+            assert!(
+                declaration_weak.upgrade().is_none(),
+                "completed frame leaves no declaration-proof registry root"
+            );
             assert_eq!(session.run_context.lexical_scope, scope);
             assert!(session.public_visibility_snapshot_in(scope).is_some());
         }
