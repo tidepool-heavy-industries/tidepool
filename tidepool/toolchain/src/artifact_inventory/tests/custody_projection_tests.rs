@@ -173,6 +173,7 @@ fn custody_merge_preserves_selected_source_acquisition_for_equal_payloads() {
         let right = right_inventory
             .admit(&right_inventory.empty_view(), vec![right_entry])
             .unwrap();
+        let expected_namespace = left.namespace();
         let held = Arc::clone(&left.lease.payloads[&id]);
         let actual = left.retain_custody(&right).unwrap();
         assert_custody_union(&left, &right, &actual);
@@ -189,7 +190,7 @@ fn custody_merge_preserves_selected_source_acquisition_for_equal_payloads() {
         assert!(Arc::ptr_eq(&actual.lease.payloads[&id], &held));
         drop(left);
         drop(right);
-        assert_eq!(actual.namespace().len(), 1);
+        assert_eq!(actual.namespace(), expected_namespace);
     }
 }
 
