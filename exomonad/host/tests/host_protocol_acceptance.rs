@@ -10,7 +10,7 @@ mod provider_http;
 mod workspace_inputs;
 
 use futures_util::FutureExt;
-use provider_http::Provider;
+use provider_http::{Provider, Round};
 use serde_json::{json, Value};
 use std::{panic::AssertUnwindSafe, time::Duration};
 use workspace_inputs::Workspace;
@@ -341,11 +341,255 @@ async fn history(workspace: &Workspace, provider: &mut Provider, started: &Value
     round.finish();
 }
 
+#[derive(Clone, Copy)]
+enum ReplySpec {
+    Helper,
+    Persona,
+}
+
+#[derive(Clone, Copy)]
+enum ReplyBinding {
+    SameCell,
+    CommittedCell,
+}
+
+#[derive(Clone, Copy)]
+enum History {
+    Commands,
+    Reply(ReplySpec, ReplyBinding),
+}
+
+fn assert_committed(output: &Value) {
+    assert_eq!(output["status"], "committed", "{output}");
+    assert_eq!(output["publication"]["status"], "published", "{output}");
+}
+
+fn has_user_marker(round: &Round, marker: &str) -> bool {
+    round.body["input"].as_array().unwrap().iter().any(|item| {
+        if item["type"] != "message" || item["role"] != "user" {
+            return false;
+        }
+        match &item["content"] {
+            Value::String(text) => text.contains(marker),
+            Value::Array(parts) => parts.iter().any(|part| {
+                part["type"] == "input_text"
+                    && part["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(marker))
+            }),
+            _ => false,
+        }
+    })
+}
+
+fn retain_reply_output(workspace: &Workspace, name: &str, output: &Value) {
+    let bytes = serde_json::to_vec_pretty(output).unwrap();
+    std::fs::write(workspace.root.join(name), &bytes).unwrap();
+    if let Some(artifact) = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT") {
+        std::fs::write(std::path::PathBuf::from(artifact).join(name), bytes).unwrap();
+    }
+}
+
+fn assert_child_reply(workspace: &Workspace, output: &Value) {
+    // Retain the actual typed receipt before asserting: a decoder failure must
+    // terminate the parent progress barrier rather than becoming a timeout.
+    retain_reply_output(workspace, "public-child-reply.json", output);
+    assert_eq!(output["status"], "replied", "child did not reply: {output}");
+    assert!(
+        output["items"].as_array().unwrap().iter().any(|item| {
+            item["status"] == "committed" && item["terminalTransfer"] == "replyAccepted"
+        }),
+        "the real child operation accepted its terminal reply: {output}"
+    );
+}
+
+async fn reply_history(
+    workspace: &Workspace,
+    provider: &mut Provider,
+    started: &Value,
+    spec: ReplySpec,
+    binding: ReplyBinding,
+) {
+    let operator = operator_client::Operator::from_started(started).await;
+    operator
+        .input("Exercise public-reply-root typed Text settlement.")
+        .await;
+    let round = provider.next().await;
+    assert!(
+        has_user_marker(&round, "public-reply-root"),
+        "{}",
+        round.body
+    );
+    let source = match spec {
+        ReplySpec::Helper => include_str!("support/host_protocol/reply_spawn_helper.hs"),
+        ReplySpec::Persona => include_str!("support/host_protocol/reply_spawn_persona.hs"),
+    };
+    round.call("reply-spawn", "haskell", json!({"source":source}));
+
+    // Child admission and the root's completed tool response may reach the
+    // provider in either order. Keep both real requests live until identified.
+    let mut parent = None;
+    let mut child = None;
+    while parent.is_none() || child.is_none() {
+        let round = provider.next().await;
+        if let Some(output) = round.optional_output("reply-spawn") {
+            retain_reply_output(workspace, "public-reply-spawn.json", &output);
+            assert_committed(&output);
+            assert!(
+                parent.replace(round).is_none(),
+                "one parent spawn continuation"
+            );
+        } else {
+            assert!(
+                has_user_marker(&round, "public-reply-child-input"),
+                "{}",
+                round.body
+            );
+            assert!(
+                child.replace(round).is_none(),
+                "one child request admission"
+            );
+        }
+    }
+    let child = child.unwrap();
+    let advertised = child.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect::<std::collections::HashSet<_>>();
+    let expected = match spec {
+        ReplySpec::Helper => std::collections::HashSet::from(["haskell", "status", "yield"]),
+        ReplySpec::Persona => std::collections::HashSet::from([
+            "bash",
+            "cancel_command",
+            "edit_file",
+            "haskell",
+            "preview_edit",
+            "read_file",
+            "read_output",
+            "reload",
+            "write_file",
+            "write_stdin",
+            "status",
+            "yield",
+        ]),
+    };
+    assert_eq!(advertised, expected, "actual child spec: {}", child.body);
+
+    let child = match binding {
+        ReplyBinding::SameCell => child,
+        ReplyBinding::CommittedCell => {
+            child.call(
+                "reply-bind",
+                "haskell",
+                json!({"source":include_str!("support/host_protocol/reply_bind.hs")}),
+            );
+            let round = provider.next().await;
+            let output = round.output("reply-bind");
+            retain_reply_output(workspace, "public-reply-bind.json", &output);
+            assert_committed(&output);
+            assert!(
+                output["publication"]["bindings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|name| name == "reply"),
+                "prior cell published its exact binding: {output}"
+            );
+            round
+        }
+    };
+    let entered = workspace
+        .path
+        .join(".exomonad/state/public-reply-await-entered");
+    parent.unwrap().call(
+        "reply-await",
+        "haskell",
+        json!({"source":format!(
+            "let publicReplyEntered = pack {:?}\n{}",
+            entered.to_string_lossy(), include_str!("support/host_protocol/reply_parent_await.hs")
+        )}),
+    );
+    tokio::select! {
+        observed = tokio::time::timeout(Duration::from_secs(60), async {
+            while !entered.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }) => observed.expect("parent executes its pre-await effect before the child is released"),
+        round = provider.next() => panic!("unexpected continuation before the held child reply: {}", round.body),
+    }
+    assert_eq!(std::fs::read_to_string(&entered).unwrap(), "waiting");
+    let source = match binding {
+        ReplyBinding::SameCell => include_str!("support/host_protocol/reply_same_cell.hs"),
+        ReplyBinding::CommittedCell => include_str!("support/host_protocol/reply_retained.hs"),
+    };
+    child.call("reply-child", "haskell", json!({"source":source}));
+    loop {
+        let round = provider.next().await;
+        if let Some(output) = round.optional_output("reply-child") {
+            assert_child_reply(workspace, &output);
+            round.finish();
+        } else if let Some(output) = round.optional_output("reply-await") {
+            retain_reply_output(workspace, "public-parent-reply.json", &output);
+            assert_eq!(
+                operator
+                    .display_text(
+                        &output,
+                        &std::fs::read_to_string(workspace.root.join("browser-secret")).unwrap()
+                    )
+                    .await,
+                include_str!("support/host_protocol/reply_expected.text"),
+                "the actual typed parent result: {output}"
+            );
+            round.finish();
+            break;
+        } else {
+            panic!("unexpected reply history continuation: {}", round.body);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_persona_command_progress_and_refusal_recovery() {
     check_notice_parser();
+    run_public_history(History::Commands).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_helper_same_cell_text_reply_reaches_parent() {
+    run_public_history(History::Reply(ReplySpec::Helper, ReplyBinding::SameCell)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_persona_same_cell_text_reply_reaches_parent() {
+    run_public_history(History::Reply(ReplySpec::Persona, ReplyBinding::SameCell)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_helper_committed_text_reply_reaches_parent() {
+    run_public_history(History::Reply(
+        ReplySpec::Helper,
+        ReplyBinding::CommittedCell,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_persona_committed_text_reply_reaches_parent() {
+    run_public_history(History::Reply(
+        ReplySpec::Persona,
+        ReplyBinding::CommittedCell,
+    ))
+    .await;
+}
+
+async fn run_public_history(selected: History) {
     let mut provider = Provider::start().await;
-    let workspace = Workspace::prepare(&provider.endpoint).await;
+    let workspace = match selected {
+        History::Commands => Workspace::prepare(&provider.endpoint).await,
+        History::Reply(_, _) => Workspace::prepare_reply(&provider.endpoint).await,
+    };
     let start_report = workspace.root.join("started.json");
     let session = format!("protocol-{}", uuid::Uuid::new_v4());
     let init = workspace
@@ -377,10 +621,14 @@ async fn public_persona_command_progress_and_refusal_recovery() {
             issued_run.as_ref().unwrap().trim(),
             started["run_id"].as_str().unwrap()
         );
-        tokio::time::timeout(
-            Duration::from_secs(240),
-            history(&workspace, &mut provider, started),
-        )
+        tokio::time::timeout(Duration::from_secs(240), async {
+            match selected {
+                History::Commands => history(&workspace, &mut provider, started).await,
+                History::Reply(spec, binding) => {
+                    reply_history(&workspace, &mut provider, started, spec, binding).await
+                }
+            }
+        })
         .await
         .expect("bounded protocol history leaves time for public cleanup");
     })
@@ -415,10 +663,34 @@ async fn public_persona_command_progress_and_refusal_recovery() {
     };
     let run = run.trim();
     let stop_report = workspace.root.join("stopped.json");
-    let stopped = workspace
-        .cli(&["stop", "--run-id", run], Some(&stop_report))
-        .await
-        .unwrap();
+    let stop_arguments = ["stop", "--run-id", run];
+    let stopping = workspace.cli(&stop_arguments, Some(&stop_report));
+    tokio::pin!(stopping);
+    let mut late_replies = Vec::new();
+    let mut late_failure = None;
+    let stopped = if matches!(selected, History::Reply(_, _)) {
+        // Finish buffered child continuations while public stop runs, rather
+        // than holding an unanswered provider request across host retirement.
+        // Defer any assertion until the independently owned stop has settled.
+        let settling = AssertUnwindSafe(async {
+            loop {
+                let round = provider.next().await;
+                late_replies.push(round.optional_output("reply-child"));
+                round.finish_while_stopping();
+            }
+        })
+        .catch_unwind();
+        tokio::pin!(settling);
+        tokio::select! {
+            stopped = &mut stopping => stopped.unwrap(),
+            failure = &mut settling => {
+                late_failure = failure.err();
+                stopping.await.unwrap()
+            }
+        }
+    } else {
+        stopping.await.unwrap()
+    };
     let stopped = &stopped["result"]["value"];
     assert_eq!(stopped["kind"], "stopped");
     assert_eq!(stopped["run_id"], run);
@@ -437,6 +709,15 @@ async fn public_persona_command_progress_and_refusal_recovery() {
         );
     }
     assert!(stopped["cleanup"]["compiler_owner"].as_str().is_some());
+    if matches!(selected, History::Reply(_, _)) {
+        for round in provider.after_stop() {
+            if scenario.is_ok() {
+                assert_child_reply(&workspace, &round.output("reply-child"));
+            }
+            // On failure, after_stop still retains the queued provider body;
+            // preserve the original scenario failure after confirmed cleanup.
+        }
+    }
     provider.finish().await;
     if let Some(artifact) = std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT") {
         let artifact = std::path::PathBuf::from(artifact);
@@ -444,6 +725,15 @@ async fn public_persona_command_progress_and_refusal_recovery() {
     }
     if let Err(panic) = scenario {
         std::panic::resume_unwind(panic);
+    }
+    if let Some(panic) = late_failure {
+        std::panic::resume_unwind(panic);
+    }
+    for output in late_replies {
+        assert_child_reply(
+            &workspace,
+            &output.expect("only the terminal child's continuation races with stop"),
+        );
     }
     start_report_retention.expect("retain init report after confirmed public cleanup");
     std::fs::remove_dir_all(&workspace.root).unwrap();

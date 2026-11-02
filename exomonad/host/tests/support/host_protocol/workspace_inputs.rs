@@ -30,6 +30,12 @@ fn copy_tree(source: &Path, destination: &Path) {
 }
 impl Workspace {
     pub async fn prepare(endpoint: &str) -> Self {
+        Self::prepare_persona(endpoint, false).await
+    }
+    pub async fn prepare_reply(endpoint: &str) -> Self {
+        Self::prepare_persona(endpoint, true).await
+    }
+    async fn prepare_persona(endpoint: &str, retained_reply_spec: bool) -> Self {
         let temporary = tempfile::Builder::new().prefix("hp-").tempdir().unwrap();
         let root = temporary.keep();
         eprintln!(
@@ -72,7 +78,43 @@ impl Workspace {
         );
         copy_tree(&seed.join(".exomonad"), &workspace.path.join(".exomonad"));
         let authored = workspace.path.join(".exomonad");
-        fs::write(authored.join("AgentSpec.hs"), "{-# LANGUAGE FlexibleContexts, NoMonomorphismRestriction #-}\nmodule AgentSpec (agentSpec) where\nimport qualified Persona.Spec as Persona\nagentSpec = Persona.runtimeSpec\n").unwrap();
+        if retained_reply_spec {
+            // The reply history exercises the authored full tool row, hook and
+            // startup policy, rather than substituting the current seed spec.
+            fs::write(
+                authored.join("Persona/Memory.hs"),
+                include_str!("reply_persona_memory.hs"),
+            )
+            .unwrap();
+            fs::write(
+                authored.join("Persona/Orientation.hs"),
+                include_str!("reply_persona_orientation.hs"),
+            )
+            .unwrap();
+            fs::write(
+                authored.join("Persona/Context.hs"),
+                include_str!("reply_persona_context.hs"),
+            )
+            .unwrap();
+            fs::write(
+                authored.join("Persona/Reentry.hs"),
+                include_str!("reply_persona_reentry.hs"),
+            )
+            .unwrap();
+            fs::write(
+                authored.join("Persona/Spec.hs"),
+                include_str!("reply_persona_spec.hs"),
+            )
+            .unwrap();
+            fs::write(
+                authored.join("Persona/Workbench.hs"),
+                include_str!("reply_persona_workbench.hs"),
+            )
+            .unwrap();
+            fs::write(authored.join("AgentSpec.hs"), "{-# LANGUAGE FlexibleContexts, NoMonomorphismRestriction, TypeApplications #-}\nmodule AgentSpec (agentSpec) where\nimport qualified Persona.Spec as Persona\nagentSpec = Persona.agentSpec @Persona.PersonaEffects\n").unwrap();
+        } else {
+            fs::write(authored.join("AgentSpec.hs"), "{-# LANGUAGE FlexibleContexts, NoMonomorphismRestriction #-}\nmodule AgentSpec (agentSpec) where\nimport qualified Persona.Spec as Persona\nagentSpec = Persona.runtimeSpec\n").unwrap();
+        }
         let key = workspace.root.join("provider-key");
         let mut file = fs::OpenOptions::new()
             .create_new(true)

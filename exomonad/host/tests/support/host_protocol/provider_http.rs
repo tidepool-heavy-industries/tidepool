@@ -49,13 +49,24 @@ impl Round {
         self.respond(vec![
             json!({"type":"function_call", "id":format!("item-{call}"),
             "status":"completed", "call_id":call, "name":name, "arguments":arguments}),
-        ]);
+        ])
+        .expect("the actual provider request remains live");
+    }
+    fn final_message() -> Vec<Value> {
+        vec![
+            json!({"type":"message", "id":"finished", "status":"completed",
+            "role":"assistant", "content":[{"type":"output_text", "text":"public history complete", "annotations":[]}]}),
+        ]
     }
     pub fn finish(self) {
-        self.respond(vec![json!({"type":"message", "id":"finished", "status":"completed",
-            "role":"assistant", "content":[{"type":"output_text", "text":"public history complete", "annotations":[]}]})]);
+        self.respond(Self::final_message())
+            .expect("the actual provider request remains live");
     }
-    fn respond(self, mut items: Vec<Value>) {
+    pub fn finish_while_stopping(self) {
+        // Public stop may already have cancelled this exact HTTP receiver.
+        let _ = self.respond(Self::final_message());
+    }
+    fn respond(self, mut items: Vec<Value>) -> Result<(), ()> {
         let id = format!("response-{}", uuid::Uuid::new_v4());
         for item in &mut items {
             item["id"] = json!(format!("{id}-{}", item["id"].as_str().unwrap()));
@@ -77,9 +88,7 @@ impl Round {
             serde_json::to_writer(&mut bytes, &event).unwrap();
             bytes.extend_from_slice(b"\n\n");
         }
-        self.reply
-            .send(bytes)
-            .expect("the actual provider request remains live");
+        self.reply.send(bytes).map_err(|_| ())
     }
 }
 
@@ -143,6 +152,9 @@ impl Provider {
             .await
             .expect("production host must make provider progress")
             .expect("loopback listener remains live");
+        self.observe(round)
+    }
+    fn observe(&mut self, round: Round) -> Round {
         assert!(
             self.observed
                 .insert(serde_json::to_vec(&round.body).unwrap()),
@@ -157,6 +169,16 @@ impl Provider {
             .unwrap();
         }
         round
+    }
+    // Public stop has confirmed all host clients retired. A terminal child
+    // reply can already have queued its final provider receipt when the parent
+    // result wins the race; observe it without reviving the stopped actor.
+    pub fn after_stop(&mut self) -> Vec<Round> {
+        let mut rounds = Vec::new();
+        while let Ok(round) = self.requests.try_recv() {
+            rounds.push(self.observe(round));
+        }
+        rounds
     }
     pub async fn finish(mut self) {
         assert!(
