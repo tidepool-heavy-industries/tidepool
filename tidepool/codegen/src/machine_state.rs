@@ -347,6 +347,11 @@ impl TemporaryRoots {
     }
 }
 
+// Sampling cadence, not an execution allowance. Entry and final samples remain
+// mandatory. This amortizes thread-clock reads; indivisible native work can
+// still overshoot the allowance before the next cooperative safepoint.
+const CPU_SAMPLE_POLL_INTERVAL: u16 = 32_768;
+
 /// One synchronous entry/observation interval. Nested engine operations share
 /// its thread-clock segment; no accounting owner survives a parked return.
 pub(crate) struct MachineCpuScope<'a> {
@@ -567,7 +572,7 @@ impl MachineState {
             cpu_segment_depth: Cell::new(0),
             cpu_polls_remaining: Cell::new(0),
             #[cfg(test)]
-            cpu_test_poll_interval: Cell::new(256),
+            cpu_test_poll_interval: Cell::new(CPU_SAMPLE_POLL_INTERVAL),
             #[cfg(test)]
             prepared_test_failure: RefCell::new(None),
             stack_map_registry: RefCell::new(Vec::new()),
@@ -785,7 +790,7 @@ impl MachineState {
         }
         #[cfg(not(test))]
         {
-            256
+            CPU_SAMPLE_POLL_INTERVAL
         }
     }
 
@@ -5443,7 +5448,10 @@ mod cpu_accounting_tests {
             assert_eq!(machine.cpu_polls_remaining.get(), 0);
         });
         assert_eq!(machine.cpu_polls_remaining.get(), 0);
-        assert_eq!(machine.cpu_test_poll_interval.get(), 256);
+        assert_eq!(
+            machine.cpu_test_poll_interval.get(),
+            CPU_SAMPLE_POLL_INTERVAL
+        );
     }
 
     #[test]
@@ -5454,17 +5462,20 @@ mod cpu_accounting_tests {
             machine.set_invocation_cpu_budget(Some(budget.clone()));
             assert_eq!(machine.cpu_polls_remaining.get(), 0);
             let outer = machine.enter_cpu_segment().unwrap();
-            assert_eq!(machine.cpu_polls_remaining.get(), 256);
+            assert_eq!(machine.cpu_polls_remaining.get(), CPU_SAMPLE_POLL_INTERVAL);
             assert_eq!(
                 machine.poll_prepared(PreparedSafepoint::Backedge),
                 CallStatus::Success
             );
             let inner = machine.enter_cpu_segment().unwrap();
-            assert_eq!(machine.cpu_polls_remaining.get(), 255);
+            assert_eq!(
+                machine.cpu_polls_remaining.get(),
+                CPU_SAMPLE_POLL_INTERVAL - 1
+            );
             inner.finish().unwrap();
             assert_eq!(
                 machine.cpu_polls_remaining.get(),
-                255,
+                CPU_SAMPLE_POLL_INTERVAL - 1,
                 "nested completion keeps the outer countdown armed"
             );
             outer.finish().unwrap();
@@ -5487,7 +5498,7 @@ mod cpu_accounting_tests {
             let budget = Arc::new(ExecutionCpuBudget::new(Duration::from_nanos(75)).unwrap());
             machine.set_invocation_cpu_budget(Some(budget.clone()));
             let scope = machine.enter_cpu_segment().unwrap();
-            for _ in 0..255 {
+            for _ in 0..CPU_SAMPLE_POLL_INTERVAL - 1 {
                 assert_eq!(
                     machine.poll_prepared(PreparedSafepoint::Backedge),
                     CallStatus::Success
@@ -5548,7 +5559,10 @@ mod cpu_accounting_tests {
         );
         assert_eq!(machine.cpu_segment_depth.get(), 0);
         assert_eq!(machine.cpu_polls_remaining.get(), 0);
-        assert_eq!(machine.cpu_test_poll_interval.get(), 256);
+        assert_eq!(
+            machine.cpu_test_poll_interval.get(),
+            CPU_SAMPLE_POLL_INTERVAL
+        );
         assert!(machine.cpu_segment.borrow().is_none());
         assert_eq!(
             budget.failure(),
