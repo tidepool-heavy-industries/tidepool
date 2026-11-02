@@ -84,8 +84,19 @@ impl Operator {
             .as_array()
             .unwrap()
             .iter()
-            .flat_map(|item| item["operations"].as_array().unwrap())
-            .filter(|operation| operation["effect"] == "Console.DisplayWith")
+            .flat_map(|item| {
+                item.get("operations")
+                    .map(|operations| {
+                        operations
+                            .as_array()
+                            .unwrap_or_else(|| panic!("invalid operation receipts: {item}"))
+                    })
+                    .into_iter()
+                    .flatten()
+            })
+            .filter(|operation| {
+                operation.get("display").is_some() || operation.get("displayPublication").is_some()
+            })
             .collect::<Vec<_>>();
         assert_eq!(
             displays.len(),
@@ -93,6 +104,7 @@ impl Operator {
             "one explicit display in this operation: {response}"
         );
         let operation = displays[0];
+        assert_eq!(operation["disposition"], "committed", "{response}");
         assert_eq!(
             operation["displayPublication"]["status"], "published",
             "{response}"

@@ -509,7 +509,7 @@ async fn reply_history(
         "reply-await",
         "haskell",
         json!({"source":format!(
-            "let publicReplyEntered = pack {:?}\n{}",
+            "import qualified Tidepool.Effects.Authored as Files\nlet publicReplyEntered = pack {:?}\n{}",
             entered.to_string_lossy(), include_str!("support/host_protocol/reply_parent_await.hs")
         )}),
     );
@@ -519,7 +519,13 @@ async fn reply_history(
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }) => observed.expect("parent executes its pre-await effect before the child is released"),
-        round = provider.next() => panic!("unexpected continuation before the held child reply: {}", round.body),
+        round = provider.next() => {
+            if let Some(output) = round.optional_output("reply-await") {
+                retain_reply_output(workspace, "public-parent-await-before-marker.json", &output);
+                panic!("parent await settled before its pre-await marker: {output}");
+            }
+            panic!("unexpected continuation before the held child reply: {}", round.body);
+        },
     }
     assert_eq!(std::fs::read_to_string(&entered).unwrap(), "waiting");
     let source = match binding {
@@ -527,12 +533,17 @@ async fn reply_history(
         ReplyBinding::CommittedCell => include_str!("support/host_protocol/reply_retained.hs"),
     };
     child.call("reply-child", "haskell", json!({"source":source}));
-    loop {
+    let mut child_replied = false;
+    let mut parent_received = false;
+    while !child_replied || !parent_received {
         let round = provider.next().await;
         if let Some(output) = round.optional_output("reply-child") {
+            assert!(!child_replied, "one child reply settlement: {output}");
             assert_child_reply(workspace, &output);
+            child_replied = true;
             round.finish();
         } else if let Some(output) = round.optional_output("reply-await") {
+            assert!(!parent_received, "one parent reply observation: {output}");
             retain_reply_output(workspace, "public-parent-reply.json", &output);
             assert_eq!(
                 operator
@@ -544,8 +555,8 @@ async fn reply_history(
                 include_str!("support/host_protocol/reply_expected.text"),
                 "the actual typed parent result: {output}"
             );
+            parent_received = true;
             round.finish();
-            break;
         } else {
             panic!("unexpected reply history continuation: {}", round.body);
         }
