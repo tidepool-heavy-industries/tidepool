@@ -636,6 +636,12 @@ impl TargetNativeInputs {
     pub(crate) fn imports(&self) -> &[crate::certified_products::PendingImportOwner] {
         &self.slots.imports
     }
+    #[cfg(test)]
+    pub(crate) fn observed_imports(
+        &self,
+    ) -> &crate::certified_products::AuthenticatedTargetImports {
+        &self.slots.observed
+    }
     pub(crate) fn resolve(&self) -> Result<ResolvedNativeTarget<'_>, CompileError> {
         let view = self.artifacts();
         let state = view.lease.inventory.0.lock().expect("inventory lock");
@@ -3980,7 +3986,7 @@ impl ArtifactInventory {
     pub(crate) fn select_native_target(
         &self,
         cohort: crate::declaration_context::PhysicalCohortInputs<'_>,
-        observed: crate::certified_products::AuthenticatedTargetImports,
+        mut observed: crate::certified_products::AuthenticatedTargetImports,
         typed_entry: Option<crate::checked_cell::CheckedTypedEntry>,
         cursor: Option<&ArtifactView>,
         visible_values: &[Arc<ArtifactEntry>],
@@ -4007,6 +4013,12 @@ impl ArtifactInventory {
         }
         let operation_owner = Arc::clone(&validation.inventory);
         let operation = operation_owner.as_ref();
+        // The selected graph retains exact execution custody. The request's
+        // authorization and operation budget end with this admission.
+        let preview_sources = observed.take_preview_sources();
+        if let Some(preview) = &preview_sources {
+            preview.require_owner(&observed, selection, &operation_owner)?;
+        }
         let mut allowed = BTreeSet::new();
         for entry in visible_values {
             if !cohort.permits_visible_value(entry) {
@@ -4068,6 +4080,9 @@ impl ArtifactInventory {
                         physical,
                         selection,
                         reference,
+                        preview_sources
+                            .as_ref()
+                            .and_then(|preview| preview.get(reference)),
                         operation,
                         &mut incoming,
                     )?;

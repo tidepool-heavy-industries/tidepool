@@ -1070,7 +1070,7 @@ fn prepare_world_cell_program_inner(
                         &inherited_completion,
                         &segment_package_availability(&segment.originals, &packages),
                         Some(&segment.originals),
-                        Some(entry),
+                        NativeTargetPurpose::Checked(entry),
                         None,
                         Some(cursor),
                         &mut validation,
@@ -2863,6 +2863,18 @@ fn seal_turn_outputs_with_validation(
         .unwrap_or(&no_inherited_inputs);
     let package_selection =
         physical_native_output.ordinary_package_selection(target, program, certified.data())?;
+    let preview = offer
+        .activation_preview
+        .as_ref()
+        .map(|preview| {
+            preview.seal(
+                output_dir,
+                request_admission.expect("preview has exact request admission"),
+                source,
+                prepared,
+            )
+        })
+        .transpose()?;
     let admitted = admit_native_target_products(
         physical_native_output,
         &certified,
@@ -2871,7 +2883,11 @@ fn seal_turn_outputs_with_validation(
         inherited_support,
         &package_catalog,
         None,
-        None,
+        preview
+            .as_ref()
+            .map_or(NativeTargetPurpose::Ordinary, |preview| {
+                NativeTargetPurpose::Preview(preview)
+            }),
         request_admission.map(|request| request.certified_groups()),
         None,
         validation,
@@ -2938,7 +2954,7 @@ fn seal_turn_outputs_with_validation(
     };
     drop(original_execution_span);
     let checked_span = tracing::debug_span!(target: "exomonad_harness::timing", "products.checked_proof", inclusive = true).entered();
-    let checked = if let Some(preview) = &offer.activation_preview {
+    let checked = if let Some(preview) = preview {
         validate_activation_preview_output_context(
             offer,
             &artifact_view,
@@ -2949,16 +2965,7 @@ fn seal_turn_outputs_with_validation(
             &certified.source_selection(),
         )?;
         Some(CheckedNativeProof::ActivationPreview(
-            preview.seal(
-                output_dir,
-                &offer
-                    .exact
-                    .as_ref()
-                    .expect("preview has exact scope")
-                    .request_sha256,
-                source,
-                prepared,
-            )?,
+            preview.into_preview(),
         ))
     } else {
         None
@@ -3051,6 +3058,12 @@ impl AdmittedNativeTargetProducts {
     }
 }
 
+enum NativeTargetPurpose<'a> {
+    Ordinary,
+    Checked(crate::checked_cell::CheckedTypedEntry),
+    Preview(&'a crate::activation_preview::SealedPreviewNativeAuthority),
+}
+
 /// The native target issuer shared by ordinary and held-World outputs.
 /// Its inputs have already passed their owning source and product admission.
 #[allow(clippy::too_many_arguments)]
@@ -3062,7 +3075,7 @@ fn admit_native_target_products(
     inherited: &crate::artifact_inventory::CompilerSourceSupport,
     package_catalog: &PackageInterfaceCatalog<'_>,
     segment_originals: Option<&certified_products::CertifiedSegmentOriginals>,
-    typed_entry: Option<crate::checked_cell::CheckedTypedEntry>,
+    purpose: NativeTargetPurpose<'_>,
     inherited_groups: Option<&crate::declaration_context::CertifiedArtifactGroupBindings>,
     segment_cursor: Option<SegmentItemDemand<'_>>,
     validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
@@ -3071,6 +3084,18 @@ fn admit_native_target_products(
     let physical = certified.physical_cohort();
     let target_admission_start = Instant::now();
     let observed = package_selection.authenticated_imports().clone();
+    let (typed_entry, observed) = match purpose {
+        NativeTargetPurpose::Ordinary => (None, observed),
+        NativeTargetPurpose::Checked(entry) => (Some(entry), observed),
+        NativeTargetPurpose::Preview(preview) => (
+            None,
+            observed.authorize_preview(
+                preview,
+                physical.source_selection(),
+                &validation.inventory,
+            )?,
+        ),
+    };
     let selected_target = match segment_originals {
         Some(originals) => {
             let cursor = segment_cursor.as_ref().ok_or_else(|| {
@@ -7329,6 +7354,11 @@ mod module_product_tests {
         )
         .unwrap();
         let template = include_str!("../tests/fixtures/activation-issuer/Renderer.hs");
+        let mut first_request: Option<(
+            crate::activation_preview::SealedPreviewNativeAuthority,
+            certified_products::AuthenticatedTargetImports,
+            certified_products::CertifiedSourceSelection,
+        )> = None;
         // Repeated consumers prepare their own exact request and run output
         // target certification; a linked worker output alone is insufficient.
         for consumer in ["cold", "warm"] {
@@ -7337,36 +7367,110 @@ mod module_product_tests {
             let input = scratch.join("Input.hs");
             std::fs::write(&input, template).unwrap();
             test_support::with_settlement(|settlement| -> Result<(), CompileError> {
-                let mut command = ExtractCmd::new().map_err(|error| CompileError::Io(error.into()))?;
-                command.input(&input).turn().activation_preview()
+                let mut command =
+                    ExtractCmd::new().map_err(|error| CompileError::Io(error.into()))?;
+                command
+                    .input(&input)
+                    .turn()
+                    .activation_preview()
                     .turn_out(scratch.join("turn.cbor"))
-                    .output_dir(&scratch).includes(&includes);
+                    .output_dir(&scratch)
+                    .includes(&includes);
                 let endpoint = crate::toolchain::AdmittedCompilerEndpoint::from_bound(
                     command.bind().map_err(CompileError::CompilerEndpoint)?,
-                ).map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
+                )
+                .map_err(|error| CompileError::ExtractFailed(error.to_string()))?;
                 let offer = ModuleCandidateOffer::select_activation_preview(
-                    &endpoint, &includes, &scratch, display.clone(), prototype.clone(),
+                    &endpoint,
+                    &includes,
+                    &scratch,
+                    display.clone(),
+                    prototype.clone(),
                     crate::activation_preview::ActivationPreviewSpecification {
-                        original_context_digest: display.identity(), budget: 4096,
+                        original_context_digest: display.identity(),
+                        budget: 4096,
                         template_source: template.into(),
                     },
                 )?;
                 let applied = offer.prepare_admitted_turn(command, &scratch)?;
                 let completed = applied.execute_admitted_turn(endpoint, settlement)?;
                 let output = completed.compiler_output();
-                crate::diag::decode_extract_result(output.status.success(), &output.stdout, &output.stderr)?;
-                assert!(!applied.activation_preview_unavailable(completed.directory())?,
-                    "ordinary original must issue available display evidence");
-                let native = completed.native_output().expect("renderer completed native target admission");
+                crate::diag::decode_extract_result(
+                    output.status.success(),
+                    &output.stdout,
+                    &output.stderr,
+                )?;
+                assert!(
+                    !applied.activation_preview_unavailable(completed.directory())?,
+                    "ordinary original must issue available display evidence"
+                );
+                let native = completed
+                    .native_output()
+                    .expect("renderer completed native target admission");
                 let products = native.products().unwrap();
                 let Some(CheckedNativeProof::ActivationPreview(preview)) = &products.checked else {
                     panic!("renderer must retain its checked activation proof")
                 };
-                assert_eq!(preview.disposition(), crate::activation_preview::ActivationPreviewDisposition::Rendered);
-                assert!(products.certified_groups.iter().any(|group| group.owner().module == "ActivationIssuer"),
-                    "renderer executes the original source-defined display instance");
+                assert_eq!(
+                    preview.disposition(),
+                    crate::activation_preview::ActivationPreviewDisposition::Rendered
+                );
+                assert!(
+                    products
+                        .certified_groups
+                        .iter()
+                        .any(|group| group.owner().module == "ActivationIssuer"),
+                    "renderer executes the original source-defined display instance"
+                );
+                let SealedOriginalEvidence::Exact { output, .. } = &products.original else {
+                    panic!("renderer must preserve its actual request selection")
+                };
+                let selection = output.source_selection();
+                let mut imports = products.target.observed_imports().clone();
+                assert!(
+                    imports.take_preview_sources().is_none(),
+                    "completed target must not retain transient preview authority"
+                );
+                let sealed = applied.activation_preview.as_ref().unwrap().seal(
+                    completed.directory(),
+                    applied.exact.as_ref().unwrap().receipt_admission(),
+                    native.source(),
+                    &native.target_owned(),
+                )?;
+                let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
+                    Default::default(),
+                ));
+                let choices = sealed.source_choices(&imports, selection, &operation)?;
+                choices.require_owner(&imports, selection, &operation)?;
+                let foreign_operation = Arc::new(
+                    tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
+                );
+                assert!(choices
+                    .require_owner(&imports, selection, &foreign_operation)
+                    .is_err());
+                if let Some((first_sealed, first_imports, first_selection)) = &first_request {
+                    // Same original display, but a different physical request and
+                    // prepared target cannot borrow the first request's authority.
+                    assert!(first_sealed
+                        .source_choices(first_imports, selection, &operation)
+                        .is_err());
+                    assert!(first_sealed
+                        .source_choices(&imports, first_selection, &operation)
+                        .is_err());
+                    assert!(choices
+                        .require_owner(first_imports, selection, &operation)
+                        .is_err());
+                    assert!(choices
+                        .require_owner(&imports, first_selection, &operation)
+                        .is_err());
+                } else {
+                    first_request = Some((sealed, imports, selection.clone()));
+                }
                 Ok(())
-            }).unwrap_or_else(|error| panic!("{consumer} renderer must retain original physical issuers: {error:?}"));
+            })
+            .unwrap_or_else(|error| {
+                panic!("{consumer} renderer must retain original physical issuers: {error:?}")
+            });
         }
     }
 

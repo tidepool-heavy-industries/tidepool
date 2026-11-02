@@ -132,6 +132,7 @@ pub struct AcceptedGlobal {
 pub(crate) struct AuthenticatedTargetImports {
     target: Arc<PreparedProgram>,
     owners: Arc<[ReceiptImportOwner]>,
+    preview_sources: Option<Arc<crate::activation_preview::PreviewSourceChoices>>,
 }
 
 impl AuthenticatedTargetImports {
@@ -165,7 +166,24 @@ impl AuthenticatedTargetImports {
         Ok(Self {
             target: Arc::clone(target),
             owners: owners.into(),
+            preview_sources: None,
         })
+    }
+
+    pub(crate) fn authorize_preview(
+        mut self,
+        preview: &crate::activation_preview::SealedPreviewNativeAuthority,
+        selection: &CertifiedSourceSelection,
+        operation: &Arc<InventoryOperation>,
+    ) -> Result<Self, crate::CompileError> {
+        self.preview_sources = Some(preview.source_choices(&self, selection, operation)?);
+        Ok(self)
+    }
+
+    pub(crate) fn take_preview_sources(
+        &mut self,
+    ) -> Option<Arc<crate::activation_preview::PreviewSourceChoices>> {
+        self.preview_sources.take()
     }
 
     pub(crate) fn target(&self) -> &Arc<PreparedProgram> {
@@ -6524,6 +6542,85 @@ impl CertifiedSourceSelection {
         &self,
     ) -> crate::artifact_inventory::AcquiredNativeClosures {
         self.compiler_rows.acquired_native_closures().clone()
+    }
+
+    pub(crate) fn request_source_support(
+        &self,
+    ) -> Option<&Arc<crate::artifact_inventory::CompilerSourceSupport>> {
+        match &self.input_origin {
+            CertifiedInputOrigin::Continuation(source) => Some(source),
+            CertifiedInputOrigin::NewProducts => None,
+        }
+    }
+
+    /// The preview owner supplies its original instance graph. Explicit Original
+    /// roles keep their recorded root policy, including explicit-empty refusal.
+    pub(crate) fn choose_preview_source(
+        &self,
+        reference: &ReceiptImportOwner,
+        graph: &BTreeMap<
+            crate::declaration_join::ExactModuleIdentity,
+            crate::declaration_context::TemplateInterfaceNode,
+        >,
+        operation: &InventoryOperation,
+    ) -> Result<Option<crate::declaration_context::ChosenNativeGroupSupport>, crate::CompileError>
+    {
+        let failure = |message| {
+            crate::CompileError::CompilerEvidence(Box::new(CertificationError::Mismatch(message)))
+        };
+        let evidence = |error| crate::CompileError::CompilerEvidence(Box::new(error));
+        let ReceiptImportOwner::Source { unit, module, .. } = reference else {
+            return Ok(None);
+        };
+        let Some(ReceiptSourceSelection::InterfaceOnly { interface }) =
+            self.modules.get(&(unit.clone(), module.clone()))
+        else {
+            return Ok(None);
+        };
+        let query = SourceReceiptQuery::from_import(reference).map_err(evidence)?;
+        let resolved = self
+            .receipt_source_owner_with_demand(query, SourceDemandPolicy::NominalMetadataOnly)
+            .map_err(evidence)?;
+        let ResolvedSourceOwner::Advertised(row) = resolved else {
+            return Ok(None);
+        };
+        let owner = row.original_owner();
+        let entry = row
+            .target_original(owner)
+            .ok_or_else(|| failure("preview Source lost its issued Original"))?;
+        let crate::artifact_inventory::ArtifactPayload::Original(product) = &entry.payload else {
+            return Err(failure("preview Source lacks Original payload"));
+        };
+        let identity = crate::declaration_join::ExactModuleIdentity {
+            unit: unit.clone(),
+            module: module.clone(),
+        };
+        if !graph.get(&identity).is_some_and(|node| {
+            node.interface_sha256 == product.module_interface().interface_sha256()
+        }) || crate::artifact_inventory::ArtifactEntry::canonical_artifact_id(
+            product.module_interface(),
+        ) != *interface
+            || !source_entry_contains(entry, owner, query.ordinal, query.binder)
+        {
+            return Err(failure(
+                "preview Source differs from its original display graph or exact use",
+            ));
+        }
+        let source = self
+            .request_source_support()
+            .ok_or_else(|| failure("preview Source lacks its request owner"))?;
+        row.choose_group(
+            source,
+            crate::artifact_inventory::NativeGroupKey {
+                artifact: entry.descriptor.id,
+                original_ordinal: query.ordinal,
+            },
+            crate::declaration_context::NativeGroupChoiceIdentity::CompilerRole(*interface),
+            owner,
+            operation,
+        )?
+        .map(Some)
+        .ok_or_else(|| failure("preview Source exceeds its issued permission"))
     }
 
     pub(crate) fn continuation_input(

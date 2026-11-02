@@ -219,16 +219,16 @@ impl ActivationPreviewOffer {
     pub(crate) fn seal(
         &self,
         root: &Path,
-        request: &str,
+        request: crate::declaration_context::ExactReceiptAdmission<'_>,
         source: &str,
         target: &Arc<PreparedProgram>,
-    ) -> Result<Arc<ExactCompiledActivationPreview>, CompileError> {
+    ) -> Result<SealedPreviewNativeAuthority, CompileError> {
         self.validate()?;
         let receipt = decode(&read(root.join("activation-preview.cbor"), 4 << 20)?)?;
         let fields = row(&receipt, 7)?;
         if string(&fields[0])? != "TPEXACTACTIVATIONRENDERER1"
             || string(&fields[1])? != "1"
-            || string(&fields[2])? != request
+            || string(&fields[2])? != request.physical_request().request_sha256
             || string(&fields[3])? != hex(&self.specification.original_context_digest)
             || string(&fields[4])? != hash(source.as_bytes())
         {
@@ -267,15 +267,18 @@ impl ActivationPreviewOffer {
         if !sites.is_empty() {
             return Err(failure("pure activation preview emitted suspension sites"));
         }
-        Ok(Arc::new(ExactCompiledActivationPreview {
-            prototype: self.prototype.clone(),
-            specification: self.specification.clone(),
-            target: target.clone(),
-            table: read_table(root, target)?,
-            yield_sites_digest: crate::artifacts::yield_sites_metadata_digest(&sites)?,
-            disposition,
-            display_context: self.display_context.clone(),
-        }))
+        Ok(SealedPreviewNativeAuthority {
+            basis: request.compiler_inputs().shared_compiler_source_support(),
+            preview: Arc::new(ExactCompiledActivationPreview {
+                prototype: self.prototype.clone(),
+                specification: self.specification.clone(),
+                target: target.clone(),
+                table: read_table(root, target)?,
+                yield_sites_digest: crate::artifacts::yield_sites_metadata_digest(&sites)?,
+                disposition,
+                display_context: self.display_context.clone(),
+            }),
+        })
     }
 }
 
@@ -454,3 +457,104 @@ mod tests {
 #[cfg(test)]
 #[path = "activation_preview/native_declaration_input_tests.rs"]
 pub(crate) mod native_declaration_input_tests;
+
+/// Direct private Source uses authorized by one sealed pure preview. Dependencies
+/// retained by each contribution remain custody, not additional executable roots.
+pub(crate) struct PreviewSourceChoices {
+    target: Arc<PreparedProgram>,
+    basis: Arc<crate::artifact_inventory::CompilerSourceSupport>,
+    operation: Arc<tidepool_repr::execution_schema::InventoryOperation>,
+    roots: std::collections::BTreeMap<
+        crate::certified_products::ReceiptImportOwner,
+        crate::declaration_context::ChosenNativeGroupSupport,
+    >,
+}
+
+impl std::fmt::Debug for PreviewSourceChoices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewSourceChoices")
+            .field("direct_uses", &self.roots.len())
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) struct SealedPreviewNativeAuthority {
+    preview: Arc<ExactCompiledActivationPreview>,
+    basis: Arc<crate::artifact_inventory::CompilerSourceSupport>,
+}
+
+impl SealedPreviewNativeAuthority {
+    pub(crate) fn into_preview(self) -> Arc<ExactCompiledActivationPreview> {
+        self.preview
+    }
+
+    pub(crate) fn source_choices(
+        &self,
+        imports: &crate::certified_products::AuthenticatedTargetImports,
+        selection: &crate::certified_products::CertifiedSourceSelection,
+        operation: &Arc<tidepool_repr::execution_schema::InventoryOperation>,
+    ) -> Result<Arc<PreviewSourceChoices>, CompileError> {
+        if !Arc::ptr_eq(&self.preview.target, imports.target()) {
+            return Err(failure("preview native choices belong to another target"));
+        }
+        let basis = selection
+            .request_source_support()
+            .ok_or_else(|| failure("preview native choices lack request support"))?;
+        if !Arc::ptr_eq(basis, &self.basis) {
+            return Err(failure(
+                "preview native choices differ from the sealed request owner",
+            ));
+        }
+        let graph = self
+            .preview
+            .display_context
+            .original_preview_interface_graph()?;
+        let mut roots = std::collections::BTreeMap::new();
+        for reference in imports.owners() {
+            crate::host_work::checkpoint()?;
+            if let Some(chosen) = selection.choose_preview_source(reference, &graph, operation)? {
+                operation
+                    .reserve::<(
+                        crate::certified_products::ReceiptImportOwner,
+                        crate::declaration_context::ChosenNativeGroupSupport,
+                    )>(1)
+                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+                roots.insert(reference.clone(), chosen);
+            }
+        }
+        Ok(Arc::new(PreviewSourceChoices {
+            target: self.preview.target.clone(),
+            basis: basis.clone(),
+            operation: operation.clone(),
+            roots,
+        }))
+    }
+}
+
+impl PreviewSourceChoices {
+    pub(crate) fn require_owner(
+        &self,
+        imports: &crate::certified_products::AuthenticatedTargetImports,
+        selection: &crate::certified_products::CertifiedSourceSelection,
+        operation: &Arc<tidepool_repr::execution_schema::InventoryOperation>,
+    ) -> Result<(), CompileError> {
+        if !Arc::ptr_eq(&self.target, imports.target())
+            || !Arc::ptr_eq(&self.operation, operation)
+            || !selection
+                .request_source_support()
+                .is_some_and(|basis| Arc::ptr_eq(basis, &self.basis))
+        {
+            return Err(failure(
+                "preview native choices belong to another target or input operation",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get(
+        &self,
+        reference: &crate::certified_products::ReceiptImportOwner,
+    ) -> Option<&crate::declaration_context::ChosenNativeGroupSupport> {
+        self.roots.get(reference)
+    }
+}

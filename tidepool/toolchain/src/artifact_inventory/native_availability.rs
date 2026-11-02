@@ -131,6 +131,7 @@ pub(super) fn select_target_group(
     physical: &ArtifactView,
     selection: &crate::certified_products::CertifiedSourceSelection,
     reference: &crate::certified_products::ReceiptImportOwner,
+    preview_choice: Option<&crate::declaration_context::ChosenNativeGroupSupport>,
     operation: &tidepool_repr::execution_schema::InventoryOperation,
     incoming: &mut BTreeMap<ArtifactId, Arc<ArtifactEntry>>,
 ) -> Result<TargetGroupSelection, CompileError> {
@@ -181,20 +182,37 @@ pub(super) fn select_target_group(
                             },
                         ));
                     }
-                    let binding = verified_root_choice(selection, key, product.owner(), &entry)?;
-                    let support = selection
-                        .native_group_support(key, product.owner(), binding)
-                        .ok_or_else(|| {
-                            failure("target input group lost its chosen contribution")
-                        })?;
-                    let CertifiedNativeGroupSupport::Issued(offer) = support else {
-                        return Err(failure("target input group lacks issued availability"));
-                    };
-                    (
-                        binding,
-                        offer.clone(),
-                        RetainedTargetOrigin::HistoricalInput,
-                    )
+                    if let Some(chosen) = preview_choice {
+                        let binding = chosen.binding();
+                        if binding.binding.artifact() != key.artifact
+                            || binding.original_ordinal != key.original_ordinal
+                        {
+                            return Err(failure(
+                                "preview native choice differs from its actual Source use",
+                            ));
+                        }
+                        (
+                            binding,
+                            chosen.contribution().offer().clone(),
+                            RetainedTargetOrigin::HistoricalInput,
+                        )
+                    } else {
+                        let binding =
+                            verified_root_choice(selection, key, product.owner(), &entry)?;
+                        let support = selection
+                            .native_group_support(key, product.owner(), binding)
+                            .ok_or_else(|| {
+                                failure("target input group lost its chosen contribution")
+                            })?;
+                        let CertifiedNativeGroupSupport::Issued(offer) = support else {
+                            return Err(failure("target input group lacks issued availability"));
+                        };
+                        (
+                            binding,
+                            offer.clone(),
+                            RetainedTargetOrigin::HistoricalInput,
+                        )
+                    }
                 }
             }
         }
