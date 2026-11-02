@@ -88,23 +88,23 @@ fn restore_recorded_rows(
         crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
     let (_scratch, inventory) = acquire_recovery_inventory(context);
     let mut snapshot = context.snapshot();
-    crate::exact_context::edit_snapshot_native_maps(&mut snapshot, |maps| {
-        maps.roles = rows.iter().cloned().collect()
-    });
+    let raw_rows = rows.iter().cloned().collect();
     let selection = context.artifact_view().capture_graph_selection();
     let artifacts = inventory
-        .authenticate_recorded_graph_selection(&selection, snapshot.recorded_rows())?
+        .authenticate_recorded_graph_selection(&selection, &raw_rows)?
         .recover_snapshot_scope_custody(snapshot.selection())?;
-    // Authenticate raw decoded transport before the writer can normalize maps.
+    // Authenticate decoded transport before maintaining facts can reuse a
+    // semantically equal prior row and discard its noncanonical raw graph.
     drop(
         crate::artifact_inventory::CompilerSourceSupport::authenticate_recorded_rows(
             artifacts,
-            snapshot.recorded_rows(),
+            &raw_rows,
             snapshot.offers(),
             snapshot.native_availability(),
             &mut offer_validation,
         )?,
     );
+    crate::exact_context::edit_snapshot_native_maps(&mut snapshot, |maps| maps.roles = raw_rows);
     use fvm_ipld_blockstore::Blockstore;
     let store = fvm_ipld_blockstore::MemoryBlockstore::default();
     let mut writer = crate::exact_context::Materializer::new(&store);
