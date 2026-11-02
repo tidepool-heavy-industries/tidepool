@@ -17,33 +17,41 @@ fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
-fn issued_run(workspace: &Workspace, session: &str) -> Option<String> {
-    fs::read_to_string(
-        workspace
-            .path
-            .join(".exomonad/sessions")
-            .join(session)
-            .join("run-id"),
-    )
-    .ok()
-    .map(|run| run.trim().to_owned())
-    .filter(|run| !run.is_empty())
+fn issued_run(workspace: &Workspace, session: &str) -> Result<Option<String>, String> {
+    let path = workspace
+        .path
+        .join(".exomonad/sessions")
+        .join(session)
+        .join("run-id");
+    match fs::read_to_string(&path) {
+        Ok(run) if !run.trim().is_empty() => Ok(Some(run.trim().to_owned())),
+        Ok(_) => Err(format!(
+            "issued run coordinate is empty: {}",
+            path.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("issued run coordinate {}: {error}", path.display())),
+    }
 }
 
-fn root_terminal(workspace: &Workspace, session: &str) -> Option<Value> {
-    let run = issued_run(workspace, session)?;
+fn root_terminal(workspace: &Workspace, session: &str) -> Result<Option<Value>, String> {
+    let Some(run) = issued_run(workspace, session)? else {
+        return Ok(None);
+    };
     let status = read_json(
         &workspace
             .state
             .join("tidepool/exomonad/runs")
             .join(run)
             .join("status.json"),
-    )
-    .ok()?;
-    if status["version"] != 5 || status["root"]["terminal"].is_null() {
-        return None;
+    )?;
+    if status["version"] != 5 {
+        return Err(format!(
+            "unsupported public status version: {}",
+            status["version"]
+        ));
     }
-    Some(status["root"].clone())
+    Ok((!status["root"]["terminal"].is_null()).then(|| status["root"].clone()))
 }
 
 fn retain(workspace: &Workspace, path: &Path, name: &str) {
@@ -69,7 +77,7 @@ pub async fn missing_module() {
     tokio::pin!(init);
     let observation = async {
         loop {
-            if let Some(root) = root_terminal(&workspace, &session) {
+            if let Ok(Some(root)) = root_terminal(&workspace, &session) {
                 return (root, Instant::now());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -85,12 +93,14 @@ pub async fn missing_module() {
     let finished_at = Instant::now();
     // Init may settle between polling ticks. The retained status remains the
     // authoritative root observation; only a live sample supplies latency.
+    let retained_root = root_terminal(&workspace, &session);
     let root = observed
         .as_ref()
         .map(|(root, _)| root.clone())
-        .or_else(|| root_terminal(&workspace, &session));
+        .or_else(|| retained_root.as_ref().ok().and_then(Clone::clone));
     let report = read_json(&start_report);
-    let run = issued_run(&workspace, &session);
+    let run_observation = issued_run(&workspace, &session);
+    let run = run_observation.as_ref().ok().and_then(Clone::clone);
     let valid_report = report.as_ref().ok().filter(|report| {
         report["schema"] == 1
             && report["kind"] == "exomonad-lifecycle"
@@ -100,15 +110,9 @@ pub async fn missing_module() {
         .filter(|report| report["result"]["outcome"] == "failed")
         .and_then(|report| report.pointer("/result/cleanup/outcome"))
         .and_then(Value::as_str);
-    // A terminated or unexpectedly started root owned more than a compiler.
-    // Before host admission, the narrower cleanup outcomes are authoritative.
-    let root_owned = root.is_some()
-        || valid_report.is_some_and(|report| {
-            report["result"]["primary"]["kind"] == "startup_root_terminated"
-                || report["result"]["outcome"] == "succeeded"
-        });
-    let confirmed = cleanup == Some("succeeded")
-        || (!root_owned && matches!(cleanup, Some("compiler_retired" | "not_requested")));
+    // Only this outcome confirms the whole run. A missing root observation
+    // does not prove that a different failure happened before host admission.
+    let confirmed = cleanup == Some("succeeded");
     let fallback_path = workspace.root.join("fallback-stopped.json");
     let fallback = if !confirmed {
         if let Some(run) = &run {
@@ -129,6 +133,9 @@ pub async fn missing_module() {
         "init_elapsed_ms":finished_at.duration_since(started_at).as_millis(),
         "root_observed_while_init_running":observed.is_some(),
         "root":root,
+        "issued_run_read_error":run_observation.as_ref().err(),
+        "root_status_read_error":retained_root.as_ref().err(),
+        "diagnostic_present":root.as_ref().map(|root|!root["terminal"]["diagnostic"].is_null()),
         "terminal_settlement_ms":observed.as_ref().map(|(_,at)|finished_at.duration_since(*at).as_millis()),
         "init_exit_code":init.status.code(),
     })).unwrap()).unwrap();
