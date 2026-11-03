@@ -109,7 +109,7 @@ fn ordered_custody_a_b_a_preserves_last_physical_issuer_and_releases_losers() {
         .unwrap()
         .finish()
         .unwrap();
-    assert!(actual.namespace().is_empty());
+    assert!(actual.selection_snapshot().namespace.is_empty());
     assert!(actual.selected_native_groups().is_empty());
     let mut observed = false;
     let result = actual.retain_materialization(metadata, |owners| {
