@@ -8472,8 +8472,17 @@ impl RetainedArtifactMaterialization {
         metadata: &crate::artifact_inventory::RetainedArtifactMetadata,
         selected_bindings: &BTreeSet<crate::artifact_inventory::NativeGroupBinding>,
     ) -> Result<Vec<Arc<Self>>, CompileError> {
-        let mut selected =
-            Self::select_custody_facts(owners, &metadata.artifacts, selected_bindings)?;
+        Self::select_custody_inputs_for_artifacts(owners, &metadata.artifacts, selected_bindings)
+    }
+
+    /// The receiving owner supplies exact authorized payloads and selected
+    /// groups. Physical projection does not need derived catalog metadata.
+    pub(crate) fn select_custody_inputs_for_artifacts(
+        owners: &[Arc<Self>],
+        artifacts: &impl crate::artifact_inventory::ArtifactEntryMap<ArtifactId>,
+        selected_bindings: &BTreeSet<crate::artifact_inventory::NativeGroupBinding>,
+    ) -> Result<Vec<Arc<Self>>, CompileError> {
+        let mut selected = Self::select_custody_facts(owners, artifacts, selected_bindings)?;
         // Slots name selected facts only for this operation. They are neither
         // durable identities nor a registry of physical issuances.
         let mut next = 0;

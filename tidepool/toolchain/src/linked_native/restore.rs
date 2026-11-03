@@ -299,7 +299,9 @@ pub(crate) fn restore_acquired_native_closures(
         }
         let closure = AcquiredNativeClosure::from_occurrences(
             nodes,
-            artifacts.inventory().empty_view(),
+            crate::artifact_inventory::OrderedCustodyAssembly::begin(
+                &artifacts.inventory().empty_view(),
+            )?,
             &operation,
         )?;
         if closure.identity() != &identity || closure.recorded_facts().as_ref() != facts.as_ref() {

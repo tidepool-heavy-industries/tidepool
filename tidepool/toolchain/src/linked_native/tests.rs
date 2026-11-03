@@ -70,7 +70,10 @@ pub(crate) fn assert_actual_target_authentication(
         .collect::<Vec<_>>();
     let reissued = AcquiredNativeClosure::from_occurrences(
         nodes.clone(),
-        actual.artifacts().inventory().empty_view(),
+        crate::artifact_inventory::OrderedCustodyAssembly::begin(
+            &actual.artifacts().inventory().empty_view(),
+        )
+        .unwrap(),
         &operation,
     )
     .expect("actual acquired rows pass the same live/restore gate");

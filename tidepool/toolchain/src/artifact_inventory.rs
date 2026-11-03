@@ -17,6 +17,8 @@ mod package_occurrence_linkage_tests;
 mod properties;
 
 mod compiler_projection;
+mod ordered_custody;
+pub(crate) use ordered_custody::OrderedCustodyAssembly;
 mod native_occurrence_conflict;
 mod ownership_observation;
 #[cfg(test)]
@@ -10027,7 +10029,7 @@ impl ArtifactView {
         let mut namespace = BTreeMap::new();
         for role in projection.roles() {
             for id in std::iter::once(role.interface()).chain(role.original()) {
-                let binding = if other.namespace().contains_key(&id) {
+                let binding = if other.contains_namespace_artifact(id) {
                     other.resolve_binding(id, other_nodes)?
                 } else {
                     self.resolve_binding(id, self_nodes)?
@@ -10040,40 +10042,7 @@ impl ArtifactView {
     }
 
     pub(crate) fn retain_custody(&self, other: &Self) -> Result<Self, CompileError> {
-        self.validate_issued_merge(other)?;
-        let namespace = self.namespace();
-        let roots = self.roots().iter().copied().collect::<BTreeSet<_>>();
-        let issuing_payloads = self.merge_payload_custody(other, &namespace)?;
-        // Preserve explicit custody even when it overlaps selected roots. Only
-        // incoming execution roots need conversion to custody in this receiver.
-        let custody = self
-            .custody_roots()
-            .iter()
-            .chain(other.custody_roots())
-            .copied()
-            .chain(
-                other
-                    .roots()
-                    .iter()
-                    .copied()
-                    .filter(|node| !roots.contains(node)),
-            )
-            .collect::<BTreeSet<_>>();
-        let mut retained = self.retain_merged_selection(
-            other,
-            &namespace,
-            roots.into_iter().collect(),
-            custody.into_iter().collect(),
-            issuing_payloads,
-        )?;
-        if retained.has_retained_nodes() {
-            let mut materializations = Vec::new();
-            let mut visited = BTreeSet::new();
-            self.collect_materializations(&mut materializations, &mut visited)?;
-            other.collect_materializations(&mut materializations, &mut visited)?;
-            retained.attach_projected_materializations(&materializations)?;
-        }
-        Ok(retained)
+        OrderedCustodyAssembly::begin(self)?.push(other)?.finish()
     }
 
     /// Advance a World item with the prior target's exact selected edges and

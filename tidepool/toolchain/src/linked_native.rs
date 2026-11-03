@@ -408,7 +408,7 @@ pub struct AcquiredNativeClosure {
 impl AcquiredNativeClosure {
     pub(crate) fn from_occurrences(
         occurrences: Vec<NativeAcquiredOccurrence>,
-        mut artifacts: ArtifactView,
+        mut artifacts: crate::artifact_inventory::OrderedCustodyAssembly,
         operation: &InventoryOperation,
     ) -> Result<Arc<Self>, CompileError> {
         use crate::host_work::{HostWorkBatch, HostWorkCounter::*};
@@ -425,7 +425,7 @@ impl AcquiredNativeClosure {
             work.add(NativeClosureConstructionNodeVisit, 1);
             crate::host_work::checkpoint()?;
             if let Some(grant) = node.home_grant() {
-                artifacts = artifacts.retain_custody(grant.artifacts())?;
+                artifacts = artifacts.push(grant.artifacts())?;
             }
             if let Some(grant) = node.package_grant() {
                 let row = grant.row();
@@ -443,6 +443,7 @@ impl AcquiredNativeClosure {
                 return Err(refusal("duplicate exact acquired occurrence"));
             }
         }
+        let artifacts = artifacts.finish()?;
         // Local occurrence constructors close their grant/body/slot correlation.
         // Joining intact occurrences still checks that every exact selected
         // child is present with the same immutable linked code.

@@ -1289,7 +1289,9 @@ pub(crate) fn link_native_target(
     let mut prior_owners = Vec::new();
     let mut held_nodes = BTreeMap::<NativeOccurrenceId, ObservedNativeOccurrence>::new();
     let mut inherited_occurrences = crate::linked_native::AcquiredOccurrenceTraversal::default();
-    let mut artifacts = sources.acquired_artifacts().inventory().empty_view();
+    let mut artifacts = super::OrderedCustodyAssembly::begin(
+        &sources.acquired_artifacts().inventory().empty_view(),
+    )?;
     for row in &home_rows {
         crate::host_work::checkpoint()?;
         let prior = inherited.group_owner(row.binding(), operation)?;
@@ -1400,7 +1402,7 @@ pub(crate) fn link_native_target(
                             crate::host_work::HostWorkCounter::NativeInheritedPackageContribution,
                             1,
                         );
-                        artifacts = artifacts.retain_custody(acquired.closure().artifacts())?;
+                        artifacts = artifacts.push(acquired.closure().artifacts())?;
                         operation
                             .reserve::<NativeOccurrenceOrigin>(1)
                             .map_err(|error| {
@@ -1575,7 +1577,7 @@ pub(crate) fn link_native_target(
                 crate::host_work::HostWorkCounter::NativeInheritedHomeContribution,
                 1,
             );
-            artifacts = artifacts.retain_custody(prior.closure().artifacts())?;
+            artifacts = artifacts.push(prior.closure().artifacts())?;
             operation
                 .reserve::<NativeOccurrenceOrigin>(1)
                 .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
@@ -1967,6 +1969,7 @@ impl SupportDraft {
         incoming: &AcquiredNativeClosures,
     ) -> Result<(), CompileError> {
         let completions = self.native_closures.append(incoming)?;
+        let mut artifacts = super::OrderedCustodyAssembly::begin(&self.artifacts)?;
         for completion in incoming.iter() {
             if self.native_closures.contains_owner(completion) {
                 continue;
@@ -1975,8 +1978,9 @@ impl SupportDraft {
                 crate::host_work::HostWorkCounter::CompletionCustodyFold,
                 1,
             );
-            self.artifacts = self.artifacts.retain_custody(completion.artifacts())?;
+            artifacts = artifacts.push(completion.artifacts())?;
         }
+        self.artifacts = artifacts.finish()?;
         self.native_closures = completions;
         Ok(())
     }
@@ -2048,14 +2052,16 @@ impl SupportDraft {
     /// keeps unconsumed availability in its opaque offers instead of expanding
     /// that permission into the receiving graph.
     fn retain_completion_custody(mut self) -> Result<Self, CompileError> {
+        let mut artifacts = super::OrderedCustodyAssembly::begin(&self.artifacts)?;
         for completion in self.native_closures.iter() {
             crate::host_work::checkpoint()?;
             crate::host_work::record_host_work(
                 crate::host_work::HostWorkCounter::CompletionCustodyFold,
                 1,
             );
-            self.artifacts = self.artifacts.retain_custody(completion.artifacts())?;
+            artifacts = artifacts.push(completion.artifacts())?;
         }
+        self.artifacts = artifacts.finish()?;
         Ok(self)
     }
 }
@@ -4694,15 +4700,15 @@ impl CompilerSourceSupport {
             .inventory()
             .observe_ownership_phase("compiler_support.complete_resolved");
         timing.advance("retain_completion_custody");
-        let artifacts = native_closures
-            .iter()
-            .try_fold(artifacts, |view, completion| {
+        let artifacts = super::OrderedCustodyAssembly::begin(&artifacts)
+            .and_then(|assembly| native_closures.iter().try_fold(assembly, |assembly, completion| {
                 crate::host_work::record_host_work(
                     crate::host_work::HostWorkCounter::CompletionCustodyFold,
                     1,
                 );
-                view.retain_custody(completion.artifacts())
-            })
+                assembly.push(completion.artifacts())
+            }))
+            .and_then(super::OrderedCustodyAssembly::finish)
             .map_err(|error| {
                 ownership.finish(false);
                 error
