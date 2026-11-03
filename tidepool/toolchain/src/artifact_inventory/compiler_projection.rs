@@ -2118,13 +2118,17 @@ impl CheckedProgramExtension<'_> {
             .native_closures
             .iter()
             .filter(|completion| !receiving.native_closures.contains_owner(completion))
-            .try_fold(artifacts, |view, completion| {
-                crate::host_work::record_host_work(
-                    crate::host_work::HostWorkCounter::CompletionCustodyFold,
-                    1,
-                );
-                view.retain_custody(completion.artifacts())
-            })?;
+            .try_fold(
+                super::OrderedCustodyAssembly::begin(&artifacts)?,
+                |assembly, completion| {
+                    crate::host_work::record_host_work(
+                        crate::host_work::HostWorkCounter::CompletionCustodyFold,
+                        1,
+                    );
+                    assembly.push(completion.artifacts())
+                },
+            )?
+            .finish()?;
         if promotion {
             native_availability =
                 native_availability.for_compiler_roles(selected.admitted_roles(), &artifacts)?;
