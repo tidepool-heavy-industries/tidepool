@@ -118,6 +118,33 @@ parents. Retain the enclosing invocation/cell spans when grouping them. A phase
 boundary does not itself identify the work count: use the owning operation's
 counters, not graph traversals added just to measure graph size.
 
+Host topology counters record the actual exact-selection and scope-ancestry
+walks, including duplicate pending entries. Closure-construction node and slot
+counts sum its separate construction, validation and fact-recording passes.
+Operation-local batches publish partial counts on refusal, cancellation and
+unwinding; a count does not establish completion.
+
+For a bounded ownership sample around compiler-support completion, set
+`TIDEPOOL_OWNERSHIP_CENSUS_ROWS` to a positive row budget before starting the
+host, and enable `exomonad_harness::timing=debug`. The budget is read once per
+process; absent, invalid or zero disables the census. The
+`compiler_ownership_census` records distinguish before/after and complete,
+error, early exit or panic. `census_json` contains fixed primitive counts,
+sampling wall time, rows examined and explicit budget/lock coverage. A complete
+registry pass can still have unavailable materialization-cache counts, reported
+as busy or poisoned caches. Run an observer-off control to assess total overhead.
+
+This census covers the existing inventory's weak view registry and retained
+proof table. It reads only initialized caches and never derives a closure,
+initializes a scope encoding or calls inventory `metrics()`. Logical reference
+sums and allocation-unique counts are separate. Byte counts cover only existing
+encoded scope leaves; they are not allocator capacity or process RSS. Detached
+metadata, installed targets, acquired closure record bytes and materialization
+files are outside this sample. A row-budget result is a lower bound, and
+concurrent drops make these observations non-atomic. Lifecycle tests can call
+the same inventory census explicitly after dropping or retiring their owners;
+support-completion records alone do not prove their release.
+
 `recovery.store` separates synchronous `ensure_ready` and `get_block` calls.
 Each interval includes request submission, owner queueing, storage work and the
 reply wait; it is not an exclusive SQLite or filesystem timer. The phase count

@@ -1205,6 +1205,10 @@ impl ImmutableScopeProofRef {
     pub(crate) fn direct_ancestors(&self) -> &std::collections::BTreeSet<ArtifactSelectionId> {
         &self.0.direct_ancestors
     }
+    /// Existing immutable encoding only; observation never initializes a leaf.
+    pub(crate) fn observed_encoded_bytes(&self) -> Option<&Arc<[u8]>> {
+        self.0.encoded.get().map(|encoded| encoded.parts().1)
+    }
     fn encoded(&self) -> Result<(&Cid, &Arc<[u8]>), SnapshotError> {
         if let Some(encoded) = self.0.encoded.get() {
             return Ok(encoded.parts());
@@ -1284,10 +1288,22 @@ impl ExactSelectionSnapshot {
         &self,
         seeds: impl IntoIterator<Item = ArtifactBindingNode>,
     ) -> Result<std::collections::BTreeSet<ArtifactBindingNode>, SnapshotError> {
+        use crate::host_work::{HostWorkBatch, HostWorkCounter::*};
+        let mut work = HostWorkBatch::new([
+            ExactSelectionWalkVisit,
+            ExactSelectionSeedVisit,
+            ExactSelectionNodeVisit,
+            ExactSelectionEdgeVisit,
+            ExactSelectionDuplicateVisit,
+        ]);
+        work.add(ExactSelectionWalkVisit, 1);
         let mut selected = std::collections::BTreeSet::new();
         let mut pending: Vec<_> = seeds.into_iter().collect();
+        work.add(ExactSelectionSeedVisit, pending.len() as u64);
         while let Some(node) = pending.pop() {
+            work.add(ExactSelectionNodeVisit, 1);
             if !selected.insert(node) {
+                work.add(ExactSelectionDuplicateVisit, 1);
                 continue;
             }
             let proof = self
@@ -1305,7 +1321,10 @@ impl ExactSelectionSnapshot {
                 proof.dependencies[start..]
                     .iter()
                     .take_while(|(source, _, _)| *source == node)
-                    .map(|(_, target, _)| *target),
+                    .map(|(_, target, _)| {
+                        work.add(ExactSelectionEdgeVisit, 1);
+                        *target
+                    }),
             );
         }
         Ok(selected)
@@ -1358,21 +1377,33 @@ impl ExactSelectionSnapshot {
         &self,
         nodes: impl IntoIterator<Item = ArtifactBindingNode>,
     ) -> Result<Vec<Arc<ScopeProofV3>>, SnapshotError> {
+        use crate::host_work::{HostWorkBatch, HostWorkCounter::*};
+        let mut work = HostWorkBatch::new([
+            ScopeProofWalkVisit,
+            ScopeProofRootVisit,
+            ScopeProofVisit,
+            ScopeProofDuplicateVisit,
+            ScopeProofCachedAncestorVisit,
+        ]);
+        work.add(ScopeProofWalkVisit, 1);
         let mut required = std::collections::BTreeMap::new();
         let mut pending = nodes
             .into_iter()
             .map(|node| node.selection())
             .collect::<Vec<_>>();
+        work.add(ScopeProofRootVisit, pending.len() as u64);
         while let Some(scope) = pending.pop() {
+            work.add(ScopeProofVisit, 1);
             if required.contains_key(&scope) {
+                work.add(ScopeProofDuplicateVisit, 1);
                 continue;
             }
             let proof = self
                 .scopes
                 .get(&scope)
                 .ok_or_else(|| malformed("selected binding scope proof missing"))?;
-            crate::host_work::record_host_work(
-                crate::host_work::HostWorkCounter::ScopeProofCachedAncestorVisit,
+            work.add(
+                ScopeProofCachedAncestorVisit,
                 proof.direct_ancestors().len() as u64,
             );
             pending.extend(proof.direct_ancestors().iter().copied());
@@ -3397,6 +3428,24 @@ mod projection_tests {
     use super::*;
     use std::collections::BTreeMap;
     use tidepool_repr::execution_schema::{InventoryDecodeLimits, InventoryOperation};
+
+    #[test]
+    fn scope_encoding_observation_never_initializes_and_preserves_shared_bytes() {
+        // Representation facts only, with no inventory/admission authority.
+        let proof = ImmutableScopeProofRef::from_issued(Arc::new(ScopeProofV3 {
+            selection: ArtifactSelectionId([0; 32]),
+            nodes: vec![],
+            dependencies: vec![],
+        }));
+        assert!(proof.observed_encoded_bytes().is_none());
+        let (_, issued) = proof.encoded().unwrap();
+        let shared = proof.clone();
+        assert!(Arc::ptr_eq(
+            issued,
+            shared.observed_encoded_bytes().unwrap()
+        ));
+        assert!(Arc::ptr_eq(issued, proof.observed_encoded_bytes().unwrap()));
+    }
 
     thread_local! { static CODEC_WORK: Cell<(u64,u64)> = const { Cell::new((0,0)) }; }
     struct ObservedScopeCodec;

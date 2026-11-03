@@ -411,12 +411,18 @@ impl AcquiredNativeClosure {
         mut artifacts: ArtifactView,
         operation: &InventoryOperation,
     ) -> Result<Arc<Self>, CompileError> {
+        use crate::host_work::{HostWorkBatch, HostWorkCounter::*};
+        let mut work = HostWorkBatch::new([
+            NativeClosureConstructionNodeVisit,
+            NativeClosureConstructionEdgeVisit,
+        ]);
         operation
             .reserve::<NativeAcquiredOccurrence>(occurrences.len())
             .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
         let mut nodes = BTreeMap::new();
         let mut receipts = BTreeMap::<[u8; 32], BTreeMap<u32, NativePackageOccurrenceFacts>>::new();
         for node in occurrences {
+            work.add(NativeClosureConstructionNodeVisit, 1);
             crate::host_work::checkpoint()?;
             if let Some(grant) = node.home_grant() {
                 artifacts = artifacts.retain_custody(grant.artifacts())?;
@@ -441,7 +447,9 @@ impl AcquiredNativeClosure {
         // Joining intact occurrences still checks that every exact selected
         // child is present with the same immutable linked code.
         for node in nodes.values() {
+            work.add(NativeClosureConstructionNodeVisit, 1);
             for (edge, slot) in node.code().imports().zip(node.slots()) {
+                work.add(NativeClosureConstructionEdgeVisit, 1);
                 crate::host_work::checkpoint()?;
                 operation
                     .charge(1)
@@ -465,9 +473,14 @@ impl AcquiredNativeClosure {
             .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
         let mut occurrence_facts = Vec::new();
         for node in nodes.values() {
+            work.add(NativeClosureConstructionNodeVisit, 1);
             operation
                 .reserve::<NativeGrantSelector>(node.slots().len())
                 .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            work.add(
+                NativeClosureConstructionEdgeVisit,
+                node.slots().len() as u64,
+            );
             occurrence_facts.push(NativeOccurrenceFacts {
                 occurrence: node.occurrence(),
                 code: node.code().location(),

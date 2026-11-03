@@ -84,6 +84,31 @@ pub enum HostWorkCounter {
     NativeCandidateIndexConstruction,
     DeclarationContextFinish,
     CompletionCustodyFold,
+    /// Actual exact-snapshot closure walks, including unsuccessful walks.
+    ExactSelectionWalkVisit,
+    ExactSelectionSeedVisit,
+    ExactSelectionNodeVisit,
+    ExactSelectionEdgeVisit,
+    ExactSelectionDuplicateVisit,
+    ScopeProofWalkVisit,
+    ScopeProofRootVisit,
+    ScopeProofVisit,
+    ScopeProofDuplicateVisit,
+    SnapshotParentScopeRowVisit,
+    SnapshotParentRootRowVisit,
+    SnapshotParentCustodyRowVisit,
+    ArtifactViewConstruction,
+    /// Registry slots examined by the existing new-view pruning pass.
+    ArtifactViewRegistryVisit,
+    OrderedCustodyPush,
+    OrderedCustodyTopologyVisit,
+    OrderedCustodyTopologyReuse,
+    OrderedCustodyFinish,
+    /// Node/slot visits summed across closure construction passes.
+    NativeClosureConstructionNodeVisit,
+    NativeClosureConstructionEdgeVisit,
+    NativeInheritedHomeContribution,
+    NativeInheritedPackageContribution,
     /// Operation-local acquired occurrence traversal, separate from custody merging.
     NativeOccurrenceRootVisit,
     NativeOccurrenceOwnerVisit,
@@ -199,6 +224,28 @@ impl HostWorkCounter {
         Self::NativeCandidateIndexConstruction,
         Self::DeclarationContextFinish,
         Self::CompletionCustodyFold,
+        Self::ExactSelectionWalkVisit,
+        Self::ExactSelectionSeedVisit,
+        Self::ExactSelectionNodeVisit,
+        Self::ExactSelectionEdgeVisit,
+        Self::ExactSelectionDuplicateVisit,
+        Self::ScopeProofWalkVisit,
+        Self::ScopeProofRootVisit,
+        Self::ScopeProofVisit,
+        Self::ScopeProofDuplicateVisit,
+        Self::SnapshotParentScopeRowVisit,
+        Self::SnapshotParentRootRowVisit,
+        Self::SnapshotParentCustodyRowVisit,
+        Self::ArtifactViewConstruction,
+        Self::ArtifactViewRegistryVisit,
+        Self::OrderedCustodyPush,
+        Self::OrderedCustodyTopologyVisit,
+        Self::OrderedCustodyTopologyReuse,
+        Self::OrderedCustodyFinish,
+        Self::NativeClosureConstructionNodeVisit,
+        Self::NativeClosureConstructionEdgeVisit,
+        Self::NativeInheritedHomeContribution,
+        Self::NativeInheritedPackageContribution,
         Self::NativeOccurrenceRootVisit,
         Self::NativeOccurrenceOwnerVisit,
         Self::NativeOccurrenceNodeVisit,
@@ -428,6 +475,64 @@ pub fn record_host_work(counter: HostWorkCounter, amount: u64) {
     });
 }
 
+/// Operation-local producer counts. Observer lookup and atomic updates happen
+/// once per batch rather than once per visited row. Drop preserves partial work
+/// on errors, cancellation and unwinding; completion is reported by the owning
+/// phase, not inferred from these totals. No observer means no allocation.
+pub struct HostWorkBatch<const N: usize> {
+    observers: Vec<Arc<HostWorkObservation>>,
+    counters: [HostWorkCounter; N],
+    counts: [u64; N],
+}
+
+impl<const N: usize> HostWorkBatch<N> {
+    pub fn new(counters: [HostWorkCounter; N]) -> Self {
+        let observers = HOST_WORK.with(|active| {
+            let active = active.borrow();
+            let mut observers = Vec::new();
+            for observer in active.iter() {
+                if !observers.iter().any(|prior| Arc::ptr_eq(prior, observer)) {
+                    observers.push(Arc::clone(observer));
+                }
+            }
+            observers
+        });
+        Self {
+            observers,
+            counters,
+            counts: [0; N],
+        }
+    }
+
+    #[inline]
+    pub fn add(&mut self, counter: HostWorkCounter, amount: u64) {
+        if self.observers.is_empty() {
+            return;
+        }
+        if let Some(index) = self.counters.iter().position(|known| *known == counter) {
+            self.counts[index] = self.counts[index].saturating_add(amount);
+        } else {
+            debug_assert!(false, "counter must belong to its observation batch");
+        }
+    }
+}
+
+impl<const N: usize> Drop for HostWorkBatch<N> {
+    fn drop(&mut self) {
+        for observer in &self.observers {
+            for (counter, amount) in self.counters.iter().zip(self.counts) {
+                if amount != 0 {
+                    let _ = observer.counts[*counter as usize].fetch_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |previous| Some(previous.saturating_add(amount)),
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn checkpoint() -> io::Result<()> {
     tidepool_extract_cmd::compiler_host_checkpoint()
 }
@@ -486,6 +591,36 @@ mod tests {
         with_compiler_transaction_cancellable, CompilerTransactionCancellation,
         CompilerTransactionClose,
     };
+
+    #[test]
+    fn batches_keep_partial_counts_and_construction_scope_without_double_counting() {
+        use HostWorkCounter::ExactSelectionNodeVisit;
+        let outer = HostWorkObservation::new();
+        let later = HostWorkObservation::new();
+        let mut inactive = HostWorkBatch::new([ExactSelectionNodeVisit]);
+        assert!(inactive.observers.is_empty());
+        inactive.add(ExactSelectionNodeVisit, 100);
+        outer.scope(|| {
+            let refused: io::Result<()> = outer.scope(|| {
+                let mut work = HostWorkBatch::new([ExactSelectionNodeVisit]);
+                work.add(ExactSelectionNodeVisit, 2);
+                later.scope(|| {
+                    work.add(ExactSelectionNodeVisit, 3);
+                    drop(work);
+                });
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            });
+            assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert!(std::panic::catch_unwind(|| {
+                let mut work = HostWorkBatch::new([ExactSelectionNodeVisit]);
+                work.add(ExactSelectionNodeVisit, 7);
+                panic!("partial observed work");
+            })
+            .is_err());
+        });
+        assert_eq!(outer.snapshot().get(ExactSelectionNodeVisit), 12);
+        assert_eq!(later.snapshot().get(ExactSelectionNodeVisit), 0);
+    }
 
     #[test]
     fn input_work_observation_follows_explicit_thread_scopes_and_unwind() {

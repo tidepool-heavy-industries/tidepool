@@ -1396,6 +1396,10 @@ pub(crate) fn link_native_target(
                             ));
                         };
                         check_product(product)?;
+                        crate::host_work::record_host_work(
+                            crate::host_work::HostWorkCounter::NativeInheritedPackageContribution,
+                            1,
+                        );
                         artifacts = artifacts.retain_custody(acquired.closure().artifacts())?;
                         operation
                             .reserve::<NativeOccurrenceOrigin>(1)
@@ -1567,6 +1571,10 @@ pub(crate) fn link_native_target(
             }
             // Equal code does not reissue its authorizing child occurrences.
             // Current source correlation is borrowed separately by this target.
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::NativeInheritedHomeContribution,
+                1,
+            );
             artifacts = artifacts.retain_custody(prior.closure().artifacts())?;
             operation
                 .reserve::<NativeOccurrenceOrigin>(1)
@@ -4682,6 +4690,9 @@ impl CompilerSourceSupport {
             selected,
             input_decisions,
         } = inputs;
+        let mut ownership = artifacts
+            .inventory()
+            .observe_ownership_phase("compiler_support.complete_resolved");
         timing.advance("retain_completion_custody");
         let artifacts = native_closures
             .iter()
@@ -4691,8 +4702,12 @@ impl CompilerSourceSupport {
                     1,
                 );
                 view.retain_custody(completion.artifacts())
+            })
+            .map_err(|error| {
+                ownership.finish(false);
+                error
             })?;
-        Self::complete_retained(
+        let result = Self::complete_retained(
             ResolvedCompilerInputs {
                 artifacts,
                 projection,
@@ -4704,7 +4719,9 @@ impl CompilerSourceSupport {
             prior,
             native_closures,
             timing,
-        )
+        );
+        ownership.finish(result.is_ok());
+        result
     }
 
     /// Both operands' exact roots and custody have already entered this view.

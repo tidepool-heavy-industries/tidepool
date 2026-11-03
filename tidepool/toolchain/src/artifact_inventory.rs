@@ -18,6 +18,7 @@ mod properties;
 
 mod compiler_projection;
 mod native_occurrence_conflict;
+mod ownership_observation;
 #[cfg(test)]
 pub(crate) use compiler_projection::assert_occurrence_merge_diagnostics;
 pub(crate) use compiler_projection::ExpectedCheckedValueClosure;
@@ -27,6 +28,7 @@ pub use native_occurrence_conflict::{
     NativeOccurrenceConflictEvidence, NativeOccurrenceConflictSite, NativeOccurrenceOrigin,
     NativeOccurrenceWitness, NativeSlotDifference, NativeSlotEvidence,
 };
+pub use ownership_observation::{ArtifactOwnershipCensus, OwnershipCensusStatus};
 mod native_availability;
 pub(crate) use compiler_projection::{
     AcquiredNativeClosures, CarriedCompilerSelection, CompilerPrimaryInput, CompilerSourceSupport,
@@ -2984,8 +2986,9 @@ impl NativeOwnerKey {
 #[derive(Default)]
 struct InventoryState {
     payload_intern: BTreeMap<ArtifactId, Vec<Weak<ArtifactEntry>>>,
-    // Observe live views without publishing their still-initializing leases.
-    views: Vec<(Weak<ViewReadCache>, Arc<ExactSelectionSnapshot>)>,
+    // Registration happens only after a lease is complete. Observation retains
+    // neither the lease nor its derived caches.
+    views: Vec<LiveViewObservation>,
     /// Immutable proof evidence lasts for this inventory's lifetime. Releasing
     /// native payload custody does not release proof-only ancestor facts.
     selection_plans: BTreeMap<ArtifactSelectionId, ImmutableScopeProofRef>,
@@ -3001,6 +3004,12 @@ struct InventoryState {
     native_requirement_rows_examined: AtomicU64,
     #[cfg(test)]
     dependency_graph_visits: AtomicU64,
+}
+
+struct LiveViewObservation {
+    reads: Weak<ViewReadCache>,
+    lease: Weak<ViewLease>,
+    selection: Arc<ExactSelectionSnapshot>,
 }
 
 impl InventoryState {
@@ -3057,9 +3066,9 @@ impl InventoryState {
     fn live_nodes(&self) -> BTreeSet<InventoryNodeKey> {
         self.views
             .iter()
-            .filter(|(view, _)| view.strong_count() > 0)
-            .flat_map(|(_, selection)| {
-                selection
+            .filter(|view| view.reads.strong_count() > 0)
+            .flat_map(|view| {
+                view.selection
                     .retained_nodes()
                     .expect("issued snapshot")
                     .into_iter()
@@ -6414,22 +6423,37 @@ fn selection_snapshot_for_lease(
     custody: &[ArtifactBindingNode],
     parents: &[Arc<ViewLease>],
 ) -> Arc<ExactSelectionSnapshot> {
+    use crate::host_work::{HostWorkBatch, HostWorkCounter::*};
+    let mut work = HostWorkBatch::new([
+        ScopeProofWalkVisit,
+        ScopeProofRootVisit,
+        ScopeProofVisit,
+        ScopeProofDuplicateVisit,
+        ScopeProofCachedAncestorVisit,
+        SnapshotParentScopeRowVisit,
+        SnapshotParentRootRowVisit,
+        SnapshotParentCustodyRowVisit,
+    ]);
+    work.add(ScopeProofWalkVisit, 1);
     let mut snapshot = parents
         .first()
         .map(|parent| parent.selection.as_ref().clone())
         .unwrap_or_default();
     for parent in parents.iter().skip(1) {
         for (scope, proof) in &parent.selection.scopes {
+            work.add(SnapshotParentScopeRowVisit, 1);
             if !snapshot.scopes.contains_key(scope) {
                 snapshot.scopes.insert(*scope, proof.clone());
             }
         }
         for root in parent.selection.roots.keys() {
+            work.add(SnapshotParentRootRowVisit, 1);
             if !snapshot.roots.contains_key(root) {
                 snapshot.roots.insert(*root, ());
             }
         }
         for binding in parent.selection.custody_roots.keys() {
+            work.add(SnapshotParentCustodyRowVisit, 1);
             if !snapshot.custody_roots.contains_key(binding) {
                 snapshot.custody_roots.insert(*binding, ());
             }
@@ -6451,13 +6475,16 @@ fn selection_snapshot_for_lease(
         .map(|root| root.selection())
         .chain(custody.iter().map(|node| node.selection()))
         .collect::<Vec<_>>();
+    work.add(ScopeProofRootVisit, pending.len() as u64);
     while let Some(scope) = pending.pop() {
+        work.add(ScopeProofVisit, 1);
         if snapshot.scopes.contains_key(&scope) {
+            work.add(ScopeProofDuplicateVisit, 1);
             continue;
         }
         let proof = state.selection_plans[&scope].clone();
-        crate::host_work::record_host_work(
-            crate::host_work::HostWorkCounter::ScopeProofCachedAncestorVisit,
+        work.add(
+            ScopeProofCachedAncestorVisit,
             proof.direct_ancestors().len() as u64,
         );
         pending.extend(proof.direct_ancestors().iter().copied());
@@ -7439,10 +7466,20 @@ impl ArtifactView {
     fn from_custody(lease: Arc<ViewLease>) -> Self {
         let reads = Arc::new(ViewReadCache::default());
         let mut state = lease.inventory.0.lock().expect("inventory lock");
-        state.views.retain(|(view, _)| view.strong_count() > 0);
-        state
-            .views
-            .push((Arc::downgrade(&reads), Arc::clone(&lease.selection)));
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::ArtifactViewConstruction,
+            1,
+        );
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::ArtifactViewRegistryVisit,
+            state.views.len() as u64,
+        );
+        state.views.retain(|view| view.reads.strong_count() > 0);
+        state.views.push(LiveViewObservation {
+            reads: Arc::downgrade(&reads),
+            lease: Arc::downgrade(&lease),
+            selection: Arc::clone(&lease.selection),
+        });
         drop(state);
         Self { lease, reads }
     }
@@ -24076,6 +24113,145 @@ mod tests {
                 if required == &missing)));
         assert_eq!(inventory.node_count(), 1);
     }
+    #[test]
+    fn ownership_census_observes_cold_caches_shared_leases_and_release_without_walks() {
+        use crate::host_work::{HostWorkCounter, HostWorkObservation};
+        let inventory = ArtifactInventory::default();
+        let first = inventory
+            .admit(&inventory.empty_view(), vec![entry("Original", &[])])
+            .unwrap();
+        let retained = first.clone();
+        let separate_reads = ArtifactView::from_custody(Arc::clone(&first.lease));
+        let weak_lease = Arc::downgrade(&first.lease);
+        let lease_owners = Arc::strong_count(&first.lease);
+        assert!(first.reads.read_projection.get().is_none());
+        assert!(separate_reads.reads.read_projection.get().is_none());
+        let observer = HostWorkObservation::new();
+        let cold = observer.scope(|| inventory.ownership_census(10_000));
+        assert_eq!(Arc::strong_count(&first.lease), lease_owners);
+        assert_eq!(cold.status, OwnershipCensusStatus::Complete);
+        assert_eq!((cold.live_views, cold.unique_leases), (2, 1));
+        assert_eq!(
+            (cold.logical_payload_handles, cold.unique_payload_entries),
+            (2, 1)
+        );
+        assert_eq!(cold.initialized_read_projections, 0);
+        assert_eq!(cold.initialized_selected_nodes, 0);
+        assert_eq!(cold.encoded_proofs, 0);
+        assert!(cold.unencoded_proofs > 0);
+        assert!(first.reads.read_projection.get().is_none());
+        assert!(first.reads.selected_nodes.get().is_none());
+        assert_eq!(
+            observer
+                .snapshot()
+                .get(HostWorkCounter::ExactSelectionWalkVisit),
+            0
+        );
+        first.entries();
+        let warm = inventory.ownership_census(10_000);
+        assert_eq!(warm.initialized_read_projections, 1);
+        assert!(separate_reads.reads.read_projection.get().is_none());
+        let limited = inventory.ownership_census(1);
+        assert_eq!(limited.status, OwnershipCensusStatus::RowBudget);
+        assert_eq!(limited.rows_examined, 1);
+        assert_eq!(Arc::strong_count(&first.lease), lease_owners);
+        let cache_held = first.lease.materialization.cache.lock().unwrap();
+        assert_eq!(
+            inventory
+                .ownership_census(10_000)
+                .materialization_caches_busy,
+            1
+        );
+        drop(cache_held);
+        let locked = inventory.0.lock().unwrap();
+        assert_eq!(
+            inventory.ownership_census(10_000).status,
+            OwnershipCensusStatus::InventoryBusy
+        );
+        drop(locked);
+        drop(first);
+        drop(retained);
+        assert_eq!(inventory.ownership_census(10_000).live_views, 1);
+        drop(separate_reads);
+        assert!(weak_lease.upgrade().is_none());
+        let released = inventory.ownership_census(10_000);
+        assert_eq!(released.status, OwnershipCensusStatus::Complete);
+        assert_eq!(
+            (released.live_views, released.unique_payload_entries),
+            (0, 0)
+        );
+        assert_eq!(released.proof_table_entries, cold.proof_table_entries);
+        assert!(
+            released.proof_nodes > 0,
+            "proof retention is distinct from live payloads"
+        );
+    }
+
+    #[test]
+    fn exact_snapshot_work_counts_actual_walks_and_partial_refusal() {
+        use crate::host_work::{HostWorkCounter::*, HostWorkObservation};
+        let inventory = ArtifactInventory::default();
+        let view = inventory
+            .admit(
+                &inventory.empty_view(),
+                vec![entry("Original", &[]), entry("Consumer", &["Original"])],
+            )
+            .unwrap();
+        let observation = HostWorkObservation::new();
+        let selected = observation
+            .scope(|| view.lease.selection.retained_nodes())
+            .unwrap();
+        assert_eq!(selected.len(), 2);
+        let counts = observation.snapshot();
+        assert_eq!(counts.get(ExactSelectionWalkVisit), 1);
+        assert_eq!(counts.get(ExactSelectionSeedVisit), 2);
+        assert_eq!(counts.get(ExactSelectionNodeVisit), 3);
+        assert_eq!(counts.get(ExactSelectionEdgeVisit), 1);
+        assert_eq!(counts.get(ExactSelectionDuplicateVisit), 1);
+        let scopes = HostWorkObservation::new();
+        scopes
+            .scope(|| {
+                view.lease
+                    .selection
+                    .scope_proofs_for_nodes(selected.iter().copied())
+            })
+            .unwrap();
+        assert_eq!(scopes.snapshot().get(ScopeProofRootVisit), 2);
+        assert_eq!(scopes.snapshot().get(ScopeProofVisit), 2);
+        assert_eq!(scopes.snapshot().get(ScopeProofDuplicateVisit), 1);
+        let parent_copy = HostWorkObservation::new();
+        let state = inventory.0.lock().unwrap();
+        let namespace = view
+            .lease
+            .selection
+            .namespace
+            .iter()
+            .map(|(id, binding)| (*id, *binding))
+            .collect();
+        let copied = parent_copy.scope(|| {
+            selection_snapshot_for_lease(
+                &state,
+                &namespace,
+                &[],
+                &[],
+                &[Arc::clone(&view.lease), Arc::clone(&view.lease)],
+            )
+        });
+        drop(state);
+        assert_eq!(copied, view.lease.selection);
+        assert_eq!(parent_copy.snapshot().get(SnapshotParentScopeRowVisit), 1);
+        assert_eq!(parent_copy.snapshot().get(SnapshotParentRootRowVisit), 2);
+        assert_eq!(parent_copy.snapshot().get(SnapshotParentCustodyRowVisit), 0);
+        assert_eq!(parent_copy.snapshot().get(ScopeProofWalkVisit), 1);
+        let mut malformed = (*view.lease.selection).clone();
+        malformed.scopes.clear();
+        let refused = HostWorkObservation::new();
+        assert!(refused.scope(|| malformed.retained_nodes()).is_err());
+        assert_eq!(refused.snapshot().get(ExactSelectionWalkVisit), 1);
+        assert_eq!(refused.snapshot().get(ExactSelectionNodeVisit), 1);
+        assert_eq!(refused.snapshot().get(ExactSelectionEdgeVisit), 0);
+    }
+
     #[test]
     fn retained_views_reclaim_after_last_reader_without_copying_payloads() {
         let inventory = ArtifactInventory::default();
