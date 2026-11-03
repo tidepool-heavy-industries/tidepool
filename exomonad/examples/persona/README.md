@@ -83,11 +83,21 @@ including the supplied extension, and returns the publication outcome with its
 actual resolved file reference. Existing files produce a conflict. Directory
 separators and traversal names refuse; filesystem authority remains with File.
 `Persona.Orientation.startup` supplies their complete text as initial context.
-For an optional runtime-aware arrival, set `[haskell].spec` in
-`.exomonad/config.toml` to `"Persona.Spec.runtimeSpec"` before the next fresh
-launch. That spec selects `Persona.Orientation.startupWithRuntime`, which composes
-memory chosen by the authored policy with separate `runtime at arrival` and
-`effects at arrival` sections.
+For an optional runtime-aware arrival, replace `.exomonad/AgentSpec.hs` before
+the next fresh launch:
+
+```haskell
+{-# LANGUAGE FlexibleContexts, NoMonomorphismRestriction #-}
+module AgentSpec (agentSpec) where
+import qualified Persona.Spec as Persona
+agentSpec = Persona.runtimeSpec
+```
+
+Source discovery gives the first `AgentSpec.hs` in the ordered source roots
+precedence over `[haskell].spec`; changing only that config key does not override
+the shipped facade. This facade selects `Persona.Orientation.startupWithRuntime`,
+which composes memory chosen by the authored policy with separate
+`runtime at arrival` and `effects at arrival` sections.
 It reports the executing spec/source generation, declared tools, configured
 provider/model/effort, and startup evidence as observed during initialization.
 At that point startup is preparing; the completed publication receipt can be
