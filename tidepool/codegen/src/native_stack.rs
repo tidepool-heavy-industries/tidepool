@@ -97,7 +97,15 @@ impl NativeStackMapping {
         Ok(())
     }
 
-    pub(crate) fn walk_bounds(&self, low: usize) -> Result<StackBounds, FrameWalkError> {
+    pub(crate) fn current_walk_bounds(&self) -> Result<StackBounds, FrameWalkError> {
+        // An address-taken Rust local may live on a sanitizer's fake stack.
+        // Sample the physical stack in this frame (or its callee), below the
+        // live native callers whose frame chain the collector will inspect.
+        let low = current_stack_pointer().map_err(|_| FrameWalkError::StackMappingUnavailable)?;
+        self.walk_bounds(low)
+    }
+
+    fn walk_bounds(&self, low: usize) -> Result<StackBounds, FrameWalkError> {
         self.check_thread()?;
         #[cfg(test)]
         if self.fault.get() == 2 {

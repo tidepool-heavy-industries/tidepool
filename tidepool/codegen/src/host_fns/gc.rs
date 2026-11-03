@@ -587,19 +587,16 @@ fn perform_gc_request(fp: usize, vmctx: *mut VMContext, reserve: usize) {
     // Every linked registry was set by set_stack_map_registry/
     // push_stack_map_registry and outlives JIT execution; the `registries`
     // snapshot is dropped as soon as the walk finishes.
-    // `stack_low` is a local in THIS frame. perform_gc is always called
-    // beneath the JIT call chain (gc_trigger → perform_gc, never the
-    // reverse), and the stack grows down, so this address is a sound
-    // LOW bound: every JIT frame `walk_frames` is about to walk sits at
-    // a strictly higher address than this one.
-    let stack_low: u8 = 0;
+    // This call is beneath the JIT chain on the downward-growing native stack.
+    // Its physical stack pointer bounds the live callers even when instrumented
+    // Rust locals are relocated to a separate allocation.
     let bounds = match ms
         .native_stack
         .borrow()
         .as_ref()
         .and_then(std::rc::Weak::upgrade)
         .ok_or(frame_walker::FrameWalkError::StackMappingUnavailable)
-        .and_then(|mapping| mapping.walk_bounds(&stack_low as *const u8 as usize))
+        .and_then(|mapping| mapping.current_walk_bounds())
     {
         Ok(bounds) => bounds,
         Err(error) => {
@@ -727,6 +724,31 @@ mod tests {
     ) {
         let _scope = crate::native_stack::NativeStackScope::borrowed(ms).unwrap();
         perform_gc_request(fp, vmctx, reserve);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn admitted_current_thread_collects_without_jit_frames() {
+        let ms = crate::machine_state::MachineState::new();
+        ms.install_prepared_buffer(vec![0_u64; 8], Vec::new())
+            .unwrap();
+        let (start, size) = ms.gc_active_range().unwrap();
+        let maps = crate::stack_map::StackMapRegistry::new();
+        ms.set_stack_map_registry(&maps);
+        let mut vmctx = unsafe { VMContext::new(start, start.add(size)) };
+        vmctx.machine_state = &ms as *const _ as *mut _;
+
+        // Zero terminates the frame chain. The real collection still requires
+        // a current-thread mapping, including when ASAN relocates Rust locals.
+        admitted_gc_request(&ms, 0, &mut vmctx, 0);
+
+        assert_eq!(ms.take_runtime_error(), None);
+        assert_eq!(ms.native_frame_walks.get(), 1);
+        assert_eq!(ms.gc_generation(), 1);
+        assert_eq!(
+            ms.disposition(),
+            crate::machine_state::MachineDisposition::Reusable
+        );
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
