@@ -343,7 +343,7 @@ fn custody_merge_cancellation_releases_partial_receiver_and_can_retry() {
 
 #[test]
 fn ordered_custody_batch_matches_independent_union_and_releases_overlapping_history() {
-    for width in [1, 8, 32] {
+    for width in [0, 1, 8, 32] {
         let inventory = ArtifactInventory::default();
         let receiver = inventory
             .admit(&inventory.empty_view(), vec![entry("BatchReceiver", &[])])
@@ -378,6 +378,12 @@ fn ordered_custody_batch_matches_independent_union_and_releases_overlapping_hist
             assembly = assembly.push(&inputs[index]).unwrap();
         }
         let actual = assembly.finish().unwrap();
+        if width == 0 {
+            assert!(
+                Arc::ptr_eq(&actual.lease, &receiver.lease),
+                "empty assembly preserves its exact receiver"
+            );
+        }
         let graph = actual.capture_graph_selection();
         assert_eq!(graph.namespace, initial.namespace);
         assert_eq!(graph.roots.into_iter().collect::<BTreeSet<_>>(), roots);
