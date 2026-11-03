@@ -1,5 +1,5 @@
 {-# LANGUAGE ScopedTypeVariables #-}
-module CompilerRequestTest (workerRequestAdmissionBeforeEffects, nativeReceiptIdentityChecks, nativePackageOutputChecks, packageTargetRootDriftRefusal, originalUseClosureChecks, nativeOutputProvenanceChecks, completedRequestHistories, completedRequestCancellation, completedRequestRelease, completedRequestOwnerBoundaries, recoveryOutputPublicationHistory, packageRecoveryUniverseIsolation, completedRequestScopeRelease, checkedRequestOwnerBoundaries, compilerScopeCleanupFailure, checkedPublicModuleHistories, worldAcquisitionDiagnostics, worldRequestSlotBoundaries, worldRequestBoundaries, worldMaterializationBoundaries) where
+module CompilerRequestTest (workerRequestAdmissionBeforeEffects, nativeReceiptIdentityChecks, nativePackageOutputChecks, packageTargetRootDriftRefusal, originalUseClosureChecks, nativeOutputProvenanceChecks, completedRequestHistories, completedRequestCancellation, completedRequestRelease, completedRequestOwnerBoundaries, recoveryOutputPublicationHistory, completedRequestScopeRelease, checkedRequestOwnerBoundaries, compilerScopeCleanupFailure, checkedPublicModuleHistories, worldAcquisitionDiagnostics, worldRequestSlotBoundaries, worldRequestBoundaries, worldMaterializationBoundaries) where
 
 import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.RequestCompletion
@@ -52,9 +52,7 @@ import Tidepool.CompilerProducts
 import Tidepool.CompilerRequest
 import Tidepool.ExtractRequest
 import Tidepool.GhcPipeline
-import Tidepool.ExecutionProjection (packageTargetGroups, projectedPackageModule, projectedPackageInterfaceBody)
-import Tidepool.FatIface (lookupOwnerInterface, sameOwnerInterfaceContext, newOwnerInterfaceCache)
-import Tidepool.PreparedStg (newPreparedBodyCache, newPreparedComponentUnitsPreparerWithPackages, PackagePreparationFailure(..))
+import Tidepool.ExecutionProjection (packageTargetGroups, projectedPackageModule, projectedPackageInterfaceBody, projectedPackageDefiningVersion, projectedPackageInterfaceSha256)
 import qualified Tidepool.ExecutionSchema as Wire
 import Tidepool.ExecutionSchema (WireProgram(..), SymbolIdentity(..), Group(..), TopBinding(..))
 import Tidepool.DependencyEvidence (DependencyEvidence(..), DependencyModule(..))
@@ -915,25 +913,8 @@ completedRequestOwnerBoundaries = withRequestFixture $ \scope request work -> do
   noOutputChanges directoryA $ requirePurpose (writePreparedRequestProducts interfacesA contextA artifactsA)
   noOutputChanges directoryA $ requirePurpose (finishPreparedSourceOutput receipt)
 
-packageRecoveryUniverseIsolation :: IO ()
-packageRecoveryUniverseIsolation = do
-  packages <- withRequestFixture $ \_ request work -> do
-    completion <- compileA request work
-    withPreparedCompilation completion $ \_ workspace _ _ -> pure (compilerPackagePreparation workspace)
-  withRequestFixture $ \_ request work -> do
-    completion <- compileA request work
-    withPreparedCompilation completion $ \prepared _ _ _ -> do
-      owners <- newOwnerInterfaceCache
-      bodies <- newPreparedBodyCache
-      outcome <- try (void (newPreparedComponentUnitsPreparerWithPackages packages
-        (prHscEnv (pprPipelineResult prepared)) owners bodies))
-      case outcome of
-        Left PackagePreparationNameCacheMismatch -> pure ()
-        Left other -> fail ("foreign package preparation failed at the wrong boundary: " ++ show other)
-        Right () -> fail "package preparation accepted a different actual compiler NameCache"
-
--- The expected publication boundary is observable through independently issued
--- defining contexts and actual package work, not through a test-only cache hook.
+-- The terminal's package publication is observed through actual recovery work
+-- and emitted package seals; the workspace remains private to its owner.
 recoveryOutputPublicationHistory :: IO ()
 recoveryOutputPublicationHistory = withTiming $ withRequestFixture $ \_ request work -> do
   copyFile "test-source-boot/fixtures/RecoveryPublication.hs" (work </> "BoundPreparedA.hs")
@@ -941,25 +922,21 @@ recoveryOutputPublicationHistory = withTiming $ withRequestFixture $ \_ request 
       prepare name = do
         let directory = work </> name
         createDirectory directory
-        ((completion,interfaces,artifacts,products,owners),observed,_) <- captureDiagnosticsWithCounters counters $ do
+        ((completion,interfaces,artifacts,products,packageFacts),observed,_) <- captureDiagnosticsWithCounters counters $ do
           completion <- compileA request work
           interfaces <- newPreparedCompilationInterfaceArtifacts completion directory
           (artifacts,products) <- prepareArtifacts interfaces ["__result"] [] Map.empty []
-          let modules = Set.toList (Set.fromList
-                [projectedPackageModule group | artifact <- artifacts
-                , Just target <- [paPackageTarget artifact], group <- packageTargetGroups target])
-          unless (not (null modules)) (fail "recovery publication fixture has no actual package products")
-          owners <- withPreparedCompilation completion $ \_ workspace _ _ -> forM modules $ \owner -> do
-            context <- lookupOwnerInterface (compilerOwnerIface workspace) owner
-              >>= maybe (fail "package product lost its actual defining context") pure
-            pure (owner,context)
-          pure (completion,interfaces,artifacts,products,Map.fromList owners)
-        pure (directory,completion,interfaces,artifacts,products,owners,observed)
+          let packageFacts = Map.fromList
+                [(projectedPackageModule group,
+                  (projectedPackageDefiningVersion group, projectedPackageInterfaceSha256 group))
+                | artifact <- artifacts, Just target <- [paPackageTarget artifact]
+                , group <- packageTargetGroups target]
+          unless (not (Map.null packageFacts))
+            (fail "recovery publication fixture has no actual package products")
+          pure (completion,interfaces,artifacts,products,packageFacts)
+        pure (directory,completion,interfaces,artifacts,products,packageFacts,observed)
       count label observed = maybe (error "recovery publication counter was not selected") sum (capturedDiagnosticCounterValues observed label)
-      sameOwners first second = Map.keysSet first == Map.keysSet second
-        && and [maybe False (sameOwnerInterfaceContext context) (Map.lookup owner second)
-               | (owner,context) <- Map.toList first]
-  (failedDirectory,_,failedInterfaces,failedArtifacts,failedProducts,failedOwners,failedCounts) <- prepare "failed-writer"
+  (failedDirectory,_,failedInterfaces,failedArtifacts,failedProducts,failedFacts,failedCounts) <- prepare "failed-writer"
   unless (count "prepared_recover_units_started" failedCounts > 0)
     (fail "cold recovery publication control did not prepare package units")
   createDirectory (failedDirectory </> "certified-products.cbor")
@@ -969,14 +946,14 @@ recoveryOutputPublicationHistory = withTiming $ withRequestFixture $ \_ request 
     Right _ -> fail "blocked product output unexpectedly issued a terminal receipt"
   noOutputChanges failedDirectory $ requirePurpose
     (writePreparedRequestProducts failedInterfaces failedProducts failedArtifacts)
-  (_,_,retryInterfaces,retryArtifacts,retryProducts,retryOwners,retryCounts) <- prepare "retry-writer"
-  unless (not (sameOwners failedOwners retryOwners) && count "prepared_recover_units_started" retryCounts > 0)
+  (_,_,retryInterfaces,retryArtifacts,retryProducts,retryFacts,retryCounts) <- prepare "retry-writer"
+  unless (count "prepared_recover_units_started" retryCounts > 0)
     (fail "failed writer published package recovery into the receiving operation")
   (_,receipt) <- writePreparedRequestProducts retryInterfaces retryProducts retryArtifacts
   finishPreparedSourceOutput receipt
-  (_,_,warmInterfaces,warmArtifacts,warmProducts,warmOwners,warmCounts) <- prepare "after-terminal"
-  unless (sameOwners retryOwners warmOwners)
-    (fail "successful terminal did not retain the exact package defining contexts")
+  (_,_,warmInterfaces,warmArtifacts,warmProducts,warmFacts,warmCounts) <- prepare "after-terminal"
+  unless (failedFacts == retryFacts && retryFacts == warmFacts)
+    (fail "package recovery publication changed the issued defining versions or interface seals")
   unless (count "prepared_recover_cached_units" warmCounts > 0
       && count "prepared_recover_units_started" warmCounts == 0)
     (fail "successful terminal reconstructed completed pure package units")

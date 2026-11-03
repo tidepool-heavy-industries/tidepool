@@ -110,7 +110,7 @@ import Tidepool.CertifiedProducts (resolvePackageGlobal)
 import Tidepool.PreparedStg
   ( PreparedCoverage(..), pmModule, pmIdentityResolver, pmCoverage, pmBindings, pmSiteRejections, RecoveredModuleFailure(..)
   , newPreparedBodyCache, freezePreparedBodyCache, restrictPreparedBodySnapshot, thawPreparedBodyCache
-  , newPackagePreparationContext, PackagePreparationFailure(..)
+  , newPackagePreparationContext, newPreparedComponentUnitsPreparerWithPackages, PackagePreparationFailure(..)
   , prepareModule, acquirePreparedModule, runPreparedModuleTask
   , prepareRecoveredBodies, newPreparedComponentUnitsPreparer, runPreparedComponentTask, preparedComponentModules
   , preparedExpectedEntry, capturePreparedPackageInterfaces )
@@ -136,8 +136,30 @@ tests = testGroup "test-prepared-stg"
   , testCase "homonymous real compiler units preserve closure and refuse host alias" homonymousUnitProperty
   , testCase "standalone package groups ignore consuming entry and auxiliary roots" packageGroupContextIsolation
   , testCase "auxiliary answer evidence distinguishes polymorphic results and concrete roots" auxiliaryAnswerEvidence
+  , testCase "package recovery refuses a foreign compiler NameCache" packageRecoveryUniverseIsolation
   , testCase "compiled original recovery and reachability closure" scenario
   ]
+
+-- Both environments come from the actual GHC boot owner. A package context
+-- issued by the first must not enter preparation under the second NameCache.
+packageRecoveryUniverseIsolation :: IO ()
+packageRecoveryUniverseIsolation = do
+  libdir <- getLibdir
+  packages <- runGhc (Just libdir) $ do
+    environment <- getSession
+    liftIO (newPackagePreparationContext environment)
+  runGhc (Just libdir) $ do
+    environment <- getSession
+    liftIO $ do
+      owners <- newOwnerInterfaceCache
+      bodies <- newPreparedBodyCache
+      outcome <- try $ do
+        _ <- newPreparedComponentUnitsPreparerWithPackages packages environment owners bodies
+        pure ()
+      case outcome of
+        Left PackagePreparationNameCacheMismatch -> pure ()
+        Left other -> fail ("foreign package preparation failed at the wrong boundary: " ++ show other)
+        Right () -> fail "package preparation accepted a different actual compiler NameCache"
 
 -- Compare the finalized interface with its retained binary. The oracle compares
 -- declarations and sibling constructor identities; it never uses whole-interface
