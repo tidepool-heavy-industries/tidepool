@@ -2123,6 +2123,7 @@ buildModuleEvidencePlan initial prepared = ModuleEvidencePlan
   (LazyIntMap.mapWithKey build (TypePolicy.tgNodes graph))
  where
   graph = pmTypeGraph prepared
+  run :: P a -> Either ProjectionError a
   run action = evalStateT action initial
   build index node = recipe
    where
