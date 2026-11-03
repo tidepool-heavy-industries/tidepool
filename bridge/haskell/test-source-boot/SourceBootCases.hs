@@ -162,7 +162,7 @@ import Tidepool.ExecutionProjection
   , ReferenceFact(..), preparedModuleReferenceFacts, preparedRootIdentity, projectPrepared
   , projectRawOriginalHomeModuleProducts, rawOriginalProductBinders, rawOriginalProductDemands )
 import Tidepool.ExecutionProjection (packageTargetGroups, packageTargetLocalHomeBindings, projectedPackageModule, projectedPackageInterfaceBody)
-import Tidepool.ExecutionProjection (OriginalGroupOmission(..), OriginalGroupOmissionReason(..), resolveTextPackageUnit, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions, newOriginalProjectionCache)
+import Tidepool.ExecutionProjection (OriginalGroupOmission(..), OriginalGroupOmissionReason(..), resolveTextPackageUnit, inheritOriginalProjectionOwner, lookupCachedOriginalHomeModuleProducts, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions, newOriginalProjectionCache)
 import Tidepool.PreparedStg
   ( filterPreparedBindings, newPreparedBodyCache, PreparedBodyReuse(..), pmIdentityResolver, pmSitedSiblings, newPreparedOriginalModuleTaskPreparer
   , acquirePreparedModuleWithSiteEnvironment, resolvePreparedSiteEnvironment
@@ -2573,6 +2573,28 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
   requestPrepared <- case filter ((== requestOwner) . pmModule) modules of
     [value] -> pure value
     _ -> fail "site closure control lacks its actual compiled original owner"
+  inheritedCache <- newOriginalProjectionCache
+  inheritedCount <- inheritOriginalProjectionOwner inheritedCache cache requestOwner
+  repeatedCounts <- forM [1 :: Int .. 3] $ \_ ->
+    inheritOriginalProjectionOwner inheritedCache cache requestOwner
+  selfCount <- inheritOriginalProjectionOwner inheritedCache inheritedCache requestOwner
+  inherited <- lookupCachedOriginalHomeModuleProducts (pprNativeInputBasis produced)
+    inheritedCache env interfaces context requestPrepared
+  unrelated <- forM (filter ((/= requestOwner) . pmModule) modules) $
+    lookupCachedOriginalHomeModuleProducts (pprNativeInputBasis produced)
+      inheritedCache env interfaces context
+  unless (inheritedCount == 1 && repeatedCounts == [0,0,0] && selfCount == 0
+      && isJust inherited && all isNothing unrelated) $
+    fail "canonical raw inheritance duplicated alternatives or widened selected owners"
+  sourceRaw <- lookupCachedOriginalHomeModuleProducts (pprNativeInputBasis produced)
+    cache env interfaces context requestPrepared
+  case (sourceRaw, inherited) of
+    (Just source, Just selected) -> do
+      sourceIdentity <- evaluate source >>= makeStableName
+      selectedIdentity <- evaluate selected >>= makeStableName
+      unless (sourceIdentity == selectedIdentity) $
+        fail "canonical raw inheritance rebuilt its immutable result"
+    _ -> fail "canonical raw inheritance omitted its actual result"
   let requestIdentity = SymbolIdentity "main" "OriginalTextRequest" "value" "siteRequest" Nothing
       unrelatedIdentity = SymbolIdentity "projection-test-unselected" "Unselected" "value" "absent" Nothing
       projectSummary selected = projectCachedOriginalHomeModuleProducts
@@ -2604,9 +2626,24 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
     fail "projection summary auxiliary-root control is already selected"
   checkSummary "changed relevant auxiliary root" withRoot False
   checkSummary "warm relevant auxiliary root" withRoot True
+  addedContexts <- inheritOriginalProjectionOwner inheritedCache cache requestOwner
+  repeatedContexts <- inheritOriginalProjectionOwner inheritedCache cache requestOwner
+  let lookupInherited selected = lookupCachedOriginalHomeModuleProducts
+        (pprNativeInputBasis produced) inheritedCache env interfaces selected requestPrepared
+      withGeneration generation = context {projectionRetainedGenerations=
+        Map.insert requestIdentity generation (projectionRetainedGenerations context)}
+  matchingContexts <- mapM lookupInherited [context, withGeneration 17, withGeneration 18, withRoot]
+  missingContext <- lookupInherited (withGeneration 19)
+  unless (addedContexts == 3 && repeatedContexts == 0 && all isJust matchingContexts
+      && isNothing missingContext) $
+    fail "canonical raw inheritance conflated distinct projection contexts"
   let emptyPrepared = filterPreparedBindings (const False) requestPrepared
       projectEmpty = projectCachedOriginalHomeModuleProducts
         (pprNativeInputBasis produced) cache env interfaces context emptyPrepared
+  changedBody <- lookupCachedOriginalHomeModuleProducts (pprNativeInputBasis produced)
+    inheritedCache env interfaces context emptyPrepared
+  unless (isNothing changedBody) $
+    fail "canonical raw inheritance accepted a different prepared allocation"
   (emptyHit,emptyRaw) <- projectEmpty
   (emptyWarmHit,emptyWarmRaw) <- projectEmpty
   let emptyDirect = projectRawOriginalHomeModuleProducts (pprNativeInputBasis produced)

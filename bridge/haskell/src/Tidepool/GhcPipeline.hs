@@ -310,7 +310,7 @@ import Tidepool.FatIface
   , OwnerInterfaceCache, newOwnerInterfaceCache, mergeOwnerInterfaceCaches, selectOwnerInterfaceCaches, evictOwnerInterfaceMatching)
 import Tidepool.PreparedBuiltins (nullaryWorkerConstructor)
 import Tidepool.ExecutionProjection
-  ( OriginalProjectionCache, newOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches, evictOriginalProjectionMatching
+  ( OriginalProjectionCache, newOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches, inheritOriginalProjectionOwner, evictOriginalProjectionMatching
   , preparedRootIdentity )
 import Tidepool.CompilerExecution
   ( CompilerExecutionGrant, serialCompilerExecutionGrant, compilerModuleJobs
@@ -2389,8 +2389,14 @@ sealWorldCanonicalRecovery (PendingWorldDependencies _ _ _ _ _ recovery pending)
 
 inheritWorldCanonicalRecovery :: WorldCanonicalRecovery -> CompilerRecoveryCaches -> OriginalVersion -> IO ()
 inheritWorldCanonicalRecovery (WorldCanonicalRecovery roots) current version =
-  forM_ (Map.lookup version roots) $ \source -> inheritPreparedBodyOwner
-    (compilerPreparedBodies current) (compilerPreparedBodies (recoveryContextCaches source)) (originalVersionOwner version)
+  forM_ (Map.lookup version roots) $ \source -> do
+    let inherited = recoveryContextCaches source
+        owner = originalVersionOwner version
+    inheritPreparedBodyOwner (compilerPreparedBodies current) (compilerPreparedBodies inherited) owner
+    added <- inheritOriginalProjectionOwner
+      (compilerOriginalProjections current) (compilerOriginalProjections inherited) owner
+    timing <- readTimingEnabled
+    emitCount timing "world.cell.inherited_raw_projection_alternatives" (fromIntegral added)
 
 
 mergeWorldModuleVersions :: WorldModuleVersions -> WorldModuleVersions -> WorldModuleVersions

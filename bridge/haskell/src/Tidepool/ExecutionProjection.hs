@@ -20,7 +20,7 @@ module Tidepool.ExecutionProjection
   , projectOriginalHomeModuleProductDemand
   , RawModuleProducts, projectRawOriginalHomeModuleProducts, forceRawModuleProducts
   , OriginalProjectionCache, newOriginalProjectionCache, copyOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches
-  , evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
+  , inheritOriginalProjectionOwner, evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts
   , rawOriginalProductOwner, rawOriginalProductBinders, rawOriginalProductDemands
   , rawProjectionObservation, observeRawOriginalGroupWork
@@ -58,7 +58,7 @@ module Tidepool.ExecutionProjection
   ) where
 
 import Control.Exception (evaluate)
-import Control.Concurrent.MVar (MVar, newMVar, readMVar, modifyMVar_)
+import Control.Concurrent.MVar (MVar, newMVar, readMVar, modifyMVar, modifyMVar_)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Control.Monad.State.Strict
 import Data.Bits (shiftR)
@@ -68,7 +68,7 @@ import Codec.CBOR.Encoding qualified as CBOR
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.ByteString qualified as BS
 import Data.IntMap.Strict qualified as IntMap
-import Data.Foldable (toList)
+import Data.Foldable (foldl', toList)
 import Data.Sequence (Seq, (|>))
 import Data.Sequence qualified as Seq
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
@@ -440,6 +440,28 @@ selectOriginalProjectionCaches sources = do
     pure (Map.fromAscList [(owner, alternatives) | owner <- Set.toAscList owners
       , Just alternatives <- [Map.lookup owner entries]])) sources
   OriginalProjectionCache <$> newMVar (Map.unionsWith (++) selected)
+
+-- Import only the demanded owner's immutable alternatives. Every subsequent
+-- lookup still validates its complete physical and projection key. Repeated
+-- inheritance must not retain another copy of an already carried alternative.
+inheritOriginalProjectionOwner :: OriginalProjectionCache -> OriginalProjectionCache -> Module -> IO Int
+inheritOriginalProjectionOwner (OriginalProjectionCache target) (OriginalProjectionCache source) owner
+  | target == source = pure 0
+  | otherwise = do
+      incoming <- Map.findWithDefault [] owner <$> readMVar source
+      modifyMVar target $ \current -> do
+        let existing = Map.findWithDefault [] owner current
+            append (known, count) entry
+              | any (sameKey entry) known = (known, count)
+              | otherwise = (known ++ [entry], count + 1)
+            (combined, added) = foldl' append (existing, 0) incoming
+        pure (if added == 0 then current else Map.insert owner combined current, added)
+ where
+  sameKey (OriginalProjectionEntry body names symbols tops context homes interface eligibility _)
+          (OriginalProjectionEntry oldBody oldNames oldSymbols oldTops oldContext oldHomes oldInterface oldEligibility _) =
+    body == oldBody && names == oldNames && symbols == oldSymbols && tops == oldTops
+      && context == oldContext && homes == oldHomes && interface == oldInterface
+      && eligibility == oldEligibility
 
 evictOriginalProjectionMatching :: OriginalProjectionCache -> (Module -> Bool) -> IO ()
 evictOriginalProjectionMatching (OriginalProjectionCache entries) stale =
