@@ -49,7 +49,7 @@ impl Eq for ImmutableNativeAcquiredClosureRecordRef {}
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NativeAcquiredClosureRecordCodec;
 
-impl SnapshotValueCodec<ImmutableNativeAcquiredClosureRecordRef>
+impl SnapshotValueCodec<[u8; 32], ImmutableNativeAcquiredClosureRecordRef>
     for NativeAcquiredClosureRecordCodec
 {
     type Wire = Cid;
@@ -131,7 +131,7 @@ impl Eq for ImmutableNativeComponentRecordRef {}
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NativeComponentRecordCodec;
 
-impl SnapshotValueCodec<ImmutableNativeComponentRecordRef> for NativeComponentRecordCodec {
+impl<K> SnapshotValueCodec<K, ImmutableNativeComponentRecordRef> for NativeComponentRecordCodec {
     type Wire = Cid;
 
     fn encode<BS: Blockstore>(
@@ -829,7 +829,11 @@ pub(super) mod tests {
         let record = data_record(3);
         let store = MemoryBlockstore::new();
         let mut writer = Materializer::new(&store);
-        let cid = NativeComponentRecordCodec::encode(&mut writer, &record).unwrap();
+        let cid = <NativeComponentRecordCodec as SnapshotValueCodec<
+            [u8; 32],
+            ImmutableNativeComponentRecordRef,
+        >>::encode(&mut writer, &record)
+        .unwrap();
         let packet = writer.finish().unwrap();
         assert_eq!(
             packet.metrics().serialized_bytes,
@@ -842,8 +846,16 @@ pub(super) mod tests {
             record.0.bytes.as_ref()
         );
         let reader = SnapshotHydrator::new(&store);
-        let first = NativeComponentRecordCodec::decode(&reader, cid).unwrap();
-        let second = NativeComponentRecordCodec::decode(&reader, cid).unwrap();
+        let first = <NativeComponentRecordCodec as SnapshotValueCodec<
+            [u8; 32],
+            ImmutableNativeComponentRecordRef,
+        >>::decode(&reader, cid)
+        .unwrap();
+        let second = <NativeComponentRecordCodec as SnapshotValueCodec<
+            [u8; 32],
+            ImmutableNativeComponentRecordRef,
+        >>::decode(&reader, cid)
+        .unwrap();
         assert!(Arc::ptr_eq(&first.0, &second.0));
         assert_eq!(first.facts(), record.facts());
         assert_eq!(first.cid(), cid);
@@ -914,7 +926,7 @@ pub(super) mod tests {
         let record = data_record(5);
         let cid = record.cid();
         assert!(
-            matches!(NativeComponentRecordCodec::decode(&SnapshotHydrator::new(&MemoryBlockstore::new()), cid),
+            matches!(<NativeComponentRecordCodec as SnapshotValueCodec<[u8; 32], ImmutableNativeComponentRecordRef>>::decode(&SnapshotHydrator::new(&MemoryBlockstore::new()), cid),
             Err(SnapshotError::MissingBlock(found)) if found == cid)
         );
         struct InaccessibleStore;
@@ -927,20 +939,26 @@ pub(super) mod tests {
             }
         }
         assert!(matches!(
-            NativeComponentRecordCodec::decode(&SnapshotHydrator::new(&InaccessibleStore), cid),
+            <NativeComponentRecordCodec as SnapshotValueCodec<
+                [u8; 32],
+                ImmutableNativeComponentRecordRef,
+            >>::decode(&SnapshotHydrator::new(&InaccessibleStore), cid),
             Err(SnapshotError::Storage(_))
         ));
         let store = MemoryBlockstore::new();
         store.put_keyed(&cid, &[0]).unwrap();
         assert!(
-            matches!(NativeComponentRecordCodec::decode(&SnapshotHydrator::new(&store), cid),
+            matches!(<NativeComponentRecordCodec as SnapshotValueCodec<[u8; 32], ImmutableNativeComponentRecordRef>>::decode(&SnapshotHydrator::new(&store), cid),
             Err(SnapshotError::Integrity(found)) if found == cid)
         );
         let mut writer = Materializer::new(&store);
         let malformed_cid = writer.materialize_value(&0u64).unwrap();
         install(&store, writer.finish().unwrap());
         assert!(matches!(
-            NativeComponentRecordCodec::decode(&SnapshotHydrator::new(&store), malformed_cid),
+            <NativeComponentRecordCodec as SnapshotValueCodec<
+                [u8; 32],
+                ImmutableNativeComponentRecordRef,
+            >>::decode(&SnapshotHydrator::new(&store), malformed_cid),
             Err(SnapshotError::Malformed(_))
         ));
     }

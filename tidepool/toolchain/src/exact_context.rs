@@ -657,6 +657,9 @@ pub struct Materializer<'a, BS: Blockstore> {
     selections: std::collections::BTreeMap<usize, MaterializedSelection>,
     publication_native: std::collections::BTreeMap<usize, (Arc<PublicationNativeFacts>, Cid)>,
     publication_native_base: Option<Arc<PublicationNativeFacts>>,
+    native_contributions: OrdMap<[u8; 32], MaterializedNativeContribution>,
+    contribution_visits: std::collections::BTreeSet<[u8; 32]>,
+    contribution_work: NativeContributionWork,
 }
 
 struct MaterializedScope {
@@ -686,6 +689,9 @@ impl<'a, BS: Blockstore> Materializer<'a, BS> {
             selections: Default::default(),
             publication_native: Default::default(),
             publication_native_base: None,
+            native_contributions: OrdMap::new(),
+            contribution_visits: Default::default(),
+            contribution_work: Default::default(),
         }
     }
 
@@ -719,7 +725,7 @@ impl<'a, BS: Blockstore> Materializer<'a, BS> {
     where
         K: SnapshotKey,
         V: Clone + Eq,
-        C: SnapshotValueCodec<V>,
+        C: SnapshotValueCodec<K, V>,
     {
         let empty = OrdMap::new();
         let previous = base.map_or(&empty, |base| &base.facts);
@@ -737,7 +743,9 @@ impl<'a, BS: Blockstore> Materializer<'a, BS> {
                 | DiffItem::Update {
                     new: (key, value), ..
                 } => {
-                    edits.push((BytesKey(key.encode_key()?), Some(C::encode(self, value)?)));
+                    let encoded = key.encode_key()?;
+                    let wire = C::encode_with_key(self, key, value)?;
+                    edits.push((BytesKey(encoded), Some(wire)));
                 }
                 DiffItem::Remove(key, _) => edits.push((BytesKey(key.encode_key()?), None)),
             }
@@ -901,7 +909,7 @@ impl Materializer<'_, ReachableBlocks> {
     ) -> Result<(SnapshotMapRoot, MapProjectionWork), SnapshotProjectionError>
     where
         K: SnapshotKey,
-        C: SnapshotValueCodec<V, Wire = Cid>,
+        C: SnapshotValueCodec<K, V, Wire = Cid>,
     {
         let mut work = MapProjectionWork::default();
         let mut edits = Vec::new();
@@ -982,12 +990,19 @@ impl<K: Ord, V, C> MaterializedMap<K, V, C> {
     }
 }
 
-pub trait SnapshotValueCodec<V> {
+pub trait SnapshotValueCodec<K, V> {
     type Wire: Clone + Eq + Serialize + DeserializeOwned;
     fn encode<BS: Blockstore>(
         store: &mut Materializer<'_, BS>,
         value: &V,
     ) -> Result<Self::Wire, SnapshotError>;
+    fn encode_with_key<BS: Blockstore>(
+        store: &mut Materializer<'_, BS>,
+        _key: &K,
+        value: &V,
+    ) -> Result<Self::Wire, SnapshotError> {
+        Self::encode(store, value)
+    }
     fn decode<BS: Blockstore>(
         store: &SnapshotHydrator<'_, BS>,
         value: Self::Wire,
@@ -995,7 +1010,7 @@ pub trait SnapshotValueCodec<V> {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct InlineValues;
-impl<V: Clone + Eq + Serialize + DeserializeOwned> SnapshotValueCodec<V> for InlineValues {
+impl<K, V: Clone + Eq + Serialize + DeserializeOwned> SnapshotValueCodec<K, V> for InlineValues {
     type Wire = V;
     fn encode<BS: Blockstore>(_: &mut Materializer<'_, BS>, value: &V) -> Result<V, SnapshotError> {
         Ok(value.clone())
@@ -1028,7 +1043,7 @@ pub fn lookup_map_with<K, V, C, BS>(
 where
     K: SnapshotKey,
     V: Clone + Eq,
-    C: SnapshotValueCodec<V>,
+    C: SnapshotValueCodec<K, V>,
     BS: Blockstore,
 {
     let encoded = key.encode_key()?;
@@ -1064,7 +1079,7 @@ pub fn hydrate_map_with<K, V, C, BS>(
 where
     K: SnapshotKey,
     V: Clone + Eq,
-    C: SnapshotValueCodec<V>,
+    C: SnapshotValueCodec<K, V>,
     BS: Blockstore,
 {
     hydrate_map_owned::<K, V, C, BS>(&SnapshotHydrator::new(store), root)
@@ -1077,7 +1092,7 @@ fn hydrate_map_owned<K, V, C, BS>(
 where
     K: SnapshotKey,
     V: Clone + Eq,
-    C: SnapshotValueCodec<V>,
+    C: SnapshotValueCodec<K, V>,
     BS: Blockstore,
 {
     let checked = CheckedStore(store);
@@ -1483,7 +1498,7 @@ struct SelectionDescriptor {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ScopeProofCodec;
-impl SnapshotValueCodec<ImmutableScopeProofRef> for ScopeProofCodec {
+impl SnapshotValueCodec<ArtifactSelectionId, ImmutableScopeProofRef> for ScopeProofCodec {
     type Wire = Cid;
     fn encode<BS: Blockstore>(
         store: &mut Materializer<'_, BS>,
@@ -1902,7 +1917,7 @@ impl<'a> IntoIterator for &'a ExactLexicalSnapshot {
 
 #[derive(Clone, Copy, Debug)]
 pub struct LexicalFactCodec;
-impl SnapshotValueCodec<ImmutableLexicalFactRef> for LexicalFactCodec {
+impl SnapshotValueCodec<ExactModuleIdentity, ImmutableLexicalFactRef> for LexicalFactCodec {
     type Wire = Cid;
     fn encode<BS: Blockstore>(
         store: &mut Materializer<'_, BS>,
@@ -2022,7 +2037,7 @@ struct NativeOfferWire {
 }
 #[derive(Clone, Copy, Debug)]
 struct NativeOfferCodec;
-impl SnapshotValueCodec<NativeOfferSnapshotFacts> for NativeOfferCodec {
+impl SnapshotValueCodec<[u8; 32], NativeOfferSnapshotFacts> for NativeOfferCodec {
     type Wire = Cid;
     fn encode<BS: Blockstore>(
         store: &mut Materializer<'_, BS>,
@@ -2094,23 +2109,21 @@ struct NativeContributionWire {
 
 #[derive(Clone, Copy, Debug)]
 struct NativeContributionCodec;
-impl SnapshotValueCodec<NativeContributionSnapshotFacts> for NativeContributionCodec {
+impl SnapshotValueCodec<[u8; 32], NativeContributionSnapshotFacts> for NativeContributionCodec {
     type Wire = Cid;
     fn encode<BS: Blockstore>(
         store: &mut Materializer<'_, BS>,
         facts: &NativeContributionSnapshotFacts,
     ) -> Result<Cid, SnapshotError> {
-        let reachable = facts
-            .reachable
-            .iter()
-            .copied()
-            .map(|node| (node, ()))
-            .collect();
-        let reachable = store.materialize_map::<ArtifactBindingNode, ()>(None, &reachable)?;
-        store.materialize_value(&NativeContributionWire {
-            offer: facts.offer,
-            reachable: reachable.root,
-        })
+        let key = facts.identity().map_err(malformed)?;
+        store.materialize_native_contribution(key, facts)
+    }
+    fn encode_with_key<BS: Blockstore>(
+        store: &mut Materializer<'_, BS>,
+        key: &[u8; 32],
+        facts: &NativeContributionSnapshotFacts,
+    ) -> Result<Cid, SnapshotError> {
+        store.materialize_native_contribution(*key, facts)
     }
     fn decode<BS: Blockstore>(
         store: &SnapshotHydrator<'_, BS>,
@@ -2123,6 +2136,81 @@ impl SnapshotValueCodec<NativeContributionSnapshotFacts> for NativeContributionC
             offer: wire.offer,
             reachable: reachable.facts.keys().copied().collect(),
         })
+    }
+}
+
+/// Derived encoding evidence only. Blocks are owned by the current fact frontier,
+/// never by a predecessor owner or an independent contribution cache.
+#[derive(Clone)]
+struct MaterializedNativeContribution {
+    facts: NativeContributionSnapshotFacts,
+    references: usize,
+    wire: Option<Cid>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct NativeContributionWork {
+    encoded: u64,
+    imported: u64,
+    reused: u64,
+    reachable_nodes_encoded: u64,
+}
+
+impl<BS: Blockstore> Materializer<'_, BS> {
+    fn materialize_native_contribution(
+        &mut self,
+        key: [u8; 32],
+        facts: &NativeContributionSnapshotFacts,
+    ) -> Result<Cid, SnapshotError> {
+        if let Some(prior) = self.native_contributions.get(&key) {
+            if prior.facts != *facts {
+                return Err(malformed("native contribution key names different facts"));
+            }
+            if let Some(cid) = prior.wire {
+                if self.contribution_visits.insert(key) {
+                    // The receipt's immutable owner pairs this CID with this
+                    // operation's actual frontier; a CID alone is insufficient.
+                    if self.base.get(&cid).map_err(storage_error)?.is_none() {
+                        return Err(SnapshotError::MissingBlock(cid));
+                    }
+                    self.contribution_work.imported += 1;
+                } else {
+                    self.contribution_work.reused += 1;
+                }
+                return Ok(cid);
+            }
+        }
+        if key != facts.identity().map_err(malformed)? {
+            return Err(malformed("native contribution key differs from its facts"));
+        }
+        let reachable = facts
+            .reachable
+            .iter()
+            .copied()
+            .map(|node| (node, ()))
+            .collect();
+        let reachable = self.materialize_map::<ArtifactBindingNode, ()>(None, &reachable)?;
+        let wire = self.materialize_value(&NativeContributionWire {
+            offer: facts.offer,
+            reachable: reachable.root,
+        })?;
+        self.contribution_work.encoded += 1;
+        self.contribution_work.reachable_nodes_encoded += facts.reachable.len() as u64;
+        self.contribution_visits.insert(key);
+        match self.native_contributions.get_mut(&key) {
+            Some(receipt) => receipt.wire = Some(wire),
+            None => {
+                self.native_contributions.insert(
+                    key,
+                    MaterializedNativeContribution {
+                        facts: facts.clone(),
+                        references: 0,
+                        wire: Some(wire),
+                    },
+                );
+            }
+        }
+        Ok(wire)
     }
 }
 
@@ -2183,7 +2271,7 @@ struct NativeAvailabilityWire {
 
 #[derive(Clone, Copy, Debug)]
 struct NativeAvailabilityCodec;
-impl SnapshotValueCodec<NativeAvailabilitySnapshotFacts> for NativeAvailabilityCodec {
+impl SnapshotValueCodec<ArtifactId, NativeAvailabilitySnapshotFacts> for NativeAvailabilityCodec {
     type Wire = Cid;
     fn encode<BS: Blockstore>(
         store: &mut Materializer<'_, BS>,
@@ -2277,6 +2365,7 @@ pub(crate) struct PublicationNativeFacts {
     receipt: NativeFactReceipt,
     // Derived from contributions on this immutable owner, never transported.
     offer_references: OrdMap<[u8; 32], usize>,
+    contribution_receipts: OrdMap<[u8; 32], MaterializedNativeContribution>,
 }
 impl std::ops::Deref for PublicationNativeFacts {
     type Target = PublicationNativeMaps;
@@ -2338,6 +2427,11 @@ pub(crate) struct NativeFactWork {
     pub(crate) cid_validation_bytes: u64,
     pub(crate) link_visits: u64,
     pub(crate) unlink_visits: u64,
+    pub(crate) contributions_encoded: u64,
+    pub(crate) contributions_imported: u64,
+    pub(crate) contributions_reused: u64,
+    pub(crate) contribution_nodes_encoded: u64,
+    pub(crate) contribution_receipts_pruned: u64,
 }
 #[cfg(test)]
 thread_local! { static NATIVE_FACT_WORK:Cell<NativeFactWork>=Cell::new(NativeFactWork::default()); }
@@ -2362,21 +2456,30 @@ pub(crate) struct NativeFactProjectionWork {
     pub(crate) materialization: MaterializationMetrics,
 }
 
+struct NativeReferenceLedgers {
+    offer_references: OrdMap<[u8; 32], usize>,
+    contribution_receipts: OrdMap<[u8; 32], MaterializedNativeContribution>,
+    pruned_receipts: u64,
+}
+
 impl PublicationNativeFacts {
     // A prior owner already proved all references. Nested persistent diffs
     // retain that proof for unchanged rows and contributions; removed offers
     // are checked after net reference transitions, without scanning other rows.
-    fn maintain_offer_references<E: From<SnapshotError>>(
+    fn maintain_native_references<E: From<SnapshotError>>(
         prior: Option<&Arc<Self>>,
         maps: &PublicationNativeMaps,
         mut check: impl FnMut() -> Result<(), E>,
-    ) -> Result<OrdMap<[u8; 32], usize>, E> {
+    ) -> Result<NativeReferenceLedgers, E> {
         let empty_rows = OrdMap::new();
         let empty_contributions = OrdMap::new();
         let empty_offers = OrdMap::new();
         let rows = prior.map_or(&empty_rows, |prior| &prior.native_availability);
         let offers = prior.map_or(&empty_offers, |prior| &prior.offers);
         let mut references = prior.map_or_else(OrdMap::new, |prior| prior.offer_references.clone());
+        let mut contributions =
+            prior.map_or_else(OrdMap::new, |prior| prior.contribution_receipts.clone());
+        let mut edited = std::collections::BTreeSet::new();
         for row in rows.diff(&maps.native_availability) {
             check()?;
             #[cfg(test)]
@@ -2402,14 +2505,30 @@ impl PublicationNativeFacts {
                     work.set(next);
                 });
                 let (old, new) = match change {
-                    DiffItem::Add(_, contribution) => (None, Some(contribution)),
-                    DiffItem::Remove(_, contribution) => (Some(contribution), None),
+                    DiffItem::Add(key, contribution) => (None, Some((key, contribution))),
+                    DiffItem::Remove(key, contribution) => (Some((key, contribution)), None),
                     DiffItem::Update {
-                        old: (_, old),
-                        new: (_, new),
-                    } => (Some(old), Some(new)),
+                        old: (old_key, old),
+                        new: (new_key, new),
+                    } => (Some((old_key, old)), Some((new_key, new))),
                 };
-                if let Some(old) = old {
+                if let Some((key, _)) = old.or(new) {
+                    edited.insert(*key);
+                }
+                if let Some((key, old)) = old {
+                    let receipt = contributions
+                        .get_mut(key)
+                        .ok_or_else(|| malformed("native contribution reference is absent"))?;
+                    if receipt.facts != *old {
+                        return Err(malformed(
+                            "native contribution reference names different facts",
+                        )
+                        .into());
+                    }
+                    receipt.references = receipt
+                        .references
+                        .checked_sub(1)
+                        .ok_or_else(|| malformed("native contribution reference underflow"))?;
                     let count = references
                         .get(&old.offer)
                         .copied()
@@ -2423,7 +2542,31 @@ impl PublicationNativeFacts {
                         references.insert(old.offer, count);
                     }
                 }
-                if let Some(new) = new {
+                if let Some((key, new)) = new {
+                    match contributions.get_mut(key) {
+                        Some(receipt) => {
+                            if receipt.facts != *new {
+                                return Err(malformed(
+                                    "native contribution key names different facts",
+                                )
+                                .into());
+                            }
+                            receipt.references =
+                                receipt.references.checked_add(1).ok_or_else(|| {
+                                    malformed("native contribution reference overflow")
+                                })?;
+                        }
+                        None => {
+                            contributions.insert(
+                                *key,
+                                MaterializedNativeContribution {
+                                    facts: new.clone(),
+                                    references: 1,
+                                    wire: None,
+                                },
+                            );
+                        }
+                    }
                     if !maps.offers.contains_key(&new.offer) {
                         return Err(
                             malformed("publication native row references missing offer").into()
@@ -2455,7 +2598,29 @@ impl PublicationNativeFacts {
                 }
             }
         }
-        Ok(references)
+        // Only edited keys can reach zero. The persistent map retains no
+        // predecessor and unchanged contributions need no traversal.
+        let mut pruned_receipts = 0;
+        for key in edited {
+            if contributions
+                .get(&key)
+                .is_some_and(|receipt| receipt.references == 0)
+            {
+                contributions.remove(&key);
+                pruned_receipts += 1;
+                #[cfg(test)]
+                NATIVE_FACT_WORK.with(|work| {
+                    let mut w = work.get();
+                    w.contribution_receipts_pruned += 1;
+                    work.set(w);
+                });
+            }
+        }
+        Ok(NativeReferenceLedgers {
+            offer_references: references,
+            contribution_receipts: contributions,
+            pruned_receipts,
+        })
     }
 
     /// Select exact cold facts and their own encoded wires from the same owner.
@@ -2529,12 +2694,31 @@ impl PublicationNativeFacts {
             operation.charge(value.owner.module.len())?;
             maps.native_availability.insert(*key, value.clone());
         }
-        let offer_references =
-            Self::maintain_offer_references::<SnapshotProjectionError>(None, &maps, || {
-                crate::host_work::checkpoint()?;
-                operation.reserve::<([u8; 32], usize)>(4)?;
-                Ok(())
-            })?;
+        let NativeReferenceLedgers {
+            offer_references,
+            contribution_receipts,
+            ..
+        } = Self::maintain_native_references::<SnapshotProjectionError>(None, &maps, || {
+            crate::host_work::checkpoint()?;
+            operation.reserve::<([u8; 32], usize)>(4)?;
+            Ok(())
+        })?;
+        // Projection visits selected rows only, not every removed predecessor
+        // row. Borrow their exact already-materialized contribution receipts.
+        let contribution_receipts = contribution_receipts
+            .into_iter()
+            .map(|(id, mut receipt)| {
+                let issued = self
+                    .contribution_receipts
+                    .get(&id)
+                    .ok_or_else(|| malformed("projected native contribution receipt is absent"))?;
+                if receipt.facts != issued.facts {
+                    return Err(malformed("projected native contribution facts differ"));
+                }
+                receipt.wire = issued.wire;
+                Ok((id, receipt))
+            })
+            .collect::<Result<OrdMap<_, _>, SnapshotError>>()?;
         let mut writer = Materializer::new(&self.receipt.frontier);
         let (root, rw) = writer.project_map_with(&self.receipt.roles, &keys.roles, operation)?;
         let roles = MaterializedMap {
@@ -2587,6 +2771,7 @@ impl PublicationNativeFacts {
             Arc::new(Self {
                 maps,
                 offer_references,
+                contribution_receipts,
                 receipt: NativeFactReceipt {
                     root,
                     roles,
@@ -2632,13 +2817,17 @@ impl PublicationNativeFacts {
                     return Ok(Arc::clone(prior));
                 }
             }
-            timing.advance("maintain_offer_references");
-            let offer_references =
-                Self::maintain_offer_references::<SnapshotError>(prior, &maps, || Ok(()))?;
+            timing.advance("maintain_native_references");
+            let NativeReferenceLedgers {
+                offer_references,
+                contribution_receipts,
+                pruned_receipts,
+            } = Self::maintain_native_references::<SnapshotError>(prior, &maps, || Ok(()))?;
             timing.advance("prepare_materializer");
             let empty = ReachableBlocks::default();
             let frontier = prior.map_or(&empty, |p| &p.receipt.frontier);
             let mut writer = Materializer::new(frontier);
+            writer.native_contributions = contribution_receipts;
             writer.publication_native_base = prior.cloned();
             writer.native_availability_base = prior.map(|p| p.receipt.native_availability.clone());
             timing.advance("materialize_roles");
@@ -2665,13 +2854,15 @@ impl PublicationNativeFacts {
                 native_availability: native_availability.root.clone(),
             })?;
             timing.advance("finish_materializer");
+            let contribution_receipts = writer.native_contributions.clone();
+            let contribution_work = writer.contribution_work;
             let staged = writer.finish()?;
             timing.advance("replace_frontier_roots");
             let frontier = frontier.replace_roots(&staged, vec![root])?;
             timing.advance("assemble_facts");
             let metrics = staged.metrics();
             let work = frontier.work();
-            tracing::debug!(target:"exomonad_harness::timing", changed_entries=metrics.changed_entries,serialized_bytes=metrics.serialized_bytes,offered_bytes=metrics.offered_bytes,cid_validation_bytes=metrics.cid_validation_bytes,link_visits=work.link_visits,unlink_visits=work.unlink_visits,frontier_verified_bytes=work.verified_bytes,frontier_decoded_bytes=work.decoded_bytes,issued_scope_leaves=work.issued_scope_leaves,issued_scope_bytes=work.issued_scope_bytes,"native fact root maintained");
+            tracing::debug!(target:"exomonad_harness::timing", contribution_receipts_pruned=pruned_receipts,contributions_encoded=contribution_work.encoded,contributions_imported=contribution_work.imported,contributions_reused=contribution_work.reused,contribution_nodes_encoded=contribution_work.reachable_nodes_encoded,changed_entries=metrics.changed_entries,serialized_bytes=metrics.serialized_bytes,offered_bytes=metrics.offered_bytes,cid_validation_bytes=metrics.cid_validation_bytes,link_visits=work.link_visits,unlink_visits=work.unlink_visits,frontier_verified_bytes=work.verified_bytes,frontier_decoded_bytes=work.decoded_bytes,issued_scope_leaves=work.issued_scope_leaves,issued_scope_bytes=work.issued_scope_bytes,"native fact root maintained");
             #[cfg(test)]
             NATIVE_FACT_WORK.with(|counter| {
                 let mut total = counter.get();
@@ -2681,11 +2872,16 @@ impl PublicationNativeFacts {
                 total.cid_validation_bytes += metrics.cid_validation_bytes;
                 total.link_visits += work.link_visits;
                 total.unlink_visits += work.unlink_visits;
+                total.contributions_encoded += contribution_work.encoded;
+                total.contributions_imported += contribution_work.imported;
+                total.contributions_reused += contribution_work.reused;
+                total.contribution_nodes_encoded += contribution_work.reachable_nodes_encoded;
                 counter.set(total);
             });
             Ok(Arc::new(Self {
                 maps,
                 offer_references,
+                contribution_receipts,
                 receipt: NativeFactReceipt {
                     root,
                     roles,
@@ -2933,7 +3129,7 @@ enum CompilerRowWire {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CompilerRowCodec;
-impl SnapshotValueCodec<RecordedCompilerRow> for CompilerRowCodec {
+impl SnapshotValueCodec<ExactModuleIdentity, RecordedCompilerRow> for CompilerRowCodec {
     type Wire = Cid;
     fn encode<BS: Blockstore>(
         store: &mut Materializer<'_, BS>,
@@ -3449,7 +3645,7 @@ mod projection_tests {
 
     thread_local! { static CODEC_WORK: Cell<(u64,u64)> = const { Cell::new((0,0)) }; }
     struct ObservedScopeCodec;
-    impl SnapshotValueCodec<ImmutableScopeProofRef> for ObservedScopeCodec {
+    impl SnapshotValueCodec<u64, ImmutableScopeProofRef> for ObservedScopeCodec {
         type Wire = Cid;
         fn encode<BS: Blockstore>(
             store: &mut Materializer<'_, BS>,

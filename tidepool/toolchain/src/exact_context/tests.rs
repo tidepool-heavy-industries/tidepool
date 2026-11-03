@@ -3050,3 +3050,283 @@ fn publication_native_offer_reference_work_ignores_unchanged_rows_and_checks_pro
     ));
     assert_eq!(changed.offer_references[&offers[0].0], 511);
 }
+
+// Passive snapshot facts exercise the production materializer; they grant no
+// inventory, source or native execution authority.
+fn contribution_receipt_fixture(
+    nodes: u8,
+) -> (PublicationNativeMaps, Vec<NativeContributionSnapshotFacts>) {
+    let (offers, _) = offer_reference_fixture();
+    let mut maps = empty_native_maps();
+    maps.offers.insert(offers[0].0, offers[0].1.clone());
+    let full = NativeContributionSnapshotFacts {
+        offer: offers[0].0,
+        reachable: (0..nodes)
+            .map(|n| {
+                ArtifactBindingNode::Artifact(ArtifactBinding {
+                    artifact: ArtifactId([n; 32]),
+                    selection: ArtifactSelectionId([7; 32]),
+                })
+            })
+            .collect(),
+    };
+    let equal = NativeContributionSnapshotFacts {
+        offer: full.offer,
+        reachable: full.reachable.iter().copied().collect(),
+    };
+    let subset = NativeContributionSnapshotFacts {
+        offer: full.offer,
+        reachable: full
+            .reachable
+            .iter()
+            .take(usize::from(nodes / 2))
+            .copied()
+            .collect(),
+    };
+    let overlap = NativeContributionSnapshotFacts {
+        offer: full.offer,
+        reachable: full.reachable.iter().step_by(2).copied().collect(),
+    };
+    (maps, vec![full, equal, subset, overlap])
+}
+
+fn contribution_receipt_row(
+    index: u8,
+    facts: &NativeContributionSnapshotFacts,
+) -> NativeAvailabilitySnapshotFacts {
+    let (_, template) = offer_reference_fixture();
+    let mut row = template;
+    row.original = ArtifactId([index; 32]);
+    row.contributions = [(facts.identity().unwrap(), facts.clone())]
+        .into_iter()
+        .collect();
+    row
+}
+
+// Rebuild only the documented contribution wire with the ordinary map encoder.
+// This oracle does not consult the contribution memo, receipt or keyed codec.
+fn independent_contribution_wire(facts: &NativeContributionSnapshotFacts) -> Cid {
+    let empty = MemoryBlockstore::new();
+    let mut writer = Materializer::new(&empty);
+    let nodes: OrdMap<_, _> = facts
+        .reachable
+        .iter()
+        .copied()
+        .map(|node| (node, ()))
+        .collect();
+    let root = writer
+        .materialize_map::<ArtifactBindingNode, ()>(None, &nodes)
+        .unwrap()
+        .root;
+    writer
+        .materialize_value(&NativeContributionWire {
+            offer: facts.offer,
+            reachable: root,
+        })
+        .unwrap()
+}
+
+fn assert_contribution_receipts(facts: &PublicationNativeFacts, maps: &PublicationNativeMaps) {
+    let mut expected = BTreeMap::new();
+    for row in maps.native_availability.values() {
+        for (id, contribution) in &row.contributions {
+            assert_eq!(*id, contribution.identity().unwrap());
+            let (count, value) = expected.entry(*id).or_insert((0usize, contribution));
+            *count += 1;
+            assert_eq!(*value, contribution);
+        }
+    }
+    assert_eq!(facts.contribution_receipts.len(), expected.len());
+    for (id, (count, value)) in expected {
+        let receipt = &facts.contribution_receipts[&id];
+        assert_eq!(receipt.references, count);
+        assert_eq!(&receipt.facts, value);
+        let cid = receipt
+            .wire
+            .expect("published references have an encoded receipt");
+        assert_eq!(cid, independent_contribution_wire(value));
+        assert!(
+            facts.receipt.frontier.blocks.contains_key(&cid),
+            "receipt owns actual current blocks"
+        );
+    }
+    let restored = PublicationNativeFacts::maintain(None, maps.clone()).unwrap();
+    assert_eq!(facts.commitment(), restored.commitment());
+    assert_eq!(
+        facts.receipt.frontier.blocks.keys().collect::<Vec<_>>(),
+        restored.receipt.frontier.blocks.keys().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn shared_native_contribution_receipts_encode_once_and_import_across_successors() {
+    for rows in [1u8, 8, 32] {
+        let (mut maps, values) = contribution_receipt_fixture(64);
+        for row in 0..rows {
+            maps.native_availability.insert(
+                ArtifactId([row; 32]),
+                contribution_receipt_row(row, &values[usize::from(row % 2)]),
+            );
+        }
+        take_native_fact_work();
+        let first = PublicationNativeFacts::maintain(None, maps.clone()).unwrap();
+        let work = take_native_fact_work();
+        assert_eq!(work.contributions_encoded, 1);
+        assert_eq!(work.contribution_nodes_encoded, 64);
+        assert_eq!(work.contributions_reused, u64::from(rows - 1));
+        assert_contribution_receipts(&first, &maps);
+        maps.native_availability.insert(
+            ArtifactId([99; 32]),
+            contribution_receipt_row(99, &values[1]),
+        );
+        take_native_fact_work();
+        let next = PublicationNativeFacts::maintain(Some(&first), maps.clone()).unwrap();
+        let work = take_native_fact_work();
+        assert_eq!(work.contributions_encoded, 0);
+        assert_eq!(work.contributions_imported, 1);
+        assert_eq!(work.contribution_nodes_encoded, 0);
+        assert_contribution_receipts(&next, &maps);
+        let operation =
+            tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+        let (projected, _) = next
+            .project(
+                PublicationNativeMapKeys {
+                    native_availability: [ArtifactId([99; 32])].into_iter().collect(),
+                    offers: maps.offers.keys().copied().collect(),
+                    ..Default::default()
+                },
+                &operation,
+            )
+            .unwrap();
+        let mut selected = maps.clone();
+        selected.native_availability = [(
+            ArtifactId([99; 32]),
+            maps.native_availability[&ArtifactId([99; 32])].clone(),
+        )]
+        .into_iter()
+        .collect();
+        assert_contribution_receipts(&projected, &selected);
+        assert_eq!(
+            projected
+                .contribution_receipts
+                .values()
+                .next()
+                .unwrap()
+                .references,
+            1
+        );
+    }
+}
+
+#[test]
+fn native_contribution_receipts_preserve_subsets_cold_recovery_and_release() {
+    let (mut maps, values) = contribution_receipt_fixture(32);
+    maps.native_availability
+        .insert(ArtifactId([0; 32]), contribution_receipt_row(0, &values[0]));
+    let a = PublicationNativeFacts::maintain(None, maps.clone()).unwrap();
+    let a_cid = a
+        .contribution_receipts
+        .values()
+        .next()
+        .unwrap()
+        .wire
+        .unwrap();
+    let a_bytes = Arc::downgrade(&a.receipt.frontier.blocks[&a_cid].bytes);
+    let a_owner = Arc::downgrade(&a);
+    maps.native_availability
+        .insert(ArtifactId([0; 32]), contribution_receipt_row(0, &values[2]));
+    take_native_fact_work();
+    let b = PublicationNativeFacts::maintain(Some(&a), maps.clone()).unwrap();
+    assert_eq!(take_native_fact_work().contribution_receipts_pruned, 1);
+    assert_contribution_receipts(&b, &maps);
+    drop(a);
+    assert!(
+        a_owner.upgrade().is_none(),
+        "successors cannot retain predecessor owners"
+    );
+    assert!(
+        a_bytes.upgrade().is_none(),
+        "removed contribution wire is not a standing cache"
+    );
+    maps.native_availability
+        .insert(ArtifactId([0; 32]), contribution_receipt_row(0, &values[1]));
+    let a_again = PublicationNativeFacts::maintain(Some(&b), maps.clone()).unwrap();
+    assert_eq!(
+        a_again.contribution_receipts.values().next().unwrap().wire,
+        Some(a_cid)
+    );
+    assert_contribution_receipts(&a_again, &maps);
+    let wire = fvm_ipld_encoding::to_vec(a_again.as_ref()).unwrap();
+    let restored: PublicationNativeFacts = fvm_ipld_encoding::from_slice(&wire).unwrap();
+    assert_contribution_receipts(&restored, &maps);
+    let cid = restored
+        .contribution_receipts
+        .values()
+        .next()
+        .unwrap()
+        .wire
+        .unwrap();
+    let bytes = Arc::downgrade(&restored.receipt.frontier.blocks[&cid].bytes);
+    let restored = Arc::new(restored);
+    maps.native_availability.remove(&ArtifactId([0; 32]));
+    let empty = PublicationNativeFacts::maintain(Some(&restored), maps.clone()).unwrap();
+    drop(restored);
+    assert!(
+        bytes.upgrade().is_none(),
+        "last reference removal releases recovered bytes"
+    );
+    assert!(empty.contribution_receipts.is_empty());
+    assert_contribution_receipts(&empty, &maps);
+}
+
+#[test]
+fn native_contribution_receipts_refuse_wrong_keys_and_missing_block_custody() {
+    let (mut maps, values) = contribution_receipt_fixture(8);
+    let row = contribution_receipt_row(0, &values[0]);
+    maps.native_availability.insert(row.original, row);
+    let held = PublicationNativeFacts::maintain(None, maps.clone()).unwrap();
+    let mut wrong = maps.clone();
+    let row = wrong
+        .native_availability
+        .get_mut(&ArtifactId([0; 32]))
+        .unwrap();
+    row.contributions = [([255; 32], values[0].clone())].into_iter().collect();
+    assert!(PublicationNativeFacts::maintain(Some(&held), wrong).is_err());
+    let id = values[0].identity().unwrap();
+    let mut collision = maps.clone();
+    collision
+        .native_availability
+        .get_mut(&ArtifactId([0; 32]))
+        .unwrap()
+        .contributions
+        .insert(id, values[2].clone());
+    assert!(PublicationNativeFacts::maintain(Some(&held), collision).is_err());
+    let empty = ReachableBlocks::default();
+    let mut writer = Materializer::new(&empty);
+    writer.native_contributions = held.contribution_receipts.clone();
+    assert!(matches!(
+        writer.materialize_native_contribution(id, &values[0]),
+        Err(SnapshotError::MissingBlock(_))
+    ));
+    assert_contribution_receipts(&held, &maps);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+    #[test]
+    fn native_contribution_receipt_histories_match_independent_wire_and_reference_oracles(
+        nodes in 2u8..24,
+        edits in prop::collection::vec((0u8..8, prop::option::of(0usize..4)), 1..40),
+    ) {
+        let (mut maps, values) = contribution_receipt_fixture(nodes);
+        let mut held = PublicationNativeFacts::maintain(None, maps.clone()).unwrap();
+        for (row, choice) in edits {
+            match choice {
+                Some(value) => { maps.native_availability.insert(ArtifactId([row; 32]), contribution_receipt_row(row, &values[value])); }
+                None => { maps.native_availability.remove(&ArtifactId([row; 32])); }
+            }
+            held = PublicationNativeFacts::maintain(Some(&held), maps.clone()).unwrap();
+            assert_contribution_receipts(&held, &maps);
+        }
+    }
+}
