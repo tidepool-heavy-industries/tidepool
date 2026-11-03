@@ -73,6 +73,13 @@ fn published_source_composition_preserves_sealed_selection_across_repeated_impor
         .products()
         .published_source_original_selection("other-revision", &fixture.root.descriptor.owner)
         .unwrap();
+    assert!(matches!(
+        source.published_source_original_selections_for_support(
+            alternative.context().compiler_source_support()
+        ),
+        Err(CompileError::ExtractFailed(detail))
+            if detail == "exact declaration context: publication lexical evidence differs from its retained compiler role"
+    ));
     assert!(
         source
             .as_ref()
@@ -345,6 +352,7 @@ fn check_publication_foreign_native_scopes(fixture: &CompiledPublicationFixture)
         );
     };
     assert_target_selection(&held);
+    check_eager_publication_selection_work(&held, &genuine_groups, &imports);
 
     // Attach DATA before the real publication narrowing and endorsement owners
     // run. The immutable birth may retain those groups without acquiring their
@@ -538,6 +546,95 @@ fn check_publication_foreign_native_scopes(fixture: &CompiledPublicationFixture)
             "{name} scope substitution must reach exact publication authentication: {error:?}"
         );
         assert_target_selection(&recovered);
+    }
+}
+
+/// Exercise both production consumers with genuine publication/native owners.
+/// Filtering must not remove eager construction or validation of unused roles.
+fn check_eager_publication_selection_work(
+    context: &ExactDeclarationContext,
+    groups: &BTreeSet<crate::artifact_inventory::NativeGroupBinding>,
+    imports: &[crate::certified_products::PendingImportOwner],
+) {
+    let measure = |action: &mut dyn FnMut() -> Vec<Arc<PublishedSourceOriginalSelection>>| {
+        PUBLICATION_WORK.with(|work| *work.borrow_mut() = PublicationWork::default());
+        let selected = action();
+        let work = PUBLICATION_WORK.with(|work| *work.borrow());
+        (selected, work)
+    };
+    let (all, eager) = measure(&mut || context.published_source_original_selections().unwrap());
+    assert_eq!(all.len(), 1);
+    assert_eq!(eager.contexts, all.len());
+    let empty_support = crate::artifact_inventory::CompilerSourceSupport::empty();
+    let (unused, support_work) = measure(&mut || {
+        context
+            .published_source_original_selections_for_support(&empty_support)
+            .unwrap()
+    });
+    assert!(unused.is_empty());
+    assert_eq!(
+        support_work, eager,
+        "unused support candidates still cross every eager owner"
+    );
+    let (selected, _) = measure(&mut || {
+        context
+            .published_source_original_selections_for_support(context.compiler_source_support())
+            .unwrap()
+    });
+    assert_eq!(selected.len(), all.len());
+    assert!(selected[0].same_recorded_facts(&all[0]));
+
+    let (unused, target_work) = measure(&mut || {
+        context
+            .published_source_original_selections_for_target(&BTreeSet::new(), &[])
+            .unwrap()
+    });
+    assert!(unused.is_empty());
+    assert_eq!(
+        target_work, eager,
+        "empty target demand does not skip publication construction"
+    );
+    let (once, once_work) = measure(&mut || {
+        context
+            .published_source_original_selections_for_target(groups, imports)
+            .unwrap()
+    });
+    let repeated = (0..16)
+        .flat_map(|_| imports.iter().cloned())
+        .collect::<Vec<_>>();
+    let (many, many_work) = measure(&mut || {
+        context
+            .published_source_original_selections_for_target(groups, &repeated)
+            .unwrap()
+    });
+    assert_eq!(once.len(), 1);
+    assert_eq!(many.len(), once.len());
+    assert!(many[0].same_recorded_facts(&once[0]));
+    assert_eq!(
+        many_work, once_work,
+        "repeated source imports reuse one lexical union traversal"
+    );
+    assert_eq!(once_work.lexical_indices, eager.lexical_indices + 1);
+    assert!(once_work.lexical_nodes > eager.lexical_nodes);
+
+    // A malformed role remains an error even when neither consumer would select it.
+    // Keep the real source/native ownership; remove only its required lexical root.
+    let malformed = context.clone().rebuild(|facts| {
+        facts.lexical = facts.lexical.replace(Vec::new()).unwrap();
+    });
+    let expected = malformed
+        .published_source_original_selections()
+        .unwrap_err();
+    assert!(matches!(&expected, CompileError::ExtractFailed(detail)
+        if detail.contains("published original loses its exact lexical closure")));
+    for refused in [
+        malformed.published_source_original_selections_for_target(&BTreeSet::new(), &[]),
+        malformed.published_source_original_selections_for_support(&empty_support),
+    ] {
+        assert_eq!(
+            format!("{:?}", refused.unwrap_err()),
+            format!("{expected:?}")
+        );
     }
 }
 

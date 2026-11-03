@@ -160,32 +160,111 @@ impl<'a> PublishedSelectionFacts<'a> {
     }
 }
 
+/// Borrow the current lexical graph for one validation or construction phase.
+/// This index carries no source permission and never survives its context.
+struct PublishedLexicalIndex<'a> {
+    nodes: BTreeMap<&'a ExactModuleIdentity, &'a ExactLexicalNode>,
+}
+
+impl<'a> PublishedLexicalIndex<'a> {
+    fn new(context: &'a ExactDeclarationContext) -> Self {
+        #[cfg(test)]
+        PUBLICATION_WORK.with(|work| work.borrow_mut().lexical_indices += 1);
+        Self {
+            nodes: context
+                .owner
+                .facts
+                .lexical
+                .iter()
+                .map(|node| (&node.owner, node))
+                .collect(),
+        }
+    }
+
+    fn extend_closure(
+        &self,
+        root: &ExactModuleIdentity,
+        selected: &mut BTreeSet<ExactModuleIdentity>,
+    ) -> Result<(), CompileError> {
+        let mut pending = vec![root.clone()];
+        while let Some(owner) = pending.pop() {
+            if selected.insert(owner.clone()) {
+                #[cfg(test)]
+                PUBLICATION_WORK.with(|work| work.borrow_mut().lexical_nodes += 1);
+                let node = self.nodes.get(&owner).ok_or_else(|| failure(format!(
+                    "published original loses its exact lexical closure: missing {}:{} from root {}:{}",
+                    owner.unit, owner.module, root.unit, root.module,
+                )))?;
+                pending.extend(node.imports.iter().cloned());
+            }
+        }
+        Ok(())
+    }
+
+    fn closure(&self, root: &ExactModuleIdentity) -> Result<Vec<ExactLexicalNode>, CompileError> {
+        let mut selected = BTreeSet::new();
+        self.extend_closure(root, &mut selected)?;
+        Ok(selected
+            .into_iter()
+            .map(|owner| (*self.nodes[&owner]).clone())
+            .collect())
+    }
+}
+
+struct PublishedRootInputs {
+    artifacts: Vec<ArtifactId>,
+    lexical: Vec<ExactLexicalNode>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PublicationWork {
+    lexical_indices: usize,
+    lexical_nodes: usize,
+    role_lookups: usize,
+    contexts: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PUBLICATION_WORK: std::cell::RefCell<PublicationWork> = Default::default();
+}
+
 impl ExactDeclarationContext {
-    fn published_artifact_roots(
+    fn published_root_inputs(
         &self,
         root: &ExactModuleIdentity,
         original: ArtifactId,
-    ) -> Result<Vec<ArtifactId>, CompileError> {
+        lexical_index: &PublishedLexicalIndex<'_>,
+    ) -> Result<PublishedRootInputs, CompileError> {
         let metadata = self
             .owner
             .facts
             .compiler_support
             .artifacts()
             .metadata_snapshot();
-        let roles = self.owner.facts.compiler_support.projection().roles();
-        let issued = roles.iter().find_map(|role| match role {
+        let roles = self
+            .owner
+            .facts
+            .compiler_support
+            .projection()
+            .snapshot_roles();
+        let issued = roles.get(root).and_then(|role| match role {
             CompilerInputRole::PublishedSourceOriginal {
                 original: selected,
                 selection,
                 ..
-            } if *selected == original => Some(selection.clone()),
+            } if *selected == original => Some(selection),
             _ => None,
         });
         let mut roots = BTreeSet::from([original]);
-        for node in self.published_lexical_closure(root)? {
+        let lexical = lexical_index.closure(root)?;
+        for node in &lexical {
+            #[cfg(test)]
+            PUBLICATION_WORK.with(|work| work.borrow_mut().role_lookups += 1);
             let role = roles
-                .iter()
-                .find(|role| {
+                .get(&node.owner)
+                .filter(|role| {
                     metadata
                         .artifacts
                         .get(&role.interface())
@@ -197,12 +276,8 @@ impl ExactDeclarationContext {
             roots.insert(role.interface());
             // Completed source selection follows the issuer's compiler namespace,
             // independently of the executable groups demanded so far.
-            if let Some(dependency) = role.original().filter(|id| match &issued {
-                Some(selection) => selection
-                    .graph_selection()
-                    .namespace
-                    .iter()
-                    .any(|binding| binding.artifact == *id),
+            if let Some(dependency) = role.original().filter(|id| match issued {
+                Some(selection) => selection.snapshot().namespace.contains_key(id),
                 None => self
                     .owner
                     .facts
@@ -213,42 +288,25 @@ impl ExactDeclarationContext {
                 roots.insert(dependency);
             }
         }
-        Ok(roots.into_iter().collect())
-    }
-    fn published_lexical_closure(
-        &self,
-        root: &ExactModuleIdentity,
-    ) -> Result<Vec<ExactLexicalNode>, CompileError> {
-        let graph = self
-            .owner
-            .facts
-            .lexical
-            .iter()
-            .map(|node| (&node.owner, node))
-            .collect::<BTreeMap<_, _>>();
-        let mut pending = vec![root.clone()];
-        let mut selected = BTreeSet::new();
-        while let Some(owner) = pending.pop() {
-            if selected.insert(owner.clone()) {
-                let node = graph
-                    .get(&owner)
-                    .ok_or_else(|| failure(format!(
-                        "published original loses its exact lexical closure: missing {}:{} from root {}:{}",
-                        owner.unit, owner.module, root.unit, root.module,
-                    )))?;
-                pending.extend(node.imports.iter().cloned());
-            }
-        }
-        Ok(selected
-            .into_iter()
-            .map(|owner| (*graph[&owner]).clone())
-            .collect())
+        Ok(PublishedRootInputs {
+            artifacts: roots.into_iter().collect(),
+            lexical,
+        })
     }
 
     fn published_selection_sha256(
         &self,
         root: &ExactModuleIdentity,
         facts: &PublishedSelectionFacts<'_>,
+    ) -> Result<[u8; 32], CompileError> {
+        self.published_selection_sha256_with_index(root, facts, &PublishedLexicalIndex::new(self))
+    }
+
+    fn published_selection_sha256_with_index(
+        &self,
+        root: &ExactModuleIdentity,
+        facts: &PublishedSelectionFacts<'_>,
+        lexical_index: &PublishedLexicalIndex<'_>,
     ) -> Result<[u8; 32], CompileError> {
         let interface = facts.interface;
         let original = &facts.original;
@@ -261,12 +319,13 @@ impl ExactDeclarationContext {
                 "published selection lacks its source revision identity",
             ));
         }
+        let inputs = self.published_root_inputs(root, *original, lexical_index)?;
         let closure = self
             .owner
             .facts
             .compiler_support
             .artifacts()
-            .select_issued(self.published_artifact_roots(root, *original)?, selection)?;
+            .select_issued(inputs.artifacts, selection)?;
         let metadata = closure.metadata_snapshot();
         let entry = metadata
             .artifacts
@@ -344,7 +403,7 @@ impl ExactDeclarationContext {
             metadata.artifacts.keys().copied().collect::<Vec<_>>(),
             closure.selected_native_groups(),
             selection.observation_digest()?,
-            self.published_lexical_closure(root)?,
+            inputs.lexical,
         ))
         .map_err(failure)?;
         Ok(Sha256::digest(bytes).into())
@@ -429,6 +488,7 @@ impl ExactDeclarationContext {
             .compiler_support
             .artifacts()
             .metadata_snapshot();
+        let lexical_index = PublishedLexicalIndex::new(self);
         for role in roles {
             if let CompilerInputRole::PublishedSourceOriginal {
                 interface,
@@ -443,7 +503,9 @@ impl ExactDeclarationContext {
                     .descriptor
                     .owner;
                 let facts = PublishedSelectionFacts::from_role(&role)?;
-                if self.published_selection_sha256(root, &facts)? != *selection_sha256 {
+                if self.published_selection_sha256_with_index(root, &facts, &lexical_index)?
+                    != *selection_sha256
+                {
                     return Err(failure(
                         "published original selection differs from its issued closure",
                     ));
@@ -458,13 +520,12 @@ impl ExactDeclarationContext {
         &self,
         support: &crate::artifact_inventory::CompilerSourceSupport,
     ) -> Result<Vec<Arc<PublishedSourceOriginalSelection>>, CompileError> {
-        let selections = self
-            .published_source_original_selections()?
+        let publications = self.published_source_original_selections()?;
+        let roles = support.projection().snapshot_roles();
+        let selections = publications
             .into_iter()
             .filter(|selection| {
-                support
-                    .projection()
-                    .snapshot_roles()
+                roles
                     .get(selection.public_root())
                     .is_some_and(CompilerInputRole::is_published_source_original)
             })
@@ -496,6 +557,7 @@ impl ExactDeclarationContext {
             .compiler_support
             .artifacts()
             .metadata_snapshot();
+        let lexical_index = PublishedLexicalIndex::new(self);
         self.owner
             .facts
             .compiler_support
@@ -519,7 +581,8 @@ impl ExactDeclarationContext {
                 ))
             })
             .map(|(root, original, revision)| {
-                let context = self.published_context_for_root(&root, original)?;
+                let context =
+                    self.published_context_for_root_with_index(&root, original, &lexical_index)?;
                 Ok(Arc::new(PublishedSourceOriginalSelection {
                     context: Arc::new(context),
                     revision,
@@ -552,6 +615,7 @@ impl ExactDeclarationContext {
         timing.advance("target_lexical_selection");
         let compiler = self.compiler_metadata_snapshot()?;
         let mut lexical = BTreeSet::new();
+        let mut lexical_index = None;
         for import in imports {
             if let crate::certified_products::PendingImportOwner::Source { owner, .. } = import {
                 let root = ExactModuleIdentity {
@@ -574,11 +638,9 @@ impl ExactDeclarationContext {
                 // Notebook declaration implementations are native dependencies,
                 // not public source lexical carriers. Their issued native group
                 // closure still participates in publication selection below.
-                lexical.extend(
-                    self.published_lexical_closure(&root)?
-                        .into_iter()
-                        .map(|node| node.owner),
-                );
+                lexical_index
+                    .get_or_insert_with(|| PublishedLexicalIndex::new(self))
+                    .extend_closure(&root, &mut lexical)?;
             }
         }
         timing.advance("filter_exact_issuers");
@@ -603,8 +665,25 @@ impl ExactDeclarationContext {
         root: &ExactModuleIdentity,
         original: ArtifactId,
     ) -> Result<Self, CompileError> {
-        let roots = self.published_artifact_roots(root, original)?;
-        let lexical = self.published_lexical_closure(root)?;
+        self.published_context_for_root_with_index(
+            root,
+            original,
+            &PublishedLexicalIndex::new(self),
+        )
+    }
+
+    fn published_context_for_root_with_index(
+        &self,
+        root: &ExactModuleIdentity,
+        original: ArtifactId,
+        lexical_index: &PublishedLexicalIndex<'_>,
+    ) -> Result<Self, CompileError> {
+        #[cfg(test)]
+        PUBLICATION_WORK.with(|work| work.borrow_mut().contexts += 1);
+        let PublishedRootInputs {
+            artifacts: roots,
+            lexical,
+        } = self.published_root_inputs(root, original, lexical_index)?;
         let owners = lexical.iter().map(|node| node.owner.clone()).collect();
         let compiler_support = self
             .owner
