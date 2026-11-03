@@ -2570,6 +2570,52 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
     unless (observations (settled disabled withdrawn) == observations (settled cold withdrawn)
         && encoded (settled disabled withdrawn) == encoded (settled cold withdrawn)) $
       fail "timing changed actual original product outcomes, omissions or retained bytes"
+  requestPrepared <- case filter ((== requestOwner) . pmModule) modules of
+    [value] -> pure value
+    _ -> fail "site closure control lacks its actual compiled original owner"
+  let requestIdentity = SymbolIdentity "main" "OriginalTextRequest" "value" "siteRequest" Nothing
+      unrelatedIdentity = SymbolIdentity "projection-test-unselected" "Unselected" "value" "absent" Nothing
+      projectSummary selected = projectCachedOriginalHomeModuleProducts
+        (pprNativeInputBasis produced) cache env interfaces selected requestPrepared
+      directSummary selected = settled
+        [(False,projectRawOriginalHomeModuleProducts (pprNativeInputBasis produced)
+          env interfaces selected requestPrepared)] Set.empty
+      checkSummary label selected expectedHit = do
+        row@(hit,_) <- projectSummary selected
+        let actual = settled [row] Set.empty
+            expected = directSummary selected
+        unless (hit == expectedHit && observations actual == observations expected
+            && encoded actual == encoded expected) $
+          fail ("original projection input summary changed " ++ label)
+  requestIdentities <- either (fail . show) pure (preparedTopIdentities [requestPrepared])
+  unless (requestIdentity `elem` requestIdentities) $
+    fail "projection summary control lacks its genuine relevant top binder"
+  checkSummary "unchanged physical input" context True
+  checkSummary "irrelevant entry and generation normalization"
+    (context {projectionEntry=unrelatedIdentity,
+      projectionRetainedGenerations=Map.insert unrelatedIdentity 91 (projectionRetainedGenerations context)}) True
+  forM_ [17,18] $ \generation -> do
+    let selected = context {projectionRetainedGenerations=
+          Map.insert requestIdentity generation (projectionRetainedGenerations context)}
+    checkSummary "changed relevant generation" selected False
+    checkSummary "warm relevant generation" selected True
+  let withRoot = context {projectionAuxiliaryRoots=requestIdentity : projectionAuxiliaryRoots context}
+  unless (requestIdentity `notElem` projectionAuxiliaryRoots context) $
+    fail "projection summary auxiliary-root control is already selected"
+  checkSummary "changed relevant auxiliary root" withRoot False
+  checkSummary "warm relevant auxiliary root" withRoot True
+  let emptyPrepared = filterPreparedBindings (const False) requestPrepared
+      projectEmpty = projectCachedOriginalHomeModuleProducts
+        (pprNativeInputBasis produced) cache env interfaces context emptyPrepared
+  (emptyHit,emptyRaw) <- projectEmpty
+  (emptyWarmHit,emptyWarmRaw) <- projectEmpty
+  let emptyDirect = projectRawOriginalHomeModuleProducts (pprNativeInputBasis produced)
+        env interfaces context emptyPrepared
+      emptyExpected = settled [(False,emptyDirect)] Set.empty
+  unless (not emptyHit && emptyWarmHit
+      && all (\raw -> observations (settled [(False,raw)] Set.empty) == observations emptyExpected
+        && encoded (settled [(False,raw)] Set.empty) == encoded emptyExpected) [emptyRaw,emptyWarmRaw]) $
+    fail "projection summary conflated a same-owner changed prepared body"
   let retainedEncodings products =
         [(owner,groups) | (owner,Right groups) <- preparedModuleProductEncodings products]
   unless (map (\(owner,groups) -> (owner,map projectedGroupEncodingInput groups))
@@ -2626,9 +2672,6 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
       fail ("effectful original lost " ++ label ++ ": expected="
         ++ show (map ysSite expectedSites) ++ ", native=" ++ show (map ysSite nativeSites)
         ++ ", wire=" ++ show (wireSites coldProducts))
-  requestPrepared <- case filter ((== requestOwner) . pmModule) modules of
-    [value] -> pure value
-    _ -> fail "site closure control lacks its actual compiled original owner"
   -- Each prepared module retains siblings it defines, rather than imports.
   -- Resolve the real defining Id from this compilation's prepared owners.
   sibling <- maybe (fail "site closure control lacks the actual typed currentRequest sibling") pure

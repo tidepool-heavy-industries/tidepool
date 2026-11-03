@@ -445,6 +445,22 @@ evictOriginalProjectionMatching :: OriginalProjectionCache -> (Module -> Bool) -
 evictOriginalProjectionMatching (OriginalProjectionCache entries) stale =
   modifyMVar_ entries (pure . Map.filterWithKey (\owner _ -> not (stale owner)))
 
+-- The cache key and raw lowering consume one summary of the same prepared
+-- object. Fields stay lazy until the existing key/projection forcing boundary.
+data OriginalProjectionInputs = OriginalProjectionInputs
+  PreparedModule (Set Name) (Set SymbolIdentity) (Set SymbolIdentity)
+
+originalProjectionInputs :: PreparedModule -> OriginalProjectionInputs
+originalProjectionInputs prepared = OriginalProjectionInputs prepared names symbols tops
+  where
+    facts = extractPreparedFacts (pmModule prepared) (map fst (pmBindings prepared))
+    identifiers = preparedReferencedIds facts ++ concatMap snd (preparedClosureCaptures facts)
+      ++ [binder | (binding,_) <- pmBindings prepared, binder <- topBinders binding]
+    identities = preparedTopIdentityBindings [prepared]
+    names = Set.fromList (map varName identifiers)
+    symbols = Set.fromList (Map.elems identities ++ map (idSymbol "value") identifiers)
+    tops = Set.fromList (Map.elems identities)
+
 normalizeOriginalProjectionContext :: Set Name -> Set SymbolIdentity -> Set SymbolIdentity
   -> ProjectionContext -> ProjectionContext
 normalizeOriginalProjectionContext names symbols tops context = context
@@ -483,18 +499,11 @@ projectCachedOriginalHomeModuleProducts basis cache@(OriginalProjectionCache ent
     let owner = pmModule prepared
         homes = hsc_all_home_unit_ids env
         hasInterface = maybe False ((== owner) . mi_module) (Map.lookup (moduleName owner) interfaces)
-        identities = preparedTopIdentityBindings [prepared]
-        facts = extractPreparedFacts owner (map fst (pmBindings prepared))
-        identifiers = preparedReferencedIds facts
-          ++ concatMap snd (preparedClosureCaptures facts)
-          ++ [binder | (binding,_) <- pmBindings prepared, binder <- topBinders binding]
-        names = Set.fromList (map varName identifiers)
-        symbols = Set.fromList (Map.elems identities ++ map (idSymbol "value") identifiers)
-        tops = Set.fromList (Map.elems identities)
+        inputs@(OriginalProjectionInputs _ names symbols tops) = originalProjectionInputs prepared
         normalized = normalizeOriginalProjectionContext names symbols tops context
     enabled <- readTimingEnabled
     observation <- newProjectionObservation enabled
-    let RawModuleProducts semantics _ = projectRawOriginalHomeModuleProducts basis env interfaces normalized prepared
+    let RawModuleProducts semantics _ = projectOriginalHomeModuleInputs basis env interfaces normalized inputs
     raw <- forceRawModuleProducts (RawModuleProducts semantics observation)
     modifyMVar_ entries (pure . Map.insertWith (++) owner
       [OriginalProjectionEntry identity names symbols tops normalized homes hasInterface
@@ -504,21 +513,20 @@ projectCachedOriginalHomeModuleProducts basis cache@(OriginalProjectionCache ent
 projectRawOriginalHomeModuleProducts :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
   -> ProjectionContext -> PreparedModule -> RawModuleProducts
 projectRawOriginalHomeModuleProducts basis env interfaces suppliedContext prepared =
+  let inputs@(OriginalProjectionInputs _ names symbols tops) = originalProjectionInputs prepared
+      context = normalizeOriginalProjectionContext names symbols tops
+        (suppliedContext {projectionCurrentOriginals = basisOriginalBindings basis})
+  in projectOriginalHomeModuleInputs basis env interfaces context inputs
+
+projectOriginalHomeModuleInputs :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
+  -> ProjectionContext -> OriginalProjectionInputs -> RawModuleProducts
+projectOriginalHomeModuleInputs basis env interfaces context (OriginalProjectionInputs prepared _ _ _) =
   RawModuleProducts (case original of
     Just (Left reason) -> RejectedOriginalModule owner (NativeInventoryProjectionError reason)
     Just (Right groups) -> OriginalModuleSemantics owner groups
     Nothing -> ExecutableModuleSemantics owner executable) Nothing
   where
     owner = pmModule prepared
-    facts = extractPreparedFacts owner (map fst (pmBindings prepared))
-    identifiers = preparedReferencedIds facts ++ concatMap snd (preparedClosureCaptures facts)
-      ++ [binder | (binding,_) <- pmBindings prepared, binder <- topBinders binding]
-    identities = preparedTopIdentityBindings [prepared]
-    names = Set.fromList (map varName identifiers)
-    symbols = Set.fromList (Map.elems identities ++ map (idSymbol "value") identifiers)
-    tops = Set.fromList (Map.elems identities)
-    context = normalizeOriginalProjectionContext names symbols tops
-      (suppliedContext {projectionCurrentOriginals = basisOriginalBindings basis})
     isHome modul = toUnitId (moduleUnit modul) `Set.member` hsc_all_home_unit_ids env
     original = case Map.lookup (moduleName owner) interfaces of
       Just interface | pmCoverage prepared == CompleteSourceModule && isHome owner
