@@ -145,6 +145,21 @@ verifyModuleEvidenceProjection = do
           (error "module evidence plan evaluated an unselected node")
           (typeGraphNodes (pmTypeGraph shared)) } })
     assert (poisoned == actual) "unselected node changed shared evidence projection"
+    -- Unsupported template fields make this declaration opaque. Its removed
+    -- constructor subgraph must not subsequently force symbolic field recipes.
+    let templates = [key | (key, TypeConstructorTemplate _) <-
+          IntMap.toList (typeGraphNodes (pmTypeGraph shared))]
+        opaqueInput = shared { preparedTypeGraph = (pmTypeGraph shared)
+          { typeGraphEdges = foldr (\key -> IntMap.insert key
+              [(TypeField 0 (BoxedRep Nothing), firstRoot)])
+              (typeGraphEdges (pmTypeGraph shared)) templates } }
+    assert (not (null templates)) "opacity control has no constructor templates"
+    opaque <- project opaqueInput
+    assert (all (any (\node -> case node of
+        TypeDeclaration _ _ (OpaqueDeclaration _ "representation") _ -> True
+        _ -> False) . IntMap.elems . typeGraphNodes . projectedTypes . projectedBody) opaque)
+      "unsupported selected template did not become opaque before dropped-edge lowering"
+    compareFilterOracle context opaqueInput
     selected <- either (fail . show) pure (projectPreparedModuleGroupsSelected context
       shared (Just (Set.singleton 0)))
     assert (selected == take 1 actual) "selected shared group changed under sibling projection"
