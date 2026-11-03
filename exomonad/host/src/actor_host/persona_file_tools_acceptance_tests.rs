@@ -41,7 +41,10 @@ fn presented_json(output: &Value) -> Value {
     );
     assert_eq!(output["total"], 1, "{output}");
     assert_eq!(output["nextIndex"], 1, "{output}");
-    let [receipt] = output["items"].as_array().unwrap().as_slice() else {
+    let items = output["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("named tool omitted item receipts: {output}"));
+    let [receipt] = items.as_slice() else {
         panic!("named tool must retain one receipt: {output}");
     };
     assert_eq!(receipt["index"], 0, "{output}");
@@ -51,8 +54,11 @@ fn presented_json(output: &Value) -> Value {
         "{output}"
     );
     assert_eq!(receipt["presentation"]["status"], "published", "{output}");
-    serde_json::from_str(receipt["output"].as_str().unwrap())
-        .expect("presentJson must retain a JSON value")
+    let presented = receipt["output"]
+        .as_str()
+        .unwrap_or_else(|| panic!("named tool omitted its presentation: {output}"));
+    serde_json::from_str(presented)
+        .unwrap_or_else(|error| panic!("presentJson retained invalid JSON: {error}; {output}"))
 }
 
 fn published(output: &Value, path: &std::path::Path, bytes: &str) -> Value {
