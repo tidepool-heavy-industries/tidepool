@@ -535,6 +535,18 @@ fn ordered_custody_shared_home_cohorts_preserve_exact_occurrences_through_recove
             })
             .unwrap();
         let observed = work.snapshot();
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "ordered_custody_home_cohort": width,
+                "view_constructions": observed.get(HostWorkCounter::ArtifactViewConstruction),
+                "exact_selection_node_visits": observed.get(HostWorkCounter::ExactSelectionNodeVisit),
+                "ordered_topology_visits": observed.get(HostWorkCounter::OrderedCustodyTopologyVisit),
+                "ordered_pushes": observed.get(HostWorkCounter::OrderedCustodyPush),
+                "ordered_topology_reuses": observed.get(HostWorkCounter::OrderedCustodyTopologyReuse),
+                "ordered_finishes": observed.get(HostWorkCounter::OrderedCustodyFinish),
+            })
+        );
         assert_eq!(
             observed.get(HostWorkCounter::ArtifactViewConstruction),
             1,
