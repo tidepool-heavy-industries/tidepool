@@ -3463,6 +3463,14 @@ fn closed_support_merges_borrow_incoming_contribution_receipts_and_release_owner
         }
         .unwrap();
         let work = take_native_fact_work();
+        let cold = PublicationNativeFacts::maintain(None, merged.native_fact_owner().maps.clone())
+            .unwrap();
+        assert_eq!(
+            merged.native_fact_owner().commitment(),
+            cold.commitment(),
+            "donor transport changes work, not the canonical result"
+        );
+        drop(cold);
         assert!(
             work.donor_contributions > 0,
             "actual support composition must forward the incoming closed owner"
