@@ -103,7 +103,7 @@ import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..)
 import Tidepool.PreparedRecovery
   ( RecoveryFailure, RecoveredClosure(..), newPreparedRecoveryWithDemandAndReuse
   , preparedRecoveryClosure, requirePreparedRecoveryPublication )
-import Tidepool.Timing (CompilerTiming, CompilerTimingOwner(..), CompilerTimingPhase(..), CompilerWorkCount(..), withCompilerTiming, measureCompilerTimingPhase, countCompilerWork, readTimingEnabled, timePhase)
+import Tidepool.Timing (CompilerTiming, CompilerTimingOwner(..), CompilerTimingPhase(..), CompilerWorkCount(..), withCompilerTiming, measureCompilerTimingPhase, countCompilerWork, readTimingEnabled, timePhase, timeDetailPhase)
 import Tidepool.Logging (LogValue(..), logTrace, readLogger)
 import Tidepool.ExtractRequest
 import Tidepool.Introspection (InspectionWork, InspectionResult, runInspectionGhc)
@@ -767,7 +767,8 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
         authority : _ -> Just authority
         [] -> Nothing)
     let priorNative = prior >>= worldStagePriorOriginals
-    firstContext <- maybe (pure baseContext) (\inputs -> withWorldStageBindings inputs baseContext) prior
+    firstContext <- timeDetailPhase timing "world_projection" "stage_bindings" $
+      maybe (pure baseContext) (\inputs -> withWorldStageBindings inputs baseContext) prior
     let contextFor target = firstContext
           { projectionEntry = (projectionEntry firstContext) {symbolOccurrence = T.pack target} }
     let exactProducts = maybe [] scopeAvailableOriginalProducts exactScope
@@ -1036,7 +1037,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
       forM_ (Map.lookup owner selected) $ \old -> unless (artifactSha256 old == artifactSha256 body)
         (fail "targets disagree on their actual package interface capture")
       pure (Map.insert owner body selected)) known (Map.toAscList additions)) Map.empty packageTargets
-    completedContext <- case intent of
+    completedContext <- timeDetailPhase timing "world_projection" "package_targets" $ case intent of
       PortableExecutable -> pure Nothing
       NativeOriginals -> do
         provenance <- preparedCompilationNativeProvenance completion
