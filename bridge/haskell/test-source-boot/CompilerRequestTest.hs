@@ -1,5 +1,5 @@
 {-# LANGUAGE ScopedTypeVariables #-}
-module CompilerRequestTest (workerRequestAdmissionBeforeEffects, nativeReceiptIdentityChecks, nativePackageOutputChecks, packageTargetRootDriftRefusal, originalUseClosureChecks, nativeOutputProvenanceChecks, completedRequestHistories, completedRequestCancellation, completedRequestRelease, completedRequestOwnerBoundaries, recoveryOutputPublicationHistory, completedRequestScopeRelease, checkedRequestOwnerBoundaries, compilerScopeCleanupFailure, checkedPublicModuleHistories, worldAcquisitionDiagnostics, worldRequestSlotBoundaries, worldRequestBoundaries, worldMaterializationBoundaries) where
+module CompilerRequestTest (workerRequestAdmissionBeforeEffects, nativeReceiptIdentityChecks, nativePackageOutputChecks, packageTargetRootDriftRefusal, originalUseClosureChecks, nativeOutputProvenanceChecks, completedRequestHistories, completedRequestCancellation, completedRequestRelease, completedRequestOwnerBoundaries, recoveryOutputPublicationHistory, packageRecoveryUniverseIsolation, completedRequestScopeRelease, checkedRequestOwnerBoundaries, compilerScopeCleanupFailure, checkedPublicModuleHistories, worldAcquisitionDiagnostics, worldRequestSlotBoundaries, worldRequestBoundaries, worldMaterializationBoundaries) where
 
 import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.RequestCompletion
@@ -53,7 +53,8 @@ import Tidepool.CompilerRequest
 import Tidepool.ExtractRequest
 import Tidepool.GhcPipeline
 import Tidepool.ExecutionProjection (packageTargetGroups, projectedPackageModule, projectedPackageInterfaceBody)
-import Tidepool.FatIface (lookupOwnerInterface, sameOwnerInterfaceContext)
+import Tidepool.FatIface (lookupOwnerInterface, sameOwnerInterfaceContext, newOwnerInterfaceCache)
+import Tidepool.PreparedStg (newPreparedBodyCache, newPreparedComponentUnitsPreparerWithPackages, PackagePreparationFailure(..))
 import qualified Tidepool.ExecutionSchema as Wire
 import Tidepool.ExecutionSchema (WireProgram(..), SymbolIdentity(..), Group(..), TopBinding(..))
 import Tidepool.DependencyEvidence (DependencyEvidence(..), DependencyModule(..))
@@ -913,6 +914,23 @@ completedRequestOwnerBoundaries = withRequestFixture $ \scope request work -> do
   finishPreparedSourceOutput receipt
   noOutputChanges directoryA $ requirePurpose (writePreparedRequestProducts interfacesA contextA artifactsA)
   noOutputChanges directoryA $ requirePurpose (finishPreparedSourceOutput receipt)
+
+packageRecoveryUniverseIsolation :: IO ()
+packageRecoveryUniverseIsolation = do
+  packages <- withRequestFixture $ \_ request work -> do
+    completion <- compileA request work
+    withPreparedCompilation completion $ \_ workspace _ _ -> pure (compilerPackagePreparation workspace)
+  withRequestFixture $ \_ request work -> do
+    completion <- compileA request work
+    withPreparedCompilation completion $ \prepared _ _ _ -> do
+      owners <- newOwnerInterfaceCache
+      bodies <- newPreparedBodyCache
+      outcome <- try (void (newPreparedComponentUnitsPreparerWithPackages packages
+        (prHscEnv (pprPipelineResult prepared)) owners bodies))
+      case outcome of
+        Left PackagePreparationNameCacheMismatch -> pure ()
+        Left other -> fail ("foreign package preparation failed at the wrong boundary: " ++ show other)
+        Right () -> fail "package preparation accepted a different actual compiler NameCache"
 
 -- The expected publication boundary is observable through independently issued
 -- defining contexts and actual package work, not through a test-only cache hook.

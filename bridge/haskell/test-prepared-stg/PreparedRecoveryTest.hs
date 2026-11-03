@@ -109,6 +109,7 @@ import Tidepool.CertifiedProducts (resolvePackageGlobal)
 import Tidepool.PreparedStg
   ( PreparedCoverage(..), pmModule, pmIdentityResolver, pmCoverage, pmBindings, pmSiteRejections, RecoveredModuleFailure(..)
   , newPreparedBodyCache, freezePreparedBodyCache, restrictPreparedBodySnapshot, thawPreparedBodyCache
+  , newPackagePreparationContext, PackagePreparationFailure(..)
   , prepareModule, acquirePreparedModule, runPreparedModuleTask
   , prepareRecoveredBodies, newPreparedComponentUnitsPreparer, runPreparedComponentTask, preparedComponentModules
   , preparedExpectedEntry, capturePreparedPackageInterfaces )
@@ -1118,6 +1119,11 @@ withRootProjectionFixture action = bracket newDirectory removePathForcibly $ \di
 -- mutable cache from which both were frozen.
 verifyRecoverySnapshotRelease :: HscEnv -> (Module,[CoreBind]) -> (Module,[CoreBind]) -> IO ()
 verifyRecoverySnapshotRelease environment (ownerA,bindingsA) (ownerB,bindingsB) = do
+  refused <- try (newPackagePreparationContext environment >> pure ())
+  case refused of
+    Left PackagePreparationContainsHome -> pure ()
+    Left other -> fail ("HOME package preparation refused at the wrong boundary: " ++ show other)
+    Right () -> fail "request HOME environment acquired package preparation provenance"
   (selectedOwners,selectedBodies,whole,weakB,weakCache,identityA) <- acquire
   performGC
   fullRetainsB <- isJust <$> deRefWeak weakB
