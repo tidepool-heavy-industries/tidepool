@@ -6379,6 +6379,34 @@ impl MaterializationSource {
     }
 }
 
+/// An operation-local ordered set of physical owners. The vector keeps every
+/// address alive and retains the collector's first-observed ordering.
+struct MaterializationCollection<'a> {
+    owners: &'a mut Vec<Arc<crate::declaration_context::RetainedArtifactMaterialization>>,
+    identities: BTreeSet<usize>,
+}
+
+impl<'a> MaterializationCollection<'a> {
+    fn new(
+        owners: &'a mut Vec<Arc<crate::declaration_context::RetainedArtifactMaterialization>>,
+    ) -> Self {
+        let identities = owners
+            .iter()
+            .map(|owner| Arc::as_ptr(owner) as usize)
+            .collect();
+        Self { owners, identities }
+    }
+
+    fn push(
+        &mut self,
+        owner: &Arc<crate::declaration_context::RetainedArtifactMaterialization>,
+    ) {
+        if self.identities.insert(Arc::as_ptr(owner) as usize) {
+            self.owners.push(Arc::clone(owner));
+        }
+    }
+}
+
 /// Operation-local inputs are folded into persistent maps at publication.
 /// Neither parent leases nor a duplicate root list survives in the live owner.
 struct ViewDraft {
@@ -6847,13 +6875,19 @@ impl ViewLease {
         >,
         visited: &mut BTreeSet<MaterializationCacheId>,
     ) -> Result<(), CompileError> {
+        self.collect_inherited_materializations_into(
+            &mut MaterializationCollection::new(materializations),
+            visited,
+        )
+    }
+
+    fn collect_inherited_materializations_into(
+        &self,
+        materializations: &mut MaterializationCollection<'_>,
+        visited: &mut BTreeSet<MaterializationCacheId>,
+    ) -> Result<(), CompileError> {
         for materialization in &self.materialization.fixed {
-            if !materializations
-                .iter()
-                .any(|existing| Arc::ptr_eq(existing, materialization))
-            {
-                materializations.push(Arc::clone(materialization));
-            }
+            materializations.push(materialization);
         }
         let mut pending = self
             .materialization
@@ -6883,12 +6917,7 @@ impl ViewLease {
                 .any(|key| matches!(key, MaterializationKey::Compilation(_)));
             if !parents_visited && !complete {
                 for materialization in &source.fixed {
-                    if !materializations
-                        .iter()
-                        .any(|existing| Arc::ptr_eq(existing, materialization))
-                    {
-                        materializations.push(Arc::clone(materialization));
-                    }
+                    materializations.push(materialization);
                 }
                 // Leaf facts follow all their inherited sources, so an exact
                 // newly promoted leaf overrides a broad historical row.
@@ -6901,12 +6930,7 @@ impl ViewLease {
                 retained.len() as u64,
             );
             for materialization in retained.values() {
-                if !materializations
-                    .iter()
-                    .any(|existing| Arc::ptr_eq(existing, materialization))
-                {
-                    materializations.push(Arc::clone(materialization));
-                }
+                materializations.push(materialization);
             }
         }
         Ok(())
@@ -6922,6 +6946,7 @@ impl ViewLease {
         if !visited.insert(self.materialization.id()) {
             return Ok(());
         }
+        let mut materializations = MaterializationCollection::new(materializations);
         crate::host_work::record_host_work(
             crate::host_work::HostWorkCounter::MaterializationCacheVisit,
             1,
@@ -6931,19 +6956,14 @@ impl ViewLease {
             .keys()
             .any(|key| matches!(key, MaterializationKey::Compilation(_)))
         {
-            self.collect_inherited_materializations(materializations, visited)?;
+            self.collect_inherited_materializations_into(&mut materializations, visited)?;
         }
         crate::host_work::record_host_work(
             crate::host_work::HostWorkCounter::MaterializationCacheEntryVisit,
             retained.len() as u64,
         );
         for materialization in retained.values() {
-            if !materializations
-                .iter()
-                .any(|existing| Arc::ptr_eq(existing, materialization))
-            {
-                materializations.push(Arc::clone(materialization));
-            }
+            materializations.push(materialization);
         }
         Ok(())
     }
