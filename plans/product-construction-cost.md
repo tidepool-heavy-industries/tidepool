@@ -1,93 +1,81 @@
 # Product construction cost
 
-Base: `656352217125d84e3e4a827352f4b8d1a235afc1`. Evidence:
-`/srv/swarm/evidence/inanna/product-construction-wave-20261103`.
+Implemented and qualified at `605bd9c8e529a4e76ed4522fad72e8bc9a293c9e`,
+from base `656352217125d84e3e4a827352f4b8d1a235afc1`.
+Evidence: `/srv/swarm/evidence/inanna/product-construction-wave-20261103`.
 
-## Delivery
+## Implemented contracts
 
-Reduce repeated compiler product construction and native encoding without
-changing supported behavior, wire formats, exact authority or refusal semantics.
-The previous ordered-custody wave reduced structural counters but did not
-demonstrate a production latency improvement. This tranche remains open through
-a measured compiler algorithm repair and integrated production qualification.
+- Compiler projection keys and raw lowering share one lazy prepared-module input
+  summary. Canonical prepared-body reuse carries the exact owner's raw projection
+  alternatives. Every lookup retains full physical/context/generation checks;
+  repeated inheritance does not duplicate alternatives. Canonical-task telemetry
+  reports actual task provenance rather than inferring reuse from dependency changes.
+- Native materialization maintains per-contribution receipts. Both closed-support
+  merge consumers borrow exact selected incoming receipts and their reachable
+  immutable blocks at close. One primary owner still determines the map delta.
+  The resulting frontier prunes unused receipts/blocks without retaining its donor
+  owner. Carried CIDs never authorize execution or broaden selected permissions.
+- TPSTG/TPGRP/TPMOD decode through a bounded borrowed reader directly into typed
+  products. Structural preflight and refusal precedence remain. Opaque group and
+  interface bytes are preserved in canonical outer framing. Each product travels
+  with its issued frame, deleting parallel sidecar joins and the redundant lookup
+  map. Typed storage and scratch indexes are charged before allocation. Bounded
+  rescans remain; this is not a single-byte-pass or exact RSS-accounting claim.
 
-## Parallel owners
+Supported behavior, wire formats, authority checks and resource limits are
+unchanged. No global cache or new recovery authority was introduced.
 
-- Compiler: root owns detailed attribution, integration and the measured repair.
-  The projection-summary worker owns only the duplicate module-summary traversal
-  in ExecutionProjection and its focused controls. Enable existing detailed
-  resource timing and bracket World-stage bindings and final package assembly.
-  Attribute worklist reconstruction, growing-demand projection and final encoding
-  before choosing a replacement. Review its concrete exact-input contract before
-  changing compiler semantics; instrumentation alone is not completion.
-- Native materialization: share materialized contributions within the existing
-  materializer and fact receipt owner. Exact offer plus scoped reachable nodes
-  identify a contribution; CIDs do not authorize execution. Carry required blocks
-  into the current frontier, prune unused receipt entries, and never retain a
-  whole predecessor owner/frontier as receipt backing. Preserve wire roots.
-- Direct decoder: one bounded typed grammar for TPSTG/TPGRP and the TPMOD envelope;
-  remove generic Value intermediates on these paths. Keep allocation-free full
-  structural preflight and existing rejection precedence. Preserve opaque group
-  and interface bytes verbatim inside canonical singleton module framing.
-  Pair products with their sidecars, deleting parallel vectors/positional joins.
-  Charge typed storage and traversal work before allocation, preserving
-  format/resource limits; these operational charges are not exact RSS accounting.
+## Qualification
 
-Certification may reuse carried issuer facts, never remembered success on
-mutable files. No global cache, raised limits or support cuts.
+The final production bundle compiled. All 19 joined native controls passed with
+confirmed process/compiler cleanup; decoder qualification includes 83 focused
+controls and the 1,004-program Haskell/GHC corpus. Raw projection inheritance,
+the existing World history and frontend identity controls passed. Independent
+source review accepted the joined revision. Removing donor forwarding fails its
+cost oracle after cold-result equality passes; a separate wrong-subset mutation
+is detected by the independent wire oracle.
 
-## Current implementation and remaining gates
+Both alternating five-cell baseline/candidate pairs passed all typed outcomes
+and stopped canonically. The workload covers publication, expected rejection
+without publication, and subsequent reuse of prior bindings.
 
-The instrumented baseline and early compiler/native candidate both passed all
-five typed outcomes and stopped cleanly. Canonical recovery now carries exact
-owner projection alternatives alongside prepared bodies, with full existing hit
-checks and bounded repeated inheritance. The later-cell consumer reused 33 raw
-projections and built one, versus rebuilding all 34 in the baseline. Its original
-projection demand fell from 7.84 GB allocated to 0.24 GB. This is one diagnostic
-pair, not final latency qualification; direct decoding is not in that candidate.
+| History | Baseline | Candidate | Conditions |
+|---|---:|---:|---|
+| First five-cell history | 102.045 s | 96.462 s | Candidate overlaps qualification build |
+| Second five-cell history | 102.980 s | 91.455 s | No concurrent root builds |
+| Second pair's warm fifth call | 23.761 s | 16.597 s | Raw projection cache warm |
 
-Native contribution receipts passed 16 focused controls, an independent
-counter-preserving mutation check, and a restored five-control replay. The early
-production history demonstrates within-materialization reuse but no successor
-receipt imports. Trace the actual receipt carrier before claiming cross-operation
-savings or adding another owner.
+The second warm call's original-product demand allocated 7.84 GB versus 0.24 GB,
+and took 5.29 s versus 0.23 s. Two distinct native materializations each imported
+34 contributions with zero encoding; other materializations still encoded their
+selected contributions. These are combined-bundle observations, not standalone
+speedups attributable to the decoder. Compiler peak RSS did not consistently
+improve: the second pair sampled 7.72 GB baseline versus 8.22 GB candidate.
 
-Direct typed decoding passed its eight baseline-pinned compatibility cases and a
-1,004-program Haskell/GHC corpus. Complete the scratch-index budget followup,
-remove the redundant sidecar lookup by consuming paired products, and qualify the
-final revision before integration. The positive publication fixture must issue its
-real certified product; retain the separate uncertified refusal.
+A separate fresh Persona `runtimeSpec` run reached DeepSeek's own report after
+36 completed provider rounds and 45 settled tool claims. Actual receipts establish
+persistent notebook state, refusal recovery, file editing and stale-reference
+refusal, Jev judgment, typed helper request/response/await, helper retirement and
+memory inspection/update. Root quiescence and canonical host/compiler shutdown
+were confirmed. The fixed benchmark uses Companion's memory-only spec; it is not
+substituted for this Persona gate. Detailed artifacts are `final-alternating-comparison.json`,
+`joined-donor-controls-results.json`, and `deepseek-final/root-report.md` beneath
+the evidence directory.
 
-Canonical task reuse classification and worker trace field names are repaired.
-Finish the focused compiler test at a consumer that actually creates canonical
-tasks: the existing warm fixture takes original-product recovery instead. The raw
-projection inheritance control passes. Final joined tests, alternating production
-comparisons and fresh DeepSeek exploration remain open.
+## Residual costs and follow-up boundaries
 
-## Acceptance
+Cold compiler construction, prepared-product recovery and worker rotation at the
+unchanged RSS ceiling remain substantial. Lower warm-phase allocation does not
+establish lower peak residency. No third timing pair is needed for the bounded
+observed improvement; broader performance claims require broader measurements.
+Baseline logs retain one old startup envelope field conflict; original resource
+phase data remains available. Candidate timing envelopes parse completely.
 
-- Materialization histories: identical references, distinct overlapping facts,
-  changed subsets, A/B/A, last reference removal, cold restore and owner release.
-  Compare roots to cold construction and count distinct versus repeated work.
-- Decoder: independent Haskell-produced corpus, generated valid products,
-  retained accepted noncanonical encodings, truncation, nesting, overflow,
-  excessive lengths, duplicate identities and malformed unused rows. Compare
-  baseline semantics/refusals and exact framing bytes before removing old routes.
-- Compiler: exact cache hits/misses with changed generations/authority/objects,
-  overlapping multi-target package demand, dependency growth, source/boot,
-  cancellation and rejection without partial publication.
-- Compile affected consumers early and execute focused counted tests. Independently
-  review the integrated diff, missing migrations and actual production consumers.
-- Replay the retained five-cell history under matched diagnostics. Final performance
-  comparison uses two alternating baseline/candidate pairs; add a third if variance
-  affects the conclusion. Keep CPU/allocation/GC and nested phases distinct.
-- Run fresh bounded-resource DeepSeek exploration to its own findings report,
-  retain evidence and stop all owned qualification runs cleanly.
-
-## Resource and evidence constraints
-
-Use admitted builds and registered output storage. Initial scratch headroom is
-approximately 25 GiB: coordinate concrete build growth, preserve warm outputs,
-and do not broadly delete caches. Preserve unrelated review WIP. Record source,
-actual producer bytes, commands, nonzero execution counts, outcome and logs.
-Fewer traversal counters alone do not establish a latency or memory improvement.
+Persona reported ergonomic issues around opaque note receipts, introspection
+construction/discovery and effect/example documentation. Treat source-verified
+findings separately from model misconceptions and the compiler tranche. Reload,
+forms, Web, record actors and non-Text helper schemas were deliberately untested
+in this exploration. No unexplained runtime failure or correctness regression was
+observed; this qualification is not exhaustive correctness or portable-release
+signoff.
