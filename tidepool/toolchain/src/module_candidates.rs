@@ -4016,6 +4016,7 @@ pub(crate) mod tests {
             &package_bundle(&record.unit, &record.module, &record.interface),
         )
         .unwrap();
+        let certified = [finalized_candidate_fixture(record)];
         let mut dispositions = Vec::new();
         let mut cohort = shared_evidence::PublicationCohort::new(&record.evidence);
         eligible_records_with_report(
@@ -4025,7 +4026,7 @@ pub(crate) mod tests {
             parsed,
             &record.target_source,
             &CandidateVersionOrigin::Ordinary,
-            &[],
+            &certified,
             &mut |_, _, disposition| dispositions.push(disposition),
         )
         .unwrap();
@@ -4151,6 +4152,7 @@ pub(crate) mod tests {
             root.path().join("original-fixture-records"),
         )
         .unwrap();
+        let certified = [finalized_candidate_fixture(&record)];
         let package = package_bundle(&record.unit, &record.module, &record.interface);
         let parsed =
             crate::certified_products::ParsedModuleProducts::decode(&record.products, &package)
@@ -4162,7 +4164,7 @@ pub(crate) mod tests {
             parsed,
             &record.target_source,
             CandidateVersionOrigin::Ordinary,
-            &[],
+            &certified,
         )
         .unwrap();
         assert_eq!(products.len(), 1);
@@ -4179,6 +4181,25 @@ pub(crate) mod tests {
         assert!(!fixture_record_dir(root.path()).exists());
         drop(prepared); // Discarding a prepared request has no durable side effects.
         assert!(!fixture_record_dir(root.path()).exists());
+        let parsed =
+            crate::certified_products::ParsedModuleProducts::decode(&record.products, &package)
+                .unwrap();
+        let mut uncertified = shared_evidence::PublicationCohort::new(&record.evidence);
+        let mut dispositions = Vec::new();
+        eligible_records_with_report(
+            &record.endpoint,
+            &record.include,
+            &mut uncertified,
+            parsed,
+            &record.target_source,
+            &CandidateVersionOrigin::Ordinary,
+            &[],
+            &mut |_, _, disposition| dispositions.push(disposition),
+        )
+        .unwrap();
+        assert!(uncertified.records().is_empty());
+        assert_eq!(dispositions, [PublicationDisposition::ProductOwnerRejected]);
+        assert!(!fixture_record_dir(root.path()).exists());
         let parsed = crate::certified_products::ParsedModuleProducts::decode(
             &record.products,
             b"invalid package bundle",
@@ -4191,7 +4212,7 @@ pub(crate) mod tests {
             parsed,
             &record.target_source,
             CandidateVersionOrigin::Ordinary,
-            &[],
+            &certified,
         )
         .unwrap();
         assert!(rejected.cohort.records().is_empty());
@@ -4211,7 +4232,7 @@ pub(crate) mod tests {
                 parsed,
                 &record.target_source,
                 &CandidateVersionOrigin::Ordinary,
-                &[],
+                &certified,
                 &mut |_, _, disposition| dispositions.push(disposition)
             ),
             Err(crate::certified_products::CertificationError::Product(

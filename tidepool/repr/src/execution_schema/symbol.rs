@@ -96,14 +96,6 @@ impl<'v, F: FnMut(&Value, &str) -> Result<String, ParseError>> NominalDecoder<&'
     }
 }
 
-/// The caller accounts for decoded text in its owning operation budget.
-pub(crate) fn decode(
-    value: &Value,
-    text: impl FnMut(&Value, &str) -> Result<String, ParseError>,
-) -> Result<SymbolIdentity, ParseError> {
-    decode_from(&mut ValueDecoder(text), value)
-}
-
 pub(crate) fn encode_type(value: &TypeIdentity) -> Value {
     Value::Array(vec![
         encode(&value.symbol),

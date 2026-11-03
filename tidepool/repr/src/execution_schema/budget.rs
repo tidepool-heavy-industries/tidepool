@@ -32,6 +32,13 @@ impl OperationBudget {
         )
     }
 
+    /// Operational storage charge for a scratch ordered index: its typed key
+    /// plus four pointer-width words per entry for links and capacity slack.
+    /// This is conservative per-entry accounting, not allocator or RSS measurement.
+    pub(super) fn reserve_index<T>(&mut self, count: usize) -> Result<(), ParseError> {
+        self.reserve::<(T, [usize; 4])>(count)
+    }
+
     pub(super) fn remaining(&self) -> usize {
         self.limit - self.spent
     }

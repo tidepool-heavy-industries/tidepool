@@ -1558,6 +1558,7 @@ fn parse_projected_group_with_budget(
     let (original_ordinal, binders, definitions) = codec::decode_group_wire(bytes, limits, budget)?;
     validation::validate_group_with_budget(&definitions, requirements, limits, budget)?;
     budget.charge(binders.len())?;
+    budget.reserve_index::<&SymbolIdentity>(binders.len())?;
     let unique: std::collections::BTreeSet<_> = binders.iter().collect();
     if unique.len() != binders.len() {
         return Err(ParseError::DuplicateDefinition(
@@ -1901,7 +1902,7 @@ fn parse_module_products_inner<T>(
             ));
         }
         // Duplicate indexes borrow input identities; they never copy opaque blobs.
-        budget.reserve::<(&str, &str)>(1)?;
+        budget.reserve_index::<(&str, &str)>(1)?;
         if !seen_modules.insert((unit, name)) {
             return Err(ParseError::DuplicateDefinition(format!(
                 "module {unit}:{name}"
@@ -1919,13 +1920,14 @@ fn parse_module_products_inner<T>(
                 .ok_or_else(|| ParseError::Malformed("projected group requires bytes".into()))?;
             let parsed =
                 parse_projected_group_with_budget(group_bytes, requirements, limits, budget)?;
-            budget.reserve::<u32>(1)?;
+            budget.reserve_index::<u32>(1)?;
             if !seen_ordinals.insert(parsed.original_ordinal()) {
                 return Err(ParseError::DuplicateDefinition(
                     "original group ordinal".into(),
                 ));
             }
             for binder in parsed.binders() {
+                budget.reserve_index::<SymbolIdentity>(1)?;
                 budget.charge_symbol_copy(binder)?;
                 if binder.unit != unit
                     || binder.module != name

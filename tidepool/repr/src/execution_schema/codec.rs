@@ -238,15 +238,18 @@ pub(super) fn decode_group_wire(
     }
     let definition_fields: [&Item<'_>; 15] = std::array::from_fn(|index| &fields[index + 4]);
     let definitions = decoder.definitions(&definition_fields)?;
-    let top_symbols: std::collections::BTreeSet<_> = definitions
+    let top_symbols = definitions
         .bindings
         .iter()
         .flat_map(|group| match group {
             Group::NonRecursive(top) => std::slice::from_ref(top),
             Group::Recursive(tops) => tops.as_slice(),
         })
-        .map(|top| &top.identity)
-        .collect();
+        .map(|top| &top.identity);
+    decoder
+        .budget
+        .reserve_index::<&SymbolIdentity>(top_symbols.clone().count())?;
+    let top_symbols: std::collections::BTreeSet<_> = top_symbols.collect();
     for binder in &binders {
         if !top_symbols.contains(binder) {
             return Err(ParseError::InvalidReference(format!(
@@ -436,6 +439,7 @@ impl<'a> Decoder<'a> {
                 // Derive each original identity at most once before allocating
                 // its clone. Repeated small references cannot multiply a large
                 // physical symbol's strings before graph publication refuses it.
+                self.budget.reserve_index::<ConstructorId>(1)?;
                 if !templates.insert(constructor) {
                     return Err(ParseError::DuplicateDefinition(
                         "type constructor template".into(),
@@ -1714,6 +1718,33 @@ mod operation_budget_tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn template_index_budget_precedes_missing_constructor_resolution() {
+        // [version 2, [constructor-template 0], []], independently authored
+        // framing; no constructor exists to satisfy semantic resolution.
+        let bytes = [0x83, 0x02, 0x81, 0x82, 0x02, 0x00, 0x80];
+        let mut scan = OperationBudget::new(DecodeLimits::default().max_work);
+        let item = super::super::wire::preflight(&bytes, bytes.len(), &mut scan).unwrap();
+        // Six graph-field visits, one table entry, three node-framing visits,
+        // two node-field visits, and the actual one-node graph reservation.
+        let before_index = 12 + std::mem::size_of::<petgraph::graph::Node<TypeNode, u32>>();
+        let index_storage = std::mem::size_of::<(ConstructorId, [usize; 4])>();
+        let mut short = OperationBudget::new(before_index + index_storage - 1);
+        assert_eq!(
+            Decoder::new(DecodeLimits::default(), &mut short).type_graph(&item, &[]),
+            Err(ParseError::LimitExceeded("work"))
+        );
+        assert_eq!(short.spent(), before_index);
+        let mut admitted = OperationBudget::new(before_index + index_storage + 2);
+        assert_eq!(
+            Decoder::new(DecodeLimits::default(), &mut admitted).type_graph(&item, &[]),
+            Err(ParseError::InvalidReference(
+                "template constructor ID".into()
+            ))
+        );
+        assert_eq!(admitted.remaining(), 0);
     }
 
     #[test]
