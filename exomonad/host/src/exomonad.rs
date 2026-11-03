@@ -4077,6 +4077,7 @@ const FORWARDED_ENV_NAMES: &[&str] = &[
     "NIX_SSL_CERT_FILE",
     "SSH_AUTH_SOCK",
     "RUST_LOG",
+    "TIDEPOOL_OWNERSHIP_CENSUS_ROWS",
     "EXOMONAD_TRACE",
     "TIDEPOOL_LOG",
     "TIDEPOOL_TIMING",
@@ -7142,6 +7143,10 @@ mod tests {
                 "info,tidepool_toolchain::module_candidates=debug".to_owned(),
             ),
             ("RUST_LOG".to_owned(), "warn".to_owned()),
+            (
+                "TIDEPOOL_OWNERSHIP_CENSUS_ROWS".to_owned(),
+                "4096".to_owned(),
+            ),
             ("TIDEPOOL_TIMING".to_owned(), "1".to_owned()),
             ("TIDEPOOL_KEEP_TEST_LOGS".to_owned(), "1".to_owned()),
             (
@@ -7153,7 +7158,10 @@ mod tests {
             pane_environment_from(|name| selected.get(name).cloned()),
             selected
         );
-        assert!(!pane_environment_from(|_| None).contains_key("EXOMONAD_TRACE"));
+        let unset = pane_environment_from(|_| None);
+        assert!(!unset.contains_key("EXOMONAD_TRACE"));
+        assert!(!unset.contains_key("TIDEPOOL_OWNERSHIP_CENSUS_ROWS"));
+        assert!(deployment_environment_unsets(&unset).contains("TIDEPOOL_OWNERSHIP_CENSUS_ROWS"));
     }
 
     #[test]
