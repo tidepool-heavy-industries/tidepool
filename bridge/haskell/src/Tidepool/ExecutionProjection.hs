@@ -455,7 +455,7 @@ inheritOriginalProjectionOwner (OriginalProjectionCache target) (OriginalProject
               | any (sameKey entry) known = (known, count)
               | otherwise = (known ++ [entry], count + 1)
             (combined, added) = foldl' append (existing, 0) incoming
-        pure (if added == 0 then current else Map.insert owner combined current, added)
+        added `seq` pure (if added == 0 then current else Map.insert owner combined current, added)
  where
   sameKey (OriginalProjectionEntry body names symbols tops context homes interface eligibility _)
           (OriginalProjectionEntry oldBody oldNames oldSymbols oldTops oldContext oldHomes oldInterface oldEligibility _) =
