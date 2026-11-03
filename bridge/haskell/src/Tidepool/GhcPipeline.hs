@@ -2212,7 +2212,7 @@ freezePackageRecovery workspace = do
       environment = packagePreparationEnvironment packages
       keep owner = not (isHomeUnit (hsc_home_unit environment) (moduleUnit owner))
       packageOwners = selectOwnerInterfaceSnapshot keep owners
-  pure (PackageRecoveryCheckpoint packages (RecoverySnapshot
+  evaluate (PackageRecoveryCheckpoint packages (RecoverySnapshot
     (selectFatIfaceSnapshot keep fat) packageOwners
     (packagePreparedBodySnapshot packages packageOwners bodies)
     (restrictOriginalProjectionSnapshot Set.empty projections)))
@@ -2505,27 +2505,33 @@ mergeWorldModuleVersions = Map.unionWith (Map.unionWith (Map.unionWith preferMod
 
 commitHeldWorldDependencies :: PendingWorldDependencies -> HeldCompilerWorld -> IO ()
 commitHeldWorldDependencies (PendingWorldDependencies _ identity reference policy _ workspace packageOwner pending)
-    (HeldCompilerWorld facts issued _ preparedRef) = mask_ $ do
-  unless (identity == worldInputsIdentity facts && reference == issued) (throwIO WorldCellCorrupt)
-  WorldPreparedModules table receipts previous demandScope <- readIORef preparedRef
-  (versions,oldRecovery) <- case previous of
-    Nothing -> pure (Map.empty,emptyWorldCanonicalRecovery)
-    Just (WorldCompletedDependencies selected retained recovery)
-      | selected == policy -> pure (retained,recovery)
-      | otherwise -> throwIO WorldCellCorrupt
-  snapshot <- freezeRecoverySnapshot workspace
-  publishPackages <- preparePackageRecoveryPublication packageOwner workspace
-  -- Preflight has verified the exact scope, allowance, held owner and policy.
-  -- Consume before changing retained state; an uncertain mutation cannot replay.
-  WorldDependencyAdditions additions recovery <- atomicModifyIORef' pending (\value -> (Nothing,value))
-    >>= maybe (throwIO CheckedPurposeMismatch) pure
-  let refreshed = Map.map (Map.map (Map.map (refreshModuleRecovery (compilerPackagePreparation workspace) snapshot))) additions
-      completed = WorldCompletedDependencies policy
-        (mergeWorldModuleVersions refreshed versions) (mergeWorldCanonicalRecovery recovery oldRecovery)
-  let WorldCompletedDependencies _ retained _ = completed
-  _ <- evaluate (Map.size retained)
+    (HeldCompilerWorld facts issued _ preparedRef) = mask $ \restore -> do
+  (next,publishPackages) <- restore $ do
+    unless (identity == worldInputsIdentity facts && reference == issued) (throwIO WorldCellCorrupt)
+    WorldPreparedModules table receipts previous demandScope <- readIORef preparedRef
+    (versions,oldRecovery) <- case previous of
+      Nothing -> pure (Map.empty,emptyWorldCanonicalRecovery)
+      Just (WorldCompletedDependencies selected retained recovery)
+        | selected == policy -> pure (retained,recovery)
+        | otherwise -> throwIO WorldCellCorrupt
+    WorldDependencyAdditions additions recovery <- readIORef pending
+      >>= maybe (throwIO CheckedPurposeMismatch) pure
+    snapshot <- freezeRecoverySnapshot workspace
+    publishPackages <- preparePackageRecoveryPublication packageOwner workspace
+    let refreshed = Map.map (Map.map (Map.map (refreshModuleRecovery (compilerPackagePreparation workspace) snapshot))) additions
+        retained = mergeWorldModuleVersions refreshed versions
+    -- Strict map values finish the selected slice/metadata construction here,
+    -- without demanding prepared Core/STG payloads.
+    _ <- evaluate (Map.size retained)
+    completed <- evaluate (WorldCompletedDependencies policy retained
+      (mergeWorldCanonicalRecovery recovery oldRecovery))
+    pure (WorldPreparedModules table receipts (Just completed) demandScope,publishPackages)
+  -- The guarded handler serializes this owner: preparation cannot re-enter or
+  -- replace its pending additions. Consume before the two nonblocking writes.
+  available <- atomicModifyIORef' pending (\value -> (Nothing,isJust value))
+  unless available (throwIO CheckedPurposeMismatch)
   publishPackages
-  writeIORef preparedRef (WorldPreparedModules table receipts (Just completed) demandScope)
+  writeIORef preparedRef next
 
 -- The same world owner accounts optional residency separately from all live
 -- physical backing, including active-only and quarantined extents.
@@ -10892,16 +10898,18 @@ residentCompileOne guard producer selection retained universeRef active interpre
           refreshedSources = Map.map (Map.map (Map.map (refreshModuleRecovery packages snapshot))) sourceNodes
           refreshedOriginals = Map.map (refreshOriginalRecovery packages snapshot) originalVersions
       _ <- evaluate (Map.size refreshedSources + Map.size refreshedOriginals)
-      emitCount timing "original_inputs.context_variants_before" (fromIntegral (Map.size (universeOriginalVersions universe)))
+      current <- readIORef universeRef
+      let nextSources = mergeWorldModuleVersions refreshedSources (universeSourceVersions current)
+          nextOriginals = if admitted then Map.unionWith preferOriginalVersion
+              refreshedOriginals (universeOriginalVersions current)
+              else universeOriginalVersions current
+      _ <- evaluate (Map.size nextSources + Map.size nextOriginals)
+      next <- evaluate (current {universeSourceVersions=nextSources,universeOriginalVersions=nextOriginals})
+      emitCount timing "original_inputs.context_variants_before" (fromIntegral (Map.size (universeOriginalVersions current)))
       emitCount timing "original_inputs.context_variants_selected" (fromIntegral (Map.size refreshedOriginals))
       pure $ do
         packageCommit
-        modifyIORef' universeRef (\current -> current
-          { universeSourceVersions=Map.unionWith (Map.unionWith (Map.unionWith preferModuleVersion))
-              refreshedSources (universeSourceVersions current)
-          , universeOriginalVersions=if admitted then Map.unionWith preferOriginalVersion
-              refreshedOriginals (universeOriginalVersions current)
-              else universeOriginalVersions current })
+        writeIORef universeRef next
   pure (CompletedOrdinaryCompilerResult result recovery guard pending)
 
 -- Each key owns one immutable product. Upgrade incomplete acceleration once,
