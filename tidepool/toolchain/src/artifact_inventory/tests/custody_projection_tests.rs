@@ -254,6 +254,38 @@ fn custody_merge_rejects_foreign_corrupt_proofs_without_changing_receiver() {
             .push(&prefix)
             .unwrap();
         assert!(assembly.push(&corrupted).is_err());
+        // Invalid incoming proof is checked before a cooperative cancellation
+        // point, both at entry and after a previously accepted prefix.
+        for accepted_prefix in [false, true] {
+            use tidepool_extract_cmd::{
+                with_compiler_transaction_cancellable, CompilerTransactionCancellation,
+                CompilerTransactionClose,
+            };
+            let assembly = accepted_prefix.then(|| {
+                OrderedCustodyAssembly::begin(&receiving)
+                    .unwrap()
+                    .push(&prefix)
+                    .unwrap()
+            });
+            let cancellation = CompilerTransactionCancellation::new();
+            cancellation.cancel();
+            let refused = with_compiler_transaction_cancellable(
+                cancellation,
+                |_| {},
+                || {
+                    let assembly = match assembly {
+                        Some(assembly) => assembly,
+                        None => OrderedCustodyAssembly::begin(&receiving)?,
+                    };
+                    assembly.push(&corrupted).map(|_| ())
+                },
+            );
+            assert!(
+                matches!(refused.action, Err(CompileError::ExtractFailed(_))),
+                "invalid immutable proof must refuse before cancellation; prefix={accepted_prefix}"
+            );
+            assert_eq!(refused.close, CompilerTransactionClose::NotStarted);
+        }
         assert_eq!(receiving.capture_graph_selection(), before);
         assert_eq!(receiver.capture_graph_selection(), expected);
         assert_eq!(live.entries().len(), 2);
@@ -454,6 +486,37 @@ fn ordered_custody_shared_home_cohorts_preserve_exact_occurrences_through_recove
                 .all(|grant| Arc::ptr_eq(&grant.artifacts().lease, &cohort.lease)),
             "the real acquisition issuer shares one custody lease across this cohort"
         );
+        {
+            let first = *bindings.iter().next().unwrap();
+            let selected = issued
+                .retain_projected_materializations(inventory.retain(
+                    vec![InventoryNodeKey::Group(first)],
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ))
+                .unwrap();
+            assert_eq!(selected.selected_native_binding_rows().1, vec![first]);
+            let widened = OrderedCustodyAssembly::begin(&selected)
+                .unwrap()
+                .push(&cohort)
+                .unwrap()
+                .finish()
+                .unwrap();
+            assert_eq!(
+                widened.selected_native_binding_rows().1,
+                vec![first],
+                "custody growth cannot promote the other HOME groups to receiving demand"
+            );
+            assert_eq!(
+                widened
+                    .capture_graph_selection()
+                    .native_groups
+                    .into_iter()
+                    .collect::<BTreeSet<_>>(),
+                bindings
+            );
+        }
         let plans = grants
             .into_values()
             .map(|grant| NativeOccurrencePlan::home(grant, BTreeMap::new(), &validation.inventory))
@@ -477,7 +540,8 @@ fn ordered_custody_shared_home_cohorts_preserve_exact_occurrences_through_recove
             1,
             "one closure publishes one final custody view regardless of HOME count"
         );
-        let nodes = observed.get(HostWorkCounter::ExactSelectionNodeVisit);
+        let nodes = observed.get(HostWorkCounter::ExactSelectionNodeVisit)
+            + observed.get(HostWorkCounter::OrderedCustodyTopologyVisit);
         assert!(
             nodes > 0,
             "observe actual graph traversal, not only read-cache queries"
