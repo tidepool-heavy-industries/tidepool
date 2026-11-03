@@ -309,16 +309,16 @@ import Tidepool.Timing
 import Tidepool.PreparedJson (JsonSourceOrigins)
 import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext,
   PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
-  , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, selectPreparedBodyCaches, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
+  , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
 import Tidepool.FatIface
   ( FatIfaceSnapshot, freezeFatIfaceCache, thawFatIfaceCache, selectFatIfaceSnapshot, restrictFatIfaceSnapshot
   , OwnerInterfaceSnapshot, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot
-  , FatIfaceCache, newFatIfaceCache, mergeFatIfaceCaches, selectFatIfaceCaches, evictFatIfaceMatching
-  , OwnerInterfaceCache, newOwnerInterfaceCache, mergeOwnerInterfaceCaches, selectOwnerInterfaceCaches, evictOwnerInterfaceMatching)
+  , FatIfaceCache, newFatIfaceCache, mergeFatIfaceCaches, evictFatIfaceMatching
+  , OwnerInterfaceCache, newOwnerInterfaceCache, mergeOwnerInterfaceCaches, evictOwnerInterfaceMatching)
 import Tidepool.PreparedBuiltins (nullaryWorkerConstructor)
 import Tidepool.ExecutionProjection
   ( OriginalProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
-  , OriginalProjectionCache, newOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches, inheritOriginalProjectionOwner, evictOriginalProjectionMatching
+  , OriginalProjectionCache, newOriginalProjectionCache, mergeOriginalProjectionCaches, inheritOriginalProjectionOwner, evictOriginalProjectionMatching
   , preparedRootIdentity )
 import Tidepool.CompilerExecution
   ( CompilerExecutionGrant, serialCompilerExecutionGrant, compilerModuleJobs
