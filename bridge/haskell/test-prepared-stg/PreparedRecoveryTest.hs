@@ -33,6 +33,7 @@ import GHC.Unit.Home.ModInfo (lookupHpt)
 import Tidepool.ConstructorIdentity (captureIdentityResolver, resolveTypeIdentity, issueConstructor, issuedDataCon, issuedConstructorIdentity, issuedConstructorHostId)
 import Tidepool.FinalizedModule (newFinalizedModule)
 import GHC.Driver.Main (hscTidy)
+import GHC.Unit.Module.ModGuts (cg_binds)
 import GHC.Driver.Session (updOptLevel, targetProfile)
 import GHC.Core.DataCon (promoteDataCon, dataConName, dataConTyCon, dataConOrigArgTys)
 import GHC.Core.Type (splitForAllTyCoVars, splitFunTys, splitTyConApp_maybe)
@@ -1564,7 +1565,7 @@ scenario = do
       typed <- typecheckModule parsed
       desugared <- desugarModule typed
       (guts, _) <- liftIO $ hscTidy hsc (coreModule desugared)
-      pure (ms_mod summary,mg_binds guts)
+      pure (ms_mod summary,cg_binds guts)
 
     prepareNamed hsc name = do
       summary <- getModSummary (mkModuleName name)
