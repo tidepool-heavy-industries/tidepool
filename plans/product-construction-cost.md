@@ -30,29 +30,39 @@ a measured compiler algorithm repair and integrated production qualification.
   structural preflight and existing rejection precedence. Preserve opaque group
   and interface bytes verbatim inside canonical singleton module framing.
   Pair products with their sidecars, deleting parallel vectors/positional joins.
-  Charge actual allocations before allocation, preserving format/resource limits.
+  Charge typed storage and traversal work before allocation, preserving
+  format/resource limits; these operational charges are not exact RSS accounting.
 
 Certification may reuse carried issuer facts, never remembered success on
 mutable files. No global cache, raised limits or support cuts.
 
 ## Current implementation and remaining gates
 
-The instrumented five-cell baseline passed all expected typed outcomes and was
-stopped cleanly. Its later consumer reused 33 prepared library bodies but rebuilt
-34 raw projections. Canonical recovery now carries exact owner projection
-alternatives alongside those bodies, with full existing hit checks and bounded
-repeated inheritance. Compile and exercise that repair through the real World
-consumer; source review alone does not establish actual cache hits or savings.
+The instrumented baseline and early compiler/native candidate both passed all
+five typed outcomes and stopped cleanly. Canonical recovery now carries exact
+owner projection alternatives alongside prepared bodies, with full existing hit
+checks and bounded repeated inheritance. The later-cell consumer reused 33 raw
+projections and built one, versus rebuilding all 34 in the baseline. Its original
+projection demand fell from 7.84 GB allocated to 0.24 GB. This is one diagnostic
+pair, not final latency qualification; direct decoding is not in that candidate.
 
-Native contribution receipts are integrated and passed 16 focused controls in
-their owning checkout. Finish mutation qualification and joined production checks.
-Direct typed decoding remains in progress; eight compatibility cases were first
-executed against the old corresponding parser before replacement. Complete its
-paired-product migration, independent review and corpus qualification.
+Native contribution receipts passed 16 focused controls, an independent
+counter-preserving mutation check, and a restored five-control replay. The early
+production history demonstrates within-materialization reuse but no successor
+receipt imports. Trace the actual receipt carrier before claiming cross-operation
+savings or adding another owner.
 
-Correct the two observed telemetry ambiguities before candidate measurement:
-canonical reused tasks must retain their actual reuse classification, and worker
-executable paths/retirement outcomes must not occupy the numeric worker field.
+Direct typed decoding passed its eight baseline-pinned compatibility cases and a
+1,004-program Haskell/GHC corpus. Complete the scratch-index budget followup,
+remove the redundant sidecar lookup by consuming paired products, and qualify the
+final revision before integration. The positive publication fixture must issue its
+real certified product; retain the separate uncertified refusal.
+
+Canonical task reuse classification and worker trace field names are repaired.
+Finish the focused compiler test at a consumer that actually creates canonical
+tasks: the existing warm fixture takes original-product recovery instead. The raw
+projection inheritance control passes. Final joined tests, alternating production
+comparisons and fresh DeepSeek exploration remain open.
 
 ## Acceptance
 
