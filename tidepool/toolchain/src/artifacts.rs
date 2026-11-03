@@ -8910,11 +8910,6 @@ mod module_product_tests {
                 .unwrap();
             let successor_ns = publish_started.elapsed().as_nanos();
             current = successor.world().clone();
-            let inventory = item
-                .compiler_context()
-                .artifact_view()
-                .inventory()
-                .metrics();
             previous = Some((var, symbol, Arc::downgrade(&row)));
             drop(row);
             drop(successor);
@@ -8945,7 +8940,8 @@ mod module_product_tests {
                 "prepare_and_seal_wall_ns":prepare_seal_ns,"successor_wall_ns":successor_ns,
                 "inclusive_phase_aggregates":serde_json::from_str::<serde_json::Value>(&phases).unwrap(),
                 "work":serde_json::from_str::<serde_json::Value>(&counters).unwrap(),
-                "shared_inventory_observation":inventory});
+                "checked_rows_observed_alive":rows.len(),
+                "physical_rows_observed_alive":physical_rows.len()});
             eprintln!("world-captured-growth {report}");
             reports.push(report);
         }
