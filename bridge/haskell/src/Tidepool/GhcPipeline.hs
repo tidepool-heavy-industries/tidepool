@@ -303,7 +303,7 @@ import Tidepool.Timing
   , readMemoTraceEnabled, MemoSelectionState(..), MemoSelectionTrace(..), MemoExecutableTrace(..)
   , emitMemoCycleGraph, emitMemoMissTrace )
 import Tidepool.PreparedJson (JsonSourceOrigins)
-import Tidepool.PreparedStg (PreparedModule, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
+import Tidepool.PreparedStg (PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
   , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, selectPreparedBodyCaches, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
 import Tidepool.FatIface
   ( FatIfaceCache, newFatIfaceCache, mergeFatIfaceCaches, selectFatIfaceCaches, evictFatIfaceMatching
@@ -5931,6 +5931,13 @@ data ModuleObservation
   | CanonicalObservation ModSummary CanonicalOriginalInput
   | HydratedObservation ModSummary HomeModInfo AdmittedSourceCandidate
 
+-- A deferred canonical task may already own its prepared result. Its issuer's
+-- reuse decision remains distinct from both pending lowering and a ready value.
+data ModulePreparationTask
+  = ReadyPreparedModule PreparedModule
+  | PendingPreparedModule PreparedModuleTask
+  | CanonicalPreparedModule PreparedBodyReuse PreparedModuleTask
+
 observationSummary :: ModuleObservation -> ModSummary
 observationSummary (CachedObservation summary _) = summary
 observationSummary (LoadedObservation loaded) = loadedSummary loaded
@@ -8147,8 +8154,16 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 let summariesByName = Map.fromList [(ms_mod_name summary,summary) | summary <- summaries]
                     lower attempt input = do
                       forM_ (Map.lookup (fst input) summariesByName) $ \summary -> case snd input of
-                        Right _ -> reuseEvent PreparedBody ReuseHit Matched summary
-                        Left _ -> do
+                        ReadyPreparedModule _ -> reuseEvent PreparedBody ReuseHit Matched summary
+                        CanonicalPreparedModule reuse _ -> case reuse of
+                          PreparedBodyReused -> reuseEvent PreparedBody ReuseHit Matched summary
+                          PreparedBodyMiss -> do
+                            reuseEvent PreparedBody ReuseMiss Recovery summary
+                            reuseEvent PreparedBody ReuseWork Recovery summary
+                          PreparedBodyDisabled -> do
+                            reuseEvent PreparedBody ReuseDisabled CacheDisabled summary
+                            reuseEvent PreparedBody ReuseWork CacheDisabled summary
+                        PendingPreparedModule _ -> do
                           -- Each task's actual cache refusal is determined by
                           -- the frozen typed site witness or executable closure.
                           cached <- Map.lookup (ms_mod_name summary) <$> readIORef memoRef
@@ -8161,7 +8176,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                                          Nothing -> Absent
                           reuseEvent PreparedBody (if disabled then ReuseDisabled else ReuseMiss) reason summary
                           reuseEvent PreparedBody ReuseWork reason summary
-                      let action = either runPreparedModuleTask pure (snd input)
+                      let action = case snd input of
+                            ReadyPreparedModule prepared -> pure prepared
+                            PendingPreparedModule task -> runPreparedModuleTask task
+                            CanonicalPreparedModule _ task -> runPreparedModuleTask task
                       prepared <- case Map.lookup (fst input) summariesByName of
                         Nothing -> action
                         Just summary -> timeTaskDetailPhase timing "prepared_graph" "prepared_stg_task_service"
@@ -8197,7 +8215,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   (emitCount timing "world.cell.canonical_body_cache_hits" 1)
                 -- The selected input fixes metadata; the completed task owns
                 -- executable preparation under the current site witness.
-                pure (ms_mod_name summary,Left task)
+                pure (ms_mod_name summary,CanonicalPreparedModule reuse task)
               loadedCanonical summary input = do
                 admitted <- liftIO (Map.lookup (ms_mod summary) <$> readIORef acquiredCanonicalOriginalsRef)
                   >>= maybe (liftIO (throwIO WorldCellCorrupt)) pure
@@ -8250,7 +8268,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     CachedObservation summary entry -> case payloadProduct (gmePayload entry) of
                       Just product' | preparedReusable entry product' -> do
                         recordExecutableValidity summary True
-                        pure (Just (name, Right (productPrepared product')))
+                        pure (Just (name, ReadyPreparedModule (productPrepared product')))
                       _ -> do
                         when bodyReuseDisabled $ forM_ (payloadProduct (gmePayload entry)) $ \product' ->
                           when (preparedNormallyReusable entry product') $ liftIO $
@@ -8258,12 +8276,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                         recordExecutableValidity summary False
                         liftIO (modifyIORef' preparedCountRef (+ 1))
                         task <- acquireFinalized siteEnvironment (payloadLoaded summary (gmePayload entry))
-                        pure (Just (name, Left task))
+                        pure (Just (name, PendingPreparedModule task))
                     LoadedObservation loaded -> do
                       recordExecutableValidity (loadedSummary loaded) False
                       liftIO (modifyIORef' preparedCountRef (+ 1))
                       task <- acquireFinalized siteEnvironment loaded
-                      pure (Just (name, Left task))
+                      pure (Just (name, PendingPreparedModule task))
               completed <- acquireCompletion observations' tasks
               preparedResults <- lowerTasks preparedNormallyReusable completed tasks
               let preparedByName = Map.fromList (zip (map fst tasks) preparedResults)
@@ -8389,18 +8407,18 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                         | otherwise -> Just <$> prepareCanonical canonicalSummary input
                       CachedObservation _ entry | name `Set.member` reusableOwners ->
                         case payloadProduct (gmePayload entry) of
-                          Just product' -> pure (Just (name, Right (productPrepared product')))
+                          Just product' -> pure (Just (name, ReadyPreparedModule (productPrepared product')))
                           Nothing -> liftIO (ioError (userError "reused executable product is absent"))
                       LoadedObservation loaded -> do
                         liftIO (modifyIORef' preparedCountRef (+ 1))
                         task <- acquireFinalized siteEnvironment loaded
-                        pure (Just (name, Left task))
+                        pure (Just (name, PendingPreparedModule task))
                       CachedObservation _ entry -> do
                         when (bodyReuseDisabled && name `Set.member` normalReusableOwners) $ liftIO $
                           modifyIORef' disabledPreparedOwnersRef (Set.insert (ms_mod summary))
                         liftIO (modifyIORef' preparedCountRef (+ 1))
                         task <- acquireFinalized siteEnvironment (payloadLoaded summary (gmePayload entry))
-                        pure (Just (name, Left task))
+                        pure (Just (name, PendingPreparedModule task))
               completed <- acquireCompletion observations' tasks
               preparedResults <- lowerTasks preparedNormallyReusable completed tasks
               let preparedByName = Map.fromList (zip (map fst tasks) preparedResults)

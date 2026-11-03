@@ -4095,6 +4095,17 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         warmSeeds <- observed warmEvidence "finalized_core_admitted_seeds"
         unless (sum bodyHits + sum preparedHits > 0 && sum warmSeeds == 0)
           (fail "repeated native World request did not reuse its decoded canonical body")
+        when ("[compiler diagnostics truncated at 4 MiB]" `isInfixOf` warmDiagnostics)
+          (fail "canonical task telemetry control requires complete diagnostic evidence")
+        let reportedCanonicalHits = length
+              [line | line <- lines warmDiagnostics
+                , "tidepool-reuse {" `isPrefixOf` line
+                , "\"stage\":\"prepared_body\"" `isInfixOf` line
+                , "\"decision\":\"hit\"" `isInfixOf` line
+                , "\"version_kind\":\"source_fingerprint\"" `isInfixOf` line
+                , any (\name -> ("\"module\":\"" ++ name ++ "\"") `isInfixOf` line) names]
+        unless (sum bodyHits > 0 && fromIntegral reportedCanonicalHits >= sum bodyHits)
+          (fail "cached canonical tasks were not reported as actual prepared-body hits")
         noSelectedFrontends names firstEvidence
         noSelectedFrontends names warmEvidence
         firstBridge <- observed firstEvidence "world.cell.source_frontends.main:FreshCanonicalBridge"
