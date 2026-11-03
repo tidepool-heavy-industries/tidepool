@@ -69,6 +69,7 @@ import Codec.CBOR.Encoding qualified as CBOR
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.ByteString qualified as BS
 import Data.IntMap.Strict qualified as IntMap
+import Data.IntMap.Lazy qualified as LazyIntMap
 import Data.Foldable (toList)
 import Data.Sequence (Seq, (|>))
 import Data.Sequence qualified as Seq
@@ -937,6 +938,14 @@ projectPreparedModuleGroupResultsWithIdentities purpose context identities codeO
       mapMaybe (lookupVarEnv identities) (topBinders binding)
     owner = (Text.pack (unitString (moduleUnit (pmModule prepared))),
              Text.pack (moduleNameString (moduleName (pmModule prepared))))
+    modulePlan = buildModuleEvidencePlan (initialFor (OriginalGroupScope Set.empty)) prepared
+    initialFor scope = PState 0 0 emptyVarEnv emptyVarEnv emptyVarEnv identities
+        Map.empty [] Map.empty 0 0 0 0 emptyVarEnv Seq.empty (pmIdentityResolver prepared) Map.empty Seq.empty Seq.empty Map.empty Map.empty Map.empty Seq.empty Seq.empty Map.empty
+        (projectionTarget context) (projectionRetainedGenerations context)
+        (if pmCoverage prepared == CompleteSourceModule
+          then Set.singleton owner else Set.empty)
+        (projectionFormattingAuthority context) (projectionTimeAuthority context)
+        (projectionJsonAuthority context) (projectionTextUnit context) scope purpose FinalEntryContracts []
     projectOne ordinal (binding, _) onlyGroup = do
       case purpose of
         ExecutableTarget -> pure ()
@@ -956,15 +965,9 @@ projectPreparedModuleGroupResultsWithIdentities purpose context identities codeO
       -- identities contains exactly this module's topBinders, including
       -- introduced tops and constructor workers. Every resolved symbol outside
       -- this complete local binder set therefore belongs to another group.
-      let scope = OriginalGroupScope (Set.fromList binders)
-          initial = PState 0 0 emptyVarEnv emptyVarEnv emptyVarEnv identities
-            Map.empty [] Map.empty 0 0 0 0 emptyVarEnv Seq.empty (pmIdentityResolver prepared) Map.empty Seq.empty Seq.empty Map.empty Map.empty Map.empty Seq.empty Seq.empty Map.empty
-            (projectionTarget context) (projectionRetainedGenerations context)
-            (if pmCoverage prepared == CompleteSourceModule
-              then Set.singleton owner else Set.empty)
-            (projectionFormattingAuthority context) (projectionTimeAuthority context)
-            (projectionJsonAuthority context) (projectionTextUnit context) scope purpose FinalEntryContracts []
-      evidence <- selectPreparedEvidence evidenceIndex (topBinders binding)
+      let initial = initialFor (OriginalGroupScope (Set.fromList binders))
+      selected <- selectPreparedEvidence evidenceIndex (topBinders binding)
+      let evidence = selected { selectedEvidencePlan = Just modulePlan }
       ((groups, types, sites, verbSites, jsonLayout), final) <- runStateT
         (do auxiliary <- validatePreparedEvidence context [onlyGroup] [evidence] []
             preallocate [onlyGroup]
@@ -2097,10 +2100,86 @@ data PreparedEvidenceIndex = PreparedEvidenceIndex
   , evidenceRejectionsByOwner :: Map Word64 [(Int, SiteRejection)]
   }
 
+-- A plan is issued once for this prepared allocation and projection context.
+-- Its node cells are lazy: selecting no sites must not inspect the module graph,
+-- and an unselected node must not validate physical declarations or identities.
+-- Node indexes and constructor slots identify occurrences only inside this plan;
+-- nominal GHC identity never authorizes reuse of another physical declaration.
+newtype ModuleEvidencePlan = ModuleEvidencePlan (IntMap.IntMap EvidenceNodeRecipe)
+
+type CheckedConstructor = (IssuedConstructor, ConstructorDecl)
+type SymbolicEvidenceNode = TypeNodeF CheckedConstructor TypeIdentity RuntimeRep
+
+data EvidenceNodeRecipe = EvidenceNodeRecipe
+  { recipeConstructors :: [Either ProjectionError CheckedConstructor]
+  , recipeNode :: Either ProjectionError SymbolicEvidenceNode
+  , recipeTemplate :: Either ProjectionError [RuntimeRep]
+  , recipeEdges :: [(TypeEdgeRoleF GHC.PrimRep, TypeNodeId,
+      Either ProjectionError (TypeEdgeRoleF RuntimeRep))]
+  }
+
+buildModuleEvidencePlan :: PState -> PreparedModule -> ModuleEvidencePlan
+buildModuleEvidencePlan initial prepared = ModuleEvidencePlan
+  (LazyIntMap.mapWithKey build (TypePolicy.tgNodes graph))
+ where
+  graph = pmTypeGraph prepared
+  run action = evalStateT action initial
+  build index node = recipe
+   where
+    checked = map (run . constructorDeclaration) (constructorsForEvidenceNode node)
+    recipe = EvidenceNodeRecipe checked
+      (run (lowerEvidenceNode (\_ -> case checked of
+        [declaration] -> lift declaration
+        _ -> failShape "planned constructor template has invalid occurrence count") node))
+      (case node of
+        TypeConstructorTemplate constructor -> run
+          (checkEvidenceTemplate graph (TypeNodeId (fromIntegral index)) constructor)
+        _ -> Left (UnsupportedPreparedShape "finite type declaration names a non-constructor template"))
+      [(role, target, run (lowerEvidenceRole role)) | (role, target) <- graphOutgoing graph index]
+
+lookupEvidenceRecipe :: ModuleEvidencePlan -> Int -> Either ProjectionError EvidenceNodeRecipe
+lookupEvidenceRecipe (ModuleEvidencePlan nodes) index = maybe
+  (Left (UnsupportedPreparedShape "selected evidence node has no module plan occurrence")) Right
+  (LazyIntMap.lookup index nodes)
+
+-- Replay publication in each group's original order. The plan shares physical
+-- facts, never local IDs, conflict decisions, arenas or rollback state.
+validatePlannedConstructorEvidence :: ModuleEvidencePlan -> TypePolicy.TypeGraph -> P ()
+validatePlannedConstructorEvidence plan graph =
+  forM_ (IntMap.keys (TypePolicy.tgNodes graph)) $ \index -> do
+    recipe <- lift (lookupEvidenceRecipe plan index)
+    forM_ (recipeConstructors recipe) $ \checked -> do
+      attempted <- tryRepresentation (lift checked >>= internCheckedConstructor)
+      case attempted of
+        Right _ -> pure ()
+        Left (InvalidPreparedLayout _) -> pure ()
+        Left (InvalidPreparedRepresentation _) -> pure ()
+        Left failure -> lift (Left failure)
+
+instantiateEvidenceNode :: ModuleEvidencePlan -> Int -> TypeNodeF DataCon GHC.TyCon GHC.PrimRep
+  -> P TypeNode
+instantiateEvidenceNode plan index rewritten = do
+  recipe <- lift (lookupEvidenceRecipe plan index)
+  symbolic <- lift (recipeNode recipe)
+  case symbolic of
+    TypeConstructorTemplate checked -> TypeConstructorTemplate <$> internCheckedConstructor checked
+    TypeDeclaration identity flags form restriction -> pure (TypeDeclaration identity flags
+      (case rewritten of
+        TypeDeclaration _ _ (OpaqueDeclaration kind reason) _ -> OpaqueDeclaration kind reason
+        _ -> form) restriction)
+    TypeRoot domain flags rendered -> pure (TypeRoot domain flags rendered)
+    TypeBound bound -> pure (TypeBound bound)
+    TypeNominalApplication -> pure TypeNominalApplication
+    TypeApplication -> pure TypeApplication
+    TypeFunction flag -> pure (TypeFunction flag)
+    TypeForAll flag -> pure (TypeForAll flag)
+    TypeLiteral literal -> pure (TypeLiteral literal)
+
 data SelectedPreparedEvidence = SelectedPreparedEvidence
   { selectedIdentityResolver :: IdentityResolver
   , selectedEvidenceGraph :: TypePolicy.TypeGraph
   , selectedEvidenceSites :: [PreparedSite]
+  , selectedEvidencePlan :: Maybe ModuleEvidencePlan
   }
 
 indexPreparedEvidence :: PreparedModule -> PreparedEvidenceIndex
@@ -2146,7 +2225,7 @@ selectPreparedEvidence index binders = do
   let sites = selectOwnedEvidence binders (evidenceSitesByOwner index)
       roots = concat [ psWireNode site : psInputNodes site | site <- sites ]
   graph <- selectTypeGraph (evidenceGraph index) roots
-  pure (SelectedPreparedEvidence (evidenceIdentityResolver index) graph sites)
+  pure (SelectedPreparedEvidence (evidenceIdentityResolver index) graph sites Nothing)
 
 -- Original ordinals recover module row order even for recursive groups whose
 -- binders are encountered in a different order.
@@ -2200,8 +2279,8 @@ lowerPreparedEvidence modules evidence auxiliary = do
  where
   lowerOne (priorNodes, priorSites) selectedEvidence = withIdentityResolver (selectedIdentityResolver selectedEvidence) $ do
     let selected = selectedEvidenceSites selectedEvidence
-    (lowered, rebase) <- lowerSelectedTypeGraph (graphNodeCount priorNodes)
-      (selectedEvidenceGraph selectedEvidence)
+    (lowered, rebase) <- lowerSelectedTypeGraphWithPlan (selectedEvidencePlan selectedEvidence)
+      (graphNodeCount priorNodes) (selectedEvidenceGraph selectedEvidence)
     rows <- traverse (\site -> do
           wire <- rebase (psWireNode site)
           inputs <- traverse rebase (psInputNodes site)
@@ -2228,7 +2307,9 @@ validatePreparedEvidence :: ProjectionContext -> [PreparedModule]
   -> [SelectedPreparedEvidence] -> [DataCon] -> P [AuxiliaryRootEvidence]
 validatePreparedEvidence context modules evidence hostConstructors = do
   forM_ evidence $ \selected -> withIdentityResolver (selectedIdentityResolver selected) $
-    validateConstructorEvidence (constructorsForSelectedTypeGraph (selectedEvidenceGraph selected))
+    case selectedEvidencePlan selected of
+      Nothing -> validateConstructorEvidence (constructorsForSelectedTypeGraph (selectedEvidenceGraph selected))
+      Just plan -> validatePlannedConstructorEvidence plan (selectedEvidenceGraph selected)
   auxiliary <- forM modules $ \prepared -> withIdentityResolver (pmIdentityResolver prepared) $ do
     (auxiliaryNodes, auxiliaryRoots) <- auxiliaryRootTypeGraph context prepared
     auxiliaryEvidence <- lift (constructorsForTypeGraph auxiliaryNodes auxiliaryRoots)
@@ -2389,7 +2470,11 @@ selectTypeGraph graph roots = do
 
 lowerSelectedTypeGraph :: Int -> TypePolicy.TypeGraph
   -> P (TypeGraph, TypeNodeId -> P TypeNodeId)
-lowerSelectedTypeGraph base original = do
+lowerSelectedTypeGraph = lowerSelectedTypeGraphWithPlan Nothing
+
+lowerSelectedTypeGraphWithPlan :: Maybe ModuleEvidencePlan -> Int -> TypePolicy.TypeGraph
+  -> P (TypeGraph, TypeNodeId -> P TypeNodeId)
+lowerSelectedTypeGraphWithPlan plan base original = do
   rewritten <- traverseWithKey rewriteDeclaration (TypePolicy.tgNodes original)
   let roots = [TypeNodeId (fromIntegral index)
         | (index, TypeRoot{}) <- IntMap.toAscList rewritten]
@@ -2406,12 +2491,20 @@ lowerSelectedTypeGraph base original = do
         (failShape "finite type graph selection omitted a referenced node") pure
         (IntMap.lookup (fromIntegral raw) mapping)
   nodes <- traverse (\(index, node) -> do
-      converted <- lowerNode node
+      converted <- case plan of
+        Nothing -> lowerEvidenceNode internConstructor node
+        Just owner -> instantiateEvidenceNode owner index node
       target <- rebase (TypeNodeId (fromIntegral index))
       pure (typeNodeIndex target, converted)) (IntMap.toAscList (TypePolicy.tgNodes selected))
   edges <- traverse (\(index, outgoing') -> do
       source <- rebase (TypeNodeId (fromIntegral index))
-      converted <- traverse (\(role, target) -> (,) <$> lowerRole role <*> rebase target) outgoing'
+      converted <- case plan of
+        Nothing -> traverse (\(role, target) -> (,) <$> lowerEvidenceRole role <*> rebase target) outgoing'
+        Just owner -> do
+          recipe <- lift (lookupEvidenceRecipe owner index)
+          traverse (\(_, target, role) -> (,) <$> lift role <*> rebase target)
+            [edge | edge@(role, _, _) <- recipeEdges recipe
+              , not (isConstructorEdge role) || any (isConstructorEdge . fst) outgoing']
       pure (typeNodeIndex source, converted)) (IntMap.toAscList (TypePolicy.tgEdges selected))
   pure (TypeGraph (IntMap.fromAscList nodes) (IntMap.fromAscList edges), rebase)
  where
@@ -2430,11 +2523,11 @@ lowerSelectedTypeGraph base original = do
           authority <- gets textUnit
           case (authority, nameModule_maybe (GHC.tyConName constructor)) of
             (Just (TextUnitAuthority expected), Just owner) | moduleUnit owner == expected ->
-              mapM_ internConstructor (GHC.tyConDataCons constructor) >> pure form
+              internNodeConstructors index constructor >> pure form
             _ -> lift (Left (InvalidPreparedIdentity
               "Text graph candidate lacks its selected compiler package identity"))
-        IntegerDeclaration -> mapM_ internConstructor (GHC.tyConDataCons constructor) >> pure form
-        NaturalDeclaration -> mapM_ internConstructor (GHC.tyConDataCons constructor) >> pure form
+        IntegerDeclaration -> internNodeConstructors index constructor >> pure form
+        NaturalDeclaration -> internNodeConstructors index constructor >> pure form
         _ -> pure form
       converted <- case attempted of
         Right value -> pure value
@@ -2443,24 +2536,43 @@ lowerSelectedTypeGraph base original = do
         Left failure -> lift (Left failure)
       pure (TypeDeclaration constructor flags converted restriction)
     _ -> pure node
+  internNodeConstructors index constructor = case plan of
+    Nothing -> mapM_ internConstructor (GHC.tyConDataCons constructor)
+    Just owner -> do
+      recipe <- lift (lookupEvidenceRecipe owner index)
+      mapM_ (\checked -> lift checked >>= internCheckedConstructor) (recipeConstructors recipe)
   verifyTemplate target = case IntMap.lookup (typeNodeIndex target) (TypePolicy.tgNodes original) of
     Just (TypeConstructorTemplate constructor) -> do
-      let sourceFields = dataConOrigArgTys constructor
-          unpacked = any isUnpacked (dataConImplBangs constructor)
-      sourceReps <- traverse oneSourceRep sourceFields
-      issued <- traverse (projectRep . snd)
-        [(ordinal, rep) | (TypeField ordinal rep, _) <- graphOutgoing original (typeNodeIndex target)]
-      runtimeReps <- concat <$> traverse (\(Scaled _ fieldType) -> repsForType fieldType)
-        (dataConRepArgTys constructor)
-      resultReps <- repsForType (dataConOrigResTy constructor)
-      unless (not unpacked && sourceReps == issued && sourceReps == runtimeReps
-          && length sourceFields == length runtimeReps && resultReps == [LiftedRefRep])
-        (failLayout "original constructor field template is not one-to-one with its runtime layout")
-      ConstructorId identity <- internConstructor constructor
+      sourceReps <- case plan of
+        Nothing -> checkEvidenceTemplate original target constructor
+        Just owner -> lift (lookupEvidenceRecipe owner (typeNodeIndex target) >>= recipeTemplate)
+      ConstructorId identity <- case plan of
+        Nothing -> internConstructor constructor
+        Just owner -> do
+          recipe <- lift (lookupEvidenceRecipe owner (typeNodeIndex target))
+          case recipeConstructors recipe of
+            [checked] -> lift checked >>= internCheckedConstructor
+            _ -> failShape "planned constructor template has invalid occurrence count"
       declared <- gets (fmap constructorFieldReps . Seq.lookup (fromIntegral identity) . constructorDecls)
       unless (declared == Just sourceReps)
         (failLayout "original field template differs from its physical constructor declaration")
     _ -> failShape "finite type declaration names a non-constructor template"
+
+checkEvidenceTemplate :: TypePolicy.TypeGraph -> TypeNodeId -> DataCon -> P [RuntimeRep]
+checkEvidenceTemplate original target constructor = do
+  let sourceFields = dataConOrigArgTys constructor
+      unpacked = any isUnpacked (dataConImplBangs constructor)
+  sourceReps <- traverse oneSourceRep sourceFields
+  issued <- traverse (projectRep . snd)
+    [(ordinal, rep) | (TypeField ordinal rep, _) <- graphOutgoing original (typeNodeIndex target)]
+  runtimeReps <- concat <$> traverse (\(Scaled _ fieldType) -> repsForType fieldType)
+    (dataConRepArgTys constructor)
+  resultReps <- repsForType (dataConOrigResTy constructor)
+  unless (not unpacked && sourceReps == issued && sourceReps == runtimeReps
+      && length sourceFields == length runtimeReps && resultReps == [LiftedRefRep])
+    (failLayout "original constructor field template is not one-to-one with its runtime layout")
+  pure sourceReps
+ where
   oneSourceRep (Scaled _ fieldType) = do
     reps <- repsForType fieldType
     case reps of
@@ -2468,55 +2580,60 @@ lowerSelectedTypeGraph base original = do
       _ -> failLayout "original source field is void, flattened, or split"
   isUnpacked HsUnpack{} = True
   isUnpacked _ = False
-  lowerNode node = case node of
-    TypeRoot domain flags rendered -> pure (TypeRoot domain flags rendered)
-    TypeDeclaration constructor flags form restriction -> do
-      converted <- case form of
-        DataDeclaration -> pure DataDeclaration
-        NewtypeDeclaration arity -> pure (NewtypeDeclaration arity)
-        TextDeclaration -> pure TextDeclaration
-        IntegerDeclaration -> pure IntegerDeclaration
-        NaturalDeclaration -> pure NaturalDeclaration
-        ScalarDeclaration rep -> ScalarDeclaration <$> projectRep rep
-        OpaqueDeclaration headKind reason -> pure (OpaqueDeclaration headKind reason)
-      identity <- resolveProjectedTypeIdentity constructor
-      pure (TypeDeclaration identity flags converted restriction)
-    TypeConstructorTemplate constructor -> TypeConstructorTemplate <$> internConstructor constructor
-    TypeBound index -> pure (TypeBound index)
-    TypeNominalApplication -> pure TypeNominalApplication
-    TypeApplication -> pure TypeApplication
-    TypeFunction flag -> pure (TypeFunction flag)
-    TypeForAll flag -> pure (TypeForAll flag)
-    TypeLiteral literal -> pure (TypeLiteral literal)
-  lowerRole role = case role of
-    TypeBinderKind index -> pure (TypeBinderKind index)
-    TypeBody -> pure TypeBody
-    TypeHead -> pure TypeHead
-    TypeArgument index -> pure (TypeArgument index)
-    TypeFunctionEdge -> pure TypeFunctionEdge
-    TypeApplyArgument -> pure TypeApplyArgument
-    TypeMultiplicity -> pure TypeMultiplicity
-    TypeDomain -> pure TypeDomain
-    TypeCodomain -> pure TypeCodomain
-    TypeKind -> pure TypeKind
-    TypeConstructor tag -> pure (TypeConstructor tag)
-    TypeField index rep -> TypeField index <$> projectRep rep
-    TypeAliasRhs -> pure TypeAliasRhs
+
+lowerEvidenceNode :: (DataCon -> P constructor) -> TypeNodeF DataCon GHC.TyCon GHC.PrimRep -> P (TypeNodeF constructor TypeIdentity RuntimeRep)
+lowerEvidenceNode intern node = case node of
+  TypeRoot domain flags rendered -> pure (TypeRoot domain flags rendered)
+  TypeDeclaration constructor flags form restriction -> do
+    converted <- case form of
+      DataDeclaration -> pure DataDeclaration
+      NewtypeDeclaration arity -> pure (NewtypeDeclaration arity)
+      TextDeclaration -> pure TextDeclaration
+      IntegerDeclaration -> pure IntegerDeclaration
+      NaturalDeclaration -> pure NaturalDeclaration
+      ScalarDeclaration rep -> ScalarDeclaration <$> projectRep rep
+      OpaqueDeclaration headKind reason -> pure (OpaqueDeclaration headKind reason)
+    identity <- resolveProjectedTypeIdentity constructor
+    pure (TypeDeclaration identity flags converted restriction)
+  TypeConstructorTemplate constructor -> TypeConstructorTemplate <$> intern constructor
+  TypeBound index -> pure (TypeBound index)
+  TypeNominalApplication -> pure TypeNominalApplication
+  TypeApplication -> pure TypeApplication
+  TypeFunction flag -> pure (TypeFunction flag)
+  TypeForAll flag -> pure (TypeForAll flag)
+  TypeLiteral literal -> pure (TypeLiteral literal)
+
+lowerEvidenceRole :: TypeEdgeRoleF GHC.PrimRep -> P (TypeEdgeRoleF RuntimeRep)
+lowerEvidenceRole role = case role of
+  TypeBinderKind index -> pure (TypeBinderKind index)
+  TypeBody -> pure TypeBody
+  TypeHead -> pure TypeHead
+  TypeArgument index -> pure (TypeArgument index)
+  TypeFunctionEdge -> pure TypeFunctionEdge
+  TypeApplyArgument -> pure TypeApplyArgument
+  TypeMultiplicity -> pure TypeMultiplicity
+  TypeDomain -> pure TypeDomain
+  TypeCodomain -> pure TypeCodomain
+  TypeKind -> pure TypeKind
+  TypeConstructor tag -> pure (TypeConstructor tag)
+  TypeField index rep -> TypeField index <$> projectRep rep
+  TypeAliasRhs -> pure TypeAliasRhs
 
 constructorsForTypeGraph :: TypePolicy.TypeGraph -> [TypeNodeId]
   -> Either ProjectionError [DataCon]
 constructorsForTypeGraph graph roots = constructorsForSelectedTypeGraph <$> selectTypeGraph graph roots
 
 constructorsForSelectedTypeGraph :: TypePolicy.TypeGraph -> [DataCon]
-constructorsForSelectedTypeGraph = concatMap nodeConstructors . IntMap.elems . TypePolicy.tgNodes
- where
-  nodeConstructors (TypeConstructorTemplate constructor) = [constructor]
-  nodeConstructors (TypeDeclaration constructor _ form _) = case form of
+constructorsForSelectedTypeGraph = concatMap constructorsForEvidenceNode . IntMap.elems . TypePolicy.tgNodes
+
+constructorsForEvidenceNode :: TypeNodeF DataCon GHC.TyCon GHC.PrimRep -> [DataCon]
+constructorsForEvidenceNode (TypeConstructorTemplate constructor) = [constructor]
+constructorsForEvidenceNode (TypeDeclaration constructor _ form _) = case form of
     TextDeclaration -> GHC.tyConDataCons constructor
     IntegerDeclaration -> GHC.tyConDataCons constructor
     NaturalDeclaration -> GHC.tyConDataCons constructor
     _ -> []
-  nodeConstructors _ = []
+constructorsForEvidenceNode _ = []
 
 reachableTypeNodes :: TypePolicy.TypeGraph -> [TypeNodeId]
   -> Either ProjectionError (Set Int)
@@ -3609,7 +3726,13 @@ internConstructor :: DataCon -> P ConstructorId
 internConstructor con = do
   -- Validate each incoming GHC declaration before nominal reuse: equal names
   -- and uniques do not prove equal physical declarations or layout authority.
-  (issued, declaration) <- constructorDeclaration con
+  checked <- constructorDeclaration con
+  internCheckedConstructor checked
+
+-- Physical evidence is issued before nominal reuse. Only an exact plan-owned
+-- occurrence may bypass rebuilding it; STG callers still use internConstructor.
+internCheckedConstructor :: (IssuedConstructor, ConstructorDecl) -> P ConstructorId
+internCheckedConstructor (issued, declaration) = do
   known <- gets constructorIndex
   let nominal = constructorIdentity declaration
       hostId = constructorHostId declaration
