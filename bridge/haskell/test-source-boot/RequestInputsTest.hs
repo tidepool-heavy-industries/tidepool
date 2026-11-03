@@ -4104,8 +4104,13 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                 , "\"decision\":\"hit\"" `isInfixOf` line
                 , "\"version_kind\":\"source_fingerprint\"" `isInfixOf` line
                 , any (\name -> ("\"module\":\"" ++ name ++ "\"") `isInfixOf` line) names]
-        unless (sum bodyHits > 0 && fromIntegral reportedCanonicalHits >= sum bodyHits)
-          (fail "cached canonical tasks were not reported as actual prepared-body hits")
+        unless (sum bodyHits > 0 && fromIntegral reportedCanonicalHits >= sum bodyHits) $ do
+          hPutStrLn stderr ("canonical task telemetry counts: body=" ++ show bodyHits
+            ++ " original-prepared=" ++ show preparedHits ++ " selected-reported=" ++ show reportedCanonicalHits)
+          mapM_ (hPutStrLn stderr) [line | line <- lines warmDiagnostics
+            , "tidepool-reuse {" `isPrefixOf` line
+            , "\"stage\":\"prepared_body\"" `isInfixOf` line]
+          fail "cached canonical tasks were not reported as actual prepared-body hits"
         noSelectedFrontends names firstEvidence
         noSelectedFrontends names warmEvidence
         firstBridge <- observed firstEvidence "world.cell.source_frontends.main:FreshCanonicalBridge"
