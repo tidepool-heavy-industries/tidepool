@@ -68,7 +68,7 @@ import Codec.CBOR.Encoding qualified as CBOR
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.ByteString qualified as BS
 import Data.IntMap.Strict qualified as IntMap
-import Data.Foldable (foldl', toList)
+import Data.Foldable (toList)
 import Data.Sequence (Seq, (|>))
 import Data.Sequence qualified as Seq
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
