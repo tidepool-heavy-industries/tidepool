@@ -168,7 +168,7 @@ verifyModuleEvidenceProjection = do
           (shared { preparedBindings = take 1 (pmBindings shared) })
     putStrLn ("module evidence shared input: groups=" ++ show count
       ++ " unique_source_nodes=" ++ show uniqueNodes
-      ++ " repeated_selected_node_demands=" ++ show (fmap (* count) uniqueNodes))
+      ++ " repeated_selected_node_demands=" ++ show (fmap ((toInteger count *) . toInteger) uniqueNodes))
   putStrLn "module evidence projection: group selection and evidence checks passed"
  where
   owner = mkModule (stringToUnit "main") (mkModuleName "ModuleEvidence")
