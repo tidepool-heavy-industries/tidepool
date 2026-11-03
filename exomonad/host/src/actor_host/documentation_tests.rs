@@ -1562,7 +1562,7 @@ async fn published_introspection_example_returns_structured_declaration() {
                 // The saved value is an actual query receipt, and the next cell
                 // changes the public view. Consume it through the effect instead
                 // of constructing a fingerprint or calling a decoder directly.
-                committed(root.as_ref(), "queryPriorView <- either (error . show) pure =<< currentScopeView").await;
+                committed(root.as_ref(), "queryPriorView <- either (error . tshow) pure =<< currentScopeView").await;
                 committed(root.as_ref(), "queryPublication = IntrospectionFrontDoor.ProbeToken 19").await;
                 let stale = displayed(
                     campaign,
