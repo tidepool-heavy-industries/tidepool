@@ -89,6 +89,8 @@ pub enum SnapshotError {
     UnsupportedCid(Cid),
     #[error("immutable block storage: {0}")]
     Storage(#[source] anyhow::Error),
+    #[error("snapshot checkpoint: {0}")]
+    Checkpoint(#[from] std::io::Error),
     #[error("compiler context encoding version {found} is unsupported; expected {expected}")]
     UnsupportedContextVersion { found: u32, expected: u32 },
     #[error("malformed immutable snapshot: {0}")]
@@ -420,6 +422,48 @@ impl ReachableBlocks {
         }
         next.roots = roots;
         Ok(next)
+    }
+
+    /// Borrow just one immutable contribution closure. Temporary roots are
+    /// balanced by replace_roots after the result descriptor is linked.
+    fn retain_contribution_root(
+        &mut self,
+        source: &Self,
+        root: Cid,
+        work: &mut NativeContributionDonorWork,
+    ) -> Result<(), SnapshotError> {
+        let mut pending = vec![root];
+        while let Some(cid) = pending.pop() {
+            crate::host_work::checkpoint()?;
+            work.block_visits += 1;
+            let source = source
+                .blocks
+                .get(&cid)
+                .ok_or(SnapshotError::MissingBlock(cid))?;
+            if let Some(held) = self.blocks.get_mut(&cid) {
+                if held.bytes != source.bytes || held.children != source.children {
+                    return Err(SnapshotError::Integrity(cid));
+                }
+                held.incoming = held
+                    .incoming
+                    .checked_add(1)
+                    .ok_or_else(|| malformed("snapshot block reference overflow"))?;
+                continue;
+            }
+            work.blocks += 1;
+            work.bytes += source.bytes.len() as u64;
+            self.blocks.insert(
+                cid,
+                ReachableBlock {
+                    bytes: Arc::clone(&source.bytes),
+                    children: Arc::clone(&source.children),
+                    incoming: 1,
+                },
+            );
+            pending.extend(source.children.iter().rev().copied());
+        }
+        self.roots.push(root);
+        Ok(())
     }
 
     /// Replace the semantic frontier from its named roots.
@@ -2156,6 +2200,14 @@ struct NativeContributionWork {
     reachable_nodes_encoded: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct NativeContributionDonorWork {
+    contributions: u64,
+    block_visits: u64,
+    blocks: u64,
+    bytes: u64,
+}
+
 impl<BS: Blockstore> Materializer<'_, BS> {
     fn materialize_native_contribution(
         &mut self,
@@ -2432,6 +2484,10 @@ pub(crate) struct NativeFactWork {
     pub(crate) contributions_reused: u64,
     pub(crate) contribution_nodes_encoded: u64,
     pub(crate) contribution_receipts_pruned: u64,
+    pub(crate) donor_contributions: u64,
+    pub(crate) donor_block_visits: u64,
+    pub(crate) donor_blocks: u64,
+    pub(crate) donor_bytes: u64,
 }
 #[cfg(test)]
 thread_local! { static NATIVE_FACT_WORK:Cell<NativeFactWork>=Cell::new(NativeFactWork::default()); }
@@ -2460,6 +2516,7 @@ struct NativeReferenceLedgers {
     offer_references: OrdMap<[u8; 32], usize>,
     contribution_receipts: OrdMap<[u8; 32], MaterializedNativeContribution>,
     pruned_receipts: u64,
+    new_contributions: std::collections::BTreeSet<[u8; 32]>,
 }
 
 impl PublicationNativeFacts {
@@ -2601,12 +2658,12 @@ impl PublicationNativeFacts {
         // Only edited keys can reach zero. The persistent map retains no
         // predecessor and unchanged contributions need no traversal.
         let mut pruned_receipts = 0;
-        for key in edited {
+        for key in &edited {
             if contributions
-                .get(&key)
+                .get(key)
                 .is_some_and(|receipt| receipt.references == 0)
             {
-                contributions.remove(&key);
+                contributions.remove(key);
                 pruned_receipts += 1;
                 #[cfg(test)]
                 NATIVE_FACT_WORK.with(|work| {
@@ -2616,10 +2673,16 @@ impl PublicationNativeFacts {
                 });
             }
         }
+        edited.retain(|key| {
+            contributions
+                .get(key)
+                .is_some_and(|receipt| receipt.wire.is_none())
+        });
         Ok(NativeReferenceLedgers {
             offer_references: references,
             contribution_receipts: contributions,
             pruned_receipts,
+            new_contributions: edited,
         })
     }
 
@@ -2803,6 +2866,16 @@ impl PublicationNativeFacts {
         prior: Option<&Arc<Self>>,
         maps: PublicationNativeMaps,
     ) -> Result<Arc<Self>, SnapshotError> {
+        Self::maintain_with_contribution_donor(prior, maps, None)
+    }
+
+    /// The primary owner alone determines the map delta. A closed donor can
+    /// lend matching immutable encodings, never compiler roles or permissions.
+    pub(crate) fn maintain_with_contribution_donor(
+        prior: Option<&Arc<Self>>,
+        maps: PublicationNativeMaps,
+        donor: Option<&Self>,
+    ) -> Result<Arc<Self>, SnapshotError> {
         let mut timing = crate::timing::InvocationTiming::start_scoped(
             "exact.native_facts.maintain",
             "compare_maps",
@@ -2823,13 +2896,43 @@ impl PublicationNativeFacts {
             timing.advance("maintain_native_references");
             let NativeReferenceLedgers {
                 offer_references,
-                contribution_receipts,
+                mut contribution_receipts,
                 pruned_receipts,
+                new_contributions,
             } = Self::maintain_native_references::<SnapshotError>(prior, &maps, || Ok(()))?;
+            timing.advance("borrow_contribution_receipts");
+            let mut frontier = prior
+                .map(|p| p.receipt.frontier.clone())
+                .unwrap_or_default();
+            let mut donor_work = NativeContributionDonorWork::default();
+            if let Some(donor) = donor {
+                for key in new_contributions {
+                    crate::host_work::checkpoint()?;
+                    let Some(issued) = donor.contribution_receipts.get(&key) else {
+                        continue;
+                    };
+                    let receipt = contribution_receipts.get_mut(&key).ok_or_else(|| {
+                        malformed("required native contribution receipt is absent")
+                    })?;
+                    if receipt.facts != issued.facts {
+                        return Err(malformed(
+                            "donor native contribution key names different facts",
+                        ));
+                    }
+                    let cid = issued.wire.ok_or_else(|| {
+                        malformed("donor native contribution has no materialized receipt")
+                    })?;
+                    frontier.retain_contribution_root(
+                        &donor.receipt.frontier,
+                        cid,
+                        &mut donor_work,
+                    )?;
+                    receipt.wire = Some(cid);
+                    donor_work.contributions += 1;
+                }
+            }
             timing.advance("prepare_materializer");
-            let empty = ReachableBlocks::default();
-            let frontier = prior.map_or(&empty, |p| &p.receipt.frontier);
-            let mut writer = Materializer::new(frontier);
+            let mut writer = Materializer::new(&frontier);
             writer.native_contributions = contribution_receipts;
             writer.publication_native_base = prior.cloned();
             writer.native_availability_base = prior.map(|p| p.receipt.native_availability.clone());
@@ -2865,7 +2968,7 @@ impl PublicationNativeFacts {
             timing.advance("assemble_facts");
             let metrics = staged.metrics();
             let work = frontier.work();
-            tracing::debug!(target:"exomonad_harness::timing", contribution_receipts_pruned=pruned_receipts,contributions_encoded=contribution_work.encoded,contributions_imported=contribution_work.imported,contributions_reused=contribution_work.reused,contribution_nodes_encoded=contribution_work.reachable_nodes_encoded,changed_entries=metrics.changed_entries,serialized_bytes=metrics.serialized_bytes,offered_bytes=metrics.offered_bytes,cid_validation_bytes=metrics.cid_validation_bytes,link_visits=work.link_visits,unlink_visits=work.unlink_visits,frontier_verified_bytes=work.verified_bytes,frontier_decoded_bytes=work.decoded_bytes,issued_scope_leaves=work.issued_scope_leaves,issued_scope_bytes=work.issued_scope_bytes,"native fact root maintained");
+            tracing::debug!(target:"exomonad_harness::timing", donor_contributions=donor_work.contributions,donor_block_visits=donor_work.block_visits,donor_blocks=donor_work.blocks,donor_bytes=donor_work.bytes,contribution_receipts_pruned=pruned_receipts,contributions_encoded=contribution_work.encoded,contributions_imported=contribution_work.imported,contributions_reused=contribution_work.reused,contribution_nodes_encoded=contribution_work.reachable_nodes_encoded,changed_entries=metrics.changed_entries,serialized_bytes=metrics.serialized_bytes,offered_bytes=metrics.offered_bytes,cid_validation_bytes=metrics.cid_validation_bytes,link_visits=work.link_visits,unlink_visits=work.unlink_visits,frontier_verified_bytes=work.verified_bytes,frontier_decoded_bytes=work.decoded_bytes,issued_scope_leaves=work.issued_scope_leaves,issued_scope_bytes=work.issued_scope_bytes,"native fact root maintained");
             #[cfg(test)]
             NATIVE_FACT_WORK.with(|counter| {
                 let mut total = counter.get();
@@ -2879,6 +2982,10 @@ impl PublicationNativeFacts {
                 total.contributions_imported += contribution_work.imported;
                 total.contributions_reused += contribution_work.reused;
                 total.contribution_nodes_encoded += contribution_work.reachable_nodes_encoded;
+                total.donor_contributions += donor_work.contributions;
+                total.donor_block_visits += donor_work.block_visits;
+                total.donor_blocks += donor_work.blocks;
+                total.donor_bytes += donor_work.bytes;
                 counter.set(total);
             });
             Ok(Arc::new(Self {

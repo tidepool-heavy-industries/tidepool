@@ -1893,6 +1893,13 @@ impl SupportDraft {
     /// custody is already retained in `artifacts`; native facts are maintained
     /// from the explicit selected owners.
     fn close(self) -> Result<CompilerSourceSupport, CompileError> {
+        self.close_with_contribution_donor(None)
+    }
+
+    fn close_with_contribution_donor(
+        self,
+        donor: Option<&crate::exact_context::PublicationNativeFacts>,
+    ) -> Result<CompilerSourceSupport, CompileError> {
         crate::host_work::record_host_work(crate::host_work::HostWorkCounter::SupportClose, 1);
         let mut timing = crate::timing::InvocationTiming::start_scoped(
             "exact.compiler_support.close",
@@ -1935,15 +1942,22 @@ impl SupportDraft {
                 Arc::make_mut(&mut selected).changed_owners.clear();
             }
             timing.advance("maintain_native_facts");
-            let native_fact_owner = crate::exact_context::PublicationNativeFacts::maintain(
-                native_fact_owner.as_ref(),
-                crate::exact_context::PublicationNativeMaps {
-                    roles: projection.recorded_roles.clone(),
-                    offers: native_offer_facts.clone(),
-                    native_availability: native_availability.persistent_facts().clone(),
-                },
-            )
-            .map_err(|error| failure(&error.to_string()))?;
+            let native_fact_owner =
+                crate::exact_context::PublicationNativeFacts::maintain_with_contribution_donor(
+                    native_fact_owner.as_ref(),
+                    crate::exact_context::PublicationNativeMaps {
+                        roles: projection.recorded_roles.clone(),
+                        offers: native_offer_facts.clone(),
+                        native_availability: native_availability.persistent_facts().clone(),
+                    },
+                    donor,
+                )
+                .map_err(|error| match error {
+                    crate::exact_context::SnapshotError::Checkpoint(error) => {
+                        CompileError::Io(error)
+                    }
+                    error => failure(&error.to_string()),
+                })?;
             timing.advance("assemble_support");
             Ok(CompilerSourceSupport {
                 projection,
@@ -4050,7 +4064,7 @@ impl CompilerSourceSupport {
             self.native_closures.append(&other.native_closures)?,
             &mut timing,
         )?
-        .close();
+        .close_with_contribution_donor(Some(other.native_fact_owner.as_ref()));
         timing.finish(result.is_ok());
         result
     }
@@ -4705,13 +4719,17 @@ impl CompilerSourceSupport {
             .observe_ownership_phase("compiler_support.complete_resolved");
         timing.advance("retain_completion_custody");
         let artifacts = super::OrderedCustodyAssembly::begin(&artifacts)
-            .and_then(|assembly| native_closures.iter().try_fold(assembly, |assembly, completion| {
-                crate::host_work::record_host_work(
-                    crate::host_work::HostWorkCounter::CompletionCustodyFold,
-                    1,
-                );
-                assembly.push(completion.artifacts())
-            }))
+            .and_then(|assembly| {
+                native_closures
+                    .iter()
+                    .try_fold(assembly, |assembly, completion| {
+                        crate::host_work::record_host_work(
+                            crate::host_work::HostWorkCounter::CompletionCustodyFold,
+                            1,
+                        );
+                        assembly.push(completion.artifacts())
+                    })
+            })
             .and_then(super::OrderedCustodyAssembly::finish)
             .map_err(|error| {
                 ownership.finish(false);
@@ -7153,7 +7171,9 @@ impl CompilerSourceSupport {
             left_offers = self.native_offers.len(), right_offers = other.native_offers.len())
     )]
     pub(crate) fn merge(&self, other: &Self) -> Result<Self, CompileError> {
-        self.reopen().merge(other.reopen())?.close()
+        self.reopen()
+            .merge(other.reopen())?
+            .close_with_contribution_donor(Some(other.native_fact_owner.as_ref()))
     }
 
     /// Lifetime custody includes authored private helpers, independently of

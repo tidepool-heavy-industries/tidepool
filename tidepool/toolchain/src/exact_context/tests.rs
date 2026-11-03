@@ -3153,6 +3153,11 @@ fn assert_contribution_receipts(facts: &PublicationNativeFacts, maps: &Publicati
     let restored = PublicationNativeFacts::maintain(None, maps.clone()).unwrap();
     assert_eq!(facts.commitment(), restored.commitment());
     assert_eq!(
+        frontier_counts(&facts.receipt.frontier),
+        frontier_counts(&restored.receipt.frontier),
+        "exact incoming edge/root multiplicity"
+    );
+    assert_eq!(
         facts.receipt.frontier.blocks.keys().collect::<Vec<_>>(),
         restored.receipt.frontier.blocks.keys().collect::<Vec<_>>()
     );
@@ -3384,4 +3389,257 @@ fn native_contribution_projection_releases_distinct_unselected_wire_owners() {
     assert_eq!(projected.contribution_receipts.len(), 1);
     drop(projected);
     assert!(selected_bytes.upgrade().is_none());
+}
+
+fn closed_native_contribution_support() -> crate::artifact_inventory::CompilerSourceSupport {
+    use crate::artifact_inventory::{
+        ArtifactEntry, ArtifactInventory, CompilerInputProjection, CompilerSourceSupport,
+        NativeArtifactDemand,
+    };
+    let product = crate::certified_products::fixture_finalized_product(
+        crate::certified_products::tests::original_groups_fixture(
+            "ClosedContributionDonor",
+            (1..=16).map(|ordinal| (ordinal, vec![])).collect(),
+            1,
+            &BTreeMap::new(),
+        ),
+        [2; 32],
+    );
+    let entry = Arc::new(ArtifactEntry::original([2; 32], product).unwrap());
+    let inventory = ArtifactInventory::default();
+    let available = inventory
+        .admit_shared_with_demand(
+            &inventory.empty_view(),
+            vec![entry.clone()],
+            NativeArtifactDemand::ScopeInterfaces,
+        )
+        .unwrap();
+    let projection = CompilerInputProjection::from_issued_entries(&[entry.clone()]).unwrap();
+    let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+    let selection = crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
+        &projection,
+        &available.metadata_snapshot(),
+        &validation.inventory,
+    )
+    .unwrap();
+    let completed = crate::declaration_context::CapturedCompilerStage::issue(
+        selection,
+        &inventory.empty_view(),
+        vec![entry],
+        &mut validation,
+    )
+    .unwrap();
+    let support =
+        CompilerSourceSupport::close_complete_output(completed.compiler_inputs()).unwrap();
+    assert!(
+        !support.native_fact_owner().contribution_receipts.is_empty(),
+        "real completed native issuer must produce a contribution"
+    );
+    support
+}
+
+#[test]
+fn closed_support_merges_borrow_incoming_contribution_receipts_and_release_owners() {
+    use crate::artifact_inventory::CompilerSourceSupport;
+    for output_fragments in [true, false] {
+        let incoming = closed_native_contribution_support();
+        let receiver = CompilerSourceSupport::empty();
+        let donor_owner = Arc::downgrade(incoming.native_fact_owner());
+        let primary_owner = Arc::downgrade(receiver.native_fact_owner());
+        let receipt = incoming
+            .native_fact_owner()
+            .contribution_receipts
+            .values()
+            .next()
+            .unwrap();
+        let cid = receipt.wire.unwrap();
+        let bytes =
+            Arc::downgrade(&incoming.native_fact_owner().receipt.frontier.blocks[&cid].bytes);
+        take_native_fact_work();
+        let merged = if output_fragments {
+            receiver.merge_output_fragments(&incoming)
+        } else {
+            receiver.merge(&incoming)
+        }
+        .unwrap();
+        let work = take_native_fact_work();
+        assert!(
+            work.donor_contributions > 0,
+            "actual support composition must forward the incoming closed owner"
+        );
+        assert_eq!(
+            work.contributions_encoded, 0,
+            "same exact incoming facts must not be reconstructed"
+        );
+        assert!(work.contributions_imported > 0);
+        eprintln!("closed support donor output_fragments={output_fragments} borrowed={} encoded={} imported={} donor_blocks={}", work.donor_contributions, work.contributions_encoded, work.contributions_imported, work.donor_blocks);
+        let maps = merged.native_fact_owner().maps.clone();
+        drop(incoming);
+        drop(receiver);
+        assert!(donor_owner.upgrade().is_none());
+        assert!(primary_owner.upgrade().is_none());
+        assert!(
+            bytes.upgrade().is_some(),
+            "result owns the selected wire independently"
+        );
+        assert_contribution_receipts(merged.native_fact_owner(), &maps);
+        drop(merged);
+        assert!(
+            bytes.upgrade().is_none(),
+            "last composed support releases donated bytes"
+        );
+    }
+}
+
+#[test]
+fn contribution_donor_borrows_only_exact_subsets_and_prunes_unused_blocks() {
+    let (mut maps, values) = contribution_receipt_fixture(32);
+    for (row, choice) in [(0, 0), (1, 2), (2, 3)] {
+        maps.native_availability.insert(
+            ArtifactId([row; 32]),
+            contribution_receipt_row(row, &values[choice]),
+        );
+    }
+    let (offers, _) = offer_reference_fixture();
+    maps.offers.insert(offers[1].0, offers[1].1.clone());
+    let shared_nodes = NativeContributionSnapshotFacts {
+        offer: offers[1].0,
+        reachable: values[0].reachable.clone(),
+    };
+    maps.native_availability.insert(
+        ArtifactId([3; 32]),
+        contribution_receipt_row(3, &shared_nodes),
+    );
+    let donor = PublicationNativeFacts::maintain(None, maps.clone()).unwrap();
+    let selected_id = values[0].identity().unwrap();
+    let unused_id = values[2].identity().unwrap();
+    let selected_cid = donor.contribution_receipts[&selected_id].wire.unwrap();
+    let unused_cid = donor.contribution_receipts[&unused_id].wire.unwrap();
+    let selected_bytes = Arc::downgrade(&donor.receipt.frontier.blocks[&selected_cid].bytes);
+    let unused_bytes = Arc::downgrade(&donor.receipt.frontier.blocks[&unused_cid].bytes);
+    let donor_owner = Arc::downgrade(&donor);
+    let primary = PublicationNativeFacts::maintain(None, empty_native_maps()).unwrap();
+    let primary_owner = Arc::downgrade(&primary);
+    maps.native_availability = [0u8, 3]
+        .into_iter()
+        .map(|row| {
+            (
+                ArtifactId([row; 32]),
+                maps.native_availability[&ArtifactId([row; 32])].clone(),
+            )
+        })
+        .collect();
+    take_native_fact_work();
+    let merged = PublicationNativeFacts::maintain_with_contribution_donor(
+        Some(&primary),
+        maps.clone(),
+        Some(&donor),
+    )
+    .unwrap();
+    let work = take_native_fact_work();
+    assert_eq!(work.donor_contributions, 2);
+    assert!(
+        work.donor_block_visits > work.donor_blocks,
+        "two distinct donor roots share their reachable HAMT"
+    );
+    assert_eq!(work.contributions_encoded, 0);
+    drop(donor);
+    drop(primary);
+    assert!(donor_owner.upgrade().is_none() && primary_owner.upgrade().is_none());
+    assert!(
+        unused_bytes.upgrade().is_none(),
+        "unselected donor closure must not be retained"
+    );
+    assert!(selected_bytes.upgrade().is_some());
+    assert_contribution_receipts(&merged, &maps);
+    // A changed subset cannot borrow the old receipt, even with the same offer.
+    maps.native_availability
+        .insert(ArtifactId([0; 32]), contribution_receipt_row(0, &values[2]));
+    let new_primary = PublicationNativeFacts::maintain(None, empty_native_maps()).unwrap();
+    take_native_fact_work();
+    let subset = PublicationNativeFacts::maintain_with_contribution_donor(
+        Some(&new_primary),
+        maps.clone(),
+        Some(&merged),
+    )
+    .unwrap();
+    let work = take_native_fact_work();
+    assert_eq!(
+        work.donor_contributions, 1,
+        "unchanged row3 still borrows its distinct offer's exact receipt"
+    );
+    assert_eq!(
+        work.contributions_encoded, 1,
+        "changed row0 subset is encoded independently"
+    );
+    assert_eq!(
+        subset
+            .contribution_receipts
+            .keys()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [
+            values[2].identity().unwrap(),
+            shared_nodes.identity().unwrap()
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_contribution_receipts(&subset, &maps);
+    drop(merged);
+    assert!(selected_bytes.upgrade().is_none());
+}
+
+#[test]
+fn contribution_donor_faults_and_interruption_leave_both_owners_unchanged() {
+    use tidepool_extract_cmd::{
+        with_compiler_transaction_cancellable, CompilerTransactionCancellation,
+    };
+    let (mut maps, values) = contribution_receipt_fixture(64);
+    maps.native_availability
+        .insert(ArtifactId([0; 32]), contribution_receipt_row(0, &values[0]));
+    let donor = PublicationNativeFacts::maintain(None, maps.clone()).unwrap();
+    let primary = PublicationNativeFacts::maintain(None, empty_native_maps()).unwrap();
+    let primary_root = primary.commitment();
+    let donor_root = donor.commitment();
+    let id = values[0].identity().unwrap();
+    let cid = donor.contribution_receipts[&id].wire.unwrap();
+    let child = donor.receipt.frontier.blocks[&cid].children[0];
+    let mut missing: PublicationNativeFacts =
+        fvm_ipld_encoding::from_slice(&fvm_ipld_encoding::to_vec(donor.as_ref()).unwrap()).unwrap();
+    missing.receipt.frontier.blocks.remove(&child);
+    assert!(
+        matches!(PublicationNativeFacts::maintain_with_contribution_donor(Some(&primary), maps.clone(), Some(&missing)), Err(SnapshotError::MissingBlock(found)) if found == child)
+    );
+    let mut conflict: PublicationNativeFacts =
+        fvm_ipld_encoding::from_slice(&fvm_ipld_encoding::to_vec(donor.as_ref()).unwrap()).unwrap();
+    conflict.contribution_receipts.get_mut(&id).unwrap().facts = values[2].clone();
+    assert!(matches!(
+        PublicationNativeFacts::maintain_with_contribution_donor(
+            Some(&primary),
+            maps.clone(),
+            Some(&conflict)
+        ),
+        Err(SnapshotError::Malformed(_))
+    ));
+    let cancelled = CompilerTransactionCancellation::new();
+    cancelled.cancel();
+    let refused = with_compiler_transaction_cancellable(
+        cancelled,
+        |_| {},
+        || {
+            PublicationNativeFacts::maintain_with_contribution_donor(
+                Some(&primary),
+                maps.clone(),
+                Some(&donor),
+            )
+        },
+    );
+    assert!(
+        matches!(refused.action, Err(SnapshotError::Checkpoint(ref error)) if error.kind() == std::io::ErrorKind::Interrupted)
+    );
+    assert_eq!(primary.commitment(), primary_root);
+    assert_eq!(donor.commitment(), donor_root);
+    assert_contribution_receipts(&donor, &maps);
+    assert!(primary.contribution_receipts.is_empty());
 }
