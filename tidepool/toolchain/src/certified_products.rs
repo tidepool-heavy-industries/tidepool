@@ -5069,20 +5069,19 @@ fn ready_source_sha(
     digest(&value)
 }
 
-fn matching_product<'a>(
-    products: &'a [impl AsRef<RawModuleProduct>],
+fn matching_product<'a, T: AsRef<RawModuleProduct>>(
+    products: &'a [T],
     unit: &str,
     module: &str,
-) -> CertResult<&'a RawModuleProduct> {
-    let matching: Vec<_> = products
-        .iter()
-        .map(AsRef::as_ref)
-        .filter(|product| product.unit == unit && product.module == module)
-        .collect();
-    let [product] = matching.as_slice() else {
-        return Err(CertificationError::Mismatch("unique module product"));
-    };
-    Ok(product)
+) -> CertResult<&'a T> {
+    let mut matching = products.iter().filter(|product| {
+        let product = product.as_ref();
+        product.unit == unit && product.module == module
+    });
+    match (matching.next(), matching.next()) {
+        (Some(product), None) => Ok(product),
+        _ => Err(CertificationError::Mismatch("unique module product")),
+    }
 }
 
 fn fresh_module_version(
@@ -13633,26 +13632,6 @@ impl ParsedModuleProducts {
     ) {
         (self.operation, self.products, self.package_imports)
     }
-
-    fn sidecars(&self) -> CertResult<BTreeMap<(String, String), &[u8]>> {
-        if self
-            .products
-            .iter()
-            .any(|product| product.framing().len() > self.operation.limits().max_module_bytes)
-        {
-            return Err(CertificationError::Mismatch("fresh module product framing"));
-        }
-        Ok(self
-            .products
-            .iter()
-            .map(|product| {
-                (
-                    (product.unit.clone(), product.module.clone()),
-                    product.framing(),
-                )
-            })
-            .collect())
-    }
 }
 
 /// A shared offer outlives individual program slots. Recheck its accepted
@@ -14291,7 +14270,6 @@ pub(crate) fn certify_products_with_validation(
         )?;
     }
     let ownership_start = std::time::Instant::now();
-    let fresh_sidecars = fresh_products.sidecars()?;
     let fresh_package_imports = fresh_products
         .package_imports
         .as_ref()
@@ -14396,10 +14374,9 @@ pub(crate) fn certify_products_with_validation(
                         "fresh version must be derived",
                     ));
                 }
-                let product = matching_product(parsed_fresh, &key.0, &key.1)?;
-                let module_bytes = fresh_sidecars
-                    .get(&key)
-                    .ok_or(CertificationError::Mismatch("fresh module product"))?;
+                let framed = matching_product(parsed_fresh, &key.0, &key.1)?;
+                let product = framed.product();
+                let module_bytes = framed.framing();
                 let source_sha = ready_source_sha(final_evidence, &key.0, &key.1)?;
                 let version = if let Some(admission) = exact {
                     crate::module_candidates::exact_module_version_for_product(
@@ -14429,7 +14406,7 @@ pub(crate) fn certify_products_with_validation(
                 (
                     product,
                     fresh_product_bytes,
-                    *module_bytes,
+                    module_bytes,
                     fresh_package_imports
                         .get(&key)
                         .ok_or(CertificationError::Mismatch("fresh package imports"))?
@@ -14572,10 +14549,9 @@ pub(crate) fn certify_products_with_validation(
                     .ok_or(CertificationError::Mismatch(
                         "retained core lacks inherited canonical original",
                     ))?;
-                let product = matching_product(parsed_fresh, &key.0, &key.1)?;
-                let module_bytes = fresh_sidecars
-                    .get(&key)
-                    .ok_or(CertificationError::Mismatch("retained module product"))?;
+                let framed = matching_product(parsed_fresh, &key.0, &key.1)?;
+                let product = framed.product();
+                let module_bytes = framed.framing();
                 let package_bytes = fresh_package_imports
                     .get(&key)
                     .ok_or(CertificationError::Mismatch("retained package imports"))?;
@@ -14594,7 +14570,7 @@ pub(crate) fn certify_products_with_validation(
                 (
                     product,
                     fresh_product_bytes,
-                    *module_bytes,
+                    module_bytes,
                     package_bytes.as_slice(),
                     sha(canonical.certificate_bytes()),
                     source_sha,
@@ -36903,7 +36879,6 @@ None,
         assert!(Arc::ptr_eq(&parsed.package_bundle, &copy.package_bundle));
         assert!(Arc::ptr_eq(&parsed.operation, &copy.operation));
         assert_eq!(parsed.products, copy.products);
-        assert_eq!(parsed.sidecars().unwrap(), copy.sidecars().unwrap());
         assert_eq!(parsed.package_imports, copy.package_imports);
         assert_ne!(
             parsed.products[0].framing().as_ptr(),
@@ -36918,6 +36893,19 @@ None,
                 tidepool_repr::execution_schema::ParseError::LimitExceeded("work")
             ))
         ));
+        assert_eq!(parsed.operation.work_usage().unwrap().1, 0);
+        // Lookup borrows the issuer-owned pair even when allocation work is
+        // exhausted; materializing a new container below must still refuse.
+        let original = &parsed.products()[0];
+        let matched =
+            matching_product(parsed.products(), &original.unit, &original.module).unwrap();
+        assert!(std::ptr::eq(matched, original));
+        assert!(std::ptr::eq(
+            matched.framing().as_ptr(),
+            original.framing().as_ptr()
+        ));
+        assert!(matching_product(parsed.products(), &original.unit, "absent").is_err());
+        assert!(matching_product(&[original, original], &original.unit, &original.module).is_err());
         assert_eq!(parsed.operation.work_usage().unwrap().1, 0);
         assert!(matches!(
             copy.into_products(),
