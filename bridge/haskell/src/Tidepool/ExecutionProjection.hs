@@ -448,10 +448,19 @@ evictOriginalProjectionMatching (OriginalProjectionCache entries) stale =
 -- The cache key and raw lowering consume one summary of the same prepared
 -- object. Fields stay lazy until the existing key/projection forcing boundary.
 data OriginalProjectionInputs = OriginalProjectionInputs
-  PreparedModule (Set Name) (Set SymbolIdentity) (Set SymbolIdentity)
+  { projectionInputPreparedModule :: PreparedModule
+  , projectionInputReferencedNames :: Set Name
+  , projectionInputReferencedSymbols :: Set SymbolIdentity
+  , projectionInputTopSymbols :: Set SymbolIdentity
+  }
 
 originalProjectionInputs :: PreparedModule -> OriginalProjectionInputs
-originalProjectionInputs prepared = OriginalProjectionInputs prepared names symbols tops
+originalProjectionInputs prepared = OriginalProjectionInputs
+  { projectionInputPreparedModule = prepared
+  , projectionInputReferencedNames = names
+  , projectionInputReferencedSymbols = symbols
+  , projectionInputTopSymbols = tops
+  }
   where
     facts = extractPreparedFacts (pmModule prepared) (map fst (pmBindings prepared))
     identifiers = preparedReferencedIds facts ++ concatMap snd (preparedClosureCaptures facts)
@@ -499,7 +508,10 @@ projectCachedOriginalHomeModuleProducts basis cache@(OriginalProjectionCache ent
     let owner = pmModule prepared
         homes = hsc_all_home_unit_ids env
         hasInterface = maybe False ((== owner) . mi_module) (Map.lookup (moduleName owner) interfaces)
-        inputs@(OriginalProjectionInputs _ names symbols tops) = originalProjectionInputs prepared
+        inputs = originalProjectionInputs prepared
+        names = projectionInputReferencedNames inputs
+        symbols = projectionInputReferencedSymbols inputs
+        tops = projectionInputTopSymbols inputs
         normalized = normalizeOriginalProjectionContext names symbols tops context
     enabled <- readTimingEnabled
     observation <- newProjectionObservation enabled
@@ -513,19 +525,22 @@ projectCachedOriginalHomeModuleProducts basis cache@(OriginalProjectionCache ent
 projectRawOriginalHomeModuleProducts :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
   -> ProjectionContext -> PreparedModule -> RawModuleProducts
 projectRawOriginalHomeModuleProducts basis env interfaces suppliedContext prepared =
-  let inputs@(OriginalProjectionInputs _ names symbols tops) = originalProjectionInputs prepared
-      context = normalizeOriginalProjectionContext names symbols tops
+  let inputs = originalProjectionInputs prepared
+      context = normalizeOriginalProjectionContext
+        (projectionInputReferencedNames inputs) (projectionInputReferencedSymbols inputs)
+        (projectionInputTopSymbols inputs)
         (suppliedContext {projectionCurrentOriginals = basisOriginalBindings basis})
   in projectOriginalHomeModuleInputs basis env interfaces context inputs
 
 projectOriginalHomeModuleInputs :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
   -> ProjectionContext -> OriginalProjectionInputs -> RawModuleProducts
-projectOriginalHomeModuleInputs basis env interfaces context (OriginalProjectionInputs prepared _ _ _) =
+projectOriginalHomeModuleInputs basis env interfaces context inputs =
   RawModuleProducts (case original of
     Just (Left reason) -> RejectedOriginalModule owner (NativeInventoryProjectionError reason)
     Just (Right groups) -> OriginalModuleSemantics owner groups
     Nothing -> ExecutableModuleSemantics owner executable) Nothing
   where
+    prepared = projectionInputPreparedModule inputs
     owner = pmModule prepared
     isHome modul = toUnitId (moduleUnit modul) `Set.member` hsc_all_home_unit_ids env
     original = case Map.lookup (moduleName owner) interfaces of
