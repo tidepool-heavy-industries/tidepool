@@ -8678,6 +8678,364 @@ mod module_product_tests {
         })).unwrap()).unwrap();
     }
 
+    // Compiler-boundary capture and lifetime, not native execution or durable
+    // runtime publication. Each cell consumes the preceding issued World row.
+    fn real_world_captured_dependency_growth(cells: usize) {
+        use crate::cell_plan::WorldCellAdmissionSubject;
+        use crate::compiler_world::{
+            CapturedCompilerSourceRoot, CapturedCompilerSources, CompilerWorldBinding,
+            CompilerWorldLexicalSurface, PublicModuleQuestion, VisibleWorldBindings,
+            WorldCellInputOrigin, WorldSourceSelection,
+        };
+        use tidepool_extract_cmd::{
+            settle_compiler_transaction_cancellable, CompilerTransactionCancellation,
+            CompilerTransactionClose, CompilerTransactionOrigin, InspectionNamespace,
+        };
+        assert_eq!(
+            std::env::var("TIDEPOOL_TEST_COMPILER_DIAGNOSTICS").as_deref(),
+            Ok("off"),
+            "physical lifetime control requires --compiler-diagnostics off"
+        );
+        let observations = PathBuf::from(std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT").unwrap())
+            .join(format!("world-captured-growth-{cells}"));
+        std::fs::create_dir_all(&observations).unwrap();
+        let opened = settle_compiler_transaction_cancellable(
+            CompilerTransactionCancellation::new(),
+            |_| {},
+            || {
+                let configured = crate::toolchain::CompilerDeploymentConfiguration::from_env()
+                    .expect("declared deployment");
+                let (endpoint, _, _) =
+                    crate::toolchain::bind_admitted_extract_endpoint(&configured)
+                        .expect("admitted endpoint");
+                let endpoint = crate::toolchain::AdmittedCompilerEndpoint::from_bound(endpoint)
+                    .expect("same admitted endpoint");
+                let body = b"module Module where\n";
+                let sources = Arc::new(CapturedCompilerSources::from_captured_roots(
+                    vec![CapturedCompilerSourceRoot {
+                        manifest: crate::cache::SourceRootManifest::from_file_digests([(
+                            PathBuf::from("Module.hs"),
+                            blake3::hash(body).to_hex().to_string(),
+                        )])
+                        .expect("actual captured source manifest"),
+                        bodies: BTreeMap::from([(
+                            PathBuf::from("Module.hs"),
+                            Arc::<[u8]>::from(body.as_slice()),
+                        )]),
+                    }],
+                    Arc::from(&b"world-captured-dependency-growth"[..]),
+                    Arc::new(test_support::compiler_input_directory()?),
+                )?);
+                let source =
+                    WorldSourceSelection::new(*sources.seal(), "world-captured-dependency-growth")?;
+                let world = crate::compiler_world::open_world(
+                    ModuleCandidateOffer::compiler_world_inputs(
+                        None,
+                        VisibleWorldBindings::from_published_bindings(0, std::iter::empty())?,
+                        sources,
+                        CompilerWorldLexicalSurface::from_import_lines(Vec::new(), None)?,
+                    )?,
+                    &endpoint,
+                )?;
+                Ok::<_, CompileError>((world, endpoint, source))
+            },
+        );
+        assert!(
+            matches!(opened.close(), CompilerTransactionClose::Clean),
+            "{:?}",
+            opened.close()
+        );
+        let (mut current, endpoint, source) = opened.into_outcome().action.unwrap();
+        let mut predecessors = Vec::new();
+        let mut predecessor_directories = Vec::new();
+        let mut rows = Vec::new();
+        let mut physical_rows = Vec::new();
+        let mut row_paths = Vec::new();
+        let mut previous: Option<(
+            tidepool_repr::SessionVarId,
+            tidepool_repr::execution_schema::SymbolIdentity,
+            std::sync::Weak<crate::checked_cell::CheckedValueArtifact>,
+        )> = None;
+        let mut reports = Vec::new();
+        let mut capture_edges = 0;
+        for index in 1..=cells {
+            let name = format!("captured_{index:02}");
+            let cell = if index == 1 {
+                format!("let {name} = (1 :: Int)")
+            } else {
+                format!("let {name} = captured_{:02} + (1 :: Int)", index - 1)
+            };
+            std::fs::write(observations.join(format!("cell-{index:02}.hs")), &cell).unwrap();
+            let work = crate::host_work::HostWorkObservation::new();
+            let started = std::time::Instant::now();
+            let settled = work.scope(|| {
+                settle_compiler_transaction_cancellable(
+                    CompilerTransactionCancellation::new(),
+                    |_| {},
+                    || {
+                        let plan = crate::compiler_world::plan_cell(
+                            &endpoint,
+                            &current,
+                            Arc::new(tidepool_extract_cmd::WorldCellRecipe {
+                                source: cell.clone(),
+                                template: include_str!(
+                                    "../tests/fixtures/world-native/CellTemplate.hs"
+                                )
+                                .into(),
+                                turn_templates: Vec::new(),
+                            }),
+                            None,
+                        )?;
+                        assert_eq!(plan.items().len(), 1);
+                        let origin = CompilerTransactionOrigin::current().unwrap();
+                        let subject = WorldCellAdmissionSubject::for_source_transaction(
+                            &origin,
+                            [3; 16],
+                            0,
+                            1,
+                            1,
+                            [b"compiler-only captured dependency growth".to_vec()],
+                        )?;
+                        let request = crate::cell_plan::WorldCellReservationRequest::Bind {
+                            value: index as u64,
+                            bindings: vec![(
+                                name.clone(),
+                                tidepool_repr::SessionVarId::from_extract(
+                                    tidepool_codegen::prepared_program::session_var_id(
+                                        &tidepool_repr::SessionModule::val(
+                                            tidepool_repr::Generation(index as u64),
+                                        )
+                                        .module_name(),
+                                        &name,
+                                    ),
+                                ),
+                            )],
+                        };
+                        let reservation =
+                            plan.reserve(plan.issue_admission_token(subject, vec![request])?)?;
+                        let checked = crate::compiler_world::admit_world_cell_program(
+                            &endpoint,
+                            reservation,
+                            source.clone(),
+                            source.clone(),
+                            &origin,
+                        )?
+                        .map_err(|refusal| {
+                            CompileError::ExtractFailed(format!(
+                                "capture growth refused: {refusal:?}"
+                            ))
+                        })?;
+                        Ok::<_, CompileError>((prepare_world_cell_program(checked)?, origin))
+                    },
+                )
+            });
+            assert!(
+                matches!(settled.close(), CompilerTransactionClose::Clean),
+                "{:?}",
+                settled.close()
+            );
+            assert!(settled.belongs_to(&settled.action().as_ref().unwrap().1));
+            let admission = settled.host_admission_cancellation().unwrap().clone();
+            let (prepared, _) = settled.into_outcome().action.unwrap();
+            let program = work.scope(|| prepared.seal(&admission)).unwrap();
+            let prepare_seal_ns = started.elapsed().as_nanos();
+            let item = &program.items()[0];
+            let checked = program.world_program().item(0).unwrap();
+            let inputs = checked.selected_runtime_inputs();
+            if let Some((var, symbol, row)) = &previous {
+                let [input] = inputs.inputs() else {
+                    panic!("a genuine single preceding capture is required")
+                };
+                assert!(matches!(input.origin(), WorldCellInputOrigin::BaseWorld));
+                assert_eq!(&input.session_var(), var);
+                assert_eq!(input.symbol(), symbol);
+                assert!(Arc::ptr_eq(
+                    input.checked_row().unwrap(),
+                    &row.upgrade().unwrap()
+                ));
+            } else {
+                assert!(inputs.inputs().is_empty());
+            }
+            let captured_inputs = inputs
+                .inputs()
+                .iter()
+                .map(|input| {
+                    serde_json::json!({
+                        "occurrence":input.occurrence(), "session_var":input.session_var().raw(),
+                        "symbol":input.symbol(), "generation":input.generation(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            capture_edges += captured_inputs.len();
+            assert_eq!(capture_edges, index - 1);
+            let binder = &checked.binders()[0];
+            assert_eq!(binder.name(), name);
+            let row = item
+                .native()
+                .unwrap()
+                .value_interface_certificate()
+                .unwrap();
+            let entry = row.type_product().leaf_entry();
+            let symbol = tidepool_repr::execution_schema::SymbolIdentity {
+                unit: entry.descriptor.owner.unit.clone(),
+                module: binder.module().into(),
+                namespace: "value".into(),
+                occurrence: binder.name().into(),
+                record_parent: None,
+            };
+            let var = tidepool_repr::SessionVarId::from_extract(binder.varid());
+            rows.push(Arc::downgrade(&row));
+            physical_rows.push(row.type_product().test_leaf_row_owner());
+            row_paths.push(row.type_product().leaf_parts().unwrap().iter()
+                .find(|part| part.kind == crate::declaration_context::original_inputs::OriginalInputKind::Interface)
+                .unwrap().path.clone());
+            predecessors.push(Arc::downgrade(current.restoration()));
+            let directory = current.restoration().input_directory_for_test();
+            predecessor_directories.push((Arc::downgrade(directory), directory.path().to_owned()));
+            let publish_started = std::time::Instant::now();
+            let successor = work
+                .scope(|| {
+                    program.item_successor(
+                        &current,
+                        item.checked_item(),
+                        [CompilerWorldBinding::from_checked_value(
+                            &name,
+                            &symbol,
+                            var,
+                            1,
+                            row.clone(),
+                        )],
+                    )
+                })
+                .unwrap();
+            let successor_ns = publish_started.elapsed().as_nanos();
+            current = successor.world().clone();
+            let inventory = item
+                .compiler_context()
+                .artifact_view()
+                .inventory()
+                .metrics();
+            previous = Some((var, symbol, Arc::downgrade(&row)));
+            drop(row);
+            drop(successor);
+            drop(program);
+            let names = current
+                .restoration()
+                .binding_names()
+                .map(|name| name.occurrence)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                names,
+                (1..=index)
+                    .map(|n| format!("captured_{n:02}"))
+                    .collect::<Vec<_>>()
+            );
+            assert!(rows.iter().all(|row| row.upgrade().is_some()));
+            assert!(physical_rows.iter().all(|row| row.upgrade().is_some()));
+            assert!(predecessors.iter().all(|owner| owner.upgrade().is_none()));
+            assert!(predecessor_directories
+                .iter()
+                .all(|(owner, path)| owner.upgrade().is_none() && !path.exists()));
+            let (phases, counters) = work.summary_json();
+            let report = serde_json::json!({"schema":1,"authority":false,
+                "scope":"compiler-world-capture-not-runtime-publication", "history_cells":cells,
+                "work_scope":"prepare/seal and item_successor; excludes assertions and diagnostic exports",
+                "cell":index,"source":cell,"visible_bindings":names,"captured_edges":capture_edges,
+                "captured_inputs":captured_inputs,
+                "prepare_and_seal_wall_ns":prepare_seal_ns,"successor_wall_ns":successor_ns,
+                "inclusive_phase_aggregates":serde_json::from_str::<serde_json::Value>(&phases).unwrap(),
+                "work":serde_json::from_str::<serde_json::Value>(&counters).unwrap(),
+                "shared_inventory_observation":inventory});
+            eprintln!("world-captured-growth {report}");
+            reports.push(report);
+        }
+        drop(previous);
+        let restoration = current.restoration().clone();
+        let logical = *current.logical_id();
+        drop(current);
+        assert!(
+            rows.iter().all(|row| row.upgrade().is_some()),
+            "the remaining restoration owner retains its captured rows"
+        );
+        restoration
+            .export_cold_observation_for_test(&observations.join("cold-final"))
+            .unwrap();
+        let restored = settle_compiler_transaction_cancellable(
+            CompilerTransactionCancellation::new(),
+            |_| {},
+            || {
+                crate::compiler_world::restore_world(
+                    &restoration,
+                    &endpoint,
+                    PublicModuleQuestion::structured_type(
+                        "GHC.Types".into(),
+                        InspectionNamespace::Type,
+                        "Int".into(),
+                    ),
+                )
+            },
+        );
+        assert!(
+            matches!(restored.close(), CompilerTransactionClose::Clean),
+            "{:?}",
+            restored.close()
+        );
+        let restored = restored.into_outcome().action.unwrap();
+        assert_eq!(restored.world().logical_id(), &logical);
+        assert!(matches!(
+            restored.answer(),
+            crate::compiler_world::WorldAnswer::Type { .. }
+        ));
+        assert_eq!(
+            restored.world().restoration().binding_names().count(),
+            cells
+        );
+        drop(restored);
+        let last_owner = Arc::downgrade(&restoration);
+        drop(restoration);
+        assert!(last_owner.upgrade().is_none());
+        assert!(rows.iter().all(|row| row.upgrade().is_none()));
+        assert!(physical_rows.iter().all(|row| row.upgrade().is_none()));
+        assert!(
+            row_paths.iter().all(|path| !path.exists()),
+            "last-owner drop releases physical checked interfaces"
+        );
+        std::fs::write(
+            observations.join("history.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema":1,"authority":false,"history_cells":cells,"reports":reports,
+                "cold_restore_confirmed":true,"last_owner_release_confirmed":true,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    mod captured_growth_measurements {
+        use super::real_world_captured_dependency_growth;
+
+        #[test]
+        #[ignore = "owned rooted compiler capture/lifetime measurement"]
+        fn growing_captures_1() {
+            real_world_captured_dependency_growth(1);
+        }
+        #[test]
+        #[ignore = "owned rooted compiler capture/lifetime measurement"]
+        fn growing_captures_2() {
+            real_world_captured_dependency_growth(2);
+        }
+        #[test]
+        #[ignore = "owned rooted compiler capture/lifetime measurement"]
+        fn growing_captures_4() {
+            real_world_captured_dependency_growth(4);
+        }
+        #[test]
+        #[ignore = "owned rooted compiler capture/lifetime measurement"]
+        fn growing_captures_8() {
+            real_world_captured_dependency_growth(8);
+        }
+    }
+
     #[test]
     #[ignore = "requires the matched Haskell worker and frontend"]
     #[serial_test::serial]

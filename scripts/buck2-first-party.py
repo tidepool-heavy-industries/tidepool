@@ -1271,9 +1271,12 @@ def unit_families(package, target):
         active_only = "artifacts::world_value_selection_tests::active_only"
         active_inputs = rooted_runtime_inputs(base)
         active_inputs.env["TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES"] = "0"
+        world_growth = "artifacts::module_product_tests::captured_growth_measurements"
         return {
             "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base),
-                                {"modules": owned_modules, "exclude_exact": activation_renderer_cases, "exclude_modules": [*helpers, *manual, active_only, packet_helpers]}),
+                                {"modules": owned_modules, "exclude_exact": activation_renderer_cases, "exclude_modules": [*helpers, *manual, active_only, packet_helpers, world_growth]}),
+            "world_growth_measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base),
+                {"modules": [world_growth]}, FamilyDisposition.MANUAL),
             "activation_renderer": TestFamily(CompilerOwnership.OWNED_ROOTED, activation_renderer_inputs,
                                                {"exact": activation_renderer_cases}),
             "active_only": TestFamily(CompilerOwnership.OWNED_ROOTED, active_inputs, {"modules": [active_only]}),

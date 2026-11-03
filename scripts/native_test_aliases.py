@@ -475,6 +475,11 @@ ALIASES = {'//bridge/testing:tidepool_testing_unit_tests_binary': {'testing_fixt
                                                                'toolchain_staged_world_first_demands_test': ['artifacts::world_value_selection_tests::prior_source_home_links_bind_first_packagefree_and_packageful_targets'],
                                                                'toolchain_world_captured_type_history_test': ['compiler_world::answer_tests::genuine_captured_type_transport_retains_visible_dependency_leaf'],
                                                                'toolchain_world_historical_type_history_test': ['compiler_world::answer_tests::genuine_historical_type_versions_remain_passive_custody'],
+                                                               'toolchain_world_captured_growth_tests': [
+                                                                   'artifacts::module_product_tests::captured_growth_measurements::growing_captures_1',
+                                                                   'artifacts::module_product_tests::captured_growth_measurements::growing_captures_2',
+                                                                   'artifacts::module_product_tests::captured_growth_measurements::growing_captures_4',
+                                                                   'artifacts::module_product_tests::captured_growth_measurements::growing_captures_8'],
                                                                'toolchain_world_lifetime_test': ['artifacts::module_product_tests::real_world_shadow_successors_release_transport_ancestors_before_cold_restore'],
                                                                'toolchain_world_mixed_seal_test': ['artifacts::module_product_tests::real_world_mixed_output_retains_prior_native_stages'],
                                                                'toolchain_world_native_seal_test': ['artifacts::module_product_tests::real_world_output_seals_native_items_after_its_matching_compiler_end'],
