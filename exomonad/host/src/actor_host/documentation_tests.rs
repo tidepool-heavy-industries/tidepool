@@ -1513,16 +1513,16 @@ async fn published_introspection_example_returns_structured_declaration() {
                     "{probed}"
                 );
 
-                // Publish an actual binding before discovery. Its returned
-                // canonical IdentifierRef must survive enumeration and search;
-                // the source-defined nominal type excludes unrelated Int -> Int
-                // matches without assuming that search enumerates every match.
+                // scopeBindings enumerates materialized notebook values;
+                // top-level declarations live in the compiler's lexical facade.
+                // Retain a checked value whose canonical IdentifierRef must
+                // survive enumeration and search. The nominal type excludes
+                // unrelated Int -> Int matches without requiring every match.
                 committed(
                     root.as_ref(),
                     concat!(
                         "import qualified IntrospectionFrontDoor\n",
-                        "queryEcho :: IntrospectionFrontDoor.ProbeToken -> IntrospectionFrontDoor.ProbeToken\n",
-                        "queryEcho = IntrospectionFrontDoor.echoToken\n",
+                        "let queryEcho = (IntrospectionFrontDoor.echoToken :: IntrospectionFrontDoor.ProbeToken -> IntrospectionFrontDoor.ProbeToken)\n",
                     ),
                 )
                 .await;
