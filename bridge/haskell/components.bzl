@@ -4115,6 +4115,7 @@ def declare_haskell_components():
         "test-source-boot/fixtures/PublishedConsumer.hs": "test-source-boot/fixtures/PublishedConsumer.hs",
         "test-source-boot/fixtures/PublishedSeed.hs": "test-source-boot/fixtures/PublishedSeed.hs",
         "test-source-boot/fixtures/PublishedSibling.hs": "test-source-boot/fixtures/PublishedSibling.hs",
+        "test-source-boot/fixtures/RecoveryPublication.hs": "test-source-boot/fixtures/RecoveryPublication.hs",
         "test-source-boot/fixtures/RetainedSummaryBinders.hs": "test-source-boot/fixtures/RetainedSummaryBinders.hs",
         "test-source-boot/fixtures/RetainedSummaryInvalid.hs": "test-source-boot/fixtures/RetainedSummaryInvalid.hs",
         "test-source-boot/fixtures/RetainedSummaryProvider.hs": "test-source-boot/fixtures/RetainedSummaryProvider.hs",
