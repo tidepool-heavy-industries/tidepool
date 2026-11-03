@@ -35,6 +35,25 @@ a measured compiler algorithm repair and integrated production qualification.
 Certification may reuse carried issuer facts, never remembered success on
 mutable files. No global cache, raised limits or support cuts.
 
+## Current implementation and remaining gates
+
+The instrumented five-cell baseline passed all expected typed outcomes and was
+stopped cleanly. Its later consumer reused 33 prepared library bodies but rebuilt
+34 raw projections. Canonical recovery now carries exact owner projection
+alternatives alongside those bodies, with full existing hit checks and bounded
+repeated inheritance. Compile and exercise that repair through the real World
+consumer; source review alone does not establish actual cache hits or savings.
+
+Native contribution receipts are integrated and passed 16 focused controls in
+their owning checkout. Finish mutation qualification and joined production checks.
+Direct typed decoding remains in progress; eight compatibility cases were first
+executed against the old corresponding parser before replacement. Complete its
+paired-product migration, independent review and corpus qualification.
+
+Correct the two observed telemetry ambiguities before candidate measurement:
+canonical reused tasks must retain their actual reuse classification, and worker
+executable paths/retirement outcomes must not occupy the numeric worker field.
+
 ## Acceptance
 
 - Materialization histories: identical references, distinct overlapping facts,
