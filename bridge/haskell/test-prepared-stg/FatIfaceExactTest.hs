@@ -992,6 +992,9 @@ verifyCacheConcurrency :: IO ()
 verifyCacheConcurrency = guardTime $ do
   let owner = 0 :: Int
       other = 1 :: Int
+  lazyCache <- newLoadCache
+  _ <- lookupLoadCache lazyCache owner (pure (error "snapshot forced a completed payload" :: TestOutcome))
+  _ <- freezeLoadCache lazyCache >>= thawLoadCache
   cache <- newLoadCache
   entered <- newEmptyMVar
   release <- newEmptyMVar

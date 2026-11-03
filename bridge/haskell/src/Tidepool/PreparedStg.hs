@@ -21,7 +21,7 @@ module Tidepool.PreparedStg
   , PreparedBodyReuse(..), newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup
   , newPreparedBodyPreparer, newPreparedBodyTaskPreparer, PreparedBodyTask, runPreparedBodyTask
   , PreparedComponents, PreparedComponentTask, newPreparedComponentUnitsPreparer, newPreparedComponentUnitsPreparerWithPackages
-  , PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment
+  , PackagePreparationContext, PackagePreparationFailure(..), newPackagePreparationContext, packagePreparationEnvironment
   , runPreparedComponentTask, PreparedUnitKey, PreparedUnitTask
   , runPreparedUnitTaskWithTiming
   , preparedUnitTaskKey, preparedComponentTaskKnown, preparedComponentTaskPending
@@ -31,7 +31,7 @@ module Tidepool.PreparedStg
   ) where
 
 import Control.Exception
-  ( SomeAsyncException, SomeException, displayException, fromException
+  ( Exception, SomeAsyncException, SomeException, displayException, fromException
   , throwIO, try, evaluate )
 import Control.Monad (unless, forM, forM_, foldM)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
@@ -80,6 +80,7 @@ import GHC.Types.Var.Set (IdSet, elemVarSet, mkVarSet, unionVarSets)
 import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Types.Unique (getKey)
 import GHC.Types.Var (Id, isId, varName, varUnique)
+import GHC.Types.Name.Cache (NameCache(nsNames,nsUniqChar))
 import GHC.Types.Name (Name, isExternalName, nameModule_maybe, wiredInNameTyThing_maybe)
 import GHC.Types.TyThing (TyThing(..))
 import GHC.Types.Name (nameOccName)
@@ -393,14 +394,18 @@ recoveredSubsetScope owner bindings =
 
 -- | Exact versions and consumed site facts authorize completed-body reuse.
 -- Canonical pure units are coalesced separately from typed exact-body variants.
--- Only the empty-HOME boot environment can issue package preparation custody.
--- Its identity distinguishes independent NameCache/package universes.
+-- The compiler universe supplies its fixed empty-HOME boot environment.
+-- Its identity distinguishes independent package preparation owners.
 data PackagePreparationContext = PackagePreparationContext Unique HscEnv
+
+data PackagePreparationFailure = PackagePreparationContainsHome | PackagePreparationNameCacheMismatch
+  deriving (Show)
+instance Exception PackagePreparationFailure
 
 newPackagePreparationContext :: HscEnv -> IO PackagePreparationContext
 newPackagePreparationContext environment = do
   unless (null (eltsHpt (hsc_HPT environment)))
-    (fail "package preparation context contains HOME interfaces")
+    (throwIO PackagePreparationContainsHome)
   PackagePreparationContext <$> newUnique <*> pure environment
 
 packagePreparationEnvironment :: PackagePreparationContext -> HscEnv
@@ -807,6 +812,11 @@ newPreparedComponentUnitsPreparerWithPackages packages = newPreparedComponentUni
 newPreparedComponentUnitsPreparerUsing :: Maybe PackagePreparationContext -> HscEnv -> OwnerInterfaceCache -> PreparedBodyCache
   -> IO (Maybe PreparedComponents -> FatIfaceSelection -> IO (Either RecoveredModuleFailure PreparedComponentTask))
 newPreparedComponentUnitsPreparerUsing packages env owners stable = do
+  forM_ packages $ \selected -> do
+    let actual = hsc_NC env
+        expected = hsc_NC (packagePreparationEnvironment selected)
+    unless (nsUniqChar actual == nsUniqChar expected && nsNames actual == nsNames expected)
+      (throwIO PackagePreparationNameCacheMismatch)
   disabled <- bodyReuseDisabled
   environment <- resolvePreparedSiteEnvironment env
   acquireSiteComponent <- newPreparedBodyTaskPreparerWithWorkers OmitConstructorWorkers environment env owners stable

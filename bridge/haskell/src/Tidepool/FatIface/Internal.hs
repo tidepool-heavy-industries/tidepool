@@ -20,7 +20,7 @@ import GHC.Utils.Fingerprint (Fingerprint)
 
 import Control.Concurrent.MVar
   (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, withMVar)
-import Control.Exception (SomeException, bracket, mask, throwIO, try, uninterruptibleMask_)
+import Control.Exception (SomeException, bracket, evaluate, mask, throwIO, try, uninterruptibleMask_)
 import Control.Monad (unless)
 import qualified Data.ByteString as BS
 import System.Directory (getTemporaryDirectory, removeFile)
@@ -28,6 +28,7 @@ import System.IO (openBinaryTempFile, hIsClosed, hClose)
 import Tidepool.Timing (emitCount)
 import Tidepool.ArtifactBytes (ArtifactBytes)
 import qualified Data.Map.Strict as Map
+import qualified Data.Map.Lazy as LazyMap
 import qualified Data.Set as Set
 
 -- The issuer token follows this immutable context through cache copies and
@@ -61,7 +62,11 @@ newtype LoadCache key value = LoadCache (MVar (Map.Map key (Entry value)))
 newtype CompletedLoads key value = CompletedLoads (Map.Map key value)
 
 freezeLoadCache :: LoadCache key value -> IO (CompletedLoads key value)
-freezeLoadCache (LoadCache ref) = CompletedLoads . Map.mapMaybe completed <$> readMVar ref
+freezeLoadCache (LoadCache ref) = do
+  source <- readMVar ref
+  let selected = LazyMap.mapMaybe completed source
+  _ <- evaluate (Map.size selected)
+  pure (CompletedLoads selected)
   where
     completed (Cached value) = Just value
     completed (Loading _) = Nothing
