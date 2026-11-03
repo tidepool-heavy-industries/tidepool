@@ -896,6 +896,11 @@ enum Op {
         right: usize,
         to: usize,
     },
+    RetainCustodyBatch {
+        left: usize,
+        rights: Vec<usize>,
+        to: usize,
+    },
     Recover {
         from: usize,
         inventory: usize,
@@ -935,6 +940,8 @@ fn operations() -> impl Strategy<Value = Vec<Op>> {
             3 => (slot.clone(), proptest::collection::vec(0..MODULES, 0..5), slot.clone())
                 .prop_map(|(from, nodes, to)| Op::Project { from, nodes, to }),
             3 => (slot.clone(), slot.clone(), slot.clone()).prop_map(|(left, right, to)| Op::RetainCustody { left, right, to }),
+            3 => (slot.clone(), proptest::collection::vec(slot.clone(), 0..12), slot.clone())
+                .prop_map(|(left, rights, to)| Op::RetainCustodyBatch { left, rights, to }),
             2 => (slot.clone(), 0usize..2, slot.clone()).prop_map(|(from, inventory, to)| Op::Recover { from, inventory, to }),
             4 => (slot, 0..MODULES, prop::sample::select(vec![3u32, 11, 29, 0, 4]), any::<bool>())
                 .prop_map(|(from, node, ordinal, all)| Op::Read { from, node, ordinal, all }),
@@ -952,6 +959,11 @@ struct Coverage {
     projections: usize,
     merges: usize,
     cross_merges: usize,
+    custody_batches: usize,
+    batch_pushes: usize,
+    batch_repeated_owners: usize,
+    batch_distinct_owners: usize,
+    batch_cross_inventory: usize,
     reads: usize,
     read_refusals: usize,
     reclaimed: usize,
@@ -1520,6 +1532,116 @@ fn run_history_observed(
                     if left_view.inventory != right_view.inventory {
                         coverage.cross_merges += 1;
                     }
+                } else {
+                    coverage.absent_slots += 1;
+                }
+            }
+            Op::RetainCustodyBatch { left, rights, to } => {
+                // Resolve every operand before overwriting any output slot. Repeated
+                // slots and cloned slots retain the same actual acquisition lease.
+                let inputs = rights
+                    .iter()
+                    .map(|slot| Some((actual[*slot].clone()?, model[*slot].clone()?)))
+                    .collect::<Option<Vec<_>>>();
+                if let (Some(receiver), Some(mut expected), Some(inputs)) =
+                    (actual[*left].clone(), model[*left].clone(), inputs)
+                {
+                    let receiver_roots = receiver.roots().into_iter().collect::<BTreeSet<_>>();
+                    let mut custody = receiver
+                        .custody_roots()
+                        .into_iter()
+                        .collect::<BTreeSet<_>>();
+                    let mut payloads = receiver
+                        .lease
+                        .payloads
+                        .iter()
+                        .map(|(id, entry)| (*id, Arc::clone(entry)))
+                        .collect::<BTreeMap<_, _>>();
+                    let mut owners = BTreeSet::new();
+                    let mut repeated = 0;
+                    for (incoming, incoming_model) in &inputs {
+                        // The graph model is closed from raw catalog edges. Input
+                        // seeds below are opaque issuer facts, not a result-derived oracle.
+                        expected.physical.extend(&incoming_model.physical);
+                        custody.extend(incoming.custody_roots());
+                        custody.extend(
+                            incoming
+                                .roots()
+                                .into_iter()
+                                .filter(|root| !receiver_roots.contains(root)),
+                        );
+                        for (id, entry) in &incoming.lease.payloads {
+                            payloads.entry(*id).or_insert_with(|| Arc::clone(entry));
+                        }
+                        repeated +=
+                            usize::from(!owners.insert(Arc::as_ptr(&incoming.lease) as usize));
+                        coverage.batch_cross_inventory +=
+                            usize::from(expected.inventory != incoming_model.inventory);
+                    }
+                    let work = crate::host_work::HostWorkObservation::new();
+                    let result = work.scope(|| {
+                        let mut assembly = OrderedCustodyAssembly::begin(&receiver)?;
+                        for (incoming, _) in &inputs {
+                            assembly = assembly.push(incoming)?;
+                        }
+                        assembly.finish()
+                    });
+                    prop_assert!(
+                        result.is_ok(),
+                        "batch step {}: {:?}: {:?}",
+                        step,
+                        op,
+                        result
+                    );
+                    let result = result.unwrap();
+                    let observed = work.snapshot();
+                    prop_assert_eq!(
+                        observed.get(crate::host_work::HostWorkCounter::OrderedCustodyPush),
+                        inputs.len() as u64
+                    );
+                    prop_assert_eq!(
+                        observed
+                            .get(crate::host_work::HostWorkCounter::OrderedCustodyTopologyReuse),
+                        repeated as u64,
+                        "same live lease repeats must reach the batch memo"
+                    );
+                    prop_assert_eq!(
+                        result.custody_roots().into_iter().collect::<BTreeSet<_>>(),
+                        custody,
+                        "exact custody frontier at batch step {}",
+                        step
+                    );
+                    prop_assert_eq!(
+                        result.roots().into_iter().collect::<BTreeSet<_>>(),
+                        receiver_roots,
+                        "batch custody cannot add executable roots"
+                    );
+                    prop_assert_eq!(
+                        result
+                            .lease
+                            .payloads
+                            .keys()
+                            .copied()
+                            .collect::<BTreeSet<_>>(),
+                        carrier_ids(&expected.facts()),
+                        "batch payloads follow the independent raw closure"
+                    );
+                    for (id, entry) in &result.lease.payloads {
+                        prop_assert!(
+                            Arc::ptr_eq(entry, &payloads[id]),
+                            "batch replaced the first held payload acquisition for {:?}",
+                            id
+                        );
+                    }
+                    coverage.custody_batches += 1;
+                    coverage.batch_pushes += inputs.len();
+                    coverage.batch_repeated_owners += repeated;
+                    coverage.batch_distinct_owners += owners.len();
+                    actual[*to] = Some(result);
+                    model[*to] = Some(expected);
+                    // The common raw graph/namespace/demand oracle below checks
+                    // this result and every still-live operand. The existing live
+                    // census and final drop check release without adding Weak owners.
                 } else {
                     coverage.absent_slots += 1;
                 }
@@ -3110,14 +3232,14 @@ proptest! {
     fn native_causal_histories_shrink_without_a_fixed_work_prefix(
         masks in proptest::collection::vec(0u8..16, MODULES),
         generations in proptest::collection::vec(0u64..8, 2 * MODULES),
-        steps in proptest::collection::vec((0u8..7, 0usize..SLOTS, 0usize..SLOTS,
-            0usize..SLOTS, 0u8..6, any::<bool>()), 1..33),
+        steps in proptest::collection::vec((0u8..8, 0usize..SLOTS, 0usize..SLOTS,
+            0usize..SLOTS, 0u8..6, any::<bool>(), proptest::collection::vec(0usize..SLOTS, 0..12)), 1..33),
     ) {
         let catalog = Catalog::new(&masks, &generations, 1);
         // Only empty owners are fixed. Every operation that can cause a graph
         // mismatch, including the first actual issuance, is generated/shrunk.
         let mut history = vec![Op::Empty { inventory: 0, to: 0 }, Op::Empty { inventory: 1, to: 1 }];
-        for (index, (kind, from, peer, to, root, reverse)) in steps.into_iter().enumerate() {
+        for (index, (kind, from, peer, to, root, reverse, rights)) in steps.into_iter().enumerate() {
             history.push(if index == 0 {
                 Op::Admit { parent: 0, root: root % 3, future: true, reverse, to: 2 }
             } else { match kind {
@@ -3128,6 +3250,7 @@ proptest! {
                     ordinal: ORDINALS[peer % ORDINALS.len()], all: reverse },
                 4 => Op::Recover { from, inventory: peer % 2, to },
                 5 => Op::Clone { from, to },
+                6 => Op::RetainCustodyBatch { left: from, rights, to },
                 _ => Op::Drop(from),
             }});
         }
@@ -3142,9 +3265,17 @@ proptest! {
         masks in proptest::collection::vec(0u8..16, MODULES),
         generations in proptest::collection::vec(0u64..8, 2 * MODULES),
         tail in operations(),
+        batch in (0usize..SLOTS, proptest::collection::vec(0usize..SLOTS, 0..12), any::<bool>()),
     ) {
         let catalog = Catalog::new(&masks, &generations, 1);
-        let mut history = prefix(); history.extend(tail);
+        let mut history = prefix();
+        // The staged prefix leaves these independent live acquisitions in both
+        // inventories. Random extra operands/receiver/order still shrink, while
+        // each case exercises one actual repeated lease and one distinct lease.
+        let (receiver, mut rights, reverse) = batch;
+        rights.extend(if reverse { [5, 2, 5] } else { [2, 5, 2] });
+        history.push(Op::RetainCustodyBatch { left: receiver, rights, to: receiver });
+        history.extend(tail);
         history.extend(retained_body_history());
         let coverage = run_history(&catalog, &history)?;
         prop_assert!(coverage.admissions >= 6 && coverage.refusals >= 2);
@@ -3154,6 +3285,9 @@ proptest! {
         prop_assert!(coverage.carrier_qualified_refusals > 0 && coverage.cross_scope_group_carriers > 0);
         prop_assert!(coverage.indexed_unique > 0 && coverage.indexed_unavailable > 0);
         prop_assert!(coverage.custody_only_views > 0 && coverage.custody_only_reads >= 2 && coverage.selected_retained_body > 0);
+        prop_assert!(coverage.custody_batches > 0 && coverage.batch_pushes >= 3);
+        prop_assert!(coverage.batch_repeated_owners > 0 && coverage.batch_distinct_owners >= 2);
+        prop_assert!(coverage.batch_cross_inventory > 0);
         eprintln!("native history coverage: {coverage:?}");
     }
 }
