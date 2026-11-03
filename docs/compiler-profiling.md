@@ -136,6 +136,8 @@ Run an observer-off control to assess total overhead.
 This census covers the existing inventory's weak view registry and retained
 proof table. Snapshot counts describe the registry's retained snapshots, which
 may precede a private initializer's updates to the current lease snapshot.
+Dead read-cache slots still retain their registered snapshots until ordinary
+new-view pruning; the census counts those owners without pruning the registry.
 It reads only initialized caches and never derives a closure,
 initializes a scope encoding or calls inventory `metrics()`. Logical reference
 sums and allocation-unique counts are separate. Byte counts cover only existing

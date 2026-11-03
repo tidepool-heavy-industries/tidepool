@@ -139,16 +139,16 @@ impl ArtifactInventory {
             if !census.row() {
                 return;
             }
-            let Some(reads) = registered.reads.upgrade() else {
-                continue;
-            };
-            census.live_views += 1;
             snapshots.insert(Arc::as_ptr(&registered.selection) as usize);
             census.unique_registered_snapshots = snapshots.len();
             census.logical_registered_scope_references += registered.selection.scopes.len();
             census.logical_registered_root_references += registered.selection.roots.len();
             census.logical_registered_custody_references +=
                 registered.selection.custody_roots.len();
+            let Some(reads) = registered.reads.upgrade() else {
+                continue;
+            };
+            census.live_views += 1;
             if let Some(nodes) = reads.selected_nodes.get() {
                 census.initialized_selected_nodes += 1;
                 census.logical_selected_nodes += nodes.len();

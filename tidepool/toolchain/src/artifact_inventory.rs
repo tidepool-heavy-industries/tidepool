@@ -24172,6 +24172,20 @@ mod tests {
         let released = inventory.ownership_census(10_000);
         assert_eq!(released.status, OwnershipCensusStatus::Complete);
         assert_eq!(released.live_views, 0);
+        assert_eq!(released.registry_slots, cold.registry_slots);
+        assert_eq!(
+            released.unique_registered_snapshots,
+            cold.unique_registered_snapshots
+        );
+        assert_eq!(
+            released.logical_registered_scope_references,
+            cold.logical_registered_scope_references
+        );
+        assert_eq!(
+            inventory.0.lock().unwrap().views.len(),
+            cold.registry_slots,
+            "census must not prune dead registry slots"
+        );
         assert_eq!(released.proof_table_entries, cold.proof_table_entries);
         assert!(
             released.proof_nodes > 0,
