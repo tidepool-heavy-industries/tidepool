@@ -61,7 +61,7 @@ import Tidepool.GhcPipeline
   , CompilePurpose(..), prHscEnv, prCanonicalInterfaceAdmissions, runPipelineSelected
   , withResidentPipelineSelected )
 import Tidepool.PreparedStg
-  ( PreparedCoverage(..), pmModule, pmCoverage, pmBindings, pmYieldSites, pmPreparedSites, pmTypeGraph, pmSiteRejections
+  ( PreparedCoverage(..), preparedBindingGroups, pmModule, pmCoverage, pmBindings, pmYieldSites, pmPreparedSites, pmTypeGraph, pmSiteRejections
   , RecoveredModuleInput(..), prepareRecoveredModule, newPreparedBodyCache, newPreparedBodyPreparer
   , preparedUsesSiteAuthority, filterPreparedBindings, preparedRejectsIntrinsic
   , resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent )
@@ -82,7 +82,7 @@ import qualified Tidepool.TypePolicy as TypePolicy
 import Tidepool.EffectSchema
   ( SiteDelivery(..), SiteType(..), SiteWireSource(..), YieldSite(..)
   , sitedVerbs, vsDelivery, vsName, vsWireSource )
-import Tidepool.ExecutionEncode (encodeWireProgram)
+import Tidepool.ExecutionEncode (encodeWireProgram, encodeProjectedGroup)
 import Tidepool.ExecutionIR
   ( LiteralInventory(..), PreparedFact(..), PreparedInventory(..), PreparedSupport(..), inventoryPreparedModule
   , renderPreparedInventory )
@@ -807,6 +807,17 @@ verifyRepeatedConstructorEvidence result = do
       project pair = projectModulesWithAux
         (map (replace pair) (pprModules result))
         "StrictPlainMetadata" "noUnpack" [] mempty
+      -- The whole-program checks below use generic graph lowering. Exercise
+      -- the shared module plan separately, with the actual source owner's
+      -- group and both physical occurrences in that group's selected evidence.
+      plannedOrdinals = Set.fromList
+        [ordinal | (ordinal, one) <- preparedBindingGroups target
+        , (binding, _) <- pmBindings one
+        , binder <- Projection.topBinders binding
+        , site <- pmPreparedSites target, siteOwnedBy "noUnpack" site
+        , varUnique binder == varUnique (psOwner site)]
+      projectPlanned pair = Projection.projectPreparedModuleGroupsSelected context
+        (replace pair target) (Just plannedOrdinals)
       target = case filter ((== "StrictPlainMetadata")
             . moduleNameString . moduleName . pmModule) (pprModules result) of
         [prepared] -> prepared
@@ -886,6 +897,13 @@ verifyRepeatedConstructorEvidence result = do
             ("unexpected constructor rejection: " ++ show detail)
         outcome -> ioError (userError ("conflicting constructor evidence was not rejected: "
           ++ either show (const "accepted") outcome))
+      rejectsPlanned pair = case projectPlanned pair of
+        Left (Projection.InvalidPreparedIdentity detail) ->
+          assert ("conflicting physical declarations" `Text.isInfixOf` detail)
+            ("unexpected planned constructor rejection: " ++ show detail)
+        outcome -> ioError (userError
+          ("shared module plan accepted conflicting constructor occurrences: "
+            ++ either show (const "accepted") outcome))
       rejectsAcrossGraphs first second = case projectAcrossGraphs first second of
         Left (Projection.InvalidPreparedIdentity detail) ->
           assert ("conflicting physical declarations" `Text.isInfixOf` detail)
@@ -896,6 +914,15 @@ verifyRepeatedConstructorEvidence result = do
   assert (not (Set.null (bindingKeys (graphModule "noUnpack" original)
     `Set.intersection` bindingKeys (graphModule "automatic" original))))
     "independent constructor graphs do not exercise a shared original binding group"
+  assert (not (Set.null plannedOrdinals))
+    "planned constructor conflict fixture selected no source-owner group"
+  plannedCanonical <- either (ioError . userError . show) pure
+    (projectPlanned [original, original])
+  plannedEquivalent <- either (ioError . userError . show) pure
+    (projectPlanned [original, clone otherName fields runtimeFields])
+  assert (not (null plannedCanonical)
+      && map encodeProjectedGroup plannedEquivalent == map encodeProjectedGroup plannedCanonical)
+    "equivalent planned constructor occurrences changed group IDs, table order or CBOR"
   _ <- either (ioError . userError . show) pure (projectAcrossGraphs original original)
   canonical <- either (ioError . userError . show) pure (project [original, original])
   repeated <- either (ioError . userError . show) pure
@@ -905,6 +932,8 @@ verifyRepeatedConstructorEvidence result = do
   mapM_ (\changed -> do
     rejects [original, changed]
     rejects [changed, original]
+    rejectsPlanned [original, changed]
+    rejectsPlanned [changed, original]
     rejectsAcrossGraphs original changed
     rejectsAcrossGraphs changed original)
     [ clone name conflictingFields conflictingFields
