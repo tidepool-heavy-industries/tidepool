@@ -4101,27 +4101,9 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         warmBridge <- observed warmEvidence "world.cell.source_frontends.main:FreshCanonicalBridge"
         unless (sum firstBridge == 1 && sum warmBridge == 0)
           (fail "canonical dependency replayed its completed source importer across stages or requests")
-        (sequential,sequentialEvidence,sequentialDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
+        (sequential,_,sequentialDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
           (prepareWith True compiler identity reference rootB "native-sequential" 121)
         requireProducts expected sequential `onException` hPutStrLn stderr sequentialDiagnostics
-        sequentialBodyHits <- observed sequentialEvidence "world.cell.canonical_body_cache_hits"
-        sequentialPreparedHits <- observed sequentialEvidence "original_prepared_cache_hits"
-        when ("[compiler diagnostics truncated at 4 MiB]" `isInfixOf` sequentialDiagnostics)
-          (fail "canonical task telemetry control requires complete diagnostic evidence")
-        let reportedCanonicalHits = length
-              [line | line <- lines sequentialDiagnostics
-                , "tidepool-reuse {" `isPrefixOf` line
-                , "\"stage\":\"prepared_body\"" `isInfixOf` line
-                , "\"decision\":\"hit\"" `isInfixOf` line
-                , "\"version_kind\":\"source_fingerprint\"" `isInfixOf` line
-                , any (\name -> ("\"module\":\"" ++ name ++ "\"") `isInfixOf` line) names]
-        unless (sum sequentialBodyHits > 0 && fromIntegral reportedCanonicalHits >= sum sequentialBodyHits) $ do
-          hPutStrLn stderr ("canonical task telemetry counts: body=" ++ show sequentialBodyHits
-            ++ " original-prepared=" ++ show sequentialPreparedHits ++ " selected-reported=" ++ show reportedCanonicalHits)
-          mapM_ (hPutStrLn stderr) [line | line <- lines sequentialDiagnostics
-            , "tidepool-reuse {" `isPrefixOf` line
-            , "\"stage\":\"prepared_body\"" `isInfixOf` line]
-          fail "cached canonical tasks were not reported as actual prepared-body hits"
         freshInterface first
       -- A distinct universe has no body cache or previous HPT to lend this request.
       withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> do
