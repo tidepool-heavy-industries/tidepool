@@ -8862,7 +8862,10 @@ mod module_product_tests {
                 .map(|input| {
                     serde_json::json!({
                         "occurrence":input.occurrence(), "session_var":input.session_var().raw(),
-                        "symbol":input.symbol(), "generation":input.generation(),
+                        "symbol":{"unit":input.symbol().unit,"module":input.symbol().module,
+                            "namespace":input.symbol().namespace,"occurrence":input.symbol().occurrence,
+                            "record_parent":input.symbol().record_parent},
+                        "generation":input.generation(),
                     })
                 })
                 .collect::<Vec<_>>();
