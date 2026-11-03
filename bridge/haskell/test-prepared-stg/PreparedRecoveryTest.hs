@@ -19,8 +19,10 @@ import Data.List.NonEmpty qualified as NE
 import Data.ByteString qualified as BS
 import Tidepool.CborEncode (encodeMetadata)
 import Data.Maybe (isJust)
-import Data.IORef (IORef, newIORef, readIORef, modifyIORef')
+import Data.IORef (IORef, newIORef, readIORef, writeIORef, modifyIORef')
 import System.Mem.StableName (makeStableName)
+import System.Mem (performGC)
+import System.Mem.Weak (mkWeakPtr, deRefWeak)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as Text
@@ -47,7 +49,7 @@ import Tidepool.ExtractUtil (getLibdir, shaHex)
 import Tidepool.ArtifactBytes (artifactBytes, artifactSha256, artifactDigestBytes)
 import Tidepool.Metadata (DCMeta(..), metadataForConstructors)
 import GHC.Builtin.Types (intTy, boolTy)
-import GHC.Core (Bind(..), Expr(..))
+import GHC.Core (Bind(..), Expr(..), CoreBind)
 import GHC.Types.Id (mkVanillaGlobal, setIdType, isDataConWorkId_maybe)
 import GHC.StgToCmm.Closure (importedIdLFInfo)
 import GHC.StgToCmm.Types (LambdaFormInfo(..))
@@ -94,7 +96,8 @@ import Tidepool.FatIface
   , FatIfaceComponentLookup(..), fatSelectionComponents
   , readPackageInterface, readCapturedDefiningInterface, lookupFatIfaceExact, FatIfaceLookup(..), FatIfaceMissing(..)
   , OwnerInterfaceContext, copyOwnerInterfaceCache, lookupOwnerInterface, cacheOwnerInterface
-  , selectOwnerInterfaceCaches, evictOwnerInterfaceMatching, sameOwnerInterfaceContext )
+  , selectOwnerInterfaceCaches, evictOwnerInterfaceMatching, sameOwnerInterfaceContext
+  , freezeOwnerInterfaceCache, restrictOwnerInterfaceSnapshot, thawOwnerInterfaceCache )
 import Tidepool.PreparedRecovery
   ( RecoveryFailure(..), RecoveredClosure(..), insertGroup
   , RecoveryPublicationFailure(..), requirePreparedRecoveryPublication
@@ -105,7 +108,8 @@ import Tidepool.OriginalProductRoots (requiredOriginalPackageGlobalsWithRetained
 import Tidepool.CertifiedProducts (resolvePackageGlobal)
 import Tidepool.PreparedStg
   ( PreparedCoverage(..), pmModule, pmIdentityResolver, pmCoverage, pmBindings, pmSiteRejections, RecoveredModuleFailure(..)
-  , newPreparedBodyCache, prepareModule, acquirePreparedModule, runPreparedModuleTask
+  , newPreparedBodyCache, freezePreparedBodyCache, restrictPreparedBodySnapshot, thawPreparedBodyCache
+  , prepareModule, acquirePreparedModule, runPreparedModuleTask
   , prepareRecoveredBodies, newPreparedComponentUnitsPreparer, runPreparedComponentTask, preparedComponentModules
   , preparedExpectedEntry, capturePreparedPackageInterfaces )
 import Tidepool.PreparedSites (SiteRejection(..))
@@ -1109,6 +1113,55 @@ withRootProjectionFixture action = bracket newDirectory removePathForcibly $ \di
       createDirectoryIfMissing True path
       pure path
 
+-- Actual cached HOME bodies, not synthetic authority, establish the release
+-- oracle. The selected immutable pair must retain A without pinning B or the
+-- mutable cache from which both were frozen.
+verifyRecoverySnapshotRelease :: HscEnv -> (Module,[CoreBind]) -> (Module,[CoreBind]) -> IO ()
+verifyRecoverySnapshotRelease environment (ownerA,bindingsA) (ownerB,bindingsB) = do
+  (selectedOwners,selectedBodies,whole,weakB,weakCache,identityA) <- acquire
+  performGC
+  fullRetainsB <- isJust <$> deRefWeak weakB
+  assert fullRetainsB "full recovery snapshot did not retain its actual cached B body"
+  mutableAlive <- isJust <$> deRefWeak weakCache
+  assert (not mutableAlive) "immutable snapshot retained its original mutable body cache"
+  writeIORef whole Nothing
+  performGC
+  performGC
+  selectedRetainsB <- isJust <$> deRefWeak weakB
+  assert (not selectedRetainsB) "selected HOME A snapshot retained unrelated cached B"
+  owners <- thawOwnerInterfaceCache selectedOwners
+  bodies <- thawPreparedBodyCache selectedBodies
+  absent <- lookupOwnerInterface owners ownerB
+  assert (not (isJust absent)) "selected HOME snapshot retained B's defining context"
+  first <- prepareRecoveredBodies environment owners bodies ownerA bindingsA >>= either (fail . show) pure
+  actualA <- makeStableName first
+  assert (actualA == identityA) "selected HOME A snapshot lost its exact completed body"
+  _ <- prepareRecoveredBodies environment owners bodies ownerB bindingsB >>= either (fail . show) pure
+  restoredB <- lookupOwnerInterface owners ownerB
+  assert (isJust restoredB) "excluded HOME B could not be independently prepared again"
+  where
+    acquire = do
+      owners <- newOwnerInterfaceCache
+      bodies <- newPreparedBodyCache
+      first <- prepareRecoveredBodies environment owners bodies ownerA bindingsA >>= either (fail . show) pure
+      second <- prepareRecoveredBodies environment owners bodies ownerB bindingsB >>= either (fail . show) pure
+      repeated <- prepareRecoveredBodies environment owners bodies ownerB bindingsB >>= either (fail . show) pure
+      identityB <- makeStableName second
+      repeatedB <- makeStableName repeated
+      assert (identityB == repeatedB) "snapshot release fixture did not establish an actual cached B hit"
+      identityA <- makeStableName first
+      weakB <- mkWeakPtr second Nothing
+      weakCache <- mkWeakPtr bodies Nothing
+      frozenOwners <- freezeOwnerInterfaceCache owners
+      frozenBodies <- freezePreparedBodyCache bodies
+      whole <- newIORef (Just (frozenOwners,frozenBodies))
+      let selectedOwners = restrictOwnerInterfaceSnapshot (Set.singleton ownerA) frozenOwners
+          selectedBodies = restrictPreparedBodySnapshot (Set.singleton ownerA) frozenBodies
+      -- Force the same strict snapshot boundary used by persistent nodes before
+      -- releasing the broad source snapshots; body payloads remain lazy.
+      selectedOwners `seq` selectedBodies `seq`
+        pure (selectedOwners,selectedBodies,whole,weakB,weakCache,identityA)
+
 scenario :: IO ()
 scenario = do
   root <- getCurrentDirectory
@@ -1132,6 +1185,9 @@ scenario = do
     home <- prepareNamed hsc "RecoveryHome"
     caller <- prepareNamed hsc "RecoveryCaller"
     hidden <- prepareNamed hsc "RecoveryHiddenText"
+    homeInput <- recoveredInput hsc "RecoveryHome"
+    hiddenInput <- recoveredInput hsc "RecoveryHiddenText"
+    liftIO (verifyRecoverySnapshotRelease hsc homeInput hiddenInput)
     let modules = [home, caller]
         entry = callerEntry modules
         context = ProjectionContext
@@ -1495,6 +1551,14 @@ scenario = do
 
     topBindersOfModule prepared = concatMap (topBinders . fst) (pmBindings prepared)
 
+
+    recoveredInput hsc name = do
+      summary <- getModSummary (mkModuleName name)
+      parsed <- parseModule summary
+      typed <- typecheckModule parsed
+      desugared <- desugarModule typed
+      (guts, _) <- liftIO $ hscTidy hsc (coreModule desugared)
+      pure (ms_mod summary,mg_binds guts)
 
     prepareNamed hsc name = do
       summary <- getModSummary (mkModuleName name)

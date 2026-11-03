@@ -237,7 +237,7 @@ runActivationPreviewMode bound request = do
     completion <- compilePreparedRequest bound (PreparedCompilationProducts (optionModuleCandidates args)) Set.empty purpose
       (Just (scopeFromWorkerRequest args)) modulePath
     originalInterfaces <- newPreparedCompilationInterfaceArtifacts completion outDir
-    _ <- sealPreparedActivationPreviewWitness originalInterfaces
+    witness <- sealPreparedActivationPreviewWitness originalInterfaces
     projection <- try (prepareArtifactsWithProjection requirePreviewProjection
       originalInterfaces [preparedScaffoldTargetName]
       (preparedCompilationAuxiliaryRoots completion) Map.empty [])
@@ -257,7 +257,7 @@ runActivationPreviewMode bound request = do
         void $ writePreparedCompilationSidecars InlineYieldSites originalInterfaces artifacts
         void $ writePreparedArtifacts outDir artifacts
         (_,receipt) <- writePreparedRequestProducts originalInterfaces productContext artifacts
-        finishPreparedActivationOutput receipt
+        finishPreparedActivationOutput receipt witness
           (TExpr 0 (concatMap paYieldSites artifacts) (T.pack source)) rendered
   case result of
     Left _ -> readIORef lastAttempt >>= mapM_ (\(output, source) -> do
@@ -455,11 +455,13 @@ runTurnMode bound request = do
         (turn,output) <- compileClassifiedTurn parserFlags bound timing outDir turnSrc sb bindersStr lastAttempt exact
         pure (turn,Just output)
     let outFile = turnOutput request
-    let cbor = encodeTurnOut turnOut
-    case receipt of
-      Nothing -> BS.writeFile outFile cbor
+    bytes <- case receipt of
+      Nothing -> do
+        let cbor = encodeTurnOut turnOut
+        BS.writeFile outFile cbor
+        pure (BS.length cbor)
       Just output -> finishPreparedTurnOutput output turnOut
-    hPutStrLn stderr $ "  Wrote: " ++ outFile ++ " (" ++ show (BS.length cbor) ++ " bytes)"
+    hPutStrLn stderr $ "  Wrote: " ++ outFile ++ " (" ++ show bytes ++ " bytes)"
   case res of
     Left _ -> do
       attempted <- readIORef lastAttempt

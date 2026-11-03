@@ -17,7 +17,7 @@ module Tidepool.CompilerRequest
   , PreparedCompilation, preparedCompilationWorldInputs, preparedCompilationWarnings, preparedCompilationPhasePreparationWork
   , preparedCompilationBindingCount, preparedCompilationAuxiliaryRoots
   , PreparedCompilationInterfaces, newPreparedCompilationInterfaceArtifacts
-  , sealPreparedActivationPreviewWitness, validatePreparedCompilationInputs
+  , PreparedActivationWitness, sealPreparedActivationPreviewWitness, validatePreparedCompilationInputs
   , writePreparedCompilationSidecars, writePreparedRequestProducts, writePreparedPortableOutputs
   , PreparedOutputReceipt, finishPreparedSourceOutput, finishPreparedTurnOutput, finishPreparedActivationOutput
   , PreparedCompilationBindings, prepareCompilationSessionBindings, compilationBindingRepresentations, writeCompilationSessionBindings
@@ -429,7 +429,9 @@ writeCompilationSessionBindings (PreparedCompilationBindings completion bindings
     unless (preparedCompilationOutputIntent completion == NativeOriginals) (throwIO CheckedPurposeMismatch)
     writeSessionBindings (prHscEnv (pprPipelineResult prepared)) generation root bindings
 
-sealPreparedActivationPreviewWitness :: PreparedCompilationInterfaces -> IO BS.ByteString
+data PreparedActivationWitness = PreparedActivationWitness Unique BS.ByteString
+
+sealPreparedActivationPreviewWitness :: PreparedCompilationInterfaces -> IO PreparedActivationWitness
 sealPreparedActivationPreviewWitness (PreparedCompilationInterfaces completion _ interfaces) =
   withPreparedCompilation completion $ \prepared _ _ _ -> do
     let request = compilationIssuer completion
@@ -446,7 +448,7 @@ sealPreparedActivationPreviewWitness (PreparedCompilationInterfaces completion _
       >>= maybe (fail "activation preview input lacks an original interface seal") pure
     either fail pure (validateOriginalInputTypeWitness (previewInputSignature admission) (previewInputWitness admission) sealed)
     encoded <- maybe (fail "activation preview witness is unsealed") pure (encodeCheckedTypeWitness sealed)
-    pure (toStrictByteString encoded)
+    pure (PreparedActivationWitness (compilationIdentity completion) (toStrictByteString encoded))
 
 validatePreparedCompilationInputs :: PreparedCompilation -> IO ()
 validatePreparedCompilationInputs completion = withPreparedCompilation completion $ \prepared _ _ _ -> do
@@ -483,23 +485,22 @@ writePreparedRequestProducts (PreparedCompilationInterfaces completion directory
     products <- writeCertifiedProductsKeepingWithOriginals (optionIncludes (boundWorkerRequest request))
       interfaces directory prepared rawContext [(paTarget artifact, paProgram artifact) | artifact <- artifacts]
     writePreparedInputProof request directory prepared
-    pure (products,PreparedOutputReceipt completion directory interfaces claimed)
+    pure (products,PreparedOutputReceipt completion directory claimed)
 
 writePreparedPortableOutputs :: PreparedCompilationInterfaces -> IO PreparedOutputReceipt
-writePreparedPortableOutputs (PreparedCompilationInterfaces completion directory interfaces) =
+writePreparedPortableOutputs (PreparedCompilationInterfaces completion directory _) =
   withPreparedCompilation completion $ \prepared _ _ _ -> do
     unless (preparedCompilationOutputIntent completion == PortableExecutable) (throwIO CheckedPurposeMismatch)
     claimed <- claimPreparedOutput completion
     _ <- writeDependencyEvidence directory (preparedFreshDependencies prepared)
     writePreparedInputProof (compilationIssuer completion) directory prepared
     BS.writeFile (directory </> "portable-output.mode") "TPPORTABLEOUTPUT1\n"
-    pure (PreparedOutputReceipt completion directory interfaces claimed)
+    pure (PreparedOutputReceipt completion directory claimed)
 
 -- Issued only after the actual writer has materialized its required products.
 -- The operation claim precedes writer effects; each terminal claims again before
 -- its own effects, so neither a failed writer nor a replay can publish recovery.
-data PreparedOutputReceipt = PreparedOutputReceipt PreparedCompilation FilePath
-  OriginalInterfaceArtifacts ClaimedRecoveryPublication
+data PreparedOutputReceipt = PreparedOutputReceipt PreparedCompilation FilePath ClaimedRecoveryPublication
 
 claimPreparedOutput :: PreparedCompilation -> IO ClaimedRecoveryPublication
 claimPreparedOutput completion = case compilationCompletion completion of
@@ -507,7 +508,7 @@ claimPreparedOutput completion = case compilationCompletion completion of
   PreparedWorldCompletion _ _ -> throwIO CheckedPurposeMismatch
 
 finishPreparedSourceOutput :: PreparedOutputReceipt -> IO ()
-finishPreparedSourceOutput (PreparedOutputReceipt completion _ _ claimed) = do
+finishPreparedSourceOutput (PreparedOutputReceipt completion _ claimed) = do
   case boundAdmittedOperation (compilationIssuer completion) of
     AdmittedSource _ -> pure ()
     _ -> throwIO CheckedPurposeMismatch
@@ -515,18 +516,22 @@ finishPreparedSourceOutput (PreparedOutputReceipt completion _ _ claimed) = do
   validatePreparedCompilationInputs completion
   publishRecoveryPublication terminal
 
-finishPreparedTurnOutput :: PreparedOutputReceipt -> TurnOut -> IO ()
-finishPreparedTurnOutput (PreparedOutputReceipt completion _ _ claimed) turn = do
+finishPreparedTurnOutput :: PreparedOutputReceipt -> TurnOut -> IO Int
+finishPreparedTurnOutput (PreparedOutputReceipt completion _ claimed) turn = do
   request <- case boundAdmittedOperation (compilationIssuer completion) of
     AdmittedTurn request -> pure request
     _ -> throwIO CheckedPurposeMismatch
   terminal <- claimRecoveryTerminal claimed
   validatePreparedCompilationInputs completion
-  BS.writeFile (turnOutput request) (encodeTurnOut turn)
+  let bytes = encodeTurnOut turn
+  BS.writeFile (turnOutput request) bytes
   publishRecoveryPublication terminal
+  pure (BS.length bytes)
 
-finishPreparedActivationOutput :: PreparedOutputReceipt -> TurnOut -> Bool -> IO ()
-finishPreparedActivationOutput (PreparedOutputReceipt completion directory interfaces claimed) turn rendered = do
+finishPreparedActivationOutput :: PreparedOutputReceipt -> PreparedActivationWitness -> TurnOut -> Bool -> IO ()
+finishPreparedActivationOutput (PreparedOutputReceipt completion directory claimed)
+    (PreparedActivationWitness identity witness) turn rendered = do
+  unless (identity == compilationIdentity completion) (throwIO CheckedPurposeMismatch)
   request <- case boundAdmittedOperation (compilationIssuer completion) of
     AdmittedActivationPreview request -> pure request
     _ -> throwIO CheckedPurposeMismatch
@@ -541,7 +546,6 @@ finishPreparedActivationOutput (PreparedOutputReceipt completion directory inter
     BS.hGet handle ((32 * 1024 * 1024) + 1)
   unless (BS.length template <= 32 * 1024 * 1024 && shaHex template == previewTemplateSha256 admission)
     (throwIO CheckedPurposeMismatch)
-  witness <- sealPreparedActivationPreviewWitness (PreparedCompilationInterfaces completion directory interfaces)
   BS.writeFile (turnOutput request) (encodeTurnOut turn)
   let text = encodeString . T.pack
   BS.writeFile (directory </> "activation-preview.cbor") $ toStrictByteString
@@ -639,10 +643,9 @@ compilePreparedRequest request@(BoundCompilerRequest _ _ _ admitted _ _ _) targe
     (_,PortableExecutable) -> do
       completed <- compileBoundCompleted request selection retained purpose session path
       pure (completed,Nothing)
-  route <- preparedCompletionFor Nothing completed
-  case target of
-    PreparedCompilationStg -> publishCompilerOnlyRecovery completed
-    PreparedCompilationProducts _ -> pure ()
+  route <- case target of
+    PreparedCompilationStg -> PreparedOrdinaryCompletion <$> publishCompilerOnlyPreparation completed
+    PreparedCompilationProducts _ -> preparedCompletionFor Nothing completed
   identity <- newUnique
   pure (PreparedCompilation request identity (completedCompilerResult completed) (completedCompilerRecovery completed)
     (completedCompilerGuard completed) worklist route authority)

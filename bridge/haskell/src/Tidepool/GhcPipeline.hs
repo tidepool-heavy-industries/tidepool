@@ -51,7 +51,7 @@ module Tidepool.GhcPipeline
   , CompletedCompilerResult, completedCompilerResult, completedCompilerRecovery, completedCompilerGuard
   , PendingRecoveryPublication, ClaimedRecoveryPublication, completedCompilerPublication
   , claimRecoveryTerminal
-  , claimRecoveryPublication, publishRecoveryPublication, publishCompilerOnlyRecovery
+  , claimRecoveryPublication, publishRecoveryPublication, publishCompilerOnlyRecovery, publishCompilerOnlyPreparation
   , completedCompilerWorldCompletion, completedCompilerWorldStage, CompiledWorldStage, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, compiledWorldStageCompletion, WorldCompilerCompletion, worldCompilerCompletionInputs, worldCompilerCompletionDependencies, worldCompilerCompletionPlannedDeclaration, requireWorldProductPredecessor, requireWorldProductInputs
   , WorldCellInputs, worldCellDependencyBasis, worldCellRetainedGenerations, worldCellCompilerInputReferences, worldCellSourceSnapshot, worldCellSourceImportRoles, worldCellExactImports, worldCellSourceSelection, worldCellSourceRootAliases, worldCellTypeInterfaces, worldCellSelectedInterfaces
   , WorldCellInputReference, encodeWorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences
@@ -2368,6 +2368,9 @@ beginHeldWorldDependencyAttempt timing universe
   checkpoint <- case private of
     Nothing -> readPackageRecovery (universeRecovery universe)
     Just (WorldPrivateCompletion _ _ _ _ _ retainedPackages) -> pure retainedPackages
+  let PackageRecoveryOwner expectedPackages _ = universeRecovery universe
+      PackageRecoveryCheckpoint actualPackages _ = checkpoint
+  unless (samePackagePreparationContext expectedPackages actualPackages) (throwIO WorldCellCorrupt)
   recovery <- selectCompilerRecoveryFromCheckpoint timing checkpoint []
   recoveryRef <- newIORef recovery
   pure (WorldDependencyAttempt (worldInputsIdentity facts) reference policy paths versions canonicalRecovery cache memo recoveryRef (universeInterpreter universe) (universeRecovery universe) checkpoint)
@@ -10071,6 +10074,16 @@ completedCompilerPublication CompletedWorldCompilerResult{} = Nothing
 publishCompilerOnlyRecovery :: CompletedCompilerResult result -> IO ()
 publishCompilerOnlyRecovery completed = forM_ (completedCompilerPublication completed)
   (\pending -> claimRecoveryPublication pending >>= claimRecoveryTerminal >>= publishRecoveryPublication)
+
+-- A compiler-only prepared result is independently complete. Its optional later
+-- output operation gets a distinct one-shot capability over the same workspace;
+-- subsequent demand is not promoted by the earlier compiler completion.
+publishCompilerOnlyPreparation :: CompletedCompilerResult result -> IO PendingRecoveryPublication
+publishCompilerOnlyPreparation completed = case completedCompilerPublication completed of
+  Nothing -> throwIO CheckedPurposeMismatch
+  Just (PendingRecoveryPublication guard _ prepare) -> do
+    publishCompilerOnlyRecovery completed
+    newPendingRecoveryPublication guard prepare
 
 data CompletedCompilerResult result
   = CompletedOrdinaryCompilerResult result RecoveryWorkspace (IO ()) PendingRecoveryPublication

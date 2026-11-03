@@ -890,8 +890,22 @@ state. `Main` decodes a typed request and dispatches compiler operations; it is
 not a second CLI or workflow engine. Completed compiler products belong to the
 resident compiler universe. Each request validates the selected source, policy,
 dependency and interface versions before reusing them across scoped requests.
-An attempt publishes additions only after the whole compiler operation succeeds;
-a synchronous refusal discards partial additions while preserving previously
+A private RecoveryWorkspace is never attached to retained module versions.
+Completed HOME owners retain immutable selected-owner slices, preserving their
+exact context and site alternatives. The fixed compiler universe separately owns
+one immutable package checkpoint. Package facts and pure prepared units enter it
+only through the actual boot environment and NameCache; request-site-dependent
+preparation stays local. Snapshots contain completed cache entries only, never
+in-flight loaders or mutable nested caches.
+
+Compiler-only completion publishes its recovery at that operation's success.
+Prepared output writers claim a one-shot operation before materialization;
+source, turn and activation-preview terminals publish only after their required
+validation and final writes. A failed writer or terminal cannot replay its claim.
+World stages freeze private continuation snapshots; successful whole-output
+publication promotes their additions through the existing World commit owner.
+END restores and releases attempt state; it is not a publication signal.
+A synchronous refusal discards partial additions while preserving previously
 completed versions. Cancellation terminates the transaction. Transactions and
 their requests are serialized and carry their own CWD and compiler options.
 

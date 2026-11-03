@@ -1,5 +1,5 @@
 {-# LANGUAGE ScopedTypeVariables #-}
-module CompilerRequestTest (workerRequestAdmissionBeforeEffects, nativeReceiptIdentityChecks, nativePackageOutputChecks, packageTargetRootDriftRefusal, originalUseClosureChecks, nativeOutputProvenanceChecks, completedRequestHistories, completedRequestCancellation, completedRequestRelease, completedRequestOwnerBoundaries, completedRequestScopeRelease, checkedRequestOwnerBoundaries, compilerScopeCleanupFailure, checkedPublicModuleHistories, worldAcquisitionDiagnostics, worldRequestSlotBoundaries, worldRequestBoundaries, worldMaterializationBoundaries) where
+module CompilerRequestTest (workerRequestAdmissionBeforeEffects, nativeReceiptIdentityChecks, nativePackageOutputChecks, packageTargetRootDriftRefusal, originalUseClosureChecks, nativeOutputProvenanceChecks, completedRequestHistories, completedRequestCancellation, completedRequestRelease, completedRequestOwnerBoundaries, recoveryOutputPublicationHistory, completedRequestScopeRelease, checkedRequestOwnerBoundaries, compilerScopeCleanupFailure, checkedPublicModuleHistories, worldAcquisitionDiagnostics, worldRequestSlotBoundaries, worldRequestBoundaries, worldMaterializationBoundaries) where
 
 import Tidepool.GhcPipeline (pprNativeInputBasis)
 import Tidepool.RequestCompletion
@@ -40,6 +40,7 @@ import Tidepool.Introspection (withInspectionWork, InspectionResult(..))
 import GHC.Tc.Types (tcg_mod)
 import GHC.Unit.Module (moduleName, moduleNameString)
 import SourceBootFixtureSupport (hasIntResultLiteral, withScratch, captureDiagnostics
+  , withTiming, captureDiagnosticsWithCounters, capturedDiagnosticCounterValues
   , withRootedCompilerEnvironment, withQuietStdout)
 import System.Directory (copyFile, createDirectory, doesDirectoryExist, doesFileExist, getFileSize, getPermissions, setPermissions, listDirectory, removeFile, Permissions(..))
 import System.FilePath ((</>), takeFileName, takeDirectory)
@@ -52,6 +53,7 @@ import Tidepool.CompilerRequest
 import Tidepool.ExtractRequest
 import Tidepool.GhcPipeline
 import Tidepool.ExecutionProjection (packageTargetGroups, projectedPackageModule, projectedPackageInterfaceBody)
+import Tidepool.FatIface (lookupOwnerInterface, sameOwnerInterfaceContext)
 import qualified Tidepool.ExecutionSchema as Wire
 import Tidepool.ExecutionSchema (WireProgram(..), SymbolIdentity(..), Group(..), TopBinding(..))
 import Tidepool.DependencyEvidence (DependencyEvidence(..), DependencyModule(..))
@@ -746,12 +748,15 @@ completedRequestCancellation = withRequestFixture $ \scope request work -> do
   first <- compileA request work
   originals <- newPreparedCompilationInterfaceArtifacts first work
   bindings <- prepareCompilationSessionBindings first ["retained"]
+  (artifacts,products) <- prepareArtifacts originals ["__result"] [] Map.empty []
+  (_,receipt) <- writePreparedRequestProducts originals products artifacts
   checked <- compileCheckedRequest request CheckedCompilationEnvironment Set.empty GeneralCompile Nothing (work </> "BoundPreparedA.hs")
   cancelled <- try (scopedRunGhc scope (liftIO (throwIO ThreadKilled))) :: IO (Either SomeException ())
   requireCancellation cancelled
   unless (preparedCompilationBindingCount first > 0 && null (preparedCompilationWarnings first)) $
     fail "cancellation changed previously completed compiler observations"
   noOutputChanges work $ forM_ (preparedHandleOperations first originals bindings) $ requirePhase CompilerTransactionFailed
+  noOutputChanges work $ requirePhase CompilerTransactionFailed (finishPreparedSourceOutput receipt)
   withInspectionWork $ \inspection ->
     requirePhase CompilerTransactionFailed (inspectCheckedCompilation inspection checked [])
   -- The existing scope guard, rather than a second request lifecycle, refuses
@@ -896,7 +901,7 @@ completedRequestOwnerBoundaries = withRequestFixture $ \scope request work -> do
   (again,_) <- prepareArtifacts interfacesA ["__result"] [] Map.empty []
   unless (map paBytes again == map paBytes artifactsA) (fail "repeated projection changed completed code")
   projectA directoryA "alternate" first
-  _ <- writePreparedRequestProducts interfacesA contextA artifactsA
+  (_,receipt) <- writePreparedRequestProducts interfacesA contextA artifactsA
   _ <- writePreparedCompilationSidecars InlineYieldSites interfacesA artifactsA
   published <- doesFileExist (directoryA </> "certified-products.cbor")
   unless published (fail "matching owner did not publish certified products")
@@ -904,6 +909,71 @@ completedRequestOwnerBoundaries = withRequestFixture $ \scope request work -> do
   case binders of
     [BoundBinder "retained" _ _ _ "Int" _ _] -> pure ()
     _ -> fail "session output lost the first compilation's prepared binding"
+  noOutputChanges directoryA $ requirePurpose (finishPreparedTurnOutput receipt (error "wrong operation must refuse before observing TurnOut"))
+  finishPreparedSourceOutput receipt
+  noOutputChanges directoryA $ requirePurpose (writePreparedRequestProducts interfacesA contextA artifactsA)
+  noOutputChanges directoryA $ requirePurpose (finishPreparedSourceOutput receipt)
+
+-- The expected publication boundary is observable through independently issued
+-- defining contexts and actual package work, not through a test-only cache hook.
+recoveryOutputPublicationHistory :: IO ()
+recoveryOutputPublicationHistory = withTiming $ withRequestFixture $ \_ request work -> do
+  copyFile "test-source-boot/fixtures/RecoveryPublication.hs" (work </> "BoundPreparedA.hs")
+  let counters = [("prepared_recover_units_started",4096),("prepared_recover_cached_units",4096)]
+      prepare name = do
+        let directory = work </> name
+        createDirectory directory
+        ((completion,interfaces,artifacts,products,owners),observed,_) <- captureDiagnosticsWithCounters counters $ do
+          completion <- compileA request work
+          interfaces <- newPreparedCompilationInterfaceArtifacts completion directory
+          (artifacts,products) <- prepareArtifacts interfaces ["__result"] [] Map.empty []
+          let modules = Set.toList (Set.fromList
+                [projectedPackageModule group | artifact <- artifacts
+                , Just target <- [paPackageTarget artifact], group <- packageTargetGroups target])
+          unless (not (null modules)) (fail "recovery publication fixture has no actual package products")
+          owners <- withPreparedCompilation completion $ \_ workspace _ _ -> forM modules $ \owner -> do
+            context <- lookupOwnerInterface (compilerOwnerIface workspace) owner
+              >>= maybe (fail "package product lost its actual defining context") pure
+            pure (owner,context)
+          pure (completion,interfaces,artifacts,products,Map.fromList owners)
+        pure (directory,completion,interfaces,artifacts,products,owners,observed)
+      count label observed = maybe (error "recovery publication counter was not selected") sum (capturedDiagnosticCounterValues observed label)
+      sameOwners first second = Map.keysSet first == Map.keysSet second
+        && and [maybe False (sameOwnerInterfaceContext context) (Map.lookup owner second)
+               | (owner,context) <- Map.toList first]
+  (failedDirectory,_,failedInterfaces,failedArtifacts,failedProducts,failedOwners,failedCounts) <- prepare "failed-writer"
+  unless (count "prepared_recover_units_started" failedCounts > 0)
+    (fail "cold recovery publication control did not prepare package units")
+  createDirectory (failedDirectory </> "certified-products.cbor")
+  failed <- try (writePreparedRequestProducts failedInterfaces failedProducts failedArtifacts)
+  case failed of
+    Left (_ :: IOException) -> pure ()
+    Right _ -> fail "blocked product output unexpectedly issued a terminal receipt"
+  noOutputChanges failedDirectory $ requirePurpose
+    (writePreparedRequestProducts failedInterfaces failedProducts failedArtifacts)
+  (_,_,retryInterfaces,retryArtifacts,retryProducts,retryOwners,retryCounts) <- prepare "retry-writer"
+  unless (not (sameOwners failedOwners retryOwners) && count "prepared_recover_units_started" retryCounts > 0)
+    (fail "failed writer published package recovery into the receiving operation")
+  (_,receipt) <- writePreparedRequestProducts retryInterfaces retryProducts retryArtifacts
+  finishPreparedSourceOutput receipt
+  (_,_,warmInterfaces,warmArtifacts,warmProducts,warmOwners,warmCounts) <- prepare "after-terminal"
+  unless (sameOwners retryOwners warmOwners)
+    (fail "successful terminal did not retain the exact package defining contexts")
+  unless (count "prepared_recover_cached_units" warmCounts > 0
+      && count "prepared_recover_units_started" warmCounts == 0)
+    (fail "successful terminal reconstructed completed pure package units")
+  let selectedTarget artifacts = case artifacts of
+        [artifact] -> paTarget artifact == "__result" && any
+          (\(identity,binding) -> symbolModule identity == "BoundPreparedA"
+            && symbolOccurrence identity == "__result"
+            && Wire.heapBindingId binding == programEntry (paProgram artifact))
+          [(identity,binding) | group <- programBindings (paProgram artifact)
+            , TopBinding identity binding <- case group of NonRecursive top -> [top]; Recursive tops -> tops]
+        _ -> False
+  unless (all selectedTarget [failedArtifacts,retryArtifacts,warmArtifacts])
+    (fail "package recovery publication changed the authored executable target")
+  (_,warmReceipt) <- writePreparedRequestProducts warmInterfaces warmProducts warmArtifacts
+  finishPreparedSourceOutput warmReceipt
 
 checkedRequestOwnerBoundaries :: IO ()
 checkedRequestOwnerBoundaries = withCompilerFixture $ \scope work -> withInspectionWork $ \inspection -> do
