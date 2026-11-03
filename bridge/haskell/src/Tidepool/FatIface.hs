@@ -8,6 +8,8 @@
 -- thunk; package loadSysInterface therefore cannot supply defining bodies.
 module Tidepool.FatIface
   ( FatIfaceCache, newFatIfaceCache, copyFatIfaceCache, mergeFatIfaceCaches, selectFatIfaceCaches, evictFatIfaceMatching
+  , FatIfaceSnapshot, freezeFatIfaceCache, thawFatIfaceCache, selectFatIfaceSnapshot, restrictFatIfaceSnapshot
+  , OwnerInterfaceSnapshot, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot, lookupOwnerInterfaceSnapshot
   , FatIfaceLookup(..), FatIfaceMissing(..), lookupFatIfaceExact, lookupFatIfaceBodies
   , FatOriginalVersion, fatOriginalOwner, fatOriginalFingerprints
   , FatIfaceComponent, fatComponentVersion, fatComponentOrdinals
@@ -202,6 +204,22 @@ lookupFatIfaceComponents hscEnv cache owner requested = do
 -- | Each stable resolution context owns its decoded Core cache. Sharing
 -- completion is an internal loading mechanism; callers cannot supply bodies.
 newtype FatIfaceCache = FatIfaceCache (Shared.LoadCache Module FatIfaceModule)
+
+newtype FatIfaceSnapshot = FatIfaceSnapshot (Shared.CompletedLoads Module FatIfaceModule)
+
+freezeFatIfaceCache :: FatIfaceCache -> IO FatIfaceSnapshot
+freezeFatIfaceCache (FatIfaceCache cache) = FatIfaceSnapshot <$> Shared.freezeLoadCache cache
+
+thawFatIfaceCache :: FatIfaceSnapshot -> IO FatIfaceCache
+thawFatIfaceCache (FatIfaceSnapshot snapshot) = FatIfaceCache <$> Shared.thawLoadCache snapshot
+
+selectFatIfaceSnapshot :: (Module -> Bool) -> FatIfaceSnapshot -> FatIfaceSnapshot
+selectFatIfaceSnapshot keep (FatIfaceSnapshot snapshot) =
+  FatIfaceSnapshot (Shared.selectCompletedLoads (\owner _ -> keep owner) snapshot)
+
+restrictFatIfaceSnapshot :: Set.Set Module -> FatIfaceSnapshot -> FatIfaceSnapshot
+restrictFatIfaceSnapshot owners (FatIfaceSnapshot snapshot) =
+  FatIfaceSnapshot (Shared.restrictCompletedLoads owners snapshot)
 
 newFatIfaceCache :: IO FatIfaceCache
 newFatIfaceCache = FatIfaceCache <$> Shared.newLoadCache
@@ -478,6 +496,25 @@ ownerInterfaceMatchesOriginal context (FatOriginalVersion owner interface core) 
 -- attempted with the right toolchain state yet.
 newtype OwnerInterfaceCache =
   OwnerInterfaceCache (MVar (Map.Map Module OwnerInterfaceContext))
+
+newtype OwnerInterfaceSnapshot = OwnerInterfaceSnapshot (Map.Map Module OwnerInterfaceContext)
+
+freezeOwnerInterfaceCache :: OwnerInterfaceCache -> IO OwnerInterfaceSnapshot
+freezeOwnerInterfaceCache (OwnerInterfaceCache ref) = OwnerInterfaceSnapshot <$> readMVar ref
+
+thawOwnerInterfaceCache :: OwnerInterfaceSnapshot -> IO OwnerInterfaceCache
+thawOwnerInterfaceCache (OwnerInterfaceSnapshot entries) = OwnerInterfaceCache <$> newMVar entries
+
+selectOwnerInterfaceSnapshot :: (Module -> Bool) -> OwnerInterfaceSnapshot -> OwnerInterfaceSnapshot
+selectOwnerInterfaceSnapshot keep (OwnerInterfaceSnapshot entries) =
+  OwnerInterfaceSnapshot (Map.filterWithKey (\owner _ -> keep owner) entries)
+
+restrictOwnerInterfaceSnapshot :: Set.Set Module -> OwnerInterfaceSnapshot -> OwnerInterfaceSnapshot
+restrictOwnerInterfaceSnapshot owners (OwnerInterfaceSnapshot entries) =
+  OwnerInterfaceSnapshot (Map.restrictKeys entries owners)
+
+lookupOwnerInterfaceSnapshot :: OwnerInterfaceSnapshot -> Module -> Maybe OwnerInterfaceContext
+lookupOwnerInterfaceSnapshot (OwnerInterfaceSnapshot entries) owner = Map.lookup owner entries
 
 newOwnerInterfaceCache :: IO OwnerInterfaceCache
 newOwnerInterfaceCache = OwnerInterfaceCache <$> newMVar Map.empty

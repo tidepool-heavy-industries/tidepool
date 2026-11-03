@@ -64,6 +64,7 @@ import Tidepool.FatIface
 import Tidepool.FatIface.Internal
   ( newLoadCache, lookupLoadCache, lookupCompletedLoadCache
   , copyLoadCache, mergeLoadCaches, selectLoadCaches, evictLoadCache
+  , freezeLoadCache, thawLoadCache, restrictCompletedLoads
   , privateComponents
   )
 import GHC.Conc (ThreadStatus(..), BlockReason(..), threadStatus)
@@ -1013,6 +1014,16 @@ verifyCacheConcurrency = guardTime $ do
       firstResult <- awaitLoad first
       secondResult <- awaitLoad second
       assert (firstResult == NoExtra && secondResult == NoExtra) "same-key completion was not shared"
+  completed <- freezeLoadCache cache
+  selected <- thawLoadCache (restrictCompletedLoads (Set.singleton owner) completed)
+  selectedOwner <- lookupLoadCache selected owner (fail "immutable snapshot lost completed owner")
+  selectedOther <- lookupCompletedLoadCache selected other
+  assert (selectedOwner == NoExtra && selectedOther == Nothing)
+    "immutable snapshot did not preserve exact selected entries"
+  evictLoadCache selected (const True)
+  independentlyThawed <- thawLoadCache completed
+  preserved <- lookupCompletedLoadCache independentlyThawed owner
+  assert (preserved == Just NoExtra) "thaw mutation changed immutable completion"
   clone <- copyLoadCache cache
   cloned <- lookupLoadCache clone owner (fail "completed entry was lost")
   assert (cloned == NoExtra) "cache copy lost its completed entry"
@@ -1026,12 +1037,19 @@ verifyCacheConcurrency = guardTime $ do
   withLoad (lookupLoadCache source owner
       (putMVar sourceEntered () >> readMVar sourceRelease >> pure (LoadFailure "old"))) $ \original -> do
     takeMVar sourceEntered
+    frozenInFlight <- freezeLoadCache source
+    frozenClone <- thawLoadCache frozenInFlight
+    absent <- lookupCompletedLoadCache frozenClone owner
+    assert (absent == Nothing) "immutable snapshot retained a loading cell"
     inFlightClone <- copyLoadCache source
     copied <- guardTime (lookupLoadCache inFlightClone owner (pure NoExtra))
     assert (copied == NoExtra) "copy inherited an in-flight generation"
     putMVar sourceRelease ()
     outcome <- awaitLoad original
     assert (outcome == LoadFailure "old") "copy prevented the original generation from settling"
+    settledClone <- thawLoadCache frozenInFlight
+    stillAbsent <- lookupCompletedLoadCache settledClone owner
+    assert (stillAbsent == Nothing) "loader completion mutated an earlier immutable snapshot"
 
   failures <- newLoadCache
   failureLoads <- newIORef (0 :: Int)

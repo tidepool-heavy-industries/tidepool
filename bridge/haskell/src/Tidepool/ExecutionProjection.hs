@@ -19,6 +19,7 @@ module Tidepool.ExecutionProjection
   , projectPreparedModuleProducts, projectOriginalHomeModuleProducts
   , projectOriginalHomeModuleProductDemand
   , RawModuleProducts, projectRawOriginalHomeModuleProducts, forceRawModuleProducts
+  , OriginalProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
   , OriginalProjectionCache, newOriginalProjectionCache, copyOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches
   , inheritOriginalProjectionOwner, evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts
@@ -417,6 +418,18 @@ data OriginalProjectionEntry = OriginalProjectionEntry
 
 newtype OriginalProjectionCache = OriginalProjectionCache
   (MVar (Map Module [OriginalProjectionEntry]))
+
+newtype OriginalProjectionSnapshot = OriginalProjectionSnapshot (Map Module [OriginalProjectionEntry])
+
+freezeOriginalProjectionCache :: OriginalProjectionCache -> IO OriginalProjectionSnapshot
+freezeOriginalProjectionCache (OriginalProjectionCache ref) = OriginalProjectionSnapshot <$> readMVar ref
+
+thawOriginalProjectionCache :: OriginalProjectionSnapshot -> IO OriginalProjectionCache
+thawOriginalProjectionCache (OriginalProjectionSnapshot entries) = OriginalProjectionCache <$> newMVar entries
+
+restrictOriginalProjectionSnapshot :: Set Module -> OriginalProjectionSnapshot -> OriginalProjectionSnapshot
+restrictOriginalProjectionSnapshot owners (OriginalProjectionSnapshot entries) =
+  OriginalProjectionSnapshot (Map.restrictKeys entries owners)
 
 newOriginalProjectionCache :: IO OriginalProjectionCache
 newOriginalProjectionCache = OriginalProjectionCache <$> newMVar Map.empty

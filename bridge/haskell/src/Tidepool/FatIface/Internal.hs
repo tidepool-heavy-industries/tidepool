@@ -2,6 +2,7 @@
 -- This module owns completion only; it cannot issue executable Core authority.
 module Tidepool.FatIface.Internal
   ( LoadCache, newLoadCache, copyLoadCache, mergeLoadCaches, selectLoadCaches
+  , CompletedLoads, freezeLoadCache, thawLoadCache, selectCompletedLoads, restrictCompletedLoads
   , evictLoadCache, lookupLoadCache, lookupCompletedLoadCache
   , privateComponents, withCapturedIface
   , OwnerInterfaceContext(..), issueOwnerInterfaceContext
@@ -55,6 +56,24 @@ issueOwnerInterfaceContext owner fingerprint iface location tycons entries captu
 data Entry value = Cached value | Loading (MVar (Maybe value))
 data Selection value = UseCached value | AwaitLoad (MVar (Maybe value)) | StartLoad (MVar (Maybe value))
 newtype LoadCache key value = LoadCache (MVar (Map.Map key (Entry value)))
+
+-- Persistent completion owns values, never loading cells or a mutable cache map.
+newtype CompletedLoads key value = CompletedLoads (Map.Map key value)
+
+freezeLoadCache :: LoadCache key value -> IO (CompletedLoads key value)
+freezeLoadCache (LoadCache ref) = CompletedLoads . Map.mapMaybe completed <$> readMVar ref
+  where
+    completed (Cached value) = Just value
+    completed (Loading _) = Nothing
+
+thawLoadCache :: CompletedLoads key value -> IO (LoadCache key value)
+thawLoadCache (CompletedLoads entries) = LoadCache <$> newMVar (Map.map Cached entries)
+
+selectCompletedLoads :: (key -> value -> Bool) -> CompletedLoads key value -> CompletedLoads key value
+selectCompletedLoads keep (CompletedLoads entries) = CompletedLoads (Map.filterWithKey keep entries)
+
+restrictCompletedLoads :: Ord key => Set.Set key -> CompletedLoads key value -> CompletedLoads key value
+restrictCompletedLoads keys (CompletedLoads entries) = CompletedLoads (Map.restrictKeys entries keys)
 
 -- | A read-only completed lookup. In-flight entries are deliberately absent;
 -- this never waits for or assumes ownership of another loader's completion.
