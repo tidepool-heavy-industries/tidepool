@@ -6,6 +6,7 @@ import Control.Monad (forM_, unless)
 import Control.Monad.State.Strict (runStateT)
 import Data.List (sort)
 import Data.IntMap.Strict qualified as IntMap
+import Data.IntMap.Lazy qualified as LazyIntMap
 import GHC.Core.TyCon (PrimRep(..))
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
@@ -112,6 +113,47 @@ verifyModuleEvidenceProjection = do
     }) of
     Left (RejectedTypedSite "empty-root rejection") -> pure ()
     outcome -> fail ("empty-root fast path bypassed typed rejection: " ++ show outcome)
+  -- Each group reaches the same source graph, but owns a fresh publication
+  -- arena. Singleton projection is an independent no-sharing construction.
+  forM_ [1, 2, 4, 8] $ \count -> do
+    let owners = [binder (100 + n) ("shared" ++ show n) | n <- [1 .. count]]
+        shared = prepared
+          { preparedBindings = [(StgTopStringLit identifier "shared", emptyVarSet)
+              | identifier <- owners]
+          , preparedOriginalTopNames = Set.fromList (map varName owners)
+          , preparedPreparedSites = [site identifier (fromIntegral n) "shared" n
+              (raw firstRoot) [] | (n, identifier) <- zip [0 ..] owners]
+          , preparedSiteRejections = []
+          }
+    actual <- project shared
+    expected <- concat <$> traverse (\(ordinal, identifier) -> do
+      singleton <- project (shared
+        { preparedBindings = filter (\(binding, _) ->
+            map varUnique (topBinders binding) == [varUnique identifier]) (pmBindings shared)
+        , preparedPreparedSites = filter ((== varUnique identifier) . varUnique . psOwner)
+            (pmPreparedSites shared)
+        })
+      pure [group { projectedOriginalOrdinal = ordinal } | group <- singleton])
+      (zip [0 ..] owners)
+    assert (actual == expected && map encodeProjectedGroup actual == map encodeProjectedGroup expected)
+      "shared evidence recipes changed singleton semantics, local IDs, order or CBOR"
+    compareFilterOracle context shared
+    -- Poison is outside every selected graph. Merely indexing the module plan
+    -- must not evaluate a node that no group consumes.
+    poisoned <- project (shared { preparedTypeGraph = (pmTypeGraph shared)
+      { typeGraphNodes = LazyIntMap.insert 999999
+          (error "module evidence plan evaluated an unselected node")
+          (typeGraphNodes (pmTypeGraph shared)) } })
+    assert (poisoned == actual) "unselected node changed shared evidence projection"
+    selected <- either (fail . show) pure (projectPreparedModuleGroupsSelected context
+      shared (Just (Set.singleton 0)))
+    assert (selected == take 1 actual) "selected shared group changed under sibling projection"
+    -- These are structural input demands, not an instrumented evaluation count.
+    let uniqueNodes = IntMap.size . typeGraphNodes <$> referenceTypeGraph
+          (shared { preparedBindings = take 1 (pmBindings shared) })
+    putStrLn ("module evidence shared input: groups=" ++ show count
+      ++ " unique_source_nodes=" ++ show uniqueNodes
+      ++ " repeated_selected_node_demands=" ++ show (fmap (* count) uniqueNodes))
   putStrLn "module evidence projection: group selection and evidence checks passed"
  where
   owner = mkModule (stringToUnit "main") (mkModuleName "ModuleEvidence")
