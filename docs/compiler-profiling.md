@@ -130,17 +130,21 @@ host, and enable `exomonad_harness::timing=debug`. The budget is read once per
 process; absent, invalid or zero disables the census. The
 `compiler_ownership_census` records distinguish before/after and complete,
 error, early exit or panic. `census_json` contains fixed primitive counts,
-sampling wall time, rows examined and explicit budget/lock coverage. A complete
-registry pass can still have unavailable materialization-cache counts, reported
-as busy or poisoned caches. Run an observer-off control to assess total overhead.
+sampling wall time, rows examined and explicit budget/lock coverage.
+Run an observer-off control to assess total overhead.
 
 This census covers the existing inventory's weak view registry and retained
-proof table. It reads only initialized caches and never derives a closure,
+proof table. Snapshot counts describe the registry's retained snapshots, which
+may precede a private initializer's updates to the current lease snapshot.
+It reads only initialized caches and never derives a closure,
 initializes a scope encoding or calls inventory `metrics()`. Logical reference
 sums and allocation-unique counts are separate. Byte counts cover only existing
 encoded scope leaves; they are not allocator capacity or process RSS. Detached
 metadata, installed targets, acquired closure record bytes and materialization
-files are outside this sample. A row-budget result is a lower bound, and
+files are outside this sample. Lease counts, payload membership per view and
+materialization sources are explicitly unavailable: observing leases through
+additional weak references would change their uniqueness contract. A row-budget
+result is a lower bound, and
 concurrent drops make these observations non-atomic. Lifecycle tests can call
 the same inventory census explicitly after dropping or retiring their owners;
 support-completion records alone do not prove their release.

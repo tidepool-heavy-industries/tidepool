@@ -158,6 +158,10 @@ It sits below `tidepool-runtime` and must not depend on runtime/session errors.
   profile and original bytes; missing originals refuse rather than replay source.
 
 - Shared test instrumentation must preserve the full production input domain.
+  Observation must also preserve aliasing, unique mutation and release contracts:
+  both weak and strong `Arc` references can change whether `Arc::get_mut` succeeds.
+  Exercise actual owner construction, mutation/projection and release with the
+  observer disabled and enabled; reference counts alone are insufficient.
   An assertion that requires executable availability belongs in a named fixture
   establishing that premise, not every receipt observed under `cfg(test)`.
   Native-demand fixtures use the actual completed target's selected groups;

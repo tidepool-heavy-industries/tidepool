@@ -28,7 +28,9 @@ pub use native_occurrence_conflict::{
     NativeOccurrenceConflictEvidence, NativeOccurrenceConflictSite, NativeOccurrenceOrigin,
     NativeOccurrenceWitness, NativeSlotDifference, NativeSlotEvidence,
 };
-pub use ownership_observation::{ArtifactOwnershipCensus, OwnershipCensusStatus};
+pub use ownership_observation::{
+    ArtifactOwnershipCensus, OwnershipCensusStatus, UnavailableCensusCoverage,
+};
 mod native_availability;
 pub(crate) use compiler_projection::{
     AcquiredNativeClosures, CarriedCompilerSelection, CompilerPrimaryInput, CompilerSourceSupport,
@@ -2986,8 +2988,7 @@ impl NativeOwnerKey {
 #[derive(Default)]
 struct InventoryState {
     payload_intern: BTreeMap<ArtifactId, Vec<Weak<ArtifactEntry>>>,
-    // Registration happens only after a lease is complete. Observation retains
-    // neither the lease nor its derived caches.
+    // Observe derived caches without participating in lease uniqueness.
     views: Vec<LiveViewObservation>,
     /// Immutable proof evidence lasts for this inventory's lifetime. Releasing
     /// native payload custody does not release proof-only ancestor facts.
@@ -3008,7 +3009,6 @@ struct InventoryState {
 
 struct LiveViewObservation {
     reads: Weak<ViewReadCache>,
-    lease: Weak<ViewLease>,
     selection: Arc<ExactSelectionSnapshot>,
 }
 
@@ -7477,7 +7477,6 @@ impl ArtifactView {
         state.views.retain(|view| view.reads.strong_count() > 0);
         state.views.push(LiveViewObservation {
             reads: Arc::downgrade(&reads),
-            lease: Arc::downgrade(&lease),
             selection: Arc::clone(&lease.selection),
         });
         drop(state);
@@ -24122,7 +24121,7 @@ mod tests {
             .unwrap();
         let retained = first.clone();
         let separate_reads = ArtifactView::from_custody(Arc::clone(&first.lease));
-        let weak_lease = Arc::downgrade(&first.lease);
+        assert_eq!(Arc::weak_count(&first.lease), 0);
         let lease_owners = Arc::strong_count(&first.lease);
         assert!(first.reads.read_projection.get().is_none());
         assert!(separate_reads.reads.read_projection.get().is_none());
@@ -24130,10 +24129,15 @@ mod tests {
         let cold = observer.scope(|| inventory.ownership_census(10_000));
         assert_eq!(Arc::strong_count(&first.lease), lease_owners);
         assert_eq!(cold.status, OwnershipCensusStatus::Complete);
-        assert_eq!((cold.live_views, cold.unique_leases), (2, 1));
+        assert_eq!((cold.live_views, cold.unique_registered_snapshots), (2, 1));
+        assert_eq!(cold.lease_coverage, UnavailableCensusCoverage::Unavailable);
         assert_eq!(
-            (cold.logical_payload_handles, cold.unique_payload_entries),
-            (2, 1)
+            cold.payload_per_view_coverage,
+            UnavailableCensusCoverage::Unavailable
+        );
+        assert_eq!(
+            cold.materialization_source_coverage,
+            UnavailableCensusCoverage::Unavailable
         );
         assert_eq!(cold.initialized_read_projections, 0);
         assert_eq!(cold.initialized_selected_nodes, 0);
@@ -24155,14 +24159,6 @@ mod tests {
         assert_eq!(limited.status, OwnershipCensusStatus::RowBudget);
         assert_eq!(limited.rows_examined, 1);
         assert_eq!(Arc::strong_count(&first.lease), lease_owners);
-        let cache_held = first.lease.materialization.cache.lock().unwrap();
-        assert_eq!(
-            inventory
-                .ownership_census(10_000)
-                .materialization_caches_busy,
-            1
-        );
-        drop(cache_held);
         let locked = inventory.0.lock().unwrap();
         assert_eq!(
             inventory.ownership_census(10_000).status,
@@ -24173,18 +24169,68 @@ mod tests {
         drop(retained);
         assert_eq!(inventory.ownership_census(10_000).live_views, 1);
         drop(separate_reads);
-        assert!(weak_lease.upgrade().is_none());
         let released = inventory.ownership_census(10_000);
         assert_eq!(released.status, OwnershipCensusStatus::Complete);
-        assert_eq!(
-            (released.live_views, released.unique_payload_entries),
-            (0, 0)
-        );
+        assert_eq!(released.live_views, 0);
         assert_eq!(released.proof_table_entries, cold.proof_table_entries);
         assert!(
             released.proof_nodes > 0,
             "proof retention is distinct from live payloads"
         );
+    }
+
+    #[test]
+    fn census_preserves_fresh_view_namespace_projection_with_and_without_observation() {
+        for observe in [false, true] {
+            let inventory = ArtifactInventory::default();
+            let original = entry("Original", &[]);
+            let consumer = entry("Consumer", &["Original"]);
+            let consumer_id = consumer.descriptor.id;
+            let issued = inventory
+                .admit(&inventory.empty_view(), vec![original, consumer])
+                .unwrap();
+            assert_eq!(Arc::strong_count(&issued.lease), 1);
+            if observe {
+                assert_eq!(
+                    inventory.ownership_census(10_000).status,
+                    OwnershipCensusStatus::Complete
+                );
+            }
+            let mut projected = issued.select_roots(vec![consumer_id]).unwrap();
+            let namespace = projected.namespace();
+            let expected = projected.selection_snapshot().clone();
+            let payloads = projected.lease.payloads.clone();
+            if observe {
+                assert_eq!(
+                    inventory.ownership_census(10_000).status,
+                    OwnershipCensusStatus::Complete
+                );
+            }
+            // These production mutations require a fresh, uniquely owned lease.
+            // An observational Weak is sufficient to break that contract.
+            assert_eq!(Arc::strong_count(&projected.lease), 1);
+            projected.replace_namespace(&namespace);
+            let fresh = inventory.retain(
+                projected.roots().to_vec(),
+                projected.custody_roots().to_vec(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let physical = projected.retain_projected_materializations(fresh).unwrap();
+            assert_eq!(Arc::weak_count(&projected.lease), 0);
+            assert_eq!(projected.selection_snapshot(), &expected);
+            assert_eq!(physical.namespace(), namespace);
+            for (id, owner) in &payloads {
+                assert!(Arc::ptr_eq(owner, &physical.lease.payloads[id]));
+            }
+            let reader = Arc::downgrade(&projected.reads);
+            drop(physical);
+            drop(projected);
+            drop(issued);
+            drop(payloads);
+            assert!(reader.upgrade().is_none());
+            assert_eq!(inventory.ownership_census(10_000).live_views, 0);
+        }
     }
 
     #[test]

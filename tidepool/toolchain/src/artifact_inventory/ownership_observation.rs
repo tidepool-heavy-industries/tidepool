@@ -11,13 +11,26 @@ pub enum OwnershipCensusStatus {
     InventoryPoisoned,
 }
 
+/// These owners are outside the existing weak read-cache registry. Missing
+/// observation is not a zero count or evidence that an owner was released.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub enum UnavailableCensusCoverage {
+    #[default]
+    Unavailable,
+}
+
 /// A bounded, non-atomic census of this inventory's registered views and proof
 /// table. Counts are lower bounds when partial. Logical counts sum references;
 /// unique counts compare allocation addresses while their owners are held.
 /// Bytes cover only already encoded scope leaves, not allocator capacity, RSS,
 /// artifact payloads, materialization files or acquired closure record bytes.
 /// Detached metadata and installed targets can outlive registered views and are
-/// outside this census. Observation never initializes derived caches.
+/// outside this census. Lease, per-view payload and materialization source
+/// coverage is explicitly unavailable: observing those leases would change
+/// Arc uniqueness. Observation never initializes derived caches.
+/// Registered snapshots are the registry's retained owners, which may precede
+/// a view's private initializer updates; they do not establish its current
+/// lease snapshot identity.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct ArtifactOwnershipCensus {
     pub status: OwnershipCensusStatus,
@@ -26,14 +39,13 @@ pub struct ArtifactOwnershipCensus {
     pub wall_ns: u64,
     pub registry_slots: usize,
     pub live_views: usize,
-    pub live_leases: usize,
-    pub unique_leases: usize,
-    pub unique_snapshots: usize,
-    pub logical_scope_references: usize,
-    pub logical_root_references: usize,
-    pub logical_custody_references: usize,
-    pub logical_payload_handles: usize,
-    pub unique_payload_entries: usize,
+    pub lease_coverage: UnavailableCensusCoverage,
+    pub payload_per_view_coverage: UnavailableCensusCoverage,
+    pub materialization_source_coverage: UnavailableCensusCoverage,
+    pub unique_registered_snapshots: usize,
+    pub logical_registered_scope_references: usize,
+    pub logical_registered_root_references: usize,
+    pub logical_registered_custody_references: usize,
     pub initialized_read_projections: usize,
     pub initialized_selected_nodes: usize,
     pub logical_projection_nodes: usize,
@@ -46,13 +58,6 @@ pub struct ArtifactOwnershipCensus {
     pub initialized_metadata: usize,
     pub initialized_inherited_materializations: usize,
     pub logical_inherited_materializations: usize,
-    pub logical_materialization_sources: usize,
-    pub unique_materialization_caches: usize,
-    pub materialization_cache_entries: usize,
-    pub materialization_caches_busy: usize,
-    pub materialization_caches_poisoned: usize,
-    pub logical_fixed_materializations: usize,
-    pub unique_fixed_materializations: usize,
     pub proof_table_entries: usize,
     pub proofs_examined: usize,
     pub proof_nodes: usize,
@@ -102,7 +107,7 @@ impl ArtifactInventory {
     }
 
     /// Opt-in phase-boundary observation. The row budget bounds registry,
-    /// payload, source, fixed-owner and proof enumeration. Contended locks are
+    /// read-cache and proof enumeration. A contended inventory lock is
     /// reported rather than waited for. No ownership registry is added.
     pub fn ownership_census(&self, row_budget: usize) -> ArtifactOwnershipCensus {
         let started = std::time::Instant::now();
@@ -129,15 +134,7 @@ impl ArtifactInventory {
         };
         census.registry_slots = state.views.len();
         census.proof_table_entries = state.selection_plans.len();
-        let mut leases = BTreeSet::new();
         let mut snapshots = BTreeSet::new();
-        let mut payloads = BTreeSet::new();
-        let mut caches = BTreeSet::new();
-        let mut fixed = BTreeSet::new();
-        // Keep every allocation used by cross-view pointer deduplication alive
-        // until all comparisons finish. These temporary owners leave with the
-        // census, including every budget/refusal return.
-        let mut held_leases = Vec::new();
         for registered in &state.views {
             if !census.row() {
                 return;
@@ -147,10 +144,11 @@ impl ArtifactInventory {
             };
             census.live_views += 1;
             snapshots.insert(Arc::as_ptr(&registered.selection) as usize);
-            census.unique_snapshots = snapshots.len();
-            census.logical_scope_references += registered.selection.scopes.len();
-            census.logical_root_references += registered.selection.roots.len();
-            census.logical_custody_references += registered.selection.custody_roots.len();
+            census.unique_registered_snapshots = snapshots.len();
+            census.logical_registered_scope_references += registered.selection.scopes.len();
+            census.logical_registered_root_references += registered.selection.roots.len();
+            census.logical_registered_custody_references +=
+                registered.selection.custody_roots.len();
             if let Some(nodes) = reads.selected_nodes.get() {
                 census.initialized_selected_nodes += 1;
                 census.logical_selected_nodes += nodes.len();
@@ -172,52 +170,6 @@ impl ArtifactInventory {
             if let Some(materializations) = reads.inherited_materializations.get() {
                 census.initialized_inherited_materializations += 1;
                 census.logical_inherited_materializations += materializations.len();
-            }
-            let Some(lease) = registered.lease.upgrade() else {
-                continue;
-            };
-            held_leases.push(lease);
-            let lease = held_leases.last().expect("observed live lease");
-            census.live_leases += 1;
-            leases.insert(Arc::as_ptr(&lease) as usize);
-            census.unique_leases = leases.len();
-            census.logical_payload_handles += lease.payloads.len();
-            for entry in lease.payloads.values() {
-                if !census.row() {
-                    return;
-                }
-                payloads.insert(Arc::as_ptr(entry) as usize);
-                census.unique_payload_entries = payloads.len();
-            }
-            census.logical_materialization_sources += lease.materialization_sources.len() + 1;
-            for source in lease
-                .materialization_sources
-                .values()
-                .chain(std::iter::once(&lease.materialization))
-            {
-                if !census.row() {
-                    return;
-                }
-                if caches.insert(source.id()) {
-                    census.unique_materialization_caches = caches.len();
-                    match source.cache.try_lock() {
-                        Ok(cache) => census.materialization_cache_entries += cache.len(),
-                        Err(std::sync::TryLockError::WouldBlock) => {
-                            census.materialization_caches_busy += 1
-                        }
-                        Err(std::sync::TryLockError::Poisoned(_)) => {
-                            census.materialization_caches_poisoned += 1
-                        }
-                    }
-                }
-                census.logical_fixed_materializations += source.fixed.len();
-                for materialization in &source.fixed {
-                    if !census.row() {
-                        return;
-                    }
-                    fixed.insert(Arc::as_ptr(materialization) as usize);
-                    census.unique_fixed_materializations = fixed.len();
-                }
             }
         }
         let mut encoded = BTreeSet::new();
