@@ -2148,13 +2148,8 @@ validatePlannedConstructorEvidence :: ModuleEvidencePlan -> TypePolicy.TypeGraph
 validatePlannedConstructorEvidence plan graph =
   forM_ (IntMap.keys (TypePolicy.tgNodes graph)) $ \index -> do
     recipe <- lift (lookupEvidenceRecipe plan index)
-    forM_ (recipeConstructors recipe) $ \checked -> do
-      attempted <- tryRepresentation (lift checked >>= internCheckedConstructor)
-      case attempted of
-        Right _ -> pure ()
-        Left (InvalidPreparedLayout _) -> pure ()
-        Left (InvalidPreparedRepresentation _) -> pure ()
-        Left failure -> lift (Left failure)
+    validateConstructorActions
+      [lift checked >>= internCheckedConstructor | checked <- recipeConstructors recipe]
 
 instantiateEvidenceNode :: ModuleEvidencePlan -> Int -> TypeNodeF DataCon GHC.TyCon GHC.PrimRep
   -> P TypeNode
@@ -2502,9 +2497,10 @@ lowerSelectedTypeGraphWithPlan plan base original = do
         Nothing -> traverse (\(role, target) -> (,) <$> lowerEvidenceRole role <*> rebase target) outgoing'
         Just owner -> do
           recipe <- lift (lookupEvidenceRecipe owner index)
+          let keepConstructors = any (isConstructorEdge . fst) outgoing'
           traverse (\(_, target, role) -> (,) <$> lift role <*> rebase target)
             [edge | edge@(role, _, _) <- recipeEdges recipe
-              , not (isConstructorEdge role) || any (isConstructorEdge . fst) outgoing']
+              , not (isConstructorEdge role) || keepConstructors]
       pure (typeNodeIndex source, converted)) (IntMap.toAscList (TypePolicy.tgEdges selected))
   pure (TypeGraph (IntMap.fromAscList nodes) (IntMap.fromAscList edges), rebase)
  where
@@ -3712,10 +3708,13 @@ constructorDeclaration con = do
   isUnboxed _ = True
 
 validateConstructorEvidence :: [DataCon] -> P ()
-validateConstructorEvidence = mapM_ validateOne
+validateConstructorEvidence = validateConstructorActions . map internConstructor
+
+validateConstructorActions :: [P ConstructorId] -> P ()
+validateConstructorActions = mapM_ validateOne
  where
-  validateOne constructor = do
-    attempted <- tryRepresentation (internConstructor constructor)
+  validateOne action = do
+    attempted <- tryRepresentation action
     case attempted of
       Right _ -> pure ()
       Left (InvalidPreparedLayout _) -> pure ()
