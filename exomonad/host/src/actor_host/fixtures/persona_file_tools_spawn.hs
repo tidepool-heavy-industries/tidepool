@@ -1,7 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
 import qualified Data.Text as Text
-import Data.List (nub)
 import Tidepool.Actors.Exomonad
 import Tidepool.Agent.Contract
 import Tidepool.Inspection (display)
