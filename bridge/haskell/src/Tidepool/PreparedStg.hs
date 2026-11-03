@@ -21,7 +21,7 @@ module Tidepool.PreparedStg
   , PreparedBodyReuse(..), newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup
   , newPreparedBodyPreparer, newPreparedBodyTaskPreparer, PreparedBodyTask, runPreparedBodyTask
   , PreparedComponents, PreparedComponentTask, newPreparedComponentUnitsPreparer, newPreparedComponentUnitsPreparerWithPackages
-  , PackagePreparationContext, PackagePreparationFailure(..), newPackagePreparationContext, packagePreparationEnvironment
+  , PackagePreparationContext, PackagePreparationFailure(..), newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext
   , runPreparedComponentTask, PreparedUnitKey, PreparedUnitTask
   , runPreparedUnitTaskWithTiming
   , preparedUnitTaskKey, preparedComponentTaskKnown, preparedComponentTaskPending
@@ -411,6 +411,9 @@ newPackagePreparationContext environment = do
 packagePreparationEnvironment :: PackagePreparationContext -> HscEnv
 packagePreparationEnvironment (PackagePreparationContext _ environment) = environment
 
+samePackagePreparationContext :: PackagePreparationContext -> PackagePreparationContext -> Bool
+samePackagePreparationContext (PackagePreparationContext first _) (PackagePreparationContext second _) = first == second
+
 data CompletedFatComponent = CompletedFatComponent (Maybe Unique) PreparedModule
 
 completedFatComponentBody :: CompletedFatComponent -> PreparedModule
@@ -424,9 +427,9 @@ data PreparedBodyCache = PreparedBodyCache
 
 -- Immutable owner slices cannot retain mutable nested component caches.
 data PreparedBodySnapshot = PreparedBodySnapshot
-  (Map Module (Map PreparedBodyKey [PreparedModule]))
-  (Map Module (Map OriginalVersion [PreparedOriginalAlternative]))
-  (Map Module (Shared.CompletedLoads (FatOriginalVersion, Unique, FatPreparationUnit) CompletedFatComponent))
+  !(Map Module (Map PreparedBodyKey [PreparedModule]))
+  !(Map Module (Map OriginalVersion [PreparedOriginalAlternative]))
+  !(Map Module (Shared.CompletedLoads (FatOriginalVersion, Unique, FatPreparationUnit) CompletedFatComponent))
 
 freezePreparedBodyCache :: PreparedBodyCache -> IO PreparedBodySnapshot
 freezePreparedBodyCache cache = PreparedBodySnapshot

@@ -49,12 +49,15 @@ module Tidepool.GhcPipeline
   , materializeWorldSources, worldMaterializationCharge, retainWorldMaterialization, releaseWorldMaterialization
   , worldMaterializationOwners, emitWorldAcquisitionRejection
   , CompletedCompilerResult, completedCompilerResult, completedCompilerRecovery, completedCompilerGuard
+  , PendingRecoveryPublication, ClaimedRecoveryPublication, completedCompilerPublication
+  , claimRecoveryTerminal
+  , claimRecoveryPublication, publishRecoveryPublication, publishCompilerOnlyRecovery
   , completedCompilerWorldCompletion, completedCompilerWorldStage, CompiledWorldStage, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, compiledWorldStageCompletion, WorldCompilerCompletion, worldCompilerCompletionInputs, worldCompilerCompletionDependencies, worldCompilerCompletionPlannedDeclaration, requireWorldProductPredecessor, requireWorldProductInputs
   , WorldCellInputs, worldCellDependencyBasis, worldCellRetainedGenerations, worldCellCompilerInputReferences, worldCellSourceSnapshot, worldCellSourceImportRoles, worldCellExactImports, worldCellSourceSelection, worldCellSourceRootAliases, worldCellTypeInterfaces, worldCellSelectedInterfaces
   , WorldCellInputReference, encodeWorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences
   , PendingWorldDependencies
   , CompilerScopeRunner, withResidentCompilerScopes
-  , CompilerRecoveryCaches(..)
+  , RecoveryWorkspace(..)
   , withScopedExactInterfaceTransaction
   , withExactInterfaceTransaction
   ) where
@@ -216,7 +219,7 @@ import Control.Applicative ((<|>))
 import Control.DeepSeq (force)
 import Control.Concurrent (myThreadId)
 import Control.Exception
-  ( Exception, SomeException, SomeAsyncException, fromException, finally, onException, bracket, mask, try, catch, throw, throwIO, IOException, evaluate )
+  ( Exception, SomeException, SomeAsyncException, fromException, finally, onException, bracket, mask, mask_, try, catch, throw, throwIO, IOException, evaluate )
 import Data.Maybe (fromMaybe, isJust, isNothing, catMaybes, mapMaybe)
 import Data.Bits ((.|.))
 import Data.List (find, isInfixOf, isPrefixOf, nub, nubBy, sort, sortOn, intercalate, foldl')
@@ -303,14 +306,18 @@ import Tidepool.Timing
   , readMemoTraceEnabled, MemoSelectionState(..), MemoSelectionTrace(..), MemoExecutableTrace(..)
   , emitMemoCycleGraph, emitMemoMissTrace )
 import Tidepool.PreparedJson (JsonSourceOrigins)
-import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
+import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext,
+  PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
   , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, selectPreparedBodyCaches, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
 import Tidepool.FatIface
-  ( FatIfaceCache, newFatIfaceCache, mergeFatIfaceCaches, selectFatIfaceCaches, evictFatIfaceMatching
+  ( FatIfaceSnapshot, freezeFatIfaceCache, thawFatIfaceCache, selectFatIfaceSnapshot, restrictFatIfaceSnapshot
+  , OwnerInterfaceSnapshot, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot
+  , FatIfaceCache, newFatIfaceCache, mergeFatIfaceCaches, selectFatIfaceCaches, evictFatIfaceMatching
   , OwnerInterfaceCache, newOwnerInterfaceCache, mergeOwnerInterfaceCaches, selectOwnerInterfaceCaches, evictOwnerInterfaceMatching)
 import Tidepool.PreparedBuiltins (nullaryWorkerConstructor)
 import Tidepool.ExecutionProjection
-  ( OriginalProjectionCache, newOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches, inheritOriginalProjectionOwner, evictOriginalProjectionMatching
+  ( OriginalProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
+  , OriginalProjectionCache, newOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches, inheritOriginalProjectionOwner, evictOriginalProjectionMatching
   , preparedRootIdentity )
 import Tidepool.CompilerExecution
   ( CompilerExecutionGrant, serialCompilerExecutionGrant, compilerModuleJobs
@@ -445,7 +452,7 @@ type PreparedModuleCompletion = HscEnv -> Map.Map ModuleName ModIface -> Module
 -- owner is distinct from a missing original; exact external executable groups
 -- are already supplied. Siblings retain the full finalized typed Id census.
 data PreparedModuleCompletionInputs = PreparedModuleCompletionInputs
-  { completionRecovery :: Maybe CompilerRecoveryCaches
+  { completionRecovery :: Maybe RecoveryWorkspace
   , completionSourceOwners :: Set.Set Module
   , completionSiblings :: Map.Map String Id
   , completionNativeInputBasis :: StageNativeInputBasis
@@ -548,7 +555,7 @@ pprCompletedModuleInterface prepared name = forM (Map.lookup name (pprFinalizedM
 
 preparedJsonSourceOrigins :: PreparedPipelineResult -> Maybe JsonSourceOrigins
 preparedJsonSourceOrigins prepared = case ownedPprDependencies prepared of
-  WorldScoped _ _ _ (Just (WorldPrivateCompletion _ _ _ _ origins)) _ -> origins
+  WorldScoped _ _ _ (Just (WorldPrivateCompletion _ _ _ _ origins _)) _ -> origins
   _ -> Nothing
 
 pprCanonicalOriginalInputs :: PreparedPipelineResult -> Maybe CanonicalOriginalInputs
@@ -630,7 +637,7 @@ worldSourceOriginalPackages (WorldSourceOriginal _ proof) = localFinalizedPackag
 acquireWorldSourceOriginal :: PreparedPipelineResult -> Module -> LocalFinalizedAdmission
   -> IO (Maybe WorldSourceOriginal)
 acquireWorldSourceOriginal prepared owner proof = case ownedPprDependencies prepared of
-  WorldScoped _ _ domain (Just (WorldPrivateCompletion _ (WorldCompletedDependencies policy versions _) _ _ _)) _ -> do
+  WorldScoped _ _ domain (Just (WorldPrivateCompletion _ (WorldCompletedDependencies policy versions _) _ _ _ _)) _ -> do
     let WorldDependencyPolicy _ _ _ selectedDomain = policy
         (artifact,_,_) = localFinalizedInterface proof
         environment = prHscEnv (pprPipelineResult prepared)
@@ -2138,7 +2145,7 @@ exactReuseAdmission scope session
     requested = maybe [] (map renderSessionModule . ssValIfaces) session
     admitted = Set.fromList (map exactModule (scopeValueInterfaces scope))
 
-data CompilerRecoveryCaches = CompilerRecoveryCaches
+data RecoveryWorkspace = RecoveryWorkspace
   { compilerPackagePreparation :: PackagePreparationContext
   , compilerFatIface :: FatIfaceCache
   , compilerOwnerIface :: OwnerInterfaceCache
@@ -2146,11 +2153,83 @@ data CompilerRecoveryCaches = CompilerRecoveryCaches
   , compilerOriginalProjections :: OriginalProjectionCache
   }
 
-freshCompilerRecoveryCaches :: PackagePreparationContext -> IO CompilerRecoveryCaches
-freshCompilerRecoveryCaches packages = CompilerRecoveryCaches packages
+freshRecoveryWorkspace :: PackagePreparationContext -> IO RecoveryWorkspace
+freshRecoveryWorkspace packages = RecoveryWorkspace packages
   <$> newFatIfaceCache <*> newOwnerInterfaceCache <*> newPreparedBodyCache <*> newOriginalProjectionCache
 
-evictCompilerRecovery :: CompilerRecoveryCaches -> (Module -> Bool) -> IO ()
+-- Persistent owners contain immutable completed facts, not mutable loader maps.
+data RecoverySnapshot = RecoverySnapshot
+  !FatIfaceSnapshot !OwnerInterfaceSnapshot !PreparedBodySnapshot !OriginalProjectionSnapshot
+
+data HomeRecoverySlice = HomeRecoverySlice !Module !PackagePreparationContext !RecoverySnapshot
+
+data PackageRecoveryCheckpoint = PackageRecoveryCheckpoint !PackagePreparationContext !RecoverySnapshot
+
+data PackageRecoveryOwner = PackageRecoveryOwner !PackagePreparationContext !(IORef PackageRecoveryCheckpoint)
+
+newPackageRecoveryOwner :: PackagePreparationContext -> IO PackageRecoveryOwner
+newPackageRecoveryOwner packages = do
+  empty <- freshRecoveryWorkspace packages >>= freezePackageRecovery
+  PackageRecoveryOwner packages <$> newIORef empty
+
+readPackageRecovery :: PackageRecoveryOwner -> IO PackageRecoveryCheckpoint
+readPackageRecovery (PackageRecoveryOwner _ checkpoint) = readIORef checkpoint
+
+freezeRecoverySnapshot :: RecoveryWorkspace -> IO RecoverySnapshot
+freezeRecoverySnapshot workspace = RecoverySnapshot
+  <$> freezeFatIfaceCache (compilerFatIface workspace)
+  <*> freezeOwnerInterfaceCache (compilerOwnerIface workspace)
+  <*> freezePreparedBodyCache (compilerPreparedBodies workspace)
+  <*> freezeOriginalProjectionCache (compilerOriginalProjections workspace)
+
+thawRecoverySnapshot :: PackagePreparationContext -> RecoverySnapshot -> IO RecoveryWorkspace
+thawRecoverySnapshot packages (RecoverySnapshot fat owners bodies projections) = RecoveryWorkspace packages
+  <$> thawFatIfaceCache fat <*> thawOwnerInterfaceCache owners
+  <*> thawPreparedBodyCache bodies <*> thawOriginalProjectionCache projections
+
+selectHomeRecoverySlice :: PackagePreparationContext -> RecoverySnapshot -> Module -> HomeRecoverySlice
+selectHomeRecoverySlice packages (RecoverySnapshot fat owners bodies projections) owner =
+  let selected = Set.singleton owner
+  in HomeRecoverySlice owner packages (RecoverySnapshot
+      (restrictFatIfaceSnapshot selected fat) (restrictOwnerInterfaceSnapshot selected owners)
+      (restrictPreparedBodySnapshot selected bodies) (restrictOriginalProjectionSnapshot selected projections))
+
+freezePackageRecovery :: RecoveryWorkspace -> IO PackageRecoveryCheckpoint
+freezePackageRecovery workspace = do
+  RecoverySnapshot fat owners bodies projections <- freezeRecoverySnapshot workspace
+  let packages = compilerPackagePreparation workspace
+      environment = packagePreparationEnvironment packages
+      keep owner = not (isHomeUnit (hsc_home_unit environment) (moduleUnit owner))
+      packageOwners = selectOwnerInterfaceSnapshot keep owners
+  pure (PackageRecoveryCheckpoint packages (RecoverySnapshot
+    (selectFatIfaceSnapshot keep fat) packageOwners
+    (packagePreparedBodySnapshot packages packageOwners bodies)
+    (restrictOriginalProjectionSnapshot Set.empty projections)))
+
+preparePackageRecoveryPublication :: PackageRecoveryOwner -> RecoveryWorkspace -> IO (IO ())
+preparePackageRecoveryPublication owner@(PackageRecoveryOwner packages destination) workspace = do
+  unless (samePackagePreparationContext packages (compilerPackagePreparation workspace)) (throwIO WorldCellCorrupt)
+  PackageRecoveryCheckpoint previousBasis previous <- readPackageRecovery owner
+  unless (samePackagePreparationContext packages previousBasis) (throwIO WorldCellCorrupt)
+  retained <- thawRecoverySnapshot packages previous
+  let sources = [retained,workspace]
+  merged <- RecoveryWorkspace packages
+    <$> mergeFatIfaceCaches [(compilerFatIface cache,const True) | cache <- sources]
+    <*> mergeOwnerInterfaceCaches [(compilerOwnerIface cache,const True) | cache <- sources]
+    <*> mergePreparedBodyCaches [(compilerPreparedBodies cache,const True) | cache <- sources]
+    <*> newOriginalProjectionCache
+  checkpoint <- freezePackageRecovery merged
+  pure (writeIORef destination checkpoint)
+
+refreshModuleRecovery :: PackagePreparationContext -> RecoverySnapshot -> CompletedModuleVersion -> CompletedModuleVersion
+refreshModuleRecovery packages snapshot node = node
+  {completedModuleRecovery=selectHomeRecoverySlice packages snapshot (payloadOwner (gmePayload (completedModuleEntry node)))}
+
+refreshOriginalRecovery :: PackagePreparationContext -> RecoverySnapshot -> CompletedOriginalVersion -> CompletedOriginalVersion
+refreshOriginalRecovery packages snapshot node = node
+  {completedOriginalRecovery=selectHomeRecoverySlice packages snapshot (mi_module (hm_iface (completedOriginalHome node)))}
+
+evictCompilerRecovery :: RecoveryWorkspace -> (Module -> Bool) -> IO ()
 evictCompilerRecovery caches stale = do
   evictFatIfaceMatching (compilerFatIface caches) stale
   evictOwnerInterfaceMatching (compilerOwnerIface caches) stale
@@ -2179,7 +2258,7 @@ data CompilerUniverse = CompilerUniverse
   { universeBoot :: CompilerBootContext
   , universeSourceVersions :: Map.Map Module (Map.Map MemoSelectionKey (Map.Map MemoValidity CompletedModuleVersion))
   , universeOriginalVersions :: Map.Map (Module, HomeDependencyDigest, Maybe String) CompletedOriginalVersion
-  , universeRecovery :: RecoveryContext
+  , universeRecovery :: PackageRecoveryOwner
   , universeInterpreter :: IORef CompilerInterpreterState
   , universeOriginalInputs :: ExactInputOwner
   , universePackageAssociation :: Maybe ServicePackageAssociation
@@ -2222,7 +2301,7 @@ type WorldModuleVersions = Map.Map Module (Map.Map MemoSelectionKey (Map.Map Mem
 -- Public-module metadata never issues this policy or completed dependency rows.
 data WorldDependencyPolicy = WorldDependencyPolicy BS.ByteString BS.ByteString BS.ByteString BS.ByteString
   deriving (Eq)
-newtype WorldCanonicalRecovery = WorldCanonicalRecovery (Map.Map OriginalVersion RecoveryContext)
+newtype WorldCanonicalRecovery = WorldCanonicalRecovery (Map.Map OriginalVersion HomeRecoverySlice)
 
 emptyWorldCanonicalRecovery :: WorldCanonicalRecovery
 emptyWorldCanonicalRecovery = WorldCanonicalRecovery Map.empty
@@ -2237,18 +2316,18 @@ data WorldDependencyAdditions = WorldDependencyAdditions !WorldModuleVersions !W
 
 data WorldDependencyAttempt = WorldDependencyAttempt
   String IssuedWorldRealization WorldDependencyPolicy (Map.Map FilePath WorldHomeSource)
-  WorldModuleVersions !WorldCanonicalRecovery ModIfaceCache (IORef GutsMemo) (IORef CompilerRecoveryCaches)
-  (IORef CompilerInterpreterState)
+  WorldModuleVersions !WorldCanonicalRecovery ModIfaceCache (IORef GutsMemo) (IORef RecoveryWorkspace)
+  (IORef CompilerInterpreterState) !PackageRecoveryOwner !PackageRecoveryCheckpoint
 
 -- No held world, mutable attempt, source tree or backing lease escapes in this
 -- pending result. The scope resolves the actual held owner again at commit.
 data PendingWorldDependencies = PendingWorldDependencies CompilerExecutor String IssuedWorldRealization WorldDependencyPolicy
-  !WorldCanonicalRecovery !CompilerRecoveryCaches (IORef (Maybe WorldDependencyAdditions))
+  !WorldCanonicalRecovery !RecoveryWorkspace !PackageRecoveryOwner (IORef (Maybe WorldDependencyAdditions))
 
 -- Immutable private versions remain paired with the actual pending completion
 -- that issued them. Borrowing is not publication or a second attempt owner.
 data WorldPrivateCompletion = WorldPrivateCompletion !PendingWorldDependencies !WorldCompletedDependencies
-  !FinalizedSourceDependencies !(Map.Map Name FinalizedSourceDependencies) !(Maybe JsonSourceOrigins)
+  !FinalizedSourceDependencies !(Map.Map Name FinalizedSourceDependencies) !(Maybe JsonSourceOrigins) !PackageRecoveryCheckpoint
 
 emptyWorldPreparedModules :: WorldPreparedModules
 emptyWorldPreparedModules = WorldPreparedModules emptyHomePackageTable Map.empty Nothing Nothing
@@ -2280,36 +2359,39 @@ beginHeldWorldDependencyAttempt timing universe
       | otherwise -> throwIO WorldCellCorrupt
   (versions,canonicalRecovery) <- case private of
     Nothing -> pure committed
-    Just (WorldPrivateCompletion _ (WorldCompletedDependencies issued selected recovery) _ _ _)
+    Just (WorldPrivateCompletion _ (WorldCompletedDependencies issued selected recovery) _ _ _ _)
       | issued == policy -> pure (mergeWorldModuleVersions selected (fst committed),
           mergeWorldCanonicalRecovery recovery (snd committed))
       | otherwise -> throwIO WorldCellCorrupt
   cache <- newIfaceCache
   memo <- newIORef Map.empty
-  recovery <- selectCompilerRecoveryCaches timing (universeBootEnvironment universe) (universeRecovery universe) []
+  checkpoint <- case private of
+    Nothing -> readPackageRecovery (universeRecovery universe)
+    Just (WorldPrivateCompletion _ _ _ _ _ retainedPackages) -> pure retainedPackages
+  recovery <- selectCompilerRecoveryFromCheckpoint timing checkpoint []
   recoveryRef <- newIORef recovery
-  pure (WorldDependencyAttempt (worldInputsIdentity facts) reference policy paths versions canonicalRecovery cache memo recoveryRef (universeInterpreter universe))
+  pure (WorldDependencyAttempt (worldInputsIdentity facts) reference policy paths versions canonicalRecovery cache memo recoveryRef (universeInterpreter universe) (universeRecovery universe) checkpoint)
 
 worldDependencyCycle :: Bool -> WorldDependencyAttempt -> CompilerUniverse -> IORef InterpreterAttemptState -> CycleState
-worldDependencyCycle timing (WorldDependencyAttempt _ _ _ _ versions canonicalRecovery cache memo recoveryRef _) universe attempt =
+worldDependencyCycle timing (WorldDependencyAttempt _ _ _ _ versions canonicalRecovery cache memo recoveryRef _ _ checkpoint) universe attempt =
   TransactionCycle cache memo Nothing versions canonicalRecovery activate
     (universeInterpreter universe) (universePackageFinder universe) attempt
   where
     activate selected = do
-      recovery <- selectCompilerRecoveryCaches timing (universeBootEnvironment universe) (universeRecovery universe)
+      recovery <- selectCompilerRecoveryFromCheckpoint timing checkpoint
         [(owner,completedModuleRecovery node) | (owner,node) <- Map.toList selected]
       writeIORef recoveryRef recovery
       pure recovery
 
-worldDependencyRecovery :: WorldDependencyAttempt -> IO CompilerRecoveryCaches
-worldDependencyRecovery (WorldDependencyAttempt _ _ _ _ _ _ _ _ recoveryRef _) = readIORef recoveryRef
+worldDependencyRecovery :: WorldDependencyAttempt -> IO RecoveryWorkspace
+worldDependencyRecovery (WorldDependencyAttempt _ _ _ _ _ _ _ _ recoveryRef _ _ _) = readIORef recoveryRef
 
 stageHeldWorldDependencies :: CompilerExecutor -> WorldDependencyAttempt -> PipelineVariant -> HscEnv -> FilePath -> IO PendingWorldDependencies
 stageHeldWorldDependencies executor
-    (WorldDependencyAttempt identity reference policy paths previous canonicalRecovery _ memo recoveryRef interpreter) variant final path = do
+    (WorldDependencyAttempt identity reference policy paths previous canonicalRecovery _ memo recoveryRef interpreter packageOwner _) variant final path = do
   target <- targetModuleFor (hsc_mod_graph final) path
   recovery <- readIORef recoveryRef
-  recoveryIdentity <- RequestUnique.newUnique
+  recoverySnapshot <- freezeRecoverySnapshot recovery
   snapshot <- readIORef memo
   epoch <- compilerInterpreterEpoch <$> readIORef interpreter
   let sourceOwners = Map.fromList
@@ -2322,7 +2404,6 @@ stageHeldWorldDependencies executor
         , Just source <- [Map.lookup physical paths]]
       eligible = Map.filter ((`Map.member` sourceOwners) . payloadOwner . gmePayload)
         (admittedSourceMemoSnapshot variant final snapshot)
-      context = RecoveryContext recoveryIdentity recovery
       -- The normal cycle already validated each selected source version before
       -- entering the working memo. Only captured source owners can be added;
       -- private value aliases and earlier checking targets have no such row.
@@ -2340,12 +2421,12 @@ stageHeldWorldDependencies executor
     let owner = payloadOwner (gmePayload entry)
         validity = gmeValidity entry
         products = maybe [] pure (payloadProduct (gmePayload entry))
-    node <- issueCompletedModuleVersion (hsc_HPT final) entry context epoch products
+    node <- issueCompletedModuleVersion (hsc_HPT final) entry (compilerPackagePreparation recovery) recoverySnapshot epoch products
     pure (owner,Map.singleton (memoSelectionKey validity) (Map.singleton validity node)))
   evictCompilerRecovery recovery (== target)
   _ <- evaluate (Map.size additions)
   pending <- newIORef (Just (WorldDependencyAdditions additions emptyWorldCanonicalRecovery))
-  pure (PendingWorldDependencies executor identity reference policy canonicalRecovery recovery pending)
+  pure (PendingWorldDependencies executor identity reference policy canonicalRecovery recovery packageOwner pending)
 
 -- Borrowing a successful private stage does not consume its eventual
 -- publication. The admission owner already binds this continuation to one
@@ -2354,45 +2435,50 @@ borrowHeldWorldDependencies :: CompilerExecutor -> WorldInputFacts -> String
   -> Maybe WorldPrivateCompletion -> PendingWorldDependencies -> FinalizedSourceDependencies
   -> Map.Map Name FinalizedSourceDependencies -> Maybe JsonSourceOrigins -> IO WorldPrivateCompletion
 borrowHeldWorldDependencies executor facts reference previous
-    completion@(PendingWorldDependencies issued identity realization policy _ _ pending) sources outputs jsonOrigins = do
+    completion@(PendingWorldDependencies issued identity realization policy _ recoveryWorkspace _ pending) sources outputs jsonOrigins = do
   unless (sameCompilerExecutor executor issued && identity == worldInputsIdentity facts
       && worldRealizationText realization == reference) (throwIO WorldCellCorrupt)
   requireCompilerExecutorOpen executor
   WorldDependencyAdditions additions recovery <- readIORef pending >>= maybe (throwIO CheckedPurposeMismatch) pure
   (retained,oldRecovery) <- case previous of
     Nothing -> pure (Map.empty,emptyWorldCanonicalRecovery)
-    Just (WorldPrivateCompletion _ (WorldCompletedDependencies old selected known) _ _ _)
+    Just (WorldPrivateCompletion _ (WorldCompletedDependencies old selected known) _ _ _ _)
       | old == policy -> pure (selected,known)
       | otherwise -> throwIO WorldCellCorrupt
-  let priorOutputs = case previous of
+  snapshot <- freezeRecoverySnapshot recoveryWorkspace
+  packageCheckpoint <- freezePackageRecovery recoveryWorkspace
+  let refreshed = Map.map (Map.map (Map.map (refreshModuleRecovery (compilerPackagePreparation recoveryWorkspace) snapshot))) additions
+      priorOutputs = case previous of
         Nothing -> Map.empty
-        Just (WorldPrivateCompletion _ _ _ known _) -> known
+        Just (WorldPrivateCompletion _ _ _ known _ _) -> known
   pure (WorldPrivateCompletion completion (WorldCompletedDependencies policy
-    (mergeWorldModuleVersions additions retained) (mergeWorldCanonicalRecovery recovery oldRecovery))
+    (mergeWorldModuleVersions refreshed retained) (mergeWorldCanonicalRecovery recovery oldRecovery))
     sources (Map.union outputs priorOutputs) (case jsonOrigins of
       Just origins -> Just origins
       Nothing -> case previous of
-        Just (WorldPrivateCompletion _ _ _ _ origins) -> origins
-        Nothing -> Nothing))
+        Just (WorldPrivateCompletion _ _ _ _ origins _) -> origins
+        Nothing -> Nothing) packageCheckpoint)
 
 -- Only actual demanded canonical versions retain body acceleration. The
--- pending owner is still private; END commits these additions with source rows.
+-- pending owner is still private; successful output publication commits it.
 sealWorldCanonicalRecovery :: PendingWorldDependencies -> [OriginalVersion] -> IO ()
-sealWorldCanonicalRecovery (PendingWorldDependencies _ _ _ _ _ recovery pending) versions = do
+sealWorldCanonicalRecovery (PendingWorldDependencies _ _ _ _ _ recovery _ pending) versions = do
   selected <- filterM (preparedBodyHasOriginalVersion (compilerPreparedBodies recovery)) versions
   timing <- readTimingEnabled
   emitCount timing "world.cell.canonical_recovery_roots" (fromIntegral (length selected))
-  identity <- RequestUnique.newUnique
-  let additions = WorldCanonicalRecovery (Map.fromList [(version,RecoveryContext identity recovery) | version <- selected])
+  snapshot <- freezeRecoverySnapshot recovery
+  let additions = WorldCanonicalRecovery (Map.fromList
+        [(version,selectHomeRecoverySlice (compilerPackagePreparation recovery) snapshot (originalVersionOwner version)) | version <- selected])
   actual <- readIORef pending >>= maybe (throwIO CheckedPurposeMismatch) pure
   let WorldDependencyAdditions sources known = actual
   writeIORef pending (Just (WorldDependencyAdditions sources (mergeWorldCanonicalRecovery additions known)))
 
-inheritWorldCanonicalRecovery :: WorldCanonicalRecovery -> CompilerRecoveryCaches -> OriginalVersion -> IO ()
+inheritWorldCanonicalRecovery :: WorldCanonicalRecovery -> RecoveryWorkspace -> OriginalVersion -> IO ()
 inheritWorldCanonicalRecovery (WorldCanonicalRecovery roots) current version =
   forM_ (Map.lookup version roots) $ \source -> do
-    let inherited = recoveryContextCaches source
-        owner = originalVersionOwner version
+    let HomeRecoverySlice owner packages snapshot = source
+    unless (owner == originalVersionOwner version && samePackagePreparationContext packages (compilerPackagePreparation current)) (throwIO WorldCellCorrupt)
+    inherited <- thawRecoverySnapshot packages snapshot
     inheritPreparedBodyOwner (compilerPreparedBodies current) (compilerPreparedBodies inherited) owner
     added <- inheritOriginalProjectionOwner
       (compilerOriginalProjections current) (compilerOriginalProjections inherited) owner
@@ -2404,8 +2490,8 @@ mergeWorldModuleVersions :: WorldModuleVersions -> WorldModuleVersions -> WorldM
 mergeWorldModuleVersions = Map.unionWith (Map.unionWith (Map.unionWith preferModuleVersion))
 
 commitHeldWorldDependencies :: PendingWorldDependencies -> HeldCompilerWorld -> IO ()
-commitHeldWorldDependencies (PendingWorldDependencies _ identity reference policy _ _ pending)
-    (HeldCompilerWorld facts issued _ preparedRef) = do
+commitHeldWorldDependencies (PendingWorldDependencies _ identity reference policy _ workspace packageOwner pending)
+    (HeldCompilerWorld facts issued _ preparedRef) = mask_ $ do
   unless (identity == worldInputsIdentity facts && reference == issued) (throwIO WorldCellCorrupt)
   WorldPreparedModules table receipts previous demandScope <- readIORef preparedRef
   (versions,oldRecovery) <- case previous of
@@ -2413,14 +2499,18 @@ commitHeldWorldDependencies (PendingWorldDependencies _ identity reference polic
     Just (WorldCompletedDependencies selected retained recovery)
       | selected == policy -> pure (retained,recovery)
       | otherwise -> throwIO WorldCellCorrupt
+  snapshot <- freezeRecoverySnapshot workspace
+  publishPackages <- preparePackageRecoveryPublication packageOwner workspace
   -- Preflight has verified the exact scope, allowance, held owner and policy.
   -- Consume before changing retained state; an uncertain mutation cannot replay.
   WorldDependencyAdditions additions recovery <- atomicModifyIORef' pending (\value -> (Nothing,value))
     >>= maybe (throwIO CheckedPurposeMismatch) pure
-  let completed = WorldCompletedDependencies policy
-        (mergeWorldModuleVersions additions versions) (mergeWorldCanonicalRecovery recovery oldRecovery)
+  let refreshed = Map.map (Map.map (Map.map (refreshModuleRecovery (compilerPackagePreparation workspace) snapshot))) additions
+      completed = WorldCompletedDependencies policy
+        (mergeWorldModuleVersions refreshed versions) (mergeWorldCanonicalRecovery recovery oldRecovery)
   let WorldCompletedDependencies _ retained _ = completed
   _ <- evaluate (Map.size retained)
+  publishPackages
   writeIORef preparedRef (WorldPreparedModules table receipts (Just completed) demandScope)
 
 -- The same world owner accounts optional residency separately from all live
@@ -2828,7 +2918,7 @@ runWorldPublicModule producer universe baseEnv timing
             start <- monotonicTime
             resources <- beginResourceTiming timing
             let cycle = TransactionCycle cache memo Nothing Map.empty emptyWorldCanonicalRecovery
-                  (const (selectCompilerRecoveryCaches timing baseEnv (universeRecovery universe) []))
+                  (const (selectRecoveryWorkspace timing baseEnv (universeRecovery universe) []))
                   (universeInterpreter universe) (universePackageFinder universe) interpreterAttempt
             CheckedPublicModuleResult target compiled evidence _ <- runCompileCycle
               (WithCompilerExecution grant executor CheckedPublicModule) cycle (retainedContext Set.empty)
@@ -3447,8 +3537,8 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
               WorldObservationSource {} -> []
         , pvWorldOriginalBindings=Map.empty
         , pvWorldCompletedDependencies=case (privateDependencies,dependencies) of
-            (Just (WorldPrivateCompletion previous _ sources outputs jsonOrigins),WorldDependencyAttempt _ _ policy _ versions canonicalRecovery _ _ _ _) ->
-              Just (WorldPrivateCompletion previous (WorldCompletedDependencies policy versions canonicalRecovery) sources outputs jsonOrigins)
+            (Just (WorldPrivateCompletion previous _ sources outputs jsonOrigins packageCheckpoint),WorldDependencyAttempt _ _ policy _ versions canonicalRecovery _ _ _ _ _ _) ->
+              Just (WorldPrivateCompletion previous (WorldCompletedDependencies policy versions canonicalRecovery) sources outputs jsonOrigins packageCheckpoint)
             _ -> Nothing
         , pvDependencyBasis=dependencyBasis
         , pvWorldOperand=operand
@@ -4288,15 +4378,10 @@ data CompilerExecutableContext = CompilerExecutableContext
   , executableDependencies :: Set.Set Module
   }
 
-data RecoveryContext = RecoveryContext
-  { recoveryContextIdentity :: RequestUnique.Unique
-  , recoveryContextCaches :: CompilerRecoveryCaches
-  }
-
 data CompletedModuleVersion = CompletedModuleVersion
   { completedModuleEntry :: GutsMemoEntry
   , completedModuleHome :: !HomeModInfo
-  , completedModuleRecovery :: RecoveryContext
+  , completedModuleRecovery :: !HomeRecoverySlice
   , completedModuleEpoch :: Word64
   , completedModuleProducts :: [ModuleProduct]
   }
@@ -4318,11 +4403,11 @@ instance Exception CompletedModuleFailure
 -- The completion owner retains the exact installed HMI, including its lazy
 -- details knot and current executable capacity. A finalized interface is not
 -- a substitute for a missing or incompatible installed home.
-issueCompletedModuleVersion :: HomePackageTable -> GutsMemoEntry -> RecoveryContext
+issueCompletedModuleVersion :: HomePackageTable -> GutsMemoEntry -> PackagePreparationContext -> RecoverySnapshot
   -> Word64 -> [ModuleProduct] -> IO CompletedModuleVersion
-issueCompletedModuleVersion homes entry recovery epoch products = do
+issueCompletedModuleVersion homes entry packages snapshot epoch products = do
   home <- requireCompletedModuleHome homes entry
-  pure (CompletedModuleVersion entry home recovery epoch products)
+  pure (CompletedModuleVersion entry home (selectHomeRecoverySlice packages snapshot (payloadOwner (gmePayload entry))) epoch products)
 
 requireCompletedModuleHome :: HomePackageTable -> GutsMemoEntry -> IO HomeModInfo
 requireCompletedModuleHome homes entry = do
@@ -4339,7 +4424,7 @@ requireCompletedModuleHome homes entry = do
 
 data CompletedOriginalVersion = CompletedOriginalVersion
   { completedOriginalHome :: HomeModInfo
-  , completedOriginalRecovery :: RecoveryContext
+  , completedOriginalRecovery :: !HomeRecoverySlice
   , completedOriginalEpoch :: Word64
   }
 
@@ -4355,7 +4440,7 @@ data CycleState = TransactionCycle
   , cycleCandidates :: Maybe (Either String CapturedCandidateManifest)
   , cycleSourceVersions :: WorldModuleVersions
   , cycleCanonicalRecovery :: WorldCanonicalRecovery
-  , cycleActivateRecovery :: Map.Map Module CompletedModuleVersion -> IO CompilerRecoveryCaches
+  , cycleActivateRecovery :: Map.Map Module CompletedModuleVersion -> IO RecoveryWorkspace
   , cycleInterpreter :: IORef CompilerInterpreterState
   , cyclePackageFinder :: PackageFinderFacts
   , cycleInterpreterAttempt :: IORef InterpreterAttemptState
@@ -6789,7 +6874,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               else pure Nothing
             let previous = case pvWorldCompletedDependencies completedVariant of
                   Nothing -> Map.empty
-                  Just (WorldPrivateCompletion _ _ _ outputs _) -> outputs
+                  Just (WorldPrivateCompletion _ _ _ outputs _ _) -> outputs
                 inherited = concat
                   [finalizedSourceUses selected | identifier <- identifiers
                     , Just selected <- [Map.lookup (idName identifier) previous]]
@@ -8145,7 +8230,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     recovery <- liftIO (readIORef completionRecoveryRef)
                     acquiredCanonical <- liftIO (readIORef acquiredCanonicalOriginalsRef)
                     let jsonOrigins = case pvWorldCompletedDependencies completedVariant of
-                          Just (WorldPrivateCompletion _ _ _ _ origins) -> origins
+                          Just (WorldPrivateCompletion _ _ _ _ origins _) -> origins
                           Nothing -> Nothing
                         inputs = PreparedModuleCompletionInputs recovery sourceOwners siblings nativeInputs reuseContext selectedCanonicalInterfaces
                           acquiredCanonical jsonOrigins
@@ -9817,13 +9902,13 @@ requireWorldProductPredecessor prepared previous = requireWorldProductInputs pre
 requireWorldProductInputs :: PreparedPipelineResult -> Maybe WorldCompilerCompletion -> IO ()
 requireWorldProductInputs prepared previous = case (ownedPprDependencies prepared,previous) of
   (WorldScoped _ _ _ Nothing _,Nothing) -> pure ()
-  (WorldScoped _ _ _ (Just (WorldPrivateCompletion actual _ _ _ _)) _,Just (WorldCompilerCompletion _ expected _))
+  (WorldScoped _ _ _ (Just (WorldPrivateCompletion actual _ _ _ _ _)) _,Just (WorldCompilerCompletion _ expected _))
     | samePendingWorldDependencies actual expected -> pure ()
   _ -> throwIO WorldCellCorrupt
 
 samePendingWorldDependencies :: PendingWorldDependencies -> PendingWorldDependencies -> Bool
-samePendingWorldDependencies (PendingWorldDependencies executor world reference _ _ _ pending)
-    (PendingWorldDependencies issued selected realization _ _ _ expected) =
+samePendingWorldDependencies (PendingWorldDependencies executor world reference _ _ _ _ pending)
+    (PendingWorldDependencies issued selected realization _ _ _ _ expected) =
   sameCompilerExecutor executor issued && world == selected && reference == realization && pending == expected
 
 worldCompilerCompletionInputs :: WorldCompilerCompletion -> WorldCellInputs
@@ -9838,7 +9923,7 @@ worldCompilerCompletionPlannedDeclaration (WorldCompilerCompletion _ _ original)
 -- A live compiled stage retains its actual result only until the paired writer
 -- seals it. The completed predecessor below retains metadata, never this handle.
 data CompiledWorldStage = CompiledWorldStage PreparedPipelineResult WorldCompilerCompletion WorldInputFacts
-  !WorldNativeCoordinates CompilerRecoveryCaches (IO ())
+  !WorldNativeCoordinates RecoveryWorkspace (IO ())
   (FinalizedSourceDependencies -> Map.Map Name FinalizedSourceDependencies -> Maybe JsonSourceOrigins -> IO ())
 
 -- Identity facts describe the successfully compiled stage. They grant neither
@@ -9904,10 +9989,10 @@ withCompiledWorldStage :: CompiledWorldStage -> (PreparedPipelineResult -> World
 withCompiledWorldStage (CompiledWorldStage prepared completion _ _ _ guard _) use = guard >> use prepared completion
 
 withCompiledWorldStageRecovery :: CompiledWorldStage
-  -> (PreparedPipelineResult -> CompilerRecoveryCaches -> CompilerExecutor -> IO a) -> IO a
+  -> (PreparedPipelineResult -> RecoveryWorkspace -> CompilerExecutor -> IO a) -> IO a
 withCompiledWorldStageRecovery (CompiledWorldStage prepared completion _ _ recovery guard _) use = do
   guard
-  let PendingWorldDependencies executor _ _ _ _ _ _ = worldCompilerCompletionDependencies completion
+  let PendingWorldDependencies executor _ _ _ _ _ _ _ = worldCompilerCompletionDependencies completion
   use prepared recovery executor
 
 withCompiledWorldInputs :: CompiledWorldStage -> (WorldInputFacts -> IO a) -> IO a
@@ -9921,7 +10006,7 @@ withCompiledWorldNativeCoordinates (CompiledWorldStage _ _ _ (WorldNativeCoordin
 inheritCompiledWorldCanonicalRecovery :: CompiledWorldStage -> OriginalVersion -> IO ()
 inheritCompiledWorldCanonicalRecovery (CompiledWorldStage _ completion _ _ recovery guard _) version = do
   guard
-  let PendingWorldDependencies _ _ _ _ roots _ _ = worldCompilerCompletionDependencies completion
+  let PendingWorldDependencies _ _ _ _ roots _ _ _ = worldCompilerCompletionDependencies completion
   inheritWorldCanonicalRecovery roots recovery version
 
 requireSameCompiledWorldStage :: CompiledWorldStage -> CompiledWorldStage -> IO ()
@@ -9943,30 +10028,74 @@ finishCompiledWorldStage (CompiledWorldStage prepared completion _ _ recovery gu
   finish sources outputs jsonOrigins
   pure completion
 
+-- A compiler result carries a private publication capability. Materialized-output
+-- owners claim it before their terminal effects; only successful terminals publish.
+data RecoveryPublicationState = RecoveryPending | RecoveryClaimed | RecoveryFinalizing | RecoveryConsumed deriving Eq
+data PendingRecoveryPublication = PendingRecoveryPublication (IO ())
+  (IORef RecoveryPublicationState) (IO (IO ()))
+newtype ClaimedRecoveryPublication = ClaimedRecoveryPublication PendingRecoveryPublication
+newtype TerminalRecoveryPublication = TerminalRecoveryPublication PendingRecoveryPublication
+
+newPendingRecoveryPublication :: IO () -> IO (IO ()) -> IO PendingRecoveryPublication
+newPendingRecoveryPublication guard prepare = PendingRecoveryPublication guard
+  <$> newIORef RecoveryPending <*> pure prepare
+
+claimRecoveryPublication :: PendingRecoveryPublication -> IO ClaimedRecoveryPublication
+claimRecoveryPublication pending@(PendingRecoveryPublication guard state _) = mask $ \_ -> do
+  guard
+  previous <- atomicModifyIORef' state (\old ->
+    (if old == RecoveryPending then RecoveryClaimed else old,old))
+  unless (previous == RecoveryPending) (throwIO CheckedPurposeMismatch)
+  pure (ClaimedRecoveryPublication pending)
+
+claimRecoveryTerminal :: ClaimedRecoveryPublication -> IO TerminalRecoveryPublication
+claimRecoveryTerminal (ClaimedRecoveryPublication pending@(PendingRecoveryPublication guard state _)) = mask_ $ do
+  guard
+  previous <- atomicModifyIORef' state (\old ->
+    (if old == RecoveryClaimed then RecoveryFinalizing else old,old))
+  unless (previous == RecoveryClaimed) (throwIO CheckedPurposeMismatch)
+  pure (TerminalRecoveryPublication pending)
+
+publishRecoveryPublication :: TerminalRecoveryPublication -> IO ()
+publishRecoveryPublication (TerminalRecoveryPublication (PendingRecoveryPublication guard state prepare)) = mask $ \restore -> do
+  guard
+  previous <- atomicModifyIORef' state (\old -> (RecoveryConsumed,old))
+  unless (previous == RecoveryFinalizing) (throwIO CheckedPurposeMismatch)
+  commit <- restore prepare
+  commit
+
+completedCompilerPublication :: CompletedCompilerResult result -> Maybe PendingRecoveryPublication
+completedCompilerPublication (CompletedOrdinaryCompilerResult _ _ _ pending) = Just pending
+completedCompilerPublication CompletedWorldCompilerResult{} = Nothing
+
+publishCompilerOnlyRecovery :: CompletedCompilerResult result -> IO ()
+publishCompilerOnlyRecovery completed = forM_ (completedCompilerPublication completed)
+  (\pending -> claimRecoveryPublication pending >>= claimRecoveryTerminal >>= publishRecoveryPublication)
+
 data CompletedCompilerResult result
-  = CompletedOrdinaryCompilerResult result CompilerRecoveryCaches (IO ())
-  | CompletedWorldCompilerResult result CompilerRecoveryCaches (IO ()) WorldCompilerCompletion (Maybe CompiledWorldStage)
+  = CompletedOrdinaryCompilerResult result RecoveryWorkspace (IO ()) PendingRecoveryPublication
+  | CompletedWorldCompilerResult result RecoveryWorkspace (IO ()) WorldCompilerCompletion (Maybe CompiledWorldStage)
 
 completedCompilerResult :: CompletedCompilerResult result -> result
-completedCompilerResult (CompletedOrdinaryCompilerResult result _ _) = result
+completedCompilerResult (CompletedOrdinaryCompilerResult result _ _ _) = result
 completedCompilerResult (CompletedWorldCompilerResult result _ _ _ _) = result
 
-completedCompilerRecovery :: CompletedCompilerResult result -> CompilerRecoveryCaches
-completedCompilerRecovery (CompletedOrdinaryCompilerResult _ recovery _) = recovery
+completedCompilerRecovery :: CompletedCompilerResult result -> RecoveryWorkspace
+completedCompilerRecovery (CompletedOrdinaryCompilerResult _ recovery _ _) = recovery
 completedCompilerRecovery (CompletedWorldCompilerResult _ recovery _ _ _) = recovery
 
 completedCompilerWorldCompletion :: CompletedCompilerResult result -> Maybe WorldCompilerCompletion
-completedCompilerWorldCompletion (CompletedOrdinaryCompilerResult _ _ _) = Nothing
+completedCompilerWorldCompletion (CompletedOrdinaryCompilerResult _ _ _ _) = Nothing
 completedCompilerWorldCompletion (CompletedWorldCompilerResult _ _ _ world _) = Just world
 
 completedCompilerWorldStage :: CompletedCompilerResult result -> Maybe CompiledWorldStage
-completedCompilerWorldStage (CompletedOrdinaryCompilerResult _ _ _) = Nothing
+completedCompilerWorldStage (CompletedOrdinaryCompilerResult _ _ _ _) = Nothing
 completedCompilerWorldStage (CompletedWorldCompilerResult _ _ _ _ stage) = stage
 
 -- This closure retains only the issuing thread and its existing phase cell.
 -- It does not keep the resident universe or a usable compiler capability alive.
 completedCompilerGuard :: CompletedCompilerResult result -> IO ()
-completedCompilerGuard (CompletedOrdinaryCompilerResult _ _ guard) = guard
+completedCompilerGuard (CompletedOrdinaryCompilerResult _ _ guard _) = guard
 completedCompilerGuard (CompletedWorldCompilerResult _ _ guard _ _) = guard
 
 type CompletedResidentCompiler = forall result.
@@ -10033,8 +10162,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
       pure (CompilerBootContext environment packageFinder)
     packagePreparation <- liftIO $ case boot of
       CompilerBootContext environment _ -> newPackagePreparationContext environment
-    auxiliaryRecovery <- liftIO (freshCompilerRecoveryCaches packagePreparation)
-    initialRecovery <- liftIO (RecoveryContext <$> RequestUnique.newUnique <*> pure auxiliaryRecovery)
+    initialRecovery <- liftIO (newPackageRecoveryOwner packagePreparation)
     originalInputs <- liftIO newExactInputOwner
     universe <- liftIO (newIORef (CompilerUniverse boot Map.empty Map.empty initialRecovery interpreter originalInputs packageAssociation emptyCompilerWorldCache worldDirectory))
     active <- liftIO (newIORef Nothing)
@@ -10126,7 +10254,10 @@ withResidentCompilerScopes baseIncludes useRequests = do
                   pure result
                 compile :: ResidentCompiler
                 compile selection retained purpose mscope path includes products =
-                  completedCompilerResult <$> compileCompleted selection retained purpose mscope path includes products
+                  do
+                    completed <- compileCompleted selection retained purpose mscope path includes products
+                    publishCompilerOnlyRecovery completed
+                    pure (completedCompilerResult completed)
                 compileCompleted :: CompletedResidentCompiler
                 compileCompleted selection retained purpose mscope path includes products = runGuarded $ do
                   requestIdentity <- newTimingRequestIdentity
@@ -10460,7 +10591,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                           writeIORef prefixRef advanced
                     _ -> throwIO WorldCellUnavailable
                 commitWorldDependencies (HeldWorldCellAdmission issuingPhase expected question _ _ executor _ _)
-                    pending@(PendingWorldDependencies issuingExecutor _ _ _ _ _ _) = runGuarded $ do
+                    pending@(PendingWorldDependencies issuingExecutor _ _ _ _ _ _ _) = runGuarded $ do
                   unless (issuingPhase == phase && sameCompilerExecutor executor issuingExecutor)
                     (throwIO CheckedPurposeMismatch)
                   requireCompilerExecutorOpen executor
@@ -10605,29 +10736,26 @@ withScopedExactInterfaceTransaction :: CompilerScope -> [FilePath] -> (ExactInte
 withScopedExactInterfaceTransaction compiler includes use =
   use (exactInterfaceOperations (scopedRunGhc compiler) includes)
 
-selectCompilerRecoveryCaches
-  :: Bool -> HscEnv -> RecoveryContext -> [(Module,RecoveryContext)] -> IO CompilerRecoveryCaches
-selectCompilerRecoveryCaches timing env packages selected = timeDetailPhase timing "compile" "recovery_cache_selection" $ do
-  let grouped = Map.fromListWith combine
-        [(recoveryContextIdentity context,(context,Set.singleton owner)) | (owner,context) <- selected]
-      combine (context,owners) (_,more) = (context,Set.union owners more)
-      contexts = [(recoveryContextCaches context,owners) | (context,owners) <- Map.elems grouped]
-      packageCaches = recoveryContextCaches packages
-      packageOwner owner = not (isHomeUnit (hsc_home_unit env) (moduleUnit owner))
-  homes <- CompilerRecoveryCaches (compilerPackagePreparation packageCaches)
-    <$> timeDetailPhase timing "recovery_cache_selection" "home_fat_interfaces" (selectFatIfaceCaches [(compilerFatIface caches,owners) | (caches,owners) <- contexts])
-    <*> timeDetailPhase timing "recovery_cache_selection" "home_owner_interfaces" (selectOwnerInterfaceCaches [(compilerOwnerIface caches,owners) | (caches,owners) <- contexts])
-    <*> timeDetailPhase timing "recovery_cache_selection" "home_prepared_bodies" (selectPreparedBodyCaches [(compilerPreparedBodies caches,owners) | (caches,owners) <- contexts])
-    <*> timeDetailPhase timing "recovery_cache_selection" "home_original_projections" (selectOriginalProjectionCaches [(compilerOriginalProjections caches,owners) | (caches,owners) <- contexts])
+selectRecoveryWorkspace
+  :: Bool -> HscEnv -> PackageRecoveryOwner -> [(Module,HomeRecoverySlice)] -> IO RecoveryWorkspace
+selectRecoveryWorkspace timing _ packageOwner selected = timeDetailPhase timing "compile" "recovery_cache_selection" $ do
+  checkpoint <- readPackageRecovery packageOwner
+  selectCompilerRecoveryFromCheckpoint timing checkpoint selected
+
+selectCompilerRecoveryFromCheckpoint :: Bool -> PackageRecoveryCheckpoint -> [(Module,HomeRecoverySlice)] -> IO RecoveryWorkspace
+selectCompilerRecoveryFromCheckpoint timing (PackageRecoveryCheckpoint packages packageSnapshot) selected = do
+  packageCaches <- thawRecoverySnapshot packages packageSnapshot
+  homes <- forM selected $ \(owner,HomeRecoverySlice issued basis snapshot) -> do
+    unless (owner == issued && samePackagePreparationContext packages basis) (throwIO WorldCellCorrupt)
+    thawRecoverySnapshot packages snapshot
   emitCount timing "recovery_cache_selection.home_owners" (fromIntegral (length selected))
-  emitCount timing "recovery_cache_selection.contexts" (fromIntegral (Map.size grouped))
-  -- The fixed package universe is scanned once, after direct home-owner
-  -- selection; historical request maps are never scanned per selected module.
-  CompilerRecoveryCaches (compilerPackagePreparation packageCaches)
-    <$> timeDetailPhase timing "recovery_cache_selection" "merge_fat_interfaces" (mergeFatIfaceCaches [(compilerFatIface homes,const True),(compilerFatIface packageCaches,packageOwner)])
-    <*> timeDetailPhase timing "recovery_cache_selection" "merge_owner_interfaces" (mergeOwnerInterfaceCaches [(compilerOwnerIface homes,const True),(compilerOwnerIface packageCaches,packageOwner)])
-    <*> timeDetailPhase timing "recovery_cache_selection" "merge_prepared_bodies" (mergePreparedBodyCaches [(compilerPreparedBodies homes,const True),(compilerPreparedBodies packageCaches,packageOwner)])
-    <*> timeDetailPhase timing "recovery_cache_selection" "merge_original_projections" (mergeOriginalProjectionCaches [(compilerOriginalProjections homes,const True),(compilerOriginalProjections packageCaches,packageOwner)])
+  emitCount timing "recovery_cache_selection.contexts" (fromIntegral (length homes))
+  let caches = homes ++ [packageCaches]
+  RecoveryWorkspace packages
+    <$> mergeFatIfaceCaches [(compilerFatIface cache,const True) | cache <- caches]
+    <*> mergeOwnerInterfaceCaches [(compilerOwnerIface cache,const True) | cache <- caches]
+    <*> mergePreparedBodyCaches [(compilerPreparedBodies cache,const True) | cache <- caches]
+    <*> mergeOriginalProjectionCaches [(compilerOriginalProjections cache,const True) | cache <- caches]
 
 sourceReuseAdmitted :: PipelineVariant -> Maybe SessionScope -> Bool
 sourceReuseAdmitted variant session = case pvExactScope variant of
@@ -10682,13 +10810,13 @@ residentCompileOne guard producer selection retained universeRef active interpre
       flags = configureBuildProducts baseFlags products . (\df -> df {importPaths=paths})
   memo <- liftIO (newIORef Map.empty)
   cache <- liftIO newIfaceCache
-  recoveryRef <- liftIO (newIORef (recoveryContextCaches (universeRecovery universe)))
-  recoveryIdentity <- liftIO RequestUnique.newUnique
+  initialRecovery <- liftIO (selectRecoveryWorkspace timing baseEnv (universeRecovery universe) [])
+  recoveryRef <- liftIO (newIORef initialRecovery)
   let activateRecovery sourceNodes = do
         -- The graph has selected exactly one immutable version of each owner.
         -- Package facts have the fixed universe identity; home facts are copied
         -- only from the matching version's own completed recovery context.
-        caches <- selectCompilerRecoveryCaches timing baseEnv (universeRecovery universe)
+        caches <- selectRecoveryWorkspace timing baseEnv (universeRecovery universe)
           ([(owner,completedOriginalRecovery node) | (owner,node) <- Map.toList originalNodes]
            ++ [(owner,completedModuleRecovery node) | (owner,node) <- Map.toList sourceNodes])
         writeIORef recoveryRef caches
@@ -10703,8 +10831,8 @@ residentCompileOne guard producer selection retained universeRef active interpre
   final <- getSession
   targetOwner <- liftIO (targetModuleFor (hsc_mod_graph final) path)
   recovery <- liftIO (readIORef recoveryRef)
+  recoverySnapshot <- liftIO (freezeRecoverySnapshot recovery)
   let context = ActiveCompilerAttempt final
-      recoveryContext = RecoveryContext recoveryIdentity recovery
   snapshot <- liftIO (readIORef memo)
   let admittedSnapshot = admittedSourceMemoSnapshot variant final snapshot
   -- Commit after the complete compiler operation. Failed/cancelled targets or
@@ -10721,28 +10849,36 @@ residentCompileOne guard producer selection retained universeRef active interpre
             validity = gmeValidity entry
             products = maybe [] (\product' -> [product' | preparedSiteDependenciesEquivalent
               (productPrepared product') (productPrepared product')]) (payloadProduct (gmePayload entry))
-        node <- issueCompletedModuleVersion completedHomes entry recoveryContext epoch products
+        node <- issueCompletedModuleVersion completedHomes entry (compilerPackagePreparation recovery) recoverySnapshot epoch products
         pure (owner,Map.singleton (memoSelectionKey validity) (Map.singleton validity node)))
   let originalVersions = Map.fromList [((owner,digest,localIncarnation owner),
-          CompletedOriginalVersion home recoveryContext epoch)
+          CompletedOriginalVersion home (selectHomeRecoverySlice (compilerPackagePreparation recovery) recoverySnapshot owner) epoch)
         | scope <- maybe [] pure (pvExactScope variant), (artifact,_,_) <- scopeInterfaces scope
         , let owner = mkModule (stringToUnit (exactUnit artifact)) (mkModuleName (exactModule artifact))
         , Just digest <- [Map.lookup (exactUnit artifact,exactModule artifact) originals]
         , Just home <- [lookupHpt completedHomes (moduleName owner)]
         , mi_module (hm_iface home) == owner]
-  liftIO $ do
+  pending <- liftIO $ do
     evictCompilerRecovery recovery (== targetOwner)
     writeIORef active (Just context)
-    emitCount timing "original_inputs.context_variants_before" (fromIntegral (Map.size (universeOriginalVersions universe)))
-    emitCount timing "original_inputs.context_variants_selected" (fromIntegral (Map.size originalVersions))
-    modifyIORef' universeRef (\current -> current
-      { universeRecovery=recoveryContext
-      , universeSourceVersions=Map.unionWith (Map.unionWith (Map.unionWith preferModuleVersion))
-          sourceNodes (universeSourceVersions current)
-      , universeOriginalVersions=if admitted then Map.unionWith preferOriginalVersion
-          originalVersions (universeOriginalVersions current)
-          else universeOriginalVersions current })
-  pure (CompletedOrdinaryCompilerResult result recovery guard)
+    newPendingRecoveryPublication guard $ do
+      snapshot <- freezeRecoverySnapshot recovery
+      packageCommit <- preparePackageRecoveryPublication (universeRecovery universe) recovery
+      let packages = compilerPackagePreparation recovery
+          refreshedSources = Map.map (Map.map (Map.map (refreshModuleRecovery packages snapshot))) sourceNodes
+          refreshedOriginals = Map.map (refreshOriginalRecovery packages snapshot) originalVersions
+      _ <- evaluate (Map.size refreshedSources + Map.size refreshedOriginals)
+      emitCount timing "original_inputs.context_variants_before" (fromIntegral (Map.size (universeOriginalVersions universe)))
+      emitCount timing "original_inputs.context_variants_selected" (fromIntegral (Map.size refreshedOriginals))
+      pure $ do
+        packageCommit
+        modifyIORef' universeRef (\current -> current
+          { universeSourceVersions=Map.unionWith (Map.unionWith (Map.unionWith preferModuleVersion))
+              refreshedSources (universeSourceVersions current)
+          , universeOriginalVersions=if admitted then Map.unionWith preferOriginalVersion
+              refreshedOriginals (universeOriginalVersions current)
+              else universeOriginalVersions current })
+  pure (CompletedOrdinaryCompilerResult result recovery guard pending)
 
 -- Each key owns one immutable product. Upgrade incomplete acceleration once,
 -- retaining the original completed facts on ordinary hits across changing views.

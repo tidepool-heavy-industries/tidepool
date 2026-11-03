@@ -830,7 +830,7 @@ preparedHandleOperations completion interfaces bindings =
   , validatePreparedCompilationInputs completion
   , void (writePreparedCompilationSidecars InlineYieldSites interfaces [])
   , void (writePreparedRequestProducts interfaces Nothing [])
-  , writePreparedPortableOutputs interfaces
+  , void (writePreparedPortableOutputs interfaces)
   , void (prepareCompilationSessionBindings completion [])
   , void (writeCompilationSessionBindings bindings 1 "/unavailable/closed-preparation")
   ]
@@ -1019,7 +1019,7 @@ nativeOutputProvenanceChecks = withScratch $ \work -> do
       case output of
         PortableOutputs artifacts -> void (writePreparedCompilationSidecars SeparateYieldSites interfaces artifacts)
         _ -> fail "portable sidecar control changed output intent"
-      writePreparedPortableOutputs interfaces
+      void (writePreparedPortableOutputs interfaces)
       sidecar <- doesFileExist (work </> "meta.cbor")
       unless sidecar (fail "portable output omitted shared metadata")
       marker <- BS.readFile (work </> "portable-output.mode")

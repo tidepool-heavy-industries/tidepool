@@ -19,6 +19,7 @@ module Tidepool.CompilerRequest
   , PreparedCompilationInterfaces, newPreparedCompilationInterfaceArtifacts
   , sealPreparedActivationPreviewWitness, validatePreparedCompilationInputs
   , writePreparedCompilationSidecars, writePreparedRequestProducts, writePreparedPortableOutputs
+  , PreparedOutputReceipt, finishPreparedSourceOutput, finishPreparedTurnOutput, finishPreparedActivationOutput
   , PreparedCompilationBindings, prepareCompilationSessionBindings, compilationBindingRepresentations, writeCompilationSessionBindings
   , PreparedCompilationProductContext
   , PreparedArtifact(..), PreparedArtifactOutput(..), PreparedOutputIntent(..), preparedOutputIntent, prepareArtifacts, prepareArtifactsWithIntent
@@ -35,10 +36,11 @@ import Data.Word (Word64)
 import Data.Unique (Unique, newUnique)
 import qualified Data.ByteString as BS
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import GHC.Tc.Types (tcg_mod)
 import GHC.Unit.Module (moduleName, moduleNameString, moduleUnit)
 import GHC.Unit.Types (unitString)
-import System.IO (hPutStrLn, stderr, withBinaryFile, IOMode(WriteMode))
+import System.IO (hPutStrLn, stderr, withBinaryFile, IOMode(WriteMode,ReadMode))
 import GHC (Ghc)
 import GHC.Conc (getNumCapabilities, setNumCapabilities)
 import GHC.Driver.Session (DynFlags)
@@ -292,6 +294,9 @@ compileCheckedRequest request target retained purpose session path = do
         CheckedCompilationEnvironment -> CheckedEnvironment
         CheckedCompilationEnvironmentProducts products -> CheckedEnvironmentProducts products
   completed <- compileBoundCompleted request selection retained purpose session path
+  case boundAdmittedOperation request of
+    AdmittedActivationPreview _ -> pure ()
+    _ -> publishCompilerOnlyRecovery completed
   identity <- newUnique
   pure (CheckedCompilation request identity (completedCompilerResult completed) (completedCompilerGuard completed))
 
@@ -321,14 +326,14 @@ satisfiesCheckedActivationConstraint completion = withCheckedCompilation complet
 -- slot consumed by 'commitPreparedWorldDependencies'; there is no empty World
 -- completion and no independent pending state.
 data PreparedCompletion
-  = PreparedOrdinaryCompletion
+  = PreparedOrdinaryCompletion PendingRecoveryPublication
   | PreparedWorldCompletion CompiledWorldStage (Maybe NativeDemandExchange)
 
 data PreparedCompilation = PreparedCompilation
   { compilationIssuer :: BoundCompilerRequest
   , compilationIdentity :: Unique
   , compilationResult :: PreparedPipelineResult
-  , compilationRecovery :: CompilerRecoveryCaches
+  , compilationRecovery :: RecoveryWorkspace
   , compilationGuard :: IO ()
   , compilationWorklist :: Maybe OriginalProductWorklist
   , compilationCompletion :: PreparedCompletion
@@ -389,16 +394,16 @@ preparedCompilationPhasePreparationWork = pprPhasePreparationWork . compilationR
 
 preparedCompilationWorldInputs :: PreparedCompilation -> Maybe WorldCellInputs
 preparedCompilationWorldInputs completion = case compilationCompletion completion of
-  PreparedOrdinaryCompletion -> Nothing
+  PreparedOrdinaryCompletion _ -> Nothing
   PreparedWorldCompletion world _ -> Just (worldCompilerCompletionInputs (compiledWorldStageCompletion world))
 
 preparedCompilationPlannedDeclaration :: PreparedCompilation -> Maybe (PlannedDeclaration,PlannedDeclarationInventory)
 preparedCompilationPlannedDeclaration completion = case compilationCompletion completion of
-  PreparedOrdinaryCompletion -> Nothing
+  PreparedOrdinaryCompletion _ -> Nothing
   PreparedWorldCompletion world _ -> worldCompilerCompletionPlannedDeclaration (compiledWorldStageCompletion world)
 
 withPreparedCompilation :: PreparedCompilation
-  -> (PreparedPipelineResult -> CompilerRecoveryCaches -> CompilerExecutor -> Maybe OriginalProductWorklist -> IO a)
+  -> (PreparedPipelineResult -> RecoveryWorkspace -> CompilerExecutor -> Maybe OriginalProductWorklist -> IO a)
   -> IO a
 withPreparedCompilation completion use = do
   compilationGuard completion
@@ -465,7 +470,7 @@ writePreparedCompilationSidecars delivery (PreparedCompilationInterfaces complet
 -- Identity and intent checks precede the existing writer, which may materialize
 -- package and finalization files before validating its terminal certificate.
 writePreparedRequestProducts :: PreparedCompilationInterfaces -> Maybe PreparedCompilationProductContext
-  -> [PreparedArtifact] -> IO CertifiedOriginalProducts
+  -> [PreparedArtifact] -> IO (CertifiedOriginalProducts,PreparedOutputReceipt)
 writePreparedRequestProducts (PreparedCompilationInterfaces completion directory interfaces) context artifacts =
   withPreparedCompilation completion $ \prepared _ _ _ -> do
     unless (preparedCompilationOutputIntent completion == NativeOriginals) (throwIO CheckedPurposeMismatch)
@@ -473,19 +478,78 @@ writePreparedRequestProducts (PreparedCompilationInterfaces completion directory
     rawContext <- forM context $ \(PreparedCompilationProductContext identity products) -> do
       unless (identity == compilationIdentity completion) (throwIO CheckedPurposeMismatch)
       pure products
+    claimed <- claimPreparedOutput completion
     let request = compilationIssuer completion
     products <- writeCertifiedProductsKeepingWithOriginals (optionIncludes (boundWorkerRequest request))
       interfaces directory prepared rawContext [(paTarget artifact, paProgram artifact) | artifact <- artifacts]
     writePreparedInputProof request directory prepared
-    pure products
+    pure (products,PreparedOutputReceipt completion directory interfaces claimed)
 
-writePreparedPortableOutputs :: PreparedCompilationInterfaces -> IO ()
-writePreparedPortableOutputs (PreparedCompilationInterfaces completion directory _) =
+writePreparedPortableOutputs :: PreparedCompilationInterfaces -> IO PreparedOutputReceipt
+writePreparedPortableOutputs (PreparedCompilationInterfaces completion directory interfaces) =
   withPreparedCompilation completion $ \prepared _ _ _ -> do
     unless (preparedCompilationOutputIntent completion == PortableExecutable) (throwIO CheckedPurposeMismatch)
+    claimed <- claimPreparedOutput completion
     _ <- writeDependencyEvidence directory (preparedFreshDependencies prepared)
     writePreparedInputProof (compilationIssuer completion) directory prepared
     BS.writeFile (directory </> "portable-output.mode") "TPPORTABLEOUTPUT1\n"
+    pure (PreparedOutputReceipt completion directory interfaces claimed)
+
+-- Issued only after the actual writer has materialized its required products.
+-- The operation claim precedes writer effects; each terminal claims again before
+-- its own effects, so neither a failed writer nor a replay can publish recovery.
+data PreparedOutputReceipt = PreparedOutputReceipt PreparedCompilation FilePath
+  OriginalInterfaceArtifacts ClaimedRecoveryPublication
+
+claimPreparedOutput :: PreparedCompilation -> IO ClaimedRecoveryPublication
+claimPreparedOutput completion = case compilationCompletion completion of
+  PreparedOrdinaryCompletion pending -> claimRecoveryPublication pending
+  PreparedWorldCompletion _ _ -> throwIO CheckedPurposeMismatch
+
+finishPreparedSourceOutput :: PreparedOutputReceipt -> IO ()
+finishPreparedSourceOutput (PreparedOutputReceipt completion _ _ claimed) = do
+  case boundAdmittedOperation (compilationIssuer completion) of
+    AdmittedSource _ -> pure ()
+    _ -> throwIO CheckedPurposeMismatch
+  terminal <- claimRecoveryTerminal claimed
+  validatePreparedCompilationInputs completion
+  publishRecoveryPublication terminal
+
+finishPreparedTurnOutput :: PreparedOutputReceipt -> TurnOut -> IO ()
+finishPreparedTurnOutput (PreparedOutputReceipt completion _ _ claimed) turn = do
+  request <- case boundAdmittedOperation (compilationIssuer completion) of
+    AdmittedTurn request -> pure request
+    _ -> throwIO CheckedPurposeMismatch
+  terminal <- claimRecoveryTerminal claimed
+  validatePreparedCompilationInputs completion
+  BS.writeFile (turnOutput request) (encodeTurnOut turn)
+  publishRecoveryPublication terminal
+
+finishPreparedActivationOutput :: PreparedOutputReceipt -> TurnOut -> Bool -> IO ()
+finishPreparedActivationOutput (PreparedOutputReceipt completion directory interfaces claimed) turn rendered = do
+  request <- case boundAdmittedOperation (compilationIssuer completion) of
+    AdmittedActivationPreview request -> pure request
+    _ -> throwIO CheckedPurposeMismatch
+  exact <- maybe (throwIO CheckedPurposeMismatch) pure (boundRequestExactScope (compilationIssuer completion))
+  admission <- maybe (throwIO CheckedPurposeMismatch) pure (scopeActivationPreview exact)
+  source <- case turn of
+    TExpr 0 [] source -> pure source
+    _ -> throwIO CheckedPurposeMismatch
+  terminal <- claimRecoveryTerminal claimed
+  validatePreparedCompilationInputs completion
+  template <- withBinaryFile (sourceInput (turnSourceRequest request)) ReadMode $ \handle ->
+    BS.hGet handle ((32 * 1024 * 1024) + 1)
+  unless (BS.length template <= 32 * 1024 * 1024 && shaHex template == previewTemplateSha256 admission)
+    (throwIO CheckedPurposeMismatch)
+  witness <- sealPreparedActivationPreviewWitness (PreparedCompilationInterfaces completion directory interfaces)
+  BS.writeFile (turnOutput request) (encodeTurnOut turn)
+  let text = encodeString . T.pack
+  BS.writeFile (directory </> "activation-preview.cbor") $ toStrictByteString
+    (encodeListLen 7 <> text "TPEXACTACTIVATIONRENDERER1" <> text "1"
+      <> text (scopeRequestSha256 exact) <> text (previewOriginalContextDigest admission)
+      <> text (shaHex (TE.encodeUtf8 source)) <> encodeBytes witness
+      <> text (if rendered then "rendered" else "opaque"))
+  publishRecoveryPublication terminal
 
 writePreparedInputProof :: BoundCompilerRequest -> FilePath -> PreparedPipelineResult -> IO ()
 writePreparedInputProof request directory prepared =
@@ -501,14 +565,14 @@ writePreparedInputProof request directory prepared =
 -- World effects borrow the bound stage's own result, caches and executor.
 -- The ordinary route has no predecessor or native exchange authority.
 withPreparationInputs :: PreparedCompilation -> Maybe WorldStageInputs
-  -> (PreparedPipelineResult -> CompilerRecoveryCaches -> CompilerExecutor -> Maybe OriginalProductWorklist -> IO a) -> IO a
+  -> (PreparedPipelineResult -> RecoveryWorkspace -> CompilerExecutor -> Maybe OriginalProductWorklist -> IO a) -> IO a
 withPreparationInputs completion (Just inputs) use = withPreparedCompilation completion $ \_ _ _ _ -> case compilationCompletion completion of
   PreparedWorldCompletion stage _ -> do
     requireWorldStageInputs stage inputs
     withWorldStageCompilation inputs (\prepared recovery executor -> use prepared recovery executor Nothing)
   _ -> throwIO CheckedPurposeMismatch
 withPreparationInputs completion Nothing use = case compilationCompletion completion of
-  PreparedOrdinaryCompletion -> withPreparedCompilation completion use
+  PreparedOrdinaryCompletion _ -> withPreparedCompilation completion use
   _ -> throwIO CheckedPurposeMismatch
 
 bindPreparedWorldInputs :: PreparedCompilation -> Maybe CompletedWorldProducts -> IO WorldStageInputs
@@ -530,7 +594,7 @@ prepareCompilationOriginals completion prior context external =
   withPreparationInputs completion prior $ \prepared recovery executor worklist ->
     prepareOriginals prepared recovery executor worklist prior context external
 
-prepareOriginals :: PreparedPipelineResult -> CompilerRecoveryCaches -> CompilerExecutor
+prepareOriginals :: PreparedPipelineResult -> RecoveryWorkspace -> CompilerExecutor
   -> Maybe OriginalProductWorklist -> Maybe WorldStageInputs -> ProjectionContext -> Set.Set SymbolIdentity
   -> IO ([PreparedModule],PreparedProductContext)
 prepareOriginals prepared recovery executor worklist prior context external = do
@@ -576,6 +640,9 @@ compilePreparedRequest request@(BoundCompilerRequest _ _ _ admitted _ _ _) targe
       completed <- compileBoundCompleted request selection retained purpose session path
       pure (completed,Nothing)
   route <- preparedCompletionFor Nothing completed
+  case target of
+    PreparedCompilationStg -> publishCompilerOnlyRecovery completed
+    PreparedCompilationProducts _ -> pure ()
   identity <- newUnique
   pure (PreparedCompilation request identity (completedCompilerResult completed) (completedCompilerRecovery completed)
     (completedCompilerGuard completed) worklist route authority)
@@ -649,7 +716,7 @@ commitPreparedWorldDependencies (BoundCompilerRequest scope _ _ admitted _ execu
       -- The scope's pending owner validates preflight and consumes before any
       -- mutation. Request orchestration cannot reissue or restore that state.
         case route of
-          PreparedOrdinaryCompletion -> throwIO CheckedPurposeMismatch
+          PreparedOrdinaryCompletion _ -> throwIO CheckedPurposeMismatch
           PreparedWorldCompletion world _ -> scopedCommitWorldDependencies scope admission (worldCompilerCompletionDependencies (compiledWorldStageCompletion world))
     _ -> throwIO CheckedPurposeMismatch
 
@@ -657,7 +724,7 @@ preparedCompletionFor :: Maybe NativeDemandExchange -> CompletedCompilerResult r
 preparedCompletionFor native completed = case completedCompilerWorldStage completed of
   Just stage -> pure (PreparedWorldCompletion stage native)
   Nothing -> case completedCompilerWorldCompletion completed of
-    Nothing -> pure PreparedOrdinaryCompletion
+    Nothing -> PreparedOrdinaryCompletion <$> maybe (throwIO CheckedPurposeMismatch) pure (completedCompilerPublication completed)
     Just _ -> throwIO CheckedPurposeMismatch
 
 runBoundWorldCellPlan :: BoundCompilerRequest -> IO BS.ByteString

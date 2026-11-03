@@ -237,7 +237,7 @@ runActivationPreviewMode bound request = do
     completion <- compilePreparedRequest bound (PreparedCompilationProducts (optionModuleCandidates args)) Set.empty purpose
       (Just (scopeFromWorkerRequest args)) modulePath
     originalInterfaces <- newPreparedCompilationInterfaceArtifacts completion outDir
-    witnessBytes <- sealPreparedActivationPreviewWitness originalInterfaces
+    _ <- sealPreparedActivationPreviewWitness originalInterfaces
     projection <- try (prepareArtifactsWithProjection requirePreviewProjection
       originalInterfaces [preparedScaffoldTargetName]
       (preparedCompilationAuxiliaryRoots completion) Map.empty [])
@@ -256,14 +256,9 @@ runActivationPreviewMode bound request = do
         unless (all (null . paYieldSites) artifacts) (fail "pure activation preview emitted suspension sites")
         void $ writePreparedCompilationSidecars InlineYieldSites originalInterfaces artifacts
         void $ writePreparedArtifacts outDir artifacts
-        void $ writePreparedRequestProducts originalInterfaces productContext artifacts
-        let outFile = turnOutput request
-        BS.writeFile outFile (encodeTurnOut (TExpr 0 (concatMap paYieldSites artifacts) (T.pack source)))
-        BS.writeFile (outDir </> "activation-preview.cbor") $ toStrictByteString
-          (encodeListLen 7 <> text "TPEXACTACTIVATIONRENDERER1" <> text "1"
-            <> text (scopeRequestSha256 exact) <> text (previewOriginalContextDigest admission)
-            <> text (shaHex (TE.encodeUtf8 (T.pack source)))
-            <> encodeBytes witnessBytes <> text (if rendered then "rendered" else "opaque"))
+        (_,receipt) <- writePreparedRequestProducts originalInterfaces productContext artifacts
+        finishPreparedActivationOutput receipt
+          (TExpr 0 (concatMap paYieldSites artifacts) (T.pack source)) rendered
   case result of
     Left _ -> readIORef lastAttempt >>= mapM_ (\(output, source) -> do
       void (try (writeFile output source) :: IO (Either IOException ())))
@@ -390,10 +385,11 @@ processFile bound timing request = do
       else timePhase timing "prepared_sidecars" $ writePreparedCompilationSidecars SeparateYieldSites originalInterfaces preparedArtifacts
 
     void $ timePhase timing "prepared_write" $ writePreparedArtifacts outDir preparedArtifacts
-    case output of
-      NativeOutputs _ productContext -> void $ timePhase timing "module_products" $
-        writePreparedRequestProducts originalInterfaces (Just productContext) preparedArtifacts
+    receipt <- case output of
+      NativeOutputs _ productContext -> snd <$> timePhase timing "module_products"
+        (writePreparedRequestProducts originalInterfaces (Just productContext) preparedArtifacts)
       PortableOutputs _ -> writePreparedPortableOutputs originalInterfaces
+    finishPreparedSourceOutput receipt
 
   either throwIO (const (pure [])) res
 
@@ -440,7 +436,7 @@ runTurnMode bound request = do
     let exact = boundRequestExactScope bound
     let outDir     = fromMaybe (takeDirectory path </> takeBaseName path ++ "_cbor") (turnOutputDirectory request)
         bindersStr = intercalate ", " (sbBinders sb)
-    turnOut <- case sbKind sb of
+    (turnOut,receipt) <- case sbKind sb of
       KDecl -> do
         tmplFile <- case lookup (templateSelectorWireName SDecl) templates of
           Just f  -> return f
@@ -454,12 +450,15 @@ runTurnMode bound request = do
         let binders = if null (sbBinders sb)
                         then map (T.pack . exportItemName) items
                         else map T.pack (sbBinders sb)
-        return (TDecl binders items declarationSource)
+        return (TDecl binders items declarationSource,Nothing)
       _kind -> do
-        compileClassifiedTurn parserFlags bound timing outDir turnSrc sb bindersStr lastAttempt exact
+        (turn,output) <- compileClassifiedTurn parserFlags bound timing outDir turnSrc sb bindersStr lastAttempt exact
+        pure (turn,Just output)
     let outFile = turnOutput request
     let cbor = encodeTurnOut turnOut
-    BS.writeFile outFile cbor
+    case receipt of
+      Nothing -> BS.writeFile outFile cbor
+      Just output -> finishPreparedTurnOutput output turnOut
     hPutStrLn stderr $ "  Wrote: " ++ outFile ++ " (" ++ show (BS.length cbor) ++ " bytes)"
   case res of
     Left _ -> do
@@ -494,7 +493,7 @@ writeSplicedModule flags outDir lastAttempt spliced = do
 compileClassifiedTurn
   :: DynFlags -> BoundCompilerRequest -> Bool -> FilePath
   -> String -> StmtBinders -> String -> IORef (Maybe (FilePath, String))
-  -> Maybe ExactScope -> IO TurnOut
+  -> Maybe ExactScope -> IO (TurnOut,PreparedOutputReceipt)
 compileClassifiedTurn parserFlags bound timing outDir turnSrc sb bindersStr lastAttempt exact = do
     let args = boundWorkerRequest bound
         semanticScopeFields = case exact of
@@ -569,7 +568,7 @@ compileClassifiedTurn parserFlags bound timing outDir turnSrc sb bindersStr last
     let asksSites = concatMap paYieldSites preparedArtifacts
     void $ timePhase timing "prepared_sidecars" $ writePreparedCompilationSidecars InlineYieldSites originalInterfaces preparedArtifacts
     void $ timePhase timing "prepared_write" $ writePreparedArtifacts outDir preparedArtifacts
-    void $ timePhase timing "module_products" $
+    (_,receipt) <- timePhase timing "module_products" $
       writePreparedRequestProducts originalInterfaces productContext preparedArtifacts
     -- Mutable turns never enter the artifact cache, but publication must
     -- still reject source changes observed during this compilation.
@@ -584,7 +583,7 @@ compileClassifiedTurn parserFlags bound timing outDir turnSrc sb bindersStr last
       SBindDiscard -> return (TBind [] variant [] asksSites wrapped)
       SExpr -> return (TExpr variant asksSites wrapped)
       SDecl -> error ("--turn: unexpected verdict kind: " ++ templateSelectorWireName selector)
-    pure turn
+    pure (turn,receipt)
 
 -- | Block classify mode (@--classify@):
 -- Classify every input using the capability's retained parser defaults and

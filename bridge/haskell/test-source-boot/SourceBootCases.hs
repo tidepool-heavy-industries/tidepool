@@ -3921,7 +3921,7 @@ originalProjectionProductsWithRequest compiler work request = do
   provenance <- scopedNativeProductProvenance compiler
   issuedContext <- retainPreparedPackageTargets provenance packageTargets packageCaptures admittedContext
   requestCertificate <- case output of
-    NativeOutputs artifacts products -> writePreparedRequestProducts requestInterfaces (Just products) artifacts
+    NativeOutputs artifacts products -> fst <$> writePreparedRequestProducts requestInterfaces (Just products) artifacts
     _ -> fail "request-owned original projection changed output intent"
   issued <- maybe (fail "genuine original issuer did not return its inventory") pure
     (preparedCurrentOriginalInventory issuedContext)

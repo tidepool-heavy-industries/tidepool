@@ -138,7 +138,7 @@ import Tidepool.FinalizedModuleArtifacts
 import Tidepool.GhcPipeline
   ( WorldProductIdentity, compiledWorldProductIdentity, worldProductIdentityDigests
   , NativeProductProvenance, nativeProductProducer, nativeProductProfile
-  , WorldCellRefusal(..), CompiledWorldStage, CompilerRecoveryCaches, WorldCompilerCompletion, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, worldCompilerCompletionInputs, requireWorldProductInputs
+  , WorldCellRefusal(..), CompiledWorldStage, RecoveryWorkspace, WorldCompilerCompletion, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, worldCompilerCompletionInputs, requireWorldProductInputs
   , PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules, pprNativeInputBasis
   , preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprAcceptedCandidates, prHscEnv, prCanonicalInterfaceAdmissions
   , prInjectedSessionInterfaces, prProducedSessionInterfaces, prTargetTcGblEnv, PreparedModuleObserver(..)
@@ -422,7 +422,7 @@ withPreparedWorldStageInputs inputs@(WorldStageInputs stage _ _ _ _ _ _) use =
     use prepared (worldCompilerCompletionInputs completion) (worldStagePriorOriginals inputs)
 
 withWorldStageCompilation :: WorldStageInputs
-  -> (PreparedPipelineResult -> CompilerRecoveryCaches -> CompilerExecutor -> IO a) -> IO a
+  -> (PreparedPipelineResult -> RecoveryWorkspace -> CompilerExecutor -> IO a) -> IO a
 withWorldStageCompilation (WorldStageInputs stage _ _ _ _ _ _) = withCompiledWorldStageRecovery stage
 
 withWorldStageBasis :: WorldStageInputs -> (WorldInputFacts -> IO a) -> IO a
