@@ -14,3 +14,5 @@ display (case (missingSnapshot, directorySnapshot, missingRevision, newer, stale
   (Left (FsNotFound _), Left (FsIo _), Left (FsNotFound _), Written {}, WriteConflict {}) ->
     finalBody == "original λ\nnew\nnewer revision" && not (null originalMemoryBlock) && originalMemoryBlock == memoryBlockTexts afterMemoryContext
   _ -> False)
+noteReceipt <- Memory.note "receipt-display.md" "receipt λ\n"
+display noteReceipt

@@ -90,7 +90,10 @@ fn published_notebook_sources_match_authored_fixtures() {
     );
     assert_published_sources(
         include_str!("../../../../exomonad/examples/persona/.exomonad/prompts/api-guide.md"),
-        &[PublishedExample::PersonaMemoryEdit],
+        &[
+            PublishedExample::PersonaMemoryEdit,
+            PublishedExample::Introspection,
+        ],
     );
 }
 

@@ -123,7 +123,19 @@ activate authored text. Read `.exomonad/Persona/Orientation.hs` and
 `doc <topic>` names documentation and is not Haskell syntax. When the admitted
 notebook lists `Introspection`, use qualified `Tidepool.Introspection.info` and
 `typeOf` to inspect names such as `Files.readFile` or `Persona.Web.search` for
-their declarations.
+their declarations. Both take a `NameQuery`: `here "name"` selects the current
+scope; `inModule "Module" "name"` selects public exports. `inNamespace` selects
+`ValueName`, `TypeName`, or `ConstructorName` when a spelling is ambiguous.
+These helpers and the query constructors are exported by `Tidepool.Introspection`.
+Use named inspection for polymorphic signatures; `typeOfExpression` probes an
+expression and may need concrete effect or result types.
+
+```haskell source=introspection
+import qualified Tidepool.Introspection as Introspection
+detail <- Introspection.info
+  (Introspection.inModule "Tidepool.Actors.Exomonad" "requestWithReplyTool")
+display (show detail)
+```
 
 | Question | Documentation |
 | --- | --- |

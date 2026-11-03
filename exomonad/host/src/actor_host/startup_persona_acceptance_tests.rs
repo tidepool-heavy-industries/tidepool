@@ -627,11 +627,21 @@ async fn persona_snapshot_memory_examples_preserve_versions_errors_and_context()
                 next_hosted_script_round(&mut requests, &mut pending, &root)).await.unwrap();
             if let Some(expected) = expected {
                 let pages = super::test_campaign::retained_committed_display_texts(&host.runtime.store(), &origin, &round.settled_output(call));
-                assert_eq!(pages.len(), if call == "snapshot-refusals" { 1 } else { 2 }, "{call}: {pages:?}");
+                assert_eq!(pages.len(), 2, "{call}: {pages:?}");
                 let text = pages.join("\n");
                 assert!(text.contains(expected), "{call}: {text}");
                 if call == "file-snapshot-example" {
                     assert!(text.contains("FileSnapshot") && text.contains("ContentVersion"), "snapshot display: {text}");
+                }
+                if call == "snapshot-refusals" {
+                    let target = host.context.config.workspace.join(".exomonad/state/notes/receipt-display.md");
+                    let resolved = target.canonicalize().unwrap();
+                    let digest = blake3::hash("receipt λ\n".as_bytes()).to_hex().to_string();
+                    for piece in ["Right", "Published", "FileReference", "Durable", resolved.to_str().unwrap(), &digest] {
+                        assert!(pages[1].contains(piece), "receipt display: {pages:?}");
+                    }
+                    assert!(!pages[1].contains("<opaque>"), "receipt display: {pages:?}");
+                    assert_eq!(std::fs::read_to_string(&target).unwrap(), "receipt λ\n");
                 }
             }
         }
@@ -806,7 +816,14 @@ async fn authored_runtime_info_reports_preparing_then_actual_publication() {
             assert_eq!(documented_effects, base_effects, "{docs_at_arrival}");
             assert!(!docs_at_arrival.contains("InvocationContextReadWrite"), "{docs_at_arrival}");
             assert!(!docs_at_arrival.contains("InvocationReload"), "{docs_at_arrival}");
-            assert!(docs_at_arrival.contains("Catalogue documentation unavailable."), "{docs_at_arrival}");
+            for (identity, import) in [
+                ("ActorEffect EffectReplies", "import qualified Tidepool.Agent.Reply as Reply"),
+                ("ActorEffect EffectWatches", "import qualified Tidepool.Agent.Watch as Watch"),
+            ] {
+                let section = docs_at_arrival.split("\n\n").find(|section| section.starts_with(identity)).unwrap();
+                assert!(section.contains(import), "{section}");
+                assert!(!section.contains("Catalogue documentation unavailable."), "{section}");
+            }
             assert_eq!(seed.sections[1].label, "runtime at arrival");
             let at_arrival = &seed.sections[1].body;
             assert!(

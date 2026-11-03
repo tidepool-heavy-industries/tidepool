@@ -17,6 +17,8 @@ import Tidepool.Aeson
 import Tidepool.Aeson.Schema
 import Tidepool.Effects.Core (FsRead(..), FsWrite(..), FsSnapshot(..), FsWriteReceipt(..), FsPublication(..))
 import Tidepool.Records (FsError(..))
+import Tidepool.Inspection (Display(displayTree, displayWith))
+import Tidepool.Inspection.Tree (renderTree)
 import qualified Tidepool.File as File
 import qualified Persona.FileTools as Tools
 import qualified Persona.Patch as Patch
@@ -111,6 +113,44 @@ personaFileTests = testGroup "persona file tools"
         assertBool "existing note refuses replacement" (case duplicate of Right (File.Conflict _ Nothing (Just _)) -> True; _ -> False)
         assertEqual "single unchanged artifact" (Map.singleton destination "cat") after)
         ["new.md", "plain", "old.md.md", "α.json"]
+  , testCase "file receipt displays retain typed outcomes and bounded lazy detail" $ do
+      let name = T.replicate 80 "λ" <> ".md"
+          destination = "/workspace/.exomonad/state/notes/" <> name
+          ((created, duplicate), _) = runNotes Map.empty $ do
+            created <- Memory.note name "cat"
+            duplicate <- Memory.note name "dog"
+            pure (created, duplicate)
+          rendered = fst (displayWith 4096 created)
+      mapM_ (\piece -> assertBool ("published receipt retains " <> T.unpack piece) (piece `T.isInfixOf` rendered))
+        ["Right", "Published", "FileReference", destination, digest "cat", "Durable"]
+      assertBool "publication is structurally inspectable" (not ("<opaque>" `T.isInfixOf` rendered))
+      case created of
+        Right (File.Published ref File.Durable) -> do
+          let uncertain = File.Published ref (File.VisibleDurabilityUnconfirmed "controlled sync failure")
+              uncertainText = fst (displayWith 4096 uncertain)
+              expected = File.referenceVersion ref
+              conflicts = [File.Conflict destination Nothing (Just expected), File.Conflict destination (Just expected) Nothing]
+          mapM_ (\piece -> assertBool "uncertain publication retains known identity and cause" (piece `T.isInfixOf` uncertainText))
+            ["Published", destination, digest "cat", "VisibleDurabilityUnconfirmed", "controlled sync failure"]
+          mapM_ (\conflict -> do
+            let text = fst (displayWith 4096 conflict)
+            mapM_ (\piece -> assertBool "conflict retains requested destination and both version states" (piece `T.isInfixOf` text))
+              ["Conflict", "requestedPath", destination, "expectedVersion", "actualVersion", "Nothing", digest "cat"]) conflicts
+        _ -> error "expected a published note receipt"
+      let duplicateText = fst (displayWith 4096 duplicate)
+      assertBool "real create conflict retains its existing version"
+        ("Conflict" `T.isInfixOf` duplicateText && digest "cat" `T.isInfixOf` duplicateText)
+      let pages tree = case renderTree 24 tree of
+            (text, Nothing, unavailable) -> [(text, unavailable)]
+            (text, Just rest, unavailable) -> (text, unavailable) : pages rest
+          chunks = pages (displayTree created)
+      assertBool "every page respects its allowance and retains supported detail"
+        (length chunks > 1 && all (\(text, unavailable) -> T.length text <= 24 && not unavailable) chunks)
+      let continued = T.concat (map fst chunks)
+      mapM_ (\piece -> assertBool "continuation recovers the complete reference" (piece `T.isInfixOf` continued))
+        ["Published", destination, digest "cat", "Durable"]
+      assertEqual "constructor prefix leaves unselected receipt fields lazy"
+        ("Published", True) (displayWith 9 (File.Published undefined undefined))
   , testCase "invalid note components never submit a file operation" $ do
       let refuse :: FsWrite a -> Eff '[] a
           refuse _ = error "invalid note name reached filesystem"

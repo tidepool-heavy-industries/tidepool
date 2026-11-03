@@ -340,11 +340,32 @@ pub fn effect_documentation(decl: &EffectDecl) -> EffectDocumentationFacts {
 }
 
 /// Resolve a nominal selected row key through the existing declaration catalogue.
+/// External-module effects retain curated documentation without becoming Core declarations.
 #[must_use]
 pub fn effect_documentation_for(
     key: impl Into<exomonad_tool::ToolEffectKey>,
 ) -> Option<EffectDocumentationFacts> {
     let key = key.into();
+    use exomonad_tool::{ActorEffectKey, ToolEffectKey};
+    let external = match key {
+        ToolEffectKey::Actor(ActorEffectKey::Replies) => Some((
+            "Typed request observation and one-shot target settlement. Use the active request's reply capability; request IDs do not issue reply authority. Progress and the final reply are independent. Cancelling a request does not retire its target actor. See doc request and doc exomonad-agent-work for callable examples.",
+            "import qualified Tidepool.Agent.Reply as Reply",
+        )),
+        ToolEffectKey::Actor(ActorEffectKey::Watches) => Some((
+            "Compositional readiness over typed requests. result and settlement project Await values; await observes readiness. Applicative waits require every branch; eitherOf retains the first terminal decision. Cancelling a wait does not cancel its request. Watch and route handles retain their own observation lifetimes. See doc request and doc exomonad-agent-work for callable examples.",
+            "import qualified Tidepool.Agent.Watch as Watch",
+        )),
+        _ => None,
+    };
+    if let Some((description, import)) = external {
+        return Some(EffectDocumentationFacts {
+            description: description.into(),
+            prompt_card: None,
+            imports: vec![import.into()],
+            operations: Vec::new(),
+        });
+    }
     let identity = key.nominal_identity()?;
     let mut declaration = crate::all_decls()
         .into_iter()
@@ -386,7 +407,21 @@ mod documentation_tests {
             .any(|operation| operation.name == "CommandStartWith"));
         let fs = super::effect_documentation_for(ActorEffectKey::FsRead).unwrap();
         assert!(!fs.description.is_empty());
-        assert!(super::effect_documentation_for(ActorEffectKey::Replies).is_none());
+        for (key, module) in [
+            (ActorEffectKey::Replies, "Tidepool.Agent.Reply"),
+            (ActorEffectKey::Watches, "Tidepool.Agent.Watch"),
+        ] {
+            let docs = super::effect_documentation_for(key).unwrap();
+            assert!(!docs.description.is_empty());
+            assert!(docs.imports.iter().any(|import| import.contains(module)));
+            assert!(
+                docs.operations.is_empty(),
+                "external APIs have no generated operation inventory"
+            );
+            assert!(!crate::all_decls()
+                .iter()
+                .any(|decl| decl.type_name == key.nominal_identity().unwrap().name));
+        }
         assert!(
             super::effect_documentation_for(exomonad_tool::ToolEffectKey::ContextReadWrite)
                 .is_some()

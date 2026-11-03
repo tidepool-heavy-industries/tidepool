@@ -34,7 +34,7 @@ import Data.Proxy (Proxy(..))
 import qualified Tidepool.Data.Text as T
 import Tidepool.Aeson
 import Tidepool.Aeson.Schema (JsonSchema(..), objectSchema)
-import Tidepool.Inspection.Display (Display(..), displayRecord)
+import Tidepool.Inspection.Display (Display(..), displayRecord, genericDisplayTree)
 
 -- | Content identity, not a monotonic revision. Restoring identical contents
 -- restores the same version even if intervening writes occurred.
@@ -89,6 +89,7 @@ writeSnapshot (FileSnapshot target _ (ContentVersion version)) =
 -- certificate. The path is the resolved destination returned by readSnapshot.
 data FileReference = FileReference { referencePath :: FilePath, referenceVersion :: ContentVersion }
   deriving (Eq, Show, Generic)
+instance Display FileReference where displayTree = genericDisplayTree
 instance ToJSON FileReference where
   toJSON (FileReference path version) = object ["path" .= path, "version" .= version]
 instance FromJSON FileReference where
@@ -112,6 +113,7 @@ snapshotReference :: FileSnapshot -> FileReference
 snapshotReference snapshot = FileReference (snapshotPath snapshot) (snapshotVersion snapshot)
 
 data Publication = Durable | VisibleDurabilityUnconfirmed Text deriving (Eq, Show, Generic)
+instance Display Publication where displayTree = genericDisplayTree
 instance ToJSON Publication
 instance JsonSchema Publication
 
@@ -120,6 +122,7 @@ data CommitOutcome
   = Published { writtenFile :: FileReference, publication :: Publication }
   | Conflict { requestedPath :: FilePath, expectedVersion :: Maybe ContentVersion, actualVersion :: Maybe ContentVersion }
   deriving (Eq, Show, Generic)
+instance Display CommitOutcome where displayTree = genericDisplayTree
 instance ToJSON CommitOutcome
 instance JsonSchema CommitOutcome
 
