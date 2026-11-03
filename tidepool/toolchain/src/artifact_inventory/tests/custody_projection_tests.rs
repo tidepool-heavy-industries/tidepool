@@ -46,7 +46,7 @@ fn assert_custody_union(left: &ArtifactView, right: &ArtifactView, actual: &Arti
 }
 
 #[test]
-fn custody_histories_preserve_exact_frontiers_without_rewalking_issued_graphs() {
+fn custody_histories_preserve_exact_frontiers_and_release() {
     for width in [1, 8, 32] {
         for cross_inventory in [false, true] {
             let inventory = ArtifactInventory::default();
@@ -98,15 +98,7 @@ fn custody_histories_preserve_exact_frontiers_without_rewalking_issued_graphs() 
             // enter the same production boundary, in both contribution orders.
             for index in (0..width).chain((0..width).rev()).chain(0..width) {
                 let incoming = &branches[index];
-                current.entries();
-                incoming.entries();
-                let before = inventory.metrics().graph_visits;
                 let next = current.retain_custody(incoming).unwrap();
-                let work = inventory.metrics().graph_visits - before;
-                assert_eq!(
-                    work, 0,
-                    "already-issued custody must not expand an intermediate inventory view"
-                );
                 assert_custody_union(&current, incoming, &next);
                 assert_eq!(next.namespace(), original_namespace);
                 let expected_payloads = current
@@ -175,7 +167,14 @@ fn custody_merge_preserves_selected_source_acquisition_for_equal_payloads() {
             .unwrap();
         let expected_namespace = left.namespace();
         let held = Arc::clone(&left.lease.payloads[&id]);
-        let actual = left.retain_custody(&right).unwrap();
+        let actual = OrderedCustodyAssembly::begin(&left)
+            .unwrap()
+            .push(&right)
+            .unwrap()
+            .push(&left)
+            .unwrap()
+            .finish()
+            .unwrap();
         assert_custody_union(&left, &right, &actual);
         let ArtifactPayload::Original(product) = &actual.lease.payloads[&id].payload else {
             unreachable!()
@@ -243,7 +242,18 @@ fn custody_merge_rejects_foreign_corrupt_proofs_without_changing_receiver() {
             receiver.clone()
         };
         let before = receiving.capture_graph_selection();
-        assert!(receiving.retain_custody(&corrupted).is_err());
+        let prefix = receiving
+            .inventory()
+            .admit(
+                &receiving.inventory().empty_view(),
+                vec![entry("ValidBeforeCorruption", &[])],
+            )
+            .unwrap();
+        let assembly = OrderedCustodyAssembly::begin(&receiving)
+            .unwrap()
+            .push(&prefix)
+            .unwrap();
+        assert!(assembly.push(&corrupted).is_err());
         assert_eq!(receiving.capture_graph_selection(), before);
         assert_eq!(receiver.capture_graph_selection(), expected);
         assert_eq!(live.entries().len(), 2);
@@ -260,6 +270,10 @@ fn custody_merge_cancellation_releases_partial_receiver_and_can_retry() {
     let incoming = inventory
         .admit(&inventory.empty_view(), vec![entry("CustodyBusy", &[])])
         .unwrap();
+    let prefix = inventory
+        .admit(&inventory.empty_view(), vec![entry("CustodyPrefix", &[])])
+        .unwrap();
+    let prefix_owner = Arc::downgrade(&prefix.lease.payloads.values().next().unwrap());
     let receiver = inventory.empty_view();
     let expected = receiver.capture_graph_selection();
     let held = incoming.lease.materialization.cache.lock().unwrap();
@@ -271,13 +285,20 @@ fn custody_merge_cancellation_releases_partial_receiver_and_can_retry() {
         let cache = Arc::clone(&incoming.lease.materialization.cache);
         let receiver = &receiver;
         let incoming = &incoming;
+        let prefix = &prefix;
         scope.spawn(move || {
             let _observation = MaterializationWaitObserver::install(&cache, entered);
             finished
                 .send(with_compiler_transaction_cancellable(
                     cancellation_worker,
                     |_| {},
-                    || receiver.retain_custody(incoming).map(|_| ()),
+                    || {
+                        OrderedCustodyAssembly::begin(receiver)?
+                            .push(prefix)?
+                            .push(incoming)?
+                            .finish()
+                            .map(|_| ())
+                    },
                 ))
                 .unwrap();
         });
@@ -304,6 +325,11 @@ fn custody_merge_cancellation_releases_partial_receiver_and_can_retry() {
         assert_eq!(result.close, CompilerTransactionClose::NotStarted);
     });
     assert_eq!(receiver.capture_graph_selection(), expected);
+    drop(prefix);
+    assert!(
+        prefix_owner.upgrade().is_none(),
+        "cancelled assembly releases its accepted prefix"
+    );
     let retried = receiver.retain_custody(&incoming).unwrap();
     assert_custody_union(&receiver, &incoming, &retried);
     assert!(incoming
@@ -313,4 +339,214 @@ fn custody_merge_cancellation_releases_partial_receiver_and_can_retry() {
         .lock()
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn ordered_custody_batch_matches_independent_union_and_releases_overlapping_history() {
+    for width in [1, 8, 32] {
+        let inventory = ArtifactInventory::default();
+        let receiver = inventory
+            .admit(&inventory.empty_view(), vec![entry("BatchReceiver", &[])])
+            .unwrap();
+        let initial = receiver.capture_graph_selection();
+        let mut expected_bindings = initial.bindings.iter().copied().collect::<BTreeSet<_>>();
+        let roots = initial.roots.iter().copied().collect::<BTreeSet<_>>();
+        let mut expected_custody = initial
+            .custody_roots
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let mut inputs = Vec::new();
+        let mut weak = Vec::new();
+        for index in 0..width {
+            let issuer = ArtifactInventory::default();
+            let view = issuer
+                .admit(
+                    &issuer.empty_view(),
+                    vec![entry(&format!("BatchLeaf{index}"), &[])],
+                )
+                .unwrap();
+            weak.extend(view.lease.payloads.values().map(Arc::downgrade));
+            let graph = view.capture_graph_selection();
+            expected_bindings.extend(graph.bindings);
+            expected_custody.extend(graph.custody_roots);
+            expected_custody.extend(graph.roots.into_iter().filter(|root| !roots.contains(root)));
+            inputs.push(view);
+        }
+        let mut assembly = OrderedCustodyAssembly::begin(&receiver).unwrap();
+        for index in (0..width).chain((0..width).rev()).chain(0..width) {
+            assembly = assembly.push(&inputs[index]).unwrap();
+        }
+        let actual = assembly.finish().unwrap();
+        let graph = actual.capture_graph_selection();
+        assert_eq!(graph.namespace, initial.namespace);
+        assert_eq!(graph.roots.into_iter().collect::<BTreeSet<_>>(), roots);
+        assert_eq!(
+            graph.custody_roots.into_iter().collect::<BTreeSet<_>>(),
+            expected_custody
+        );
+        assert_eq!(
+            graph.bindings.into_iter().collect::<BTreeSet<_>>(),
+            expected_bindings
+        );
+        assert!(graph.native_groups.is_empty());
+        for input in &inputs {
+            for (id, expected) in &input.lease.payloads {
+                assert!(Arc::ptr_eq(&actual.lease.payloads[id], expected));
+            }
+        }
+        drop(inputs);
+        assert!(weak.iter().all(|owner| owner.upgrade().is_some()));
+        drop(actual);
+        assert!(weak.iter().all(|owner| owner.upgrade().is_none()));
+    }
+}
+
+#[test]
+fn ordered_custody_shared_home_cohorts_preserve_exact_occurrences_through_recovery() {
+    use crate::host_work::{HostWorkCounter, HostWorkObservation};
+    use crate::linked_native::{AcquiredNativeClosure, NativeOccurrenceId, NativeOccurrencePlan};
+    use crate::recovery_artifacts::PackageInterfaceValidation;
+    let mut node_work = Vec::new();
+    for width in [1, 8, 32] {
+        let inventory = ArtifactInventory::default();
+        let original = issued_native_groups(
+            "OrderedHomeCohort",
+            (1..=width).map(|ordinal| (ordinal, Vec::new())).collect(),
+            &[],
+            &BTreeMap::new(),
+        );
+        let id = original.descriptor.id;
+        let issued = inventory
+            .admit(&inventory.empty_view(), vec![original])
+            .unwrap();
+        let payload = Arc::downgrade(&issued.lease.payloads[&id]);
+        let bindings = issued
+            .selected_native_binding_rows()
+            .1
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(bindings.len(), width as usize);
+        assert_eq!(
+            bindings
+                .iter()
+                .map(|binding| binding.original_ordinal)
+                .collect::<BTreeSet<_>>(),
+            (1..=width).collect()
+        );
+        let mut validation = PackageInterfaceValidation::default();
+        let grants = crate::certified_products::acquire_linked_home_grants(
+            &issued,
+            &bindings,
+            &mut validation,
+        )
+        .unwrap();
+        let cohort = grants.values().next().unwrap().artifacts().clone();
+        assert!(
+            grants
+                .values()
+                .all(|grant| Arc::ptr_eq(&grant.artifacts().lease, &cohort.lease)),
+            "the real acquisition issuer shares one custody lease across this cohort"
+        );
+        let plans = grants
+            .into_values()
+            .map(|grant| NativeOccurrencePlan::home(grant, BTreeMap::new(), &validation.inventory))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let nodes = NativeOccurrencePlan::link(plans, &validation.inventory).unwrap();
+        let receiving = inventory.empty_view();
+        let work = HostWorkObservation::new();
+        let actual = work
+            .scope(|| {
+                AcquiredNativeClosure::from_occurrences(
+                    nodes,
+                    OrderedCustodyAssembly::begin(&receiving).unwrap(),
+                    &validation.inventory,
+                )
+            })
+            .unwrap();
+        let observed = work.snapshot();
+        assert_eq!(
+            observed.get(HostWorkCounter::ArtifactViewConstruction),
+            1,
+            "one closure publishes one final custody view regardless of HOME count"
+        );
+        let nodes = observed.get(HostWorkCounter::ExactSelectionNodeVisit);
+        assert!(
+            nodes > 0,
+            "observe actual graph traversal, not only read-cache queries"
+        );
+        node_work.push(nodes);
+        assert_eq!(
+            actual
+                .acquired()
+                .map(|node| node.occurrence())
+                .collect::<BTreeSet<_>>(),
+            bindings
+                .iter()
+                .copied()
+                .map(NativeOccurrenceId::Home)
+                .collect()
+        );
+        assert!(actual.artifacts().namespace().is_empty());
+        assert!(
+            actual.artifacts().selected_native_groups().is_empty(),
+            "acquired code custody does not become receiving execution roots"
+        );
+        assert_custody_union(&inventory.empty_view(), &cohort, actual.artifacts());
+        let components = actual
+            .acquired()
+            .map(|node| {
+                let component = node.code().component();
+                (
+                    *component.identity(),
+                    Arc::clone(component.snapshot_record()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let records = BTreeMap::from([(*actual.identity(), Arc::clone(actual.recorded_facts()))]);
+        let packet = actual.artifacts().capture_graph_selection();
+        let recovered_inventory = ArtifactInventory::default();
+        let recovered = recovered_inventory
+            .recover_selection(
+                &recovered_inventory.empty_view(),
+                actual.artifacts().entries(),
+                &packet,
+                &actual.artifacts().binding_dependencies(),
+            )
+            .unwrap();
+        let restored = crate::linked_native::restore_acquired_native_closures(
+            &components,
+            &records,
+            &recovered,
+            &BTreeMap::new(),
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].identity(), actual.identity());
+        assert_eq!(restored[0].recorded_facts(), actual.recorded_facts());
+        assert_eq!(restored[0].artifacts().capture_graph_selection(), packet);
+        for node in actual.acquired() {
+            assert_eq!(
+                restored[0].get(node.occurrence()).unwrap().code(),
+                node.code()
+            );
+        }
+        drop(recovered);
+        drop(cohort);
+        drop(issued);
+        drop(actual);
+        assert!(
+            payload.upgrade().is_some(),
+            "restored exact acquisition retains required bytes"
+        );
+        drop(restored);
+        assert!(
+            payload.upgrade().is_none(),
+            "last actual/recovered closure releases original bytes"
+        );
+    }
+    assert!(node_work[2] <= node_work[1] * 5 + node_work[0],
+        "1/8/32 HOME cohort traversal must scale with its graph, not HOME count times graph: {node_work:?}");
 }

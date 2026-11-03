@@ -19941,6 +19941,7 @@ pub(crate) fn recover_fixture_compiler_support(
 
 #[cfg(test)]
 mod tests {
+    mod ordered_custody_tests;
     fn world_product_identity_vectors() -> [(
         crate::compiler_world::WorldCellStageIdentity,
         String,
