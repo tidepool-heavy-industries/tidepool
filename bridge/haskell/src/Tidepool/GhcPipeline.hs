@@ -303,7 +303,7 @@ import Tidepool.Timing
   , readMemoTraceEnabled, MemoSelectionState(..), MemoSelectionTrace(..), MemoExecutableTrace(..)
   , emitMemoCycleGraph, emitMemoMissTrace )
 import Tidepool.PreparedJson (JsonSourceOrigins)
-import Tidepool.PreparedStg (PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
+import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
   , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, selectPreparedBodyCaches, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
 import Tidepool.FatIface
   ( FatIfaceCache, newFatIfaceCache, mergeFatIfaceCaches, selectFatIfaceCaches, evictFatIfaceMatching
@@ -2139,14 +2139,15 @@ exactReuseAdmission scope session
     admitted = Set.fromList (map exactModule (scopeValueInterfaces scope))
 
 data CompilerRecoveryCaches = CompilerRecoveryCaches
-  { compilerFatIface :: FatIfaceCache
+  { compilerPackagePreparation :: PackagePreparationContext
+  , compilerFatIface :: FatIfaceCache
   , compilerOwnerIface :: OwnerInterfaceCache
   , compilerPreparedBodies :: PreparedBodyCache
   , compilerOriginalProjections :: OriginalProjectionCache
   }
 
-freshCompilerRecoveryCaches :: IO CompilerRecoveryCaches
-freshCompilerRecoveryCaches = CompilerRecoveryCaches
+freshCompilerRecoveryCaches :: PackagePreparationContext -> IO CompilerRecoveryCaches
+freshCompilerRecoveryCaches packages = CompilerRecoveryCaches packages
   <$> newFatIfaceCache <*> newOwnerInterfaceCache <*> newPreparedBodyCache <*> newOriginalProjectionCache
 
 evictCompilerRecovery :: CompilerRecoveryCaches -> (Module -> Bool) -> IO ()
@@ -10023,8 +10024,6 @@ withResidentCompilerScopes baseIncludes useRequests = do
         exists <- doesDirectoryExist directory
         unless (exists && canonical == directory) (fail "compiler world directory is not its canonical owned directory")
         pure (Just directory)
-    auxiliaryRecovery <- liftIO freshCompilerRecoveryCaches
-    initialRecovery <- liftIO (RecoveryContext <$> RequestUnique.newUnique <*> pure auxiliaryRecovery)
     interpreter <- liftIO (newIORef (CompilerInterpreterState 0 Map.empty))
     packageFinder <- liftIO (newPackageFinderFacts baseEnv)
     boot <- liftIO $ do
@@ -10032,6 +10031,10 @@ withResidentCompilerScopes baseIncludes useRequests = do
       unless (null (eltsHpt (hsc_HPT environment)))
         (throwIO CompilerBootContainsHomeInterfaces)
       pure (CompilerBootContext environment packageFinder)
+    packagePreparation <- liftIO $ case boot of
+      CompilerBootContext environment _ -> newPackagePreparationContext environment
+    auxiliaryRecovery <- liftIO (freshCompilerRecoveryCaches packagePreparation)
+    initialRecovery <- liftIO (RecoveryContext <$> RequestUnique.newUnique <*> pure auxiliaryRecovery)
     originalInputs <- liftIO newExactInputOwner
     universe <- liftIO (newIORef (CompilerUniverse boot Map.empty Map.empty initialRecovery interpreter originalInputs packageAssociation emptyCompilerWorldCache worldDirectory))
     active <- liftIO (newIORef Nothing)
@@ -10611,7 +10614,7 @@ selectCompilerRecoveryCaches timing env packages selected = timeDetailPhase timi
       contexts = [(recoveryContextCaches context,owners) | (context,owners) <- Map.elems grouped]
       packageCaches = recoveryContextCaches packages
       packageOwner owner = not (isHomeUnit (hsc_home_unit env) (moduleUnit owner))
-  homes <- CompilerRecoveryCaches
+  homes <- CompilerRecoveryCaches (compilerPackagePreparation packageCaches)
     <$> timeDetailPhase timing "recovery_cache_selection" "home_fat_interfaces" (selectFatIfaceCaches [(compilerFatIface caches,owners) | (caches,owners) <- contexts])
     <*> timeDetailPhase timing "recovery_cache_selection" "home_owner_interfaces" (selectOwnerInterfaceCaches [(compilerOwnerIface caches,owners) | (caches,owners) <- contexts])
     <*> timeDetailPhase timing "recovery_cache_selection" "home_prepared_bodies" (selectPreparedBodyCaches [(compilerPreparedBodies caches,owners) | (caches,owners) <- contexts])
@@ -10620,7 +10623,7 @@ selectCompilerRecoveryCaches timing env packages selected = timeDetailPhase timi
   emitCount timing "recovery_cache_selection.contexts" (fromIntegral (Map.size grouped))
   -- The fixed package universe is scanned once, after direct home-owner
   -- selection; historical request maps are never scanned per selected module.
-  CompilerRecoveryCaches
+  CompilerRecoveryCaches (compilerPackagePreparation packageCaches)
     <$> timeDetailPhase timing "recovery_cache_selection" "merge_fat_interfaces" (mergeFatIfaceCaches [(compilerFatIface homes,const True),(compilerFatIface packageCaches,packageOwner)])
     <*> timeDetailPhase timing "recovery_cache_selection" "merge_owner_interfaces" (mergeOwnerInterfaceCaches [(compilerOwnerIface homes,const True),(compilerOwnerIface packageCaches,packageOwner)])
     <*> timeDetailPhase timing "recovery_cache_selection" "merge_prepared_bodies" (mergePreparedBodyCaches [(compilerPreparedBodies homes,const True),(compilerPreparedBodies packageCaches,packageOwner)])

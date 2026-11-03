@@ -21,7 +21,8 @@ import GHC.Types.Unique.Set (elementOfUniqSet, nonDetEltsUniqSet, addListToUniqS
 import GHC.Types.Unique (Unique, getKey)
 import System.Environment (lookupEnv)
 import GHC.Core (CoreBind, Bind(..))
-import GHC.Driver.Env (HscEnv)
+import GHC.Driver.Env (HscEnv, hsc_home_unit)
+import GHC.Unit.Home (isHomeUnit)
 import GHC.Types.Id (idType)
 import GHC.Types.Name (Name, nameModule_maybe, nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
@@ -41,7 +42,8 @@ import Tidepool.FatIface
   ( FatIfaceCache, FatIfaceMissing, FatIfaceComponentLookup(..), OwnerInterfaceCache
   , lookupFatIfaceComponents )
 import Tidepool.PreparedStg
-  ( PreparedBodyCache, PreparedModule, pmModule, RecoveredModuleFailure(..)
+  ( PackagePreparationContext, packagePreparationEnvironment, newPreparedComponentUnitsPreparerWithPackages
+  , PreparedBodyCache, PreparedModule, pmModule, RecoveredModuleFailure(..)
   , PreparedComponents, PreparedComponentTask, PreparedUnitKey, PreparedUnitTask, PreparedUnit
   , newPreparedComponentUnitsPreparer, preparedComponentTaskKnown, preparedComponentTaskPending
   , preparedUnitTaskKey, preparedUnitModule, samePreparedUnit, runPreparedUnitTaskWithTiming, finishPreparedComponentTask
@@ -175,14 +177,14 @@ newPreparedRecovery env cache ownerCache bodyCache baseContext home = do
 newPreparedRecoveryWithPackageRoots :: HscEnv -> FatIfaceCache -> OwnerInterfaceCache
   -> PreparedBodyCache -> ProjectionContext
   -> [PreparedModule] -> [Id] -> IO (SymbolIdentity -> IO PreparedRecovery)
-newPreparedRecoveryWithPackageRoots = newPreparedRecoveryUsing (const (pure ())) Nothing Nothing (\_ _ _ -> pure [])
+newPreparedRecoveryWithPackageRoots = newPreparedRecoveryUsing Nothing (const (pure ())) Nothing Nothing (\_ _ _ -> pure [])
 
 -- | All recovery jobs use the request's existing allowance. Module contexts
 -- are acquired by its coordinator before lowering tasks enter the executor.
 newPreparedRecoveryWithExecutor :: CompilerExecutor -> HscEnv -> FatIfaceCache -> OwnerInterfaceCache
   -> PreparedBodyCache -> ProjectionContext
   -> [PreparedModule] -> [Id] -> IO (SymbolIdentity -> IO PreparedRecovery)
-newPreparedRecoveryWithExecutor executor = newPreparedRecoveryUsing (const (pure ())) Nothing (Just executor) (\_ _ _ -> pure [])
+newPreparedRecoveryWithExecutor executor = newPreparedRecoveryUsing Nothing (const (pure ())) Nothing (Just executor) (\_ _ _ -> pure [])
 
 -- The demand owner projects only a quiescent component selection and returns
 -- canonical package roots from actual executable globals. Root growth stays
@@ -192,26 +194,29 @@ newPreparedRecoveryWithDemand :: Maybe CompilerExecutor
   -> HscEnv -> FatIfaceCache -> OwnerInterfaceCache -> PreparedBodyCache
   -> ProjectionContext -> [PreparedModule] -> [Id]
   -> IO (SymbolIdentity -> IO PreparedRecovery)
-newPreparedRecoveryWithDemand = newPreparedRecoveryUsing (const (pure ())) Nothing
+newPreparedRecoveryWithDemand = newPreparedRecoveryUsing Nothing (const (pure ())) Nothing
 
-newPreparedRecoveryWithDemandAndReuse :: (SymbolIdentity -> IO ()) -> Maybe ReuseContext -> Maybe CompilerExecutor
+newPreparedRecoveryWithDemandAndReuse :: PackagePreparationContext -> (SymbolIdentity -> IO ()) -> Maybe ReuseContext -> Maybe CompilerExecutor
   -> (SymbolIdentity -> [Id] -> RecoveredClosure -> IO [Id])
   -> HscEnv -> FatIfaceCache -> OwnerInterfaceCache -> PreparedBodyCache
   -> ProjectionContext -> [PreparedModule] -> [Id]
   -> IO (SymbolIdentity -> IO PreparedRecovery)
-newPreparedRecoveryWithDemandAndReuse = newPreparedRecoveryUsing
+newPreparedRecoveryWithDemandAndReuse packages = newPreparedRecoveryUsing (Just packages)
 
-newPreparedRecoveryUsing :: (SymbolIdentity -> IO ()) -> Maybe ReuseContext -> Maybe CompilerExecutor
+newPreparedRecoveryUsing :: Maybe PackagePreparationContext -> (SymbolIdentity -> IO ()) -> Maybe ReuseContext -> Maybe CompilerExecutor
   -> (SymbolIdentity -> [Id] -> RecoveredClosure -> IO [Id]) -> HscEnv -> FatIfaceCache -> OwnerInterfaceCache
   -> PreparedBodyCache -> ProjectionContext
   -> [PreparedModule] -> [Id] -> IO (SymbolIdentity -> IO PreparedRecovery)
-newPreparedRecoveryUsing checkDependency reuse executor demand env cache ownerCache bodyCache baseContext home initialRoots = do
+newPreparedRecoveryUsing packages checkDependency reuse executor demand env cache ownerCache bodyCache baseContext home initialRoots = do
   timing <- readTimingEnabled
   checking <- isJust <$> lookupEnv "TIDEPOOL_RECOVERY_CHECK"
   let factsOf prepared =
         (preparedModuleReferenceFacts baseContext prepared, preparedModuleReachFacts baseContext prepared)
       homeFacts = [(prepared, factsOf prepared) | prepared <- home]
       homeSeedIndex = prepareHomeSeedIndex home
+      definingEnvironment owner = case packages of
+        Just fixed | not (isHomeUnit (hsc_home_unit env) (moduleUnit owner)) -> packagePreparationEnvironment fixed
+        _ -> env
       runJobs :: (Maybe TaskAttempt -> input -> IO output) -> (input -> IO ()) -> (input -> output -> IO [input]) -> [input] -> IO [output]
       runJobs action started completed inputs = case executor of
         Just shared -> runCompilerWorklistWithAttempt shared (\attempt -> action (Just attempt)) started completed inputs
@@ -223,7 +228,9 @@ newPreparedRecoveryUsing checkDependency reuse executor demand env cache ownerCa
                          loop (pending ++ additions) (output:outputs)
                     in loop inputs []
   factsMemo <- newIORef Map.empty
-  acquireBodies <- newPreparedComponentUnitsPreparer env ownerCache bodyCache
+  acquireBodies <- case packages of
+    Nothing -> newPreparedComponentUnitsPreparer env ownerCache bodyCache
+    Just fixed -> newPreparedComponentUnitsPreparerWithPackages fixed env ownerCache bodyCache
   pure $ \entry -> do
     let homeOwners = Set.fromList (map pmModule home)
         run roots carriedAttempts carriedGroups carriedModules carriedFailures carriedReach = do
@@ -292,10 +299,10 @@ newPreparedRecoveryUsing checkDependency reuse executor demand env cache ownerCa
                     modifyIORef' state (\current -> current
                       { recoveryFailures = recoveryFailures current ++ [MissingHomeImplementation (varName binder)] })
                     pure Nothing
-                | otherwise = Just <$> recoverExactBody env cache binder
+                | otherwise = Just <$> recoverExactBody (maybe env definingEnvironment (nameModule_maybe (varName binder))) cache binder
               acquireOwner current owner = do
                 let version = Map.findWithDefault 0 owner (recoveryVersions current)
-                selected <- lookupFatIfaceComponents env cache owner
+                selected <- lookupFatIfaceComponents (definingEnvironment owner) cache owner
                   (concatMap (map varName . binders) (Map.findWithDefault [] owner (recoveryGroups current)))
                 task <- case selected of
                   FatIfaceComponents components -> acquireBodies (Map.lookup owner (recoveryPrepared current)) components

@@ -96,7 +96,7 @@ import Tidepool.OriginalProductRoots
   , emptyOriginalExternalDemand, requiredOriginalExternalDemandForSeeds
   , reconcileOriginalProducts, unrecoveredExactProducts )
 import Tidepool.PreparedStg (PreparedModule, pmModule, pmYieldSites, pmIdentityResolver
-  , preparedComponentVersion, preparedComponentModules, capturePreparedPackageInterfaces)
+  , preparedComponentVersion, preparedComponentModules, capturePreparedPackageInterfaces, packagePreparationEnvironment)
 import Tidepool.FatIface (fatOriginalOwner)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactSha256)
 import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..))
@@ -939,7 +939,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
                   forM_ (Map.lookup owner known) $ \old -> unless (old == seal)
                     (throwIO (NativePackageSealConflict identity))
                   pure (Map.insert owner seal known)) defining (Map.toAscList obligations)
-                captures <- capturePreparedPackageInterfaces hscEnv (compilerOwnerIface recoveryCaches)
+                captures <- capturePreparedPackageInterfaces (packagePreparationEnvironment (compilerPackagePreparation recoveryCaches)) (compilerOwnerIface recoveryCaches)
                   [(owner,Map.lookup owner expected)
                   | owner <- Set.toAscList (Set.unions [imported,Map.keysSet defining,Map.keysSet expected])]
                   >>= either (fail . show) pure
@@ -962,7 +962,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
             pure identifier
     let checkDependency identity = forM_ (preparedCompilationWorldInputs completion >>= worldCellDependencyBasis) $ \basis ->
           requireUnambiguousDependencySymbols basis (Set.singleton identity)
-    recover <- newPreparedRecoveryWithDemandAndReuse checkDependency (Just (pprReuseContext prepared)) (Just executor) demandPackages
+    recover <- newPreparedRecoveryWithDemandAndReuse (compilerPackagePreparation recoveryCaches) checkDependency (Just (pprReuseContext prepared)) (Just executor) demandPackages
       hscEnv (compilerFatIface recoveryCaches) (compilerOwnerIface recoveryCaches)
       (compilerPreparedBodies recoveryCaches) (withOriginals (contextFor firstTarget)) originalModules []
     artifacts <- forM targets $ \target -> do
