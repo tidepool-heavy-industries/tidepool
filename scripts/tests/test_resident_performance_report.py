@@ -164,7 +164,7 @@ class ResidentPerformanceReport(unittest.TestCase):
                 "message": "compiler daemon ready", "daemon_epoch": str(index),
                 "run_id": f"cold-{index}",
                 "producer": "f" * 64, "daemon_pid": 200 + index,
-                "executable": binary.name, "worker": binary.name,
+                "executable": binary.name, "worker_path": binary.name,
             }})
         samples = []
         for index in range(50):
@@ -342,7 +342,7 @@ class ResidentPerformanceReport(unittest.TestCase):
 
     def test_readiness_rebinding_is_invalid_in_either_order_for_both_analyzers(self):
         changes = {"producer": "0" * 64, "daemon_pid": 999,
-                   "executable": "/other/frontend", "worker": "/other/worker",
+                   "executable": "/other/frontend", "worker_path": "/other/worker",
                    "run_id": "other-run", "socket": "/other/compiler.sock"}
         for actors in (False, True):
             events, accepted = self.readiness_campaign(actors)
@@ -374,7 +374,7 @@ class ResidentPerformanceReport(unittest.TestCase):
 
     def test_readiness_histories_match_independent_owner_set_oracle(self):
         seed = 20261011
-        owner_fields = ("producer", "daemon_pid", "executable", "worker", "run_id", "socket")
+        owner_fields = ("producer", "daemon_pid", "executable", "worker_path", "run_id", "socket")
         coverage = {"conflict": 0, "replay": 0, "distinct_epoch": 0, "before": 0, "after": 0}
         field_coverage = dict.fromkeys(owner_fields, 0)
         for actors in (False, True):
@@ -509,7 +509,7 @@ class ResidentPerformanceReport(unittest.TestCase):
                 "message": "compiler daemon ready", "daemon_epoch": epoch,
                 "run_id": sample["run_id"],
                 "producer": manifest["compiler_producer"], "daemon_pid": 200 + index,
-                "executable": manifest["binary_path"], "worker": manifest["binary_path"],
+                "executable": manifest["binary_path"], "worker_path": manifest["binary_path"],
             }}
             trace_path.write_text(json.dumps(trace) + "\n")
             row = dict(sample)

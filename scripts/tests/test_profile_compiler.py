@@ -325,6 +325,41 @@ class RequestAccountingTests(unittest.TestCase):
             path.write_text("\n".join(json.dumps(row) for row in rows) + "\n" + suffix)
             return profile.request_accounting(path, 7, rss or [], log_complete)
 
+    def test_lifecycle_paths_and_retirement_preserve_resource_completeness(self):
+        rows = self.history([self.event(), self.event("complete")])
+        rows.insert(0, {"fields": {
+            "message": "compiler daemon ready", "daemon_epoch": "epoch",
+            "daemon_pid": 6, "executable": "/compiler/frontend",
+            "worker_path": "/compiler/worker", "workers": 1,
+        }})
+        rows.insert(-1, {"fields": {
+            "line": "tidepool-timing-detail parent=compile phase=project start_ns=10 end_ns=20 wall_ns=10 cpu_ns=7 allocated_bytes=42 gc_cpu_ns=2",
+            "worker": 0,
+        }, "span": self.span()})
+        rows.append({"fields": {
+            "message": "aborted compiler worker retirement observed",
+            "worker_retirement": "Reaped(ExitStatus(unix_wait_status(9)))",
+        }})
+        report = self.analyze(rows)
+        self.assertEqual(report["status"], "observed", report["problems"])
+        resource = report["requests"][0]["resource_spans"]
+        self.assertEqual(len(resource), 1)
+        self.assertEqual(next(profile.trace_rows_from_lines([json.dumps(rows[-3])]))["worker"], 0)
+        self.assertEqual(resource[0]["cpu_ns"], 7)
+        self.assertEqual(resource[0]["allocated_bytes"], 42)
+        self.assertEqual(resource[0]["gc_cpu_ns"], 2)
+
+    def test_malformed_numeric_worker_slot_keeps_resource_analysis_incomplete(self):
+        rows = self.history([self.event(), self.event("complete")])
+        rows.insert(-1, {"fields": {
+            "line": "tidepool-timing-detail parent=compile phase=project start_ns=10 end_ns=20 wall_ns=10",
+            "worker": "/compiler/worker",
+        }, "span": self.span()})
+        report = self.analyze(rows)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["requests"][0]["resource_spans"], [])
+        self.assertTrue(any("invalid trace envelope" in item for item in report["problems"]))
+
     def test_missing_completion_and_cancelled_request_are_not_zero(self):
         missing = self.analyze(self.history([self.event()]))
         request = missing["requests"][0]

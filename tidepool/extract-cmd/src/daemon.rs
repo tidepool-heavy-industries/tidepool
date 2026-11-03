@@ -2668,7 +2668,7 @@ fn serve_inner(
         run_id,
         version = env!("CARGO_PKG_VERSION"),
         executable = %executable.display(),
-        worker = %prepared.selection().display(),
+        worker_path = %prepared.selection().display(),
         producer = %hex(&producer),
         daemon_pid = std::process::id(),
         daemon_epoch = %hex(&epoch),
@@ -5323,7 +5323,7 @@ impl Worker {
             worker,
         };
         tracing::debug!(termination = ?retirement.termination,
-            worker = ?retirement.worker, "aborted compiler worker retirement observed");
+            worker_retirement = ?retirement.worker, "aborted compiler worker retirement observed");
         retirement
     }
 

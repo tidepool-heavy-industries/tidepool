@@ -210,7 +210,7 @@ def retain_daemon_readiness(ready, row, problems):
     if previous is None:
         ready[epoch] = row
         return
-    owner_fields = ("producer", "daemon_pid", "executable", "worker", "run_id", "socket")
+    owner_fields = ("producer", "daemon_pid", "executable", "worker_path", "run_id", "socket")
     changed = [name for name in owner_fields
                if type(previous.get(name)) is not type(row.get(name))
                or previous.get(name) != row.get(name)]
@@ -445,7 +445,7 @@ def analyze(samples, events, manifest):
         if any(ack.get(key) != cleanup.get(key) for key in ("operation_id", "daemon_epoch")) or ack.get("settled_ns") != cleanup.get("started_ns"):
             problems.append(f"cancel cleanup {index} belongs to different acknowledgment evidence")
     for startup in ready.values():
-        for path_key, digest_key in (("executable", "frontend_sha256"), ("worker", "worker_sha256")):
+        for path_key, digest_key in (("executable", "frontend_sha256"), ("worker_path", "worker_sha256")):
             try:
                 path = Path(startup[path_key])
                 digest = file_sha256(path)

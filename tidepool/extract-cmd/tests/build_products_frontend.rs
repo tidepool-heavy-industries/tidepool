@@ -325,6 +325,11 @@ fn owned_daemon_publishes_exact_measurement_identity_and_refuses_inherited_coord
             .filter(|record| record["fields"]["message"] == "compiler daemon ready")
             .collect();
         assert_eq!(ready.len(), 1);
+        assert_eq!(
+            ready[0]["fields"]["worker_path"],
+            worker.to_string_lossy().as_ref()
+        );
+        assert!(ready[0]["fields"].get("worker").is_none());
         for key in ["producer", "daemon_pid", "daemon_epoch"] {
             assert_eq!(ready[0]["fields"][key], live[key]);
         }
