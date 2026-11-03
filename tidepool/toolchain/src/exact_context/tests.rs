@@ -3174,6 +3174,7 @@ fn shared_native_contribution_receipts_encode_once_and_import_across_successors(
         assert_eq!(work.contributions_encoded, 1);
         assert_eq!(work.contribution_nodes_encoded, 64);
         assert_eq!(work.contributions_reused, u64::from(rows - 1));
+        eprintln!("native contribution sharing rows={rows} encoded={} reused={} reachable_nodes_encoded={}", work.contributions_encoded, work.contributions_reused, work.contribution_nodes_encoded);
         assert_contribution_receipts(&first, &maps);
         maps.native_availability.insert(
             ArtifactId([99; 32]),
@@ -3185,6 +3186,7 @@ fn shared_native_contribution_receipts_encode_once_and_import_across_successors(
         assert_eq!(work.contributions_encoded, 0);
         assert_eq!(work.contributions_imported, 1);
         assert_eq!(work.contribution_nodes_encoded, 0);
+        eprintln!("native contribution successor rows={rows} encoded={} imported={} reachable_nodes_encoded={}", work.contributions_encoded, work.contributions_imported, work.contribution_nodes_encoded);
         assert_contribution_receipts(&next, &maps);
         let operation =
             tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
@@ -3329,4 +3331,57 @@ proptest! {
             assert_contribution_receipts(&held, &maps);
         }
     }
+}
+
+#[test]
+fn native_contribution_projection_releases_distinct_unselected_wire_owners() {
+    let (mut maps, values) = contribution_receipt_fixture(32);
+    for (row, value) in [(0, 0), (1, 2), (2, 3)] {
+        maps.native_availability.insert(
+            ArtifactId([row; 32]),
+            contribution_receipt_row(row, &values[value]),
+        );
+    }
+    let held = PublicationNativeFacts::maintain(None, maps.clone()).unwrap();
+    let selected = values[0].identity().unwrap();
+    let excluded = values[2].identity().unwrap();
+    let selected_wire = held.contribution_receipts[&selected].wire.unwrap();
+    let excluded_wire = held.contribution_receipts[&excluded].wire.unwrap();
+    assert_ne!(selected_wire, excluded_wire);
+    let selected_bytes = Arc::downgrade(&held.receipt.frontier.blocks[&selected_wire].bytes);
+    let excluded_bytes = Arc::downgrade(&held.receipt.frontier.blocks[&excluded_wire].bytes);
+    let held_owner = Arc::downgrade(&held);
+    let (projected, _) = held
+        .project(
+            PublicationNativeMapKeys {
+                native_availability: [ArtifactId([0; 32])].into_iter().collect(),
+                offers: maps.offers.keys().copied().collect(),
+                ..Default::default()
+            },
+            &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
+        )
+        .unwrap();
+    maps.native_availability = [(
+        ArtifactId([0; 32]),
+        maps.native_availability[&ArtifactId([0; 32])].clone(),
+    )]
+    .into_iter()
+    .collect();
+    drop(held);
+    assert!(
+        held_owner.upgrade().is_none(),
+        "projection cannot retain predecessor fact owners"
+    );
+    assert!(
+        excluded_bytes.upgrade().is_none(),
+        "unselected distinct receipt bytes are released"
+    );
+    assert!(
+        selected_bytes.upgrade().is_some(),
+        "selected receipt keeps actual bytes without its predecessor"
+    );
+    assert_contribution_receipts(&projected, &maps);
+    assert_eq!(projected.contribution_receipts.len(), 1);
+    drop(projected);
+    assert!(selected_bytes.upgrade().is_none());
 }

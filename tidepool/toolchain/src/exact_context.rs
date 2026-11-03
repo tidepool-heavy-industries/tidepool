@@ -2701,6 +2701,8 @@ impl PublicationNativeFacts {
         } = Self::maintain_native_references::<SnapshotProjectionError>(None, &maps, || {
             crate::host_work::checkpoint()?;
             operation.reserve::<([u8; 32], usize)>(4)?;
+            operation.reserve::<([u8; 32], MaterializedNativeContribution)>(4)?;
+            operation.reserve::<([u8; 32], [usize; 3])>(4)?;
             Ok(())
         })?;
         // Projection visits selected rows only, not every removed predecessor
@@ -2708,17 +2710,18 @@ impl PublicationNativeFacts {
         let contribution_receipts = contribution_receipts
             .into_iter()
             .map(|(id, mut receipt)| {
+                operation.reserve::<([u8; 32], MaterializedNativeContribution)>(4)?;
                 let issued = self
                     .contribution_receipts
                     .get(&id)
                     .ok_or_else(|| malformed("projected native contribution receipt is absent"))?;
                 if receipt.facts != issued.facts {
-                    return Err(malformed("projected native contribution facts differ"));
+                    return Err(malformed("projected native contribution facts differ").into());
                 }
                 receipt.wire = issued.wire;
                 Ok((id, receipt))
             })
-            .collect::<Result<OrdMap<_, _>, SnapshotError>>()?;
+            .collect::<Result<OrdMap<_, _>, SnapshotProjectionError>>()?;
         let mut writer = Materializer::new(&self.receipt.frontier);
         let (root, rw) = writer.project_map_with(&self.receipt.roles, &keys.roles, operation)?;
         let roles = MaterializedMap {
