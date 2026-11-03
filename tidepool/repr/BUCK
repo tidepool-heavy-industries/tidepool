@@ -146,6 +146,7 @@ rust_filegroup(
     mapped_srcs = {
         "//bridge/atomic-write:directory_fault_fixture": "bridge/atomic-write/tests/fixtures/directory_fault.c",
         "Cargo.toml": "tidepool/repr/Cargo.toml",
+        "tests/execution_schema_accepted_encodings.rs": "tidepool/repr/tests/execution_schema_accepted_encodings.rs",
         "tests/execution_schema_codec.rs": "tidepool/repr/tests/execution_schema_codec.rs",
         "tests/execution_schema_contract.rs": "tidepool/repr/tests/execution_schema_contract.rs",
         "tests/extend_checked_equivalence.rs": "tidepool/repr/tests/extend_checked_equivalence.rs",
@@ -182,6 +183,7 @@ tidepool_rust_isolated_test(
         ":tidepool_repr",
     ],
     required_test_modules = [
+        "tidepool/repr/tests/execution_schema_accepted_encodings.rs",
         "tidepool/repr/tests/execution_schema_codec.rs",
         "tidepool/repr/tests/execution_schema_contract.rs",
         "tidepool/repr/tests/extend_checked_equivalence.rs",
@@ -252,6 +254,7 @@ filegroup(
         "tidepool/repr/src/type_graph/cursor.rs": "src/type_graph/cursor.rs",
         "tidepool/repr/src/type_graph/properties.rs": "src/type_graph/properties.rs",
         "tidepool/repr/src/types.rs": "src/types.rs",
+        "tidepool/repr/tests/execution_schema_accepted_encodings.rs": "tests/execution_schema_accepted_encodings.rs",
         "tidepool/repr/tests/execution_schema_codec.rs": "tests/execution_schema_codec.rs",
         "tidepool/repr/tests/execution_schema_contract.rs": "tests/execution_schema_contract.rs",
         "tidepool/repr/tests/extend_checked_equivalence.rs": "tests/extend_checked_equivalence.rs",
