@@ -242,15 +242,16 @@ fn opaque_module_payloads_are_not_cbor_validated_or_canonicalized() {
     ]));
     let mut widened = vec![0x98, 3];
     widened.extend_from_slice(&canonical[1..]);
-    let (products, framing) = parse_module_products_with_framing(
+    let products = parse_module_products_with_framing(
         &widened,
         &requirements,
         InventoryDecodeLimits::default(),
     )
     .unwrap();
     assert_eq!(products[0].interface, interface);
-    assert_eq!(framing, [canonical]);
-    let frame: Value = ciborium::de::from_reader(framing[0].as_slice()).unwrap();
+    assert_eq!(products.len(), 1);
+    assert_eq!(products[0].framing(), canonical);
+    let frame: Value = ciborium::de::from_reader(products[0].framing()).unwrap();
     let Value::Array(header) = frame else {
         panic!("header")
     };
@@ -287,5 +288,49 @@ fn negative_bignum_i128_overflow_precedes_typed_version_refusal() {
             parse_program(&encoded(&value), &requirements, DecodeLimits::default()),
             Err(ParseError::UnsupportedVersion(10))
         );
+    }
+}
+
+#[test]
+fn normalized_module_limit_precedes_nonbyte_group_type_refusal() {
+    let (_, _, requirements) = fixture();
+    let malformed = [
+        Value::Text("x".repeat(2048)),
+        Value::Array(vec![number(0); 1024]),
+        big(2, vec![0; 2048]),
+        Value::Float(0.5),
+    ];
+    for (case, group) in malformed.into_iter().enumerate() {
+        let row = Value::Array(vec![
+            Value::Text("fixture".into()),
+            Value::Text("Fixture".into()),
+            Value::Bytes(vec![0x5a; 1024]),
+            Value::Array(vec![group]),
+        ]);
+        let bytes = encoded(&Value::Array(vec![
+            Value::Text("TPMOD".into()),
+            number(1),
+            Value::Array(vec![row]),
+        ]));
+        let high = InventoryDecodeLimits {
+            max_module_bytes: 1 << 20,
+            ..InventoryDecodeLimits::default()
+        };
+        assert!(
+            matches!(parse_module_products_with_framing(&bytes, &requirements, high), Err(ParseError::Malformed(detail)) if detail == "projected group requires bytes")
+        );
+        let low = InventoryDecodeLimits {
+            max_module_bytes: 128,
+            ..InventoryDecodeLimits::default()
+        };
+        let refusal = parse_module_products_with_framing(&bytes, &requirements, low);
+        match refusal {
+            Err(ParseError::ModuleByteLimit { limit, actual }) => {
+                assert_eq!(limit, 128);
+                assert_eq!(actual, 1053);
+                eprintln!("normalized-module-precedence case={case} limit={limit} actual={actual}");
+            }
+            other => panic!("module limit must precede group type: {other:?}"),
+        }
     }
 }

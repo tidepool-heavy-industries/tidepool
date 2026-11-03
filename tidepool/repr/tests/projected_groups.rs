@@ -69,15 +69,16 @@ fn module_framing_normalizes_outer_widths_and_preserves_opaque_group_bytes() {
     for value in &fields[1..] {
         ciborium::ser::into_writer(value, &mut widened).unwrap();
     }
-    let (products, frames) = parse_module_products_with_framing(
+    let products = parse_module_products_with_framing(
         &widened,
         &requirements,
         InventoryDecodeLimits::default(),
     )
     .unwrap();
     assert_eq!(products[0].interface, [0x42, 0x00, 0xff]);
-    assert_eq!(frames, [singleton.clone()]);
-    let Value::Array(header) = ciborium::de::from_reader(frames[0].as_slice()).unwrap() else {
+    assert_eq!(products.len(), 1);
+    assert_eq!(products[0].framing(), singleton);
+    let Value::Array(header) = ciborium::de::from_reader(products[0].framing()).unwrap() else {
         unreachable!()
     };
     assert_eq!(
@@ -92,13 +93,13 @@ fn module_framing_normalizes_outer_widths_and_preserves_opaque_group_bytes() {
     ]);
     let mut combined = Vec::new();
     ciborium::ser::into_writer(&("TPMOD", 1u64, [&row, &unrelated]), &mut combined).unwrap();
-    let (_, frames) = parse_module_products_with_framing(
+    let products = parse_module_products_with_framing(
         &combined,
         &requirements,
         InventoryDecodeLimits::default(),
     )
     .unwrap();
-    assert_eq!(frames[0], singleton);
+    assert_eq!(products[0].framing(), singleton);
     let mut limits = InventoryDecodeLimits::default();
     limits.max_bytes = widened.len() - 1;
     assert!(matches!(
@@ -133,14 +134,13 @@ fn large_module_product_fits_default_work_ceiling_within_admitted_bytes() {
         max_module_bytes: 64 << 20,
         ..InventoryDecodeLimits::default()
     };
-    let (products, frames) =
-        parse_module_products_with_framing(&bytes, &requirements, limits).unwrap();
+    let products = parse_module_products_with_framing(&bytes, &requirements, limits).unwrap();
     assert_eq!(products.len(), 1);
     assert_eq!(products[0].groups.len(), 1);
     assert_eq!(products[0].interface.len(), interface_len);
     assert!(products[0].interface.iter().all(|byte| *byte == 0x5a));
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0], bytes);
+    assert_eq!(products.len(), 1);
+    assert_eq!(products[0].framing(), bytes);
     assert!(matches!(
         parse_module_products_with_framing(
             &bytes,
@@ -451,10 +451,10 @@ fn module_product_groups_share_one_operation_work_budget() {
         ),
         Err(ParseError::LimitExceeded("work")),
     );
-    let (_, frames) =
+    let products =
         parse_module_products_with_framing(&combined, &required, InventoryDecodeLimits::default())
             .unwrap();
-    assert_eq!(frames.len(), 2);
+    assert_eq!(products.len(), 2);
     assert_eq!(products.len(), 2);
     assert!(products.iter().all(|product| product.groups.len() == 1));
 }

@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub mod encoding;
 mod shared_content;
 pub(crate) mod symbol;
+mod wire;
 use shared_content::SharedContent;
 
 use crate::session_ids::SessionVarId;
@@ -1585,6 +1586,12 @@ pub struct RawModuleProduct {
     pub groups: Vec<ProjectedGroup>,
 }
 
+impl AsRef<RawModuleProduct> for RawModuleProduct {
+    fn as_ref(&self) -> &RawModuleProduct {
+        self
+    }
+}
+
 /// Read the worker sidecar that atomically pairs skinny interfaces with
 /// neutral definitions. Every group crosses the normal bounded semantic
 /// validator before the bundle is returned.
@@ -1602,8 +1609,38 @@ pub fn parse_module_products_with_framing(
     bytes: &[u8],
     requirements: &ProgramRequirements,
     limits: InventoryDecodeLimits,
-) -> Result<(Vec<RawModuleProduct>, Vec<Vec<u8>>), ParseError> {
+) -> Result<Vec<FramedModuleProduct>, ParseError> {
     InventoryOperation::new(limits).parse_module_products_with_framing(bytes, requirements)
+}
+
+/// A module and its canonical singleton framing issued by one bounded decode.
+/// The framing retains the original opaque interface and group byte strings.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FramedModuleProduct {
+    product: RawModuleProduct,
+    framing: Vec<u8>,
+}
+impl FramedModuleProduct {
+    pub fn product(&self) -> &RawModuleProduct {
+        &self.product
+    }
+    pub fn framing(&self) -> &[u8] {
+        &self.framing
+    }
+    pub fn into_parts(self) -> (RawModuleProduct, Vec<u8>) {
+        (self.product, self.framing)
+    }
+}
+impl AsRef<RawModuleProduct> for FramedModuleProduct {
+    fn as_ref(&self) -> &RawModuleProduct {
+        &self.product
+    }
+}
+impl std::ops::Deref for FramedModuleProduct {
+    type Target = RawModuleProduct;
+    fn deref(&self) -> &Self::Target {
+        &self.product
+    }
 }
 
 /// Resource policy for an inventory of independently bounded original owners.
@@ -1771,106 +1808,51 @@ impl InventoryOperation {
             .budget
             .lock()
             .map_err(|_| ParseError::LimitExceeded("accounting owner"))?;
-        parse_module_products_inner(bytes, requirements, self.limits, &mut *budget, |_, _, _| {
-            Ok(())
-        })
+        parse_module_products_inner(
+            bytes,
+            requirements,
+            self.limits,
+            &mut *budget,
+            |product, _, _, _| Ok(product),
+        )
     }
 
     pub fn parse_module_products_with_framing(
         &self,
         bytes: &[u8],
         requirements: &ProgramRequirements,
-    ) -> Result<(Vec<RawModuleProduct>, Vec<Vec<u8>>), ParseError> {
-        let mut sidecars = Vec::new();
+    ) -> Result<Vec<FramedModuleProduct>, ParseError> {
         let mut budget = self
             .budget
             .lock()
             .map_err(|_| ParseError::LimitExceeded("accounting owner"))?;
-        let products = parse_module_products_inner(
+        parse_module_products_inner(
             bytes,
             requirements,
             self.limits,
-            &mut *budget,
-            |row, size, budget| {
-                budget.charge(size)?;
-                budget.reserve::<Vec<u8>>(1)?;
-                let mut singleton = Vec::with_capacity(size);
-                ciborium::ser::into_writer(
-                    &("TPMOD", MODULE_PRODUCTS_VERSION, [row]),
-                    &mut singleton,
-                )
-                .map_err(|error| {
-                    ParseError::Malformed(format!("module product framing: {error}"))
-                })?;
-                sidecars.push(singleton);
-                Ok(())
+            &mut budget,
+            |product, row, size, budget| {
+                Ok(FramedModuleProduct {
+                    product,
+                    framing: wire::normalized_module_bytes(row, size, budget)?,
+                })
             },
-        )?;
-        Ok((products, sidecars))
+        )
     }
 }
 
-/// Count the existing serde encoding before allocating a normalized row.
-struct CountingWriter<'a> {
-    bytes: usize,
-    limit: usize,
-    budget: &'a mut OperationBudget,
-    error: Option<ParseError>,
-}
-impl std::io::Write for CountingWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.bytes = self
-            .bytes
-            .checked_add(bytes.len())
-            .ok_or_else(|| std::io::Error::other("module byte count overflow"))?;
-        if self.bytes > self.limit {
-            return Err(std::io::Error::other("module byte limit"));
-        }
-        if let Err(error) = self.budget.charge(bytes.len()) {
-            self.error = Some(error);
-            return Err(std::io::Error::other("counting work limit"));
-        }
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn normalized_module_size(
-    row: &ciborium::value::Value,
-    limit: usize,
-    budget: &mut OperationBudget,
-) -> Result<usize, ParseError> {
-    let mut writer = CountingWriter {
-        bytes: 0,
-        limit,
-        budget,
-        error: None,
-    };
-    if ciborium::ser::into_writer(&("TPMOD", MODULE_PRODUCTS_VERSION, [row]), &mut writer).is_err()
-    {
-        return Err(writer.error.take().unwrap_or(ParseError::ModuleByteLimit {
-            limit,
-            actual: writer.bytes,
-        }));
-    }
-    Ok(writer.bytes)
-}
-
-fn parse_module_products_inner(
+fn parse_module_products_inner<T>(
     bytes: &[u8],
     requirements: &ProgramRequirements,
     inventory: InventoryDecodeLimits,
     budget: &mut OperationBudget,
-    mut normalized_row: impl FnMut(
-        &ciborium::value::Value,
+    mut finish: impl FnMut(
+        RawModuleProduct,
+        wire::Item<'_>,
         usize,
         &mut OperationBudget,
-    ) -> Result<(), ParseError>,
-) -> Result<Vec<RawModuleProduct>, ParseError> {
-    use ciborium::value::Value;
-
+    ) -> Result<T, ParseError>,
+) -> Result<Vec<T>, ParseError> {
     if bytes.len() > inventory.max_bytes {
         return Err(ParseError::InventoryByteLimit {
             limit: inventory.max_bytes,
@@ -1878,44 +1860,36 @@ fn parse_module_products_inner(
         });
     }
     let limits = inventory.program;
-    let outer_limits = DecodeLimits {
-        max_bytes: inventory.max_bytes,
-        ..limits
-    };
-    let Value::Array(header) = codec::decode_value(bytes, outer_limits, budget)? else {
-        return Err(ParseError::Malformed(
-            "module products require an array".into(),
-        ));
-    };
+    let item = wire::preflight(bytes, inventory.max_bytes, budget)?;
+    let header = item
+        .record(budget)?
+        .ok_or_else(|| ParseError::Malformed("module products require an array".into()))?;
     if header.len() != 3
-        || header[0] != Value::Text("TPMOD".into())
-        || header[1] != Value::Integer(MODULE_PRODUCTS_VERSION.into())
+        || header[0].text() != Some("TPMOD")
+        || header[1].unsigned() != Some(MODULE_PRODUCTS_VERSION)
     {
         return Err(ParseError::Malformed(
             "unsupported module products header".into(),
         ));
     }
-    let Value::Array(modules) = &header[2] else {
-        return Err(ParseError::Malformed(
-            "module products require modules".into(),
-        ));
-    };
-    budget.reserve::<RawModuleProduct>(modules.len())?;
+    let mut modules = header[2]
+        .array()
+        .ok_or_else(|| ParseError::Malformed("module products require modules".into()))?;
+    budget.reserve::<T>(modules.len())?;
     let mut seen_modules = std::collections::BTreeSet::new();
     let mut output = Vec::with_capacity(modules.len());
-    for module in modules {
-        let Value::Array(fields) = module else {
-            return Err(ParseError::Malformed(
-                "module product requires an array".into(),
-            ));
-        };
-        let [Value::Text(unit), Value::Text(name), Value::Bytes(interface), Value::Array(groups)] =
-            fields.as_slice()
-        else {
-            return Err(ParseError::Malformed(
-                "invalid module product fields".into(),
-            ));
-        };
+    while let Some(module) = modules.next(budget)? {
+        let fields = module
+            .record(budget)?
+            .ok_or_else(|| ParseError::Malformed("module product requires an array".into()))?;
+        let invalid = || ParseError::Malformed("invalid module product fields".into());
+        if fields.len() != 4 {
+            return Err(invalid());
+        }
+        let unit = fields[0].text().ok_or_else(invalid)?;
+        let name = fields[1].text().ok_or_else(invalid)?;
+        let interface = fields[2].bytes().ok_or_else(invalid)?;
+        let mut groups = fields[3].array().ok_or_else(invalid)?;
         if unit.is_empty()
             || name.is_empty()
             || interface.is_empty()
@@ -1926,29 +1900,26 @@ fn parse_module_products_inner(
                 "invalid module product identity or interface".into(),
             ));
         }
-        let identity_bytes = unit
-            .len()
-            .checked_add(name.len())
-            .ok_or(ParseError::LimitExceeded("work"))?;
-        budget.charge(identity_bytes)?;
-        if !seen_modules.insert((unit.clone(), name.clone())) {
+        // Duplicate indexes borrow input identities; they never copy opaque blobs.
+        budget.reserve::<(&str, &str)>(1)?;
+        if !seen_modules.insert((unit, name)) {
             return Err(ParseError::DuplicateDefinition(format!(
                 "module {unit}:{name}"
             )));
         }
-        let normalized_size = normalized_module_size(module, inventory.max_module_bytes, budget)?;
+        let normalized_size =
+            wire::normalized_module_size(module, inventory.max_module_bytes, budget)?;
         budget.reserve::<ProjectedGroup>(groups.len())?;
         let mut seen_ordinals = std::collections::BTreeSet::new();
         let mut seen_binders = std::collections::BTreeSet::new();
         let mut projected = Vec::with_capacity(groups.len());
-        for group in groups {
-            let Value::Bytes(group_bytes) = group else {
-                return Err(ParseError::Malformed(
-                    "projected group requires bytes".into(),
-                ));
-            };
+        while let Some(group) = groups.next(budget)? {
+            let group_bytes = group
+                .bytes()
+                .ok_or_else(|| ParseError::Malformed("projected group requires bytes".into()))?;
             let parsed =
                 parse_projected_group_with_budget(group_bytes, requirements, limits, budget)?;
+            budget.reserve::<u32>(1)?;
             if !seen_ordinals.insert(parsed.original_ordinal()) {
                 return Err(ParseError::DuplicateDefinition(
                     "original group ordinal".into(),
@@ -1956,8 +1927,8 @@ fn parse_module_products_inner(
             }
             for binder in parsed.binders() {
                 budget.charge_symbol_copy(binder)?;
-                if binder.unit != *unit
-                    || binder.module != *name
+                if binder.unit != unit
+                    || binder.module != name
                     || !seen_binders.insert(binder.clone())
                 {
                     return Err(ParseError::InvalidReference(format!(
@@ -1967,18 +1938,22 @@ fn parse_module_products_inner(
             }
             projected.push(parsed);
         }
-        normalized_row(module, normalized_size, budget)?;
+        let identity_bytes = unit
+            .len()
+            .checked_add(name.len())
+            .ok_or(ParseError::LimitExceeded("work"))?;
         budget.charge(
             identity_bytes
                 .checked_add(interface.len())
                 .ok_or(ParseError::LimitExceeded("work"))?,
         )?;
-        output.push(RawModuleProduct {
-            unit: unit.clone(),
-            module: name.clone(),
-            interface: interface.clone(),
+        let product = RawModuleProduct {
+            unit: unit.to_owned(),
+            module: name.to_owned(),
+            interface: interface.to_vec(),
             groups: projected,
-        });
+        };
+        output.push(finish(product, module, normalized_size, budget)?);
     }
     Ok(output)
 }

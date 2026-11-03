@@ -3051,7 +3051,8 @@ fn seal_turn_outputs_with_validation(
             source,
             version_origin,
             &certified.data().recovery_products,
-        );
+        )
+        .map_err(compiler_evidence_failure)?;
         module_candidates::publish_prepared(publication)?;
     } else if publication == OriginalOutputPublication::Transaction {
         module_candidates::record_exact_context_publication_skip(fresh_products.products());
@@ -4724,10 +4725,16 @@ fn compile_invocation_inner(
                     },
                 ),
                 &certified.data().recovery_products,
-            );
+            )
+            .map_err(compiler_evidence_failure)?;
             (products, Some(publication))
         } else {
-            (fresh_products.into_products(), None)
+            (
+                fresh_products
+                    .into_products()
+                    .map_err(compiler_evidence_failure)?,
+                None,
+            )
         };
         let mut artifacts = assemble_with_products(
             &meta_bytes,

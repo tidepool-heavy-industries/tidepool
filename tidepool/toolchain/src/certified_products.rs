@@ -13,8 +13,9 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 use tidepool_repr::execution_schema::parse_module_products;
 use tidepool_repr::execution_schema::{
-    CachedHomeOwner, GlobalDecl, InventoryOperation, ModuleVersion, PreparedProgram,
-    ProjectedGroup, RawModuleProduct, ResultContract, RuntimeRep, Signature, SymbolIdentity,
+    CachedHomeOwner, FramedModuleProduct, GlobalDecl, InventoryOperation, ModuleVersion,
+    PreparedProgram, ProjectedGroup, RawModuleProduct, ResultContract, RuntimeRep, Signature,
+    SymbolIdentity,
 };
 
 mod original_packages;
@@ -5069,12 +5070,13 @@ fn ready_source_sha(
 }
 
 fn matching_product<'a>(
-    products: &'a [RawModuleProduct],
+    products: &'a [impl AsRef<RawModuleProduct>],
     unit: &str,
     module: &str,
 ) -> CertResult<&'a RawModuleProduct> {
     let matching: Vec<_> = products
         .iter()
+        .map(AsRef::as_ref)
         .filter(|product| product.unit == unit && product.module == module)
         .collect();
     let [product] = matching.as_slice() else {
@@ -13529,8 +13531,7 @@ pub(crate) struct ParsedModuleProducts {
     operation: Arc<InventoryOperation>,
     bytes: Arc<[u8]>,
     package_bundle: Arc<[u8]>,
-    products: Vec<RawModuleProduct>,
-    sidecars: Vec<Vec<u8>>,
+    products: Vec<FramedModuleProduct>,
     package_imports: Option<BTreeMap<(String, String), Vec<u8>>>,
 }
 
@@ -13555,8 +13556,7 @@ impl ParsedModuleProducts {
 
         let requirements = crate::prepared_artifact::production_requirements()
             .map_err(|_| CertificationError::Mismatch("production requirements"))?;
-        let (products, sidecars) =
-            operation.parse_module_products_with_framing(bytes, &requirements)?;
+        let products = operation.parse_module_products_with_framing(bytes, &requirements)?;
         let package_imports = crate::module_candidates::split_package_imports_with_operation(
             package_bundle,
             &products,
@@ -13569,7 +13569,6 @@ impl ParsedModuleProducts {
             bytes: Arc::from(bytes),
             package_bundle: Arc::from(package_bundle),
             products,
-            sidecars,
             package_imports,
         })
     }
@@ -13578,7 +13577,7 @@ impl ParsedModuleProducts {
     /// recursive-group definitions remain their existing immutable shared data.
     pub(crate) fn copy_for_publication(&self) -> CertResult<Self> {
         self.operation
-            .reserve::<RawModuleProduct>(self.products.len())?;
+            .reserve::<FramedModuleProduct>(self.products.len())?;
         for product in &self.products {
             self.operation.charge(product.unit.len())?;
             self.operation.charge(product.module.len())?;
@@ -13586,9 +13585,8 @@ impl ParsedModuleProducts {
             self.operation
                 .reserve::<tidepool_repr::execution_schema::ProjectedGroup>(product.groups.len())?;
         }
-        self.operation.reserve::<Vec<u8>>(self.sidecars.len())?;
-        for bytes in &self.sidecars {
-            self.operation.charge(bytes.len())?;
+        for product in &self.products {
+            self.operation.charge(product.framing().len())?;
         }
         if let Some(packages) = &self.package_imports {
             self.operation
@@ -13604,7 +13602,6 @@ impl ParsedModuleProducts {
             bytes: self.bytes.clone(),
             package_bundle: self.package_bundle.clone(),
             products: self.products.clone(),
-            sidecars: self.sidecars.clone(),
             package_imports: self.package_imports.clone(),
         })
     }
@@ -13613,46 +13610,45 @@ impl ParsedModuleProducts {
         self.bytes.len()
     }
 
-    pub(crate) fn products(&self) -> &[RawModuleProduct] {
+    pub(crate) fn products(&self) -> &[FramedModuleProduct] {
         &self.products
     }
 
-    pub(crate) fn into_products(self) -> Vec<RawModuleProduct> {
-        self.products
+    pub(crate) fn into_products(self) -> CertResult<Vec<RawModuleProduct>> {
+        self.operation
+            .reserve::<RawModuleProduct>(self.products.len())?;
+        Ok(self
+            .products
+            .into_iter()
+            .map(|product| product.into_parts().0)
+            .collect())
     }
 
     pub(crate) fn into_publication_parts(
         self,
     ) -> (
         Arc<InventoryOperation>,
-        Vec<RawModuleProduct>,
-        Vec<Vec<u8>>,
+        Vec<FramedModuleProduct>,
         Option<BTreeMap<(String, String), Vec<u8>>>,
     ) {
-        (
-            self.operation,
-            self.products,
-            self.sidecars,
-            self.package_imports,
-        )
+        (self.operation, self.products, self.package_imports)
     }
 
     fn sidecars(&self) -> CertResult<BTreeMap<(String, String), &[u8]>> {
         if self
-            .sidecars
+            .products
             .iter()
-            .any(|bytes| bytes.len() > self.operation.limits().max_module_bytes)
+            .any(|product| product.framing().len() > self.operation.limits().max_module_bytes)
         {
             return Err(CertificationError::Mismatch("fresh module product framing"));
         }
         Ok(self
             .products
             .iter()
-            .zip(&self.sidecars)
-            .map(|(product, bytes)| {
+            .map(|product| {
                 (
                     (product.unit.clone(), product.module.clone()),
-                    bytes.as_slice(),
+                    product.framing(),
                 )
             })
             .collect())
@@ -33069,7 +33065,7 @@ pub(crate) mod tests {
         let mut product_bytes = Vec::new();
         ciborium::ser::into_writer(&value, &mut product_bytes).unwrap();
         let parsed = ParsedModuleProducts::decode(&product_bytes, b"").unwrap();
-        let product = parsed.products()[0].clone();
+        let product = parsed.products()[0].product().clone();
         let mut roots: Value =
             ciborium::de::from_reader(empty_package_bundle().as_slice()).unwrap();
         let roots = roots.as_array_mut().unwrap()[2].as_array_mut().unwrap()[0]
@@ -33930,7 +33926,7 @@ pub(crate) mod tests {
                 ))
             ));
             let product = &parsed.products()[0];
-            let native = &parsed.sidecars[0];
+            let native = &parsed.products[0].framing();
             let packages =
                 &parsed.package_imports.as_ref().unwrap()[&("main".into(), "Fresh".into())];
             let owner = CachedHomeOwner {
@@ -34011,7 +34007,8 @@ pub(crate) mod tests {
             source,
             version_origin,
             &original.data().recovery_products,
-        );
+        )
+        .unwrap();
         publish_prepared(publication).unwrap();
         let scratch = root.path().join("offer");
         let selected = select_configured(&producer, &include, &scratch)
@@ -34384,7 +34381,8 @@ pub(crate) mod tests {
                     source,
                     CandidateVersionOrigin::Ordinary,
                     &issued.data().recovery_products,
-                );
+                )
+                .unwrap();
                 publish_prepared(publication).unwrap();
                 let fixture =
                     select_configured(&producer, &include, &root.path().join("two-owner-offer"))
@@ -34791,7 +34789,7 @@ pub(crate) mod tests {
                     value_text("main"),
                     value_text("Fresh"),
                     value_text(hex(&sha(canonical.certificate_bytes()))),
-                    value_text(hex(&sha(&parsed.sidecars[0]))),
+                    value_text(hex(&sha(&parsed.products[0].framing()))),
                     value_text(hex(&sha(package_bytes))),
                     value_array([7_u32, 11].into_iter().map(|ordinal| {
                         value_array([Value::Integer(ordinal.into()), value_array([])])
@@ -34813,7 +34811,7 @@ pub(crate) mod tests {
                 module: "Fresh".into(),
                 module_version: ModuleVersion(hash.finalize().into()),
                 skinny_iface_sha256: sha(&[0x42]),
-                product_sha256: sha(&parsed.sidecars[0]),
+                product_sha256: sha(&parsed.products[0].framing()),
             };
             if body_tag == 0 {
                 if let Some(first) = &first_promoted {
@@ -36023,7 +36021,7 @@ None,
                 .admit_source(&input, source, &evidence_bytes)
                 .unwrap();
             let exact = (&request).product_admission(&source_admission);
-            let native = &parsed.sidecars[0];
+            let native = &parsed.products[0].framing();
             let package_bytes =
                 &parsed.package_imports.as_ref().unwrap()[&("main".into(), "Fresh".into())];
             let owner = CachedHomeOwner {
@@ -36384,7 +36382,8 @@ None,
                         semantic_sha256: request.semantic_sha256,
                     },
                     &certified.data().recovery_products,
-                );
+                )
+                .unwrap();
                 publish_prepared(publication).unwrap();
                 let candidate =
                     select_configured(&producer, &include, &directory.join("cached-offer"))
@@ -36904,9 +36903,12 @@ None,
         assert!(Arc::ptr_eq(&parsed.package_bundle, &copy.package_bundle));
         assert!(Arc::ptr_eq(&parsed.operation, &copy.operation));
         assert_eq!(parsed.products, copy.products);
-        assert_eq!(parsed.sidecars, copy.sidecars);
+        assert_eq!(parsed.sidecars().unwrap(), copy.sidecars().unwrap());
         assert_eq!(parsed.package_imports, copy.package_imports);
-        assert_ne!(parsed.sidecars[0].as_ptr(), copy.sidecars[0].as_ptr());
+        assert_ne!(
+            parsed.products[0].framing().as_ptr(),
+            copy.products[0].framing().as_ptr()
+        );
         assert!(parsed.operation.work_usage().unwrap().0 > spent);
         let remaining = parsed.operation.work_usage().unwrap().1;
         parsed.operation.charge(remaining).unwrap();
@@ -36917,6 +36919,12 @@ None,
             ))
         ));
         assert_eq!(parsed.operation.work_usage().unwrap().1, 0);
+        assert!(matches!(
+            copy.into_products(),
+            Err(CertificationError::Product(
+                tidepool_repr::execution_schema::ParseError::LimitExceeded("work")
+            ))
+        ));
     }
 
     #[test]

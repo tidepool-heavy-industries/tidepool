@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use ciborium::value::Value;
 
+use super::wire::{Item, Record};
+
 use super::{
     Alternative, AlternativePattern, Architecture, Atom, CaseKind, CheckedLayout, ConstructorDecl,
     ConstructorId, ConstructorIdentity, ConstructorReply, DecodeLimits, Endianness, Expr,
@@ -192,7 +194,7 @@ pub(super) fn encode_type_graph_value(graph: &TypeGraph) -> Value {
 
 // Flat schema records have bounded container nesting regardless of program
 // depth. This is a malformed-wire guard, not an expression complexity limit.
-const MAX_CONTAINER_NESTING: usize = 32;
+use super::wire::{scan_value_item as scan_item, MAX_CONTAINER_NESTING};
 
 /// Decode only the closed flat CBOR grammar into an unpublished wire value.
 /// Semantic validation and construction publication remain in `decode`.
@@ -201,7 +203,7 @@ pub(super) fn decode_wire(
     limits: DecodeLimits,
     budget: &mut OperationBudget,
 ) -> Result<WireProgram, ParseError> {
-    let value = decode_value(bytes, limits, budget)?;
+    let value = super::wire::preflight(bytes, limits.max_bytes, budget)?;
     Decoder::new(limits, budget).program(&value)
 }
 
@@ -212,7 +214,8 @@ pub(super) fn decode_group_wire(
     limits: DecodeLimits,
     budget: &mut OperationBudget,
 ) -> Result<(u32, Vec<SymbolIdentity>, ProgramDefinitions), ParseError> {
-    let Value::Array(fields) = decode_value(bytes, limits, budget)? else {
+    let value = super::wire::preflight(bytes, limits.max_bytes, budget)?;
+    let Some(fields) = value.record(budget)? else {
         return Err(malformed("projected group", "array"));
     };
     if fields.len() != 19 || text_raw(&fields[0], "group magic")? != "TPGRP" {
@@ -233,7 +236,8 @@ pub(super) fn decode_group_wire(
             "projected group has no binders".into(),
         ));
     }
-    let definitions = decoder.definitions(&fields[4..].iter().collect::<Vec<_>>())?;
+    let definition_fields: [&Item<'_>; 15] = std::array::from_fn(|index| &fields[index + 4]);
+    let definitions = decoder.definitions(&definition_fields)?;
     let top_symbols: std::collections::BTreeSet<_> = definitions
         .bindings
         .iter()
@@ -285,105 +289,6 @@ pub(super) fn decode_value(
     Ok(value)
 }
 
-/// Walk one complete CBOR item, rejecting indefinite containers before
-/// `ciborium::Value` erases that distinction.
-fn scan_item(bytes: &[u8], budget: &mut OperationBudget) -> Result<usize, ParseError> {
-    let mut remaining = vec![1_u64];
-    let mut offset = 0_usize;
-    while let Some(items) = remaining.last_mut() {
-        if *items == 0 {
-            remaining.pop();
-            continue;
-        }
-        *items -= 1;
-        budget.charge(1)?;
-        let initial = *bytes.get(offset).ok_or(ParseError::Truncated)?;
-        let major = initial >> 5;
-        let additional = initial & 0x1f;
-        if additional == 31 {
-            return Err(ParseError::Malformed(
-                "indefinite-length CBOR is not supported".into(),
-            ));
-        }
-        let (argument, head) = cbor_argument(bytes, offset, additional)?;
-        offset = offset
-            .checked_add(head)
-            .ok_or(ParseError::LimitExceeded("work"))?;
-        let children = match major {
-            0 | 1 | 7 => 0,
-            2 | 3 => {
-                // Reserve raw Value payload copies before ciborium allocates.
-                budget.charge(
-                    usize::try_from(argument).map_err(|_| ParseError::LimitExceeded("work"))?,
-                )?;
-                offset = offset
-                    .checked_add(
-                        usize::try_from(argument).map_err(|_| ParseError::LimitExceeded("work"))?,
-                    )
-                    .filter(|end| *end <= bytes.len())
-                    .ok_or(ParseError::Truncated)?;
-                0
-            }
-            4 => {
-                budget.reserve::<Value>(
-                    usize::try_from(argument).map_err(|_| ParseError::LimitExceeded("work"))?,
-                )?;
-                argument
-            }
-            5 => {
-                budget.reserve::<(Value, Value)>(
-                    usize::try_from(argument).map_err(|_| ParseError::LimitExceeded("work"))?,
-                )?;
-                argument
-                    .checked_mul(2)
-                    .ok_or(ParseError::LimitExceeded("work"))?
-            }
-            6 => 1,
-            _ => return Err(ParseError::Malformed("invalid CBOR major type".into())),
-        };
-        if children != 0 {
-            if remaining.len() >= MAX_CONTAINER_NESTING {
-                return Err(ParseError::Malformed(
-                    "flat schema container nesting exceeded".into(),
-                ));
-            }
-            remaining.push(children);
-        }
-    }
-    Ok(offset)
-}
-
-fn cbor_argument(bytes: &[u8], offset: usize, additional: u8) -> Result<(u64, usize), ParseError> {
-    let read = |count: usize| {
-        let start = offset + 1;
-        let end = start.checked_add(count).ok_or(ParseError::Truncated)?;
-        bytes.get(start..end).ok_or(ParseError::Truncated)
-    };
-    match additional {
-        value @ 0..=23 => Ok((u64::from(value), 1)),
-        24 => Ok((u64::from(read(1)?[0]), 2)),
-        25 => Ok((
-            u64::from(u16::from_be_bytes(
-                read(2)?.try_into().map_err(|_| ParseError::Truncated)?,
-            )),
-            3,
-        )),
-        26 => Ok((
-            u64::from(u32::from_be_bytes(
-                read(4)?.try_into().map_err(|_| ParseError::Truncated)?,
-            )),
-            5,
-        )),
-        27 => Ok((
-            u64::from_be_bytes(read(8)?.try_into().map_err(|_| ParseError::Truncated)?),
-            9,
-        )),
-        _ => Err(ParseError::Malformed(
-            "reserved CBOR additional information".into(),
-        )),
-    }
-}
-
 struct Decoder<'a> {
     limits: DecodeLimits,
     nodes: usize,
@@ -429,8 +334,8 @@ impl<'a> Decoder<'a> {
         self.charge(len)
     }
 
-    fn program(&mut self, value: &Value) -> Result<WireProgram, ParseError> {
-        let Value::Array(header) = value else {
+    fn program(&mut self, value: &Item<'_>) -> Result<WireProgram, ParseError> {
+        let Some(header) = value.record(self.budget)? else {
             return Err(malformed("program", "array"));
         };
         if header.len() < 2 {
@@ -445,16 +350,14 @@ impl<'a> Decoder<'a> {
         if schema_version != super::SCHEMA_VERSION {
             return Err(ParseError::UnsupportedVersion(schema_version));
         }
-        let fields = array(value, 17, "program")?;
-        let definition_fields = fields[1..12]
-            .iter()
-            .chain(fields[13..].iter())
-            .collect::<Vec<_>>();
+        let fields = array(value, 17, "program", self.budget)?;
+        let definition_fields: [&Item<'_>; 15] =
+            std::array::from_fn(|index| &fields[if index < 11 { index + 1 } else { index + 2 }]);
         let definitions = self.definitions(&definition_fields)?;
         Ok(definitions.into_wire(ValueId(u32_value(&fields[12], "entry value ID")?)))
     }
 
-    fn definitions(&mut self, fields: &[&Value]) -> Result<ProgramDefinitions, ParseError> {
+    fn definitions(&mut self, fields: &[&Item<'_>]) -> Result<ProgramDefinitions, ParseError> {
         if fields.len() != 15 {
             return Err(ParseError::Malformed(
                 "wrong definitions field count".into(),
@@ -498,30 +401,36 @@ impl<'a> Decoder<'a> {
 
     fn type_graph(
         &mut self,
-        value: &Value,
+        value: &Item<'_>,
         constructors: &[ConstructorDecl],
     ) -> Result<Arc<TypeGraph>, ParseError> {
-        let fields = array(value, 3, "finite type graph")?;
+        let fields = array(value, 3, "finite type graph", self.budget)?;
         if unsigned(&fields[0], "finite type graph version")? != 2 {
             return Err(ParseError::Malformed(
                 "unsupported finite type graph version".into(),
             ));
         }
-        let nodes = fields[1]
-            .as_array()
+        let mut nodes = fields[1]
+            .array()
             .ok_or_else(|| malformed("finite type nodes", "array"))?;
-        let edges = fields[2]
-            .as_array()
+        let mut edges = fields[2]
+            .array()
             .ok_or_else(|| malformed("finite type edges", "array"))?;
         if nodes.len() > self.limits.max_type_nodes {
             return Err(ParseError::LimitExceeded("type nodes"));
         }
         self.table(nodes.len())?;
         self.table(edges.len())?;
-        let mut graph = GraphStorage::with_capacity(nodes.len(), edges.len());
+        let node_count = nodes.len();
+        let edge_count = edges.len();
+        self.budget
+            .reserve::<petgraph::graph::Node<TypeNode, u32>>(node_count)?;
+        self.budget
+            .reserve::<petgraph::graph::Edge<TypeEdge, u32>>(edge_count)?;
+        let mut graph = GraphStorage::with_capacity(node_count, edge_count);
         let mut templates = std::collections::BTreeSet::new();
-        for node in nodes {
-            let fields = tagged(node, "finite type node")?;
+        while let Some(node) = nodes.next(self.budget)? {
+            let fields = tagged(&node, "finite type node", self.budget)?;
             if fields.len() == 2 && unsigned(&fields[0], "finite type node tag")? == 2 {
                 let constructor = ConstructorId(u32_value(&fields[1], "template constructor ID")?);
                 // Derive each original identity at most once before allocating
@@ -533,13 +442,13 @@ impl<'a> Decoder<'a> {
                     ));
                 }
             }
-            graph.add_node(self.type_node(node, constructors)?);
+            graph.add_node(self.type_node(&node, constructors)?);
         }
-        for edge in edges {
-            let fields = array(edge, 3, "finite type edge")?;
+        while let Some(edge) = edges.next(self.budget)? {
+            let fields = array(&edge, 3, "finite type edge", self.budget)?;
             let source = u32_value(&fields[0], "type edge source")? as usize;
             let target = u32_value(&fields[1], "type edge target")? as usize;
-            if source >= nodes.len() || target >= nodes.len() {
+            if source >= node_count || target >= node_count {
                 return Err(ParseError::InvalidReference(
                     "finite type edge endpoint".into(),
                 ));
@@ -558,8 +467,8 @@ impl<'a> Decoder<'a> {
         Ok(Arc::new(graph))
     }
 
-    fn sites(&mut self, value: &Value) -> Result<Vec<SiteRow>, ParseError> {
-        let Value::Array(values) = value else {
+    fn sites(&mut self, value: &Item<'_>) -> Result<Vec<SiteRow>, ParseError> {
+        let Some(values) = value.array() else {
             return Err(malformed("site table", "array"));
         };
         if values.len() > self.limits.max_sites {
@@ -570,17 +479,17 @@ impl<'a> Decoder<'a> {
 
     fn constructor_replies(
         &mut self,
-        value: &Value,
+        value: &Item<'_>,
     ) -> Result<Vec<(ConstructorId, ConstructorReply)>, ParseError> {
-        let Value::Array(values) = value else {
+        let Some(values) = value.array() else {
             return Err(malformed("constructor reply table", "array"));
         };
         if values.len() > self.limits.max_sites {
             return Err(ParseError::LimitExceeded("constructor replies"));
         }
-        self.list(value, false, |_, value| {
-            let fields = array(value, 2, "constructor reply")?;
-            let Value::Array(reply) = &fields[1] else {
+        self.list(value, false, |this, value| {
+            let fields = array(value, 2, "constructor reply", this.budget)?;
+            let Some(reply) = fields[1].record(this.budget)? else {
                 return Err(malformed("constructor reply evidence", "array"));
             };
             let evidence = match reply.as_slice() {
@@ -596,7 +505,7 @@ impl<'a> Decoder<'a> {
                         field: u32_value(field, "original site field")?,
                         payload_field: u32_value(payload_field, "original payload field")?,
                         capture_input: match capture_input {
-                            Value::Null => None,
+                            value if value.is_null() => None,
                             value => Some(u32_value(value, "captured site input")?),
                         },
                     }
@@ -614,8 +523,8 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    fn target(&mut self, value: &Value) -> Result<TargetDescriptor, ParseError> {
-        let fields = array(value, 6, "target")?;
+    fn target(&mut self, value: &Item<'_>) -> Result<TargetDescriptor, ParseError> {
+        let fields = array(value, 6, "target", self.budget)?;
         let architecture = match unsigned(&fields[0], "architecture")? {
             0 => Architecture::X86_64,
             1 => Architecture::Aarch64,
@@ -638,20 +547,23 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    fn symbol(&mut self, value: &Value) -> Result<SymbolIdentity, ParseError> {
-        super::symbol::decode(value, |value, what| self.text(value, what))
+    fn symbol(&mut self, value: &Item<'_>) -> Result<SymbolIdentity, ParseError> {
+        super::symbol::decode_from(self, *value)
     }
 
-    fn type_identity(&mut self, value: &Value) -> Result<TypeIdentity, ParseError> {
+    fn type_identity(&mut self, value: &Item<'_>) -> Result<TypeIdentity, ParseError> {
         self.charge(16)?;
-        super::symbol::decode_type(value, |value, what| self.text(value, what))
+        super::symbol::decode_type_from(self, *value)
     }
-    fn constructor_identity(&mut self, value: &Value) -> Result<ConstructorIdentity, ParseError> {
+    fn constructor_identity(
+        &mut self,
+        value: &Item<'_>,
+    ) -> Result<ConstructorIdentity, ParseError> {
         self.charge(16)?;
-        super::symbol::decode_constructor(value, |value, what| self.text(value, what))
+        super::symbol::decode_constructor_from(self, *value)
     }
 
-    fn text(&mut self, value: &Value, what: &str) -> Result<String, ParseError> {
+    fn text(&mut self, value: &Item<'_>, what: &str) -> Result<String, ParseError> {
         let text = text_raw(value, what)?;
         self.strings = self
             .strings
@@ -664,8 +576,8 @@ impl<'a> Decoder<'a> {
         Ok(text.to_owned())
     }
 
-    fn bytes(&mut self, value: &Value, what: &str) -> Result<Vec<u8>, ParseError> {
-        let Value::Bytes(bytes) = value else {
+    fn bytes(&mut self, value: &Item<'_>, what: &str) -> Result<Vec<u8>, ParseError> {
+        let Some(bytes) = value.bytes() else {
             return Err(malformed(what, "bytes"));
         };
         self.strings = self
@@ -676,16 +588,16 @@ impl<'a> Decoder<'a> {
             return Err(ParseError::LimitExceeded("string bytes"));
         }
         self.charge(bytes.len())?;
-        Ok(bytes.clone())
+        Ok(bytes.to_vec())
     }
 
     fn list<T>(
         &mut self,
-        value: &Value,
+        value: &Item<'_>,
         table: bool,
-        mut decode: impl FnMut(&mut Self, &Value) -> Result<T, ParseError>,
+        mut decode: impl FnMut(&mut Self, &Item<'_>) -> Result<T, ParseError>,
     ) -> Result<Vec<T>, ParseError> {
-        let Value::Array(values) = value else {
+        let Some(values) = value.array() else {
             return Err(malformed("list", "array"));
         };
         if table {
@@ -694,11 +606,16 @@ impl<'a> Decoder<'a> {
             self.charge(values.len())?;
         }
         self.budget.reserve::<T>(values.len())?;
-        values.iter().map(|value| decode(self, value)).collect()
+        let mut output = Vec::with_capacity(values.len());
+        let mut values = values;
+        while let Some(value) = values.next(self.budget)? {
+            output.push(decode(self, &value)?);
+        }
+        Ok(output)
     }
 
-    fn rep(&mut self, value: &Value) -> Result<RuntimeRep, ParseError> {
-        let values = tagged(value, "runtime representation")?;
+    fn rep(&mut self, value: &Item<'_>) -> Result<RuntimeRep, ParseError> {
+        let values = tagged(value, "runtime representation", self.budget)?;
         let tag = unsigned(&values[0], "runtime representation tag")?;
         match (tag, values.len()) {
             (0, 1) => Ok(RuntimeRep::Void),
@@ -715,16 +632,16 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn signature(&mut self, value: &Value) -> Result<Signature, ParseError> {
-        let fields = array(value, 2, "signature")?;
+    fn signature(&mut self, value: &Item<'_>) -> Result<Signature, ParseError> {
+        let fields = array(value, 2, "signature", self.budget)?;
         Ok(Signature {
             arguments: self.list(&fields[0], false, |this, value| this.rep(value))?,
             results: self.result_contract(&fields[1])?,
         })
     }
 
-    fn result_contract(&mut self, value: &Value) -> Result<super::ResultContract, ParseError> {
-        let fields = tagged(value, "result contract")?;
+    fn result_contract(&mut self, value: &Item<'_>) -> Result<super::ResultContract, ParseError> {
+        let fields = tagged(value, "result contract", self.budget)?;
         match (unsigned(&fields[0], "result contract tag")?, fields.len()) {
             (0, 2) => Ok(super::ResultContract::Returns(self.list(
                 &fields[1],
@@ -740,16 +657,16 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn field_layout(&mut self, value: &Value) -> Result<FieldLayout, ParseError> {
-        let fields = array(value, 2, "field layout")?;
+    fn field_layout(&mut self, value: &Item<'_>) -> Result<FieldLayout, ParseError> {
+        let fields = array(value, 2, "field layout", self.budget)?;
         Ok(FieldLayout {
             rep: self.rep(&fields[0])?,
             offset: u32_value(&fields[1], "field offset")?,
         })
     }
 
-    fn layout(&mut self, value: &Value) -> Result<CheckedLayout, ParseError> {
-        let fields = array(value, 4, "checked layout")?;
+    fn layout(&mut self, value: &Item<'_>) -> Result<CheckedLayout, ParseError> {
+        let fields = array(value, 4, "checked layout", self.budget)?;
         Ok(CheckedLayout {
             fields: self.list(&fields[0], false, |this, value| this.field_layout(value))?,
             alignment: u32_value(&fields[1], "layout alignment")?,
@@ -760,8 +677,8 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    fn constructor(&mut self, value: &Value) -> Result<ConstructorDecl, ParseError> {
-        let fields = array(value, 8, "constructor declaration")?;
+    fn constructor(&mut self, value: &Item<'_>) -> Result<ConstructorDecl, ParseError> {
+        let fields = array(value, 8, "constructor declaration", self.budget)?;
         Ok(ConstructorDecl {
             identity: self.constructor_identity(&fields[0])?,
             host_id: crate::DataConId(unsigned(&fields[7], "constructor host ID")?),
@@ -778,10 +695,10 @@ impl<'a> Decoder<'a> {
 
     fn type_node(
         &mut self,
-        value: &Value,
+        value: &Item<'_>,
         constructors: &[ConstructorDecl],
     ) -> Result<TypeNode, ParseError> {
-        let fields = tagged(value, "finite type node")?;
+        let fields = tagged(value, "finite type node", self.budget)?;
         let tag = unsigned(&fields[0], "finite type node tag")?;
         match (tag, fields.len()) {
             (0, 4) => Ok(TypeNode::Root {
@@ -869,8 +786,8 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn declaration_form(&mut self, value: &Value) -> Result<DeclarationForm, ParseError> {
-        let fields = tagged(value, "declaration form")?;
+    fn declaration_form(&mut self, value: &Item<'_>) -> Result<DeclarationForm, ParseError> {
+        let fields = tagged(value, "declaration form", self.budget)?;
         let tag = unsigned(&fields[0], "declaration form tag")?;
         match (tag, fields.len()) {
             (0, 1) => Ok(DeclarationForm::Data),
@@ -896,8 +813,8 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn type_edge(&mut self, value: &Value) -> Result<TypeEdge, ParseError> {
-        let fields = tagged(value, "finite type edge role")?;
+    fn type_edge(&mut self, value: &Item<'_>) -> Result<TypeEdge, ParseError> {
+        let fields = tagged(value, "finite type edge role", self.budget)?;
         let tag = unsigned(&fields[0], "finite type edge role tag")?;
         let ordinal = |value| u32_value(value, "finite type edge ordinal");
         match (tag, fields.len()) {
@@ -924,8 +841,8 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn site_row(&mut self, value: &Value) -> Result<SiteRow, ParseError> {
-        let fields = array(value, 6, "site row")?;
+    fn site_row(&mut self, value: &Item<'_>) -> Result<SiteRow, ParseError> {
+        let fields = array(value, 6, "site row", self.budget)?;
         let delivery = match unsigned(&fields[3], "site delivery")? {
             0 => SiteDelivery::HostAnswer,
             1 => SiteDelivery::LiveReentry,
@@ -945,8 +862,8 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    fn global(&mut self, value: &Value) -> Result<GlobalDecl, ParseError> {
-        let fields = array(value, 5, "global declaration")?;
+    fn global(&mut self, value: &Item<'_>) -> Result<GlobalDecl, ParseError> {
+        let fields = array(value, 5, "global declaration", self.budget)?;
         Ok(GlobalDecl {
             identity: self.symbol(&fields[0])?,
             rep: self.rep(&fields[1])?,
@@ -956,8 +873,8 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    fn optional_signature(&mut self, value: &Value) -> Result<Option<SignatureId>, ParseError> {
-        let fields = tagged(value, "known entry signature")?;
+    fn optional_signature(&mut self, value: &Item<'_>) -> Result<Option<SignatureId>, ParseError> {
+        let fields = tagged(value, "known entry signature", self.budget)?;
         match (
             unsigned(&fields[0], "known entry signature tag")?,
             fields.len(),
@@ -974,8 +891,8 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn optional_generation(&mut self, value: &Value) -> Result<Option<u64>, ParseError> {
-        let fields = tagged(value, "required generation")?;
+    fn optional_generation(&mut self, value: &Item<'_>) -> Result<Option<u64>, ParseError> {
+        let fields = tagged(value, "required generation", self.budget)?;
         match (
             unsigned(&fields[0], "required generation tag")?,
             fields.len(),
@@ -989,14 +906,14 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn operation(&mut self, value: &Value) -> Result<OperationDecl, ParseError> {
-        let fields = array(value, 2, "operation declaration")?;
-        let identity = tagged(&fields[0], "operation identity")?;
+    fn operation(&mut self, value: &Item<'_>) -> Result<OperationDecl, ParseError> {
+        let fields = array(value, 2, "operation declaration", self.budget)?;
+        let identity = tagged(&fields[0], "operation identity", self.budget)?;
         let identity_tag = unsigned(&identity[0], "operation identity tag")?;
         let identity = match (identity_tag, identity.len()) {
             (0, 2) => super::OperationIdentity::PrimOp(self.text(&identity[1], "primop")?),
             (1, 3) => {
-                let convention = tagged(&identity[2], "foreign convention")?;
+                let convention = tagged(&identity[2], "foreign convention", self.budget)?;
                 let convention_tag = unsigned(&convention[0], "foreign convention")?;
                 match (convention_tag, convention.len()) {
                     (0, 1) => {}
@@ -1047,8 +964,8 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    fn json_layout(&mut self, value: &Value) -> Result<super::JsonLayout, ParseError> {
-        let fields = array(value, 18, "JSON layout")?;
+    fn json_layout(&mut self, value: &Item<'_>) -> Result<super::JsonLayout, ParseError> {
+        let fields = array(value, 18, "JSON layout", self.budget)?;
         let id = |index, label| u32_value(&fields[index], label).map(ConstructorId);
         Ok(super::JsonLayout {
             object: id(0, "JSON Object constructor")?,
@@ -1074,9 +991,9 @@ impl<'a> Decoder<'a> {
 
     fn optional_json_layout(
         &mut self,
-        value: &Value,
+        value: &Item<'_>,
     ) -> Result<Option<super::JsonLayout>, ParseError> {
-        let fields = tagged(value, "program JSON layout")?;
+        let fields = tagged(value, "program JSON layout", self.budget)?;
         match (
             unsigned(&fields[0], "program JSON layout tag")?,
             fields.len(),
@@ -1090,8 +1007,8 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn value_ref(&mut self, value: &Value) -> Result<ValueRef, ParseError> {
-        let fields = tagged(value, "value reference")?;
+    fn value_ref(&mut self, value: &Item<'_>) -> Result<ValueRef, ParseError> {
+        let fields = tagged(value, "value reference", self.budget)?;
         if fields.len() != 2 {
             return Err(ParseError::Malformed(
                 "wrong value reference field count".into(),
@@ -1110,8 +1027,8 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn scalar(&mut self, value: &Value) -> Result<ScalarLiteral, ParseError> {
-        let fields = tagged(value, "scalar")?;
+    fn scalar(&mut self, value: &Item<'_>) -> Result<ScalarLiteral, ParseError> {
+        let fields = tagged(value, "scalar", self.budget)?;
         let tag = unsigned(&fields[0], "scalar tag")?;
         match (tag, fields.len()) {
             (0, 3) => Ok(ScalarLiteral::Int {
@@ -1135,8 +1052,8 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn atom(&mut self, value: &Value) -> Result<Atom, ParseError> {
-        let fields = tagged(value, "atom")?;
+    fn atom(&mut self, value: &Item<'_>) -> Result<Atom, ParseError> {
+        let fields = tagged(value, "atom", self.budget)?;
         let tag = unsigned(&fields[0], "atom tag")?;
         match (tag, fields.len()) {
             (0, 2) => Ok(Atom::Ref(self.value_ref(&fields[1])?)),
@@ -1150,11 +1067,11 @@ impl<'a> Decoder<'a> {
 
     fn heap_binding<B>(
         &mut self,
-        value: &Value,
-        body: impl FnMut(&mut Self, &Value) -> Result<B, ParseError>,
+        value: &Item<'_>,
+        body: impl FnMut(&mut Self, &Item<'_>) -> Result<B, ParseError>,
     ) -> Result<HeapBinding<B>, ParseError> {
         self.node()?;
-        let fields = array(value, 2, "heap binding")?;
+        let fields = array(value, 2, "heap binding", self.budget)?;
         Ok(HeapBinding {
             id: ValueId(u32_value(&fields[0], "heap value ID")?),
             rhs: self.heap_rhs(&fields[1], body)?,
@@ -1163,10 +1080,10 @@ impl<'a> Decoder<'a> {
 
     fn heap_rhs<B>(
         &mut self,
-        value: &Value,
-        mut body: impl FnMut(&mut Self, &Value) -> Result<B, ParseError>,
+        value: &Item<'_>,
+        mut body: impl FnMut(&mut Self, &Item<'_>) -> Result<B, ParseError>,
     ) -> Result<HeapRhs<B>, ParseError> {
-        let fields = tagged(value, "heap RHS")?;
+        let fields = tagged(value, "heap RHS", self.budget)?;
         let tag = unsigned(&fields[0], "heap RHS tag")?;
         match (tag, fields.len()) {
             (0, 5) => Ok(HeapRhs::Function {
@@ -1197,9 +1114,9 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn join_binding(&mut self, value: &Value) -> Result<JoinBinding, ParseError> {
+    fn join_binding(&mut self, value: &Item<'_>) -> Result<JoinBinding, ParseError> {
         self.node()?;
-        let fields = array(value, 4, "join binding")?;
+        let fields = array(value, 4, "join binding", self.budget)?;
         Ok(JoinBinding {
             id: JoinId(u32_value(&fields[0], "join ID")?),
             signature: SignatureId(u32_value(&fields[1], "join signature ID")?),
@@ -1210,8 +1127,8 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    fn pattern(&mut self, value: &Value) -> Result<AlternativePattern, ParseError> {
-        let fields = tagged(value, "alternative pattern")?;
+    fn pattern(&mut self, value: &Item<'_>) -> Result<AlternativePattern, ParseError> {
+        let fields = tagged(value, "alternative pattern", self.budget)?;
         let tag = unsigned(&fields[0], "pattern tag")?;
         match (tag, fields.len()) {
             (0, 1) => Ok(AlternativePattern::Default),
@@ -1225,9 +1142,9 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn alternative(&mut self, value: &Value) -> Result<Alternative, ParseError> {
+    fn alternative(&mut self, value: &Item<'_>) -> Result<Alternative, ParseError> {
         self.node()?;
-        let fields = array(value, 3, "alternative")?;
+        let fields = array(value, 3, "alternative", self.budget)?;
         Ok(Alternative {
             pattern: self.pattern(&fields[0])?,
             binders: self.list(&fields[1], false, |_this, value| {
@@ -1237,8 +1154,8 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    fn case_kind(&mut self, value: &Value) -> Result<CaseKind, ParseError> {
-        let fields = tagged(value, "case kind")?;
+    fn case_kind(&mut self, value: &Item<'_>) -> Result<CaseKind, ParseError> {
+        let fields = tagged(value, "case kind", self.budget)?;
         let tag = unsigned(&fields[0], "case kind tag")?;
         match (tag, fields.len()) {
             (0, 2) => Ok(CaseKind::Algebraic(self.type_identity(&fields[1])?)),
@@ -1250,20 +1167,20 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn expr(&mut self, value: &Value) -> Result<Expr, ParseError> {
+    fn expr(&mut self, value: &Item<'_>) -> Result<Expr, ParseError> {
         Ok(Expr {
             nodes: self.list(value, false, Self::expr_frame)?,
         })
     }
 
-    fn expr_index(&mut self, value: &Value) -> Result<usize, ParseError> {
+    fn expr_index(&mut self, value: &Item<'_>) -> Result<usize, ParseError> {
         usize::try_from(unsigned(value, "expression index")?)
             .map_err(|_| malformed("expression index", "usize"))
     }
 
-    fn expr_frame(&mut self, value: &Value) -> Result<ExprFrame<usize>, ParseError> {
+    fn expr_frame(&mut self, value: &Item<'_>) -> Result<ExprFrame<usize>, ParseError> {
         self.node()?;
-        let fields = tagged(value, "expression")?;
+        let fields = tagged(value, "expression", self.budget)?;
         let tag = unsigned(&fields[0], "expression tag")?;
         match (tag, fields.len()) {
             (0, 2) => Ok(ExprFrame::Return(self.list(
@@ -1313,20 +1230,20 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn heap_group(&mut self, value: &Value) -> Result<Group<HeapBinding<usize>>, ParseError> {
+    fn heap_group(&mut self, value: &Item<'_>) -> Result<Group<HeapBinding<usize>>, ParseError> {
         self.group(value, |this, value| {
             this.heap_binding(value, Self::expr_index)
         })
     }
 
-    fn join_group(&mut self, value: &Value) -> Result<Group<JoinBinding>, ParseError> {
+    fn join_group(&mut self, value: &Item<'_>) -> Result<Group<JoinBinding>, ParseError> {
         self.group(value, |this, value| this.join_binding(value))
     }
 
-    fn top_group(&mut self, value: &Value) -> Result<Group<TopBinding>, ParseError> {
+    fn top_group(&mut self, value: &Item<'_>) -> Result<Group<TopBinding>, ParseError> {
         self.group(value, |this, value| {
             this.node()?;
-            let fields = array(value, 2, "top binding")?;
+            let fields = array(value, 2, "top binding", this.budget)?;
             Ok(TopBinding {
                 identity: this.symbol(&fields[0])?,
                 binding: this.heap_binding(&fields[1], Self::expr_index)?,
@@ -1336,10 +1253,10 @@ impl<'a> Decoder<'a> {
 
     fn group<T>(
         &mut self,
-        value: &Value,
-        mut decode: impl FnMut(&mut Self, &Value) -> Result<T, ParseError>,
+        value: &Item<'_>,
+        mut decode: impl FnMut(&mut Self, &Item<'_>) -> Result<T, ParseError>,
     ) -> Result<Group<T>, ParseError> {
-        let fields = tagged(value, "binding group")?;
+        let fields = tagged(value, "binding group", self.budget)?;
         let tag = unsigned(&fields[0], "binding group tag")?;
         match (tag, fields.len()) {
             (0, 2) => Ok(Group::NonRecursive(decode(self, &fields[1])?)),
@@ -1356,60 +1273,82 @@ impl<'a> Decoder<'a> {
     }
 }
 
-fn array<'a>(value: &'a Value, length: usize, what: &str) -> Result<&'a [Value], ParseError> {
-    let Value::Array(values) = value else {
-        return Err(malformed(what, "array"));
-    };
+impl<'budget, 'wire> super::symbol::NominalDecoder<Item<'wire>> for Decoder<'budget> {
+    fn fields(
+        &mut self,
+        value: Item<'wire>,
+    ) -> Result<Option<super::symbol::NominalFields<Item<'wire>>>, ParseError> {
+        Ok(value
+            .record(self.budget)?
+            .map(|fields| super::symbol::NominalFields::new(fields.len(), fields.iter().copied())))
+    }
+    fn text(&mut self, value: Item<'wire>, what: &str) -> Result<String, ParseError> {
+        self.text(&value, what)
+    }
+    fn unsigned(value: &Item<'wire>) -> Option<u64> {
+        value.unsigned()
+    }
+    fn bytes<'v>(value: &'v Item<'wire>) -> Option<&'v [u8]> {
+        value.bytes()
+    }
+}
+
+fn array<'a>(
+    value: &Item<'a>,
+    length: usize,
+    what: &str,
+    budget: &mut OperationBudget,
+) -> Result<Record<'a>, ParseError> {
+    let values = value.array().ok_or_else(|| malformed(what, "array"))?;
     if values.len() != length {
         return Err(ParseError::Malformed(format!(
             "{what} has {} fields, expected {length}",
             values.len()
         )));
     }
-    Ok(values)
+    Ok(value.record(budget)?.expect("array kind was checked"))
 }
-
-fn tagged<'a>(value: &'a Value, what: &str) -> Result<&'a [Value], ParseError> {
-    let Value::Array(values) = value else {
-        return Err(malformed(what, "tagged array"));
-    };
-    if values.is_empty() {
+fn tagged<'a>(
+    value: &Item<'a>,
+    what: &str,
+    budget: &mut OperationBudget,
+) -> Result<Record<'a>, ParseError> {
+    let values = value
+        .array()
+        .ok_or_else(|| malformed(what, "tagged array"))?;
+    if values.len() == 0 {
         return Err(ParseError::Malformed(format!("{what} is empty")));
     }
-    Ok(values)
+    Ok(value.record(budget)?.expect("array kind was checked"))
 }
-
-fn unsigned(value: &Value, what: &str) -> Result<u64, ParseError> {
-    let Value::Integer(integer) = value else {
-        return Err(malformed(what, "unsigned integer"));
-    };
-    u64::try_from(*integer).map_err(|_| malformed(what, "unsigned integer"))
+fn unsigned(value: &Item<'_>, what: &str) -> Result<u64, ParseError> {
+    value
+        .unsigned()
+        .ok_or_else(|| malformed(what, "unsigned integer"))
 }
-
-fn u32_value(value: &Value, what: &str) -> Result<u32, ParseError> {
+fn u32_value(value: &Item<'_>, what: &str) -> Result<u32, ParseError> {
     u32::try_from(unsigned(value, what)?).map_err(|_| malformed(what, "u32"))
 }
-
-fn u8_value(value: &Value, what: &str) -> Result<u8, ParseError> {
+fn u8_value(value: &Item<'_>, what: &str) -> Result<u8, ParseError> {
     u8::try_from(unsigned(value, what)?).map_err(|_| malformed(what, "u8"))
 }
-
-fn bool_value(value: &Value, what: &str) -> Result<bool, ParseError> {
-    let Value::Bool(value) = value else {
-        return Err(malformed(what, "boolean"));
-    };
-    Ok(*value)
+fn bool_value(value: &Item<'_>, what: &str) -> Result<bool, ParseError> {
+    value.boolean().ok_or_else(|| malformed(what, "boolean"))
 }
-
-fn text_raw<'a>(value: &'a Value, what: &str) -> Result<&'a str, ParseError> {
-    let Value::Text(value) = value else {
-        return Err(malformed(what, "text"));
-    };
-    Ok(value)
+fn text_raw<'a>(value: &Item<'a>, what: &str) -> Result<&'a str, ParseError> {
+    value.text().ok_or_else(|| malformed(what, "text"))
 }
-
 fn malformed(what: &str, expected: &str) -> ParseError {
     ParseError::Malformed(format!("{what} must be {expected}"))
+}
+
+#[cfg(test)]
+fn with_test_item<T>(value: &Value, read: impl FnOnce(&Item<'_>) -> T) -> T {
+    let mut bytes = Vec::new();
+    ciborium::ser::into_writer(value, &mut bytes).unwrap();
+    let mut framing = OperationBudget::new(usize::MAX);
+    let item = super::wire::preflight(&bytes, usize::MAX, &mut framing).unwrap();
+    read(&item)
 }
 
 #[cfg(test)]
@@ -1427,13 +1366,15 @@ mod tests {
                 .unwrap();
         let mut budget = OperationBudget::new(DecodeLimits::default().max_work);
         let mut decoder = Decoder::new(DecodeLimits::default(), &mut budget);
-        decoder
-            .type_graph(&encode_type_graph_value(&graph), &[])
-            .unwrap();
+        with_test_item(&encode_type_graph_value(&graph), |item| {
+            decoder.type_graph(item, &[])
+        })
+        .unwrap();
         assert!(decoder.budget.spent() >= used_work);
         decoder.budget.charge(decoder.budget.remaining()).unwrap();
         assert_eq!(
-            decoder.sites(&Value::Array(vec![Value::Array(vec![])])),
+            with_test_item(&Value::Array(vec![Value::Array(vec![])]), |item| decoder
+                .sites(item)),
             Err(ParseError::LimitExceeded("work"))
         );
     }
@@ -1646,15 +1587,15 @@ mod tests {
         let null = Value::Array(vec![number(1), Value::Array(vec![number(5)])]);
         let rubbish = Value::Array(vec![number(3), Value::Array(vec![number(1)])]);
         assert_eq!(
-            decoder.atom(&null).unwrap(),
+            with_test_item(&null, |item| decoder.atom(item)).unwrap(),
             Atom::Scalar(ScalarLiteral::NullAddress)
         );
         assert_eq!(
-            decoder.atom(&rubbish).unwrap(),
+            with_test_item(&rubbish, |item| decoder.atom(item)).unwrap(),
             Atom::Rubbish(RuntimeRep::LiftedRef)
         );
         // A literal pattern cannot smuggle an atom through the scalar grammar.
-        assert!(decoder.scalar(&rubbish).is_err());
+        assert!(with_test_item(&rubbish, |item| decoder.scalar(item)).is_err());
     }
 
     #[test]
@@ -1662,7 +1603,8 @@ mod tests {
         let mut budget = OperationBudget::new(DecodeLimits::default().max_work);
         let mut decoder = Decoder::new(DecodeLimits::default(), &mut budget);
         assert!(matches!(
-            decoder.scalar(&Value::Array(vec![number(3), number(65)])),
+            with_test_item(&Value::Array(vec![number(3), number(65)]), |item| decoder
+                .scalar(item)),
             Err(ParseError::InvalidTag(3))
         ));
     }
@@ -1678,12 +1620,17 @@ mod tests {
             (vec![number(6), number(32)], RuntimeRep::Float(32)),
         ] {
             let atom = Value::Array(vec![number(3), Value::Array(wire_rep)]);
-            assert_eq!(decoder.atom(&atom).unwrap(), Atom::Rubbish(rep));
+            assert_eq!(
+                with_test_item(&atom, |item| decoder.atom(item)).unwrap(),
+                Atom::Rubbish(rep)
+            );
         }
-        assert!(decoder.atom(&Value::Array(vec![number(3)])).is_err());
-        assert!(decoder
-            .atom(&Value::Array(vec![number(3), number(1)]))
-            .is_err());
+        assert!(with_test_item(&Value::Array(vec![number(3)]), |item| decoder.atom(item)).is_err());
+        assert!(
+            with_test_item(&Value::Array(vec![number(3), number(1)]), |item| decoder
+                .atom(item))
+            .is_err()
+        );
     }
 
     #[test]
@@ -1691,13 +1638,13 @@ mod tests {
         let mut budget = OperationBudget::new(DecodeLimits::default().max_work);
         let mut decoder = Decoder::new(DecodeLimits::default(), &mut budget);
         let complete = Value::Array((0_u8..18).map(number).collect());
-        let layout = decoder.json_layout(&complete).unwrap();
+        let layout = with_test_item(&complete, |item| decoder.json_layout(item)).unwrap();
         assert_eq!(layout.object, ConstructorId(0));
         assert_eq!(layout.int, ConstructorId(17));
 
         let short = Value::Array((0_u8..17).map(number).collect());
         assert!(matches!(
-            decoder.json_layout(&short),
+            with_test_item(&short, |item| decoder.json_layout(item)),
             Err(ParseError::Malformed(_))
         ));
     }
@@ -1719,7 +1666,7 @@ mod operation_budget_tests {
         let bytes = fixture();
         let limits = DecodeLimits::default();
         let mut raw = OperationBudget::new(limits.max_work);
-        let value = decode_value(&bytes, limits, &mut raw).unwrap();
+        let value = super::super::wire::preflight(&bytes, limits.max_bytes, &mut raw).unwrap();
         let mut typed = OperationBudget::new(limits.max_work);
         let wire = Decoder::new(limits, &mut typed).program(&value).unwrap();
         let requirements = ProgramRequirements {
@@ -1744,7 +1691,12 @@ mod operation_budget_tests {
             max_work: phase_limit,
             ..limits
         };
-        decode_value(&bytes, per_phase, &mut OperationBudget::new(phase_limit)).unwrap();
+        super::super::wire::preflight(
+            &bytes,
+            per_phase.max_bytes,
+            &mut OperationBudget::new(phase_limit),
+        )
+        .unwrap();
         Decoder::new(per_phase, &mut OperationBudget::new(phase_limit))
             .program(&value)
             .unwrap();
@@ -1771,7 +1723,7 @@ mod operation_budget_tests {
         );
         let limits = DecodeLimits::default();
         let mut budget = OperationBudget::new(limits.max_work);
-        let value = decode_value(&bytes, limits, &mut budget).unwrap();
+        let value = super::super::wire::preflight(&bytes, limits.max_bytes, &mut budget).unwrap();
         let mut constructors = Decoder::new(limits, &mut budget)
             .program(&value)
             .unwrap()
@@ -1780,20 +1732,21 @@ mod operation_budget_tests {
         let identity = &constructors[0].identity;
         let copy_bytes = OperationBudget::constructor_copy_work(identity).unwrap();
         let template = Value::Array(vec![Value::Integer(2.into()), Value::Integer(0.into())]);
-        let mut budget = OperationBudget::new(copy_bytes - 1);
+        let framing_work = 2; // Two scalar fields visited before the copy admission.
+        let mut budget = OperationBudget::new(framing_work + copy_bytes - 1);
         let mut decoder = Decoder::new(DecodeLimits::default(), &mut budget);
         assert_eq!(
-            decoder.type_node(&template, &constructors),
+            with_test_item(&template, |item| decoder.type_node(item, &constructors)),
             Err(ParseError::LimitExceeded("work"))
         );
-        assert_eq!(decoder.budget.spent(), 0);
-        let mut budget = OperationBudget::new(copy_bytes);
+        assert_eq!(decoder.budget.spent(), framing_work);
+        let mut budget = OperationBudget::new(framing_work + copy_bytes);
         let mut decoder = Decoder::new(DecodeLimits::default(), &mut budget);
         assert!(
-            matches!(decoder.type_node(&template, &constructors).unwrap(),
+            matches!(with_test_item(&template, |item| decoder.type_node(item, &constructors)).unwrap(),
             TypeNode::ConstructorTemplate { identity: copied, .. } if copied == *identity)
         );
-        assert_eq!(decoder.budget.spent(), copy_bytes);
+        assert_eq!(decoder.budget.spent(), framing_work + copy_bytes);
 
         // The second physical ID refuses before it could consume another copy.
         let duplicate = Value::Array(vec![
@@ -1801,14 +1754,14 @@ mod operation_budget_tests {
             Value::Array(vec![template.clone(), template]),
             Value::Array(vec![]),
         ]);
-        let mut budget = OperationBudget::new(copy_bytes + 2);
+        let mut budget = OperationBudget::new(2 * copy_bytes - 1);
         let mut decoder = Decoder::new(DecodeLimits::default(), &mut budget);
         assert_eq!(
-            decoder.type_graph(&duplicate, &constructors),
+            with_test_item(&duplicate, |item| decoder.type_graph(item, &constructors)),
             Err(ParseError::DuplicateDefinition(
                 "type constructor template".into()
             ))
         );
-        assert_eq!(decoder.budget.spent(), copy_bytes + 2);
+        assert!(decoder.budget.spent() < 2 * copy_bytes);
     }
 }

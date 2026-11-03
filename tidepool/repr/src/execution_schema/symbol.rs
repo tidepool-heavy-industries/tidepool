@@ -16,44 +16,92 @@ pub(crate) fn encode(value: &SymbolIdentity) -> Value {
     ])
 }
 
-/// The caller accounts for decoded text in its owning operation budget.
-pub(crate) fn decode(
-    value: &Value,
-    mut text: impl FnMut(&Value, &str) -> Result<String, ParseError>,
+/// Closed nominal records are read through one grammar by both the metadata
+/// Value consumer and the direct execution-byte reader.
+pub(crate) struct NominalFields<V: Copy> {
+    values: [Option<V>; 5],
+    len: usize,
+}
+impl<V: Copy> NominalFields<V> {
+    pub(crate) fn new(len: usize, fields: impl IntoIterator<Item = V>) -> Self {
+        let mut values = [None; 5];
+        for (slot, value) in values.iter_mut().zip(fields) {
+            *slot = Some(value);
+        }
+        Self { values, len }
+    }
+    fn get(&self, index: usize) -> V {
+        self.values[index].expect("closed nominal record arity")
+    }
+}
+
+pub(crate) trait NominalDecoder<V: Copy> {
+    fn fields(&mut self, value: V) -> Result<Option<NominalFields<V>>, ParseError>;
+    fn text(&mut self, value: V, what: &str) -> Result<String, ParseError>;
+    fn unsigned(value: &V) -> Option<u64>;
+    fn bytes(value: &V) -> Option<&[u8]>;
+}
+
+pub(crate) fn decode_from<V: Copy, D: NominalDecoder<V>>(
+    decoder: &mut D,
+    value: V,
 ) -> Result<SymbolIdentity, ParseError> {
-    let Value::Array(fields) = value else {
-        return Err(ParseError::Malformed(
-            "symbol must be a five-element array".into(),
-        ));
-    };
-    if fields.len() != 5 {
+    let fields = decoder
+        .fields(value)?
+        .ok_or_else(|| ParseError::Malformed("symbol must be a five-element array".into()))?;
+    if fields.len != 5 {
         return Err(ParseError::Malformed("symbol must have five fields".into()));
     }
-    let Value::Array(parent) = &fields[4] else {
-        return Err(ParseError::Malformed(
-            "record parent must be an array".into(),
-        ));
-    };
-    let Some(Value::Integer(tag)) = parent.first() else {
-        return Err(ParseError::Malformed(
-            "record parent tag must be unsigned integer".into(),
-        ));
-    };
-    let tag = u64::try_from(*tag)
-        .map_err(|_| ParseError::Malformed("record parent tag must be unsigned integer".into()))?;
-    let record_parent = match (tag, parent.as_slice()) {
-        (0, [_]) => None,
-        (1, [_, value]) => Some(text(value, "record parent")?),
+    let parent = decoder
+        .fields(fields.get(4))?
+        .ok_or_else(|| ParseError::Malformed("record parent must be an array".into()))?;
+    let tag = parent.values[0]
+        .as_ref()
+        .and_then(D::unsigned)
+        .ok_or_else(|| {
+            ParseError::Malformed("record parent tag must be unsigned integer".into())
+        })?;
+    let record_parent = match (tag, parent.len) {
+        (0, 1) => None,
+        (1, 2) => Some(decoder.text(parent.get(1), "record parent")?),
         (0 | 1, _) => return Err(ParseError::Malformed("invalid record parent".into())),
         (tag, _) => return Err(ParseError::InvalidTag(tag)),
     };
     Ok(SymbolIdentity {
-        unit: text(&fields[0], "symbol unit")?,
-        module: text(&fields[1], "symbol module")?,
-        namespace: text(&fields[2], "symbol namespace")?,
-        occurrence: text(&fields[3], "symbol occurrence")?,
+        unit: decoder.text(fields.get(0), "symbol unit")?,
+        module: decoder.text(fields.get(1), "symbol module")?,
+        namespace: decoder.text(fields.get(2), "symbol namespace")?,
+        occurrence: decoder.text(fields.get(3), "symbol occurrence")?,
         record_parent,
     })
+}
+
+struct ValueDecoder<F>(F);
+impl<'v, F: FnMut(&Value, &str) -> Result<String, ParseError>> NominalDecoder<&'v Value>
+    for ValueDecoder<F>
+{
+    fn fields(&mut self, value: &'v Value) -> Result<Option<NominalFields<&'v Value>>, ParseError> {
+        Ok(value
+            .as_array()
+            .map(|values| NominalFields::new(values.len(), values.iter())))
+    }
+    fn text(&mut self, value: &'v Value, what: &str) -> Result<String, ParseError> {
+        (self.0)(value, what)
+    }
+    fn unsigned(value: &&'v Value) -> Option<u64> {
+        value.as_integer().and_then(|n| u64::try_from(n).ok())
+    }
+    fn bytes<'a>(value: &'a &'v Value) -> Option<&'a [u8]> {
+        value.as_bytes().map(Vec::as_slice)
+    }
+}
+
+/// The caller accounts for decoded text in its owning operation budget.
+pub(crate) fn decode(
+    value: &Value,
+    text: impl FnMut(&Value, &str) -> Result<String, ParseError>,
+) -> Result<SymbolIdentity, ParseError> {
+    decode_from(&mut ValueDecoder(text), value)
 }
 
 pub(crate) fn encode_type(value: &TypeIdentity) -> Value {
@@ -72,54 +120,70 @@ pub(crate) fn encode_constructor(value: &ConstructorIdentity) -> Value {
     Value::Array(vec![encode(&value.symbol), encode_type(&value.family)])
 }
 
-pub(crate) fn decode_type(
-    value: &Value,
-    mut text: impl FnMut(&Value, &str) -> Result<String, ParseError>,
+pub(crate) fn decode_type_from<V: Copy, D: NominalDecoder<V>>(
+    decoder: &mut D,
+    value: V,
 ) -> Result<TypeIdentity, ParseError> {
-    let Value::Array(fields) = value else {
-        return Err(ParseError::Malformed(
-            "type identity must be an array".into(),
-        ));
-    };
-    let [symbol, Value::Array(version)] = fields.as_slice() else {
+    let fields = decoder
+        .fields(value)?
+        .ok_or_else(|| ParseError::Malformed("type identity must be an array".into()))?;
+    if fields.len != 2 {
         return Err(ParseError::Malformed(
             "type identity must have symbol and version".into(),
         ));
-    };
-    let version = match version.as_slice() {
-        [Value::Integer(tag)] if *tag == 0.into() => TypeVersion::WiredIn,
-        [Value::Integer(tag), Value::Bytes(bytes)] if *tag == 1.into() => TypeVersion::GhcAbi(
-            bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| ParseError::Malformed("GHC ABI must be exactly 16 bytes".into()))?,
-        ),
-        _ => return Err(ParseError::Malformed("invalid type version".into())),
-    };
+    }
+    let version = decoder.fields(fields.get(1))?.ok_or_else(|| {
+        ParseError::Malformed("type identity must have symbol and version".into())
+    })?;
+    let version =
+        match (
+            version.values[0].as_ref().and_then(D::unsigned),
+            version.len,
+        ) {
+            (Some(0), 1) => TypeVersion::WiredIn,
+            (Some(1), 2) => {
+                let value = version.get(1);
+                let bytes = D::bytes(&value)
+                    .ok_or_else(|| ParseError::Malformed("invalid type version".into()))?;
+                TypeVersion::GhcAbi(bytes.try_into().map_err(|_| {
+                    ParseError::Malformed("GHC ABI must be exactly 16 bytes".into())
+                })?)
+            }
+            _ => return Err(ParseError::Malformed("invalid type version".into())),
+        };
     Ok(TypeIdentity {
-        symbol: decode(symbol, &mut text)?,
+        symbol: decode_from(decoder, fields.get(0))?,
         version,
     })
 }
-
-pub(crate) fn decode_constructor(
-    value: &Value,
-    mut text: impl FnMut(&Value, &str) -> Result<String, ParseError>,
+pub(crate) fn decode_constructor_from<V: Copy, D: NominalDecoder<V>>(
+    decoder: &mut D,
+    value: V,
 ) -> Result<ConstructorIdentity, ParseError> {
-    let Value::Array(fields) = value else {
-        return Err(ParseError::Malformed(
-            "constructor identity must be an array".into(),
-        ));
-    };
-    let [symbol, family] = fields.as_slice() else {
+    let fields = decoder
+        .fields(value)?
+        .ok_or_else(|| ParseError::Malformed("constructor identity must be an array".into()))?;
+    if fields.len != 2 {
         return Err(ParseError::Malformed(
             "constructor identity must have symbol and family".into(),
         ));
-    };
+    }
     Ok(ConstructorIdentity {
-        symbol: decode(symbol, &mut text)?,
-        family: decode_type(family, &mut text)?,
+        symbol: decode_from(decoder, fields.get(0))?,
+        family: decode_type_from(decoder, fields.get(1))?,
     })
+}
+pub(crate) fn decode_type(
+    value: &Value,
+    text: impl FnMut(&Value, &str) -> Result<String, ParseError>,
+) -> Result<TypeIdentity, ParseError> {
+    decode_type_from(&mut ValueDecoder(text), value)
+}
+pub(crate) fn decode_constructor(
+    value: &Value,
+    text: impl FnMut(&Value, &str) -> Result<String, ParseError>,
+) -> Result<ConstructorIdentity, ParseError> {
+    decode_constructor_from(&mut ValueDecoder(text), value)
 }
 
 #[cfg(test)]

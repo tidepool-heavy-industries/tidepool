@@ -438,7 +438,8 @@ fn publish_fixture_candidates(
         source,
         CandidateVersionOrigin::Ordinary,
         &certified.recovery_products,
-    );
+    )
+    .unwrap();
     let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
     let records = publication
         .cohort

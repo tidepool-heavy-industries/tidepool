@@ -99,55 +99,12 @@ pub(crate) fn product_decode_limits() -> InventoryDecodeLimits {
     }
 }
 
-/// Preserve each original TPMOD row in its own bounded sidecar. A module's
-/// product identity must not change when an unrelated module is compiled in
-/// the same worker request.
-#[cfg(test)]
-fn split_module_product_bytes(bytes: &[u8], products: &[RawModuleProduct]) -> Option<Vec<Vec<u8>>> {
-    if bytes.len() > product_decode_limits().max_bytes {
-        return None;
-    }
-    let Value::Array(header) = ciborium::de::from_reader::<Value, _>(bytes).ok()? else {
-        return None;
-    };
-    let [Value::Text(magic), Value::Integer(version), Value::Array(rows)] =
-        <[Value; 3]>::try_from(header).ok()?
-    else {
-        return None;
-    };
-    if magic != "TPMOD" || version != 1.into() || rows.len() != products.len() {
-        return None;
-    }
-    rows.into_iter()
-        .zip(products)
-        .map(|(row, product)| {
-            let Value::Array(fields) = &row else {
-                return None;
-            };
-            if !matches!(fields.as_slice(),
-                [Value::Text(unit), Value::Text(module), Value::Bytes(_), Value::Array(_)]
-                if unit == &product.unit && module == &product.module)
-            {
-                return None;
-            }
-            let sidecar = Value::Array(vec![
-                Value::Text("TPMOD".into()),
-                Value::Integer(1.into()),
-                Value::Array(vec![row]),
-            ]);
-            let mut encoded = Vec::new();
-            ciborium::ser::into_writer(&sidecar, &mut encoded).ok()?;
-            (encoded.len() <= RECORD_LIMIT).then_some(encoded)
-        })
-        .collect()
-}
-
 /// The worker emits one sealed package-import witness for each fresh product.
 /// Keep its original bytes: candidate identity and recovery must bind the same
 /// direct selections that GHC actually loaded in this transaction.
 pub(crate) fn split_package_imports(
     bytes: &[u8],
-    products: &[RawModuleProduct],
+    products: &[impl AsRef<RawModuleProduct>],
 ) -> Option<BTreeMap<(String, String), Vec<u8>>> {
     split_package_imports_with_operation(
         bytes,
@@ -160,7 +117,7 @@ pub(crate) fn split_package_imports(
 
 pub(crate) fn split_package_imports_with_operation(
     bytes: &[u8],
-    products: &[RawModuleProduct],
+    products: &[impl AsRef<RawModuleProduct>],
     operation: &tidepool_repr::execution_schema::InventoryOperation,
 ) -> Result<Option<BTreeMap<(String, String), Vec<u8>>>, tidepool_repr::execution_schema::ParseError>
 {
@@ -227,9 +184,9 @@ pub(crate) fn split_package_imports_with_operation(
                 return None;
             };
             if sidecar.len() > (4 << 20)
-                || !products
-                    .iter()
-                    .any(|product| product.unit == unit && product.module == module)
+                || !products.iter().any(|product| {
+                    product.as_ref().unit == unit && product.as_ref().module == module
+                })
                 || by_owner.insert((unit, module), sidecar).is_some()
             {
                 return None;
@@ -947,10 +904,15 @@ impl PublicationDiagnostics {
     }
 }
 
-pub(crate) fn record_exact_context_publication_skip(products: &[RawModuleProduct]) {
+pub(crate) fn record_exact_context_publication_skip(products: &[impl AsRef<RawModuleProduct>]) {
     let mut diagnostics = PublicationDiagnostics::new();
     for product in products {
-        diagnostics.report(product, None, None, PublicationDisposition::ExactContext);
+        diagnostics.report(
+            product.as_ref(),
+            None,
+            None,
+            PublicationDisposition::ExactContext,
+        );
     }
 }
 
@@ -1139,7 +1101,10 @@ pub(crate) fn prepare_publication<'a>(
     target_source: &str,
     version_origin: CandidateVersionOrigin,
     certified: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
-) -> (Vec<RawModuleProduct>, PreparedPublication<'a>) {
+) -> Result<
+    (Vec<RawModuleProduct>, PreparedPublication<'a>),
+    crate::certified_products::CertificationError,
+> {
     let start = std::time::Instant::now();
     let bytes = products.aggregate_bytes_len();
     let owners = products.products().len();
@@ -1155,7 +1120,7 @@ pub(crate) fn prepare_publication<'a>(
         &version_origin,
         certified,
         &mut |product, bytes, disposition| diagnostics.report(product, bytes, None, disposition),
-    );
+    )?;
     let graphs = cohort
         .records()
         .iter()
@@ -1179,7 +1144,7 @@ pub(crate) fn prepare_publication<'a>(
         bytes as u64,
         owners,
     );
-    (
+    Ok((
         products,
         PreparedPublication {
             endpoint_identity,
@@ -1189,7 +1154,7 @@ pub(crate) fn prepare_publication<'a>(
             group_counts,
             graphs,
         },
-    )
+    ))
 }
 
 fn eligible_records_with_report(
@@ -1201,14 +1166,18 @@ fn eligible_records_with_report(
     version_origin: &CandidateVersionOrigin,
     certified: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
     report: &mut impl FnMut(&RawModuleProduct, Option<usize>, PublicationDisposition),
-) -> Vec<RawModuleProduct> {
-    let (inventory, products, per_module_bytes, package_imports) = parsed.into_publication_parts();
+) -> Result<Vec<RawModuleProduct>, crate::certified_products::CertificationError> {
+    let (inventory, products, package_imports) = parsed.into_publication_parts();
+    inventory.reserve::<RawModuleProduct>(products.len())?;
     macro_rules! reject_all {
         ($disposition:expr) => {{
             for product in products.iter().take(CANDIDATE_LIMIT) {
                 report(product, None, $disposition);
             }
-            return products;
+            return Ok(products
+                .into_iter()
+                .map(|product| product.into_parts().0)
+                .collect());
         }};
     }
     let Some(include) = context_paths(include) else {
@@ -1221,9 +1190,9 @@ fn eligible_records_with_report(
     {
         reject_all!(PublicationDisposition::InvocationProofRejected);
     }
-    if per_module_bytes
+    if products
         .iter()
-        .any(|bytes| bytes.len() > inventory.limits().max_module_bytes)
+        .any(|product| product.framing().len() > inventory.limits().max_module_bytes)
     {
         reject_all!(PublicationDisposition::ProductSplitRejected);
     }
@@ -1233,7 +1202,11 @@ fn eligible_records_with_report(
     let Some(()) = cohort.capture() else {
         reject_all!(PublicationDisposition::InvocationProofRejected);
     };
-    for (product, module_bytes) in products.iter().zip(per_module_bytes) {
+    let mut output = Vec::with_capacity(products.len());
+    for framed in products {
+        let (product, module_bytes) = framed.into_parts();
+        output.push(product);
+        let product = output.last().expect("just inserted product");
         let evidence = cohort.evidence();
         let original_bytes = Some(module_bytes.len());
         if generation_dependent(product) {
@@ -1375,7 +1348,7 @@ fn eligible_records_with_report(
         }
         report(product, original_bytes, PublicationDisposition::Eligible);
     }
-    products
+    Ok(output)
 }
 
 fn materialize_optional_package_interfaces(
@@ -3605,22 +3578,21 @@ pub(crate) mod tests {
         )
         .unwrap();
         let requirements = crate::prepared_artifact::production_requirements().unwrap();
-        let parsed = tidepool_repr::execution_schema::parse_module_products(
+        let parsed = tidepool_repr::execution_schema::parse_module_products_with_framing(
             &combined,
             &requirements,
             product_decode_limits(),
         )
         .unwrap();
-        let split = split_module_product_bytes(&combined, &parsed).unwrap();
-        assert_eq!(split[0], first);
-        assert_eq!(split[1], second);
+        assert_eq!(parsed[0].framing(), first);
+        assert_eq!(parsed[1].framing(), second);
         assert_eq!(
             module_version_for_product(
                 b"compiler",
                 &[],
                 "source-sha",
                 &[0x42],
-                &split[0],
+                parsed[0].framing(),
                 &package_imports("u", "Library", &[0x42])
             ),
             module_version_for_product(
@@ -4055,7 +4027,8 @@ pub(crate) mod tests {
             &CandidateVersionOrigin::Ordinary,
             &[],
             &mut |_, _, disposition| dispositions.push(disposition),
-        );
+        )
+        .unwrap();
         (cohort.into_records(), dispositions)
     }
 
@@ -4190,7 +4163,8 @@ pub(crate) mod tests {
             &record.target_source,
             CandidateVersionOrigin::Ordinary,
             &[],
-        );
+        )
+        .unwrap();
         assert_eq!(products.len(), 1);
         assert_eq!(prepared.cohort.records().len(), 1);
         assert_eq!(prepared.cohort.records()[0].products, record.products);
@@ -4218,8 +4192,37 @@ pub(crate) mod tests {
             &record.target_source,
             CandidateVersionOrigin::Ordinary,
             &[],
-        );
+        )
+        .unwrap();
         assert!(rejected.cohort.records().is_empty());
+        assert!(!fixture_record_dir(root.path()).exists());
+        let parsed =
+            crate::certified_products::ParsedModuleProducts::decode(&record.products, &package)
+                .unwrap();
+        let remaining = parsed.operation().work_usage().unwrap().1;
+        parsed.operation().charge(remaining).unwrap();
+        let mut cohort = shared_evidence::PublicationCohort::new(&record.evidence);
+        let mut dispositions = Vec::new();
+        assert!(matches!(
+            eligible_records_with_report(
+                &record.endpoint,
+                &record.include,
+                &mut cohort,
+                parsed,
+                &record.target_source,
+                &CandidateVersionOrigin::Ordinary,
+                &[],
+                &mut |_, _, disposition| dispositions.push(disposition)
+            ),
+            Err(crate::certified_products::CertificationError::Product(
+                tidepool_repr::execution_schema::ParseError::LimitExceeded("work")
+            ))
+        ));
+        assert!(cohort.records().is_empty());
+        assert!(
+            dispositions.is_empty(),
+            "allocation refusal precedes optional publication policy"
+        );
         assert!(!fixture_record_dir(root.path()).exists());
     }
 
@@ -4278,7 +4281,8 @@ pub(crate) mod tests {
             &CandidateVersionOrigin::Ordinary,
             &[],
             &mut |_, _, disposition| dispositions.push(disposition),
-        );
+        )
+        .unwrap();
         assert!(cohort.records().is_empty());
         assert_eq!(
             dispositions,
@@ -5031,7 +5035,8 @@ pub(crate) mod tests {
                 &record.target_source,
                 CandidateVersionOrigin::Ordinary,
                 &certified,
-            );
+            )
+            .unwrap();
             assert_eq!(publication.cohort.records().len(), 1);
             publish_prepared(publication).unwrap();
         };
@@ -5718,7 +5723,8 @@ pub(crate) mod tests {
             &record.target_source,
             CandidateVersionOrigin::Ordinary,
             &certified,
-        );
+        )
+        .unwrap();
         publish_prepared(publication).unwrap();
         let selected = select_in(root.path(), scratch.path()).unwrap();
         assert!(selected
@@ -5888,7 +5894,8 @@ pub(crate) mod tests {
             &record.target_source,
             CandidateVersionOrigin::Ordinary,
             &[certified],
-        );
+        )
+        .unwrap();
         assert_eq!(prepared.cohort.records().len(), 1);
         prepared
     }

@@ -207,14 +207,14 @@ fn retained_core_publication_framing_identity() {
     let record = read_record_path(&path).expect("authenticated bounded current record");
     assert_eq!(record.module, "Tidepool.Effects.Core");
     let requirements = crate::prepared_artifact::production_requirements().unwrap();
-    let original = tidepool_repr::execution_schema::parse_module_products(
+    let original = tidepool_repr::execution_schema::parse_module_products_with_framing(
         &record.products,
         &requirements,
         product_decode_limits(),
     )
     .unwrap();
-    let golden = split_module_product_bytes(&record.products, &original).unwrap();
-    assert_eq!(golden, [record.products.clone()]);
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].framing(), record.products);
     let identity = buffers(&record);
     let mut rows = Vec::new();
     let value: Value = ciborium::de::from_reader(record.products.as_slice()).unwrap();
@@ -242,28 +242,27 @@ fn retained_core_publication_framing_identity() {
         ("nonminimal_definite_widths", &widened),
         ("unrelated_module", &combined),
     ] {
-        let (products, frames) =
-            tidepool_repr::execution_schema::parse_module_products_with_framing(
-                bytes,
-                &requirements,
-                product_decode_limits(),
-            )
-            .unwrap();
-        assert_eq!(products[0], original[0]);
-        assert_eq!(frames[0], golden[0]);
+        let products = tidepool_repr::execution_schema::parse_module_products_with_framing(
+            bytes,
+            &requirements,
+            product_decode_limits(),
+        )
+        .unwrap();
+        assert_eq!(products[0].product(), original[0].product());
+        assert_eq!(products[0].framing(), original[0].framing());
         let version = module_version_for_product(
             &record.endpoint,
             &record.include,
             &record.source_sha256,
             &record.interface,
-            &frames[0],
+            products[0].framing(),
             &record.package_imports,
         );
         assert_eq!(version, ModuleVersion(version_hash(&record)));
         rows.push(
             serde_json::json!({"case":case,"aggregate_bytes":bytes.len(),
-            "owners":products.len(),"core_singleton_bytes":frames[0].len(),
-            "core_singleton_sha256":sha(&frames[0]),"module_version_hex":hex(&version.0)}),
+            "owners":products.len(),"core_singleton_bytes":products[0].framing().len(),
+            "core_singleton_sha256":sha(products[0].framing()),"module_version_hex":hex(&version.0)}),
         );
     }
     fs::write(output, serde_json::to_vec_pretty(&serde_json::json!({
