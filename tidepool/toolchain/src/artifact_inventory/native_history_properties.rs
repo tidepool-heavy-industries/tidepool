@@ -418,18 +418,16 @@ impl Rows {
         let mut planned_groups = demanded.clone();
         planned_groups.extend(&parent.demand);
         let graph = issued.capture_graph_selection();
-        // These are identity observations at the issuance boundary, never the
-        // source of expected edges or expected reachable membership.
+        let planned_namespace = issued.namespace();
+        // Planning may issue an unused row without retaining it. Observe opaque
+        // namespace identities here; roots and raw edges independently determine
+        // which of those identities can appear in the exported graph.
         assert_eq!(
-            graph
-                .namespace
-                .iter()
-                .map(|binding| binding.artifact)
-                .collect::<BTreeSet<_>>(),
+            planned_namespace.keys().copied().collect::<BTreeSet<_>>(),
             *available
         );
         assert_eq!(
-            graph.namespace.len(),
+            planned_namespace.len(),
             available.len(),
             "namespace identities are unique"
         );
@@ -451,9 +449,8 @@ impl Rows {
                 .len(),
             graph.native_groups.len()
         );
-        let namespace = graph
-            .namespace
-            .iter()
+        let namespace = planned_namespace
+            .values()
             .map(|binding| {
                 (
                     binding.artifact,
@@ -596,7 +593,10 @@ impl Rows {
             }
             self.edges.insert(*row, edges);
         }
-        let mut selected = namespace.values().copied().collect::<BTreeSet<_>>();
+        let mut selected = namespace
+            .iter()
+            .filter_map(|(id, row)| supplied_roots.contains(id).then_some(*row))
+            .collect::<BTreeSet<_>>();
         let offer = View {
             inventory: parent.inventory,
             physical: issued_groups.clone(),
@@ -696,6 +696,8 @@ impl Rows {
 struct View {
     inventory: usize,
     physical: BTreeSet<Physical>,
+    // Full planning choices may include an unused, unretained issued row.
+    // Exported namespace membership is their intersection with physical custody.
     namespace: BTreeMap<ArtifactId, Physical>,
     // Artifact-root observation and closed executable demand are distinct
     // from the complete physical byte custody.
@@ -749,6 +751,7 @@ impl GraphObservation {
             namespace: view
                 .namespace
                 .values()
+                .filter(|row| view.physical.contains(row))
                 .map(|row| match rows.handles[row] {
                     ArtifactBindingNode::Artifact(binding) => binding,
                     _ => unreachable!(),
@@ -960,6 +963,7 @@ struct Coverage {
     merges: usize,
     cross_merges: usize,
     custody_batches: usize,
+    unretained_planning_choices: usize,
     batch_pushes: usize,
     batch_repeated_owners: usize,
     batch_distinct_owners: usize,
@@ -1334,6 +1338,11 @@ fn run_history_observed(
                             &supplied,
                             &identity_roots,
                         );
+                        coverage.unretained_planning_choices += admitted
+                            .namespace
+                            .values()
+                            .filter(|row| !admitted.physical.contains(row))
+                            .count();
                         admitted.roots = view.roots.clone();
                         admitted.roots.extend(supplied);
                         admitted
@@ -1594,17 +1603,12 @@ fn run_history_observed(
                         result
                     );
                     let result = result.unwrap();
-                    let observed = work.snapshot();
-                    prop_assert_eq!(
-                        observed.get(crate::host_work::HostWorkCounter::OrderedCustodyPush),
-                        inputs.len() as u64
-                    );
-                    prop_assert_eq!(
-                        observed
-                            .get(crate::host_work::HostWorkCounter::OrderedCustodyTopologyReuse),
-                        repeated as u64,
-                        "same live lease repeats must reach the batch memo"
-                    );
+                    check_graph_observation(
+                        &GraphObservation::expected(catalog, &rows, &expected),
+                        &GraphObservation::actual(&result),
+                        step,
+                        *to,
+                    )?;
                     prop_assert_eq!(
                         result.custody_roots().into_iter().collect::<BTreeSet<_>>(),
                         custody,
@@ -1633,6 +1637,17 @@ fn run_history_observed(
                             id
                         );
                     }
+                    let observed = work.snapshot();
+                    prop_assert_eq!(
+                        observed.get(crate::host_work::HostWorkCounter::OrderedCustodyPush),
+                        inputs.len() as u64
+                    );
+                    prop_assert_eq!(
+                        observed
+                            .get(crate::host_work::HostWorkCounter::OrderedCustodyTopologyReuse),
+                        repeated as u64,
+                        "same live lease repeats must reach the batch memo"
+                    );
                     coverage.custody_batches += 1;
                     coverage.batch_pushes += inputs.len();
                     coverage.batch_repeated_owners += repeated;
@@ -1666,6 +1681,9 @@ fn run_history_observed(
                         result
                     );
                     view.inventory = *inventory;
+                    // Recovery consumes the exported graph, not unretained
+                    // planning choices that were absent from that receipt.
+                    view.namespace.retain(|_, row| view.physical.contains(row));
                     actual[*to] = Some(result.unwrap());
                     model[*to] = Some(view);
                     coverage.recoveries += 1;
@@ -3016,6 +3034,56 @@ fn property_config() -> ProptestConfig {
         config.failure_persistence = Some(Box::new(FileFailurePersistence::Direct(path)));
     }
     config
+}
+
+#[test]
+fn custody_only_planning_choice_does_not_become_a_namespace_root() {
+    let catalog = Catalog::new(&[0; MODULES], &[0; 2 * MODULES], 1);
+    let mut history = prefix();
+    history.extend([
+        Op::RetainCustodyBatch {
+            left: 0,
+            rights: vec![2, 5, 2],
+            to: 0,
+        },
+        Op::Admit {
+            parent: 0,
+            root: 0,
+            future: true,
+            reverse: false,
+            to: 1,
+        },
+        Op::RetainCustody {
+            left: 0,
+            right: 4,
+            to: 2,
+        },
+        Op::RetainCustody {
+            left: 0,
+            right: 0,
+            to: 3,
+        },
+        Op::RetainCustodyBatch {
+            left: 0,
+            rights: vec![1, 2],
+            to: 4,
+        },
+        Op::Admit {
+            parent: 4,
+            root: 0,
+            future: false,
+            reverse: false,
+            to: 0,
+        },
+        Op::Recover {
+            from: 0,
+            inventory: 1,
+            to: 7,
+        },
+    ]);
+    let coverage = run_history(&catalog, &history).unwrap();
+    assert!(coverage.unretained_planning_choices > 0);
+    assert!(coverage.custody_batches >= 2 && coverage.batch_repeated_owners > 0);
 }
 
 #[test]
