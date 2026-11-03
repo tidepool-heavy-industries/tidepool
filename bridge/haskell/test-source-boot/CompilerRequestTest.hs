@@ -947,8 +947,11 @@ recoveryOutputPublicationHistory = withTiming $ withRequestFixture $ \_ request 
   noOutputChanges failedDirectory $ requirePurpose
     (writePreparedRequestProducts failedInterfaces failedProducts failedArtifacts)
   (_,_,retryInterfaces,retryArtifacts,retryProducts,retryFacts,retryCounts) <- prepare "retry-writer"
-  unless (count "prepared_recover_units_started" retryCounts > 0)
-    (fail "failed writer published package recovery into the receiving operation")
+  unless (count "prepared_recover_units_started" retryCounts == count "prepared_recover_units_started" failedCounts
+      && count "prepared_recover_cached_units" retryCounts == count "prepared_recover_cached_units" failedCounts)
+    (fail ("failed writer changed retry package work: cold/retry started="
+      ++ show (count "prepared_recover_units_started" failedCounts, count "prepared_recover_units_started" retryCounts)
+      ++ ", cached=" ++ show (count "prepared_recover_cached_units" failedCounts, count "prepared_recover_cached_units" retryCounts)))
   (_,receipt) <- writePreparedRequestProducts retryInterfaces retryProducts retryArtifacts
   finishPreparedSourceOutput receipt
   (_,_,warmInterfaces,warmArtifacts,warmProducts,warmFacts,warmCounts) <- prepare "after-terminal"
