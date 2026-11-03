@@ -5,7 +5,7 @@ pub(super) enum PromptId {
 }
 
 impl PromptId {
-    pub(super) const CATALOG_VERSION: u32 = 68;
+    pub(super) const CATALOG_VERSION: u32 = 69;
 
     /// Digest of every prompt body in [`PromptId::ALL`] order — the guard
     /// `catalog_body_fingerprint_matches_prompt_bodies` fails loudly, naming
@@ -13,7 +13,7 @@ impl PromptId {
     /// matching `CATALOG_VERSION` bump.
     #[cfg(test)]
     pub(super) const CATALOG_BODY_FINGERPRINT: &'static str =
-        "0592c064b1b313b04fc729c9ba9b52d19a608c0ff97d64c7d3a7942730136962";
+        "c6eaadff3d951fe1f019b9e6e2e1eb4dde48a5a78ff1ebd1345be7fd6f7516a2";
 
     #[cfg(test)]
     pub(super) const ALL: [Self; 2] = [Self::ExomonadBase, Self::Agent];
