@@ -31,8 +31,33 @@ fn configure(config: &mut super::test_campaign::FixtureProject) {
     );
 }
 
+fn presented_json(output: &Value) -> Value {
+    use tidepool_runtime::session::{WorkbenchItemStatus, WorkbenchRunStatus};
+    assert!(
+        [WorkbenchRunStatus::Committed, WorkbenchRunStatus::Completed]
+            .into_iter()
+            .any(|status| output["status"] == serde_json::to_value(status).unwrap()),
+        "named tool failed: {output}",
+    );
+    assert_eq!(output["total"], 1, "{output}");
+    assert_eq!(output["nextIndex"], 1, "{output}");
+    let [receipt] = output["items"].as_array().unwrap().as_slice() else {
+        panic!("named tool must retain one receipt: {output}");
+    };
+    assert_eq!(receipt["index"], 0, "{output}");
+    assert_eq!(
+        receipt["status"],
+        serde_json::to_value(WorkbenchItemStatus::Committed).unwrap(),
+        "{output}"
+    );
+    assert_eq!(receipt["presentation"]["status"], "published", "{output}");
+    serde_json::from_str(receipt["output"].as_str().unwrap())
+        .expect("presentJson must retain a JSON value")
+}
+
 fn published(output: &Value, path: &std::path::Path, bytes: &str) -> Value {
-    let outcome = &output["items"][0]["value"]["Right"];
+    let presented = presented_json(output);
+    let outcome = &presented["Right"];
     assert_eq!(outcome["tag"], "Published", "{output}");
     assert_eq!(outcome["publication"], json!({"tag":"Durable"}), "{output}");
     let reference = outcome["writtenFile"].clone();
@@ -126,8 +151,9 @@ async fn installed_file_tools_repair_a_draft_after_notebook_refusal_without_comp
         let mut preview = host.while_operation_succeeds(&repair,
             next_hosted_child_round(&mut requests, &mut pending, &child_identity.actor, &root, "file-repair-request")).await.unwrap();
         let read = preview.settled_output("read-draft");
-        assert_eq!(read["items"][0]["value"]["Right"]["content"], SECOND, "{read}");
-        let read_ref = read["items"][0]["value"]["Right"]["file"].clone();
+        let presented = presented_json(&read);
+        assert_eq!(presented["Right"]["content"], SECOND, "{read}");
+        let read_ref = presented["Right"]["file"].clone();
         assert_eq!(read_ref, stale_ref);
         assert_ne!(read_ref["path"], DRAFT, "relative read returns the resolved destination");
         let relative_ref = json!({"path":DRAFT,"version":read_ref["version"]});
@@ -136,7 +162,8 @@ async fn installed_file_tools_repair_a_draft_after_notebook_refusal_without_comp
             preview = host.while_operation_succeeds(&repair,
                 next_hosted_child_round(&mut requests, &mut pending, &child_identity.actor, &root, "file-repair-request")).await.unwrap();
             let refused = preview.settled_output(call_id);
-            let rejected = &refused["items"][0]["value"]["Left"];
+            let presented = presented_json(&refused);
+            let rejected = &presented["Left"];
             assert_eq!(rejected["tag"], "PatchRejected", "{refused}");
             assert_eq!(rejected["contents"]["tag"], "PathMismatch", "{refused}");
             assert_eq!(rejected["contents"]["contents"], json!([relative_ref, read_ref]), "{refused}");
@@ -147,7 +174,8 @@ async fn installed_file_tools_repair_a_draft_after_notebook_refusal_without_comp
         let edit_round = host.while_operation_succeeds(&repair,
             next_hosted_child_round(&mut requests, &mut pending, &child_identity.actor, &root, "file-repair-request")).await.unwrap();
         let preview = edit_round.settled_output("preview-draft");
-        assert_eq!(preview["items"][0]["value"]["Right"]["preview"], "Edit 1\n- False + 1\n+ True\n", "{preview}");
+        let presented = presented_json(&preview);
+        assert_eq!(presented["Right"]["preview"], "Edit 1\n- False + 1\n+ True\n", "{preview}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), SECOND, "preview does not publish");
         edit_round.function("edit-draft", "edit_file", edit);
         let reread = host.while_operation_succeeds(&repair,
@@ -157,13 +185,15 @@ async fn installed_file_tools_repair_a_draft_after_notebook_refusal_without_comp
         let conflict = host.while_operation_succeeds(&repair,
             next_hosted_child_round(&mut requests, &mut pending, &child_identity.actor, &root, "file-repair-request")).await.unwrap();
         let read = conflict.settled_output("read-repaired");
-        assert_eq!(read["items"][0]["value"]["Right"]["content"], FIXED, "{read}");
-        assert_eq!(read["items"][0]["value"]["Right"]["file"], final_ref);
+        let presented = presented_json(&read);
+        assert_eq!(presented["Right"]["content"], FIXED, "{read}");
+        assert_eq!(presented["Right"]["file"], final_ref);
         conflict.function("stale-replace", "write_file", json!({"operation":{"tag":"Replace","file":stale_ref,"contents":"must not publish"}}));
         let done = host.while_operation_succeeds(&repair,
             next_hosted_child_round(&mut requests, &mut pending, &child_identity.actor, &root, "file-repair-request")).await.unwrap();
         let conflict = done.settled_output("stale-replace");
-        let conflict = &conflict["items"][0]["value"]["Right"];
+        let presented = presented_json(&conflict);
+        let conflict = &presented["Right"];
         assert_eq!(conflict["tag"], "Conflict");
         assert_eq!(conflict["expectedVersion"], stale_ref["version"]);
         assert_eq!(conflict["actualVersion"], final_ref["version"]);
