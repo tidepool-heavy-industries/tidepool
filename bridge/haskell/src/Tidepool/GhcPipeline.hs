@@ -57,7 +57,8 @@ module Tidepool.GhcPipeline
   , WorldCellInputReference, encodeWorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences
   , PendingWorldDependencies
   , CompilerScopeRunner, withResidentCompilerScopes
-  , RecoveryWorkspace(..)
+  , RecoveryWorkspace, compilerPackagePreparation, compilerFatIface, compilerOwnerIface
+  , compilerPreparedBodies, compilerOriginalProjections
   , withScopedExactInterfaceTransaction
   , withExactInterfaceTransaction
   ) where
@@ -2145,13 +2146,23 @@ exactReuseAdmission scope session
     requested = maybe [] (map renderSessionModule . ssValIfaces) session
     admitted = Set.fromList (map exactModule (scopeValueInterfaces scope))
 
-data RecoveryWorkspace = RecoveryWorkspace
-  { compilerPackagePreparation :: PackagePreparationContext
-  , compilerFatIface :: FatIfaceCache
-  , compilerOwnerIface :: OwnerInterfaceCache
-  , compilerPreparedBodies :: PreparedBodyCache
-  , compilerOriginalProjections :: OriginalProjectionCache
-  }
+data RecoveryWorkspace = RecoveryWorkspace PackagePreparationContext FatIfaceCache
+  OwnerInterfaceCache PreparedBodyCache OriginalProjectionCache
+
+compilerPackagePreparation :: RecoveryWorkspace -> PackagePreparationContext
+compilerPackagePreparation (RecoveryWorkspace packages _ _ _ _) = packages
+
+compilerFatIface :: RecoveryWorkspace -> FatIfaceCache
+compilerFatIface (RecoveryWorkspace _ fat _ _ _) = fat
+
+compilerOwnerIface :: RecoveryWorkspace -> OwnerInterfaceCache
+compilerOwnerIface (RecoveryWorkspace _ _ owners _ _) = owners
+
+compilerPreparedBodies :: RecoveryWorkspace -> PreparedBodyCache
+compilerPreparedBodies (RecoveryWorkspace _ _ _ bodies _) = bodies
+
+compilerOriginalProjections :: RecoveryWorkspace -> OriginalProjectionCache
+compilerOriginalProjections (RecoveryWorkspace _ _ _ _ projections) = projections
 
 freshRecoveryWorkspace :: PackagePreparationContext -> IO RecoveryWorkspace
 freshRecoveryWorkspace packages = RecoveryWorkspace packages
