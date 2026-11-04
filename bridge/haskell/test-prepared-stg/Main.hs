@@ -11,7 +11,7 @@ import Data.ByteString qualified as BS
 import Data.Foldable (toList)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IORef (modifyIORef')
-import Data.List (isInfixOf, nub, sort)
+import Data.List (isInfixOf, nub, sort, foldl')
 import Data.String (fromString)
 import Data.Set qualified as Set
 import Data.Text qualified as Text
@@ -26,7 +26,7 @@ import GHC.Unit.External (ExternalUnitCache(..), ExternalPackageState(..))
 import GHC.Unit.Module.ModDetails (ModDetails(..))
 import GHC.Unit.Module.Env (extendModuleEnv)
 import GHC.Types.TypeEnv (emptyTypeEnv, plusTypeEnv)
-import GHC.Builtin.Types (boolTy)
+import GHC.Builtin.Types (boolTy, boolTyCon)
 import GHC.Core (Expr(..), bindersOf, bindersOfBinds, flattenBinds)
 import GHC.Core.DataCon (dataConName, dataConRepArgTys)
 import GHC.Core.DataCon qualified as DC
@@ -45,6 +45,7 @@ import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.Id.Make (nospecId)
 import GHC.Types.RepType (typePrimRep_maybe)
 import GHC.Core.TyCo.Compare (eqType)
+import Tidepool.PreparedSites qualified as Sites
 import Tidepool.SiteClassifier
   ( SiteFailure(..), classifySiteOccurrence, isNospecVar, stripNospecSpine )
 import GHC.Unit.Types (moduleName)
@@ -1014,6 +1015,7 @@ tests = testGroup "prepared-stg-pipeline"
   , testCase "original prepared pipeline and compiler authority" fullMain
   , testCase "native declaration opacity and scoped GHC reuse" $
       withCaseScratch "native-opacity" verifyNativeBoundary
+  , testCase "ordered alternatives preserve first match and fallback" verifyOrderedAlternatives
   , testCase "projection interning and constructor conflicts" $
       withCaseScratch "projection-interning" verifyProjectionInterning
   , testCase "module product interface roundtrip" $
@@ -1160,6 +1162,83 @@ verifyTypedPreparationCacheLifetime dir = do
     assert (scoped == scopedAgain && scoped == nextScoped)
       "recovered original with unchanged site authority lost cross-request reuse"
 
+-- Independent old linear policy is the oracle; values carry separate issuer
+-- payloads so equivalent observations must preserve the earliest actual value.
+verifyOrderedAlternatives :: IO ()
+verifyOrderedAlternatives = do
+  let key (bucket,_,_) = bucket :: Maybe Int
+      equivalent (a,x,_) (b,y,_) = a /= Nothing && a == b && x == y
+      add known value = if any (equivalent value) known then known else known ++ [value]
+      reference = foldl' add []
+      indexed values = foldl' (\(known,count) value ->
+        let (next,added) = Sites.insertOrderedAlternative equivalent (key value) value known
+        in (next,count+added)) (Sites.emptyOrderedAlternatives,0) values
+      alphabet = [(Just 0,0,10),(Just 0,0,11),(Just 0,1,12)
+                 ,(Just 1,0,13),(Nothing,0,14)]
+      histories = concat [sequence (replicate count alphabet) | count <- [0 .. 4]]
+      same label expected actual = assert (expected == actual) label
+      preferredReference = foldl' (\known value ->
+        if key value == Nothing then if null known then [value] else known
+        else if any (equivalent value) known then known
+        else filter ((/= Nothing) . key) known ++ [value]) []
+      preferredIndexed = foldl' (\known value -> fst (Sites.insertPreferredAlternative
+        equivalent (key value /= Nothing) (key value) value known)) Sites.emptyOrderedAlternatives
+  forM_ histories $ \history -> do
+    let (actual,_) = indexed history
+    same "indexed alternatives differ from the old linear first-match policy"
+      (reference history) (Sites.orderedAlternatives actual)
+    same "ordered count differs from retained values" (length (reference history))
+      (Sites.orderedAlternativeCount actual)
+    same "canonical fallback changed across a history"
+      (preferredReference history) (Sites.orderedAlternatives (preferredIndexed history))
+    forM_ [0 .. length history] $ \cut -> do
+      let (left,_) = indexed (take cut history)
+          (right,_) = indexed (drop cut history)
+          (merged,_) = Sites.mergeOrderedAlternatives equivalent left right
+          expected = foldl' add (reference (take cut history)) (reference (drop cut history))
+      same "partitioned indexed merge changed completion order or first payload"
+        expected (Sites.orderedAlternatives merged)
+  -- Distinct constructions that eqType considers equivalent collide and still
+  -- use the exact predicate. No type rendering or allocation identity is a key.
+  let firstType = boolTy
+      secondType = TyConApp boolTyCon []
+      typedEquivalent (bucket,ty,_) (bucket',ty',_) = bucket == bucket' && eqType ty ty'
+      first = Sites.singletonOrderedAlternative (Just (7 :: Int)) (7 :: Int,firstType,101 :: Int)
+      (typed,typedComparisons) = Sites.insertOrderedAlternative typedEquivalent (Just 7)
+        (7,secondType,102) first
+  assert (eqType firstType secondType && typedComparisons == 1
+      && [payload | (_,_,payload) <- Sites.orderedAlternatives typed] == [101])
+    "equal types constructed differently lost earliest collision-bucket reuse"
+  let (collisionOrder,_) = indexed [(Just 0,1,20),(Just 1,9,21),(Just 0,2,22)]
+  assert (Sites.orderedAlternativeCandidates 0 collisionOrder == [(Just 0,1,20),(Just 0,2,22)]
+      && null (Sites.orderedAlternativeCandidates 99 collisionOrder))
+    "candidate bucket changed collision order or included unrelated values"
+  let large = foldl' (\known bucket -> fst (Sites.insertOrderedAlternative
+        (\_ _ -> error "disjoint merge compared payloads") (Just bucket)
+        (error "indexed merge forced an unrelated payload" :: Int) known))
+        Sites.emptyOrderedAlternatives [0 :: Int .. 8191]
+  (largeMerged,largeComparisons) <- evaluate (Sites.mergeOrderedAlternatives
+    (\_ _ -> error "disjoint merge compared payloads") Sites.emptyOrderedAlternatives large)
+  assert (Sites.orderedAlternativeCount largeMerged == 8192 && largeComparisons == 0)
+    "large disjoint merge lost values, forced payloads or accumulated comparison work"
+  forM_ [1,2,4,8,16,32,64,128] $ \count -> do
+    let distinct = [(Just n,n,n) | n <- [0 .. count-1]]
+        collision = [(Just 0,n,n) | n <- [0 .. count-1]]
+        (indexedDistinct,distinctComparisons) = indexed distinct
+        (indexedCollision,collisionComparisons) = indexed collision
+        linearComparisons = count * (count-1) `div` 2
+    assert (Sites.orderedAlternatives indexedDistinct == reference distinct
+        && distinctComparisons == 0
+        && Sites.orderedAlternatives indexedCollision == reference collision
+        && collisionComparisons == linearComparisons)
+      "actual predicate counts failed cross-bucket/collision sensitivity controls"
+    putStrLn ("ordered alternatives: values=" ++ show count
+      ++ " distinct_bucket_comparisons=" ++ show distinctComparisons
+      ++ " collision_comparisons=" ++ show collisionComparisons
+      ++ " linear_reference_comparisons=" ++ show linearComparisons)
+  putStrLn ("ordered alternatives: checked " ++ show (length histories)
+    ++ " insertion/fallback histories and every two-part merge")
+
 writeTypedPreparationNextCell :: FilePath -> IO FilePath
 writeTypedPreparationNextCell dir = do
   let path = dir </> "TypedPreparationNextCell.hs"
@@ -1199,6 +1278,14 @@ verifySiteDependencyHistories dir = do
     BS.writeFile actorPath originalActor
     restored <- compile PreparedStg mempty GeneralCompile Nothing source [] Nothing
     assertMatch "restored original sibling authority" restored original True
+    let restoredPrepared = preparedFixtureOwner "TypedPreparationOwner" restored
+    assert (preparedSiteDependenciesEquivalent original restoredPrepared)
+      "restored authority fixture did not construct equivalent dependency observations"
+    case (preparedSiteDependencies original, preparedSiteDependencies restoredPrepared) of
+      (Just firstFacts, Just restoredFacts) -> assert
+        (Sites.preparedSiteDependencyKey firstFacts == Sites.preparedSiteDependencyKey restoredFacts)
+        "equivalent genuine authority observations entered different index buckets"
+      _ -> fail "typed authority fixture lacks captured dependency observations"
     let carrierPath = presentDir </> "Tidepool" </> "Internal" </> "RequestSite.hs"
     carrier <- readUtf8Source carrierPath
     let replacedCarrier = Text.replace "(RequestSite, requestSiteIdentity)"
@@ -1231,6 +1318,10 @@ verifySiteDependencyHistories dir = do
         && not (preparedSiteDependenciesMatch environment Map.empty unavailable)
         && not (preparedSiteDependenciesEquivalent unavailable unavailable))
       "partial current home details authorized an older imported declaration"
+    assert (case preparedSiteDependencies unavailable of
+        Nothing -> True
+        Just facts -> case Sites.preparedSiteDependencyKey facts of Nothing -> True; Just _ -> False)
+      "unverifiable authority entered a reusable index bucket"
   absentSource <- writeTypedPreparationFixture absentDir
   copyFile "test-prepared-stg/site-fixtures/TypedPreparationActorWithoutSibling.hs"
     (absentDir </> "Tidepool" </> "Actor.hs")
@@ -1240,6 +1331,10 @@ verifySiteDependencyHistories dir = do
     assert (null (pmYieldSites rejected)
         && any (isInfixOf "missing generated site-aware sibling" . srMessage) (pmSiteRejections rejected))
       "absent sibling control did not retain the typed preparation rejection"
+    assert (case preparedSiteDependencies rejected of
+        Just facts -> case Sites.preparedSiteDependencyKey facts of Just _ -> True; Nothing -> False
+        Nothing -> False)
+      "proven missing sibling was conflated with unverifiable authority"
     assertMatch "proven absent original sibling" missing rejected True
     copyFile "test-prepared-stg/site-fixtures/TypedPreparationActor.hs"
       (absentDir </> "Tidepool" </> "Actor.hs")
