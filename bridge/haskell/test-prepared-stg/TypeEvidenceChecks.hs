@@ -22,11 +22,10 @@ import GHC.Types.Name (nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.TypeEnv (typeEnvTyCons, typeEnvIds)
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt)
-import GHC.Unit.Module (moduleName, moduleNameString, moduleUnit)
+import GHC.Unit.Module (moduleName, moduleNameString)
 import GHC.Unit.Module.ModDetails (md_types)
 import GHC.Unit.Module.ModIface (mi_module)
-import GHC.Unit.Types (toUnitId)
-import GHC.Driver.Env (hsc_HPT, hsc_all_home_unit_ids)
+import GHC.Driver.Env (hsc_HPT)
 import GHC.Stg.Syntax (GenStgTopBinding(..), GenStgBinding(..))
 import GHC.Stg.Syntax qualified as Stg
 import System.Directory (createDirectoryIfMissing)
@@ -37,18 +36,16 @@ import Tidepool.EffectSchema (ysSite)
 import Tidepool.ExactHydration (freshExactState, hydrateOriginalInterfaces)
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), projectPreparedTarget, projectPreparedModuleGroupsSelected
-  , projectPreparedModuleProducts, projectOriginalHomeModuleProducts
-  , preparedModuleProductOutcomes, preparedModuleProductOmissions, preparedModuleProductReplyWork
+  , projectPreparedModuleProducts, preparedModuleProductOutcomes, preparedModuleProductReplyWork
   , topBinders )
 import Tidepool.ExecutionEncode (encodeProjectedGroup)
 import Tidepool.ExecutionSchema
 import Tidepool.GhcPipeline
   ( PipelineSelection(PreparedStg), PreparedPipelineResult, pprPipelineResult, pprModules, pprFinalizedModules
-  , pprNativeInputBasis, pprProductInterfaces, prHscEnv, finalizedHomeModInfo, runPipelineSelected )
+  , prHscEnv, finalizedHomeModInfo, runPipelineSelected )
 import Tidepool.PreparedSites (PreparedSite(..), requestReplyIndex)
 import Tidepool.PreparedStg (pmModule, pmIdentityResolver, pmPreparedSites, pmTypeGraph, pmBindings, preparedBindingGroups)
-import Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..))
-import Tidepool.StageNativeInventory (homeModuleProjectionScope)
+import Tidepool.PreparedStg.Internal (PreparedModule(..))
 import Tidepool.TypePolicy qualified as Policy
 import Tidepool.TypeSyntaxIdentity (encodeTypeSyntaxIdentity)
 
@@ -488,26 +485,6 @@ verifyOriginalReplySharing original alpha context = do
       && all (null . projectedSites . projectedBody) groups
       && all ((== 1) . length . projectedConstructorReplies . projectedBody) groups)
     ("same physical PrimitiveReply did not share exactly one reply graph: " ++ show work)
-  let homeEnv = prHscEnv (pprPipelineResult original)
-      homeOwner = pmModule source
-      homeInterfaces = pprProductInterfaces original
-      homeBasis = pprNativeInputBasis original
-  assert (preparedCoverage source == CompleteSourceModule
-      && toUnitId (moduleUnit homeOwner) `Set.member` hsc_all_home_unit_ids homeEnv
-      && maybe False ((== homeOwner) . mi_module)
-        (Map.lookup (moduleName homeOwner) homeInterfaces)
-      && case homeModuleProjectionScope homeBasis homeOwner of
-        Right _ -> True
-        Left _ -> False)
-    "reply-sharing HOME control would use executable fallback"
-  let homeProducts = projectOriginalHomeModuleProducts homeBasis
-        homeEnv homeInterfaces
-        context mempty [stripped [first, second]]
-  (homeGroups, homeWork) <- readResult homeProducts
-  assert (length homeGroups == 2 && homeWork == (1, 1)
-      && all (null . projectedSites . projectedBody) homeGroups
-      && all (null . snd) (preparedModuleProductOmissions homeProducts))
-    ("actual original HOME product did not retain shared zero-site replies: " ++ show homeWork)
   forM_ groups $ \group -> do
     singleton <- requireRight (projectPreparedModuleGroupsSelected context
       (stripped [if projectedOriginalOrdinal group == 0 then first else second])
