@@ -58,7 +58,7 @@ import Tidepool.CompilerProducts
   , stagedOriginalEntryOrdinal, stagedOriginalOutputFiles, publishStagedOriginalProducts
   , certifiedOriginalProducts, certifiedFinalizedArtifacts
   , stagedOriginalBinders, stagedOriginalExternalDemand, stagedOriginalReference, withWorldStageInputs
-  , stagedDeclarationInputReferences
+  , issueDeclarationPublicationRoots, stagedDeclarationInputReferences
   , OriginalProductWorklist, observeOriginalProjectionWithRecovery, PreparedProductContext
   , prepareOriginalProductsWithCacheAndReuse, prepareOriginalProductsWithWorklist
   , prepareCompilerProjectionContext, requireOriginalExecutableGlobals, admitCurrentOriginalProducts, retainPreparedPackageTargets
@@ -1552,6 +1552,9 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
           (preparedCompilationPlannedDeclaration completion)
         unless (plannedModule original == reserved && plannedSource original == plannedSource submitted)
           (throwIO WorldCellCorrupt)
+        publicationRoots <- issueDeclarationPublicationRoots prepared inventory >>= either (\reason -> do
+          emitWorldAcquisitionRejection "world declaration publication roots" stageDirectory reason
+          throwIO WorldCellUnsupported) pure
         inputs <- bindPreparedWorldInputs completion prior
         interfaces <- newPreparedWorldInterfaceArtifacts inputs stageDirectory
         generations <- projectionInputGenerations completion earlierSelected
@@ -1577,7 +1580,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         let (iface,_,_) = localFinalizedInterface local
         unless (exactSha256 iface == shaHex interfaceBytes) (throwIO WorldCellCorrupt)
         _ <- either fail pure (admitLocalNativeDeclaration original inventory local)
-        publicationInputs <- stagedDeclarationInputReferences prepared staged inventory >>= either (\reason -> do
+        publicationInputs <- stagedDeclarationInputReferences prepared staged inventory publicationRoots >>= either (\reason -> do
           emitWorldAcquisitionRejection "world declaration native publication" stageDirectory reason
           throwIO WorldCellUnsupported) pure
         identity <- encodeWorldCellStageIdentity . worldProductStageIdentity <$> worldStageProductIdentity inputs

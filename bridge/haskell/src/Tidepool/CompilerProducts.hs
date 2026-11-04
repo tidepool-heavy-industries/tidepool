@@ -16,6 +16,7 @@ module Tidepool.CompilerProducts
   , validateStagedNativeInputs, StagedProductFailure(..), stagedOriginalBinders, withStagedOriginalBindings, stagedOriginalExternalDemand, stagedOriginalReference, validateStagedPriorHomeGroups, withWorldStageInputs, newPreparedOriginalInterfaceArtifactsWithPrior
   , retainTypeInterfaceCaptures, retainedTypeInterfaceBody
   , writeCertifiedSegmentProducts, writeCertifiedSegmentItemProducts, writeCertifiedSegmentItemProductsWithInputs
+  , DeclarationPublicationRoots, issueDeclarationPublicationRoots, declarationPublicationBinders
   , stagedDeclarationInputReferences
   , publishStagedOriginalProducts
   , prepareCompilerProjectionContext, prepareCompilerProjectionContextForEnvironment, exactProgramProductVersionFromDigest, productVersionFromDigests
@@ -77,7 +78,7 @@ import System.Directory (canonicalizePath, doesPathExist, makeAbsolute, createDi
 import System.FilePath (normalise, (</>), takeDirectory)
 import System.IO (hPutStrLn, stderr)
 import System.Info qualified as SystemInfo
-import System.Mem.StableName (makeStableName)
+import System.Mem.StableName (StableName, makeStableName)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactSha256, artifactDigestBytes)
 import qualified Crypto.Hash.SHA256 as SHA256
 import Tidepool.CertifiedProducts
@@ -1583,29 +1584,42 @@ writeCertifiedSegmentItemProductsWithInputs prepared (StagedOriginalProducts ori
 -- exports and every instance dictionary in its actual interface inventory.
 -- This reads the completed compiler owner; it neither recertifies declarations
 -- nor treats the checking wrapper's unit root as the publication root.
-stagedDeclarationInputReferences
-  :: PreparedPipelineResult -> StagedOriginalProducts -> PlannedDeclarationInventory
-  -> IO (Either String (Set.Set (SymbolIdentity,Word64)))
-stagedDeclarationInputReferences prepared (StagedOriginalProducts originals _ _ _ _) inventory =
+data DeclarationPublicationRoots = DeclarationPublicationRoots
+  !(StableName PreparedPipelineResult) !(String,String) !String !(Set.Set SymbolIdentity)
+
+declarationPublicationBinders :: DeclarationPublicationRoots -> Set.Set SymbolIdentity
+declarationPublicationBinders (DeclarationPublicationRoots _ _ _ roots) = roots
+
+declarationPublicationHome :: PreparedPipelineResult -> PlannedDeclarationInventory
+  -> Either String HomeModInfo
+declarationPublicationHome prepared inventory =
   case lookupHpt (hsc_HPT environment) (mkModuleName (snd owner)) of
-    Nothing -> pure (Left "published declaration lost its completed compiler interface")
+    Nothing -> Left "published declaration lost its completed compiler interface"
     Just home
       | let iface = hm_iface home
       , (unitString (moduleUnit (mi_module iface)),moduleNameString (moduleName (mi_module iface))) == owner
-      , show (mi_iface_hash (mi_final_exts iface)) == plannedInterfaceFingerprint inventory -> do
-          let iface = hm_iface home
-              names = Set.toAscList (Set.fromList
-                (concatMap availNames (mi_exports iface) ++ map ifDFun (mi_insts iface)))
-          runtime <- mapM runtimeName names
-          pure $ do
-            roots <- Set.fromList . map preparedRootIdentity . concat <$> sequence runtime
-            context <- maybe (Left "published declaration lacks its native certification context") Right
-              (certifiedTargetContext originals)
-            certifiedBinderInputClosure context roots
-      | otherwise -> pure (Left "published declaration differs from its completed compiler interface")
+      , show (mi_iface_hash (mi_final_exts iface)) == plannedInterfaceFingerprint inventory -> Right home
+      | otherwise -> Left "published declaration differs from its completed compiler interface"
   where
     environment = prHscEnv (pprPipelineResult prepared)
     owner = plannedOriginalOwner inventory
+
+issueDeclarationPublicationRoots
+  :: PreparedPipelineResult -> PlannedDeclarationInventory
+  -> IO (Either String DeclarationPublicationRoots)
+issueDeclarationPublicationRoots prepared inventory = case declarationPublicationHome prepared inventory of
+  Left reason -> pure (Left reason)
+  Right home -> do
+    identity <- makeStableName prepared
+    let iface = hm_iface home
+        names = Set.toAscList (Set.fromList
+          (concatMap availNames (mi_exports iface) ++ map ifDFun (mi_insts iface)))
+    runtime <- mapM runtimeName names
+    pure (DeclarationPublicationRoots identity (plannedOriginalOwner inventory)
+      (plannedInterfaceFingerprint inventory) . Set.fromList . map preparedRootIdentity . concat
+      <$> sequence runtime)
+  where
+    environment = prHscEnv (pprPipelineResult prepared)
     runtimeName name = do
       thing <- lookupType environment name
       maybe (pure (Left "published declaration runtime export has no compiler identity")) runtimeIds thing
@@ -1636,6 +1650,23 @@ stagedDeclarationInputReferences prepared (StagedOriginalProducts originals _ _ 
     runtimeIds thing@(AConLike (RealDataCon _)) =
       fmap (fmap concat . sequence) (mapM runtimeIds (implicitTyThings thing))
     runtimeIds (ACoAxiom _) = pure (Right [])
+
+-- The selected roots were issued from this completed HPT before native
+-- certification. Publication rechecks that owner and consumes the same roots.
+stagedDeclarationInputReferences
+  :: PreparedPipelineResult -> StagedOriginalProducts -> PlannedDeclarationInventory
+  -> DeclarationPublicationRoots -> IO (Either String (Set.Set (SymbolIdentity,Word64)))
+stagedDeclarationInputReferences prepared (StagedOriginalProducts originals _ _ _ _) inventory issued = do
+  actual <- makeStableName prepared
+  pure $ do
+    _ <- declarationPublicationHome prepared inventory
+    let DeclarationPublicationRoots identity owner fingerprint roots = issued
+    unless (identity == actual && owner == plannedOriginalOwner inventory
+        && fingerprint == plannedInterfaceFingerprint inventory)
+      (Left "published declaration roots differ from their completed compiler interface")
+    context <- maybe (Left "published declaration lacks its native certification context") Right
+      (certifiedTargetContext originals)
+    certifiedBinderInputClosure context roots
 
 publishStagedOriginalProducts :: PreparedPipelineResult -> StagedOriginalProducts -> IO CertifiedOriginalProducts
 publishStagedOriginalProducts prepared (StagedOriginalProducts certified path bytes outputs _) = do
