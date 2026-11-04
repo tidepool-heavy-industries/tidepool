@@ -26,16 +26,17 @@ import GHC.Unit.External (ExternalUnitCache(..), ExternalPackageState(..))
 import GHC.Unit.Module.ModDetails (ModDetails(..))
 import GHC.Unit.Module.Env (extendModuleEnv)
 import GHC.Types.TypeEnv (emptyTypeEnv, plusTypeEnv)
-import GHC.Builtin.Types (boolTy, boolTyCon)
+import GHC.Builtin.Types (boolTy)
 import GHC.Core (Expr(..), bindersOf, bindersOfBinds, flattenBinds)
 import GHC.Core.DataCon (dataConName, dataConRepArgTys)
 import GHC.Core.DataCon qualified as DC
 import GHC.Core.TyCon (PromDataConInfo(NoPromInfo))
 import GHC.Core.TyCon qualified as TC
-import GHC.Core.Type (mkTyConApp)
+import GHC.Core.Type (mkTyConApp, typeKind)
+import GHC.Core.Coercion (mkNomReflCo)
 import GHC.Builtin.Types.Prim (wordPrimTy)
 import GHC.Core.FVs (exprSomeFreeVarsList)
-import GHC.Core.TyCo.Rep (Scaled(..), Type(TyConApp))
+import GHC.Core.TyCo.Rep (Scaled(..), Type(TyConApp, CastTy))
 import GHC.Types.Id (idName, idType)
 import GHC.Types.Var (varName, varUnique)
 import GHC.Types.Unique.Set (elementOfUniqSet)
@@ -1201,7 +1202,7 @@ verifyOrderedAlternatives = do
   -- Distinct constructions that eqType considers equivalent collide and still
   -- use the exact predicate. No type rendering or allocation identity is a key.
   let firstType = boolTy
-      secondType = TyConApp boolTyCon []
+      secondType = CastTy boolTy (mkNomReflCo (typeKind boolTy))
       typedEquivalent (bucket,ty,_) (bucket',ty',_) = bucket == bucket' && eqType ty ty'
       first = Sites.singletonOrderedAlternative (Just (7 :: Int)) (7 :: Int,firstType,101 :: Int)
       (typed,typedComparisons) = Sites.insertOrderedAlternative typedEquivalent (Just 7)
