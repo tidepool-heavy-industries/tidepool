@@ -3,6 +3,10 @@ module Tidepool.PreparedSites
   , PreparedSiteEnvironment, resolvePreparedSiteEnvironment
   , preparedSiteRequestAuthority
   , PreparedSiteDependencies, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent
+  , PreparedSiteDependencyKey, preparedSiteDependencyKey
+  , OrderedAlternatives, emptyOrderedAlternatives, singletonOrderedAlternative
+  , orderedAlternatives, orderedAlternativeCount, nullOrderedAlternatives, dropUnindexedAlternatives
+  , insertOrderedAlternative, mergeOrderedAlternatives, insertPreferredAlternative
   , PreparedSiteAcquisition, acquirePreparedSitesWithDependencies, completePreparedSites
   , resolveRequestSiteTyCon
   , SiteRejection(..)
@@ -22,8 +26,9 @@ import Data.ByteString qualified as BS
 import Crypto.Hash.SHA256 qualified as SHA256
 import Codec.CBOR.Encoding qualified as CBOR
 import Codec.CBOR.Write (toStrictByteString)
-import Data.Foldable (fold)
-import Data.List (find, nub, foldl')
+import Data.Foldable (fold, toList, foldl')
+import Data.Sequence qualified as Seq
+import Data.List (find, nub)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
@@ -244,6 +249,105 @@ preparedSiteDependenciesEquivalent (PreparedSiteDependencies _ facts)
     (PreparedSiteDependencies _ facts') =
   Map.keysSet facts == Map.keysSet facts'
     && and (Map.elems (Map.intersectionWith sameDependencyFact facts facts'))
+
+-- A necessary observation key, never proof of equivalence. In particular a
+-- value declaration's Type is omitted: eqType-equivalent types need not share
+-- syntax, rendering or an allocation. Exact comparison remains inside buckets.
+data DependencyObservation
+  = MissingModuleObservation ModuleName
+  | MissingDeclarationObservation Module Fingerprint Name
+  | NominalObservation Module Fingerprint Name
+  | ValueObservation Module Fingerprint Name
+  | MembershipObservation Bool [DependencyObservation]
+  | SignatureOwnerObservation Module
+  | NoSelectedSiblingObservation
+  deriving (Eq, Ord)
+
+newtype PreparedSiteDependencyKey = PreparedSiteDependencyKey
+  [(DependencyQuery, DependencyObservation)] deriving (Eq, Ord)
+
+preparedSiteDependencyKey :: PreparedSiteDependencies -> Maybe PreparedSiteDependencyKey
+preparedSiteDependencyKey (PreparedSiteDependencies _ facts) =
+  PreparedSiteDependencyKey <$> traverse (\(query, fact) -> (query,) <$> observation fact)
+    (Map.toAscList facts)
+ where
+  observation fact = case fact of
+    MissingModule owner -> Just (MissingModuleObservation owner)
+    MissingDeclaration owner version name -> Just (MissingDeclarationObservation owner version name)
+    KnownDeclaration owner version (NominalIdentity tycon) ->
+      Just (NominalObservation owner version (tyConName tycon))
+    KnownDeclaration owner version (ValueIdentity identifier) ->
+      Just (ValueObservation owner version (idName identifier))
+    MembershipFact member nested -> MembershipObservation member <$> traverse observation nested
+    SignatureOwnerFact owner -> Just (SignatureOwnerObservation owner)
+    NoSelectedSibling -> Just NoSelectedSiblingObservation
+    UnverifiableDependency -> Nothing
+
+-- Persistent completion order and a collision index share the same immutable
+-- values. A Nothing key means the exact predicate cannot match that value;
+-- failed observations are not interchangeable with proven absence.
+data OrderedAlternatives key value = OrderedAlternatives
+  !(Seq.Seq (Maybe key, value)) !(Map key (Seq.Seq value)) !Bool
+
+emptyOrderedAlternatives :: OrderedAlternatives key value
+emptyOrderedAlternatives = OrderedAlternatives Seq.empty Map.empty False
+
+singletonOrderedAlternative :: Maybe key -> value -> OrderedAlternatives key value
+singletonOrderedAlternative key value = OrderedAlternatives (Seq.singleton (key,value))
+  (maybe Map.empty (\bucket -> Map.singleton bucket (Seq.singleton value)) key)
+  (case key of Nothing -> True; Just _ -> False)
+
+orderedAlternatives :: OrderedAlternatives key value -> [value]
+orderedAlternatives (OrderedAlternatives order _ _) = map snd (toList order)
+
+orderedAlternativeCount :: OrderedAlternatives key value -> Int
+orderedAlternativeCount (OrderedAlternatives order _ _) = Seq.length order
+
+nullOrderedAlternatives :: OrderedAlternatives key value -> Bool
+nullOrderedAlternatives (OrderedAlternatives order _ _) = Seq.null order
+
+dropUnindexedAlternatives :: OrderedAlternatives key value -> OrderedAlternatives key value
+dropUnindexedAlternatives original@(OrderedAlternatives order buckets unknown)
+  | not unknown = original
+  | otherwise = OrderedAlternatives
+      (Seq.filter (\(key,_) -> case key of Just _ -> True; Nothing -> False) order) buckets False
+
+-- The issuer must ensure equivalent values have equal Just keys. A bucket hit
+-- only narrows the search; the existing exact predicate decides reuse. The
+-- count records actual predicate calls, including collisions and early hits.
+insertOrderedAlternative :: Ord key => (value -> value -> Bool) -> Maybe key -> value
+  -> OrderedAlternatives key value -> (OrderedAlternatives key value, Int)
+insertOrderedAlternative equivalent key value original@(OrderedAlternatives order buckets unknown) =
+  let candidates = maybe Seq.empty (\bucket -> Map.findWithDefault Seq.empty bucket buckets) key
+      scan count pending = case Seq.viewl pending of
+        Seq.EmptyL -> (False,count)
+        previous Seq.:< rest -> if equivalent value previous
+          then (True,count+1) else scan (count+1) rest
+      (found, comparisons) = scan 0 candidates
+  in if found then (original,comparisons) else
+    (OrderedAlternatives (order Seq.|> (key,value))
+      (case key of
+        Nothing -> buckets
+        Just bucket -> Map.alter (Just . (Seq.|> value) . maybe Seq.empty id) bucket buckets)
+      (unknown || case key of Nothing -> True; Just _ -> False)
+    ,comparisons)
+
+mergeOrderedAlternatives :: Ord key => (value -> value -> Bool)
+  -> OrderedAlternatives key value -> OrderedAlternatives key value
+  -> (OrderedAlternatives key value, Int)
+mergeOrderedAlternatives equivalent earlier (OrderedAlternatives later _ _) =
+  foldl' (\(known,count) (key,value) ->
+    let (next,added) = insertOrderedAlternative equivalent key value known
+    in (next,count+added)) (earlier,0) later
+
+-- Canonical decoded-body fallback: keep the first unverifiable result only
+-- while no reusable view exists. A reusable view replaces that fallback.
+insertPreferredAlternative :: Ord key => (value -> value -> Bool) -> Bool -> Maybe key -> value
+  -> OrderedAlternatives key value -> (OrderedAlternatives key value, Int)
+insertPreferredAlternative equivalent reusable key value earlier
+  | not reusable = if nullOrderedAlternatives earlier
+      then (singletonOrderedAlternative Nothing value,0) else (earlier,0)
+  | otherwise = insertOrderedAlternative equivalent key value (dropUnindexedAlternatives earlier)
 
 resolvePreparedSiteEnvironment :: HscEnv -> IO PreparedSiteEnvironment
 resolvePreparedSiteEnvironment env = do

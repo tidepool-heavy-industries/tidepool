@@ -218,6 +218,20 @@ preparedSiteDependenciesEquivalent first second =
       _ -> False
     _ -> False
 
+-- Equal exact dependency observations must share an index bucket. The outer
+-- Nothing is unverifiable; Just Nothing is authority-independent preparation.
+type PreparedAlternativeKey = Maybe Sites.PreparedSiteDependencyKey
+
+preparedAlternativeKey :: PreparedModule -> Maybe PreparedAlternativeKey
+preparedAlternativeKey prepared
+  | not (preparedAuthorityDependent prepared) = Just Nothing
+  | otherwise = Just <$> (preparedSiteDependencies prepared >>= Sites.preparedSiteDependencyKey)
+
+type PreparedVariants = Sites.OrderedAlternatives PreparedAlternativeKey PreparedModule
+
+preparedVariant :: PreparedModule -> PreparedVariants
+preparedVariant prepared = Sites.singletonOrderedAlternative (preparedAlternativeKey prepared) prepared
+
 -- | Complete fresh and admitted retained originals share this preparation owner.
 prepareModule :: HscEnv -> ModLocation -> Map String Id -> FinalizedModule -> IO PreparedModule
 prepareModule env location siblings finalized =
@@ -425,15 +439,15 @@ completedFatComponentBody :: CompletedFatComponent -> PreparedModule
 completedFatComponentBody (CompletedFatComponent _ prepared) = prepared
 
 data PreparedBodyCache = PreparedBodyCache
-  { cachedExactBodies :: MVar (Map Module (Map PreparedBodyKey [PreparedModule]))
-  , cachedOriginalModules :: MVar (Map Module (Map OriginalVersion [PreparedOriginalAlternative]))
+  { cachedExactBodies :: MVar (Map Module (Map PreparedBodyKey PreparedVariants))
+  , cachedOriginalModules :: MVar (Map Module (Map OriginalVersion PreparedOriginalAlternatives))
   , cachedFatComponents :: MVar (Map Module (Shared.LoadCache (FatOriginalVersion, Unique, FatPreparationUnit) CompletedFatComponent))
   }
 
 -- Immutable owner slices cannot retain mutable nested component caches.
 data PreparedBodySnapshot = PreparedBodySnapshot
-  !(Map Module (Map PreparedBodyKey [PreparedModule]))
-  !(Map Module (Map OriginalVersion [PreparedOriginalAlternative]))
+  !(Map Module (Map PreparedBodyKey PreparedVariants))
+  !(Map Module (Map OriginalVersion PreparedOriginalAlternatives))
   !(Map Module (Shared.CompletedLoads (FatOriginalVersion, Unique, FatPreparationUnit) CompletedFatComponent))
 
 freezePreparedBodyCache :: PreparedBodyCache -> IO PreparedBodySnapshot
@@ -543,12 +557,9 @@ selectOwnerBuckets owners entries = Map.fromAscList
 lookupOwnerEntry :: Ord key => Module -> key -> Map Module (Map key value) -> Maybe value
 lookupOwnerEntry owner key entries = Map.lookup owner entries >>= Map.lookup key
 
-mergePreparedVariants :: [PreparedModule] -> [PreparedModule] -> [PreparedModule]
-mergePreparedVariants earlier later = foldl insert earlier later
-  where
-    insert known fresh
-      | any (preparedSiteDependenciesEquivalent fresh) known = known
-      | otherwise = known ++ [fresh]
+mergePreparedVariants :: PreparedVariants -> PreparedVariants -> PreparedVariants
+mergePreparedVariants earlier later = fst
+  (Sites.mergeOrderedAlternatives preparedSiteDependenciesEquivalent earlier later)
 
 evictPreparedBodyMatching :: PreparedBodyCache -> (Module -> Bool) -> IO ()
 evictPreparedBodyMatching cache stale = do
@@ -573,22 +584,30 @@ data PreparedOriginalAlternative = PreparedOriginalAlternative !FinalizedModule 
 -- Preserve each reusable site view of one canonical body, in completion order.
 -- Unverifiable preparation can retain decoded Core, but has no reusable site
 -- view; keep at most one such fallback until a proven view is available.
-mergeOriginalAlternatives :: [PreparedOriginalAlternative] -> [PreparedOriginalAlternative]
-  -> [PreparedOriginalAlternative]
-mergeOriginalAlternatives = foldl' add
+type PreparedOriginalAlternatives = Sites.OrderedAlternatives PreparedAlternativeKey PreparedOriginalAlternative
+
+originalAlternativeKey :: PreparedOriginalAlternative -> Maybe PreparedAlternativeKey
+originalAlternativeKey (PreparedOriginalAlternative _ prepared) = preparedAlternativeKey prepared
+
+originalAlternative :: PreparedOriginalAlternative -> PreparedOriginalAlternatives
+originalAlternative value = Sites.singletonOrderedAlternative (originalAlternativeKey value) value
+
+mergeOriginalAlternatives :: PreparedOriginalAlternatives -> PreparedOriginalAlternatives
+  -> PreparedOriginalAlternatives
+mergeOriginalAlternatives earlier later = foldl' add earlier (Sites.orderedAlternatives later)
   where
     reusable (PreparedOriginalAlternative _ prepared) = preparedSiteDependenciesEquivalent prepared prepared
-    add earlier candidate@(PreparedOriginalAlternative _ prepared)
-      | not (reusable candidate) = if null earlier then [candidate] else earlier
-      | any (\(PreparedOriginalAlternative _ old) -> preparedSiteDependenciesEquivalent old prepared) earlier = earlier
-      | otherwise = filter reusable earlier ++ [candidate]
+    equivalent (PreparedOriginalAlternative _ incoming) (PreparedOriginalAlternative _ old) =
+      preparedSiteDependenciesEquivalent old incoming
+    add known candidate = fst (Sites.insertPreferredAlternative equivalent (reusable candidate)
+      (originalAlternativeKey candidate) candidate known)
 
 insertOriginalAlternative :: Module -> OriginalVersion -> PreparedOriginalAlternative
-  -> Map Module (Map OriginalVersion [PreparedOriginalAlternative])
-  -> Map Module (Map OriginalVersion [PreparedOriginalAlternative])
+  -> Map Module (Map OriginalVersion PreparedOriginalAlternatives)
+  -> Map Module (Map OriginalVersion PreparedOriginalAlternatives)
 insertOriginalAlternative owner version alternative =
   Map.insertWith (Map.unionWith (flip mergeOriginalAlternatives)) owner
-    (Map.singleton version [alternative])
+    (Map.singleton version (originalAlternative alternative))
 
 -- Full original groups share the retained body owner with recovered subsets.
 -- Canonical version and current site dependencies admit preparation separately;
@@ -635,11 +654,11 @@ newPreparedOriginalTaskPreparer env cache versionFor recover = do
   siteEnvironment <- resolvePreparedSiteEnvironment env
   pure $ \siblings owner -> do
     let key = versionFor owner
-    alternatives <- maybe (pure []) (\version -> fromMaybe [] . lookupOwnerEntry owner version
+    alternatives <- maybe (pure Sites.emptyOrderedAlternatives) (\version -> fromMaybe Sites.emptyOrderedAlternatives . lookupOwnerEntry owner version
       <$> readMVar (cachedOriginalModules cache)) key
     let previous = (,) <$> key <*> ((\(PreparedOriginalAlternative original _) -> original)
-          <$> listToMaybe alternatives)
-        hit = listToMaybe [prepared | PreparedOriginalAlternative _ prepared <- alternatives
+          <$> listToMaybe (Sites.orderedAlternatives alternatives))
+        hit = listToMaybe [prepared | PreparedOriginalAlternative _ prepared <- Sites.orderedAlternatives alternatives
           , preparedSiteDependenciesMatch siteEnvironment siblings prepared]
     original <- recover owner previous
     case original of
@@ -1030,7 +1049,7 @@ newPreparedBodyTaskPreparerWithWorkers workers environment env owners bodyCache 
         stableHit <- lookupOwnerEntry owner key <$> readMVar stable
         scopedHit <- lookupOwnerEntry owner key <$> readMVar scoped
         let matching candidates = case filter (preparedSiteDependenciesMatch environment Map.empty)
-              (maybe [] id candidates) of
+              (maybe [] Sites.orderedAlternatives candidates) of
                 hit:_ -> Just hit
                 [] -> Nothing
             normalHit = matching stableHit `orElse` matching scopedHit
@@ -1047,7 +1066,7 @@ newPreparedBodyTaskPreparerWithWorkers workers environment env owners bodyCache 
                     then emitCount timing "prepared_recover_body_disabled_batches" 1 else pure ()
                   let cache = if preparedSiteDependenciesMatch environment Map.empty prepared then stable else scoped
                   modifyMVar_ cache (pure . Map.insertWith (Map.unionWith (flip mergePreparedVariants)) owner
-                    (Map.singleton key [prepared]))
+                    (Map.singleton key (preparedVariant prepared)))
                   pure (Right prepared)) acquired
   where
     orElse (Just hit) _ = Just hit
