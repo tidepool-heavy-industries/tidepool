@@ -1,7 +1,7 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 module SourceBootFixtureSupport
   ( rootedProfilePath, rootedProfileSha256, rootedProfileIdentity, withRootedCompilerEnvironment, withQuietStdout
-  , writeExecutionScope, hasIntResultLiteral, withTiming
+  , writeExecutionScope, finalizedCoreBindings, hasIntResultLiteral, hasPreparedIntResultLiteral, withTiming
   , CapturedCompilerFixture, capturePreparedFixture, captureDiagnostics
   , CapturedDiagnosticCounters, capturedDiagnosticCounterValues, DiagnosticCounterCaptureFailure(..)
   , captureDiagnosticsWithCounters
@@ -30,7 +30,10 @@ import GHC.Driver.Session (importPaths)
 import GHC.Tc.Types (tcg_mod)
 import GHC.Types.Literal (Literal(..), LitNumType(..))
 import GHC.Types.Name (getOccString)
-import GHC.Unit.Module (moduleName, moduleNameString, moduleUnit)
+import GHC.Unit.Home.ModInfo (hm_iface)
+import GHC.Unit.Module (Module, moduleName, moduleNameString, moduleUnit)
+import GHC.Unit.Module.ModGuts (cg_binds)
+import GHC.Unit.Module.ModIface (mi_module)
 import GHC.Unit.Types (unitString)
 import Tidepool.Test.GenuineCandidate
   ( CapturedCompilerFixture, FixtureCompilerInput(..), captureCompilerFixture, capturedPreparedNames
@@ -48,7 +51,8 @@ import System.IO.Error (isUserError, ioeGetErrorString)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import Tidepool.DependencyEvidence (DependencyEvidence(..), DependencyModule(..))
 import Tidepool.GhcPipeline
-  ( PreparedPipelineResult, pprPipelineResult, pprModules, prHscEnv, prTargetTcGblEnv
+  ( PreparedPipelineResult, pprPipelineResult, pprModules, pprFinalizedModules
+  , prHscEnv, prTargetTcGblEnv, finalizedHomeModInfo, finalizedTidyGuts
   , CompilerTransactionFailure(..), preparedFreshDependencies )
 import Tidepool.DiagJson (InputRejection(..))
 import Tidepool.ExecutionSource (ExecutionSourceFailure(..), ExecutionSourceValidationStage(..))
@@ -127,6 +131,17 @@ requireFailedCompilerTransaction label action = do
 writeExecutionScope :: FilePath -> CapturedCompilerFixture -> [String] -> IO FilePath
 writeExecutionScope work capture lexicalNames =
   writeGenuineExecutionScope (capturedPreparedNames capture) lexicalNames work capture
+
+finalizedCoreBindings :: Module -> PreparedPipelineResult -> Maybe [Core.CoreBind]
+finalizedCoreBindings owner prepared = do
+  finalized <- Map.lookup (moduleName owner) (pprFinalizedModules prepared)
+  if mi_module (hm_iface (finalizedHomeModInfo finalized)) == owner
+    then Just (cg_binds (finalizedTidyGuts finalized))
+    else Nothing
+
+hasPreparedIntResultLiteral :: Integer -> PreparedPipelineResult -> Bool
+hasPreparedIntResultLiteral expected prepared = maybe False (hasIntResultLiteral expected)
+  (finalizedCoreBindings (tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))) prepared)
 
 hasIntResultLiteral :: Integer -> [Core.CoreBind] -> Bool
 hasIntResultLiteral expected = any (\case

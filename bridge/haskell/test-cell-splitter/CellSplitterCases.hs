@@ -36,6 +36,8 @@ import GHC.Core.Predicate (isCoVarType)
 import GHC.Core.TyCo.Rep (Scaled(..))
 import GHC.Core.TyCo.Compare (eqType)
 import GHC.Unit.Module.ModGuts (CgGuts, cg_binds)
+import GHC.Unit.Module (Module, moduleNameSlashes, moduleUnit)
+import GHC.Unit.Types (stringToUnit, unitString)
 import GHC.Stg.Syntax (CgStgTopBinding)
 import GHC.Stg.Syntax qualified as Stg
 import GHC.Types.Literal (Literal(..), LitNumType(..))
@@ -124,7 +126,7 @@ import System.Directory
   ( getTemporaryDirectory, createDirectory, createDirectoryIfMissing
   , removeFile, removeDirectoryRecursive, copyFile
   , getPermissions, setPermissions, setOwnerExecutable, listDirectory )
-import System.FilePath ((</>), takeDirectory)
+import System.FilePath ((</>), takeDirectory, takeExtension)
 import System.IO (openTempFile, hClose, hFlush, readFile', stderr)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
@@ -366,7 +368,12 @@ sigmaValueInterfaceCompilation = bracket temporary removeDirectoryRecursive $ \r
   assertEqual "producer action takes no dictionaries" 0 (length actionPredicates)
   assertEqual "rank-N result contains a dictionary closure" True
     (isClosureType (stripMonadHead actionType))
-  scalarRhs <- case [rhs | (identifier, rhs) <- Core.flattenBinds (prBinds result)
+  let targetOwner = tcg_mod environment
+  finalized <- maybe (fail "sigma producer has no finalized Core owner") pure
+    (Map.lookup (moduleName targetOwner) (pprFinalizedModules prepared))
+  unless (mi_module (hm_iface (finalizedHomeModInfo finalized)) == targetOwner) $
+    fail "sigma producer finalized Core has another owner"
+  scalarRhs <- case [rhs | (identifier, rhs) <- Core.flattenBinds (cg_binds (finalizedTidyGuts finalized))
                         , getOccString identifier == "scalar"] of
     [rhs] -> pure rhs
     _ -> fail "producer did not retain its original scalar Core binding"
@@ -2306,9 +2313,12 @@ pathInsensitiveWitnessCompilation = bracket temporary removeDirectoryRecursive $
         :: IO (Either DependencyLoadFailure PreparedPipelineResult)
       case invalid of
         Left (DependencySourceFailure diagnostics) ->
-          unless (any (\diagnostic -> case dFile diagnostic of
-              Just (path, _, _, _, _) -> path == rootB </> "Dep.hs"
-              Nothing -> False) diagnostics) $
+          unless (any (\diagnostic -> dSeverity diagnostic == DiagError
+              && "missingValue" `isInfixOf` dMessage diagnostic
+              && case dFile diagnostic of
+                Just (path, _, _, _, _) -> path == logicalCompilerSourcePath
+                  (mkModule (stringToUnit "main") (mkModuleName "Dep")) (rootB </> "Dep.hs")
+                Nothing -> False) diagnostics) $
             fail "changed-root dependency error did not identify the current source"
         Left DependencyWorkerFailure -> fail "changed-root dependency error became a worker failure"
         Right _ -> fail "path-insensitive reuse ignored changed source bytes"
@@ -3040,7 +3050,8 @@ assertSamePreparedAbiAndShape label before after = do
   assertEqual (label ++ ": module ABI") (interfaces before) (interfaces after)
   assertEqual (label ++ ": selected prepared owners") (preparedOwnerNames before) (preparedOwnerNames after)
   assertEqual (label ++ ": merged binding inventory")
-    (length (prBinds (pprPipelineResult before))) (length (prBinds (pprPipelineResult after)))
+    (bindingGroupCount (prBindingFacts (pprPipelineResult before)))
+    (bindingGroupCount (prBindingFacts (pprPipelineResult after)))
   case (prResultType (pprPipelineResult before), prResultType (pprPipelineResult after)) of
     (Just left, Just right) -> unless (eqType left right) (fail (label ++ ": result type changed"))
     (Nothing, Nothing) -> pure ()
@@ -3056,6 +3067,10 @@ memoLifecycleCompilation = bracket temporary removeDirectoryRecursive requestMem
       removeFile path
       createDirectory path
       pure path
+
+logicalCompilerSourcePath :: Module -> FilePath -> FilePath
+logicalCompilerSourcePath owner physical = unitString (moduleUnit owner) </>
+  moduleNameSlashes (moduleName owner) ++ takeExtension physical
 
 requestMemoLifecycle :: FilePath -> IO ()
 requestMemoLifecycle root = do
@@ -3076,6 +3091,9 @@ requestMemoLifecycle root = do
         ]
       validLibrary = "module MemoLibrary (one) where\none :: Int\none = 1\n"
       dependencies = ["Tidepool.Session.Lib.G1", "MemoLibrary"]
+      libraryOwner = mkModule (stringToUnit "main") (mkModuleName "MemoLibrary")
+      dependencyOwner = mkModule (stringToUnit "main")
+        (renderSessionModule (SessionModule LibMod (Generation 1)))
   createDirectoryIfMissing True dependencyDir
   writeFile dependencyPath validDependency
   writeFile libraryPath validLibrary
@@ -3126,7 +3144,7 @@ requestMemoLifecycle root = do
     case invalidLibrary of
       Left (DependencySourceFailure diagnostics) ->
         unless (any (\diagnostic -> dSeverity diagnostic == DiagError
-            && dFile diagnostic == Just (libraryPath, 3, 7, 3, 14)) diagnostics) $
+            && dFile diagnostic == Just (logicalCompilerSourcePath libraryOwner libraryPath, 3, 7, 3, 14)) diagnostics) $
           fail "changed ordinary dependency lost its exact source error"
       Left DependencyWorkerFailure -> fail "changed ordinary dependency became a worker failure"
       Right _ -> fail "changed invalid ordinary dependency reused a stale completed version"
@@ -3150,7 +3168,7 @@ requestMemoLifecycle root = do
       case changed of
         Left (DependencySourceFailure diagnostics) ->
           unless (any (\diagnostic -> dSeverity diagnostic == DiagError
-              && dFile diagnostic == Just (dependencyPath, 3, 14, 3, 21)) diagnostics) $
+              && dFile diagnostic == Just (logicalCompilerSourcePath dependencyOwner dependencyPath, 3, 14, 3, 21)) diagnostics) $
             fail "changed invalid session dependency lost its exact source error"
         Left DependencyWorkerFailure -> fail "changed dependency became a worker failure"
         Right _ -> fail "changed invalid session dependency reused a stale memo entry"

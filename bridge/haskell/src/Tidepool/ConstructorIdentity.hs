@@ -1,3 +1,5 @@
+{-# LANGUAGE BangPatterns #-}
+
 -- | GHC-owned immutable type evidence and constructor ID issuance.
 module Tidepool.ConstructorIdentity
   ( IdentityResolver, captureIdentityResolver, unionIdentityResolvers
@@ -5,10 +7,13 @@ module Tidepool.ConstructorIdentity
   , ResolvedTypeIdentity, resolveTypeIdentityEvidence, resolvedTypeIdentity
   , IssuedConstructor, issuedDataCon, issuedConstructorIdentity, issuedConstructorHostId
   , issuedIdentityResolver, issueConstructor, issueConstructorWithFamily, wiredInConstructor
+  , ResolverCensus(..), censusIssuedResolvers
   ) where
 
 import Control.Exception (Exception)
-import Control.Monad (when)
+import Control.Monad (foldM, when)
+import Data.IntMap.Strict qualified as IntMap
+import Data.Set qualified as Set
 import Data.Bits ((.|.), shiftL)
 import Data.ByteString qualified as BS
 import Data.Map.Strict qualified as Map
@@ -30,6 +35,8 @@ import GHC.Unit.Types (Module, moduleName)
 import GHC.Utils.Fingerprint (Fingerprint(..))
 import System.Environment (lookupEnv)
 import System.IO (hPutStrLn, stderr)
+import System.Mem.StableName (StableName, makeStableName, hashStableName)
+import Tidepool.Timing (readTimingEnabled, emitCount)
 import Tidepool.Identity (nameSymbolIdentity, qualifiedName, varId)
 import Tidepool.ExecutionSchema (SymbolIdentity(..), TypeIdentity(..), TypeVersion(..), ConstructorIdentity(..))
 import Tidepool.ExecutionEncode (encodeConstructorIdentity)
@@ -40,6 +47,8 @@ newtype IdentityResolver = IdentityResolver (Map.Map Module [ModIface])
 
 captureIdentityResolver :: HscEnv -> Maybe ModIface -> IO IdentityResolver
 captureIdentityResolver env defining = do
+  timing <- readTimingEnabled
+  emitCount timing "identity_resolver_capture" 1
   external <- hscEPS env
   let home = [(mi_module iface,iface) | info <- eltsHpt (hsc_HPT env), let iface = hm_iface info]
       explicit = [(mi_module iface,iface) | iface <- maybe [] pure defining]
@@ -134,3 +143,95 @@ issueConstructorWithFamily (ResolvedTypeIdentity resolver parentTyCon family) dc
 
 wiredInConstructor :: DataCon -> Either TypeIdentityFailure IssuedConstructor
 wiredInConstructor = issueConstructor (IdentityResolver Map.empty)
+
+-- | Census of successful raw-projection constructor evidence only. A wired-in
+-- family never demands the resolver map, so its reference stays unobserved.
+-- Non-wired issuance has already traversed the selected owner's alternatives
+-- and forced each interface to obtain its declaration hash. No other owner
+-- row, interface payload, or dormant resolver is evaluated by this observer.
+-- Whole-map entries describe indexing, not observed interface alternatives.
+data ResolverCensus = ResolverCensus
+  { resolverReferences :: !Int
+  , resolverUnobservedReferences :: !Int
+  , resolverObservedMaps :: !Int
+  , resolverObservedMapEntries :: !Int
+  , resolverDemandedOwnerRows :: !Int
+  , resolverDemandedAlternatives :: !Int
+  , resolverDistinctDemandedInterfaces :: !Int
+  } deriving (Eq, Show)
+
+data ObservedResolver = ObservedResolver
+  (StableName (Map.Map Module [ModIface])) (Map.Map Module [ModIface]) (Set.Set Module)
+
+data ObservedInterface = ObservedInterface (StableName ModIface) ModIface
+
+data ResolverCensusState = ResolverCensusState
+  { censusReferenceCount :: !Int
+  , censusUnobservedReferenceCount :: !Int
+  , censusMaps :: !(IntMap.IntMap [ObservedResolver])
+  , censusInterfaces :: !(IntMap.IntMap [ObservedInterface])
+  , censusAlternativeCount :: !Int
+  }
+
+-- StableName equality, not its hash, decides identity. Buckets and their actual
+-- subjects live only through this census; nothing is attached to compiler facts.
+censusIssuedResolvers :: [IssuedConstructor] -> IO ResolverCensus
+censusIssuedResolvers issued = do
+  counted <- foldM observe (ResolverCensusState
+    { censusReferenceCount = 0
+    , censusUnobservedReferenceCount = 0
+    , censusMaps = IntMap.empty
+    , censusInterfaces = IntMap.empty
+    , censusAlternativeCount = 0
+    }) issued
+  let observed = concat (IntMap.elems (censusMaps counted))
+      physicalInterfaces = concat (IntMap.elems (censusInterfaces counted))
+      !entries = sum [Map.size rows | ObservedResolver _ rows _ <- observed]
+      !owners = sum [Set.size rows | ObservedResolver _ _ rows <- observed]
+  pure ResolverCensus
+    { resolverReferences = censusReferenceCount counted
+    , resolverUnobservedReferences = censusUnobservedReferenceCount counted
+    , resolverObservedMaps = length observed
+    , resolverObservedMapEntries = entries
+    , resolverDemandedOwnerRows = owners
+    , resolverDemandedAlternatives = censusAlternativeCount counted
+    , resolverDistinctDemandedInterfaces = length physicalInterfaces
+    }
+ where
+  unobserved counted = counted
+    { censusUnobservedReferenceCount = censusUnobservedReferenceCount counted + 1 }
+  observe prior constructor = do
+    let counted = prior {censusReferenceCount = censusReferenceCount prior + 1}
+    case typeVersion (constructorType (issuedConstructorIdentity constructor)) of
+      WiredIn -> pure (unobserved counted)
+      GhcAbi _ _ -> do
+        let IdentityResolver rows = issuedIdentityResolver constructor
+            owner = nameModule_maybe (tyConName (dataConTyCon (issuedDataCon constructor)))
+        -- Successful non-wired issuance proves these evaluations have occurred.
+        -- The impossible missing-owner branch records no fabricated coverage.
+        case owner of
+          Nothing -> pure (unobserved counted)
+          Just selected -> do
+            key <- rows `seq` makeStableName rows
+            let bucket = IntMap.findWithDefault [] (hashStableName key) (censusMaps counted)
+                known = [owners | ObservedResolver previous _ owners <- bucket, previous == key]
+            if any (Set.member selected) known then pure counted
+            else case Map.lookup selected rows of
+              Nothing -> pure (unobserved counted)
+              Just demanded -> do
+                nextInterfaces <- foldM observeInterface (censusInterfaces counted) demanded
+                let nextBucket = case known of
+                      [] -> ObservedResolver key rows (Set.singleton selected) : bucket
+                      _ -> [if previous == key then ObservedResolver previous held (Set.insert selected owners)
+                            else existing
+                           | existing@(ObservedResolver previous held owners) <- bucket]
+                pure counted
+                  { censusMaps = IntMap.insert (hashStableName key) nextBucket (censusMaps counted)
+                  , censusInterfaces = nextInterfaces
+                  , censusAlternativeCount = censusAlternativeCount counted + length demanded
+                  }
+  observeInterface known iface = do
+    key <- iface `seq` makeStableName iface
+    let bucket = IntMap.findWithDefault [] (hashStableName key) known
+    pure $ if any (\(ObservedInterface previous _) -> previous == key) bucket then known
+      else IntMap.insert (hashStableName key) (ObservedInterface key iface : bucket) known

@@ -129,7 +129,6 @@ import System.Directory (createDirectoryIfMissing, canonicalizePath)
 import System.FilePath ((</>), makeRelative, isAbsolute, splitDirectories)
 import Codec.CBOR.Encoding (Encoding, encodeBytes, encodeListLen, encodeString, encodeWord64, encodeBool, encodeInt, encodeNull)
 import Codec.CBOR.Write (toStrictByteString)
-import GHC.Core (Bind(..), CoreBind)
 import GHC.Types.Id (idName)
 import GHC.Types.Name (nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
@@ -145,7 +144,7 @@ import Tidepool.Binders
   , StmtBinders(..), TurnKind(..) )
 import Tidepool.CborEncode (encodeMetadata, encodeTurnOut, encodeCellOut, encodeBoundBinder, encodeTypedSegmentPlan)
 import Tidepool.ExecutionEncode (encodeSymbol)
-import Tidepool.Metadata (metadataForConstructors, targetBindingHasIO)
+import Tidepool.Metadata (metadataForConstructors)
 import Tidepool.TypePolicy (nominalHeadsOfType)
 import Tidepool.ExtractUtil (shaHex, trySynchronous)
 import Tidepool.DependencyEvidence (validateDependencyEvidence, renderDependencyQualifier, writeDependencyEvidence)
@@ -384,10 +383,10 @@ preparedCompilationWarnings :: PreparedCompilation -> [Diag]
 preparedCompilationWarnings = prWarningDiagnostics . pprPipelineResult . compilationResult
 
 preparedCompilationBindingCount :: PreparedCompilation -> Int
-preparedCompilationBindingCount = length . prBinds . pprPipelineResult . compilationResult
+preparedCompilationBindingCount = bindingGroupCount . prBindingFacts . pprPipelineResult . compilationResult
 
 preparedCompilationAuxiliaryRoots :: PreparedCompilation -> [String]
-preparedCompilationAuxiliaryRoots = standardAuxiliaryRoots . prBinds . pprPipelineResult . compilationResult
+preparedCompilationAuxiliaryRoots = standardAuxiliaryRoots . prBindingFacts . pprPipelineResult . compilationResult
 
 preparedCompilationPhasePreparationWork :: PreparedCompilation -> PhasePreparationWork
 preparedCompilationPhasePreparationWork = pprPhasePreparationWork . compilationResult
@@ -466,7 +465,7 @@ writePreparedCompilationSidecars :: YieldSiteDelivery -> PreparedCompilationInte
 writePreparedCompilationSidecars delivery (PreparedCompilationInterfaces completion directory _) artifacts =
   withPreparedCompilation completion $ \prepared _ _ _ -> do
     let result = pprPipelineResult prepared
-    writePreparedSidecars delivery directory (prBinds result)
+    writePreparedSidecars delivery directory (prBindingFacts result)
       (T.pack <$> prCapturedType result) (map T.pack (prWarnings result)) artifacts
 
 -- Identity and intent checks precede the existing writer, which may materialize
@@ -1151,22 +1150,14 @@ renderAsksJson sites = "[" ++ intercalate "," (map renderAskJson sites) ++ "]"
 -- exactly when a compiled module (e.g. the harness's fused turn module)
 -- defines them, and admit nothing extra for an ordinary module with no
 -- scaffold.
-standardAuxiliaryRoots :: [CoreBind] -> [String]
-standardAuxiliaryRoots binds =
+standardAuxiliaryRoots :: BindingFacts -> [String]
+standardAuxiliaryRoots facts =
   [ name
   | name <- [ preparedResumeTargetName, preparedApplyEntryTargetName
             , preparedApplyValueTargetName
             ]
-  , name `Set.member` topLevelNames
+  , bindingHasName facts name
   ]
-  where
-    topLevelNames = Set.fromList
-      [ occNameString (nameOccName (idName b))
-      | bind <- binds
-      , b <- case bind of
-               NonRec b' _ -> [b']
-               Rec pairs   -> map fst pairs
-      ]
 
 writePreparedArtifacts :: FilePath -> [PreparedArtifact] -> IO [FilePath]
 writePreparedArtifacts outDir artifacts = forM artifacts $ \artifact -> do
@@ -1179,12 +1170,12 @@ writePreparedArtifacts outDir artifacts = forM artifacts $ \artifact -> do
 data YieldSiteDelivery = SeparateYieldSites | InlineYieldSites
 
 writePreparedSidecars
-  :: YieldSiteDelivery -> FilePath -> [CoreBind] -> Maybe T.Text -> [T.Text]
+  :: YieldSiteDelivery -> FilePath -> BindingFacts -> Maybe T.Text -> [T.Text]
   -> [PreparedArtifact] -> IO [FilePath]
-writePreparedSidecars delivery outDir binds capturedType warnings artifacts = do
+writePreparedSidecars delivery outDir facts capturedType warnings artifacts = do
   let constructors = concatMap paConstructors artifacts
   metadata <- either (ioError . userError . show) pure (metadataForConstructors constructors)
-  let hasIO = any (targetBindingHasIO binds . paTarget) artifacts
+  let hasIO = any (bindingHasIO facts . paTarget) artifacts
       metaBytes = encodeMetadata metadata hasIO capturedType warnings
   BS.writeFile (outDir </> "meta.cbor") metaBytes
   auxiliary <- case delivery of
@@ -1449,7 +1440,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
             rendered = preparedTypedSegmentSource authored
             items = typedSegmentItems typed
             targets = map (plannedItemEntry . typedItemPlan) items
-            binds = prBinds result
+            bindingFacts = prBindingFacts result
             targetOwner = tcg_mod (prTargetTcGblEnv result)
         actualTarget <- case [value | value <- pprModules prepared,pmModule value == targetOwner] of
           [value] -> pure value
@@ -1470,7 +1461,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
           (throwIO WorldCellCorrupt)
         let generations = Map.union producedGenerations retainedGenerations
         (artifacts,context) <- measureCompilerTimingPhase stageTiming Projection $ prepareArtifactsWithProjectionIntent (Just inputs) requireProjection
-          originalInterfaces stageDirectory completion targets (standardAuxiliaryRoots binds)
+          originalInterfaces stageDirectory completion targets (standardAuxiliaryRoots bindingFacts)
           generations (typedSegmentSessionBindingRepresentations batch)
         correlated <- correlateWorldCellItems items artifacts (heldWorldCellStageItems issued) captures
           signaturesByItem
@@ -1492,7 +1483,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
           packageTarget <- maybe (fail "World item lost its paired package projection") pure
             (paPackageTarget output)
           createDirectoryIfMissing True child
-          sidecarFiles <- measureCompilerTimingPhase stageTiming OutputMaterialization $ writePreparedSidecars InlineYieldSites child binds Nothing (map T.pack (prWarnings result)) [output]
+          sidecarFiles <- measureCompilerTimingPhase stageTiming OutputMaterialization $ writePreparedSidecars InlineYieldSites child bindingFacts Nothing (map T.pack (prWarnings result)) [output]
           programFiles <- measureCompilerTimingPhase stageTiming OutputMaterialization $ writePreparedArtifacts child [output]
           (productFile,executionInputs) <- measureCompilerTimingPhase stageTiming ProductCertification $ writeCertifiedSegmentItemProductsWithInputs
             prepared staged child packageTarget

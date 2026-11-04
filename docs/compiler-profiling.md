@@ -71,6 +71,43 @@ Compare the union of recorded intervals with physical request service time;
 missing coverage is not zero work. Keep compiler and host clocks and CPU scopes
 explicit when correlating records.
 
+With `TIDEPOOL_TIMING=1`, `identity_resolver_capture` counts actual resolver
+captures; the `identity_resolver_capture_source_module`,
+`identity_resolver_capture_recovered_home`, and
+`identity_resolver_capture_recovered_package` counters classify prepared-body
+captures. The total also includes other capture callers, such as session binding
+publication. These are acquisition counts, not retained map counts.
+
+Additionally setting `TIDEPOOL_RESOLVER_CENSUS=1` enables
+`raw_projection_resolver_census`, one module aggregate at the existing raw
+projection completion boundary, measured inside `raw_resolver_census`. Its scope
+is successful groups' issued constructor references. `observed_physical_maps`
+and `observed_map_entries` count distinct demanded map allocations and their
+complete cached entry counts. `demanded_owner_rows` and
+`demanded_interface_alternatives` cover only owner rows already traversed by
+successful non-wired constructor identity issuance. Physical interface identity
+is counted only within those rows. A repeated row contributes once per map;
+repeated alternatives within a row remain separate references. Other owner rows
+are unobserved, and interface object counts do not establish declaration-payload
+bytes or sharing.
+
+Wired-in constructors do not demand their resolver maps. Their
+`unobserved_resolver_references` cannot be converted to a distinct map count.
+Prepared modules without emitted constructors, refused groups, the whole-program
+resolver union and its input-reference multiplicity, and constructor consumers
+outside this raw module projection boundary are outside coverage. StableName
+buckets live only for one census and do not alter resolver keys, authority,
+strictness, or retained compiler state. Census-disabled execution does not enter
+the observer. Compare census overhead using its inclusive timing; never sum
+per-module physical counts as a process-wide unique census. A raw-cache hit
+which does not enter this forcing boundary emits no retrospective census.
+
+For a component comparison, the existing `exomonad check` command inherits this
+flag directly; keep its exact owned runtime and `TIDEPOOL_TIMING=1` identical
+between census-off and census-on executions. This is component observation,
+not proof of flag forwarding into a separately launched resident host or a
+matched notebook history.
+
 Passive candidate/canonical observations and actual phase preparations have
 separate counters. The prepared result also carries its structural preparation
 counts when logging is disabled. Declaration aggregates distinguish setup,

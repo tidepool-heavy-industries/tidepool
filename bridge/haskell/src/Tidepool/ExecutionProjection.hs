@@ -142,6 +142,7 @@ import GHC.Unit.State (lookupPackageName)
 import GHC.Unit.Types (Module, Unit, UnitId, stringToUnit, toUnitId, unitString)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import Tidepool.ExecutionIR (topBindingReferenceUniques, topBindingReferences)
+import System.Environment (lookupEnv)
 import Tidepool.Timing (readTimingEnabled, timeModuleDetailPhase, emitModuleCounts
   , ProjectionObservation, newProjectionObservation, ReuseContext, OriginalGroupWork(..), emitOriginalGroupWork)
 import Tidepool.ExecutionEncode
@@ -150,7 +151,7 @@ import Tidepool.ExecutionSchema
 import Tidepool.ExecutionSchema qualified as Schema
 import Tidepool.PreparedFacts (PreparedFacts(..), extractPreparedFacts)
 import Tidepool.Identity (nameSymbolIdentity)
-import Tidepool.ConstructorIdentity (IdentityResolver, unionIdentityResolvers, resolveTypeIdentity, ResolvedTypeIdentity, resolvedTypeIdentity, resolveTypeIdentityEvidence, TypeIdentityFailure, IssuedConstructor, issuedDataCon, issuedConstructorIdentity, issuedConstructorHostId, issuedIdentityResolver, issueConstructorWithFamily)
+import Tidepool.ConstructorIdentity (ResolverCensus(..), censusIssuedResolvers, IdentityResolver, unionIdentityResolvers, resolveTypeIdentity, ResolvedTypeIdentity, resolvedTypeIdentity, resolveTypeIdentityEvidence, TypeIdentityFailure, IssuedConstructor, issuedDataCon, issuedConstructorIdentity, issuedConstructorHostId, issuedIdentityResolver, issueConstructorWithFamily)
 import Tidepool.FatIface (fatOriginalOwner, fatOriginalFingerprints)
 import Tidepool.PreparedStg
   ( PreparedModule, PreparedCoverage(..), pmModule, pmCoverage, pmBindings
@@ -662,6 +663,22 @@ forceRawModuleProducts raw = do
         + length (Effect.ysInputTypeWitnesses site)
         + maybe 0 Text.length (Effect.ysReplyDeclaration site))
       pure ()
+  -- These successful constructor families have already demanded their exact
+  -- resolver rows. Wired-in-only resolvers remain unobserved; the census never
+  -- forces the module's otherwise dormant resolver just to count its entries.
+  resolverCensusEnabled <- if enabled then (== Just "1") <$> lookupEnv "TIDEPOOL_RESOLVER_CENSUS"
+    else pure False
+  when resolverCensusEnabled $ timed "raw_resolver_census" owner $ do
+    census <- censusIssuedResolvers (concatMap projectedGroupConstructors selected)
+    emitModuleCounts True "raw_projection_resolver_census" owner
+      [ ("constructor_resolver_references", toInteger (resolverReferences census))
+      , ("unobserved_resolver_references", toInteger (resolverUnobservedReferences census))
+      , ("observed_physical_maps", toInteger (resolverObservedMaps census))
+      , ("observed_map_entries", toInteger (resolverObservedMapEntries census))
+      , ("demanded_owner_rows", toInteger (resolverDemandedOwnerRows census))
+      , ("demanded_interface_alternatives", toInteger (resolverDemandedAlternatives census))
+      , ("distinct_demanded_physical_interfaces", toInteger (resolverDistinctDemandedInterfaces census))
+      ]
   -- Original encodings are already forced above. Do not serialize the
   -- executable fallback merely to measure it, or count omitted groups as output.
   if enabled then timed "raw_output_census" owner $ do

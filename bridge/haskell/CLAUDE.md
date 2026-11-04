@@ -895,6 +895,11 @@ A private RecoveryWorkspace is never attached to retained module versions.
 Target display types, checked binder pins and result types belong to the current
 frontend attempt. Reusable module products must not retain their lazy capture
 computations or the frontend environments those computations reference.
+Binding metadata retains fully evaluated group counts, occurrence names and IO
+classifications, not a second Core graph. Fresh summaries use simplified top-level
+binders; canonical summaries use their issued tidy bindings. Preserve first-match
+name lookup and dependency-before-target order. Executable bodies remain with
+their finalized owner.
 Completed HOME owners retain immutable selected-owner slices, preserving their
 exact context and site alternatives. The fixed compiler universe separately owns
 one immutable package checkpoint. Package facts and pure prepared units enter it

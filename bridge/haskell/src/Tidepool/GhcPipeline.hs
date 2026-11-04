@@ -19,7 +19,7 @@ module Tidepool.GhcPipeline
   , NativeProductConfigurationUnavailable(..), scopedNativeProductProvenance
   , captureSupportedPackageProfile
   , CompilePurpose(..), CompilePurposeConflict(..), normalizeCompilePurpose
-  , PipelineResult, prBinds, prHscEnv, prInjectedSessionInterfaces, prProducedSessionInterfaces
+  , PipelineResult, prBindingFacts, BindingFacts, bindingGroupCount, bindingHasIO, bindingHasName, prHscEnv, prInjectedSessionInterfaces, prProducedSessionInterfaces
   , prCanonicalInterfaceAdmissions, prCapturedType, prCheckedBinderPins, prResultType, prWarnings, prWarningDiagnostics
   , prTargetRdrEnv, prTargetTcGblEnv
   , generatedScaffoldRecipe
@@ -120,7 +120,9 @@ import Codec.CBOR.Write (toStrictByteString)
 import GHC.Iface.Tidy (mkBootModDetailsTc)
 import GHC.Types.SourceFile (HscSource(..))
 import GHC.Types.Error (MessageClass(..), mkLocMessage, getMessages, mkMessages, errMsgDiagnostic, errMsgSeverity, unionMessages)
-import GHC.Types.SourceError (SourceError, srcErrorMessages)
+import GHC.Types.SourceError (SourceError, srcErrorMessages, throwErrors)
+import GHC.Parser.Header (getImports)
+import GHC.Driver.Config.Parser (initParserOpts)
 import GHC.Driver.Errors.Types (GhcMessage(..))
 import GHC.Tc.Errors.Types
   ( TcRnMessage(..), TcRnMessageDetailed(..), DeriveInstanceErrReason(..)
@@ -209,15 +211,15 @@ import GHC.Tc.Types (FrontendResult(..), TcGblEnv, tcg_mod, tcg_th_coreplugins, 
 import GHC.Types.Name.Set (extendNameSetList)
 import GHC.Types.Name.Reader (GlobalRdrEnv, RdrName(..), rdrNameOcc)
 import GHC.Types.Name.Ppr (mkNamePprCtx)
-import GHC.Types.Name (nameOccName, nameUnique, mkExternalName, mkInternalName, nameModule_maybe)
-import GHC.Types.Name.Occurrence (mkOccName, mkTyVarOcc, occNameSpace, occNameString, isTcOcc, isSymOcc, mkVarOcc)
+import GHC.Types.Name (nameOccName, nameUnique, mkInternalName, nameModule_maybe)
+import GHC.Types.Name.Occurrence (mkTyVarOcc, occNameString, isTcOcc, isSymOcc, mkVarOcc)
 import GHC.Types.Unique.Supply (UniqSupply, mkSplitUniqSupply, takeUniqFromSupply)
-import GHC.Types.Var (isId, mkTyVar, mkTyVarBinder, setVarName)
+import GHC.Types.Var (isId, mkTyVar, mkTyVarBinder)
 import GHC.Types.Var.Set (isEmptyVarSet)
 import Language.Haskell.Syntax.Specificity (Specificity (SpecifiedSpec))
-import GHC.Types.Var.Env (mkVarEnv, lookupVarEnv)
 import Control.Applicative ((<|>))
 import Control.DeepSeq (force)
+import Tidepool.Metadata (BindingFacts, bindingGroupCount, bindingHasIO, bindingHasName, captureBindingFacts, captureSourceBindingFacts, mergeBindingFacts)
 import Control.Concurrent (myThreadId)
 import Control.Exception
   ( Exception, SomeException, SomeAsyncException, fromException, finally, onException, bracket, mask, mask_, try, catch, throw, throwIO, IOException, evaluate )
@@ -835,7 +837,7 @@ dependencyExchangeFor (WithCompilerExecution _ _ inner) = dependencyExchangeFor 
 dependencyExchangeFor _ = Nothing
 
 data PipelineResult = PipelineResult
-  { ownedPrBinds  :: [CoreBind]
+  { ownedPrBindingFacts :: !BindingFacts
   , ownedPrHscEnv :: HscEnv
   -- | Actual thin-interface bytes selected by session injection.
   -- These authorize type-dependency seals, not source or native products.
@@ -878,8 +880,8 @@ data PipelineResult = PipelineResult
   }
 
 -- Read accessors expose issued facts without record-update labels.
-prBinds :: PipelineResult -> [CoreBind]
-prBinds = ownedPrBinds
+prBindingFacts :: PipelineResult -> BindingFacts
+prBindingFacts = ownedPrBindingFacts
 
 prHscEnv :: PipelineResult -> HscEnv
 prHscEnv = ownedPrHscEnv
@@ -2860,6 +2862,7 @@ materializeWorldSourcesWithRelease release parent sources hints publish = mask $
 -- sources may acquire a missing buffer from the actual preprocessed file.
 stabilizeSourceLocations :: Set.Set FilePath -> ModuleGraph -> Ghc ModuleGraph
 stabilizeSourceLocations captured graph = do
+  environment <- getSession
   nodes <- forM (mgModSummaries' graph) $ \node -> case node of
     ModuleNode edges summary -> case ml_hs_file (ms_location summary) of
       Nothing -> pure node
@@ -2871,8 +2874,28 @@ stabilizeSourceLocations captured graph = do
             logical = unitString (moduleUnit owner) </>
               map (\c -> if c == '.' then pathSeparator else c) (moduleNameString (moduleName owner))
                 ++ takeExtension physical
+        -- Downsweep's header spans use the original parser coordinates. Parse
+        -- the same immutable buffer under the new coordinates, preserving LINE
+        -- and CPP markers, then require the same ordered qualified import edges.
+        -- A filename-only rewrite would also alter explicit authored locations.
+        (sourceImports, ordinaryImports, _, parsedName) <- liftIO
+          (getImports (initParserOpts (ms_hspp_opts summary))
+            (xopt LangExt.ImplicitPrelude (ms_hspp_opts summary)) buffer logical logical)
+          >>= either (liftIO . throwErrors . fmap GhcPsMessage) pure
+        let resolved = map (\(qualifier, name) ->
+              (renameRawPkgQual (hsc_unit_env environment) (unLoc name) qualifier, name))
+            sources = resolved sourceImports
+            ordinary = resolved ordinaryImports
+            sameEdges before after = map (\(qualifier,name) -> (qualifier,unLoc name)) before
+              == map (\(qualifier,name) -> (qualifier,unLoc name)) after
+        unless (unLoc parsedName == ms_mod_name summary
+            && sameEdges (ms_srcimps summary) sources
+            && sameEdges (ms_textual_imps summary) ordinary) $
+          liftIO (throwIO (ExecutionSourceIncomplete
+            (unitString (moduleUnit owner),moduleNameString (moduleName owner))))
         pure (ModuleNode edges summary
-          {ms_hspp_file=logical,ms_hspp_buf=Just buffer,ms_parsed_mod=Nothing})
+          {ms_hspp_file=logical,ms_hspp_buf=Just buffer,ms_parsed_mod=Nothing
+          ,ms_srcimps=sources,ms_textual_imps=ordinary})
     _ -> pure node
   let stable = mkModuleGraph nodes
   _ <- liftIO (sourceLocationMap stable)
@@ -5972,8 +5995,8 @@ data ModuleFacts = ModuleFacts
   }
 
 data ModuleOutput = ModuleOutput
-  { moduleOutputModule :: Module
-  , moduleOutputBinds :: [CoreBind]
+  { moduleOutputModule :: !Module
+  , moduleOutputBindingFacts :: !BindingFacts
   }
 
 -- Target captures belong to this compile attempt, never a reusable dependency.
@@ -7783,10 +7806,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               traceNativeUses "load.after_tidy" (cg_module tidy) (cg_binds tidy)
               roots <- directPackageImports env tcg
               files <- readIORef (tcg_dependent_files tcg)
+              bindingFacts <- evaluate (captureSourceBindingFacts (mg_binds simplified))
+              output <- evaluate (ModuleOutput (mg_module simplified) bindingFacts)
               let partial = force (mkPartialIface typedEnv (cg_binds tidy) details summaryC
                     (tcg_import_decls tcg) simplified)
-                  externalized = externalizeInternalTops simplified
-                  output = ModuleOutput (mg_module externalized) (mg_binds externalized)
                   facts = ModuleFacts (moduleRefs desugared) roots
                     (not (null files)) quotes
                   pending = PendingFinalization summaryC facts output tidy details typedEnv
@@ -8119,15 +8142,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 (interfaceMs, registration) <- registerPreparedInterface timing requestIdentity MemoMiss
                   interfaceUse mf simplified
                 liftIO $ recordInterface (mfSummary mf) (Just interfaceMs)
-                let externalized = externalizeInternalTops simplified
-                pure
-                  ( simplified
-                  , ModuleOutput
-                      { moduleOutputModule = mg_module externalized
-                      , moduleOutputBinds = mg_binds externalized
-                      }
-                  , registration
-                  )
+                bindingFacts <- liftIO $ evaluate (captureSourceBindingFacts (mg_binds simplified))
+                output <- liftIO $ evaluate (ModuleOutput (mg_module simplified) bindingFacts)
+                pure (simplified, output, registration)
               acquireFinalized siteEnvironment loaded = do
                 current <- getSession
                 let summary = canonicalSummary (loadedSummary loaded)
@@ -8334,9 +8351,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   >>= maybe (liftIO (throwIO WorldCellCorrupt)) pure
                 let finalized = admittedOriginalModule admitted
                     guts = finalizedTidyGuts finalized
-                    output = ModuleOutput (ms_mod summary) (cg_binds guts)
                     facts = (hydratedModuleFacts (canonicalOriginalPackages input))
                       {moduleFactReferences=bindingModuleRefs (cg_binds guts)}
+                bindingFacts <- liftIO $ evaluate (captureBindingFacts (cg_binds guts))
+                output <- liftIO $ evaluate (ModuleOutput (ms_mod summary) bindingFacts)
                 pure (LoadedModule summary facts output (ReusedCanonical admitted))
           let interfaceUses = zipWith homeInterfaceUse summaries (homeInterfaceConsumers summaries)
           (observations, results, preparedModules, mReachable) <- case bodyTier of
@@ -8699,15 +8717,15 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             hscFinal0 <- getSession
             hscFinal <- liftIO (includeTypedSession hscFinal0)
             setSession hscFinal
-            let allBinds  = concatMap moduleOutputBinds depOutputs
-                  ++ moduleOutputBinds targetOutput
+            let bindingFacts = mergeBindingFacts
+                  (map moduleOutputBindingFacts depOutputs ++ [moduleOutputBindingFacts targetOutput])
             targetEnvironment <- liftIO (readIORef targetEnvironmentRef) >>= maybe
               (liftIO (ioError (userError (pvLabel completedVariant ++ ": target frontend environment is absent")))) pure
             warnings <- liftIO (nub . reverse <$> readIORef warnRef)
             injectedBaseline <- liftIO (phaseInjectedSessionInterfaces plan)
             injectedTyped <- liftIO (readIORef typedSessionInterfacesRef)
             let pipelineResult = PipelineResult
-                  { ownedPrBinds  = allBinds
+                  { ownedPrBindingFacts = bindingFacts
                   , ownedPrHscEnv = (finalResultEnvironment hscFinal) {hsc_logger = loweringLogger}
                   , ownedPrInjectedSessionInterfaces = injectedBaseline
                   , ownedPrProducedSessionInterfaces = injectedTyped
@@ -12545,58 +12563,3 @@ canonicalizeRepresentationFlags dflags =
 
 enableDiagnosticWarning :: WarningFlag -> DynFlags -> DynFlags
 enableDiagnosticWarning warning = (`wopt_set` warning)
-
--- | Give internal top-level simplifier floats stable module-qualified names.
---
--- Top-level binders with INTERNAL names (floats like @k_X1@, @$wk_snOX@) keep
--- per-module uniques. Prepared recovery concatenates several modules' bindings,
--- so (occName, unique-key) pairs can collide across modules.
--- Give every internal top-level binder an EXTERNAL name qualified by its
--- defining module, with a STABLE disambiguator baked into the OccName
--- (@k@ → @Probe.k_t3@, where @3@ is @k@'s ordinal position among this
--- module's own top-level binders), yielding globally unique, deterministic
--- identities. The ordinal — not the binder's raw
--- GHC 'Unique' — is what makes this deterministic ACROSS separate compiles
--- of the same source: 'mg_binds'\'s order is a pure function of this
--- module's own source and simplifier passes, never of how many Uniques the
--- surrounding GHC session happened to consume before reaching this module
--- (which a warm build-products-dir compile perturbs). Internal names cannot be referenced
--- from other modules' ModGuts, so substituting binder + occurrences within
--- the module is complete. Nested binders are untouched: their uniques cannot
--- collide with top-level uniques of the same module, and cross-module nested
--- references are lexically impossible.
-externalizeInternalTops :: ModGuts -> ModGuts
-externalizeInternalTops guts = guts { mg_binds = map goTop (mg_binds guts) }
-  where
-    m = mg_module guts
-    topBinders = concatMap binders (mg_binds guts)
-      where binders (NonRec b _) = [b]
-            binders (Rec ps)     = map fst ps
-    fixes = mkVarEnv [ (v, externalize ordinal v)
-                     | (ordinal, v) <- zip [0 :: Int ..] topBinders
-                     , not (isExternalName (idName v)) ]
-    externalize ordinal v =
-      let n    = idName v
-          u    = nameUnique n
-          occ  = nameOccName n
-          occ' = mkOccName (occNameSpace occ)
-                           (occNameString occ ++ "_t" ++ show ordinal)
-      in setVarName v (mkExternalName u m occ' (nameSrcSpan n))
-    sub v = fromMaybe v (lookupVarEnv fixes v)
-    goTop (NonRec b rhs) = NonRec (sub b) (goExpr rhs)
-    goTop (Rec ps)       = Rec [ (sub b, goExpr rhs) | (b, rhs) <- ps ]
-    -- Substitute occurrences only; nested binders keep their names.
-    goBind (NonRec b rhs) = NonRec b (goExpr rhs)
-    goBind (Rec ps)       = Rec [ (b, goExpr rhs) | (b, rhs) <- ps ]
-    goExpr e = case e of
-      Var v            -> Var (sub v)
-      Lit _            -> e
-      App f a          -> App (goExpr f) (goExpr a)
-      Lam b body       -> Lam b (goExpr body)
-      Let b body       -> Let (goBind b) (goExpr body)
-      Case s b t alts  -> Case (goExpr s) b t
-                            [ Alt c bs (goExpr rhs) | Alt c bs rhs <- alts ]
-      Cast e' co       -> Cast (goExpr e') co
-      Tick t e'        -> Tick t (goExpr e')
-      Type _           -> e
-      Coercion _       -> e

@@ -1,3 +1,4 @@
+{-# LANGUAGE PatternSynonyms #-}
 module SourceBootCases where
 
 import Tidepool.StageNativeInventory (NativeInventoryError(..), TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings)
@@ -55,13 +56,14 @@ import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import GHC (runGhc, getSession, setSession, getSessionDynFlags, setSessionDynFlags, SafeHaskellMode(Sf_None), ms_mod, ms_mod_name, ms_location, ms_hsc_src, ms_hspp_buf, ms_hspp_file, ms_hspp_opts, parseModule, typecheckModule, TypecheckedModule(..), ParsedModule(..))
+import GHC (runGhc, getSession, setSession, getSessionDynFlags, setSessionDynFlags, lookupName, TyThing(ATyCon), SafeHaskellMode(Sf_None), ms_mod, ms_mod_name, ms_location, ms_hsc_src, ms_hspp_buf, ms_hspp_file, ms_hspp_opts, parseModule, typecheckModule, TypecheckedModule(..), ParsedModule(..))
 import GHC.Stg.Syntax (GenStgTopBinding(..), GenStgBinding(..))
 import GHC.Types.Var.Set (unionVarSet)
 import GHC.Core qualified as Core
+import GHC.Builtin.Names (ioTyConKey, ioTyConName)
 import GHC.Builtin.Types (boolTy, intTy, charTy, stringTy, intDataCon)
-import GHC.Core.Type (mkVisFunTyMany, mkTyVarTy, mkForAllTy, splitFunTys, splitTyConApp_maybe)
-import GHC.Core.Multiplicity (scaledThing)
+import GHC.Core.Type (mkVisFunTyMany, mkTyConApp, mkTyVarTy, mkForAllTy, splitFunTys, splitFunTy_maybe, splitTyConApp_maybe)
+import GHC.Core.Multiplicity (pattern ManyTy, scaledThing)
 import GHC.Core.TyCo.Compare (eqType)
 import GHC.Core.Class (className)
 import GHC.Core.InstEnv (instEnvElts, is_cls_nm, is_dfun_name)
@@ -74,12 +76,13 @@ import GHC.Types.Var (mkTyVar, VarBndr(..), isId)
 import GHC.Types.Name.Occurrence (mkTyVarOcc, mkVarOcc)
 import GHC.Types.SrcLoc (noSrcSpan)
 import Language.Haskell.Syntax.Specificity (ForAllTyFlag(..), Specificity(..))
-import GHC.Types.Id (idName, idType, setIdName, realIdUnfolding, isDataConWorkId_maybe)
+import GHC.Types.Id (idName, idType, mkSysLocal, setIdName, realIdUnfolding, isDataConWorkId_maybe)
 import GHC.Types.Literal (Literal(..), LitNumType(..))
 import GHC.Types.Name (nameModule_maybe, getOccString, nameOccName, nameSrcSpan, nameUnique, mkExternalName, mkInternalName)
 import GHC.Types.Avail (availNames)
 import GHC.Types.TypeEnv (typeEnvIds)
 import GHC.Types.Unique.Supply (mkSplitUniqSupply, takeUniqFromSupply)
+import GHC.Types.Unique (getKey, mkUniqueGrimily)
 import GHC.Types.Name.Cache (NameCache(..))
 import GHC.Utils.Outputable (ppr, showSDocUnsafe, text)
 import GHC.Driver.Env (HscEnv(..), hsc_HPT, hscUpdateHPT, hscEPS)
@@ -123,7 +126,7 @@ import GHC.Utils.Fingerprint (fingerprint0)
 import GHC.Iface.Syntax (ifaceDeclImplicitBndrs)
 import GHC.Unit.Module.ModDetails (md_types, md_insts)
 import GHC.Unit.Module.ModGuts (cg_binds)
-import GHC.Unit.Module (Module, mkModule, mkModuleName, moduleName, moduleNameString, moduleUnit)
+import GHC.Unit.Module (Module, mkModule, mkModuleName, moduleName, moduleNameSlashes, moduleNameString, moduleUnit)
 import GHC.Unit.Types (unitString, unitIdString, stringToUnit, toUnitId, GenWithIsBoot(..), GenUnit(RealUnit), Definite(Definite))
 import Numeric (showHex)
 import System.Directory
@@ -132,7 +135,7 @@ import System.Directory
   , getModificationTime, setModificationTime, withCurrentDirectory, getCurrentDirectory, canonicalizePath )
 import System.Environment (setEnv, lookupEnv, unsetEnv)
 import System.Exit (ExitCode(..))
-import System.FilePath ((</>), (<.>), takeBaseName, takeDirectory, takeFileName, normalise, replaceExtension, addTrailingPathSeparator)
+import System.FilePath ((</>), (<.>), takeBaseName, takeDirectory, takeExtension, takeFileName, normalise, replaceExtension, addTrailingPathSeparator)
 import System.IO (hPutStrLn, hSetFileSize, withBinaryFile, IOMode(WriteMode), stderr, openBinaryTempFile, hClose)
 import System.IO.Error (isUserError, ioeGetErrorString)
 import System.Process (readProcessWithExitCode)
@@ -185,7 +188,11 @@ import GHC.Core.DataCon (dataConWorkId, dataConTyCon)
 import GHC.Core.DataCon qualified as DC
 import GHC.Core.TyCon (PromDataConInfo(NoPromInfo))
 import Tidepool.ConstructorIdentity (issueConstructor, issuedDataCon, unionIdentityResolvers)
-import Tidepool.Metadata (DCMeta(..), MetadataConflict(..), metadataForConstructors, wiredInDataCons)
+import Tidepool.Metadata
+  ( DCMeta(..), MetadataConflict(..), metadataForConstructors, wiredInDataCons
+  , BindingFacts, captureBindingFacts, captureSourceBindingFacts, mergeBindingFacts
+  , bindingGroupCount, bindingHasIO, bindingHasName )
+import GHC.Core.TyCon (tyConUnique)
 import GHC.Core.TyCon (tyConDataCons)
 import Tidepool.PreparedFacts (PreparedFacts(..), extractPreparedFacts)
 import GHC.Types.Name (nameModule_maybe)
@@ -222,7 +229,7 @@ import Tidepool.HomeProducts (hydrateCandidateHomeProducts, admittedOriginalProo
 import Tidepool.GhcPipeline
   ( PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces
   , pprFinalizedModules, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprAcceptedCandidates
-  , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots, prBinds, prHscEnv, prCanonicalInterfaceAdmissions, prResultType, prCapturedType, prCheckedBinderPins, prWarnings
+  , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots, prHscEnv, prCanonicalInterfaceAdmissions, prResultType, prCapturedType, prCheckedBinderPins, prWarnings
   , prTargetTcGblEnv, prInjectedSessionInterfaces, CheckedEnvironmentResult(..)
   , preparedFreshDependencies, preparedExactCompilation, preparedHomeRequirements
   , finalizedTidyGuts, FinalizedExecutionFailure(..)
@@ -244,7 +251,8 @@ import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..)
   , packageImportRootWithin, validatePackageImportRootWithin)
 import Tidepool.PreparedStg (pmModule, pmCoverage, pmBindings, pmOriginalTopNames, pmYieldSites, pmSiteRejections)
 import Tidepool.FatIface (readPackageInterface)
-import Tidepool.Session (SessionScope(..), emptySessionScope, capturedSessionCompilerProduct, injectSessionScopeWithCaptures, renderSessionModule)
+import Tidepool.Session (SessionScope(..), emptySessionScope, capturedSessionCompilerProduct, injectSessionScopeWithCaptures, renderSessionModule
+  , preparedResumeTargetName, preparedApplyEntryTargetName, preparedApplyValueTargetName)
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
 import Tidepool.SessionArtifacts (mkBoundBinders, parseValModule, emitHostBindingInterface)
 import Tidepool.DeclarationJoin (HostBindingInterfaceInput(..), BindingInterfacePurpose(..)
@@ -300,6 +308,94 @@ counterValues name diagnostics = map parseCount matching
 
 counterTotal :: String -> String -> Integer
 counterTotal name = sum . counterValues name
+
+bindingFactsObservations :: IO ()
+bindingFactsObservations = do
+  libdir <- getLibdir
+  ioConstructor <- runGhc (Just libdir) $ do
+    flags <- getSessionDynFlags
+    _ <- setSessionDynFlags flags
+    found <- lookupName ioTyConName
+    case found of
+      Just (ATyCon tc) -> pure tc
+      _ -> fail "pinned compiler lacks its IO type constructor"
+  let ownerA = mkModule (stringToUnit "main") (mkModuleName "BindingFactsA")
+      ownerB = mkModule (stringToUnit "main") (mkModuleName "BindingFactsB")
+      ioInt = mkTyConApp ioConstructor [intTy]
+      functionIO = mkVisFunTyMany intTy (mkVisFunTyMany boolTy ioInt)
+      identifier unique owner spelling external ty =
+        let base = mkSysLocal (fsLit spelling) (mkUniqueGrimily unique) ManyTy ty
+            name = if external
+              then mkExternalName (mkUniqueGrimily unique) owner (mkVarOcc spelling) noSrcSpan
+              else mkInternalName (mkUniqueGrimily unique) (mkVarOcc spelling) noSrcSpan
+        in setIdName base name
+      poisonedRhs = error "binding facts forced a Core RHS"
+      dependency =
+        [ Core.NonRec (identifier 901 ownerA "same" True intTy) poisonedRhs
+        , Core.Rec
+            [ (identifier 902 ownerA "private" False intTy, poisonedRhs)
+            , (identifier 903 ownerA preparedApplyValueTargetName True functionIO, poisonedRhs)
+            ]
+        , Core.NonRec (identifier 904 ownerA "function" True functionIO) poisonedRhs
+        ]
+      target =
+        [ Core.Rec
+            [ (identifier 905 ownerB preparedApplyEntryTargetName True intTy, poisonedRhs)
+            , (identifier 906 ownerB "same" True ioInt, poisonedRhs)
+            ]
+        , Core.NonRec (identifier 907 ownerB preparedResumeTargetName True intTy) poisonedRhs
+        , Core.NonRec (identifier 908 ownerB "private" False ioInt) poisonedRhs
+        ]
+      binders (Core.NonRec binder _) = [binder]
+      binders (Core.Rec pairs) = map fst pairs
+      oldBinders = concatMap binders (dependency ++ target)
+      oldNames = map getOccString oldBinders
+      oldHasIO name = case [idType binder | binder <- oldBinders, getOccString binder == name] of
+        ty:_ -> resultHasIO ty
+        [] -> False
+      resultHasIO ty = case splitTyConApp_maybe ty of
+        Just (tc, _) | getKey (tyConUnique tc) == getKey ioTyConKey -> True
+        _ -> maybe False (\(_, _, _, result) -> resultHasIO result) (splitFunTy_maybe ty)
+      check label expected actual = unless (expected == actual) $
+        fail (label ++ ": expected " ++ show expected ++ ", got " ++ show actual)
+      expectPoison label facts = do
+        result <- try (evaluate facts) :: IO (Either SomeException BindingFacts)
+        case result of
+          Left _ -> pure ()
+          Right _ -> fail (label ++ ": summary WHNF retained a poisoned name or type")
+  dependencyFacts <- evaluate (captureSourceBindingFacts dependency)
+  targetFacts <- evaluate (captureSourceBindingFacts target)
+  let merged = mergeBindingFacts [dependencyFacts, targetFacts]
+      canonical = captureBindingFacts (dependency ++ target)
+      auxiliary = [preparedResumeTargetName, preparedApplyEntryTargetName, preparedApplyValueTargetName]
+      observedAuxiliary = filter (bindingHasName merged) auxiliary
+  check "binding group count" (length dependency + length target) (bindingGroupCount merged)
+  check "canonical binding group count" (length dependency + length target) (bindingGroupCount canonical)
+  check "empty binding group count" 0 (bindingGroupCount (captureBindingFacts []))
+  check "fixed auxiliary order" auxiliary observedAuxiliary
+  check "source internal ordinal one" True (bindingHasName merged "private_t1")
+  check "source internal ordinal three" True (bindingHasName merged "private_t3")
+  check "source internal name absent" False (bindingHasName merged "private")
+  check "canonical internal name present" True (bindingHasName canonical "private")
+  check "first duplicate is pure" False (bindingHasIO merged "same")
+  check "reversed duplicate is IO" True
+    (bindingHasIO (mergeBindingFacts [targetFacts, dependencyFacts]) "same")
+  check "nested function result is IO" True (bindingHasIO merged "function")
+  check "missing name has no IO" False (bindingHasIO merged "missing")
+  check "missing name absent" False (bindingHasName merged "missing")
+  forM_ ("missing" : oldNames) $ \name -> do
+    check ("canonical name " ++ name) (name `elem` oldNames) (bindingHasName canonical name)
+    check ("canonical IO " ++ name) (oldHasIO name) (bindingHasIO canonical name)
+  let poisonedName = setIdName (identifier 909 ownerA "poisonName" True intTy)
+        (error "binding facts left a name unevaluated")
+      poisonedType = identifier 910 ownerA "poisonType" True
+        (error "binding facts left a type unevaluated")
+  expectPoison "poisoned later name" (captureBindingFacts
+    [Core.NonRec (identifier 911 ownerA "safe" True intTy) poisonedRhs
+    ,Core.NonRec poisonedName poisonedRhs])
+  expectPoison "poisoned later type" (captureBindingFacts
+    [Core.NonRec (identifier 912 ownerA "safe" True intTy) poisonedRhs
+    ,Core.NonRec poisonedType poisonedRhs])
 
 exactCompilationCacheSafety :: FilePath -> FilePath -> IO (Maybe Bool)
 exactCompilationCacheSafety expectedSource receipt = do
@@ -1288,7 +1384,7 @@ activationPreviewOriginalOrphanScope = withTiming $ withScratch $ \work -> do
     selected <- recipe originalTarget protected
     let purpose = GeneratedScaffoldCompile selected GeneralCompile
     accepted <- compile (PreparedProducts Nothing) Set.empty purpose (Just scope) target [] Nothing
-    unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult accepted)))
+    unless (hasPreparedIntResultLiteral 42 accepted)
       (fail "protected preview lost its genuine original orphan dictionary")
     let other = T.unpack (T.replace "c (0 :: Int)" "c True" (T.pack protected))
     writeFile target other
@@ -1299,7 +1395,7 @@ activationPreviewOriginalOrphanScope = withTiming $ withScratch $ \work -> do
     ownOrphanRecipe <- recipe sibling other
     ownOrphan <- compile (PreparedProducts Nothing) Set.empty
       (GeneratedScaffoldCompile ownOrphanRecipe GeneralCompile) (Just scope) target [] Nothing
-    unless (hasIntResultLiteral 99 (prBinds (pprPipelineResult ownOrphan)))
+    unless (hasPreparedIntResultLiteral 99 ownOrphan)
       (fail "preview original target lost the orphan it defines itself")
     let ordinarySource = T.unpack (T.replace "fromInteger (c (0 :: Int))" "(0 :: Int)" (T.pack protected))
     unless (ordinarySource /= protected) (fail "ordinary import control retained its orphan instance demand")
@@ -1320,7 +1416,7 @@ activationPreviewOriginalOrphanScope = withTiming $ withScratch $ \work -> do
       compile CheckedEnvironment Set.empty (GeneratedScaffoldCompile ordinary GeneralCompile)
         (Just scope) target [] Nothing
     recovered <- compile (PreparedProducts Nothing) Set.empty purpose (Just scope) target [] Nothing
-    unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult recovered)))
+    unless (hasPreparedIntResultLiteral 42 recovered)
       (fail "preview orphan visibility did not recover after refusal")
   putStrLn "activation preview orphan scope: original dictionary, graph-present sibling refusal, target-owned orphan, authored SOURCE refusal, ordinary template isolation, recovery"
 
@@ -1345,7 +1441,8 @@ generatedScaffoldImports = withTiming $ withScratch $ \work -> do
   let supportModule = mkModule (stringToUnit (fst supportOwner)) (mkModuleName (snd supportOwner))
       answerIdentity = SymbolIdentity "main" "GeneratedScaffoldHomeSupport" "value" "answer" Nothing
       ownedBindings owner occurrence prepared =
-        [(identifier,body) | (identifier,body) <- Core.flattenBinds (prBinds (pprPipelineResult prepared))
+        [(identifier,body) | bindings <- maybeToList (finalizedCoreBindings owner prepared)
+          , (identifier,body) <- Core.flattenBinds bindings
           , nameModule_maybe (idName identifier) == Just owner
           , nameOccName (idName identifier) == mkVarOcc occurrence]
       uniqueBinding label owner occurrence prepared = case ownedBindings owner occurrence prepared of
@@ -1622,11 +1719,15 @@ generatedScaffoldImports = withTiming $ withScratch $ \work -> do
         (Just hiddenSession) generatedPath [] Nothing
       requireRetainedAnswer ("generated " ++ name ++ " preserves original compiler provenance") checked
     let metadataPath = work </> "CellCheck.hs"
+        metadataOwner = mkModule (stringToUnit "main") (mkModuleName "CellCheck")
+        metadataLogicalPath = unitString (moduleUnit metadataOwner) </>
+          moduleNameSlashes (moduleName metadataOwner) ++ takeExtension metadataPath
     copyFile "test-source-boot/fixtures/GeneratedScaffoldMetadata.hs" metadataPath
     metadata <- sourceFailureDiagnostics $
       compile CheckedEnvironment Set.empty GeneralCompile (Just hiddenSession) metadataPath [] Nothing
     case metadata of
-      Left diagnostics | any (\diagnostic -> sourceDiagnosticAt metadataPath "Not in scope" diagnostic
+      Left diagnostics | any (\diagnostic -> sourceDiagnosticAt metadataLogicalPath "Not in scope" diagnostic
+          && dFile diagnostic == Just (metadataLogicalPath, 3, 12, 3, 33)
           && "TidepoolResume.settle" `isInfixOf` dMessage diagnostic) diagnostics -> pure ()
       Left diagnostics -> fail ("authored metadata had another source failure: " ++ show diagnostics)
       Right _ -> fail "authored metadata acquired generated scaffold package authority"
@@ -1698,7 +1799,7 @@ retainedExecutionThCounter = withTiming $ withScratch $ \work -> do
   withResidentPipelineSelected [work] $ \compile -> do
     (prepared, diagnostics) <- captureDiagnostics $ compile
       (PreparedProducts Nothing) Set.empty GeneralCompile (Just session) target [work] Nothing
-    unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult prepared))
+    unless (hasPreparedIntResultLiteral 42 prepared
         && counterValues "exact_execution_original_load_owners" diagnostics == [fromIntegral (length retained)]
         && counterValues "exact_execution_fresh_provider_compiles" diagnostics == [1]
         && Map.keysSet (pprFinalizedModules prepared) == freshNames
@@ -1727,7 +1828,7 @@ requireRetainedCompilerResult :: PreparedPipelineResult -> String -> IO ()
 requireRetainedCompilerResult prepared diagnostics = do
   let retained = map mkModuleName ["MetadataQuoteSupport", "MetadataRetainedWitness"]
       fresh = Set.fromList (map mkModuleName ["MetadataQuoter", "MetadataQuotedTarget"])
-  unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult prepared))
+  unless (hasPreparedIntResultLiteral 42 prepared
       && counterValues "exact_execution_original_load_owners" diagnostics == [2]
       && counterValues "exact_execution_fresh_provider_compiles" diagnostics == [1]
       && Map.keysSet (pprFinalizedModules prepared) == fresh
@@ -1776,7 +1877,7 @@ retainedExecutionPublication = withTiming $ withScratch $ \work -> do
         && Map.member helper (pprProductInterfaces fresh)) $
       fail "ordinary source refresh inherited retained execution ownership"
     ordinary <- compile (PreparedProducts Nothing) Set.empty GeneralCompile Nothing targetPath [work] Nothing
-    unless (hasIntResultLiteral 43 (prBinds (pprPipelineResult ordinary))) $
+    unless (hasPreparedIntResultLiteral 43 ordinary) $
       fail "ordinary source refresh did not execute the changed current helper"
     (capturedAgain, againDiagnostics) <- captureDiagnostics $ compile
       (PreparedProducts Nothing) Set.empty GeneralCompile (Just session) targetPath [work] Nothing
@@ -2020,7 +2121,7 @@ exactReexportQuoter = withTiming $ withScratch $ \work -> do
   withResidentPipelineSelected [work] $ \compile -> do
     (result,diagnostics) <- captureDiagnostics (compile (PreparedProducts Nothing) Set.empty GeneralCompile
       (Just scope) (work </> "ExecutionReexportTarget.hs") [work] Nothing)
-    unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult result))) $
+    unless (hasPreparedIntResultLiteral 42 result) $
       fail "retained facade did not execute its original defining quoter"
     unless (counterValues "exact_execution_original_load_owners" diagnostics == [2]) $
       fail "reexport fixture did not select exactly the defining quoter and pure helper"
@@ -2040,7 +2141,7 @@ exactReexportQuoter = withTiming $ withScratch $ \work -> do
     copyFile "test-source-boot/fixtures/MetadataQuoteSupportChanged.hs" (work </> "MetadataQuoteSupport.hs")
     changed <- compile (PreparedProducts Nothing) Set.empty GeneralCompile (Just scope)
       (work </> "ExecutionReexportTarget.hs") [work] Nothing
-    unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult changed))) $
+    unless (hasPreparedIntResultLiteral 42 changed) $
       fail "captured reexport changed meaning with its former helper source"
     let currentTarget = work </> "MetadataCurrentSourceTarget.hs"
     ordinary <- compile (PreparedProducts Nothing) Set.empty GeneralCompile (Just scope)
@@ -2059,7 +2160,7 @@ exactReexportQuoter = withTiming $ withScratch $ \work -> do
     copyFile "test-source-boot/fixtures/MetadataQuoteSupport.hs" (work </> "MetadataQuoteSupport.hs")
     recovered <- compile (PreparedProducts Nothing) Set.empty GeneralCompile (Just scope)
       (work </> "ExecutionReexportTarget.hs") [work] Nothing
-    unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult recovered))) $
+    unless (hasPreparedIntResultLiteral 42 recovered) $
       fail "failed reexport admission leaked its execution targets into the next cycle"
   putStrLn "execution reexport: thin facade selects only quoter and helper, executes, and restores load targets"
 
@@ -2121,7 +2222,7 @@ exactExecutionSealedInstance getFixture = withExecutionInstanceFixture getFixtur
       unless (requirements == [("main","ExecutionSealedQuoter")]) $
         fail "sealed or qualified target acquired another home requirement"
       unless (fmap renderType (prResultType (pprPipelineResult sealed)) == Just "Int"
-          && hasIntResultLiteral 42 (prBinds (pprPipelineResult sealed))) $
+          && hasPreparedIntResultLiteral 42 sealed) $
         fail "sealed or qualified original quoter lost its authenticated orphan dictionary"
     let target = work </> "ExecutionHiddenQuoteTarget.hs"
     (hidden,diagnostics) <- captureDiagnostics (try (compile CheckedEnvironment Set.empty GeneralCompile
@@ -2236,7 +2337,7 @@ exactExecutionUnrelatedInstance getFixture = withExecutionInstanceFixture getFix
       Right _ -> fail "unrelated provider borrowed an orphan from the execution linker graph"
     restored <- compile (PreparedProducts Nothing) Set.empty GeneralCompile (Just scope)
       (work </> "ExecutionSealedTarget.hs") [work] Nothing
-    unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult restored))) $
+    unless (hasPreparedIntResultLiteral 42 restored) $
       fail "unrelated-provider refusal leaked its execution environment"
     copyFile "test-source-boot/fixtures/ExecutionExplicitOrphanQuoter.hs" provider
     recovered <- compile (PreparedProducts Nothing) Set.empty GeneralCompile (Just scope) target [work] Nothing
@@ -2281,7 +2382,7 @@ exactExecutionClassInstance getFixture = withExecutionInstanceFixture getFixture
   withResidentPipelineSelected [work] $ \compile -> do
     result <- compile (PreparedProducts Nothing) Set.empty GeneralCompile (Just scope)
       (work </> "ExecutionClassQuoteTarget.hs") [work] Nothing
-    unless (hasIntResultLiteral 43 (prBinds (pprPipelineResult result))) $
+    unless (hasPreparedIntResultLiteral 43 result) $
       fail "class parent wildcard import lost its exported quoter method"
     let target = work </> "ExecutionClassQuoteHidden.hs"
     (hidden,diagnostics) <- captureDiagnostics (try (compile CheckedEnvironment Set.empty GeneralCompile
@@ -2389,7 +2490,7 @@ exactToOrdinary = withTiming $ withScratch $ \work -> do
               && probe `isInfixOf` diagnostics) $
             fail ("ordinary cycle lost its once-only current diagnostic: probe="
               ++ probe ++ " emitted=" ++ show (length emitted) ++ " captured=" ++ show warnings)
-          unless (hasIntResultLiteral 43 (prBinds (pprPipelineResult result))
+          unless (hasPreparedIntResultLiteral 43 result
               && not (isJust (hscCompileCoreExprHook (hsc_hooks (prHscEnv (pprPipelineResult result)))))
               && not (isJust (lookupHpt (hsc_HPT (prHscEnv (pprPipelineResult result))) (mkModuleName "ExecutionHiddenOrphan")))
               && not (isJust (lookupHpt (hsc_HPT (prHscEnv (pprPipelineResult result))) (mkModuleName "Tidepool.Session.Val.G2")))) $
@@ -2443,7 +2544,7 @@ exactToOrdinary = withTiming $ withScratch $ \work -> do
       afterCancel <- compile (PreparedProducts Nothing) Set.empty GeneralCompile Nothing
         (work </> "MetadataQuotedTarget.hs") [work] Nothing
       assertSingleDiagnosticCollector expectedLoggerDepth (prHscEnv (pprPipelineResult afterCancel))
-      unless (hasIntResultLiteral 43 (prBinds (pprPipelineResult afterCancel))
+      unless (hasPreparedIntResultLiteral 43 afterCancel
           && not (isJust (hscCompileCoreExprHook (hsc_hooks (prHscEnv (pprPipelineResult afterCancel)))))) $
         fail "ordinary request after cancellation reused the old helper executable"
       legacy <- compile CheckedEnvironment Set.empty GeneralCompile
@@ -4931,10 +5032,11 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
           && fresh == ["MetadataQuotedTarget"]
           && helperFrontends == (if expected == 42 then 0 else 1)
           && counterValues "candidate_executable_required" diagnostics == [fromIntegral required]
-          && hasIntResultLiteral expected (prBinds result)) $
+          && hasPreparedIntResultLiteral expected reused) $
         fail ("native candidate reuse skipped GHC execution or retained an old quoted helper body: "
           ++ show (expected, accepted, fresh) ++ "\n" ++ diagnostics ++ "\n"
-          ++ showSDocUnsafe (ppr (prBinds result)))
+          ++ maybe "<missing target finalized Core>" (showSDocUnsafe . ppr)
+            (finalizedCoreBindings (tcg_mod (prTargetTcGblEnv result)) reused))
       when (expected == 42) $ do
         admission <- case pprCandidateAdmissions reused of
           [value] -> pure value
@@ -5826,7 +5928,6 @@ finalizedFrontendOnce = withTiming $ withScratch $ \work -> do
         "warnings=" ++ show (prWarnings (pprPipelineResult prepared))
         ++ "\nfinalized=" ++ show (map moduleNameString (Map.keys (pprFinalizedModules prepared)))
         ++ "\nprepared=" ++ show (preparedNames prepared)
-        ++ "\nCore=" ++ showSDocUnsafe (ppr (prBinds (pprPipelineResult prepared)))
         ++ "\nfinalized-Core=" ++ showSDocUnsafe (ppr
           [(name,cg_binds (finalizedTidyGuts finalized))
           | (name,finalized) <- Map.toAscList (pprFinalizedModules prepared)])
@@ -5848,7 +5949,8 @@ finalizedFrontendOnce = withTiming $ withScratch $ \work -> do
       (result, diagnostics) <- run
       executions ["owner", "target"] diagnostics
       require "cold finalized frontend"
-        [ ("native-result",hasNativeResult 42 (prBinds (pprPipelineResult result)))
+        [ ("native-result",maybe False (hasNativeResult 42)
+            (finalizedCoreBindings targetOwner result))
         , ("warnings",not (null (prWarnings (pprPipelineResult result))))
         , ("provider-owner",Map.member owner (pprFinalizedModules result))
         , ("unused-owner",Map.member unused (pprFinalizedModules result))
@@ -5882,7 +5984,8 @@ finalizedFrontendOnce = withTiming $ withScratch $ \work -> do
       (changed, changedDiagnostics) <- run
       executions ["owner", "target"] changedDiagnostics
       require "changed finalized frontend"
-        [("native-result",hasNativeResult 43 (prBinds (pprPipelineResult changed)))]
+        [("native-result",maybe False (hasNativeResult 43)
+            (finalizedCoreBindings targetOwner changed))]
         changedDiagnostics (preparedDetails changed)
   putStrLn "finalized frontend: splice once, native bytecode, warnings and lazy STG passed"
 
@@ -5917,14 +6020,14 @@ quasiQuoteCodegenTransition = withTiming $ withScratch $ \work -> do
     let run = captureDiagnostics $
           compile (PreparedProducts Nothing) Set.empty GeneralCompile Nothing target [work] Nothing
         requireFree label (result, diagnostics) = do
-          unless (hasIntResultLiteral 0 (prBinds (pprPipelineResult result))
+          unless (hasPreparedIntResultLiteral 0 result
               && counterValues "quasiquote_codegen_elided_modules" diagnostics == [2]
               && all (\name -> not (providerExecutable name (prHscEnv (pprPipelineResult result)))) providers) $
             fail (label ++ ": quote-free graph retained executable providers or changed its result")
     run >>= requireFree "cold"
     writeFile target quotedTarget
     (executing, diagnostics) <- run
-    unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult executing))
+    unless (hasPreparedIntResultLiteral 42 executing
         && null (counterValues "quasiquote_codegen_elided_modules" diagnostics)
         && all (\name -> providerExecutable name (prHscEnv (pprPipelineResult executing))) providers) $
       fail "warm real quote did not provision and execute its transitive providers"
@@ -5935,7 +6038,7 @@ quasiQuoteCodegenTransition = withTiming $ withScratch $ \work -> do
     (repeated,repeatedDiagnostics) <- run
     restored <- providerObjects repeated
     unless (restored == originals
-        && hasIntResultLiteral 42 (prBinds (pprPipelineResult repeated))
+        && hasPreparedIntResultLiteral 42 repeated
         && all (\name -> providerExecutable name (prHscEnv (pprPipelineResult repeated))) providers) $
       fail ("metadata selection discarded completed executable provider Core: " ++ repeatedDiagnostics)
     forM_ providers $ \name -> mapM_ (\stage -> requireProviderHit stage name repeatedDiagnostics)
@@ -6088,7 +6191,7 @@ exactTransactionReuse = withTiming $ withScratch $ \work -> do
       (native,nativeDiagnostics) <- captureDiagnostics $
         compile (PreparedProducts Nothing) Set.empty GeneralCompile (Just scope)
           target [work] Nothing
-      unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult native))
+      unless (hasPreparedIntResultLiteral 42 native
           && frontends nativeDiagnostics == 0
           && counterValues "transaction_reused_source_products" nativeDiagnostics == [1]
           && Map.member (mkModuleName "MetadataOwner") (pprFinalizedModules native)) $
@@ -6120,7 +6223,7 @@ exactTransactionReuse = withTiming $ withScratch $ \work -> do
           target [work] Nothing
       restoredIdentity <- ownerIdentity restored
       unless (restoredIdentity == identityA
-          && hasIntResultLiteral 42 (prBinds (pprPipelineResult restored))) $
+          && hasPreparedIntResultLiteral 42 restored) $
         fail "refusal recovery lost the completed A object or native result42"
       requireReuse "restored A native" restoredDiagnostics
       requireInterfaceComplete "restored native preparation" restoredDiagnostics
@@ -6138,7 +6241,7 @@ exactTransactionReuse = withTiming $ withScratch $ \work -> do
           target [work] Nothing
       nextIdentity <- ownerIdentity nextNative
       unless (nextIdentity == originalIdentity
-          && hasIntResultLiteral 42 (prBinds (pprPipelineResult nextNative))) $
+          && hasPreparedIntResultLiteral 42 nextNative) $
         fail "new request lost the completed A object or native result42"
       requireReuse "new request A native" nextNativeDiagnostics
       requireInterfaceComplete "new request native preparation" nextNativeDiagnostics
@@ -6192,7 +6295,7 @@ exactTransactionCancellation = withTiming $ withScratch $ \work -> do
       (quoted,quoteDiagnostics) <- captureDiagnostics $
         compile (PreparedProducts Nothing) Set.empty GeneralCompile
           (Just scope) quotedPath [work] Nothing
-      unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult quoted))) $
+      unless (hasPreparedIntResultLiteral 42 quoted) $
         fail "completed A did not execute its real quoter with original42"
       quotedFinalized <- maybe (fail "executable promotion omitted completed helper Core") pure
         (Map.lookup helperName (pprFinalizedModules quoted))
@@ -6242,7 +6345,7 @@ exactTransactionCancellation = withTiming $ withScratch $ \work -> do
       mapM_ (`requireHelperHit` diagnostics) ["source_frontend","finalized_core","prepared_body"]
       quoted <- compile (PreparedProducts Nothing) Set.empty GeneralCompile
         (Just scope) quotedPath [work] Nothing
-      unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult quoted))) $
+      unless (hasPreparedIntResultLiteral 42 quoted) $
         fail "next A used cancelled B's result or a retired executable instead of original42"
   putStrLn "cancelled history: actual helper B interruption, poisoned request refusal, interpreter retirement, completed A identity/stage reuse and quoter42 passed"
 
@@ -6401,7 +6504,7 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
           (Just session) target [work] Nothing
         seed = do
           (result,diagnostics) <- captureDiagnostics (native scope)
-          unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult result))
+          unless (hasPreparedIntResultLiteral 42 result
               && Map.member (mkModuleName "CheckedValueConsumer") (pprFinalizedModules result)
               && counterValues "transaction_reused_source_products" diagnostics == [0]) $
             fail "legacy isolation did not compile and finalize its real native dependency"
@@ -6473,7 +6576,7 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
     (authenticated,authenticatedDiagnostics) <- captureDiagnostics $
       compile (PreparedProducts Nothing) Set.empty (ExactScopeCompile GeneralCompile admitted)
         (Just scope {ssRoot=alternate,ssExactScope=Just (scopeManifestPath admitted)}) target [work] Nothing
-    unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult authenticated))
+    unless (hasPreparedIntResultLiteral 42 authenticated
         && counterValues "transaction_reused_source_products" authenticatedDiagnostics == [1]) $
       fail "authenticated checked values lost reuse or consumed the unsealed replacement root"
   putStrLn "exact legacy value isolation: native dependency seeds, same-root interface drift, root substitution and recovery passed"
@@ -6556,7 +6659,7 @@ exactLoadedMetadata = withTiming $ withScratch $ \work -> do
     (extensionNative, nativeDiagnostics) <- captureDiagnostics $
       compile (PreparedProducts Nothing) Set.empty GeneralCompile (Just scope)
         (work </> "MetadataExtensionOnlyTarget.hs") [work] Nothing
-    unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult extensionNative))
+    unless (hasPreparedIntResultLiteral 42 extensionNative
         && counterValues "quasiquote_codegen_elided_modules" nativeDiagnostics == [1]
         && not (executableOwner (prHscEnv (pprPipelineResult extensionNative)))) $
       fail "extension-only native compilation changed its result or retained dependency execution"
@@ -6639,7 +6742,7 @@ exactLoadedMetadata = withTiming $ withScratch $ \work -> do
       compile (PreparedProducts (Just (manifest work))) Set.empty GeneralCompile (Just scope)
         observedTarget [work] Nothing
     requireExecutions 2 observedNativeDiagnostics
-    unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult observedNative))
+    unless (hasPreparedIntResultLiteral 42 observedNative
         && map candidateOriginalIdentity (pprAcceptedCandidates observedNative)
           == [candidateOriginalIdentity originalHelper]
         && frontendCount "MetadataQuoteSupport" observedNativeDiagnostics == 0

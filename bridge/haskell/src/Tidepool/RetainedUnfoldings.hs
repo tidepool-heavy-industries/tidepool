@@ -229,9 +229,8 @@ topBinders (Rec pairs) = map fst pairs
 -- | The pure Core-to-Core rewrite: every top-level binder whose
 -- 'SymbolIdentity' is a member of the retained set, and every occurrence of
 -- it anywhere in this module's own bindings, is replaced by the same 'Id'
--- carrying 'noUnfolding' and 'neverInlinePragma'. Mirrors
--- 'Tidepool.GhcPipeline.externalizeInternalTops''s binder-substitution
--- shape: only top-level binder identity is ever rewritten, so a retained
+-- carrying 'noUnfolding' and 'neverInlinePragma'. Only top-level binder
+-- identity is rewritten, so a retained
 -- symbol's own nested lets and lambdas are untouched.
 withholdRetainedUnfoldings :: Set SymbolIdentity -> CoreProgram -> CoreProgram
 withholdRetainedUnfoldings retained binds

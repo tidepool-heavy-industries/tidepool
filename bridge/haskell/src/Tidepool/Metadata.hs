@@ -1,11 +1,14 @@
 module Tidepool.Metadata
   ( DCMeta(..)
   , MetadataConflict(..), metadataForConstructors
-  , targetBindingHasIO
+  , BindingFacts, bindingGroupCount, bindingHasIO, bindingHasName
+  , captureBindingFacts, captureSourceBindingFacts, mergeBindingFacts
   , wiredInDataCons
   ) where
 
 import Control.Monad (foldM)
+import Control.DeepSeq (deepseq)
+import Data.List (foldl')
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word64)
@@ -28,8 +31,8 @@ import GHC.Core.Type (Type, splitFunTy_maybe, splitTyConApp_maybe)
 import GHC.Data.FastString (unpackFS)
 import GHC (HsBang(..), HsSrcBang(..), SrcStrictness(..), SrcUnpackedness(..))
 import GHC.Types.FieldLabel (flLabel)
-import GHC.Types.Id (idName, idType)
-import GHC.Types.Name (nameOccName)
+import GHC.Types.Id (Id, idName, idType)
+import GHC.Types.Name (nameOccName, isExternalName)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.Unique (getKey)
 import GHC.Types.Var.Env (emptyTidyEnv)
@@ -130,17 +133,54 @@ metadataForConstructors native = do
       Just old | old /= row -> Left (MetadataFieldConflict old row)
       _ -> Right (Map.insert (dcmId row) row known)
 
-targetBindingHasIO :: [CoreBind] -> String -> Bool
-targetBindingHasIO binds name = case filter isTarget (concatMap binders binds) of
-  b : _ -> hasIOType (idType b)
-  [] -> False
+-- Completed observations contain no Core, Ids, Types or deferred GHC lookups.
+-- Counts describe binding groups; duplicate names retain their first occurrence.
+data BindingFacts = BindingFacts !Int !(Map.Map Text Bool)
+  deriving (Eq, Show)
+
+bindingGroupCount :: BindingFacts -> Int
+bindingGroupCount (BindingFacts count _) = count
+
+bindingHasIO :: BindingFacts -> String -> Bool
+bindingHasIO (BindingFacts _ names) name = Map.findWithDefault False (T.pack name) names
+
+bindingHasName :: BindingFacts -> String -> Bool
+bindingHasName (BindingFacts _ names) name = Map.member (T.pack name) names
+
+captureBindingFacts :: [CoreBind] -> BindingFacts
+captureBindingFacts = captureNamedBindingFacts (\_ identifier -> occurrence identifier)
+
+-- Fresh outputs historically externalized internal top binders by their ordinal
+-- across all groups. Metadata needs that name, not a rewritten expression graph.
+captureSourceBindingFacts :: [CoreBind] -> BindingFacts
+captureSourceBindingFacts = captureNamedBindingFacts $ \ordinal identifier ->
+  occurrence identifier ++ if isExternalName (idName identifier)
+    then "" else "_t" ++ show ordinal
+
+occurrence :: Id -> String
+occurrence identifier = occNameString (nameOccName (idName identifier))
+
+captureNamedBindingFacts :: (Int -> Id -> String) -> [CoreBind] -> BindingFacts
+captureNamedBindingFacts nameFor binds =
+  let count = length binds
+      names = Map.fromListWith (\_ first -> first)
+        [(T.pack (nameFor ordinal identifier), hasIOType (idType identifier))
+        | (ordinal, identifier) <- zip [0 :: Int ..] (concatMap binders binds)]
+  in count `seq` names `deepseq` BindingFacts count names
   where
     binders (NonRec b _) = [b]
     binders (Rec pairs) = map fst pairs
-    isTarget b = occNameString (nameOccName (idName b)) == name
-    hasIOType ty = case splitTyConApp_maybe ty of
-      Just (tc, _) | getKey (tyConUnique tc) == getKey ioTyConKey -> True
-      _ -> maybe False (\(_, _, _, result) -> hasIOType result) (splitFunTy_maybe ty)
+
+mergeBindingFacts :: [BindingFacts] -> BindingFacts
+mergeBindingFacts = foldl' combine (BindingFacts 0 Map.empty)
+  where
+    combine (BindingFacts count names) (BindingFacts next more) =
+      BindingFacts (count + next) (Map.union names more)
+
+hasIOType :: Type -> Bool
+hasIOType ty = case splitTyConApp_maybe ty of
+  Just (tc, _) | getKey (tyConUnique tc) == getKey ioTyConKey -> True
+  _ -> maybe False (\(_, _, _, result) -> hasIOType result) (splitFunTy_maybe ty)
 
 wiredInDataCons :: Either MetadataConflict [DCMeta]
 wiredInDataCons = traverse (\dc -> either (Left . MetadataIdentityIssuanceFailure) dcToMeta (wiredInConstructor dc)) wiredInConstructors

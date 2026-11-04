@@ -22,14 +22,15 @@ import Tidepool.DependencyEvidence
 import Tidepool.ExactScope
 import Tidepool.ExecutionSource
 import Tidepool.GhcPipeline
-  ( PipelineSelection(..), pprPipelineResult, pprAcceptedCandidates, prBinds, CompilePurpose(..)
+  ( PipelineSelection(..), pprAcceptedCandidates, CompilePurpose(..)
   , runPipelineSessionSelected )
 import Tidepool.ModuleCandidates
 import Tidepool.Session (emptySessionScope, SessionScope(..))
 import Tidepool.Test.GenuineCandidate (writeGenuineExecutionScope)
 import SourceBootFixtureSupport
   ( withTiming, withScratch, writeExecutionScope, writeManifestFor
-  , manifest, preparedNames, hasIntResultLiteral, capturePreparedFixture, captureDiagnostics, digest )
+  , manifest, preparedNames, hasPreparedIntResultLiteral, capturePreparedFixture, captureDiagnostics, captureDiagnosticsWithCounters
+  , capturedDiagnosticCounterValues, digest )
 
 candidateExecutionSourcesTest :: IO ()
 candidateExecutionSourcesTest = withTiming $ withScratch $ \work -> do
@@ -309,11 +310,29 @@ candidateExecutionSourcesTest = withTiming $ withScratch $ \work -> do
   -- Execute the retained production scope through its thin reexport facade.
   -- The typed promotion controls above prove that candidate recipes add no
   -- lexical/interface authority; executable delivery remains the Rust owner's.
-  result <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty GeneralCompile
-    (Just emptySessionScope {ssRoot=work,ssExactScope=Just sourceScopePath})
-    (work </> "ExecutionReexportTarget.hs") [work] Nothing
-  unless (hasIntResultLiteral 42 (prBinds (pprPipelineResult result))) $
+  let targetPath = work </> "ExecutionReexportTarget.hs"
+      loadCounter = "exact_execution_original_load_owners"
+      compileTarget = captureDiagnosticsWithCounters [(loadCounter,1)] $
+        runPipelineSessionSelected (PreparedProducts Nothing) Set.empty GeneralCompile
+          (Just emptySessionScope {ssRoot=work,ssExactScope=Just sourceScopePath})
+          targetPath [work] Nothing
+  (result,normalCounters,_) <- compileTarget
+  unless (hasPreparedIntResultLiteral 42 result) $
     fail "retained original recipes did not execute through the thin facade"
+  unless (capturedDiagnosticCounterValues normalCounters loadCounter == Just [2]) $
+    fail "logical parser coordinates lost the exact retained quoter/helper selection"
+  originalTarget <- readFile targetPath
+  _ <- evaluate (length originalTarget)
+  let explicitCoordinates = unlines (concatMap (\line ->
+        if take 7 line == "import "
+          then ["{-# LINE 40 \"AuthoredImports.hs\" #-}",line]
+          else [line]) (lines originalTarget))
+  writeFile targetPath explicitCoordinates
+  (lineResult,lineCounters,_) <- compileTarget `finally` writeFile targetPath originalTarget
+  unless (hasPreparedIntResultLiteral 42 lineResult) $
+    fail "explicit LINE coordinates changed retained quoter execution"
+  unless (capturedDiagnosticCounterValues lineCounters loadCounter == Just [2]) $
+    fail "explicit LINE coordinates changed the selected retained compiler owners"
   -- Negative wire controls mutate a current genuine offer and preserve its
   -- canonical owner evidence. A descriptor promises its exact file bytes.
   originalTerm <- readTerm sourceScopePath

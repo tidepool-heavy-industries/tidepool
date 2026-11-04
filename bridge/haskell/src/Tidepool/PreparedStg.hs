@@ -362,6 +362,11 @@ acquireTypedBindingsWithEntryScope entries workers defining selected coverage en
   -- Acquisition has demanded the complete selected typed graphs, including
   -- lazy package declarations. Freeze once before issuing any numeric site;
   -- executable projection retains precisely this same immutable resolver.
+  emitCount timing (case coverage of
+    CompleteSourceModule -> "identity_resolver_capture_source_module"
+    ExactBodySubset | isHomeUnit (hsc_home_unit env) (moduleUnit owner) ->
+      "identity_resolver_capture_recovered_home"
+    ExactBodySubset -> "identity_resolver_capture_recovered_package") 1
   resolver <- captureIdentityResolver env defining
   (rewritten, sites, preparedSites, graph, rejections, carrier, dependencies) <- case acquired of
     Nothing -> pure (bindings, [], [], emptyTypeGraph, [], Nothing, Nothing)

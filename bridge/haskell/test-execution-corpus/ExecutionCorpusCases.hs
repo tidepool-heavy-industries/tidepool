@@ -41,7 +41,7 @@ import Tidepool.ExecutionSchema
   ( Architecture(..), Endianness(..), SymbolIdentity(..), TargetDescriptor(..) )
 import Tidepool.FatIface (newFatIfaceCache, newOwnerInterfaceCache)
 import Tidepool.GhcPipeline
-  ( prBinds, prHscEnv, prCapturedType, prWarnings, PreparedPipelineResult, pprPipelineResult
+  ( prBindingFacts, bindingHasIO, prHscEnv, prCapturedType, prWarnings, PreparedPipelineResult, pprPipelineResult
   , pprModules, preparedFreshDependencies )
 import Tidepool.PreparedRecovery
   ( RecoveryFailure, RecoveredClosure(..), newPreparedRecovery )
@@ -51,7 +51,7 @@ import Tidepool.PreparedFormatting
 import Tidepool.PreparedTime (TimeAuthority, resolveTimeAuthority)
 import Tidepool.PreparedFacts (PreparedFacts(..), extractPreparedFacts)
 import Tidepool.Metadata
-  (metadataForConstructors, targetBindingHasIO)
+  (metadataForConstructors)
 import Tidepool.CborEncode (encodeMetadata)
 import Tidepool.Json (jsonString)
 import Tidepool.DependencyEvidence
@@ -161,7 +161,7 @@ runProbe compile rawArguments = do
               emittedConstructors = concat [cons | (_,_,cons) <- rowsWithInventory]
           let result = pprPipelineResult prepared
           metadata <- either (fail . show) pure (metadataForConstructors (constructors ++ emittedConstructors))
-          let hasIO = any (targetBindingHasIO (prBinds result)) metadataNames
+          let hasIO = any (bindingHasIO (prBindingFacts result)) metadataNames
           BS.writeFile (outputDir </> "meta.cbor")
             (encodeMetadata metadata hasIO (Text.pack <$> prCapturedType result)
               (map Text.pack (prWarnings result)))

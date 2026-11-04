@@ -24,7 +24,8 @@ main = runTests tests
 
 tests :: TestTree
 tests = testGroup "source-boot"
-  [ testCase "World operand identity matches cross-language vectors and coordinate mutations" worldOperandIdentityVectors
+  [ testCase "binding facts preserve top-level count names and first IO type" bindingFactsObservations
+  , testCase "World operand identity matches cross-language vectors and coordinate mutations" worldOperandIdentityVectors
   , testCase "World product identity matches cross-language vectors and coordinate mutations" worldProductIdentityVectors
   , testCase "prepared marker dependencies name executable siblings" preparedMarkerDependencies
   , testCase "worker request admission precedes source scratch executor and RTS effects" workerRequestAdmissionBeforeEffects

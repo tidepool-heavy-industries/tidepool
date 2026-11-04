@@ -30,7 +30,7 @@ import GHC
 import GHC.Data.Maybe qualified as MaybeErr
 import GHC.Driver.Env (HscEnv(..), hsc_HPT)
 import GHC.Unit.Home.ModInfo (lookupHpt)
-import Tidepool.ConstructorIdentity (captureIdentityResolver, resolveTypeIdentity, issueConstructor, issuedDataCon, issuedConstructorIdentity, issuedConstructorHostId)
+import Tidepool.ConstructorIdentity (ResolverCensus(..), censusIssuedResolvers, TypeIdentityFailure(..), unionIdentityResolvers, captureIdentityResolver, resolveTypeIdentity, issueConstructor, issuedDataCon, issuedConstructorIdentity, issuedConstructorHostId)
 import Tidepool.FinalizedModule (newFinalizedModule)
 import GHC.Driver.Main (hscTidy)
 import GHC.Unit.Module.ModGuts (cg_binds)
@@ -40,7 +40,7 @@ import GHC.Core.Type (splitForAllTyCoVars, splitFunTys, splitTyConApp_maybe)
 import GHC.Core.TyCo.FVs (tyCoVarsOfType)
 import GHC.Types.Var.Set (isEmptyVarSet)
 import GHC.Core.TyCo.Rep (scaledThing)
-import GHC.Core.TyCon (tyConDataCons)
+import GHC.Core.TyCon (tyConDataCons, tyConName)
 import GHC.Types.TypeEnv (typeEnvTyCons)
 import GHC.Unit.Module.ModDetails (md_types)
 import GHC.Unit.Home.ModInfo (HomeModInfo(..))
@@ -131,6 +131,7 @@ tests = testGroup "test-prepared-stg"
   , testCase "component histories agree with complete reachability recomputation" reachHistoryProperty
   , testCase "overlapping structural groups retain every sibling" assertOverlapMerge
   , testCase "subset lookup preserves authoritative full group" assertSubsetPreservesFullGroup
+  , testCase "resolver census observes demanded physical maps without forcing wired-in custody" resolverCensusRegression
   , testCase "declaration ABI identities survive source edits and retained interfaces" declarationAbiIdentityRegression
   , testCase "prepared identity resolver stays with acquisition across a later compile" preparedIdentityResolverCaptureRegression
   , testCase "homonymous real compiler units preserve closure and refuse host alias" homonymousUnitProperty
@@ -160,6 +161,104 @@ packageRecoveryUniverseIsolation = do
         Left PackagePreparationNameCacheMismatch -> pure ()
         Left other -> fail ("foreign package preparation failed at the wrong boundary: " ++ show other)
         Right () -> fail "package preparation accepted a different actual compiler NameCache"
+
+-- Real interfaces provide the identity oracle; counts do not manufacture
+-- declarations or weaken their conflicting-ABI refusal.
+resolverCensusRegression :: IO ()
+resolverCensusRegression = bracket scratch removePathForcibly $ \directory -> do
+  libdir <- getLibdir
+  let require = either (fail . show) pure
+  captures <- forM ["Base","Arity"] $ \variant -> do
+    let work = directory </> variant
+        source = work </> "Probe.hs"
+    createDirectoryIfMissing True work
+    copyFile ("test-prepared-stg/declaration-abi/IdentityProbe" ++ variant ++ ".hs") source
+    copyFile "test-prepared-stg/declaration-abi/IdentityReexport.hs" (work </> "IdentityReexport.hs")
+    runGhc (Just libdir) $ do
+      flags <- getSessionDynFlags
+      _ <- setSessionDynFlags (updOptLevel 0 flags)
+        { importPaths = [work], backend = noBackend, ghcLink = NoLink }
+      target <- guessTarget source Nothing Nothing
+      setTargets [target]
+      load LoadAllTargets >>= \case
+        Failed -> liftIO (fail "resolver census fixture failed to compile")
+        Succeeded -> pure ()
+      env <- getSession
+      summary <- getModSummary (mkModuleName "Probe")
+      home <- maybe (liftIO (fail "resolver census fixture lacks its actual HOME")) pure
+        (lookupHpt (hsc_HPT env) (mkModuleName "Probe"))
+      liftIO $ do
+        let iface = hm_iface home
+        tc <- case [tc | tc <- typeEnvTyCons (md_types (hm_details home)),
+            occNameString (nameOccName (tyConName tc)) == "Private"] of
+          [tc] -> pure tc
+          _ -> fail "resolver census fixture lost its private family"
+        dc <- case tyConDataCons tc of
+          con : _ -> pure con
+          [] -> fail "resolver census family lacks constructors"
+        fresh <- captureIdentityResolver env (Just iface)
+        issued <- require (issueConstructor fresh dc)
+        one <- censusIssuedResolvers [issued]
+        repeated <- censusIssuedResolvers (replicate 16 issued)
+        assert (resolverReferences one == 1 && resolverUnobservedReferences one == 0
+            && resolverObservedMaps one == 1 && resolverObservedMapEntries one > 0
+            && resolverDemandedOwnerRows one == 1 && resolverDemandedAlternatives one == 1
+            && resolverDistinctDemandedInterfaces one == 1
+            && repeated == one {resolverReferences=16})
+          ("repeated resolver census lost physical sharing: " ++ show (one,repeated))
+        duplicate <- require (issueConstructor (unionIdentityResolvers [fresh,fresh]) dc)
+        duplicated <- censusIssuedResolvers [duplicate]
+        assert (duplicated == one {resolverDemandedAlternatives=2})
+          ("equal interface alternatives were conflated: " ++ show duplicated)
+        writeBinIface (targetProfile (hsc_dflags env)) QuietBinIFace NormalCompression
+          (ml_hi_file (ms_location summary)) iface
+        decoded <- readIface (hsc_dflags env) (hsc_NC env)
+          (mi_module iface) (ml_hi_file (ms_location summary)) >>= \case
+            MaybeErr.Failed _ -> fail "resolver census could not decode its actual interface"
+            MaybeErr.Succeeded value -> pure value
+        retained <- captureIdentityResolver env (Just decoded)
+        second <- require (issueConstructor retained dc)
+        assert (issuedConstructorIdentity second == issuedConstructorIdentity issued)
+          "resolver census decoded control changed semantic identity"
+        decodedOnly <- censusIssuedResolvers [second]
+        separate <- censusIssuedResolvers [issued,second]
+        assert (resolverReferences separate == 2 && resolverUnobservedReferences separate == 0
+            && resolverObservedMaps separate == 2
+            && resolverObservedMapEntries separate == resolverObservedMapEntries one
+              + resolverObservedMapEntries decodedOnly
+            && resolverDemandedOwnerRows separate == 2
+            && resolverDemandedAlternatives separate == 2
+            && resolverDistinctDemandedInterfaces separate == 2)
+          ("independent decoded interfaces were conflated: " ++ show separate)
+        pure (fresh,tc,issued)
+  case captures of
+    [(first,tc,firstIssued),(second,_,secondIssued)] -> do
+      assert (issuedConstructorIdentity firstIssued /= issuedConstructorIdentity secondIssued)
+        "resolver census conflict fixture did not change its actual declaration ABI"
+      case resolveTypeIdentity (unionIdentityResolvers [first,second]) tc of
+        Left (AmbiguousTypeDeclarationHash _ versions) | length versions == 2 -> pure ()
+        other -> fail ("resolver census control lost conflicting ABI refusal: " ++ show other)
+      distinct <- censusIssuedResolvers [firstIssued,secondIssued]
+      assert (resolverObservedMaps distinct == 2 && resolverDistinctDemandedInterfaces distinct == 2)
+        "separately valid conflicting issuers lost distinct physical custody"
+    _ -> fail "resolver census fixture lost a variant"
+  wired <- case splitTyConApp_maybe boolTy of
+    Just (tc,_) -> traverse (require . issueConstructor
+      (error "wired-in census forced an undemanded resolver")) (tyConDataCons tc)
+    Nothing -> fail "wired-in census control lacks Bool"
+  unobserved <- censusIssuedResolvers wired
+  assert (resolverReferences unobserved == 2 && resolverUnobservedReferences unobserved == 2
+      && resolverObservedMaps unobserved == 0 && resolverObservedMapEntries unobserved == 0
+      && resolverDemandedOwnerRows unobserved == 0 && resolverDemandedAlternatives unobserved == 0
+      && resolverDistinctDemandedInterfaces unobserved == 0)
+    ("wired-in resolver custody was fabricated: " ++ show unobserved)
+ where
+  scratch = do
+    (path, handle) <- openTempFile "/tmp" "resolver-census"
+    hClose handle
+    removeFile path
+    createDirectoryIfMissing True path
+    pure path
 
 -- Compare the finalized interface with its retained binary. The oracle compares
 -- declarations and sibling constructor identities; it never uses whole-interface
