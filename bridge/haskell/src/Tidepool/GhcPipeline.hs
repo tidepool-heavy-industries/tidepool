@@ -2390,7 +2390,7 @@ beginHeldWorldDependencyAttempt timing universe
 
 worldDependencyCycle :: Bool -> WorldDependencyAttempt -> CompilerUniverse -> IORef InterpreterAttemptState -> CycleState
 worldDependencyCycle timing (WorldDependencyAttempt _ _ _ _ versions canonicalRecovery cache memo recoveryRef _ _ checkpoint) universe attempt =
-  TransactionCycle cache memo Nothing versions canonicalRecovery activate
+  TransactionCycle cache memo Nothing versions (universeSourceVersions universe) canonicalRecovery activate
     (universeInterpreter universe) (universePackageFinder universe) attempt
   where
     activate selected = do
@@ -2960,7 +2960,7 @@ runWorldPublicModule producer universe baseEnv timing
             identity <- liftIO newTimingRequestIdentity
             start <- monotonicTime
             resources <- beginResourceTiming timing
-            let cycle = TransactionCycle cache memo Nothing Map.empty emptyWorldCanonicalRecovery
+            let cycle = TransactionCycle cache memo Nothing Map.empty Map.empty emptyWorldCanonicalRecovery
                   (const (selectRecoveryWorkspace timing baseEnv (universeRecovery universe) []))
                   (universeInterpreter universe) (universePackageFinder universe) interpreterAttempt
             CheckedPublicModuleResult target compiled evidence _ <- runCompileCycle
@@ -4482,6 +4482,9 @@ data CycleState = TransactionCycle
   , cycleMemo :: IORef GutsMemo
   , cycleCandidates :: Maybe (Either String CapturedCandidateManifest)
   , cycleSourceVersions :: WorldModuleVersions
+  -- Ordinary products are candidates only after current World source admission.
+  -- They never enter the World's committed inventory without normal completion.
+  , cycleFallbackSourceVersions :: WorldModuleVersions
   , cycleCanonicalRecovery :: WorldCanonicalRecovery
   , cycleActivateRecovery :: Map.Map Module CompletedModuleVersion -> IO RecoveryWorkspace
   , cycleInterpreter :: IORef CompilerInterpreterState
@@ -6357,7 +6360,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         captureProducts = capturesProductInterfaces selection
         candidateManifest = candidateManifestFor selection
         memoRef = cycleMemo cycleState
-        versions = cycleSourceVersions cycleState
         capturedCandidates = cycleCandidates cycleState
     originalMetaHook <- runMetaHook . hsc_hooks <$> getSession
     -- Observe the actual splice evaluator, including audited quasiquoters,
@@ -6668,20 +6670,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                ,(not (isJust (parseSessionModule (moduleNameString (ms_mod_name summary))))
                    || (isJust incarnation && memoIncarnation validity == incarnation), MemoSelectionIncarnation)]
              , not valid]
-    liftIO $ do
-      let select summary = do
-            byIngress <- Map.lookup (ms_mod summary) versions
-            let ingress = MemoSelectionKey (ms_hs_hash summary) (unfoldingPolicyFor summary)
-                  (homeDependencyWitnesses summary) (incarnationFor summary)
-                  (exactImportEnvironment summary)
-            narrowed <- Map.lookup ingress byIngress
-            find (null . selectionRefusals summary) (Map.elems narrowed)
-          selected = Map.fromList [(ms_mod summary,node)
-            | summary <- Map.elems summaryByDependency, ms_mod summary /= targetOwner
-            , Just node <- [select summary]]
-      writeIORef selectedVersionsRef selected
-      writeIORef memoRef (Map.fromList
-        [(moduleName owner,completedModuleEntry node) | (owner,node) <- Map.toList selected])
     let depsValidSoFar modSum = liftIO $ do
           validMap <- readIORef validThisCycleRef
           pure (all (\d -> Map.findWithDefault False d validMap)
@@ -7039,6 +7027,39 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           normalizeInterfaceEvidence (ModuleInterfaceEvidence previous)
             == normalizeInterfaceEvidence (ModuleInterfaceEvidence current)
         sameOrigin previous current = previous == current
+    -- Captured source admission precedes ordinary acceleration. Retained World
+    -- owners take precedence even when their current ingress does not match;
+    -- private aliases and generated/session targets cannot borrow startup facts.
+    let capturedOwners = case worldSources of
+          Nothing -> Set.empty
+          Just _ -> Set.fromList
+            [ms_mod summary | summary <- sourceOrder
+            , ms_mod summary /= targetOwner
+            , not (isReservedSessionModuleName (moduleNameString (ms_mod_name summary)))
+            , Just physical <- [normalise <$> ml_hs_file (ms_location summary)]
+            , physical `Set.member` pvCapturedSourcePaths completedVariant
+            , ms_mod_name summary `Map.notMember` normalCandidates
+            , isNothing (canonicalOriginalFor summary)]
+        fallbackVersions = Map.withoutKeys
+          (Map.restrictKeys (cycleFallbackSourceVersions cycleState) capturedOwners)
+          (Map.keysSet (cycleSourceVersions cycleState))
+        fallbackOwners = Map.keysSet fallbackVersions
+        versions = Map.union (cycleSourceVersions cycleState) fallbackVersions
+    liftIO $ emitCount timing "world.startup_candidates.available" (fromIntegral (Map.size fallbackVersions))
+    liftIO $ do
+      let select summary = do
+            byIngress <- Map.lookup (ms_mod summary) versions
+            let ingress = MemoSelectionKey (ms_hs_hash summary) (unfoldingPolicyFor summary)
+                  (homeDependencyWitnesses summary) (incarnationFor summary)
+                  (exactImportEnvironment summary)
+            narrowed <- Map.lookup ingress byIngress
+            find (null . selectionRefusals summary) (Map.elems narrowed)
+          selected = Map.fromList [(ms_mod summary,node)
+            | summary <- Map.elems summaryByDependency, ms_mod summary /= targetOwner
+            , Just node <- [select summary]]
+      writeIORef selectedVersionsRef selected
+      writeIORef memoRef (Map.fromList
+        [(moduleName owner,completedModuleEntry node) | (owner,node) <- Map.toList selected])
     -- One dependency-order decision combines current admitted originals with
     -- source memo validation. An offered name or a previous HPT entry cannot
     -- substitute for this cycle's accepted candidate proof.
@@ -7081,6 +7102,16 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           (\hmi homes -> addToHpt homes (moduleName (mi_module (hm_iface hmi))) hmi)
           table restoredHomes) current)
         pure validEntries
+    liftIO $ do
+      selected <- readIORef selectedVersionsRef
+      let matched = Map.restrictKeys selected fallbackOwners
+          reused = Map.restrictKeys validatedMemo fallbackOwners
+      emitCount timing "world.startup_candidates.selected" (fromIntegral (Map.size matched))
+      emitCount timing "world.startup_candidates.selection_refused"
+        (fromIntegral (Map.size fallbackVersions - Map.size matched))
+      emitCount timing "world.startup_candidates.frontend_reused" (fromIntegral (Map.size reused))
+      emitCount timing "world.startup_candidates.frontend_refused"
+        (fromIntegral (Map.size matched - Map.size reused))
     disabledSourceOwners <- liftIO (readIORef disabledSourceOwnersRef)
     forM_ sourceOrder $ \summary -> liftIO $ do
       let retainedVersion = ms_mod summary `Map.member` validatedMemo
@@ -7161,6 +7192,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         forM_ executableObservationsRef $ \observations -> liftIO $
           modifyIORef' observations (Map.insert (ms_mod summary)
             (MemoExecutableTrace nodeEpoch epoch hasCode needsBytecode))
+        when (ms_mod summary `Set.member` fallbackOwners) $ liftIO $
+          emitCount timing (if needsBytecode then "world.startup_candidates.executable_regenerated"
+            else "world.startup_candidates.executable_preserved") 1
         refreshed <- if needsBytecode
           then do
             -- Executable demand can follow metadata-only preparation in the
@@ -10878,7 +10912,7 @@ residentCompileOne guard producer selection retained universeRef active interpre
   setSession (hscUpdateFlags flags attempt {hsc_targets=[]})
   result <- runCompileCycle selection
     (TransactionCycle cache memo candidates
-      (universeSourceVersions universe) emptyWorldCanonicalRecovery
+      (universeSourceVersions universe) Map.empty emptyWorldCanonicalRecovery
       activateRecovery (universeInterpreter universe) (universePackageFinder universe) interpreterAttempt)
     policy incarnation timing requestIdentity sessionT0 resources variant path
   final <- getSession
