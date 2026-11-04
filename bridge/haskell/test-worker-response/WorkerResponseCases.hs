@@ -298,8 +298,8 @@ checkTransactionGcDiagnostic scratch = do
   executable <- lookupEnv "TIDEPOOL_TEST_WORKER_RESPONSE_CHILD" >>= maybe
     (fail "missing declared worker-response child executable") pure
   inherited <- getEnvironment
-  let run selected = bracket
-        (createProcess (proc executable ["--worker", scratch])
+  let run selected orderly = bracket
+        (createProcess (proc executable ["--worker", scratch, "+RTS", "-T", "-RTS"])
           { std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe
           , env = Just (("TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC", selected)
               : filter ((/= "TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC") . fst) inherited) })
@@ -311,31 +311,43 @@ checkTransactionGcDiagnostic scratch = do
           BS.hPut input (BS.singleton 1)
           hFlush input
           begun <- exact output 1
-          BS.hPut input (BS.singleton 0)
-          hFlush input
-          ended <- exact output 1
+          unless (begun == BS.singleton 1) (fail "diagnostic worker did not begin transaction")
+          if orderly then do
+            forRequest input output "source-free-rejected" $ \code out _ ->
+              unless (code == 0
+                  && Just out == encodeEnsureExactInputsOutcomeWithin (toInteger limit)
+                    (ExactInputsRejected AcquisitionRejected))
+                (fail "diagnostic control lost its typed refusal")
+            BS.hPut input (BS.singleton 0)
+            hFlush input
+            ended <- exact output 1
+            unless (ended == BS.singleton 1) (fail "diagnostic worker did not acknowledge END")
+          else do
+            BS.hPut input (BS.singleton 255)
+            hFlush input
           hClose input
           status <- waitForProcess child
           linesOut <- lines . BSC.unpack <$> BS.hGetContents diagnostics
-          unless (status == ExitSuccess && begun == BS.singleton 1 && ended == BS.singleton 1)
-            (fail "diagnostic worker did not complete the transaction")
+          unless ((status == ExitSuccess) == orderly)
+            (fail "diagnostic worker had the wrong settlement outcome")
           pure (filter ("tidepool-transaction-gc-v1 " `isPrefixOf`) linesOut)
       counter name row = case [value | word <- words row, Just value <- [stripPrefix (name ++ "=") word]] of
         [value] -> pure (read value :: Integer)
         _ -> fail ("missing transaction GC counter " ++ name)
-  disabled <- run "0"
+  disabled <- run "0" True
   unless (null disabled) (fail "transaction GC diagnostic was enabled by default")
-  enabled <- run "1"
+  interrupted <- run "1" False
+  unless (null interrupted) (fail "interrupted transaction ran the GC diagnostic")
+  enabled <- run "1" True
   case enabled of
     [row] -> do
       unless (" transaction_ordinal=1 boundary=orderly_end " `isInfixOf` row)
         (fail "transaction GC diagnostic lost its orderly END correlation")
-      if " rts=unavailable gc=not_run" `isInfixOf` row then pure () else do
-        unless (" rts=enabled gc=forced_major " `isInfixOf` row)
-          (fail "transaction GC diagnostic did not report its RTS state")
-        before <- counter "major_gcs_before" row
-        after <- counter "major_gcs_after" row
-        unless (after > before) (fail "transaction GC diagnostic did not force a major collection")
+      unless (" rts=enabled gc=forced_major " `isInfixOf` row)
+        (fail "transaction GC diagnostic did not run with enabled RTS statistics")
+      before <- counter "major_gcs_before" row
+      after <- counter "major_gcs_after" row
+      unless (after > before) (fail "transaction GC diagnostic did not force a major collection")
     _ -> fail "opt-in transaction GC diagnostic did not emit exactly one row"
 
 check :: FilePath -> IO ()
