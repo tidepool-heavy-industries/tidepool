@@ -17,6 +17,7 @@ import Tidepool.CanonicalTypeShape (captureClosedTypeShape, TypeShapeError(..))
 import GHC.Core.DataCon (dataConName, dataConUserTyVarBinders)
 import GHC.Core.TyCon (tyConDataCons, tyConName)
 import GHC.Types.Id (idType, idName)
+import GHC.Types.Var (varName)
 import GHC.Tc.Utils.TcType (tcSplitSigmaTy)
 import GHC.Types.Name (nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
@@ -32,13 +33,18 @@ import Tidepool.CompilerProducts (prepareCompilerProjectionContext)
 import Tidepool.ConstructorIdentity (captureIdentityResolver, resolveTypeIdentity)
 import Tidepool.EffectSchema (ysSite)
 import Tidepool.ExactHydration (freshExactState, hydrateOriginalInterfaces)
-import Tidepool.ExecutionProjection (ProjectionContext(..), projectPreparedTarget, projectPreparedModuleGroupsSelected, topBinders)
+import Tidepool.ExecutionProjection
+  ( ProjectionContext(..), projectPreparedTarget, projectPreparedModuleGroupsSelected
+  , projectPreparedModuleProducts, preparedModuleProductOutcomes, preparedModuleProductReplyWork
+  , topBinders )
+import Tidepool.ExecutionEncode (encodeProjectedGroup)
 import Tidepool.ExecutionSchema
 import Tidepool.GhcPipeline
   ( PipelineSelection(PreparedStg), PreparedPipelineResult, pprPipelineResult, pprModules, pprFinalizedModules
   , prHscEnv, finalizedHomeModInfo, runPipelineSelected )
 import Tidepool.PreparedSites (PreparedSite(..), requestReplyIndex)
 import Tidepool.PreparedStg (pmModule, pmIdentityResolver, pmPreparedSites, pmTypeGraph, pmBindings, preparedBindingGroups)
+import Tidepool.PreparedStg.Internal (PreparedModule(..))
 import Tidepool.TypePolicy qualified as Policy
 import Tidepool.TypeSyntaxIdentity (encodeTypeSyntaxIdentity)
 
@@ -60,6 +66,7 @@ runTypeEvidenceChecks directory = do
   writeFile target fixture
   context <- contextFor original
   alphaContext <- contextFor alpha
+  verifyOriginalReplySharing original alpha context
   let project ctx result entry auxiliary = projectPreparedTarget
         (ctx { projectionEntry = (projectionEntry ctx) { symbolOccurrence = entry }
              , projectionAuxiliaryRoots = [(projectionEntry ctx) { symbolOccurrence = name }
@@ -445,6 +452,59 @@ writeTypeEvidenceFixture directory = do
   fixture <- readFile "test-prepared-stg/site-fixtures/TypeEvidence.hs"
   writeFile target fixture
   pure (target, fixture)
+
+-- These two zero-site originals construct the same genuine GHC DataCon. A
+-- later compiler result has the same nominal Echo but a different physical
+-- declaration; it must construct its own reply recipe.
+verifyOriginalReplySharing :: PreparedPipelineResult -> PreparedPipelineResult
+  -> ProjectionContext -> IO ()
+verifyOriginalReplySharing original alpha context = do
+  source <- oneModule original
+  changedSource <- oneModule alpha
+  first <- bindingNamed "echoRequest" source
+  second <- bindingNamed "echoRequestAgain" source
+  changed <- bindingNamed "echoRequestAgain" changedSource
+  let stripped bindings = source
+        { preparedBindings = bindings
+        , preparedPreparedSites = []
+        , preparedTypeGraph = Policy.emptyTypeGraph
+        , preparedSiteRejections = []
+        , preparedRequestSiteTyCon = Nothing
+        , preparedYieldSites = [] }
+      result bindings = projectPreparedModuleProducts context [stripped bindings]
+      readResult products = case
+          (preparedModuleProductOutcomes products, preparedModuleProductReplyWork products) of
+        ([(_, groups)], [(_, work)]) -> (,) <$> requireRight groups <*> requireRight work
+        _ -> fail "reply-sharing fixture lost its module product"
+  (groups, work) <- readResult (result [first, second])
+  assert (length groups == 2 && work == (1, 1)
+      && all (null . projectedSites . projectedBody) groups
+      && all ((== 1) . length . projectedConstructorReplies . projectedBody) groups)
+    ("same physical Echo did not share exactly one reply graph: " ++ show work)
+  forM_ groups $ \group -> do
+    singleton <- requireRight (projectPreparedModuleGroupsSelected context
+      (stripped [if projectedOriginalOrdinal group == 0 then first else second])
+      (Just (Set.singleton 0)))
+    case singleton of
+      [one] -> assert (encodeProjectedGroup group == encodeProjectedGroup
+          (one { projectedOriginalOrdinal = projectedOriginalOrdinal group }))
+        "reply reuse changed singleton group encoding or local IDs"
+      _ -> fail "reply-sharing singleton lost its group"
+  (mixed, mixedWork) <- readResult (result [first, changed])
+  assert (length mixed == 2 && mixedWork == (2, 0)
+      && projectedTypes (projectedBody (last mixed))
+        /= projectedTypes (projectedBody (last groups)))
+    ("same-name physical Echo alternative reused a reply graph: " ++ show mixedWork)
+  putStrLn "original reply sharing: zero sites, one graph build, one physical hit, independent arenas and physical miss passed"
+ where
+  oneModule result = case [value | value <- pprModules result
+    , moduleNameString (moduleName (pmModule value)) == "TypeEvidence"] of
+      [value] -> pure value
+      _ -> fail "reply-sharing fixture lacks one TypeEvidence module"
+  bindingNamed occurrence prepared = case [binding | binding@(top, _) <- pmBindings prepared
+    , any ((== occurrence) . occNameString . nameOccName . varName) (topBinders top)] of
+      [binding] -> pure binding
+      _ -> fail ("reply-sharing fixture lacks unique top " ++ occurrence)
 
 -- Source and genuine original-interface hydration share one builder. This
 -- tests producer semantics, not Rust certificate admission; frozen M2 checks

@@ -178,6 +178,9 @@ fetchRequest = Fetch "path"
 echoRequest :: Console Int
 echoRequest = Echo 1
 
+echoRequestAgain :: Console Int
+echoRequestAgain = Echo 2
+
 progressRequest :: Console (Progress Int)
 progressRequest = ObserveProgress
 

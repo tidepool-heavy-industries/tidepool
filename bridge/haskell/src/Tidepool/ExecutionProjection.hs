@@ -1,4 +1,5 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE MagicHash #-}
 
 module Tidepool.ExecutionProjection
   ( ProjectionContext(..)
@@ -26,7 +27,7 @@ module Tidepool.ExecutionProjection
   , rawOriginalProductOwner, rawOriginalProductBinders, rawOriginalProductDemands
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
-  , preparedModuleProductOutcomes, preparedModuleProductEncodings, preparedModuleProductOmissions, preparedModuleProductConstructors, preparedModuleProductYieldSites, preparedModuleProductGroupMetadata
+  , preparedModuleProductOutcomes, preparedModuleProductEncodings, preparedModuleProductOmissions, preparedModuleProductConstructors, preparedModuleProductYieldSites, preparedModuleProductGroupMetadata, preparedModuleProductReplyWork
   , closeUnavailableOriginalGroups, closeUnavailableOriginalModules
   , PreparedProjection
   , prepareProjection
@@ -70,6 +71,7 @@ import Crypto.Hash.SHA256 qualified as SHA256
 import Data.ByteString qualified as BS
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntMap.Lazy qualified as LazyIntMap
+import Data.List (mapAccumL)
 import Data.Foldable (toList)
 import Data.Sequence (Seq, (|>))
 import Data.Sequence qualified as Seq
@@ -109,6 +111,7 @@ import GHC.Data.FastString (fsLit, unpackFS)
 import GHC.Driver.Env.Types (HscEnv, hsc_unit_env)
 import GHC.Driver.Env (hsc_all_home_unit_ids)
 import GHC.Float (castDoubleToWord64, castFloatToWord32)
+import GHC.Exts (isTrue#, reallyUnsafePtrEquality#)
 import GHC.Stg.Syntax
 import GHC.Stg.Syntax qualified as Stg
 import GHC.StgToCmm.Closure (importedIdLFInfo)
@@ -338,7 +341,21 @@ data ProjectedGroupEvidence = ProjectedGroupEvidence
   { projectedGroupEncoding :: ProjectedGroupEncoding
   , projectedGroupConstructors :: [IssuedConstructor]
   , projectedGroupYieldSites :: [Effect.YieldSite]
+  , projectedGroupReplyWork :: ReplyWork
   }
+
+data ReplyWork = ReplyWork { replyGraphsBuilt :: !Int, replyGraphsReused :: !Int }
+
+replyWorkCounts :: [ProjectedGroupEvidence] -> (Int, Int)
+replyWorkCounts groups = (replyGraphsBuilt work, replyGraphsReused work)
+ where work = mconcat (map projectedGroupReplyWork groups)
+
+instance Semigroup ReplyWork where
+  ReplyWork built reused <> ReplyWork built' reused' =
+    ReplyWork (built + built') (reused + reused')
+
+instance Monoid ReplyWork where
+  mempty = ReplyWork 0 0
 
 projectedGroupWire :: ProjectedGroupEvidence -> ProjectedGroup
 projectedGroupWire = projectedGroupEncodingInput . projectedGroupEncoding
@@ -650,12 +667,15 @@ forceRawModuleProducts raw = do
   if enabled then timed "raw_output_census" owner $ do
     let bodies = map (projectedBody . projectedGroupWire) selected
         total f = toInteger (sum (map f bodies))
+        (replyBuilds, replyReuses) = replyWorkCounts selected
         counts =
           [ ("successful_groups", toInteger (length selected))
           , ("signatures", total (length . projectedSignatures))
           , ("binding_groups", total (length . projectedBindings))
           , ("sites", total (length . projectedSites))
           , ("constructor_replies", total (length . projectedConstructorReplies))
+          , ("reply_graph_builds", toInteger replyBuilds)
+          , ("reply_graph_reuses", toInteger replyReuses)
           , ("constructors", total (length . projectedConstructors))
           , ("globals", total (length . projectedGlobals))
           , ("operations", total (length . projectedOperations))
@@ -773,6 +793,13 @@ preparedModuleProductOutcomes :: PreparedModuleProducts
   -> [(Module, Either ProjectionError [ProjectedGroup])]
 preparedModuleProductOutcomes (PreparedModuleProducts outcomes) =
   [(owner, map projectedGroupWire <$> outcome) | (owner, outcome, _) <- outcomes]
+
+-- Compiler diagnostics can distinguish reply graph construction from replay
+-- without inferring it from the number of published reply rows.
+preparedModuleProductReplyWork :: PreparedModuleProducts
+  -> [(Module, Either ProjectionError (Int, Int))]
+preparedModuleProductReplyWork (PreparedModuleProducts outcomes) =
+  [(owner, replyWorkCounts <$> outcome) | (owner, outcome, _) <- outcomes]
 
 -- The exact encoding plan follows its semantic group through settlement. No
 -- caller reconstructs the pairing from owner names or original ordinals.
@@ -920,9 +947,13 @@ projectPreparedModuleGroupResultsWithIdentities :: ProjectionPurpose -> Projecti
   -> VarEnv SymbolIdentity -> (Word32 -> Word32) -> PreparedModule -> Maybe (Set Word32)
   -> [(Word32, [SymbolIdentity], Either ProjectionError ProjectedGroupEvidence)]
 projectPreparedModuleGroupResultsWithIdentities purpose context identities codeOrdinal prepared selection =
-  [(ordinal, groupBinderSymbols item, projectOne ordinal item onlyGroup)
-  | (ordinal, item, onlyGroup) <- surviving]
+  snd (mapAccumL projectNext emptyReplyRecipeCache surviving)
   where
+    projectNext recipes (ordinal, item, onlyGroup) =
+      let outcome = projectOne recipes ordinal item onlyGroup
+      in case outcome of
+        Left failure -> (recipes, (ordinal, groupBinderSymbols item, Left failure))
+        Right (group, next) -> (next, (ordinal, groupBinderSymbols item, Right group))
     evidenceIndex = indexPreparedEvidence prepared
     surviving =
       [ (ordinal, item, onlyGroup)
@@ -946,7 +977,7 @@ projectPreparedModuleGroupResultsWithIdentities purpose context identities codeO
           then Set.singleton owner else Set.empty)
         (projectionFormattingAuthority context) (projectionTimeAuthority context)
         (projectionJsonAuthority context) (projectionTextUnit context) scope purpose FinalEntryContracts []
-    projectOne ordinal (binding, _) onlyGroup = do
+    projectOne recipes ordinal (binding, _) onlyGroup = do
       case purpose of
         ExecutableTarget -> pure ()
         OriginalHomeProduct scope _ -> either (Left . NativeInventoryProjectionError) (const (Right ()))
@@ -968,13 +999,14 @@ projectPreparedModuleGroupResultsWithIdentities purpose context identities codeO
       let initial = initialFor (OriginalGroupScope (Set.fromList binders))
       selected <- selectPreparedEvidence evidenceIndex (topBinders binding)
       let evidence = selected { selectedEvidencePlan = Just modulePlan }
-      ((groups, types, sites, verbSites, jsonLayout), final) <- runStateT
+      ((groups, types, sites, verbSites, nextRecipes, replyWork, jsonLayout), final) <- runStateT
         (do auxiliary <- validatePreparedEvidence context [onlyGroup] [evidence] []
             preallocate [onlyGroup]
             groups <- projectModule onlyGroup
-            (types, sites, verbSites) <- lowerPreparedEvidence [onlyGroup] [evidence] auxiliary
+            (types, sites, verbSites, nextRecipes, replyWork) <-
+              lowerPreparedEvidence recipes [onlyGroup] [evidence] auxiliary
             jsonLayout <- lowerJsonLayout [onlyGroup]
-            pure (groups, types, sites, verbSites, jsonLayout)) initial
+            pure (groups, types, sites, verbSites, nextRecipes, replyWork, jsonLayout)) initial
       pure (ProjectedGroupEvidence (prepareProjectedGroupEncoding (ProjectedGroup
         { projectedOriginalOrdinal = codeOrdinal ordinal
         , projectedBinders = binders
@@ -992,7 +1024,8 @@ projectPreparedModuleGroupResultsWithIdentities purpose context identities codeO
             , projectedConstructorReplies = verbSites
             , projectedJsonLayout = jsonLayout
             }
-        })) (map fst (toList (constructors final))) (map psSite (selectedEvidenceSites evidence)))
+        })) (map fst (toList (constructors final))) (map psSite (selectedEvidenceSites evidence)) replyWork,
+        nextRecipes)
 
 -- A package product retains the defining version and the evidence issued by
 -- the same final group lowering. It carries no source or installation authority.
@@ -1340,7 +1373,8 @@ projectPreparedCandidateWithImports packageExports hostBindings context modules 
           (concatMap hostBindingRepresentationConstructors hostBindings)
         preallocate projectable
         groups <- concat <$> mapM projectModule projectable
-        (types, sites, verbSites) <- lowerPreparedEvidence projectable evidence auxiliary
+        (types, sites, verbSites, _, _) <-
+          lowerPreparedEvidence emptyReplyRecipeCache projectable evidence auxiliary
         hostJsonLayout <- lowerHostBindings hostBindings
         jsonLayout <- case hostJsonLayout of
           Just layout -> pure (Just layout)
@@ -2240,15 +2274,52 @@ preparedEvidence prepared = selectPreparedEvidence (indexPreparedEvidence prepar
 -- nodes in module/original order and rebases every edge into one program table.
 -- An admitted auxiliary root's own result type follows the module evidence
 -- ('lowerAuxiliaryRootEvidence'); intrinsic constructor reply graphs follow.
-lowerPreparedEvidence :: [PreparedModule] -> [SelectedPreparedEvidence]
-  -> [AuxiliaryRootEvidence] -> P (TypeGraph, [SiteRow], [(ConstructorId, ConstructorReply)])
-lowerPreparedEvidence modules evidence auxiliary = do
+-- A recipe retains the exact GHC constructor object that produced its finite
+-- graph. The nominal key only narrows the search; a hit requires that same
+-- physical object. Each selected group still lowers into its own arena with
+-- its own resolver, carriers, constructor conflicts and local IDs.
+data ReplyRecipe = ReplyRecipe DataCon TypePolicy.TypeGraph TypeNodeId
+
+-- The cache lives only for one selected module traversal. It grows only from
+-- successful groups and retains at most one recipe per visited physical
+-- constructor object; it is discarded with that traversal.
+newtype ReplyRecipeCache = ReplyRecipeCache
+  { replyRecipes :: Map ConstructorIdentity [ReplyRecipe] }
+
+emptyReplyRecipeCache :: ReplyRecipeCache
+emptyReplyRecipeCache = ReplyRecipeCache Map.empty
+
+lookupReplyRecipe :: IssuedConstructor -> ReplyRecipeCache
+  -> Maybe (TypePolicy.TypeGraph, TypeNodeId)
+lookupReplyRecipe issued cache = listToMaybe
+  [ (graph, root)
+  | ReplyRecipe source graph root <- Map.findWithDefault []
+      (issuedConstructorIdentity issued) (replyRecipes cache)
+  , samePhysicalConstructor source (issuedDataCon issued) ]
+
+-- A true result proves the two retained GHC values are the same heap object.
+-- False merely misses the optimization; neither GHC's nominal Eq nor Unique
+-- can authorize graph reuse across physical declaration alternatives.
+samePhysicalConstructor :: DataCon -> DataCon -> Bool
+samePhysicalConstructor first second = first `seq` second `seq`
+  isTrue# (reallyUnsafePtrEquality# first second)
+
+retainReplyRecipe :: IssuedConstructor -> TypePolicy.TypeGraph -> TypeNodeId
+  -> ReplyRecipeCache -> ReplyRecipeCache
+retainReplyRecipe issued graph root cache = cache
+  { replyRecipes = Map.insertWith (++) (issuedConstructorIdentity issued)
+      [ReplyRecipe (issuedDataCon issued) graph root] (replyRecipes cache) }
+
+lowerPreparedEvidence :: ReplyRecipeCache -> [PreparedModule] -> [SelectedPreparedEvidence]
+  -> [AuxiliaryRootEvidence]
+  -> P (TypeGraph, [SiteRow], [(ConstructorId, ConstructorReply)], ReplyRecipeCache, ReplyWork)
+lowerPreparedEvidence recipes modules evidence auxiliary = do
   (moduleNodes, moduleSites) <- foldM lowerOne (emptyProjectedTypeGraph, []) evidence
   auxNodes <- lowerAuxiliaryRootEvidence auxiliary (graphNodeCount moduleNodes)
   carriers <- fmap concat $ forM modules $ \prepared -> withIdentityResolver (pmIdentityResolver prepared) $
     traverse resolveProjectedTypeIdentity (maybe [] pure (pmRequestSiteTyCon prepared))
-  (verbNodes, verbSites) <-
-    lowerConstructorReplies (Set.fromList carriers)
+  (verbNodes, verbSites, nextRecipes, replyWork) <-
+    lowerConstructorReplies recipes (Set.fromList carriers)
       (graphNodeCount moduleNodes + graphNodeCount auxNodes)
   let sites = moduleSites
       duplicates = Map.keys (Map.filter (> (1 :: Int))
@@ -2271,7 +2342,7 @@ lowerPreparedEvidence modules evidence auxiliary = do
       checkedReplies <- foldM (\known (constructor,reply) -> case Map.lookup constructor known of
         Just prior | prior /= reply -> failShape "one constructor identity has conflicting reply graphs"
         _ -> pure (Map.insert constructor reply known)) Map.empty replies
-      pure (graph, sites', Map.toAscList checkedReplies)
+      pure (graph, sites', Map.toAscList checkedReplies, nextRecipes, replyWork)
  where
   lowerOne (priorNodes, priorSites) selectedEvidence = withIdentityResolver (selectedIdentityResolver selectedEvidence) $ do
     let selected = selectedEvidenceSites selectedEvidence
@@ -2365,16 +2436,17 @@ auxiliaryRootTypeGraph context prepared = do
 
 -- | A genuine saturated GHC constructor owns its result graph independently
 -- of effect rows. Only the exact compiler-issued carrier selects dynamic sites.
-lowerConstructorReplies :: Set TypeIdentity -> Int -> P (TypeGraph, [(ConstructorId, ConstructorReply)])
-lowerConstructorReplies carriers base = do
+lowerConstructorReplies :: ReplyRecipeCache -> Set TypeIdentity -> Int
+  -> P (TypeGraph, [(ConstructorId, ConstructorReply)], ReplyRecipeCache, ReplyWork)
+lowerConstructorReplies recipes carriers base = do
   known <- gets (toList . constructors)
-  foldM lowerOne (emptyProjectedTypeGraph, []) known
+  foldM lowerOne (emptyProjectedTypeGraph, [], recipes, mempty) known
  where
-  lowerOne (prior, replies) (issued, identity) =
+  lowerOne (prior, replies, currentRecipes, work) (issued, identity) =
     withIdentityResolver (issuedIdentityResolver issued) $ do
       let constructor = issuedDataCon issued
       case requestReplyIndex constructor of
-        Nothing -> pure (prior,replies)
+        Nothing -> pure (prior,replies,currentRecipes,work)
         Just index -> do
           -- Nominal spelling locates candidates; the captured declaration ABI
           -- decides whether a field is the exact site carrier.
@@ -2387,19 +2459,26 @@ lowerConstructorReplies carriers base = do
                   Right _ -> pure []
                   Left failure -> lift (Left (ConstructorIdentityIssuanceFailure failure))
           if atSite matching constructor index then
-            pure (prior, replies ++ [(identity, ReplyAtSite)])
+            pure (prior, replies ++ [(identity, ReplyAtSite)],currentRecipes,work)
           else do
-            (roots,builder) <- lift $ either (Left . TypeEvidenceIssuanceFailure) Right
-              (runStateT (traverse (TypePolicy.internConstructorType constructor) [index])
-                TypePolicy.emptyTypeGraphBuilder)
-            graph <- lift $ either (Left . TypeEvidenceIssuanceFailure) Right (TypePolicy.finishTypeGraph builder)
-            (lowered,rebase) <- lowerTypeGraph (base + graphNodeCount prior) graph roots
-            entries <- forM roots $ \root -> do
-              node <- rebase root
-              pure (identity, case inputSite matching constructor of
-                Just (field,payload,capture) -> StaticReplyWithSite node field payload capture
-                Nothing -> StaticReply node)
-            pure (unionTypeGraphs prior lowered, replies ++ entries)
+            (graph, root, nextRecipes, nextWork) <- case lookupReplyRecipe issued currentRecipes of
+              Just (existing, existingRoot) ->
+                pure (existing, existingRoot, currentRecipes, work <> ReplyWork 0 1)
+              Nothing -> do
+                (newRoot,builder) <- lift $ either (Left . TypeEvidenceIssuanceFailure) Right
+                  (runStateT (TypePolicy.internConstructorType constructor index)
+                    TypePolicy.emptyTypeGraphBuilder)
+                newGraph <- lift $ either (Left . TypeEvidenceIssuanceFailure) Right
+                  (TypePolicy.finishTypeGraph builder)
+                pure (newGraph, newRoot, retainReplyRecipe issued newGraph newRoot currentRecipes,
+                  work <> ReplyWork 1 0)
+            (lowered,rebase) <- lowerTypeGraph (base + graphNodeCount prior) graph [root]
+            node <- rebase root
+            let reply = case inputSite matching constructor of
+                  Just (field,payload,capture) -> StaticReplyWithSite node field payload capture
+                  Nothing -> StaticReply node
+            pure (unionTypeGraphs prior lowered, replies ++ [(identity, reply)],
+              nextRecipes,nextWork)
   -- Only the original nominal carrier authorizes an erased field. Closed
   -- replies remain independent of this site's input and eventual result.
   inputSite selectedCarriers constructor
