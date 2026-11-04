@@ -27,6 +27,7 @@ import GHC.Unit.Module (moduleName, moduleNameString)
 import GHC.Unit.Module.ModDetails (md_types)
 import GHC.Unit.Module.ModIface (mi_module)
 import GHC.Driver.Env (hsc_HPT)
+import GHC.Stg.Syntax (GenStgTopBinding(..), GenStgBinding(..))
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 import Tidepool.CompilerProducts (prepareCompilerProjectionContext)
@@ -34,7 +35,7 @@ import Tidepool.ConstructorIdentity (captureIdentityResolver, resolveTypeIdentit
 import Tidepool.EffectSchema (ysSite)
 import Tidepool.ExactHydration (freshExactState, hydrateOriginalInterfaces)
 import Tidepool.ExecutionProjection
-  ( ProjectionContext(..), projectPreparedTarget, projectPreparedModuleGroupsSelected
+  ( ProjectionContext(..), ProjectionError(..), projectPreparedTarget, projectPreparedModuleGroupsSelected
   , projectPreparedModuleProducts, preparedModuleProductOutcomes, preparedModuleProductReplyWork
   , topBinders )
 import Tidepool.ExecutionEncode (encodeProjectedGroup)
@@ -495,6 +496,29 @@ verifyOriginalReplySharing original alpha context = do
       && projectedTypes (projectedBody (last mixed))
         /= projectedTypes (projectedBody (last groups)))
     ("same-name physical Echo alternative reused a reply graph: " ++ show mixedWork)
+  selectedSecond <- requireRight (projectPreparedModuleGroupsSelected context
+    (stripped [first, second]) (Just (Set.singleton 1)))
+  poisoned <- case first of
+    (StgTopLifted (StgNonRec binder _), free) -> pure
+      (StgTopLifted (StgNonRec binder
+        (error "unselected original reply group was forced")), free)
+    _ -> fail "reply-sharing first top is not a direct constructor group"
+  selectedWithPoison <- requireRight (projectPreparedModuleGroupsSelected context
+    (stripped [poisoned, second]) (Just (Set.singleton 1)))
+  assert (selectedWithPoison == selectedSecond)
+    "selected-only reply projection forced an unrelated original group"
+  duplicateSite <- case pmPreparedSites source of
+    site : _ -> case topBinders (fst first) of
+      binder : _ -> pure site { psOwner = binder }
+      [] -> fail "reply-sharing first group has no binder"
+    [] -> fail "reply-sharing fixture has no genuine typed site for refusal control"
+  let failed = (stripped [first, second])
+        { preparedPreparedSites = [duplicateSite, duplicateSite]
+        , preparedTypeGraph = pmTypeGraph source }
+  case preparedModuleProductOutcomes (projectPreparedModuleProducts context [failed]) of
+    [(_, Left (UnsupportedPreparedShape detail))]
+      | "duplicate selected prepared site id" `Text.isPrefixOf` detail -> pure ()
+    outcome -> fail ("reply graph followed by duplicate-site refusal changed: " ++ show outcome)
   putStrLn "original reply sharing: zero sites, one graph build, one physical hit, independent arenas and physical miss passed"
  where
   oneModule result = case [value | value <- pprModules result
