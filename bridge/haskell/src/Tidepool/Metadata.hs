@@ -3,6 +3,7 @@ module Tidepool.Metadata
   , MetadataConflict(..), metadataForConstructors
   , BindingFacts, bindingGroupCount, bindingHasIO, bindingHasName
   , captureBindingFacts, captureSourceBindingFacts, mergeBindingFacts
+  , captureBindingModuleReferences
   , wiredInDataCons
   ) where
 
@@ -13,12 +14,13 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word64)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import GHC.Builtin.Names (ioTyConKey)
 import GHC.Builtin.Types
   ( charDataCon, consDataCon, doubleDataCon, falseDataCon, floatDataCon
   , intDataCon, nilDataCon
   , trueDataCon, tupleDataCon, unitDataCon, wordDataCon )
-import GHC.Core (Bind(..), CoreBind)
+import GHC.Core (Bind(..), CoreBind, CoreExpr, Expr(..), Alt(..))
 import GHC.Core.DataCon
   ( DataCon, dataConFieldLabels, dataConName, dataConOrigArgTys
   , dataConRepArgTys, dataConSrcBangs, dataConTag, dataConTyCon
@@ -32,7 +34,8 @@ import GHC.Data.FastString (unpackFS)
 import GHC (HsBang(..), HsSrcBang(..), SrcStrictness(..), SrcUnpackedness(..))
 import GHC.Types.FieldLabel (flLabel)
 import GHC.Types.Id (Id, idName, idType)
-import GHC.Types.Name (nameOccName, isExternalName)
+import GHC.Types.Name (nameOccName, isExternalName, nameModule_maybe)
+import GHC.Unit.Types (Module)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.Unique (getKey)
 import GHC.Types.Var.Env (emptyTidyEnv)
@@ -181,6 +184,49 @@ hasIOType :: Type -> Bool
 hasIOType ty = case splitTyConApp_maybe ty of
   Just (tc, _) | getKey (tyConUnique tc) == getKey ioTyConKey -> True
   _ -> maybe False (\(_, _, _, result) -> hasIOType result) (splitFunTy_maybe ty)
+
+-- | Defining modules of actual RHS variable occurrences. Detach the complete
+-- immutable set at capture WHNF; binder types, unfoldings, coercions and type
+-- expressions are intentionally outside this observation.
+captureBindingModuleReferences :: [CoreBind] -> Set.Set Module
+captureBindingModuleReferences bindings =
+  let references = Set.unions (map rhsModules bindings)
+  in references `deepseq` references
+  where
+    rhsModules (NonRec _ rhs) = externalVarModules rhs
+    rhsModules (Rec ps)       = Set.unions [ externalVarModules rhs | (_, rhs) <- ps ]
+
+-- | Every defining module referenced by a real 'Var'
+-- occurrence anywhere in a Core expression, at any binding depth. No
+-- bound-variable tracking needed, unlike 'Translate.exprFreeVarKeys': a Core
+-- 'Var' occurrence already points at its exact binder 'Id' (resolved by the
+-- renamer/typechecker), so a local binder can never be confused with an
+-- unrelated same-named import the way source text could — this walk cannot
+-- under- OR over-count due to shadowing. Over-inclusion elsewhere (e.g. a
+-- 'Var' for a DataCon worker, whose own defining module needs no -O2
+-- unfoldings to be useful — its representation comes from static DataCon
+-- info, always available regardless of tier) is harmless: the only failure
+-- mode this item must avoid is EXCLUDING a module the target's Core
+-- genuinely needs; including one too many only gives back some of the tier's
+-- win, never correctness.
+externalVarModules :: CoreExpr -> Set.Set Module
+externalVarModules = go
+  where
+    go expr = case expr of
+      Var v -> case nameModule_maybe (idName v) of
+        Just m -> Set.singleton m
+        _ -> Set.empty
+      Lit _           -> Set.empty
+      App f a         -> go f `Set.union` go a
+      Lam _ e         -> go e
+      Let b e         -> bindRefs b `Set.union` go e
+      Case s _ _ alts -> go s `Set.union` Set.unions [ go rhs | Alt _ _ rhs <- alts ]
+      Cast e _        -> go e
+      Tick _ e        -> go e
+      Type _          -> Set.empty
+      Coercion _      -> Set.empty
+    bindRefs (NonRec _ rhs) = go rhs
+    bindRefs (Rec ps)       = Set.unions [ go rhs | (_, rhs) <- ps ]
 
 wiredInDataCons :: Either MetadataConflict [DCMeta]
 wiredInDataCons = traverse (\dc -> either (Left . MetadataIdentityIssuanceFailure) dcToMeta (wiredInConstructor dc)) wiredInConstructors

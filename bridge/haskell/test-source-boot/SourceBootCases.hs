@@ -76,7 +76,7 @@ import GHC.Types.Var (mkTyVar, VarBndr(..), isId)
 import GHC.Types.Name.Occurrence (mkTyVarOcc, mkVarOcc)
 import GHC.Types.SrcLoc (noSrcSpan)
 import Language.Haskell.Syntax.Specificity (ForAllTyFlag(..), Specificity(..))
-import GHC.Types.Id (idName, idType, mkSysLocal, setIdName, realIdUnfolding, isDataConWorkId_maybe)
+import GHC.Types.Id (idName, idType, mkSysLocal, setIdName, setIdUnfolding, realIdUnfolding, isDataConWorkId_maybe)
 import GHC.Types.Literal (Literal(..), LitNumType(..))
 import GHC.Types.Name (nameModule_maybe, getOccString, nameOccName, nameSrcSpan, nameUnique, mkExternalName, mkInternalName)
 import GHC.Types.Avail (availNames)
@@ -191,7 +191,7 @@ import Tidepool.ConstructorIdentity (issueConstructor, issuedDataCon, unionIdent
 import Tidepool.Metadata
   ( DCMeta(..), MetadataConflict(..), metadataForConstructors, wiredInDataCons
   , BindingFacts, captureBindingFacts, captureSourceBindingFacts, mergeBindingFacts
-  , bindingGroupCount, bindingHasIO, bindingHasName )
+  , bindingGroupCount, bindingHasIO, bindingHasName, captureBindingModuleReferences )
 import GHC.Core.TyCon (tyConUnique)
 import GHC.Core.TyCon (tyConDataCons)
 import Tidepool.PreparedFacts (PreparedFacts(..), extractPreparedFacts)
@@ -396,6 +396,47 @@ bindingFactsObservations = do
   expectPoison "poisoned later type" (captureBindingFacts
     [Core.NonRec (identifier 912 ownerA "safe" True intTy) poisonedRhs
     ,Core.NonRec poisonedType poisonedRhs])
+
+  let sameNameA = mkModule (stringToUnit "references-a") (mkModuleName "SameName")
+      sameNameB = mkModule (stringToUnit "references-b") (mkModuleName "SameName")
+      nestedOwner = mkModule (stringToUnit "references-c") (mkModuleName "Nested")
+      external unique owner = setIdUnfolding
+        (identifier unique owner "reference" True
+          (error "module references forced an identifier type"))
+        (error "module references forced an identifier unfolding")
+      refA = external 920 sameNameA
+      refB = external 921 sameNameB
+      refC = external 922 nestedOwner
+      local = identifier 923 ownerA "local" False
+        (error "module references forced a local identifier type")
+      ignoredBinder = error "module references forced a binding/pattern identifier"
+      ignoredType = error "module references forced a type expression"
+      ignoredCoercion = error "module references forced a coercion"
+      nested = Core.App
+        (Core.Lam ignoredBinder (Core.Var refA))
+        (Core.Let (Core.Rec [(ignoredBinder, Core.Var refB), (ignoredBinder, Core.Var local)])
+          (Core.Case (Core.Var refC) ignoredBinder ignoredType
+            [Core.Alt (error "module references forced an alternative constructor")
+              (error "module references forced alternative binders")
+              (Core.Cast (Core.Tick (error "module references forced a tick")
+                (Core.App (Core.Var refA) (Core.Type ignoredType))) ignoredCoercion)]))
+      referenceBindings =
+        [Core.NonRec ignoredBinder nested
+        ,Core.Rec [(ignoredBinder, Core.Coercion ignoredCoercion)
+                  ,(ignoredBinder, Core.Lit (error "module references forced a literal"))]]
+      expectedReferences = Set.fromList [sameNameA, sameNameB, nestedOwner]
+  references <- evaluate (captureBindingModuleReferences referenceBindings)
+  check "exact RHS modules preserve defining units and nested/recursive references"
+    expectedReferences references
+  check "empty RHS modules" Set.empty (captureBindingModuleReferences [])
+  let latePoison = [Core.NonRec ignoredBinder (Core.Var refA)
+        ,Core.Rec [(ignoredBinder, Core.Var refB)
+                 ,(ignoredBinder, error "module references left a late RHS unevaluated")]]
+  lateResult <- try (evaluate (captureBindingModuleReferences latePoison))
+    :: IO (Either SomeException (Set.Set Module))
+  case lateResult of
+    Left _ -> pure ()
+    Right _ -> fail "module reference capture WHNF retained an unevaluated late RHS"
 
 exactCompilationCacheSafety :: FilePath -> FilePath -> IO (Maybe Bool)
 exactCompilationCacheSafety expectedSource receipt = do
