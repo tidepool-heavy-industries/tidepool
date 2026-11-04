@@ -1,5 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes, FlexibleContexts #-}
-{-# LANGUAGE GADTs, UnboxedTuples #-}
+{-# LANGUAGE GADTs, MagicHash, UnboxedTuples #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE PolyKinds #-}
 {-# LANGUAGE FlexibleInstances #-}
@@ -13,6 +13,7 @@ import Tidepool.Internal.RequestSite (RequestSite)
 import Data.Text (Text)
 import Data.Kind (Type)
 import Data.Proxy (Proxy)
+import GHC.Exts (Int#)
 import Numeric.Natural (Natural)
 import Tidepool.Effects.Core
   ( AgentSession (AgentAttachWith), AgentTools (AgentToolsInstallWith) )
@@ -122,6 +123,7 @@ data Console a where
   Print :: Text -> Console ()
   Fetch :: Text -> Console (Either Bool Text)
   Echo :: a -> Console a
+  PrimitiveReply :: Int# -> Console a
   ObserveProgress :: Console (Progress progress)
   FunctionReply :: Console (Int -> Int)
   PartialReply :: Console (Maybe a)
@@ -178,8 +180,11 @@ fetchRequest = Fetch "path"
 echoRequest :: Console Int
 echoRequest = Echo 1
 
-echoRequestAgain :: Console Int
-echoRequestAgain = Echo 2
+primitiveReplyOne :: Console Int
+primitiveReplyOne = PrimitiveReply 1#
+
+primitiveReplyTwo :: Console Bool
+primitiveReplyTwo = PrimitiveReply 2#
 
 progressRequest :: Console (Progress Int)
 progressRequest = ObserveProgress

@@ -17,7 +17,6 @@ import Tidepool.CanonicalTypeShape (captureClosedTypeShape, TypeShapeError(..))
 import GHC.Core.DataCon (dataConName, dataConUserTyVarBinders)
 import GHC.Core.TyCon (tyConDataCons, tyConName)
 import GHC.Types.Id (idType, idName)
-import GHC.Types.Var (varName)
 import GHC.Tc.Utils.TcType (tcSplitSigmaTy)
 import GHC.Types.Name (nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
@@ -46,6 +45,7 @@ import Tidepool.GhcPipeline
   ( PipelineSelection(PreparedStg), PreparedPipelineResult, pprPipelineResult, pprModules, pprFinalizedModules
   , pprNativeInputBasis, pprProductInterfaces, prHscEnv, finalizedHomeModInfo, runPipelineSelected )
 import Tidepool.PreparedSites (PreparedSite(..), requestReplyIndex)
+import Tidepool.PreparedFacts (PreparedFacts(..), extractPreparedFacts)
 import Tidepool.PreparedStg (pmModule, pmIdentityResolver, pmPreparedSites, pmTypeGraph, pmBindings, preparedBindingGroups)
 import Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..))
 import Tidepool.StageNativeInventory (homeModuleProjectionScope)
@@ -60,10 +60,13 @@ runTypeEvidenceChecks directory = do
   original <- runPipelineSelected PreparedStg target [directory]
   assert (length [() | line <- lines fixture, line == "  Echo :: a -> Console a"] == 1)
     "alpha control must change exactly one actual constructor declaration"
+  assert (length [() | line <- lines fixture, line == "  PrimitiveReply :: Int# -> Console a"] == 1)
+    "reply-sharing alpha control must change exactly one actual constructor declaration"
   assert (length [() | line <- lines fixture, line == "data SameLayout = SameLayout Int"] == 1)
     "formal declaration conflict control must change exactly one actual field"
   writeFile target (unlines [case line of
     "  Echo :: a -> Console a" -> "  Echo :: reply -> Console reply"
+    "  PrimitiveReply :: Int# -> Console a" -> "  PrimitiveReply :: Int# -> Console reply"
     "data SameLayout = SameLayout Int" -> "data SameLayout = SameLayout Bool"
     _ -> line | line <- lines fixture])
   alpha <- runPipelineSelected PreparedStg target [directory]
@@ -457,17 +460,17 @@ writeTypeEvidenceFixture directory = do
   writeFile target fixture
   pure (target, fixture)
 
--- These two zero-site originals construct the same genuine GHC DataCon. A
--- later compiler result has the same nominal Echo but a different physical
--- declaration; it must construct its own reply recipe.
+-- Two zero-site originals construct the same genuine GHC DataCon with literal
+-- primitive fields, so selecting their constructor-bearing groups needs no
+-- floated boxed argument. An alpha-changed compiler result has the same
+-- nominal declaration but different physical reply rendering.
 verifyOriginalReplySharing :: PreparedPipelineResult -> PreparedPipelineResult
   -> ProjectionContext -> IO ()
 verifyOriginalReplySharing original alpha context = do
   source <- oneModule original
   changedSource <- oneModule alpha
-  first <- bindingNamed "echoRequest" source
-  second <- bindingNamed "echoRequestAgain" source
-  changed <- bindingNamed "echoRequestAgain" changedSource
+  (first, second) <- constructorGroups source
+  (_, changed) <- constructorGroups changedSource
   let stripped bindings = source
         { preparedBindings = bindings
         , preparedPreparedSites = []
@@ -484,7 +487,7 @@ verifyOriginalReplySharing original alpha context = do
   assert (length groups == 2 && work == (1, 1)
       && all (null . projectedSites . projectedBody) groups
       && all ((== 1) . length . projectedConstructorReplies . projectedBody) groups)
-    ("same physical Echo did not share exactly one reply graph: " ++ show work)
+    ("same physical PrimitiveReply did not share exactly one reply graph: " ++ show work)
   let homeEnv = prHscEnv (pprPipelineResult original)
       homeOwner = pmModule source
       homeInterfaces = pprProductInterfaces original
@@ -518,7 +521,7 @@ verifyOriginalReplySharing original alpha context = do
   assert (length mixed == 2 && mixedWork == (2, 0)
       && projectedTypes (projectedBody (last mixed))
         /= projectedTypes (projectedBody (last groups)))
-    ("same-name physical Echo alternative reused a reply graph: " ++ show mixedWork)
+    ("same-name physical PrimitiveReply alternative reused a reply graph: " ++ show mixedWork)
   selectedSecond <- requireRight (projectPreparedModuleGroupsSelected context
     (stripped [first, second]) (Just (Set.singleton 1)))
   poisoned <- case first of
@@ -541,17 +544,20 @@ verifyOriginalReplySharing original alpha context = do
   case preparedModuleProductOutcomes (projectPreparedModuleProducts context [failed]) of
     [(_, Left (UnsupportedPreparedShape detail))]
       | "duplicate selected prepared site id" `Text.isPrefixOf` detail -> pure ()
-    outcome -> fail ("reply graph followed by duplicate-site refusal changed: " ++ show (map snd outcome))
+    outcome -> fail ("reply graph followed by duplicate-site refusal changed: "
+      ++ show (map snd outcome))
   putStrLn "original reply sharing: zero sites, one graph build, one physical hit, independent arenas and physical miss passed"
  where
   oneModule result = case [value | value <- pprModules result
     , moduleNameString (moduleName (pmModule value)) == "TypeEvidence"] of
       [value] -> pure value
       _ -> fail "reply-sharing fixture lacks one TypeEvidence module"
-  bindingNamed occurrence prepared = case [binding | binding@(top, _) <- pmBindings prepared
-    , any ((== occurrence) . occNameString . nameOccName . varName) (topBinders top)] of
-      [binding] -> pure binding
-      _ -> fail ("reply-sharing fixture lacks unique top " ++ occurrence)
+  constructorGroups prepared = case [binding | binding@(top, _) <- pmBindings prepared
+    , any ((== "PrimitiveReply") . occNameString . nameOccName . dataConName . fst)
+        (preparedConstructors (extractPreparedFacts (pmModule prepared) [top]))] of
+      [first, second] -> pure (first, second)
+      groups -> fail ("reply-sharing fixture lacks two constructor-bearing originals: "
+        ++ show (length groups))
 
 -- Source and genuine original-interface hydration share one builder. This
 -- tests producer semantics, not Rust certificate admission; frozen M2 checks
