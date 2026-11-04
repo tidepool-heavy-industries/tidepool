@@ -160,6 +160,9 @@ import Tidepool.PreparedStg
   , PreparedComponents, preparedComponentModules, preparedComponentVersion, preparedComponentInterfaceBody )
 import Tidepool.PreparedSites (SiteRejection(..))
 import Tidepool.PreparedSites (PreparedSite(..), requestReplyIndex)
+import Tidepool.PreparedSites
+  ( OrderedAlternatives, emptyOrderedAlternatives, singletonOrderedAlternative
+  , orderedAlternatives, orderedAlternativeCount, mergeOrderedAlternatives )
 import Tidepool.EffectSchema qualified as Effect
 import Tidepool.TypePolicy qualified as TypePolicy
 import Tidepool.PreparedFormatting
@@ -170,7 +173,7 @@ import Tidepool.HostBindingAuthority
   , hostBindingRepresentationJsonAuthority )
 import Tidepool.PreparedJson
   ( JsonAuthority, JsonSpec(..), classifyJson, jsonAuthorityLayout, jsonValueLayoutForType )
-import System.Mem.StableName (StableName, makeStableName)
+import System.Mem.StableName (StableName, makeStableName, hashStableName)
 
 data ProjectionContext = ProjectionContext
   { projectionProfile :: Text
@@ -435,10 +438,31 @@ data OriginalProjectionEntry = OriginalProjectionEntry
   (StableName PreparedModule) (Set Name) (Set SymbolIdentity) (Set SymbolIdentity)
   ProjectionContext (Set UnitId) Bool (Either NativeInventoryError ()) RawModuleProducts
 
-newtype OriginalProjectionCache = OriginalProjectionCache
-  (MVar (Map Module [OriginalProjectionEntry]))
+type OriginalProjectionAlternatives = OrderedAlternatives Int OriginalProjectionEntry
 
-newtype OriginalProjectionSnapshot = OriginalProjectionSnapshot (Map Module [OriginalProjectionEntry])
+sameOriginalProjectionKey :: OriginalProjectionEntry -> OriginalProjectionEntry -> Bool
+sameOriginalProjectionKey
+    (OriginalProjectionEntry body names symbols tops context homes interface eligibility _)
+    (OriginalProjectionEntry oldBody oldNames oldSymbols oldTops oldContext oldHomes oldInterface oldEligibility _) =
+  body == oldBody && names == oldNames && symbols == oldSymbols && tops == oldTops
+    && context == oldContext && homes == oldHomes && interface == oldInterface
+    && eligibility == oldEligibility
+
+-- Stable-name hashes narrow physical candidates only. Collisions still check
+-- the complete physical, source-selection and projection-authority key.
+singletonOriginalProjection :: OriginalProjectionEntry -> OriginalProjectionAlternatives
+singletonOriginalProjection entry@(OriginalProjectionEntry body _ _ _ _ _ _ _ _) =
+  singletonOrderedAlternative (Just (hashStableName body)) entry
+
+mergeOriginalProjectionAlternatives :: OriginalProjectionAlternatives
+  -> OriginalProjectionAlternatives -> OriginalProjectionAlternatives
+mergeOriginalProjectionAlternatives earlier later =
+  fst (mergeOrderedAlternatives sameOriginalProjectionKey earlier later)
+
+newtype OriginalProjectionCache = OriginalProjectionCache
+  (MVar (Map Module OriginalProjectionAlternatives))
+
+newtype OriginalProjectionSnapshot = OriginalProjectionSnapshot (Map Module OriginalProjectionAlternatives)
 
 freezeOriginalProjectionCache :: OriginalProjectionCache -> IO OriginalProjectionSnapshot
 freezeOriginalProjectionCache (OriginalProjectionCache ref) = OriginalProjectionSnapshot <$> readMVar ref
@@ -463,7 +487,7 @@ mergeOriginalProjectionCaches :: [(OriginalProjectionCache, Module -> Bool)] -> 
 mergeOriginalProjectionCaches sources = do
   selected <- mapM (\(OriginalProjectionCache ref, keep) ->
     Map.filterWithKey (\owner _ -> keep owner) <$> readMVar ref) sources
-  OriginalProjectionCache <$> newMVar (Map.unionsWith (++) selected)
+  OriginalProjectionCache <$> newMVar (Map.unionsWith mergeOriginalProjectionAlternatives selected)
 
 selectOriginalProjectionCaches :: [(OriginalProjectionCache, Set Module)] -> IO OriginalProjectionCache
 selectOriginalProjectionCaches sources = do
@@ -471,7 +495,7 @@ selectOriginalProjectionCaches sources = do
     entries <- readMVar ref
     pure (Map.fromAscList [(owner, alternatives) | owner <- Set.toAscList owners
       , Just alternatives <- [Map.lookup owner entries]])) sources
-  OriginalProjectionCache <$> newMVar (Map.unionsWith (++) selected)
+  OriginalProjectionCache <$> newMVar (Map.unionsWith mergeOriginalProjectionAlternatives selected)
 
 -- Import only the demanded owner's immutable alternatives. Every subsequent
 -- lookup still validates its complete physical and projection key. Repeated
@@ -480,20 +504,12 @@ inheritOriginalProjectionOwner :: OriginalProjectionCache -> OriginalProjectionC
 inheritOriginalProjectionOwner (OriginalProjectionCache target) (OriginalProjectionCache source) owner
   | target == source = pure 0
   | otherwise = do
-      incoming <- Map.findWithDefault [] owner <$> readMVar source
+      incoming <- Map.findWithDefault emptyOrderedAlternatives owner <$> readMVar source
       modifyMVar target $ \current -> do
-        let existing = Map.findWithDefault [] owner current
-            append (known, count) entry
-              | any (sameKey entry) known = (known, count)
-              | otherwise = (known ++ [entry], count + 1)
-            (combined, added) = foldl' append (existing, 0) incoming
+        let existing = Map.findWithDefault emptyOrderedAlternatives owner current
+            combined = mergeOriginalProjectionAlternatives existing incoming
+            added = orderedAlternativeCount combined - orderedAlternativeCount existing
         added `seq` pure (if added == 0 then current else Map.insert owner combined current, added)
- where
-  sameKey (OriginalProjectionEntry body names symbols tops context homes interface eligibility _)
-          (OriginalProjectionEntry oldBody oldNames oldSymbols oldTops oldContext oldHomes oldInterface oldEligibility _) =
-    body == oldBody && names == oldNames && symbols == oldSymbols && tops == oldTops
-      && context == oldContext && homes == oldHomes && interface == oldInterface
-      && eligibility == oldEligibility
 
 evictOriginalProjectionMatching :: OriginalProjectionCache -> (Module -> Bool) -> IO ()
 evictOriginalProjectionMatching (OriginalProjectionCache entries) stale =
@@ -545,8 +561,8 @@ lookupCachedOriginalHomeModuleProducts basis (OriginalProjectionCache entries) e
         identity == old && homes == oldHomes && hasInterface == oldInterface
           && (() <$ homeModuleProjectionScope basis owner) == oldEligibility
           && normalizeOriginalProjectionContext names symbols tops context == oldContext
-  known <- Map.findWithDefault [] owner <$> readMVar entries
-  pure (listToMaybe [raw | entry@(OriginalProjectionEntry _ _ _ _ _ _ _ _ raw) <- known, matches entry])
+  known <- Map.findWithDefault emptyOrderedAlternatives owner <$> readMVar entries
+  pure (listToMaybe [raw | entry@(OriginalProjectionEntry _ _ _ _ _ _ _ _ raw) <- orderedAlternatives known, matches entry])
 
 projectCachedOriginalHomeModuleProducts :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule -> IO (Bool,RawModuleProducts)
@@ -571,9 +587,9 @@ projectCachedOriginalHomeModuleProducts basis cache@(OriginalProjectionCache ent
     observation <- newProjectionObservation enabled
     let RawModuleProducts semantics _ = projectOriginalHomeModuleInputs basis env interfaces normalized inputs
     raw <- forceRawModuleProducts (RawModuleProducts semantics observation)
-    modifyMVar_ entries (pure . Map.insertWith (++) owner
-      [OriginalProjectionEntry identity names symbols tops normalized homes hasInterface
-        (() <$ homeModuleProjectionScope basis owner) raw])
+    modifyMVar_ entries (pure . Map.insertWith mergeOriginalProjectionAlternatives owner
+      (singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops normalized homes hasInterface
+        (() <$ homeModuleProjectionScope basis owner) raw)))
     pure (False,raw)
 
 projectRawOriginalHomeModuleProducts :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
