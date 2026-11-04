@@ -57,6 +57,47 @@ class NativeWorkflowTests(unittest.TestCase):
         data['execution_families'][binary] = entry
         return data
 
+    def test_haskell_projection_preflight_settles_before_test_launch(self):
+        # Execute a real child for the preflight boundary. The real generator's
+        # projection correctness belongs to its owning tests; this checks argv,
+        # exit propagation, ordering and the absence of a later test launch.
+        for label in ("//bridge/haskell:source_boot_product_reuse_test",
+                      "root//bridge/haskell:source_boot_product_reuse_test"):
+            for status in (0, 1, 37):
+                with self.subTest(label=label, status=status), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    scripts = root / "scripts"
+                    scripts.mkdir()
+                    receipt = root / "preflight.txt"
+                    (scripts / "buck2-haskell-components.py").write_text(
+                        "import sys\nfrom pathlib import Path\n"
+                        "assert sys.argv[1:] == ['--check']\n"
+                        "Path('preflight.txt').write_text('settled')\n"
+                        f"raise SystemExit({status})\n")
+                    def launch(*args, **kwargs):
+                        self.assertEqual(receipt.read_text(), "settled")
+                        return 19
+                    with patch.object(workflow, "ROOT", root), \
+                         patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), \
+                         patch.object(workflow, "buck", side_effect=launch) as buck:
+                        result = workflow.main(["test-native", label, "--pattern", "one leaf"])
+                    self.assertEqual(result, status if status else 19)
+                    self.assertEqual(receipt.read_text(), "settled")
+                    if status:
+                        buck.assert_not_called()
+                    else:
+                        buck.assert_called_once_with("run", [label], ["--pattern", "one leaf"],
+                                                     profile="fast-dev")
+
+    def test_non_haskell_native_tests_do_not_bootstrap_haskell_metadata(self):
+        for label in ("//pkg:unit_ordinary", "root//pkg:unit_ordinary", "//bridge/haskell_extra:case"):
+            with self.subTest(label=label), \
+                 patch.object(workflow, "roster", return_value=self.mixed_metadata()), \
+                 patch.object(workflow.subprocess, "call", side_effect=AssertionError("unexpected metadata bootstrap")), \
+                 patch.object(workflow, "buck", return_value=0) as buck:
+                self.assertEqual(workflow.main(["test-native", label]), 0)
+            buck.assert_called_once()
+
     def test_mixed_generic_raw_and_guard_execution_refuses_before_buck(self):
         data = self.mixed_metadata()
         commands = [['test-lib', 'example'], ['test-native', '//pkg:unit'],

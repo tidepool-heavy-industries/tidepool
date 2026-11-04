@@ -243,6 +243,18 @@ def validate_libtest_arguments(arguments, family, alias=None):
     return options
 
 
+def check_haskell_test_projection(label):
+    # Cabal components are declared by bridge/haskell/components.bzl. The Rust
+    # family roster has no Haskell entries, and reading that generated graph
+    # cannot establish its own freshness. Gate its owning package directly.
+    if canonical_label(label).partition(":")[0] != "//bridge/haskell":
+        return 0
+    # No output lease is held here. The authoritative metadata bootstrap owns
+    # and releases its lease before the selected test command starts.
+    return subprocess.call([sys.executable, str(ROOT / "scripts/buck2-haskell-components.py"),
+                            "--check"], cwd=ROOT)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=PROFILES, default="fast-dev",
@@ -282,6 +294,9 @@ def main(argv=None):
         arguments = options.arguments[1:] if options.arguments[:1] == ["--"] else options.arguments
         selection = native_family_selection(data, registry, options.target)
         if selection is None:
+            projection_status = check_haskell_test_projection(options.target)
+            if projection_status:
+                return projection_status
             return execute("run", [options.target], arguments)
         _, family, alias, target = selection
         validate_libtest_arguments(arguments, family, alias)
