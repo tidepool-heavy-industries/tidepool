@@ -36,13 +36,14 @@ import Tidepool.EffectSchema (ysSite)
 import Tidepool.ExactHydration (freshExactState, hydrateOriginalInterfaces)
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), projectPreparedTarget, projectPreparedModuleGroupsSelected
-  , projectPreparedModuleProducts, preparedModuleProductOutcomes, preparedModuleProductReplyWork
+  , projectPreparedModuleProducts, projectOriginalHomeModuleProducts
+  , preparedModuleProductOutcomes, preparedModuleProductOmissions, preparedModuleProductReplyWork
   , topBinders )
 import Tidepool.ExecutionEncode (encodeProjectedGroup)
 import Tidepool.ExecutionSchema
 import Tidepool.GhcPipeline
   ( PipelineSelection(PreparedStg), PreparedPipelineResult, pprPipelineResult, pprModules, pprFinalizedModules
-  , prHscEnv, finalizedHomeModInfo, runPipelineSelected )
+  , pprNativeInputBasis, pprProductInterfaces, prHscEnv, finalizedHomeModInfo, runPipelineSelected )
 import Tidepool.PreparedSites (PreparedSite(..), requestReplyIndex)
 import Tidepool.PreparedStg (pmModule, pmIdentityResolver, pmPreparedSites, pmTypeGraph, pmBindings, preparedBindingGroups)
 import Tidepool.PreparedStg.Internal (PreparedModule(..))
@@ -482,6 +483,14 @@ verifyOriginalReplySharing original alpha context = do
       && all (null . projectedSites . projectedBody) groups
       && all ((== 1) . length . projectedConstructorReplies . projectedBody) groups)
     ("same physical Echo did not share exactly one reply graph: " ++ show work)
+  let homeProducts = projectOriginalHomeModuleProducts (pprNativeInputBasis original)
+        (prHscEnv (pprPipelineResult original)) (pprProductInterfaces original)
+        context mempty [stripped [first, second]]
+  (homeGroups, homeWork) <- readResult homeProducts
+  assert (length homeGroups == 2 && homeWork == (1, 1)
+      && all (null . projectedSites . projectedBody) homeGroups
+      && all (null . snd) (preparedModuleProductOmissions homeProducts))
+    ("actual original HOME product did not retain shared zero-site replies: " ++ show homeWork)
   forM_ groups $ \group -> do
     singleton <- requireRight (projectPreparedModuleGroupsSelected context
       (stripped [if projectedOriginalOrdinal group == 0 then first else second])
