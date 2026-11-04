@@ -4078,6 +4078,7 @@ const FORWARDED_ENV_NAMES: &[&str] = &[
     "SSH_AUTH_SOCK",
     "RUST_LOG",
     "TIDEPOOL_OWNERSHIP_CENSUS_ROWS",
+    "TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC",
     "EXOMONAD_TRACE",
     "TIDEPOOL_LOG",
     "TIDEPOOL_TIMING",
@@ -7311,6 +7312,18 @@ mod tests {
             !deployment_environment_unsets(&host).contains(tidepool_extract_cmd::DAEMON_SOCKET_ENV),
             "the host's selected daemon socket remains legitimate"
         );
+    }
+
+    #[test]
+    fn transaction_gc_diagnostic_is_forwarded_only_when_selected() {
+        let key = "TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC";
+        let selected = pane_environment_from(|name| (name == key).then(|| "1".into()));
+        assert_eq!(selected.get(key).map(String::as_str), Some("1"));
+        assert!(!deployment_environment_unsets(&selected).contains(key));
+
+        let absent = pane_environment_from(|_| None);
+        assert!(!absent.contains_key(key));
+        assert!(deployment_environment_unsets(&absent).contains(key));
     }
 
     #[test]
