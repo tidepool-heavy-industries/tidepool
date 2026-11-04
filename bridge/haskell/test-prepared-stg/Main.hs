@@ -1209,6 +1209,14 @@ verifyOrderedAlternatives = do
   assert (eqType firstType secondType && typedComparisons == 1
       && [payload | (_,_,payload) <- Sites.orderedAlternatives typed] == [101])
     "equal types constructed differently lost earliest collision-bucket reuse"
+  let (differentType,differentComparisons) = Sites.insertOrderedAlternative typedEquivalent
+        (Just 7) (7,wordPrimTy,103) typed
+      (repeatedType,repeatComparisons) = Sites.insertOrderedAlternative typedEquivalent
+        (Just 7) (7,secondType,104) differentType
+  assert (not (eqType firstType wordPrimTy) && differentComparisons == 1
+      && repeatComparisons == 1
+      && [payload | (_,_,payload) <- Sites.orderedAlternativeCandidates 7 repeatedType] == [101,103])
+    "type collision skipped exact refusal or changed earliest matching candidate"
   let (collisionOrder,_) = indexed [(Just 0,1,20),(Just 1,9,21),(Just 0,2,22)]
   assert (Sites.orderedAlternativeCandidates 0 collisionOrder == [(Just 0,1,20),(Just 0,2,22)]
       && null (Sites.orderedAlternativeCandidates 99 collisionOrder))
