@@ -930,34 +930,96 @@ mod tests {
             )
             .unwrap(),
         );
-        let mut source = Arena([0; 256]);
-        let mut destination = Arena([0; 256]);
-        let pointer = source.0.as_mut_ptr();
         let narrow_extent = narrow.allocation_extent() as usize;
         let wide_extent = wide.allocation_extent() as usize;
-        let wide_pointer = unsafe { pointer.add(narrow_extent) };
-        let layouts = [Arc::clone(&narrow), Arc::clone(&wide)];
-        let mut space = DescriptorSpace::new(layouts.iter().cloned()).unwrap();
-        unsafe {
-            narrow.initialize_header(pointer);
-            wide.initialize_header(wide_pointer);
+        let narrow_payload = [0x1234_5678_9abc_def0u64, 0xfedc_ba98_7654_3210];
+        let wide_payload = -17i64;
+        for wide_first in [false, true] {
+            let mut source = Arena([0; 256]);
+            let mut destination = Arena([0x5a; 256]);
+            let pointer = source.0.as_mut_ptr();
+            let wide_pointer = unsafe { pointer.add(narrow_extent) };
+            let layouts = [Arc::clone(&narrow), Arc::clone(&wide)];
+            let mut space = DescriptorSpace::new(layouts.iter().cloned()).unwrap();
+            unsafe {
+                narrow.initialize_header(pointer);
+                wide.initialize_header(wide_pointer);
+                for (index, value) in narrow_payload.iter().enumerate() {
+                    pointer
+                        .add(narrow.payload_base() as usize + index * 8)
+                        .cast::<u64>()
+                        .write(*value);
+                }
+                wide_pointer
+                    .add(wide.payload_base() as usize)
+                    .cast::<i64>()
+                    .write(wide_payload);
+            }
+            // Array slots have deterministic relative addresses. Exercise both
+            // orders without assuming which object the collector copies first.
+            let mut roots = if wide_first {
+                [wide_pointer, pointer]
+            } else {
+                [pointer, wide_pointer]
+            };
+            let slots: Vec<_> = roots
+                .iter_mut()
+                .rev()
+                .map(|root| root as *mut *mut u8)
+                .collect();
+            let copied = unsafe {
+                cheney_copy_descriptors(
+                    &slots,
+                    pointer,
+                    narrow_extent + wide_extent,
+                    &mut destination.0,
+                    &mut space,
+                )
+                .unwrap()
+            };
+            let first = roots[usize::from(wide_first)];
+            let second = roots[usize::from(!wide_first)];
+            assert_eq!(first as usize % 8, 0);
+            assert_eq!(second as usize % 8, 0);
+            assert_eq!(copied.bytes_copied, narrow_extent + wide_extent);
+            let destination_start = destination.0.as_ptr() as usize;
+            let mut regions = [
+                (first as usize, narrow_extent),
+                (second as usize, wide_extent),
+            ];
+            regions.sort_unstable();
+            assert_eq!(regions[0].0, destination_start);
+            assert_eq!(regions[1].0, regions[0].0 + regions[0].1);
+            assert_eq!(
+                regions[1].0 + regions[1].1,
+                destination_start + copied.bytes_copied
+            );
+            // The exact packed ranges above admit these reads independently of
+            // the collector's traversal order and returned object headers.
+            unsafe {
+                assert_eq!(first.cast::<usize>().read(), narrow.initial_header_word());
+                assert_eq!(second.cast::<usize>().read(), wide.initial_header_word());
+                for (index, value) in narrow_payload.iter().enumerate() {
+                    assert_eq!(
+                        first
+                            .add(narrow.payload_base() as usize + index * 8)
+                            .cast::<u64>()
+                            .read(),
+                        *value
+                    );
+                }
+                assert_eq!(
+                    second
+                        .add(wide.payload_base() as usize)
+                        .cast::<i64>()
+                        .read(),
+                    wide_payload
+                );
+            }
+            assert!(destination.0[copied.bytes_copied..]
+                .iter()
+                .all(|byte| *byte == 0x5a));
         }
-        let mut first = pointer;
-        let mut second = wide_pointer;
-        let copied = unsafe {
-            cheney_copy_descriptors(
-                &[&mut first, &mut second],
-                pointer,
-                narrow_extent + wide_extent,
-                &mut destination.0,
-                &mut space,
-            )
-            .unwrap()
-        };
-        assert_eq!(first as usize % 8, 0);
-        assert_eq!(second as usize % 8, 0);
-        assert_eq!(second, unsafe { first.add(narrow_extent) });
-        assert_eq!(copied.bytes_copied, narrow_extent + wide_extent);
     }
 
     #[test]
