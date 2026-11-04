@@ -852,6 +852,7 @@ Diagnostics are opt-in:
 |---|---|
 | `TIDEPOOL_LOG=off\|error\|warn\|info\|debug\|trace` | structured `tidepool-log` worker events; the `full` profile defaults to `debug`; per-identifier native-use rows require `trace` |
 | `TIDEPOOL_TIMING=1` | phase timings, nested breakdowns, and counts, correlated by compiler request |
+| `TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC=1` | force and measure one major GC after an orderly worker transaction and before END acknowledgment; correlate worker PID and transaction ordinal with daemon RSS; diagnostic experiment only |
 | `TIDEPOOL_VARID_AUDIT=1` | report VarId collisions |
 | `TIDEPOOL_VARID_AUDIT=<hex>,...` | resolve selected VarIds to names |
 | `TIDEPOOL_DANGLING_DEBUG=1` | show unresolved references before allowed session refs are removed |

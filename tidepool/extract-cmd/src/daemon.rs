@@ -2059,6 +2059,7 @@ fn service_transaction(
     mut connection: UnixStream,
     worker: &mut Worker,
     worker_slot: usize,
+    transaction_ordinal: u64,
     prepared: &PreparedWorker,
     config: &DaemonConfig,
     run_id: &str,
@@ -2384,6 +2385,17 @@ fn service_transaction(
     }
     drop(connection);
     let worker_rss = worker_rss_mb_logged(run_id, worker.child.id());
+    if std::env::var("TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC").as_deref() == Ok("1") {
+        tracing::info!(
+            run_id,
+            worker_pid = worker.child.id(),
+            worker_slot,
+            transaction_ordinal,
+            worker_rss_mb = worker_rss,
+            boundary = "orderly_end",
+            "compiler worker RSS after transaction GC diagnostic"
+        );
+    }
     let rss_replacement = worker_rss > rss_ceiling_mb;
     if *served >= rotate_after || rss_replacement {
         // Replacing the worker discards its module memo. The slot retains
@@ -3319,6 +3331,7 @@ fn serve_workers(
                 // Counts this slot's RSS-driven replacements that lost a
                 // fresh worker's memo before it warmed up.
                 let mut early_replacements = 0u64;
+                let mut transaction_ordinal = 0u64;
                 loop {
                     let pending = job_rx.recv();
                     let Ok(pending) = pending else {
@@ -3349,10 +3362,13 @@ fn serve_workers(
                             (connection, false, Some((cwd, argv)))
                         }
                     };
+                    let prior_worker_instance = worker.instance;
+                    transaction_ordinal += 1;
                     let outcome = service_transaction(
                         connection,
                         &mut worker,
                         slot,
+                        transaction_ordinal,
                         prepared,
                         config,
                         run_id,
@@ -3424,6 +3440,9 @@ fn serve_workers(
                             }
                         },
                     );
+                    if worker.instance != prior_worker_instance {
+                        transaction_ordinal = 0;
+                    }
                     if let Ok(rss) = worker_rss_mb(worker.child.id()) {
                         resources.worker_rss[slot].store(rss, Ordering::Release);
                     }
@@ -6523,6 +6542,7 @@ mod tests {
             server,
             &mut worker,
             0,
+            1,
             &prepared,
             &config,
             "wait-error",
@@ -6778,6 +6798,7 @@ mod tests {
                 server,
                 worker,
                 0,
+                1,
                 &prepared,
                 &config,
                 "products-rotation",
@@ -8816,6 +8837,7 @@ tidepool-reuse-error: witness failed\n";
                     connection,
                     &mut worker,
                     0,
+                    admission,
                     &prepared,
                     &config,
                     "run-test",

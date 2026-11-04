@@ -14,7 +14,7 @@ import qualified Codec.CBOR.Decoding as D
 import Codec.CBOR.Read (deserialiseFromBytes)
 import qualified Data.ByteString.Lazy as BL
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
-import Control.Monad (replicateM, unless, when)
+import Control.Monad (replicateM, unless, when, void)
 import Data.Bits ((.|.), shiftL, shiftR)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
@@ -24,14 +24,19 @@ import qualified Data.Text.Encoding.Error as TEE
 import qualified Data.Text.Lazy as LT
 import qualified Data.Text.Lazy.Encoding as LTE
 import Data.Word (Word32, Word64)
+import qualified GHC.Stats as RTS
+import GHC.Clock (getMonotonicTimeNSec)
+import System.Environment (lookupEnv)
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.Exit (ExitCode(..))
 import System.IO
   ( Handle, IOMode(ReadMode), SeekMode(AbsoluteSeek), hClose, hFileSize, hFlush, hSeek, openTempFile
-  , openBinaryFile, stderr, stdin, stdout )
+  , openBinaryFile, withBinaryFile, hPutStrLn, stderr, stdin, stdout )
+import System.Mem (performMajorGC)
+import System.Posix.Process (getProcessID)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), ReportOutcome(..), renderDiagsJson)
 import Tidepool.ExtractRequest (EnsureExactInputsOutcome(..), encodeEnsureExactInputsOutcomeWithin)
-import Tidepool.ExtractUtil (boundedUtf8)
+import Tidepool.ExtractUtil (boundedUtf8, trySynchronous)
 import Tidepool.RequestCompletion
 import Tidepool.WorkerDiagnostics (CaptureAssessment(..), renderCompletion)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
@@ -271,27 +276,32 @@ withOutputChannels use = do
 -- The callback's GHC scope must release before END is acknowledged. Unsafe
 -- request cleanup sends one diagnostic response, then unwinds that same scope.
 runWorkerLoop :: ((RequestHandler -> IO ()) -> IO ()) -> IO ()
-runWorkerLoop withTransaction = withOutputChannels $ \channels@(OutputChannels protocol _) ->
-  let go = do
+runWorkerLoop withTransaction = withOutputChannels $ \channels@(OutputChannels protocol diagnostics) -> do
+  gcDiagnostic <- (== Just "1") <$> lookupEnv "TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC"
+  let go ordinal = do
         command <- BS.hGet stdin 1
         if BS.null command then pure () else case BS.head command of
           1 -> do
-            withTransaction (serveTransaction channels)
+            ended <- newIORef False
+            withTransaction (serveTransaction channels ended)
+            orderlyEnd <- readIORef ended
+            when (gcDiagnostic && orderlyEnd)
+              (void (trySynchronous (observeTransactionGc diagnostics ordinal)))
             BS.hPut protocol (BS.singleton 1)
             hFlush protocol
-            go
+            go (ordinal + 1)
           other -> throwIO (userError ("worker: unknown transaction command " ++ show other))
-  in go
+  go (1 :: Word64)
   where
-    serveTransaction channels@(OutputChannels protocol _) handler = do
+    serveTransaction channels@(OutputChannels protocol _) ended handler = do
       BS.hPut protocol (BS.singleton 1)
       hFlush protocol
-      requests channels handler
-    requests channels@(OutputChannels protocol _) handler = do
+      requests channels ended handler
+    requests channels@(OutputChannels protocol _) ended handler = do
       command <- hGetExactly stdin 1
       case BS.head command of
-        0 -> pure ()
-        1 -> serve Nothing >> requests channels handler
+        0 -> writeIORef ended True
+        1 -> serve Nothing >> requests channels ended handler
         6 -> do
           header <- hGetExactly stdin 144
           unless (BS.take 8 header == BSC.pack "TPNDX001") (fail "worker: invalid native exchange header")
@@ -300,7 +310,7 @@ runWorkerLoop withTransaction = withOutputChannels $ \channels@(OutputChannels p
           gate <- newMVar ()
           let exchange = NativeDemandExchange header thread stdin protocol state gate
           (serve (Just exchange) `finally` closeNativeExchange exchange)
-          requests channels handler
+          requests channels ended handler
         other -> throwIO (userError ("worker: unknown request command " ++ show other))
       where
         serve native = do
@@ -327,6 +337,69 @@ runWorkerLoop withTransaction = withOutputChannels $ \channels@(OutputChannels p
             case captured of
               UnavailableCapture -> finishCompletion completed >> fail "worker capture unavailable"
               _ -> pure ()
+
+-- The END command has settled every request and released its compiler scope.
+-- This experiment measures the cost of a forced major collection before the
+-- worker acknowledges END. An orderly END may include refused request results.
+observeTransactionGc :: Handle -> Word64 -> IO ()
+observeTransactionGc diagnostics ordinal = do
+  pid <- getProcessID
+  enabled <- RTS.getRTSStatsEnabled
+  if not enabled then
+    hPutStrLn diagnostics ("tidepool-transaction-gc-v1 worker_pid=" ++ show pid
+      ++ " transaction_ordinal=" ++ show ordinal
+      ++ " boundary=orderly_end rts=unavailable gc=not_run")
+  else do
+    before <- RTS.getRTSStats
+    let beforeGc = if RTS.gcs before == 0 then Nothing else Just (RTS.gc before)
+    rssBefore <- readWorkerRssBytes
+    wallBefore <- getMonotonicTimeNSec
+    performMajorGC
+    wallAfter <- getMonotonicTimeNSec
+    after <- RTS.getRTSStats
+    let afterGc = if RTS.gcs after == 0 then Nothing else Just (RTS.gc after)
+    rssAfter <- readWorkerRssBytes
+    hPutStrLn diagnostics ("tidepool-transaction-gc-v1 worker_pid=" ++ show pid
+      ++ " transaction_ordinal=" ++ show ordinal
+      ++ " boundary=orderly_end rts=enabled gc=forced_major"
+      ++ " gc_wall_ns=" ++ show (wallAfter - wallBefore)
+      ++ " gc_cpu_ns=" ++ show (RTS.gc_cpu_ns after - RTS.gc_cpu_ns before)
+      ++ " gc_elapsed_ns=" ++ show (RTS.gc_elapsed_ns after - RTS.gc_elapsed_ns before)
+      ++ " gcs_before=" ++ show (RTS.gcs before)
+      ++ " gcs_after=" ++ show (RTS.gcs after)
+      ++ " major_gcs_before=" ++ show (RTS.major_gcs before)
+      ++ " major_gcs_after=" ++ show (RTS.major_gcs after)
+      ++ " allocated_bytes_before=" ++ show (RTS.allocated_bytes before)
+      ++ " allocated_bytes_after=" ++ show (RTS.allocated_bytes after)
+      ++ " max_live_bytes_before=" ++ show (RTS.max_live_bytes before)
+      ++ " max_live_bytes_after=" ++ show (RTS.max_live_bytes after)
+      ++ observed "worker_rss_bytes_before" rssBefore
+      ++ observed "worker_rss_bytes_after" rssAfter
+      ++ observed "last_gc_gen_before" (RTS.gcdetails_gen <$> beforeGc)
+      ++ observed "last_gc_gen_after" (RTS.gcdetails_gen <$> afterGc)
+      ++ observed "last_gc_live_bytes_before" (RTS.gcdetails_live_bytes <$> beforeGc)
+      ++ observed "last_gc_live_bytes_after" (RTS.gcdetails_live_bytes <$> afterGc)
+      ++ observed "last_gc_mem_in_use_bytes_before" (RTS.gcdetails_mem_in_use_bytes <$> beforeGc)
+      ++ observed "last_gc_mem_in_use_bytes_after" (RTS.gcdetails_mem_in_use_bytes <$> afterGc))
+  hFlush diagnostics
+  where
+    observed name value = " " ++ name ++ "=" ++ maybe "unavailable" show value
+
+-- Linux RSS is independently observed with a bounded read. It is diagnostic
+-- only; the Rust daemon still owns admission and rotation from its own /proc read.
+readWorkerRssBytes :: IO (Maybe Integer)
+readWorkerRssBytes = do
+  result <- trySynchronous $ withBinaryFile "/proc/self/status" ReadMode (`BS.hGet` 8192)
+  pure $ case result of
+    Left _ -> Nothing
+    Right bytes -> case
+      [ kib * 1024
+      | line <- lines (BSC.unpack bytes)
+      , ["VmRSS:", number, "kB"] <- [words line]
+      , [(kib, "")] <- [reads number]
+      ] of
+        value : _ -> Just value
+        [] -> Nothing
 
 -- Direct CLI shares capture, release assessment and terminal rendering with the
 -- framed owner. Main's callback includes its outer compiler-scope release.
