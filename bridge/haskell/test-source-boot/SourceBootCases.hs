@@ -222,7 +222,7 @@ import Tidepool.HomeProducts (hydrateCandidateHomeProducts, admittedOriginalProo
 import Tidepool.GhcPipeline
   ( PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces
   , pprFinalizedModules, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprAcceptedCandidates
-  , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots, prBinds, prHscEnv, prCanonicalInterfaceAdmissions, prResultType, prWarnings
+  , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots, prBinds, prHscEnv, prCanonicalInterfaceAdmissions, prResultType, prCapturedType, prCheckedBinderPins, prWarnings
   , prTargetTcGblEnv, prInjectedSessionInterfaces, CheckedEnvironmentResult(..)
   , preparedFreshDependencies, preparedExactCompilation, preparedHomeRequirements
   , finalizedTidyGuts, FinalizedExecutionFailure(..)
@@ -274,7 +274,7 @@ import Tidepool.CheckedCell (CheckedSignature(..), RequestTypeSignatures(..), Re
   , captureCheckedTypeWitness, sealCheckedTypeWitness, encodeCheckedTypeWitness, validateCheckedTypeWitnessBytes, resolveCheckedSignature, rewriteHostInputType, rewriteRequestTypes, resolveNativeAnnotations, annotateNativeModule, NativeParsedModule, nativeParsedModule, nativeTypeUses, unannotatedModule, typecheckNativeModule, typecheckNativeModuleWithDiagnostics)
 import Tidepool.TurnSource (replaceTemplateMarker, spliceTemplate, preambleImportMarker
   , literalImportRendering, appendImportRendering, replaceImportRendering, importRenderingSource)
-import Tidepool.Binders (BoundBinder(..), analyzeCellWithFlags, defaultParserDynFlags, CellSourcePlan(..)
+import Tidepool.Binders (CheckedBinderPin(..), BoundBinder(..), analyzeCellWithFlags, defaultParserDynFlags, CellSourcePlan(..)
   , SourcePrologue(..), locatedImportsRendering)
 import Tidepool.ExecutionSource
   ( WorkerExecutionSource(..)
@@ -5095,6 +5095,47 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
         ++ " executable_demand=" ++ show (counterValues "candidate_executable_required" diagnostics)
         ++ " helper_frontends=" ++ show helperFrontends)
   putStrLn "candidate GHC load: original native reuse, actual quoter execution and source A/B/A passed"
+
+-- A dependency's dormant metadata must not become the next target's capture.
+targetCapturePromotionHistory :: IO ()
+targetCapturePromotionHistory = withTiming $
+  forM_ [False,True] $ \deferred ->
+  forM_ [GeneralCompile,CertifyHomeProductsCompile] $ \purpose -> withScratch $ \work -> do
+    forM_ ["TargetCaptureDependency.hs","TargetCaptureImporter.hs"] $ \file ->
+      copyFile ("test-source-boot/fixtures" </> file) (work </> file)
+    session <- if deferred then do
+      scope <- writeGenuineEmptyMetadataScope work
+      pure (Just emptySessionScope {ssRoot=work,ssExactScope=Just scope})
+      else pure Nothing
+    let dependency = mkModuleName "TargetCaptureDependency"
+        check expected prepared = do
+          let result = pprPipelineResult prepared
+              pins = [(checkedPinKey pin,checkedPinType pin) | pin <- prCheckedBinderPins result]
+          unless (prCapturedType result == Just expected
+              && pins == [("__tidepool_cell_pin_0_value",expected)]
+              && fmap renderType (prResultType result) == Just expected) $
+            fail ("target capture changed: " ++ show (prCapturedType result,pins,fmap renderType (prResultType result)))
+        checkRoute name diagnostics = do
+          let canonical = "tidepool-canonical-frontend module=" ++ name
+          unless ((canonical `elem` lines diagnostics) /= deferred) $
+            fail ("target capture history did not exercise selected frontend: " ++ name)
+    withResidentPipelineSelected [work] $ \compile -> do
+      (importer,importerDiagnostics) <- captureDiagnostics $
+        compile (PreparedProducts Nothing) Set.empty purpose session
+          (work </> "TargetCaptureImporter.hs") [work] Nothing
+      check "Bool" importer
+      checkRoute "TargetCaptureImporter" importerDiagnostics
+      unless (Map.member dependency (pprFinalizedModules importer)) $
+        fail "target capture history did not compile its dependency"
+      (promoted,promotedDiagnostics) <- captureDiagnostics $
+        compile (PreparedProducts Nothing) Set.empty purpose session
+          (work </> "TargetCaptureDependency.hs") [work] Nothing
+      check "Int" promoted
+      check "Bool" importer
+      checkRoute "TargetCaptureDependency" promotedDiagnostics
+      unless (Map.member dependency (pprFinalizedModules promoted)) $
+        fail "promoted target did not finalize fresh capture"
+    putStrLn ("target capture promotion passed; deferred=" ++ show deferred)
 
 -- Native signature resolution and the current generated type-slot consumer.
 nativeCheckedSignaturesTest :: IO ()

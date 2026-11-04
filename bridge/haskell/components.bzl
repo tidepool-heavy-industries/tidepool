@@ -4130,6 +4130,8 @@ def declare_haskell_components():
         "test-source-boot/fixtures/SourceCoordinateFamily.hs": "test-source-boot/fixtures/SourceCoordinateFamily.hs",
         "test-source-boot/fixtures/SourceCoordinateWarningDependency.hs": "test-source-boot/fixtures/SourceCoordinateWarningDependency.hs",
         "test-source-boot/fixtures/SourceCoordinateWarnings.hs": "test-source-boot/fixtures/SourceCoordinateWarnings.hs",
+        "test-source-boot/fixtures/TargetCaptureDependency.hs": "test-source-boot/fixtures/TargetCaptureDependency.hs",
+        "test-source-boot/fixtures/TargetCaptureImporter.hs": "test-source-boot/fixtures/TargetCaptureImporter.hs",
         "test-source-boot/fixtures/TelemetryTypedTemplate.hs": "test-source-boot/fixtures/TelemetryTypedTemplate.hs",
         "test-source-boot/fixtures/TwoBootA.hs": "test-source-boot/fixtures/TwoBootA.hs",
         "test-source-boot/fixtures/TwoBootA.hs-boot": "test-source-boot/fixtures/TwoBootA.hs-boot",

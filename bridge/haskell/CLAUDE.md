@@ -892,6 +892,9 @@ not a second CLI or workflow engine. Completed compiler products belong to the
 resident compiler universe. Each request validates the selected source, policy,
 dependency and interface versions before reusing them across scoped requests.
 A private RecoveryWorkspace is never attached to retained module versions.
+Target display types, checked binder pins and result types belong to the current
+frontend attempt. Reusable module products must not retain their lazy capture
+computations or the frontend environments those computations reference.
 Completed HOME owners retain immutable selected-owner slices, preserving their
 exact context and site alternatives. The fixed compiler universe separately owns
 one immutable package checkpoint. Package facts and pure prepared units enter it

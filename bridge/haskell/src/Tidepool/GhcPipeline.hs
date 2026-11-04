@@ -5365,9 +5365,6 @@ data ModuleFront = ModuleFront
   , mfTcGblEnv   :: TcGblEnv
   , mfPackageImports :: PackageImportEvidence
   , mfDesugared  :: ModGuts
-  , mfCapturedType :: Maybe String
-  , mfCheckedBinderPins :: [CheckedBinderPin]
-  , mfResultType :: Maybe Type
   , mfReferencedModules :: Set.Set Module
   , mfQuasiQuoteUse :: !QuasiQuoteUse
     -- ^ Classified once from the parsed source in 'compileFront'; see
@@ -5977,10 +5974,28 @@ data ModuleFacts = ModuleFacts
 data ModuleOutput = ModuleOutput
   { moduleOutputModule :: Module
   , moduleOutputBinds :: [CoreBind]
-  , moduleOutputCapturedType :: Maybe String
-  , moduleOutputCheckedBinderPins :: [CheckedBinderPin]
-  , moduleOutputResultType :: Maybe Type
   }
+
+-- Target captures belong to this compile attempt, never a reusable dependency.
+-- Preserve their laziness and the exact frontend that issued their types.
+data TargetCaptureFacts = TargetCaptureFacts
+  { targetCaptureOwner :: !Module
+  , targetCaptureDisplay :: Maybe String
+  , targetCapturePins :: [CheckedBinderPin]
+  , targetCaptureResultType :: Maybe Type
+  }
+
+data TargetCaptureFailure = MissingTargetCapture | MismatchedTargetCapture
+  deriving Show
+instance Exception TargetCaptureFailure
+
+requireTargetCapture :: Module -> IORef (Maybe TargetCaptureFacts)
+  -> IO TargetCaptureFacts
+requireTargetCapture owner reference = readIORef reference >>= \case
+  Nothing -> throwIO MissingTargetCapture
+  Just facts
+    | targetCaptureOwner facts == owner -> pure facts
+    | otherwise -> throwIO MismatchedTargetCapture
 
 -- | Prepared STG and its canonical interface/Core owner remain paired.
 data ModuleProduct = ModuleProduct
@@ -6368,6 +6383,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     nativeInputBasisRef <- liftIO (newIORef Nothing)
     loadedModulesRef <- liftIO (newIORef Map.empty)
     targetEnvironmentRef <- liftIO (newIORef Nothing)
+    targetCaptureRef <- liftIO (newIORef Nothing)
     targetImportFrontendRef <- liftIO (newIORef Nothing)
     targetTypedSegmentRef <- liftIO (newIORef Nothing)
     typedSessionInterfacesRef <- liftIO (newIORef [])
@@ -7707,6 +7723,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               session <- Session <$> newIORef env
               reflectGhc (do
                 beforeModule MakeModuleFrontend summaryC
+                when (ms_mod summaryC == targetOwner) $ liftIO (writeIORef targetCaptureRef Nothing)
                 current <- getSession
                 parsed <- if ms_mod summaryC == targetOwner then pure (matchedImportDriver matchedImports)
                   else parseModule summaryC
@@ -7770,12 +7787,14 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     (tcg_import_decls tcg) simplified)
                   externalized = externalizeInternalTops simplified
                   output = ModuleOutput (mg_module externalized) (mg_binds externalized)
-                    (capturedBindingDisplay evalUserBinder tcg) (capturedCellBinderPins env tcg)
-                    (foldr (<|>) Nothing [capturedBindingType name tcg | name <- pepResultBinders plan])
                   facts = ModuleFacts (moduleRefs desugared) roots
                     (not (null files)) quotes
                   pending = PendingFinalization summaryC facts output tidy details typedEnv
                   action = HscRecomp tidy (ms_location summaryC) partial oldHash
+              when (ms_mod summaryC == targetOwner) $
+                writeIORef targetCaptureRef (Just (TargetCaptureFacts targetOwner
+                  (capturedBindingDisplay evalUserBinder tcg) (capturedCellBinderPins env tcg)
+                  (foldr (<|>) Nothing [capturedBindingType name tcg | name <- pepResultBinders plan])))
               reuseEvent FinalizedCore ReuseWork Absent summaryC
               reuseEvent Interface ReuseWork Absent summaryC
               when timing $ hPutStrLn stderr $
@@ -8004,6 +8023,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               compileFront modSum0 = do
                 liftIO (modifyIORef' frontCountRef (+ 1))
                 let modSum = canonicalSummary modSum0
+                when (ms_mod modSum == targetOwner) $ liftIO (writeIORef targetCaptureRef Nothing)
                 typecheckEnv <- getSession
                 ((tcGblEnv, quasiQuoteUse), tcMs) <- timeSection $
                   timeDetailPhase timing "typecheck" (moduleNameString (ms_mod_name modSum)) $ do
@@ -8038,18 +8058,11 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 (hscEnv, typedSegment) <- liftIO (prepareTypedTarget hostBindingOriginAdmissions modSum
                   (scopeRetainedSummaryHscEnv modSum hscEnv0) tcGblEnv)
                 setSession hscEnv
-                let -- Capture the inferred type of the eval's top expression NOW,
-                    -- before optimization can inline/rename @__user@ away. Types
-                    -- live on the Id in the typechecked type env; the prepared wire program erases
-                    -- them after compiler-owned decisions.
-                    capturedType = capturedBindingDisplay evalUserBinder tcGblEnv
-                    checkedBinderPins = capturedCellBinderPins hscEnv tcGblEnv
-                    -- 'pepResultBinders' is the @result@-vs-@__result@ convention:
-                    -- the one-shot eval wrapper names @result@ while resident-turn
-                    -- templates use the scaffold-reserved @__result@.
-                    mResTy   = foldr (<|>) Nothing
-                                 [ capturedBindingType occ tcGblEnv
-                                 | occ <- pepResultBinders plan ]
+                when (ms_mod modSum == targetOwner) $ liftIO $
+                  writeIORef targetCaptureRef (Just (TargetCaptureFacts targetOwner
+                    (capturedBindingDisplay evalUserBinder tcGblEnv)
+                    (capturedCellBinderPins hscEnv tcGblEnv)
+                    (foldr (<|>) Nothing [capturedBindingType name tcGblEnv | name <- pepResultBinders plan])))
                 packageRoots <- liftIO (directPackageImports hscEnv tcGblEnv)
                 when (ms_mod_name modSum == targetModName') $ liftIO $ hPutStrLn stderr $
                   "tidepool-target phase=desugar module=" ++ targetModName
@@ -8079,9 +8092,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                                  , mfTcGblEnv   = tcGblEnv
                                  , mfPackageImports = packageRoots
                                  , mfDesugared  = desugared
-                                 , mfCapturedType = capturedType
-                                 , mfCheckedBinderPins = checkedBinderPins
-                                 , mfResultType = mResTy
                                  , mfReferencedModules = moduleRefs desugared
                                  , mfQuasiQuoteUse = quasiQuoteUse
                                  , mfHasDependentFiles = not (null dependentFiles) }
@@ -8115,9 +8125,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   , ModuleOutput
                       { moduleOutputModule = mg_module externalized
                       , moduleOutputBinds = mg_binds externalized
-                      , moduleOutputCapturedType = mfCapturedType mf
-                      , moduleOutputCheckedBinderPins = mfCheckedBinderPins mf
-                      , moduleOutputResultType = mfResultType mf
                       }
                   , registration
                   )
@@ -8327,7 +8334,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   >>= maybe (liftIO (throwIO WorldCellCorrupt)) pure
                 let finalized = admittedOriginalModule admitted
                     guts = finalizedTidyGuts finalized
-                    output = ModuleOutput (ms_mod summary) (cg_binds guts) Nothing [] Nothing
+                    output = ModuleOutput (ms_mod summary) (cg_binds guts)
                     facts = (hydratedModuleFacts (canonicalOriginalPackages input))
                       {moduleFactReferences=bindingModuleRefs (cg_binds guts)}
                 pure (LoadedModule summary facts output (ReusedCanonical admitted))
@@ -8674,21 +8681,20 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             -- Merge: dependency module bindings first, target module last
             let isTargetMod output =
                   moduleNameString (moduleName (moduleOutputModule output)) == targetModName
-            (targetOutput, depOutputs, capturedType, checkedBinderPins, resultTy) <-
+            (targetOutput, depOutputs) <-
               case filter isTargetMod results of
               (targetResult:_) ->
                 return
                   ( targetResult
                   , [output | output <- results
                       , moduleOutputModule output /= moduleOutputModule targetResult]
-                  , moduleOutputCapturedType targetResult
-                  , moduleOutputCheckedBinderPins targetResult
-                  , moduleOutputResultType targetResult
                   )
               []      -> liftIO $ ioError $ userError $
                 pvLabel completedVariant ++ ": target module '" ++ targetModName
                 ++ "' not found among compiled modules: "
                 ++ show (map (moduleNameString . moduleName . moduleOutputModule) results)
+            targetCapture <- liftIO $
+              requireTargetCapture (moduleOutputModule targetOutput) targetCaptureRef
             moduleFacts <- liftIO (mapM observationFacts observations)
             hscFinal0 <- getSession
             hscFinal <- liftIO (includeTypedSession hscFinal0)
@@ -8706,9 +8712,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   , ownedPrInjectedSessionInterfaces = injectedBaseline
                   , ownedPrProducedSessionInterfaces = injectedTyped
                   , ownedPrCanonicalInterfaceAdmissions = selectedCanonicalInterfaces
-                  , ownedPrCapturedType = capturedType
-                  , ownedPrCheckedBinderPins = checkedBinderPins
-                  , ownedPrResultType   = resultTy
+                  , ownedPrCapturedType = targetCaptureDisplay targetCapture
+                  , ownedPrCheckedBinderPins = targetCapturePins targetCapture
+                  , ownedPrResultType   = targetCaptureResultType targetCapture
                   , ownedPrWarnings     = warnings
                   , ownedPrTargetRdrEnv = tcg_rdr_env targetEnvironment
                   , ownedPrTargetTcGblEnv = targetEnvironment

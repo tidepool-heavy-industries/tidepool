@@ -119,6 +119,7 @@ tests = testGroup "source-boot"
   , testCase "hydrated site siblings" $ hydratedSiteSiblings
   , testCase "fresh execution recipe" $ freshExecutionRecipeTest
   , testCase "candidate graph descriptors" $ withTiming (withScratch candidateGraphDescriptorsAt)
+  , testCase "target captures remain attempt-local across dependency promotion" targetCapturePromotionHistory
   , testCase "native checked signatures" $ nativeCheckedSignaturesTest
   , testCase "original home thin interface" originalHomeThinInterfaceTest
   , testCase "package-only thin interface" packageOnlyThinInterfaceTest
