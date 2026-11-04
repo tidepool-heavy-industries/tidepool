@@ -5,7 +5,7 @@ module Tidepool.PreparedSites
   , PreparedSiteDependencies, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent
   , PreparedSiteDependencyKey, preparedSiteDependencyKey
   , OrderedAlternatives, emptyOrderedAlternatives, singletonOrderedAlternative
-  , orderedAlternatives, orderedAlternativeCount, nullOrderedAlternatives, dropUnindexedAlternatives
+  , orderedAlternatives, orderedAlternativeCandidates, orderedAlternativeCount, nullOrderedAlternatives, dropUnindexedAlternatives
   , insertOrderedAlternative, mergeOrderedAlternatives, insertPreferredAlternative
   , PreparedSiteAcquisition, acquirePreparedSitesWithDependencies, completePreparedSites
   , resolveRequestSiteTyCon
@@ -300,6 +300,10 @@ singletonOrderedAlternative key value = OrderedAlternatives (Seq.singleton (key,
 orderedAlternatives :: OrderedAlternatives key value -> [value]
 orderedAlternatives (OrderedAlternatives order _ _) = map snd (toList order)
 
+orderedAlternativeCandidates :: Ord key => key -> OrderedAlternatives key value -> [value]
+orderedAlternativeCandidates key (OrderedAlternatives _ buckets _) =
+  maybe [] toList (Map.lookup key buckets)
+
 orderedAlternativeCount :: OrderedAlternatives key value -> Int
 orderedAlternativeCount (OrderedAlternatives order _ _) = Seq.length order
 
@@ -319,7 +323,7 @@ insertOrderedAlternative :: Ord key => (value -> value -> Bool) -> Maybe key -> 
   -> OrderedAlternatives key value -> (OrderedAlternatives key value, Int)
 insertOrderedAlternative equivalent key value original@(OrderedAlternatives order buckets unknown) =
   let candidates = maybe Seq.empty (\bucket -> Map.findWithDefault Seq.empty bucket buckets) key
-      scan count pending = case Seq.viewl pending of
+      scan count pending = count `seq` case Seq.viewl pending of
         Seq.EmptyL -> (False,count)
         previous Seq.:< rest -> if equivalent value previous
           then (True,count+1) else scan (count+1) rest
@@ -338,7 +342,8 @@ mergeOrderedAlternatives :: Ord key => (value -> value -> Bool)
 mergeOrderedAlternatives equivalent earlier (OrderedAlternatives later _ _) =
   foldl' (\(known,count) (key,value) ->
     let (next,added) = insertOrderedAlternative equivalent key value known
-    in (next,count+added)) (earlier,0) later
+        total = count + added
+    in next `seq` total `seq` (next,total)) (earlier,0) later
 
 -- Canonical decoded-body fallback: keep the first unverifiable result only
 -- while no reusable view exists. A reusable view replaces that fallback.
