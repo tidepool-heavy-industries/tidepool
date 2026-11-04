@@ -28,6 +28,7 @@ import GHC.Types.Id (idType)
 import GHC.Core.TyCo.Compare (eqType)
 import qualified Data.Text as T
 import Tidepool.ExecutionSchema (SymbolIdentity(..))
+import Tidepool.CompilerProducts (issueDeclarationPublicationRoots, declarationPublicationBinders)
 import GHC.Types.Name.Occurrence (mkVarOcc, mkTcOcc, mkDataOcc, mkRecFieldOcc)
 import GHC.Data.FastString (mkFastString)
 import GHC.Types.Name.Reader (RdrName(..), mkRdrUnqual, globalRdrEnvElts, greName, greRdrNames)
@@ -82,6 +83,13 @@ scenario = withScratch $ \work -> do
     CertifyHomeProductsCompile Nothing originalFile [work] Nothing
   certified <- certifyPlannedDeclaration planned (prHscEnv (pprPipelineResult original))
     >>= either fail pure
+  publicationRoots <- issueDeclarationPublicationRoots original certified >>= either fail pure
+  let publicationNames = Set.map symbolOccurrence (declarationPublicationBinders publicationRoots)
+      hasPublicationName = (`Set.member` publicationNames) . T.pack
+  unless (all hasPublicationName ["tag", "$dmtag", "$fTaggedBox", "$mUnbox", "$bUnbox"]
+      && all (not . hasPublicationName) ["Box", "Wrapped", "$WWrapped"]) $
+    fail ("declaration publication roots lost runtime implementations or retained structural constructors: "
+      ++ show publicationNames)
   unless (plannedSourceMatches planned certified) $
     fail "certified original changed its declaration source"
   unless (snd (plannedOriginalOwner certified) == originalName
