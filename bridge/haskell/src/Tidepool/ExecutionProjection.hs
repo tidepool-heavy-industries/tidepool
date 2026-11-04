@@ -162,7 +162,7 @@ import Tidepool.PreparedSites (SiteRejection(..))
 import Tidepool.PreparedSites (PreparedSite(..), requestReplyIndex)
 import Tidepool.PreparedSites
   ( OrderedAlternatives, emptyOrderedAlternatives, singletonOrderedAlternative
-  , orderedAlternatives, orderedAlternativeCount, mergeOrderedAlternatives )
+  , orderedAlternativeCandidates, orderedAlternativeCount, mergeOrderedAlternatives )
 import Tidepool.EffectSchema qualified as Effect
 import Tidepool.TypePolicy qualified as TypePolicy
 import Tidepool.PreparedFormatting
@@ -562,7 +562,8 @@ lookupCachedOriginalHomeModuleProducts basis (OriginalProjectionCache entries) e
           && (() <$ homeModuleProjectionScope basis owner) == oldEligibility
           && normalizeOriginalProjectionContext names symbols tops context == oldContext
   known <- Map.findWithDefault emptyOrderedAlternatives owner <$> readMVar entries
-  pure (listToMaybe [raw | entry@(OriginalProjectionEntry _ _ _ _ _ _ _ _ raw) <- orderedAlternatives known, matches entry])
+  pure (listToMaybe [raw | entry@(OriginalProjectionEntry _ _ _ _ _ _ _ _ raw)
+      <- orderedAlternativeCandidates (hashStableName identity) known, matches entry])
 
 projectCachedOriginalHomeModuleProducts :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule -> IO (Bool,RawModuleProducts)
