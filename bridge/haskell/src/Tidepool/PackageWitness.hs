@@ -22,7 +22,7 @@ import Codec.CBOR.Encoding
 import Codec.CBOR.Read (deserialiseFromBytes)
 import Codec.CBOR.Write (toStrictByteString)
 import Control.Exception (IOException, try, bracket, evaluate)
-import Control.DeepSeq (rnf)
+import Control.DeepSeq (NFData(..))
 import Control.Monad (replicateM, unless, when, foldM, forM, forM_)
 import Control.Monad.State.Strict (StateT(..), evalStateT, get, put)
 import Control.Monad.IO.Class (liftIO)
@@ -82,6 +82,16 @@ data PackageImportEvidence = PackageImportEvidence
   { packageInterfaces :: [PackageImportRoot]
   , compilerProvided :: [CompilerProvidedImport]
   } deriving (Eq, Ord, Show)
+
+-- These are immutable selected identities, never live compiler owners.
+instance NFData PackageImportRoot where
+  rnf (PackageImportRoot unit name path digest) = rnf (unit, name, path, digest)
+
+instance NFData CompilerProvidedImport where
+  rnf CompilerPrimitive = ()
+
+instance NFData PackageImportEvidence where
+  rnf (PackageImportEvidence interfaces provided) = rnf (interfaces, provided)
 
 emptyPackageImports :: PackageImportEvidence
 emptyPackageImports = PackageImportEvidence [] []

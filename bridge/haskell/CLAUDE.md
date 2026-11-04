@@ -900,6 +900,11 @@ classifications, not a second Core graph. Fresh summaries use simplified top-lev
 binders; canonical summaries use their issued tidy bindings. Preserve first-match
 name lookup and dependency-before-target order. Executable bodies remain with
 their finalized owner.
+Module reference and package-selection facts are fully evaluated at issuance,
+including validation-only products. Fresh references come from desugared Core;
+canonical references come from their admitted tidy Core. Keep defining units:
+a later request may reuse these facts with a different HOME reachability graph.
+The detached facts must not retain ModuleFront through unevaluated selectors.
 Completed HOME owners retain immutable selected-owner slices, preserving their
 exact context and site alternatives. The fixed compiler universe separately owns
 one immutable package checkpoint. Package facts and pure prepared units enter it

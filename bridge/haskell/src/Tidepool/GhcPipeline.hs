@@ -218,8 +218,8 @@ import GHC.Types.Var (isId, mkTyVar, mkTyVarBinder)
 import GHC.Types.Var.Set (isEmptyVarSet)
 import Language.Haskell.Syntax.Specificity (Specificity (SpecifiedSpec))
 import Control.Applicative ((<|>))
-import Control.DeepSeq (force)
-import Tidepool.Metadata (BindingFacts, bindingGroupCount, bindingHasIO, bindingHasName, captureBindingFacts, captureSourceBindingFacts, mergeBindingFacts)
+import Control.DeepSeq (deepseq, force)
+import Tidepool.Metadata (BindingFacts, bindingGroupCount, bindingHasIO, bindingHasName, captureBindingFacts, captureSourceBindingFacts, mergeBindingFacts, captureBindingModuleReferences)
 import Control.Concurrent (myThreadId)
 import Control.Exception
   ( Exception, SomeException, SomeAsyncException, fromException, finally, onException, bracket, mask, mask_, try, catch, throw, throwIO, IOException, evaluate )
@@ -5400,7 +5400,7 @@ data ModuleFront = ModuleFront
 -- Site preparation reads instances from its canonical ModDetails.
 data LoadedModule = LoadedModule
   { loadedSummary :: ModSummary
-  , loadedFacts :: ModuleFacts
+  , loadedFacts :: !ModuleFacts
   , loadedOutput :: ModuleOutput
   , loadedAcquisition :: AcquiredOriginalProduct
   }
@@ -5579,7 +5579,7 @@ freeIdsOfBinds bindings = nonDetEltsUniqSet (unionManyUniqSets
 -- This handoff exists only between PostTc and Backend in one load operation.
 data PendingFinalization = PendingFinalization
   { pendingSummary :: ModSummary
-  , pendingFacts :: ModuleFacts
+  , pendingFacts :: !ModuleFacts
   , pendingOutput :: ModuleOutput
   , pendingTidyGuts :: CgGuts
   , pendingDetails :: ModDetails
@@ -5982,17 +5982,25 @@ renderQuasiQuoteUse HasQuasiQuotes = "untracked"
 -- these separately lets an unchanged re-export or validation-only module
 -- prove its dependents valid without retaining its compiler session graph.
 data ModuleFacts = ModuleFacts
-  { moduleFactReferences :: Set.Set Module
+  { moduleFactReferences :: !(Set.Set Module)
     -- ^ Keep defining units until the current home compiler view selects
     -- its relation. A package module with the same name is another owner.
-  , moduleFactPackageImports :: PackageImportEvidence
-  , moduleFactHasDependentFiles :: Bool
+  , moduleFactPackageImports :: !PackageImportEvidence
+  , moduleFactHasDependentFiles :: !Bool
   , moduleFactQuasiQuoteUse :: !QuasiQuoteUse
     -- ^ Diagnostic and gate input: see 'QuasiQuoteUse'. 'lookupValidMemo'
     -- consults a *previous* entry's copy of this field (never today's fresh
     -- parse) to decide whether a 'QuasiQuotes'-only module can still be
     -- treated as memoizable.
   }
+
+-- Complete the observations before retaining them: a lazy reference walk or
+-- a selector into ModuleFront would otherwise keep its desugared Core alive.
+-- Package evidence is already issued; evaluating it performs no new admission.
+captureModuleFacts :: Set.Set Module -> PackageImportEvidence -> Bool -> QuasiQuoteUse -> ModuleFacts
+captureModuleFacts references packages dependent quotes =
+  references `deepseq` packages `deepseq`
+    ModuleFacts references packages dependent quotes
 
 data ModuleOutput = ModuleOutput
   { moduleOutputModule :: !Module
@@ -6022,7 +6030,7 @@ requireTargetCapture owner reference = readIORef reference >>= \case
 
 -- | Prepared STG and its canonical interface/Core owner remain paired.
 data ModuleProduct = ModuleProduct
-  { productFacts :: ModuleFacts
+  { productFacts :: !ModuleFacts
   , productOutput :: ModuleOutput
   , productPrepared :: PreparedModule
   , productAcquisition :: AcquiredOriginalProduct
@@ -6047,7 +6055,7 @@ acquiredOriginalFinalization acquisition = case acquisition of
   ReusedCanonical original -> admittedOriginalModule original
 
 data MemoPayload
-  = ValidationOnly ModuleFacts ModuleOutput AcquiredOriginalProduct
+  = ValidationOnly !ModuleFacts ModuleOutput AcquiredOriginalProduct
   | ExecutableProduct ModuleProduct
 
 data GutsMemoEntry = GutsMemoEntry
@@ -6113,16 +6121,15 @@ observationBashQuoteInterface environment admissions observation = case observat
 observationFacts :: ModuleObservation -> IO ModuleFacts
 observationFacts (CachedObservation _ entry) = pure (payloadFacts (gmePayload entry))
 observationFacts (LoadedObservation loaded) = pure (loadedFacts loaded)
-observationFacts (CanonicalObservation _ input) = pure (hydratedModuleFacts (canonicalOriginalPackages input))
-observationFacts (HydratedObservation _ _ admitted) = pure
-  (hydratedModuleFacts (admittedCandidateRoots admitted))
-    { moduleFactReferences = Set.fromList
+observationFacts (CanonicalObservation _ input) = evaluate (hydratedModuleFacts (canonicalOriginalPackages input))
+observationFacts (HydratedObservation _ _ admitted) = evaluate $
+  captureModuleFacts (Set.fromList
         [ mkModule (stringToUnit (Text.unpack (symbolUnit identity)))
             (mkModuleName (Text.unpack (symbolModule identity)))
         | group <- candidateGroups (admittedCandidateOriginal admitted)
         , global <- candidateGroupGlobals group
         , let (identity, required) = candidateOriginalGlobalDemand global
-        , required ] }
+        , required ]) (admittedCandidateRoots admitted) False NoQuasiQuotes
 
 -- | One request-local aggregation of immutable finalized-owner facts.
 --
@@ -6236,12 +6243,7 @@ finalizedOwnerTraces freshGraph sourceCaptureGraph observations dependencies wor
 -- Checked HPT metadata alone has no admitted native outline. Executable
 -- observations add their already authenticated candidate demand above.
 hydratedModuleFacts :: PackageImportEvidence -> ModuleFacts
-hydratedModuleFacts roots = ModuleFacts
-  { moduleFactReferences = Set.empty
-  , moduleFactPackageImports = roots
-  , moduleFactHasDependentFiles = False
-  , moduleFactQuasiQuoteUse = NoQuasiQuotes
-  }
+hydratedModuleFacts roots = captureModuleFacts Set.empty roots False NoQuasiQuotes
 
 payloadFacts :: MemoPayload -> ModuleFacts
 payloadFacts (ValidationOnly facts _ _) = facts
@@ -6290,12 +6292,9 @@ directPackageImports env tcg = do
     [CompilerPrimitive | gHC_PRIM `elem` imported])
 
 frontFacts :: ModuleFront -> IO ModuleFacts
-frontFacts front = pure ModuleFacts
-    { moduleFactReferences = mfReferencedModules front
-    , moduleFactPackageImports = mfPackageImports front
-    , moduleFactHasDependentFiles = mfHasDependentFiles front
-    , moduleFactQuasiQuoteUse = mfQuasiQuoteUse front
-    }
+frontFacts front = evaluate (captureModuleFacts
+  (mfReferencedModules front) (mfPackageImports front)
+  (mfHasDependentFiles front) (mfQuasiQuoteUse front))
 
 type GutsMemo = Map.Map ModuleName GutsMemoEntry
 
@@ -7808,10 +7807,11 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               files <- readIORef (tcg_dependent_files tcg)
               bindingFacts <- evaluate (captureSourceBindingFacts (mg_binds simplified))
               output <- evaluate (ModuleOutput (mg_module simplified) bindingFacts)
+              facts <- evaluate (captureModuleFacts
+                (captureBindingModuleReferences (mg_binds desugared)) roots
+                (not (null files)) quotes)
               let partial = force (mkPartialIface typedEnv (cg_binds tidy) details summaryC
                     (tcg_import_decls tcg) simplified)
-                  facts = ModuleFacts (moduleRefs desugared) roots
-                    (not (null files)) quotes
                   pending = PendingFinalization summaryC facts output tidy details typedEnv
                   action = HscRecomp tidy (ms_location summaryC) partial oldHash
               when (ms_mod summaryC == targetOwner) $
@@ -8115,11 +8115,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                                  , mfTcGblEnv   = tcGblEnv
                                  , mfPackageImports = packageRoots
                                  , mfDesugared  = desugared
-                                 , mfReferencedModules = moduleRefs desugared
+                                 , mfReferencedModules = captureBindingModuleReferences (mg_binds desugared)
                                  , mfQuasiQuoteUse = quasiQuoteUse
                                  , mfHasDependentFiles = not (null dependentFiles) }
-              -- The per-module back half: the optimized-Core pass, the
-              -- shared interface registration, then stable name externalization.
+              -- The per-module back half optimizes Core and registers its interface.
               -- Interface construction and prepared lowering share the same tidy
               -- result; the memo retains the interface alongside its prepared body.
               compileBack interfaceUse mf = do
@@ -8351,8 +8350,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   >>= maybe (liftIO (throwIO WorldCellCorrupt)) pure
                 let finalized = admittedOriginalModule admitted
                     guts = finalizedTidyGuts finalized
-                    facts = (hydratedModuleFacts (canonicalOriginalPackages input))
-                      {moduleFactReferences=bindingModuleRefs (cg_binds guts)}
+                facts <- liftIO $ evaluate (captureModuleFacts
+                  (captureBindingModuleReferences (cg_binds guts))
+                  (canonicalOriginalPackages input) False NoQuasiQuotes)
                 bindingFacts <- liftIO $ evaluate (captureBindingFacts (cg_binds guts))
                 output <- liftIO $ evaluate (ModuleOutput (ms_mod summary) bindingFacts)
                 pure (LoadedModule summary facts output (ReusedCanonical admitted))
@@ -8814,8 +8814,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   && (isNothing (pvExactScope completedVariant) || ms_mod_name summary `Map.member` acceptedCandidates)
                 then do
                   forM_ loaded $ \_ -> do
-                    let facts = hydratedModuleFacts (maybe emptyPackageImports admittedCandidateRoots
-                          (Map.lookup (ms_mod_name summary) acceptedCandidates))
+                    facts <- liftIO $ evaluate (hydratedModuleFacts
+                      (maybe emptyPackageImports admittedCandidateRoots
+                        (Map.lookup (ms_mod_name summary) acceptedCandidates)))
                     liftIO (modifyIORef' checkedFactsRef ((ms_mod_name summary, facts) :))
                   pure Nothing
                 else do
@@ -8871,11 +8872,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                           "tidepool-checked-interface-retained module="
                             ++ moduleNameString (ms_mod_name summary) ++ reason
                   dependentFiles <- liftIO (readIORef (tcg_dependent_files tcg))
-                  liftIO (modifyIORef' checkedFactsRef ((ms_mod_name summary, ModuleFacts
-                    { moduleFactReferences = Set.empty
-                    , moduleFactPackageImports = emptyPackageImports
-                    , moduleFactHasDependentFiles = not (null dependentFiles)
-                    , moduleFactQuasiQuoteUse = quotes }) :))
+                  facts <- liftIO $ evaluate (captureModuleFacts Set.empty emptyPackageImports
+                    (not (null dependentFiles)) quotes)
+                  liftIO (modifyIORef' checkedFactsRef ((ms_mod_name summary, facts) :))
                   if retainPublicTarget && isTarget
                     then retainInterface " reason=public-module-query"
                     else case homeInterfaceUse summary laterConsumers of
@@ -12426,50 +12425,6 @@ reachableModuleClosure target referencesByMod = go (Set.singleton target) [targe
         let refs = referenced `Set.intersection` known
             new  = refs `Set.difference` visited
         in go (visited `Set.union` new) (ms ++ Set.toList new)
-
--- | Every defining module referenced by a module's top-level binding RHSs.
--- This graph-independent fact stays valid when a later request changes the
--- set of home modules; reachability intersects it with that request's graph.
-moduleRefs :: ModGuts -> Set.Set Module
-moduleRefs guts = bindingModuleRefs (mg_binds guts)
-
-bindingModuleRefs :: [CoreBind] -> Set.Set Module
-bindingModuleRefs bindings = Set.unions (map rhsModules bindings)
-  where
-    rhsModules (NonRec _ rhs) = externalVarModules rhs
-    rhsModules (Rec ps)       = Set.unions [ externalVarModules rhs | (_, rhs) <- ps ]
-
--- | Every defining module referenced by a real 'Var'
--- occurrence anywhere in a Core expression, at any binding depth. No
--- bound-variable tracking needed, unlike 'Translate.exprFreeVarKeys': a Core
--- 'Var' occurrence already points at its exact binder 'Id' (resolved by the
--- renamer/typechecker), so a local binder can never be confused with an
--- unrelated same-named import the way source text could — this walk cannot
--- under- OR over-count due to shadowing. Over-inclusion elsewhere (e.g. a
--- 'Var' for a DataCon worker, whose own defining module needs no -O2
--- unfoldings to be useful — its representation comes from static DataCon
--- info, always available regardless of tier) is harmless: the only failure
--- mode this item must avoid is EXCLUDING a module the target's Core
--- genuinely needs; including one too many only gives back some of the tier's
--- win, never correctness.
-externalVarModules :: CoreExpr -> Set.Set Module
-externalVarModules = go
-  where
-    go expr = case expr of
-      Var v -> case nameModule_maybe (idName v) of
-        Just m -> Set.singleton m
-        _ -> Set.empty
-      Lit _           -> Set.empty
-      App f a         -> go f `Set.union` go a
-      Lam _ e         -> go e
-      Let b e         -> bindRefs b `Set.union` go e
-      Case s _ _ alts -> go s `Set.union` Set.unions [ go rhs | Alt _ _ rhs <- alts ]
-      Cast e _        -> go e
-      Tick _ e        -> go e
-      Type _          -> Set.empty
-      Coercion _      -> Set.empty
-    bindRefs (NonRec _ rhs) = go rhs
-    bindRefs (Rec ps)       = Set.unions [ go rhs | (_, rhs) <- ps ]
 
 -- | The canonical extraction DynFlags transformation, applied to the session
 -- flags at startup AND re-applied per-module before extraction.

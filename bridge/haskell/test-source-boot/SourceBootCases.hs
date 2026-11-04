@@ -427,8 +427,8 @@ bindingFactsObservations = do
       expectedReferences = Set.fromList [sameNameA, sameNameB, nestedOwner]
   references <- evaluate (captureBindingModuleReferences referenceBindings)
   check "exact RHS modules preserve defining units and nested/recursive references"
-    expectedReferences references
-  check "empty RHS modules" Set.empty (captureBindingModuleReferences [])
+    True (expectedReferences == references)
+  check "empty RHS modules" True (Set.null (captureBindingModuleReferences []))
   let latePoison = [Core.NonRec ignoredBinder (Core.Var refA)
         ,Core.Rec [(ignoredBinder, Core.Var refB)
                  ,(ignoredBinder, error "module references left a late RHS unevaluated")]]
