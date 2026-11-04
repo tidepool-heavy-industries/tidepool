@@ -28,6 +28,7 @@ import GHC.Unit.Module.ModIface (mi_module)
 import GHC.Unit.Types (toUnitId)
 import GHC.Driver.Env (hsc_HPT, hsc_all_home_unit_ids)
 import GHC.Stg.Syntax (GenStgTopBinding(..), GenStgBinding(..))
+import GHC.Stg.Syntax qualified as Stg
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 import Tidepool.CompilerProducts (prepareCompilerProjectionContext)
@@ -45,7 +46,6 @@ import Tidepool.GhcPipeline
   ( PipelineSelection(PreparedStg), PreparedPipelineResult, pprPipelineResult, pprModules, pprFinalizedModules
   , pprNativeInputBasis, pprProductInterfaces, prHscEnv, finalizedHomeModInfo, runPipelineSelected )
 import Tidepool.PreparedSites (PreparedSite(..), requestReplyIndex)
-import Tidepool.PreparedFacts (PreparedFacts(..), extractPreparedFacts)
 import Tidepool.PreparedStg (pmModule, pmIdentityResolver, pmPreparedSites, pmTypeGraph, pmBindings, preparedBindingGroups)
 import Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..))
 import Tidepool.StageNativeInventory (homeModuleProjectionScope)
@@ -553,8 +553,9 @@ verifyOriginalReplySharing original alpha context = do
       [value] -> pure value
       _ -> fail "reply-sharing fixture lacks one TypeEvidence module"
   constructorGroups prepared = case [binding | binding@(top, _) <- pmBindings prepared
-    , any ((== "PrimitiveReply") . occNameString . nameOccName . dataConName . fst)
-        (preparedConstructors (extractPreparedFacts (pmModule prepared) [top]))] of
+    , StgTopLifted (StgNonRec _ rhs) <- [top]
+    , Stg.StgRhsCon _ constructor _ _ _ _ <- [rhs]
+    , occNameString (nameOccName (dataConName constructor)) == "PrimitiveReply"] of
       [first, second] -> pure (first, second)
       groups -> fail ("reply-sharing fixture lacks two constructor-bearing originals: "
         ++ show (length groups))
