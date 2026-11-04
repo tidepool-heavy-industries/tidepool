@@ -4080,7 +4080,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           values <- observed queryEvidence counter
           unless (sum values == 0)
             (fail ("TYPE-only World query acquired or encoded native Core: " ++ counter))
-        worldCoordinateIdentity firstCoordinate compiler facts reference rootB
+        worldCoordinateIdentity Nothing firstCoordinate compiler facts reference rootB
         (first,firstEvidence,firstDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
           (prepare compiler identity reference rootB "native-first" 81)
         requireProducts expected first `onException` hPutStrLn stderr firstDiagnostics
@@ -4121,6 +4121,28 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         unless (sum coldSeeds > 0)
           (fail "cold native World request did not decode its retained canonical Core")
         noSelectedFrontends names coldEvidence
+      -- Ordinary startup completion and the World have independent source
+      -- custody. Reuse must validate the newly admitted World graph, including
+      -- a changed dependency of an otherwise byte-identical importer.
+      forM_ [("matching",coordinateSource,True)
+            ,("changed-source",coordinateSource <> "\n-- different startup source\n",False)
+            ,("changed-dependency",BS8.pack (replaceText "Number Int" "Number Integer"
+                (BS8.unpack coordinateSource)),False)] $ \(label,startupSource,reuses) -> do
+        let startupRoot = work </> ("startup-" ++ label)
+        createDirectory startupRoot
+        BS.writeFile (startupRoot </> "SourceCoordinateFamily.hs") startupSource
+        BS.writeFile (startupRoot </> "SourceCoordinateDependent.hs") dependentSource
+        copyFile "test-source-boot/fixtures/WorldStartupImporter.hs"
+          (startupRoot </> "WorldStartupImporter.hs")
+        withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> do
+          startup <- scopedCompile compiler (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+            Nothing (startupRoot </> "WorldStartupImporter.hs") [startupRoot] Nothing
+          unless (all (`Map.member` pprFinalizedModules startup)
+              (map mkModuleName ["SourceCoordinateFamily","SourceCoordinateDependent"]))
+            (fail "startup control did not finalize both genuine source dependencies")
+          reference <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
+            >>= requireReady
+          worldCoordinateIdentity (Just (label,reuses)) firstCoordinate compiler facts reference rootB
       -- The packet keeps the same genuine A proof while changing only source
       -- bytes. A new source-domain identity does not endorse that old proof.
       let changedSources = [(name,if name == "CanonicalPartial.hs" then bytes <> "\n-- changed\n" else bytes)
@@ -4200,8 +4222,8 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
       dependent <- maybe (fail "coordinate fixture lost its compiler-issued dependent family fingerprint") (pure . snd)
         (mi_hash_fn (mi_final_exts (hm_iface home)) (mkTcOcc "Dependent"))
       pure (payload,dependent)
-    worldCoordinateIdentity expected compiler facts reference root = do
-      let directory = root </> "fresh-coordinate-owner"
+    worldCoordinateIdentity startup expected compiler facts reference root = do
+      let directory = root </> maybe "fresh-coordinate-owner" (("startup-coordinate-" ++) . fst) startup
           template = unlines
             ["{-# LANGUAGE DataKinds, FlexibleContexts #-}","{{CELL_PRAGMAS}}"
             ,"module CellCheck where","import Prelude","import Control.Monad.Freer (Eff)"
@@ -4220,8 +4242,12 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
       let question = WorldCellPrepareRequest identity reference recipe Nothing plan (BS.replicate 32 31)
             901 [(0,PlannedPrologue 901),(1,PlannedDeclaration 902)] directory (directory </> "prepared.cbor")
           frontend = "world.cell.source_frontends.main:SourceCoordinateFamily"
+          dependentFrontend = "world.cell.source_frontends.main:SourceCoordinateDependent"
+          startupCounters = ["world.startup_candidates.available","world.startup_candidates.selected"
+            ,"world.startup_candidates.selection_refused","world.startup_candidates.frontend_reused"]
       args <- decodeWorldArgs [WorldCellPrepare question]
-      (_,evidence,_) <- captureDiagnosticsWithCounters [(frontend,8)] $
+      (_,evidence,_) <- captureDiagnosticsWithCounters
+        ([(frontend,8),(dependentFrontend,8)] ++ [(name,8) | name <- startupCounters]) $
         (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
           admitted <- boundWorldCellPreparation request >>= either throwIO pure
           _ <- scopedPrepareWorldCellStage compiler admitted >>= maybe (fail "coordinate World omitted its actual stage") pure
@@ -4231,7 +4257,23 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             (fail ("fresh World changed the ordinary compiler-issued family ABI: " ++ show expected ++ " /= " ++ show actual))
       observed <- maybe (fail "coordinate source counter unavailable") pure
         (capturedDiagnosticCounterValues evidence frontend)
-      unless (sum observed > 0) (fail "World coordinate control did not compile its fresh source owner")
+      dependent <- maybe (fail "coordinate importer counter unavailable") pure
+        (capturedDiagnosticCounterValues evidence dependentFrontend)
+      case startup of
+        Nothing -> unless (sum observed > 0)
+          (fail "World coordinate control did not compile its fresh source owner")
+        Just (label,reuses) -> do
+          let count name = maybe (fail ("startup counter unavailable: " ++ name)) (pure . sum)
+                (capturedDiagnosticCounterValues evidence name)
+          available <- count "world.startup_candidates.available"
+          selected <- count "world.startup_candidates.selected"
+          refused <- count "world.startup_candidates.selection_refused"
+          reused <- count "world.startup_candidates.frontend_reused"
+          unless (available >= 2 && if reuses
+              then selected >= 2 && reused >= 2 && sum observed == 0 && sum dependent == 0
+              else refused >= 2 && sum observed > 0 && sum dependent > 0)
+            (fail ("startup-to-World validation changed: " ++ show
+              (label,available,selected,refused,reused,observed,dependent)))
     requireReady ready = case ready of
       ExactInputsReady _ reference _ -> pure reference
       other -> fail ("canonical World fixture could not acquire its actual inputs: " ++ show other)
