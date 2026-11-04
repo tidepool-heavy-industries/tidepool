@@ -102,11 +102,15 @@ the observer. Compare census overhead using its inclusive timing; never sum
 per-module physical counts as a process-wide unique census. A raw-cache hit
 which does not enter this forcing boundary emits no retrospective census.
 
-For a component comparison, the existing `exomonad check` command inherits this
-flag directly; keep its exact owned runtime and `TIDEPOOL_TIMING=1` identical
-between census-off and census-on executions. This is component observation,
-not proof of flag forwarding into a separately launched resident host or a
-matched notebook history.
+For a component comparison, `exomonad check --recipe RECIPE` inherits this flag
+directly and prepares the selected configured recipe for native execution. Use
+a deterministic recipe without providers or external effects, keeping the exact
+owned runtime, source and `TIDEPOOL_TIMING=1` identical between executions.
+Require successful recipe assertions, confirmed compiler retirement, observed
+worker flags and nonzero census rows in the enabled run. Plain `exomonad check`
+only typechecks: its `check_only` projection decision does not exercise this
+observer and cannot measure census overhead. Component evidence does not prove
+flag forwarding into a separately launched resident host or a notebook history.
 
 Passive candidate/canonical observations and actual phase preparations have
 separate counters. The prepared result also carries its structural preparation
