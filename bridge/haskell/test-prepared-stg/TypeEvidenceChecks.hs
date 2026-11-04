@@ -541,7 +541,7 @@ verifyOriginalReplySharing original alpha context = do
   case preparedModuleProductOutcomes (projectPreparedModuleProducts context [failed]) of
     [(_, Left (UnsupportedPreparedShape detail))]
       | "duplicate selected prepared site id" `Text.isPrefixOf` detail -> pure ()
-    outcome -> fail ("reply graph followed by duplicate-site refusal changed: " ++ show outcome)
+    outcome -> fail ("reply graph followed by duplicate-site refusal changed: " ++ show (map snd outcome))
   putStrLn "original reply sharing: zero sites, one graph build, one physical hit, independent arenas and physical miss passed"
  where
   oneModule result = case [value | value <- pprModules result
