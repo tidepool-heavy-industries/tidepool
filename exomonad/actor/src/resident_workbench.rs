@@ -6857,8 +6857,8 @@ impl ActorWorkbenchSource {
         let imports = self.template_imports(context);
         let selected = context
             .source_imports
-            .request_facades()
-            .iter()
+            .exact_facades()?
+            .into_iter()
             .map(|facade| {
                 facade
                     .projection()

@@ -417,7 +417,7 @@ impl ActorSourceImports {
         Ok(facades)
     }
 
-    pub(crate) fn request_facades(&self) -> &[MaterializedFacade] {
+    fn request_facades(&self) -> &[MaterializedFacade] {
         self.request_facades.as_deref().unwrap_or_default()
     }
 
