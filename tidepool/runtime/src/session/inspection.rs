@@ -1373,11 +1373,11 @@ fn run_inspection_batch(
                 )?
             }
             Some(context) => {
-                tidepool_toolchain::artifacts::ModuleCandidateOffer::select_in_context(
+                tidepool_toolchain::artifacts::ModuleCandidateOffer::select_inspection_in_context(
                     endpoint.identity().producer_bytes(),
                     &include,
                     temp.path(),
-                    context,
+                    &context,
                 )?
             }
             None => tidepool_toolchain::artifacts::ModuleCandidateOffer::select_admitted(

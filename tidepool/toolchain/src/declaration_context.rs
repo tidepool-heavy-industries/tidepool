@@ -6271,6 +6271,37 @@ impl ExactCompileContext {
         self.prepare_compilation_with_private_input(root, producer, authorization, None)
     }
 
+    /// Inspection uses the source owner's explicit compiler roles. Historical
+    /// bodies available for native demand need no transport choice to typecheck.
+    pub(crate) fn prepare_inspection(
+        &self,
+        root: &Path,
+        producer: &[u8],
+        authorization: Option<Value>,
+    ) -> Result<ExactCompilationPlan, CompileError> {
+        let compiler = self
+            .protected_scaffold
+            .compiler_inputs(&self.declarations, None)?;
+        let metadata = Arc::new(CompilerArtifactMetadata {
+            retained: Arc::clone(&compiler.metadata.retained),
+            entries: compiler.metadata.entries.clone(),
+        });
+        let inputs = ExactRequestInputs::issue(
+            Arc::clone(&self.declarations),
+            self.protected_scaffold.clone(),
+            None,
+            compiler,
+        );
+        NativeCompilerTransport { inputs, metadata }
+            .prepare(
+                root,
+                producer,
+                self.authorization(authorization),
+                RequestInputTransport::OwnedArena,
+            )?
+            .into_plan()
+    }
+
     pub(crate) fn prepare_compilation_with_private_input(
         &self,
         root: &Path,

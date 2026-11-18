@@ -1429,24 +1429,40 @@ impl ModuleCandidateOffer {
         )?;
         let private =
             private_native_availability(context.declarations(), producer, selected.as_deref())?;
-        Ok(Self {
+        let exact = context.prepare_compilation_with_private_input(
+            &scratch.join("exact-scope"),
+            producer,
+            None,
+            private,
+        )?;
+        Ok(Self::in_exact_context(producer, include, exact))
+    }
+
+    /// Inspect a caller's existing value-module injections without issuing a
+    /// new checked-value root or selecting private native implementations.
+    pub fn select_inspection_in_context(
+        producer: &[u8],
+        include: &[PathBuf],
+        scratch: &Path,
+        context: &crate::declaration_context::ExactCompileContext,
+    ) -> Result<Self, CompileError> {
+        let exact = context.prepare_inspection(&scratch.join("exact-scope"), producer, None)?;
+        Ok(Self::in_exact_context(producer, include, exact))
+    }
+
+    fn in_exact_context(
+        producer: &[u8],
+        include: &[PathBuf],
+        exact: crate::declaration_context::ExactCompilationPlan,
+    ) -> Self {
+        Self {
             selected: None,
             producer: producer.to_vec(),
             include: include.to_vec(),
-            exact: Some(
-                context
-                    .prepare_compilation_with_private_input(
-                        &scratch.join("exact-scope"),
-                        producer,
-                        None,
-                        private,
-                    )?
-                    .with_source_search_context(include),
-            ),
-
+            exact: Some(exact.with_source_search_context(include)),
             checked_values: None,
             activation_preview: None,
-        })
+        }
     }
 
     /// Inspection may consume certified live values but cannot publish new ones.
@@ -1534,27 +1550,36 @@ impl ModuleCandidateOffer {
         )?;
         let selected =
             immutable_candidates_in_context(&declarations, producer, include, scratch, owners)?;
-        let private = private_native_availability(&declarations, producer, selected.as_deref())?;
-        crate::declaration_context::trace_native_input_roles(
-            "inspection_private_fragment",
-            private.as_ref().map(|input| input.role_projection()),
-        );
+        let root = scratch.join("exact-scope");
+        let exact = match purpose {
+            CheckedPurpose::Inspection => {
+                context.prepare_inspection(&root, producer, Some(authorization))?
+            }
+            CheckedPurpose::ReloadInspection => {
+                let private =
+                    private_native_availability(&declarations, producer, selected.as_deref())?;
+                context.prepare_compilation_with_private_input(
+                    &root,
+                    producer,
+                    Some(authorization),
+                    private,
+                )?
+            }
+            _ => {
+                return Err(CompileError::ExtractFailed(
+                    "unexpected checked inspection purpose".into(),
+                ))
+            }
+        };
         Ok(Self {
             selected,
             producer: producer.to_vec(),
             include: include.to_vec(),
             exact: Some(
-                context
-                    .prepare_compilation_with_private_input(
-                        &scratch.join("exact-scope"),
-                        producer,
-                        Some(authorization),
-                        private,
-                    )?
+                exact
                     .with_source_search_context(include)
                     .with_checked_value_imports(inputs.import_authority()),
             ),
-
             checked_values: Some(inputs),
             activation_preview: None,
         })
