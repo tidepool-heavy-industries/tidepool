@@ -560,6 +560,8 @@ async fn direct_wait_success_and_cancellation_preserve_independent_owner_notice(
             let result = fixture.wait().await;
             if cancelled {
                 assert!(matches!(result, Err(ParkedWaitStop::Cancelled)));
+            } else {
+                assert!(matches!(result, Ok(Ok(WatchObservation::Ready(_)))));
             }
             drop(lease);
             let notices = fixture.registry.take_settlement_notifications();

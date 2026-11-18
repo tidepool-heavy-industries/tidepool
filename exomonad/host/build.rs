@@ -122,9 +122,6 @@ fn emit_scaffold_package(repository: PathBuf) {
         println!("cargo:rerun-if-changed={}", path.display());
         entries.push((name.to_owned(), path));
     }
-    // This package currently ships the prompt tree. Cargo watches it
-    // recursively, covering edits, additions, and removals without watching
-    // unrelated workspace files. Optional plans are not part of this package.
     let prompts = template.join("prompts");
     if !prompts.is_dir() {
         panic!("required scaffold input is missing: {}", prompts.display());
@@ -150,6 +147,7 @@ fn emit_scaffold_package(repository: PathBuf) {
     entries.extend(
         topic_entries
             .into_iter()
+            .filter(|(name, _)| name.ends_with(".md"))
             .map(|(name, path)| (format!("guides/{name}"), path)),
     );
     entries.sort();

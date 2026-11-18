@@ -2,7 +2,7 @@ load("@prelude//:rules.bzl", "export_file", "filegroup")
 
 filegroup(
     name = "scaffold_guides",
-    srcs = {source: source for source in glob(["api-guide.md", "docs/*.md"])},
+    srcs = {source: source for source in glob(["api-guide.md", "docs/**/*.md"])},
     visibility = ["PUBLIC"],
 )
 
