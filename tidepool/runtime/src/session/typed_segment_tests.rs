@@ -1309,7 +1309,6 @@ fn retained_function_and_redefined_body_survive_a_rejected_edit_on_cold_replay()
             .source_module()
             .expect("an authored function has a published source module")
     };
-    let _daemon = TestEnvGuard::unset("TIDEPOOL_EXTRACT_DAEMON_SOCKET");
     for _ in 0..2 {
         let cache = tempfile::tempdir().unwrap();
         let _cache = TestEnvGuard::set("TIDEPOOL_COMPILE_CACHE_DIR", cache.path());
