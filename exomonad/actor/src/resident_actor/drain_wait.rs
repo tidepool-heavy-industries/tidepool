@@ -56,9 +56,12 @@ where
                 Ok(()) => {
                     let outcome = match result {
                         Ok(()) => environment.runner.resume_unit(context, continuation).await,
-                        Err(error) => Err(ResidentActorWorkbenchError::ActorProtocol(
-                            error.to_string(),
-                        )),
+                        Err(error) => {
+                            let failure =
+                                ResidentActorWorkbenchError::ActorProtocol(error.to_string());
+                            let abort = environment.runner.abort_live(context, continuation).await;
+                            Err(failure.after_abort(abort))
+                        }
                     };
                     control.finish_sleep();
                     outcome

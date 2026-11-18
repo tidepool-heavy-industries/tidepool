@@ -697,6 +697,37 @@ mod retention_tests {
             assert_eq!(drain_control.cancellation_cause(), None);
             assert!(drain_control.request_cancellation_with_cause(crate::WorkbenchCancellationCause::ExplicitCancellation));
             drop(drain_input);
+
+            for already_aborted in [false, true] {
+                let (hole, input) = parked.remove(0);
+                let id = hole.cont_id().to_owned();
+                if already_aborted {
+                    environment.runner.abort_live(context.clone(), hole.clone()).await.unwrap();
+                }
+                let target = fixture.spawn_request_child().await;
+                let expected = format!("actor {} rejected the invocation: actor does not support draining", target.identity());
+                let control = crate::WorkbenchExecutionControl::untracked();
+                control.arm_sleep();
+                let resolution = super::super::drain_wait::await_drain(
+                    environment.clone(), fixture.kernel.clone(), context.clone(), control,
+                    hole.clone(), target,
+                ).await;
+                assert_eq!(resolution.disposition, WorkbenchOperationDisposition::Rejected);
+                if already_aborted {
+                    assert!(matches!(resolution.outcome,
+                        Err(ResidentActorWorkbenchError::FinalizationAfterFailure { primary, secondary })
+                            if matches!(*primary, ResidentActorWorkbenchError::ActorProtocol(ref detail) if detail == &expected)
+                            && matches!(*secondary, ResidentActorWorkbenchError::Resident(
+                                ResidentError::WrongContinuation { ref attempted, .. }) if attempted == &id)));
+                } else {
+                    assert!(matches!(resolution.outcome,
+                        Err(ResidentActorWorkbenchError::ActorProtocol(detail)) if detail == expected));
+                    assert!(matches!(environment.runner.abort_live(context.clone(), hole).await,
+                        Err(ResidentActorWorkbenchError::Resident(ResidentError::WrongContinuation { attempted, .. }))
+                            if attempted == id));
+                }
+                drop(input);
+            }
             let (retired_hole, retired_input) = parked.remove(0);
             let (retired_command, command_input) = parked.remove(0);
             for (sibling, input) in parked {
