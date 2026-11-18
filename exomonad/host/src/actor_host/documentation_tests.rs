@@ -1093,6 +1093,16 @@ async fn published_request_example_retains_success_and_target_cancellation() {
         "{success}"
     );
 
+    native_setup(campaign, root.as_ref(), concat!(
+        "Right sibling <- spawnSubagent (FreshCtx prompt) SameDir (defaultSpawnOptions currentModel spec)\n",
+        "Right siblingReceipt <- request @Text sibling (\"sibling ready\" :: Text) defaultRequestOptions",
+    )).await;
+    let (sibling, _sibling_workspace) = next_project_worker(campaign).await;
+    assert_ne!(sibling.actor.identity(), child.actor.identity());
+    assert_eq!(sibling.creator, Some(campaign.root_installation.actor.identity()));
+    let reply = dispatch_haskell_script(sibling.policy.as_ref(), "respond sessionInput").await;
+    assert_eq!(reply["status"], "replied", "{reply}");
+
     committed(
         root.as_ref(),
         "Right interrupted <- request @Text worker input defaultRequestOptions",
@@ -1139,6 +1149,32 @@ async fn published_request_example_retains_success_and_target_cancellation() {
             },
         )
         .await;
+    committed(root.as_ref(), concat!(
+        "Right fromRetired <- await (result pending)\n",
+        "Right fromSibling <- await (result siblingReceipt)\n",
+        "Right forwarded <- request @Text sibling (fromRetired <> \" / \" <> fromSibling) defaultRequestOptions",
+    )).await;
+    campaign.next_deployment(
+        "forwarded result activates the surviving sibling",
+        Duration::from_secs(120),
+        |event| match event {
+            LocalResidentDeployment::SessionReady { activation }
+                if activation.id.actor() == sibling.actor.identity() => Ok(()),
+            other => Err(other),
+        },
+    ).await;
+    let reply = dispatch_haskell_script(
+        sibling.policy.as_ref(), "respond (sessionInput <> \" relayed\" :: Text)",
+    ).await;
+    assert_eq!(reply["status"], "replied", "{reply}");
+    let forwarded = displayed(
+        campaign, root.as_ref(), "Right value <- await (result forwarded)\ndisplay value",
+    ).await;
+    assert_eq!(
+        explicit_display_output(&forwarded)["text"],
+        "Inspect this candidate. / sibling ready relayed",
+        "{forwarded}"
+    );
 })).await;
 }
 
