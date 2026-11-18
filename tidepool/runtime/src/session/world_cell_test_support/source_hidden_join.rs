@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::session::{
-    run_inspections, CertifiedDeclarationPublication, InspectionQuery, InspectionRequest,
-    InspectionResult, ModuleEnv, PublicManifestCommit, PublicationDecision, RecoveryPublicOwner,
-    SessionId, SessionLib,
+    finish_admitted_world_inspection, run_admitted_world_scope_inspection,
+    CertifiedDeclarationPublication, ModuleEnv, NameScope, PublicManifestCommit,
+    PublicationDecision, RecoveryPublicOwner, RuntimeCompileInputs, SessionId, SessionLib,
 };
 use crate::CompileError;
 use tidepool_repr::SessionModule;
@@ -215,82 +215,128 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         .all(|key| key.artifact != original_artifact));
     let published_digest = context.semantic_sha256();
 
-    let imports = view.turn_imports(&SourceImports::new());
-    let include = view.include_paths(&recipe.include);
-    let include = include.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-    let injected = view.injected_module_names();
-    let queries = [
-        InspectionQuery::TypeOf("PublicResult :: HiddenResult".into()),
-        InspectionQuery::TypeOf("answer (41 :: Int)".into()),
-        InspectionQuery::TypeOf("makeResult (41 :: Int)".into()),
-        InspectionQuery::TypeOf("makeResult (41 :: Int) :: HiddenResult".into()),
-    ];
-    let inspected = tidepool_testing::with_settlement(|report| {
-        run_inspections(
-            InspectionRequest {
-                exact_context: Some(Arc::new(
-                    tidepool_toolchain::declaration_join::ExactCompileContext::new(context.clone()),
-                )),
-                preamble: &recipe.preamble,
-                imports: &imports,
-                include: &include,
-                session_root: view.session_root(),
-                inject_modules: &injected,
-                queries: &queries,
-                effects: Some(&crate::session::HaskellTypeSource::from(
-                    recipe.row.as_str(),
-                )),
-            },
-            report,
-        )
-    });
-    let hidden_imports = format!(
-        "{imports}\nqualified {} as HiddenOriginal",
-        original.product().owner().module
-    );
-    let hidden_queries = [InspectionQuery::TypeOf(
-        "HiddenOriginal.answer (41 :: Int)".into(),
-    )];
-    let hidden = tidepool_testing::with_settlement(|report| {
-        run_inspections(
-            InspectionRequest {
-                exact_context: Some(Arc::new(
-                    tidepool_toolchain::declaration_join::ExactCompileContext::new(context.clone()),
-                )),
-                preamble: &recipe.preamble,
-                imports: &hidden_imports,
-                include: &include,
-                session_root: view.session_root(),
-                inject_modules: &injected,
-                queries: &hidden_queries,
-                effects: Some(&crate::session::HaskellTypeSource::from(
-                    recipe.row.as_str(),
-                )),
-            },
-            report,
-        )
-    });
-    let inspected = inspected.expect("fresh compiler worker reads the retained joined interfaces");
-    assert!(matches!(&inspected[0], InspectionResult::Type { .. }));
-    assert!(matches!(&inspected[1], InspectionResult::Type { display, .. } if display == "Int"));
-    assert!(matches!(&inspected[2], InspectionResult::Type { .. }));
-    assert!(
-        matches!(&inspected[3], InspectionResult::Rejected { .. }),
-        "the earlier nominal type is distinct from its public replacement"
-    );
-    match hidden {
-        Err(CompileError::SourceAdmission(failure)) => {
-            assert_eq!(failure.owner.unit, original.product().owner().unit);
-            assert_eq!(failure.owner.module, original.product().owner().module);
-            assert_eq!(failure.reason, tidepool_toolchain::SourceAdmissionRefusal::HiddenOriginalPromotion);
-        }
-        Err(CompileError::Diagnostics(diagnostics) | CompileError::InputRejected(diagnostics)) => {
-            assert!(diagnostics.iter().any(|diagnostic| diagnostic.message.contains(&original.product().owner().module)), "refusal names the attempted hidden owner");
-        }
-        Ok(results) => assert!(results.iter().all(|result| matches!(result, InspectionResult::Rejected { diagnostic } if diagnostic.contains(&original.product().owner().module)))),
-        other => panic!("hidden original import must reach lexical refusal: {other:?}"),
+    use tidepool_toolchain::compiler_world::{
+        WorldObservationOutcome, WorldObservationProfile, WorldObservationQuestion,
+        WorldObservationScaffold,
+    };
+    use tidepool_toolchain::inspection::ScopedReply;
+    let scaffold = Arc::new(WorldObservationScaffold::new(
+        WorldObservationProfile::Workbench,
+        format!("{}\n__tidepool_inspection_row :: Eff {} ()\n__tidepool_inspection_row = let inert = inert in inert\n", recipe.preamble, recipe.row).into(),
+        vec![], None, None, vec![],
+    ).unwrap());
+    for (expression, expected) in [
+        ("PublicResult :: HiddenResult", "HiddenResult"),
+        ("answer (41 :: Int)", "Int"),
+        ("makeResult (41 :: Int)", "HiddenResult"),
+    ] {
+        let pin = resident
+            .capture_inspection_scope_in(
+                public,
+                recipe.reference.bytes(),
+                &SourceImports::new(),
+                &RuntimeCompileInputs::default(),
+                None,
+                NameScope::Current,
+            )
+            .unwrap();
+        let admitted = resident
+            .capture_inspection_world_in(public, &recipe.reference, source.original_source())
+            .unwrap()
+            .with_observation_scaffold(scaffold.clone());
+        let settled = source
+            .original_source()
+            .with_source_compiler_transaction(
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                crate::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |owner, _| {
+                    run_admitted_world_scope_inspection(
+                        owner,
+                        admitted,
+                        || Ok(Some(recipe.sources.clone())),
+                        WorldObservationQuestion::Expression(expression.to_owned()),
+                        pin,
+                    )
+                },
+            )
+            .unwrap();
+        let completed = finish_admitted_world_inspection(settled).unwrap();
+        assert!(resident.consume_inspection_world_if_current(
+            &completed,
+            &recipe.reference,
+            source.original_source()
+        ));
+        assert!(
+            matches!(completed.answer(), WorldObservationOutcome::Answer(ScopedReply::Expression { expression: observed, display, .. })
+            if observed == expression && display.rsplit('.').next() == Some(expected)),
+            "{expression}: {:?}",
+            completed.answer()
+        );
     }
-    eprintln!("fresh compiler worker: retained interface succeeds; replacement nominal and hidden owner refuse");
+    let hidden_module = original.product().owner().module.as_str();
+    for (expression, imports, expected) in [
+        (
+            "makeResult (41 :: Int) :: HiddenResult",
+            SourceImports::new(),
+            "HiddenResult",
+        ),
+        (
+            "HiddenOriginal.answer (41 :: Int)",
+            SourceImports::from_specs([format!("qualified {hidden_module} as HiddenOriginal")]),
+            hidden_module,
+        ),
+    ] {
+        let attempt = begin_execution(&mut resident, &source);
+        let specification = fixture_cell_recipe(&recipe, expression, &imports);
+        let error =
+            match plan_fixture_specification_for(&mut resident, specification, attempt.clone()) {
+                Err(WorldInspectionError::Runtime(crate::RuntimeError::Compile(error)))
+                | Err(WorldInspectionError::Runtime(crate::RuntimeError::Session(
+                    crate::session::SessionError::Compile(error),
+                ))) => error,
+                Err(other) => panic!("unexpected World plan refusal: {other:?}"),
+                Ok(admission) => {
+                    let failure = tidepool_testing::with_settlement(|settlement| {
+                        turn::compile_cell_program_admitted(admission, settlement)
+                    })
+                    .err()
+                    .expect("hidden owner or wrong nominal type must refuse");
+                    assert!(
+                        failure
+                            .compiler_close
+                            .as_ref()
+                            .is_some_and(|close| close.resources_retired()),
+                        "{failure:?}"
+                    );
+                    let turn::CellCheckCause::Compiler(error) = failure.cause else {
+                        panic!("unexpected checked-cell failure: {failure:?}")
+                    };
+                    error
+                }
+            };
+        match error {
+            CompileError::Diagnostics(diagnostics) | CompileError::InputRejected(diagnostics) => {
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.message.contains(expected)),
+                    "{expression}: {diagnostics:?}"
+                )
+            }
+            CompileError::SourceAdmission(failure) if expected == hidden_module => {
+                assert_eq!(failure.owner.unit, original.product().owner().unit);
+                assert_eq!(failure.owner.module, original.product().owner().module);
+                assert_eq!(
+                    failure.reason,
+                    tidepool_toolchain::SourceAdmissionRefusal::HiddenOriginalPromotion
+                );
+            }
+            other => panic!("unexpected refusal for {expression}: {other:?}"),
+        }
+        resident.retire_scope(attempt.private_scope());
+    }
 
     let binding = begin_execution(&mut resident, &source);
     let (checked, reservation) = compile_single(
