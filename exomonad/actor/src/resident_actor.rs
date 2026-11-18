@@ -4335,9 +4335,6 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         O: OutputSink + Sync + 'static,
     {
         let mut context = self.context(actor);
-        if let Some(active) = &self.outstanding_interactive {
-            context.source_imports.for_request(active.facades.clone());
-        }
         let initial_context_invocation = invocation.initial_context;
         let (request, operation, capture, context_binding) = invocation.into_parts();
         let (mut request, execution) = ensure_workbench_execution_id(request);
@@ -4374,6 +4371,9 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         };
         if let Some(generation) = &issued_generation {
             context = generation.context().clone();
+        }
+        if let Some(active) = &self.outstanding_interactive {
+            context.source_imports.for_request(active.facades.clone());
         }
         if initial_context_invocation {
             let initial_context = installed_tools

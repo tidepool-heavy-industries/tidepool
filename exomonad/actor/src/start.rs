@@ -418,6 +418,7 @@ where
         context,
         base_include,
         rooted_incarnations(provenance)?,
+        NominalUse::Entry,
         settlement,
     )
 }
@@ -450,9 +451,39 @@ where
         session,
         context,
         base_include,
-        nominal_incarnations(heads)?,
+        nominal_incarnations(heads, NominalUse::Request)?,
+        NominalUse::Request,
         settlement,
     )
+}
+
+/// An entry's authored code requires its captured names. A typed request can
+/// carry a value opaquely when its original name is hidden at submission.
+#[derive(Clone, Copy)]
+enum NominalUse {
+    Entry,
+    Request,
+}
+
+impl NominalUse {
+    fn selected<T>(
+        self,
+        result: Result<T, ActorStartCaptureError>,
+    ) -> Result<Option<T>, ActorStartCaptureError> {
+        match (self, result) {
+            (
+                Self::Request,
+                Err(
+                    ActorStartCaptureError::ShadowDrift { .. }
+                    | ActorStartCaptureError::AmbiguousIncarnation { .. }
+                    | ActorStartCaptureError::ExactExports(
+                        tidepool_runtime::session::ExactExportError::UnknownExport { .. },
+                    ),
+                ),
+            ) => Ok(None),
+            (_, result) => result.map(Some),
+        }
+    }
 }
 
 fn materialize_nominal_facades<H, O>(
@@ -460,6 +491,7 @@ fn materialize_nominal_facades<H, O>(
     context: &crate::ActorSessionContext,
     base_include: &[std::path::PathBuf],
     rooted: std::collections::BTreeMap<String, tidepool_runtime::NominalHead>,
+    purpose: NominalUse,
     settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
 ) -> Result<Vec<MaterializedFacade>, ActorStartCaptureError>
 where
@@ -491,7 +523,7 @@ where
     let include = actor_view.include_paths(base_include);
     let mut local = Vec::new();
     let mut selections: std::collections::BTreeMap<usize, Vec<ExportIdentity>> = Default::default();
-    for (name, expected) in rooted {
+    let mut select = |name: String, expected: tidepool_runtime::NominalHead| {
         let wanted = ExportIdentity {
             unit: expected.unit.clone(),
             module: expected.module.clone(),
@@ -558,6 +590,10 @@ where
             }
             Err(error) => return Err(error.into()),
         }
+        Ok(())
+    };
+    for (name, expected) in rooted {
+        purpose.selected(select(name, expected))?;
     }
     let mut facades = Vec::new();
     if !local.is_empty() {
@@ -583,15 +619,19 @@ fn rooted_incarnations(
     provenance: &tidepool_runtime::session::ProgramProvenance,
 ) -> Result<std::collections::BTreeMap<String, tidepool_runtime::NominalHead>, ActorStartCaptureError>
 {
-    nominal_incarnations(provenance.sites().into_iter().flat_map(|site| {
-        site.heads
-            .into_iter()
-            .chain(site.inputs.into_iter().flat_map(|input| input.heads))
-    }))
+    nominal_incarnations(
+        provenance.sites().into_iter().flat_map(|site| {
+            site.heads
+                .into_iter()
+                .chain(site.inputs.into_iter().flat_map(|input| input.heads))
+        }),
+        NominalUse::Entry,
+    )
 }
 
 fn nominal_incarnations(
     heads: impl Iterator<Item = tidepool_runtime::NominalHead>,
+    purpose: NominalUse,
 ) -> Result<std::collections::BTreeMap<String, tidepool_runtime::NominalHead>, ActorStartCaptureError>
 {
     let mut rooted: std::collections::BTreeMap<String, BTreeSet<tidepool_runtime::NominalHead>> =
@@ -604,17 +644,19 @@ fn nominal_incarnations(
     }
     rooted
         .into_iter()
-        .map(|(head, identities)| {
+        .filter_map(|(head, identities)| {
             if identities.len() != 1 {
-                Err(ActorStartCaptureError::AmbiguousIncarnation {
-                    head,
-                    identities: identities.into_iter().collect(),
-                })
+                purpose
+                    .selected(Err(ActorStartCaptureError::AmbiguousIncarnation {
+                        head,
+                        identities: identities.into_iter().collect(),
+                    }))
+                    .transpose()
             } else {
-                Ok((
+                Some(Ok((
                     head,
                     identities.into_iter().next().expect("one rooted identity"),
-                ))
+                )))
             }
         })
         .collect()
@@ -806,9 +848,16 @@ mod tests {
             other.module = format!("Tidepool.Session.Lib.G{generation}");
             heads.push(other.clone());
             let same = !foreign && generation == 1;
-            let result = super::rooted_incarnations(&nominal_provenance(heads));
+            let result = super::rooted_incarnations(&nominal_provenance(heads.clone()));
             proptest::prop_assert_eq!(result.is_ok(), same);
             if let Ok(rooted) = result { proptest::prop_assert_eq!(rooted.len(), 1); }
+
+            let mut separate = original_nominal();
+            separate.name = "Separate".into();
+            heads.push(separate.clone());
+            let request = super::nominal_incarnations(heads.into_iter(), super::NominalUse::Request).unwrap();
+            proptest::prop_assert_eq!(request.get(&separate.name), Some(&separate));
+            proptest::prop_assert_eq!(request.contains_key(&other.name), same);
         }
 
         #[test]
