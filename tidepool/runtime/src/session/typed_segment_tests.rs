@@ -1290,6 +1290,77 @@ proptest::proptest! {
 }
 
 #[test]
+fn retained_function_and_redefined_body_survive_a_rejected_edit_on_cold_replay() {
+    use super::super::tests::TestEnvGuard;
+    use tidepool_toolchain::declaration_join::ExportNamespace;
+
+    let first = "notebookF x = (x :: Int) + 1";
+    let second = "notebookF x = (x :: Int) * 3";
+    let retain = "oldNotebookF <- pure notebookF";
+    let apply = "segmentRecord (oldNotebookF 7)\nsegmentRecord (notebookF 7)";
+    let oracle = ghc_trace(&format!("let {first}\n{retain}\nlet {second}\n{apply}"));
+    assert_eq!(oracle, [8, 21]);
+
+    let owner = |session: &SemanticSession| {
+        session
+            .resident
+            .exact_exports_in_namespace(session.public, ExportNamespace::Value, &["notebookF"])
+            .unwrap()
+            .source_module()
+            .expect("an authored function has a published source module")
+    };
+    let _daemon = TestEnvGuard::unset("TIDEPOOL_EXTRACT_DAEMON_SOCKET");
+    for _ in 0..2 {
+        let cache = tempfile::tempdir().unwrap();
+        let _cache = TestEnvGuard::set("TIDEPOOL_COMPILE_CACHE_DIR", cache.path());
+        let mut session = SemanticSession::new();
+        session.execute("first_body", first, 1).unwrap();
+        let first_owner = owner(&session);
+        session.execute("retain_function", retain, 0).unwrap();
+        session.execute("replacement_body", second, 1).unwrap();
+        let second_owner = owner(&session);
+        assert_ne!(first_owner, second_owner);
+
+        let before = session
+            .resident
+            .public_visibility_snapshot_in(session.public)
+            .unwrap();
+        let rejected = session
+            .execute(
+                "rejected_replacement",
+                "segmentRecord 999\nnotebookF x = (x :: Int) + True",
+                1,
+            )
+            .unwrap_err();
+        assert!(matches!(rejected,
+            ResidentError::Session(crate::session::SessionError::Compile(
+                crate::CompileError::Diagnostics(ref diagnostics)
+            )) if !diagnostics.is_empty()));
+        assert_eq!(
+            session
+                .resident
+                .public_visibility_snapshot_in(session.public)
+                .unwrap(),
+            before
+        );
+        assert!(session.observed().is_empty());
+        assert_eq!(owner(&session), second_owner);
+        session.execute("apply_both_bodies", apply, 0).unwrap();
+        assert_eq!(session.observed(), oracle);
+
+        let qualified = format!(
+            "segmentRecord ({}.notebookF 7)\nsegmentRecord ({}.notebookF 7)",
+            first_owner.module_name(),
+            second_owner.module_name(),
+        );
+        session
+            .execute("apply_issued_owners", &qualified, 0)
+            .unwrap();
+        assert_eq!(session.observed(), oracle.repeat(2));
+    }
+}
+
+#[test]
 fn successive_capture_declarations_select_new_value_and_keep_qualified_history() {
     let operations = [
         HistoryOperation::Capture,
