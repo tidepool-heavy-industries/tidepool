@@ -209,7 +209,8 @@ async fn captured_child_keeps_original_nominal_types_after_parent_shadowing_and_
     let campaign = TestCampaign::start().await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let root = campaign.root_installation.policy.clone();
-    committed(
+    native_setup(
+        campaign,
         root.as_ref(),
         include_str!("fixtures/captured_context_original_owner_setup.hs"),
     )
@@ -1001,6 +1002,7 @@ launcher <- R.start (R.withWorkspace launcherWorkspace (launchDefinition current
                     )
                     .await;
                 let _custody = open_test_workspace(campaign, &child);
+                campaign.acknowledge_native_spawn(&child);
                 campaign
                     .next_deployment(
                         "review request activation",
@@ -2881,14 +2883,14 @@ async fn route_reply_case(cancel: bool) {
         &format!("let sourceHead = GitOid \"{}\"", source.as_str()),
     )
     .await;
-    displayed(
+    native_setup(
         campaign,
         root.as_ref(),
         &tidepool_testing::fixture_source(".exomonad/workspace/checks/route-reply-setup.hs"),
     )
     .await;
     let (lead, _lead_binding) = next_project_worker(campaign).await;
-    displayed(
+    native_setup(
         campaign,
         lead.policy.as_ref(),
         &tidepool_testing::fixture_source(".exomonad/workspace/checks/route-reply-worker.hs"),
