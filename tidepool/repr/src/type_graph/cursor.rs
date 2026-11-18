@@ -1364,6 +1364,16 @@ mod tests {
                 .unwrap()
                 .is_none());
         }
+
+        let mut opening = TypeWorkBudget::new(10_000);
+        let cursor = graph.open_root(known, &mut opening).unwrap();
+        let family = data(&cursor, &mut opening);
+        // Reading the first constructor also passes its declaration's binder kind.
+        let mut two_edges = TypeWorkBudget::new(2);
+        let mut constructors = family.constructors(&mut two_edges);
+        assert_eq!(constructors.next(), Some(Ok(ConstructorId(0))));
+        assert_eq!(constructors.next(), Some(Err(TypeGraphError::TraversalWork)));
+        assert_eq!(constructors.next(), None);
     }
 
     fn recursive_fixture(
