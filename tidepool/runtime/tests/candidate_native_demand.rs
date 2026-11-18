@@ -67,7 +67,6 @@ fn ghc_result(root: &Path, include: &[PathBuf], name: &str, source: &str) -> ser
 #[serial_test::serial]
 fn candidates_preserve_native_demand_and_complete_original_siblings() {
     tidepool_testing::eval_harness::require_extract();
-    let _daemon = OwnedEnvironment::set("TIDEPOOL_EXTRACT_DAEMON_SOCKET", None);
     let cache = tempfile::tempdir().unwrap();
     let _cache = OwnedEnvironment::set("TIDEPOOL_COMPILE_CACHE_DIR", Some(cache.path()));
     let work = tidepool_toolchain::artifacts::compiler_scratch_directory().unwrap();
@@ -177,14 +176,15 @@ fn candidates_preserve_native_demand_and_complete_original_siblings() {
     // Their production-issued originals form a closed candidate cohort.
     let original = compile(WARMER, "CandidateDemandWarmer");
     require_validation_only(original.artifacts(), "OptionalSupport");
+    let warmer_expected = ghc_result(work.path(), &include, "CandidateDemandWarmer", WARMER);
     assert_eq!(
         evaluator
             .run_target(&original, "__prepared", frunk::HNil)
             .json(),
-        ghc_result(work.path(), &include, "CandidateDemandWarmer", WARMER)
+        warmer_expected
     );
     assert!(
-        original.artifacts().certified_groups.iter().any(|group| {
+        !original.artifacts().certified_groups.iter().any(|group| {
             group.owner().module == "CandidateDemandInstance"
                 && group
                     .group()
@@ -192,14 +192,14 @@ fn candidates_preserve_native_demand_and_complete_original_siblings() {
                     .iter()
                     .any(|binder| binder.occurrence == "sibling")
         }),
-        "a demanded module must issue its unused supported sibling"
+        "the warmer must leave the sibling outside its current demand"
     );
 
     // Change only the target to avoid a whole-result cache hit. Every selected
     // home owner still has identical source and checked package dependencies.
     let warm = compile(
-        &format!("{CONSUMER}\n-- consume the closed optional cohort\n"),
-        "CandidateDemandConsumer",
+        &format!("{WARMER}\n-- consume the closed optional cohort\n"),
+        "CandidateDemandWarmer",
     );
     for name in [
         "CandidateDemandClass",
@@ -222,7 +222,7 @@ fn candidates_preserve_native_demand_and_complete_original_siblings() {
         evaluator
             .run_target(&warm, "__prepared", frunk::HNil)
             .json(),
-        expected
+        warmer_expected
     );
 
     // Preserve the actual completed entry's exact selection, including the
@@ -247,6 +247,30 @@ fn candidates_preserve_native_demand_and_complete_original_siblings() {
     })
     .expect("the production entry owns the completed original selection");
     let issued = entry.products().original_execution_context().unwrap();
+    let originals = issued.recovery_products();
+    let instance_product = originals
+        .iter()
+        .find(|p| p.owner().module == "CandidateDemandInstance")
+        .unwrap();
+    let full = tidepool_repr::execution_schema::parse_module_products(
+        instance_product.product_bytes(),
+        &tidepool_toolchain::prepared_artifact::production_requirements().unwrap(),
+        tidepool_repr::execution_schema::InventoryDecodeLimits::default(),
+    )
+    .unwrap();
+    let [instance_module] = full.as_slice() else {
+        panic!("expected one issued instance module")
+    };
+    assert!(
+        instance_module
+            .groups
+            .iter()
+            .flat_map(|group| group.binders())
+            .any(|binder| {
+                binder.module == "CandidateDemandInstance" && binder.occurrence == "sibling"
+            }),
+        "the frozen Original must contain the unused sibling"
+    );
     let snapshot = issued.snapshot();
     let blocks = MemoryBlockstore::new();
     let mut writer = Materializer::new(&blocks);
@@ -285,6 +309,14 @@ fn candidates_preserve_native_demand_and_complete_original_siblings() {
             }
         })
         .collect::<Vec<_>>();
+    let original_instance_id = descriptors
+        .iter()
+        .find(|desc| {
+            desc.kind == tidepool_toolchain::artifact_inventory::ArtifactKind::OriginalModule
+                && desc.owner.module == "CandidateDemandInstance"
+        })
+        .unwrap()
+        .id;
     let context = RecoveredArtifactAcquisition::new(recovery.path())
         .capture_payloads_bound(
             &payloads,
@@ -339,13 +371,22 @@ fn candidates_preserve_native_demand_and_complete_original_siblings() {
         )
     })
     .expect("later sibling consumer uses the source-less original inventory");
-    assert!(
-        !later.artifacts().certified_groups.iter().any(|group| {
-            group.owner().module == "CandidateDemandInstance"
-                && group.origin() == ProductOrigin::RetainedCore
-        }),
-        "the issued native sibling must not need Core recovery"
-    );
+    let selected = later
+        .artifacts()
+        .native_source_products("__prepared")
+        .unwrap()
+        .unwrap();
+    let sibling = selected
+        .groups()
+        .find(|row| {
+            row.group().group().binders().iter().any(|binder| {
+                binder.unit == "main"
+                    && binder.module == "CandidateDemandInstance"
+                    && binder.occurrence == "sibling"
+            })
+        })
+        .expect("the source-less target selected the Original sibling");
+    assert_eq!(sibling.binding().binding.artifact(), original_instance_id);
     assert_eq!(
         evaluator
             .run_target(&later, "__prepared", frunk::HNil)

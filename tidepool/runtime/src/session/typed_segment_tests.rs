@@ -1419,7 +1419,6 @@ fn successive_capture_declarations_select_new_value_and_keep_qualified_history()
 fn one_four_eight_actions_use_one_completed_inference_segment() {
     use super::super::tests::TestEnvGuard;
 
-    let _daemon = TestEnvGuard::unset("TIDEPOOL_EXTRACT_DAEMON_SOCKET");
     let _timing = TestEnvGuard::set("TIDEPOOL_TIMING", "1");
     for count in [1, 4, 8] {
         let cache = tempfile::tempdir().unwrap();
@@ -3227,6 +3226,7 @@ mod world_component_controls {
         public: ScopeId,
         _public_source: Arc<crate::session::RuntimeLexicalScopeLease>,
         trace: Arc<CaptureMutex<Vec<i64>>>,
+        recipe: InputRecipe,
         effects: TestEffectSurface,
         images: Arc<ImageRegistry>,
         _root: tempfile::TempDir,
@@ -3249,6 +3249,13 @@ mod world_component_controls {
                 },
             )
             .unwrap();
+            let mut roots = effects.include_paths().to_vec();
+            roots.push(root.path().to_owned());
+            let recipe = InputRecipe::capture(
+                effects.preamble().to_owned(),
+                effects.row().to_owned(),
+                roots,
+            );
             let images = Arc::new(ImageRegistry::new());
             let lib = SessionLib::open(
                 SessionId(1010),
@@ -3279,6 +3286,7 @@ mod world_component_controls {
                 public,
                 _public_source: public_source,
                 trace,
+                recipe,
                 effects,
                 images,
                 _root: root,
@@ -3294,10 +3302,10 @@ mod world_component_controls {
             imports: &SourceImports,
             observe: impl FnOnce(&tidepool_toolchain::checked_cell::CellProgram),
         ) {
-            try_execute_cell_with_template_imports_expectation_observed(
+            try_execute_cell_with_recipe_observed(
                 &mut self.resident,
                 self.public,
-                &self.effects,
+                &self.recipe,
                 &self.images,
                 (0, 0),
                 label,
@@ -3350,7 +3358,6 @@ mod world_component_controls {
     #[test]
     fn world_inference_ledgers_record_single_pass_segments() {
         use super::super::super::tests::TestEnvGuard;
-        let _daemon = TestEnvGuard::unset("TIDEPOOL_EXTRACT_DAEMON_SOCKET");
         let _timing = TestEnvGuard::set("TIDEPOOL_TIMING", "1");
         for count in [1, 4, 8] {
             let cache = tempfile::tempdir().unwrap();
@@ -3393,10 +3400,15 @@ mod world_component_controls {
             ),
             "qualified Data.Text as SegmentHelperText",
         );
-        try_execute_cell_with_template_preamble_observed(
+        let recipe = InputRecipe::capture(
+            preamble,
+            session.recipe.row.clone(),
+            session.recipe.include.clone(),
+        );
+        try_execute_cell_with_recipe_observed(
             &mut session.resident,
             session.public,
-            &session.effects,
+            &recipe,
             &session.images,
             (0, 0),
             "world_signed_template_ledger",
@@ -3408,7 +3420,6 @@ mod world_component_controls {
             )),
             &SourceImports::new(),
             None,
-            &preamble,
             |_| {},
         )
         .unwrap();

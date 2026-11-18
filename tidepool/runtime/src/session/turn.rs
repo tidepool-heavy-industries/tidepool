@@ -2928,7 +2928,6 @@ fn compile_cell_program_admitted_receipt_controls(
 enum CellProgramAudit<'a> {
     None,
     Receipts(&'static str),
-    WorkCounts(Option<scaling_tests::SegmentWorkShape>),
     NativeEmissionOwnersAbsent(&'a std::collections::BTreeSet<(String, String)>),
 }
 
@@ -2971,20 +2970,6 @@ fn audit_current_native_emission(
         observed > 0,
         "a native emission audit must observe real emitted modules"
     );
-}
-
-#[cfg(test)]
-fn compile_cell_program_admitted_work_controls(
-    admission: super::CellAdmissionWork,
-    expected_shape: Option<scaling_tests::SegmentWorkShape>,
-) -> Result<(CellCheck, SettledCellProgram), CellCheckFailure> {
-    tidepool_testing::with_settlement(|settlement| {
-        compile_cell_program_admitted_inner(
-            admission,
-            CellProgramAudit::WorkCounts(expected_shape),
-            settlement,
-        )
-    })
 }
 
 /// Compiler facts and physical output owners prepared under the caller's ticket.
@@ -3256,13 +3241,6 @@ fn compile_cell_program_admitted_inner(
             }
             CellProgramAudit::NativeEmissionOwnersAbsent(old_owners) => {
                 audit_current_native_emission(&world, old_owners);
-            }
-            CellProgramAudit::WorkCounts(expected_shape) => {
-                scaling_tests::assert_compiler_work(
-                    program,
-                    world.compiler_observation().stderr(),
-                    expected_shape,
-                );
             }
         }
     }
@@ -7418,125 +7396,104 @@ mod tests {
     #[test]
     fn empty_checked_context_reuses_immutable_support_and_invalidates_changed_source() {
         use crate::session::{
-            resident_cell_check_template, resident_workbench_templates, ModuleEnv,
-            PersistentSession, SessionLib,
+            ModuleEnv, PersistentSession, ResidentSession, SessionLib, SourceImports,
         };
-        use tidepool_codegen::scope::ScopeId;
-        use tidepool_repr::SessionId;
+        use scaling_tests::{
+            AuthorityChecks, CellDeclarationExpectation, QuietOutput, ScalePublication,
+        };
         use tidepool_testing::effect_surface::TestEffectSurface;
-        use tidepool_toolchain::certified_products::ProductOrigin;
+        use tidepool_toolchain::artifact_inventory::ArtifactKind;
+
         tidepool_testing::eval_harness::require_extract();
-        let _daemon = TestEnvGuard::unset("TIDEPOOL_EXTRACT_DAEMON_SOCKET");
-        let cache = tempfile::tempdir().unwrap();
-        let _cache = TestEnvGuard::set("TIDEPOOL_COMPILE_CACHE_DIR", cache.path());
-        let root = tempfile::tempdir().unwrap();
-        let support = root.path().join("CheckedTiny.hs");
-        let support_source = include_str!("fixtures/checked-tiny-support.hs");
-        std::fs::write(&support, support_source).unwrap();
+        let support_root = tempfile::tempdir().unwrap();
+        let support = support_root.path().join("CheckedTiny.hs");
+        let body = include_str!("fixtures/checked-tiny-support.hs");
         let effects = TestEffectSurface::minimal(&[]).unwrap();
-        let lib = SessionLib::open(SessionId(997), root.path(), ModuleEnv::standalone_default())
-            .unwrap()
-            .with_validation_include(effects.include_paths().to_vec());
-        let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
-        let public = session.mint_notebook_scope_with_lease(None).unwrap();
-        for (index, expected) in [
-            ProductOrigin::Fresh,
-            ProductOrigin::Cached,
-            ProductOrigin::Fresh,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if index == 2 {
-                std::fs::write(&support, support_source.replace("41", "42")).unwrap();
-            }
-            let mut roots = effects.include_paths().to_vec();
-            roots.insert(0, root.path().to_owned());
-            let recipe = crate::session::world_cell_test_support::InputRecipe::capture(
+        let mut include = effects.include_paths().to_vec();
+        include.insert(0, support_root.path().to_owned());
+        let capture = || {
+            crate::session::world_cell_test_support::InputRecipe::capture(
                 effects.preamble().to_owned(),
                 effects.row().to_owned(),
-                roots,
-            );
-            let execution = crate::session::world_cell_test_support::begin_state_fixture_execution(
-                &mut session,
-                &public,
-                &recipe,
-            );
-            let view = execution.view().unwrap();
-            let imports = view.turn_imports(&crate::session::SourceImports::from_specs([
-                "qualified CheckedTiny",
-            ]));
-            let template =
-                resident_cell_check_template(effects.preamble(), effects.row(), &imports);
-            let templates =
-                resident_workbench_templates(effects.preamble(), effects.row(), &imports);
-            let source = "let tiny = CheckedTiny.tinyValue";
-            let specification = CellRecipe::new(
-                source.to_string(),
-                template.clone(),
-                templates
-                    .iter()
-                    .map(|template| {
-                        (
-                            template.kind.wire_name().to_string(),
-                            template.source.clone(),
-                        )
-                    })
-                    .collect(),
-                view.injected_module_names(),
+                include.clone(),
             )
-            .unwrap();
-            let admission =
-                crate::session::world_cell_test_support::plan_state_fixture_specification_for(
-                    &mut session,
-                    execution.clone(),
-                    crate::session::world_cell_test_support::world_recipe(&specification),
+        };
+        std::fs::write(&support, body).unwrap();
+        let original = capture();
+        std::fs::write(&support, body.replace("41", "42")).unwrap();
+        let changed = capture();
+        let mut originals = Vec::new();
+        for (recipe, expected, cells) in [(&original, 41, 2), (&changed, 42, 1)] {
+            let root = tempfile::tempdir().unwrap();
+            let lib = SessionLib::open(
+                tidepool_repr::SessionId(997),
+                root.path(),
+                ModuleEnv::standalone_default(),
+            )
+            .unwrap()
+            .with_validation_include(effects.include_paths().to_vec());
+            let images = Arc::new(tidepool_codegen::prepared_program::ImageRegistry::new());
+            let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
+            session.set_image_registry(images.clone());
+            let public = session
+                .mint_scope(tidepool_codegen::scope::ScopeId::ROOT)
+                .unwrap();
+            let _public_source = session.adopt_initial_notebook_scope(public).unwrap();
+            let mut resident =
+                ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, session);
+            let old_owners =
+                std::collections::BTreeSet::from([("main".to_owned(), "CheckedTiny".to_owned())]);
+            for index in 0..cells {
+                let checks = if index == 0 {
+                    AuthorityChecks::Configured
+                } else {
+                    AuthorityChecks::NativeEmissionOwnersAbsent(&old_owners)
+                };
+                let source = format!(
+                    "tiny{index} <- if CheckedTiny.tinyValue == {expected} then pure () else error \"wrong support value\""
+                );
+                scaling_tests::try_execute_cell_with_recipe_observed(
+                    &mut resident,
+                    public,
+                    recipe,
+                    &images,
+                    (0, 0),
+                    "checked_tiny",
+                    &source,
+                    CellDeclarationExpectation::Total(0),
+                    &ScalePublication::Ephemeral,
+                    checks,
+                    &SourceImports::from_specs(["qualified CheckedTiny"]),
+                    None,
+                    |program| {
+                        let products = program.items()[0].native_products().unwrap();
+                        let view = products.artifact_view();
+                        let original = view
+                            .descriptors()
+                            .into_iter()
+                            .find(|descriptor| {
+                                descriptor.kind == ArtifactKind::OriginalModule
+                                    && descriptor.owner.module == "CheckedTiny"
+                            })
+                            .unwrap();
+                        assert!(view
+                            .selected_native_groups()
+                            .iter()
+                            .any(|key| key.artifact == original.id));
+                        originals.push(original);
+                    },
                 )
                 .unwrap();
-            let original = admission.compiler_preparation_source();
-            let started = std::time::Instant::now();
-            let (checked, program) = tidepool_testing::with_settlement(|settlement| {
-                compile_cell_program_admitted(admission.clone(), settlement)
-            })
-            .unwrap();
-            let item = checked.checked_item(0).unwrap();
-            let prefix = session.begin_cell_program(program).unwrap().unwrap();
-            let item_admission = crate::session::world_cell_test_support::state_source_action(
-                &mut session,
-                original,
-                |session| session.admit_checked_item(prefix, item),
-            )
-            .unwrap();
-            let TurnResult::Bind { compiled, .. } =
-                consume_cell_program_item(item_admission).unwrap()
-            else {
-                panic!("the runtime-admitted item must be a bind");
-            };
-            let groups = &compiled.certification.unwrap().groups;
-            let support_groups = groups
-                .iter()
-                .filter(|group| group.owner().module == "CheckedTiny")
-                .collect::<Vec<_>>();
-            assert!(
-                !support_groups.is_empty(),
-                "support group was not certified"
-            );
-            assert!(support_groups
-                .iter()
-                .all(|group| group.origin() == expected));
-            eprintln!(
-                "checked-tiny index={index} elapsed_ms={} fresh_groups={} cached_groups={}",
-                started.elapsed().as_millis(),
-                groups
-                    .iter()
-                    .filter(|group| group.origin() == ProductOrigin::Fresh)
-                    .count(),
-                groups
-                    .iter()
-                    .filter(|group| group.origin() == ProductOrigin::Cached)
-                    .count()
-            );
+            }
         }
+        assert_eq!(
+            originals[0], originals[1],
+            "warm execution must select the same Original"
+        );
+        assert_ne!(
+            originals[0].product_sha256, originals[2].product_sha256,
+            "changed support must issue changed native code"
+        );
     }
 
     #[test]
@@ -7701,15 +7658,10 @@ mod tests {
 
     #[test]
     fn admitted_cell_certifies_original_local_declaration_before_its_bind_and_expression() {
-        use crate::session::{
-            resident_cell_check_template, resident_workbench_templates, ModuleEnv,
-            PersistentSession, SessionLib,
-        };
-        use tidepool_codegen::scope::ScopeId;
+        use crate::session::{ModuleEnv, PersistentSession, SessionLib};
         use tidepool_repr::{SessionId, SessionModule};
         use tidepool_testing::effect_surface::TestEffectSurface;
         tidepool_testing::eval_harness::require_extract();
-        let _daemon = TestEnvGuard::unset("TIDEPOOL_EXTRACT_DAEMON_SOCKET");
         let root = tempfile::tempdir().unwrap();
         let effects = TestEffectSurface::minimal(&[]).unwrap();
         let mut env = ModuleEnv::standalone_default();
@@ -7723,76 +7675,66 @@ mod tests {
         let mut session = PersistentSession::new(Some(lib), 1024 * 1024);
         let public_source = session.mint_notebook_scope_with_lease(None).unwrap();
         let public = public_source.scope();
-        let prior_declarations = include_str!("fixtures/checked-prior-declaration.hs")
-            .trim()
-            .split("\n\n")
-            .collect::<Vec<_>>();
-        let inherited = session
-            .with_source_compiler_transaction(
-                public_source.original_source().clone(),
-                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-                crate::CompilerTransactionCancellation::new(),
-                None,
-                |_| {},
-                |session, settlement| {
-                    session.define_scoped_in(public, &prior_declarations, settlement)
-                },
-            )
+        let images = Arc::new(tidepool_codegen::prepared_program::ImageRegistry::new());
+        session.set_image_registry(images.clone());
+        let mut resident = crate::session::ResidentSession::from_persistent_for_test(
+            frunk::HNil,
+            scaling_tests::QuietOutput,
+            session,
+        );
+        scaling_tests::execute_cell(
+            &mut resident,
+            public,
+            &effects,
+            &images,
+            (0, 0),
+            "checked_prior_declaration",
+            concat!(
+                "{-# LANGUAGE TypeFamilies #-}\n",
+                include_str!("fixtures/checked-prior-declaration.hs")
+            ),
+            2,
+            &scaling_tests::ScalePublication::Ephemeral,
+        );
+        let inherited_surface = resident
+            .exact_exports_in(public, &["PriorNominal"])
             .unwrap();
-        assert!(inherited.close().resources_retired());
-        let inherited_generation = inherited.into_outcome().action.unwrap();
-        let inherited_surface = session.exact_exports_in(public, &["PriorNominal"]).unwrap();
+        let inherited_module = inherited_surface.source_module().unwrap();
         let inherited_exports = inherited_surface.declarations().unwrap().to_vec();
         let recipe = crate::session::world_cell_test_support::InputRecipe::capture(
             effects.preamble().to_owned(),
             effects.row().to_owned(),
             effects.include_paths().to_vec(),
         );
-        let execution = crate::session::world_cell_test_support::begin_state_fixture_execution(
-            &mut session,
-            &public_source,
+        crate::session::world_cell_test_support::bootstrap_world_for(
+            &mut resident,
             &recipe,
+            &public_source,
         );
-        let original_source = execution.original_source().unwrap();
-        let view = execution.view().unwrap();
-        let imports = view.turn_imports(&crate::session::SourceImports::new());
-        let expected_prologue = session.next_lib_module().unwrap();
+        let original_source = public_source.original_source().clone();
+        let execution = Arc::new(
+            crate::session::world_cell_test_support::source_action_with_original(
+                &mut resident,
+                original_source.clone(),
+                |resident, _| resident.begin_private_execution(public),
+            )
+            .unwrap(),
+        );
+        let prior_view = resident.compile_view_in(execution.private_scope()).unwrap();
+        let expected_prologue = resident.next_declaration_module().unwrap();
         let expected_declaration =
             SessionModule::lib(tidepool_repr::Generation(expected_prologue.gen().0 + 1));
-        let declaration_header = format!("module {} where", expected_declaration.module_name());
-        let declaration_preamble = effects
-            .preamble()
-            .replace("module Expr where", &declaration_header);
-        assert!(declaration_preamble.contains(&declaration_header));
-        let template = resident_cell_check_template(&declaration_preamble, effects.row(), &imports);
-        let templates = resident_workbench_templates(effects.preamble(), effects.row(), &imports);
         let source = include_str!("fixtures/checked-local-declaration.hs").replace(
             "{{DECLARATION_MODULE}}",
             &expected_declaration.module_name(),
         );
-        let source = source.as_str();
-        let specification = CellRecipe::new(
-            source.to_string(),
-            template.clone(),
-            templates
-                .iter()
-                .map(|template| {
-                    (
-                        template.kind.wire_name().to_string(),
-                        template.source.clone(),
-                    )
-                })
-                .collect(),
-            view.injected_module_names(),
+        let admission = crate::session::world_cell_test_support::plan_fixture_cell_for(
+            &mut resident,
+            &recipe,
+            &source,
+            execution.clone(),
         )
         .unwrap();
-        let admission =
-            crate::session::world_cell_test_support::plan_state_fixture_specification_for(
-                &mut session,
-                execution.clone(),
-                crate::session::world_cell_test_support::world_recipe(&specification),
-            )
-            .unwrap();
         assert_eq!(
             admission.reserved_generations(),
             &[expected_prologue.gen(), expected_declaration.gen()]
@@ -7889,28 +7831,14 @@ mod tests {
             .iter()
             .filter_map(|item| item.native())
             .count();
-        let protected = session.begin_cell_program(program).unwrap().unwrap();
-        let prologue_reservation = crate::session::world_cell_test_support::state_source_action(
-            &mut session,
-            original_source.clone(),
-            |session| session.admit_checked_item(protected.clone(), prologue),
-        )
-        .unwrap();
-        #[derive(Clone)]
-        struct QuietOutput;
-        impl crate::session::OutputSink for QuietOutput {
-            fn drain(&self) -> Vec<String> {
-                Vec::new()
-            }
-            fn snapshot(&self) -> Vec<String> {
-                Vec::new()
-            }
-        }
-        let mut resident = crate::session::ResidentSession::from_persistent_for_test(
-            frunk::HNil,
-            QuietOutput,
-            session,
-        );
+        let protected = resident.begin_cell_program(program).unwrap().unwrap();
+        let prologue_reservation =
+            crate::session::world_cell_test_support::source_action_with_original(
+                &mut resident,
+                original_source.clone(),
+                |session, _| session.admit_checked_item(protected.clone(), prologue),
+            )
+            .unwrap();
         resident
             .set_run_context(crate::session::SessionRunContext {
                 lexical_scope: execution.private_scope(),
@@ -7969,9 +7897,11 @@ mod tests {
             .lexical_graph()
             .iter()
             .any(|node| node.owner.module == projection.module_name()));
-        assert!(!projection.context().lexical_graph().iter().any(
-            |node| node.owner.module == SessionModule::lib(inherited_generation).module_name()
-        ));
+        assert!(!projection
+            .context()
+            .lexical_graph()
+            .iter()
+            .any(|node| node.owner.module == inherited_module.module_name()));
         assert_eq!(protected.snapshot().compiler_prefix().next_item(), 2);
         let imports = view.turn_imports(&crate::session::SourceImports::new());
         assert!(
@@ -8008,12 +7938,13 @@ mod tests {
             1,
             "repeated transfer retains one exact issued capsule"
         );
-        let projected = execution
-            .view()
+        assert!(!prior_view
+            .exact_declaration_context()
             .unwrap()
-            .clone()
-            .with_compile_inputs(&source_inputs)
-            .unwrap();
+            .lexical_graph()
+            .iter()
+            .any(|node| node.owner.module == prepared_declaration.projection.module_name()));
+        let projected = prior_view.with_compile_inputs(&source_inputs).unwrap();
         assert!(projected
             .exact_declaration_context()
             .unwrap()
@@ -8065,6 +7996,12 @@ mod tests {
             .exact_declaration_context()
             .expect("the local declaration owns its authenticated context")
             .clone();
+        let lexical_root = protected
+            .snapshot()
+            .world()
+            .restoration()
+            .lexical_root()
+            .to_owned();
         let value_items = [replacement, binding, expression];
         assert_eq!(
             actual_value_outputs,
@@ -8147,8 +8084,17 @@ mod tests {
                 protected.snapshot().compiler_prefix().next_item(),
                 item.index() + 1
             );
-            assert!(resident.compile_view_in(execution.private_scope()).unwrap().exact_declaration_context().unwrap().same_authenticated_context(&original_context),
-                "private value overlays must preserve the exact original declaration context and selected acquisitions");
+            let view = resident.compile_view_in(execution.private_scope()).unwrap();
+            let context = view.exact_declaration_context().unwrap();
+            assert_eq!(
+                protected.snapshot().world().restoration().lexical_root(),
+                &lexical_root
+            );
+            assert_eq!(
+                context.compiler_input_roles(),
+                original_context.compiler_input_roles()
+            );
+            assert!(context.recovery_products().contains(&original_product));
         }
         let private_winners = resident
             .public_visibility_snapshot_in(execution.private_scope())

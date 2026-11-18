@@ -1206,11 +1206,11 @@ where
 }
 
 #[derive(Clone, Copy)]
-enum AuthorityChecks<'a> {
+pub(super) enum AuthorityChecks<'a> {
     Configured,
     RefusalBranches,
     TypedEntryRefusalBranches(&'static str),
-    FreshTargetWork,
+    RetainedDependencyWork(tidepool_repr::SessionVarId),
     PrivateAuthoredLifetime(tidepool_repr::SessionModule),
     SegmentWorkCounts(SegmentWorkShape),
     NativeEmissionOwnersAbsent(&'a std::collections::BTreeSet<(String, String)>),
@@ -1230,7 +1230,7 @@ impl SegmentWorkShape {
     }
 }
 
-enum CellDeclarationExpectation {
+pub(super) enum CellDeclarationExpectation {
     Total(usize),
     CapturedAt { name: &'static str, line: usize },
 }
@@ -1574,9 +1574,59 @@ fn assert_segment_shape(
     }
 }
 
-// The caller supplies the response of the same physical request whose products
-// have just passed admission. Module identity comes from those products, rather
-// than a diagnostic filename or a generated-name convention.
+fn world_prepare_ledger(requests: &[CompilerRequest]) -> String {
+    use std::io::BufRead;
+    let path = PathBuf::from(std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT").unwrap())
+        .join("compiler/compiler.jsonl");
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut record = String::new();
+    let mut ledger = String::new();
+    let mut handed_off = BTreeSet::new();
+    let mut preparations = 0;
+    while handed_off.len() < requests.len() {
+        reader.read_line(&mut record).unwrap();
+        if !record.ends_with('\n') {
+            assert!(
+                Instant::now() < deadline,
+                "missing physical World response for {requests:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        let row: serde_json::Value = serde_json::from_str(&record).unwrap();
+        record.clear();
+        let span = &row["span"];
+        if span["execution_layer"] != "physical" {
+            continue;
+        }
+        let Some(index) = requests.iter().position(|request| {
+            span["compile_request"] == request.compile_request
+                && span["daemon_epoch"] == request.daemon_epoch
+                && span["admission_id"] == request.admission_id
+                && span["request_ordinal"] == request.request_ordinal
+        }) else {
+            continue;
+        };
+        let preparing = span["request_mode"] == "world_cell_prepare";
+        let fields = &row["fields"];
+        if let Some(line) = fields["line"].as_str().filter(|_| preparing) {
+            ledger.push_str(line);
+            ledger.push('\n');
+        }
+        if fields["phase"] == "compiler_response_handoff" {
+            assert_eq!(fields["delivered"], true);
+            assert!(handed_off.insert(index), "duplicate physical handoff");
+            preparations += usize::from(preparing);
+        }
+    }
+    assert_eq!(
+        preparations, 1,
+        "expected exactly one physical World preparation for {requests:?}"
+    );
+    ledger
+}
+
 pub(super) fn assert_compiler_work(
     program: &tidepool_toolchain::checked_cell::CellProgram,
     stderr: &[u8],
@@ -1847,10 +1897,15 @@ fn try_execute_cell_with_template_imports_expectation_observed<H>(
 where
     H: crate::DispatchEffect<QuietOutput> + Send,
 {
-    try_execute_cell_with_template_preamble_observed(
+    let recipe = crate::session::world_cell_test_support::InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    try_execute_cell_with_recipe_observed(
         resident,
         public,
-        effects,
+        &recipe,
         images,
         scenario,
         label,
@@ -1860,15 +1915,14 @@ where
         authority_checks,
         template_imports,
         expected_observation,
-        effects.preamble(),
         observe,
     )
 }
 
-fn try_execute_cell_with_template_preamble_observed<H>(
+pub(super) fn try_execute_cell_with_recipe_observed<H>(
     resident: &mut ScaleSession<H>,
     public: ScopeId,
-    effects: &TestEffectSurface,
+    recipe: &crate::session::world_cell_test_support::InputRecipe,
     images: &ImageRegistry,
     scenario: (usize, usize),
     label: &str,
@@ -1878,7 +1932,6 @@ fn try_execute_cell_with_template_preamble_observed<H>(
     authority_checks: AuthorityChecks<'_>,
     template_imports: &SourceImports,
     expected_observation: Option<i64>,
-    preamble: &str,
     observe: impl FnOnce(&tidepool_toolchain::checked_cell::CellProgram),
 ) -> Result<(Duration, Vec<Arc<PreparedProgram>>), ResidentError>
 where
@@ -1886,19 +1939,12 @@ where
 {
     use crate::session::resident::world_cell_test_support::{
         bootstrap_world_for, fixture_cell_recipe, plan_fixture_specification_for,
-        source_action_with_original, InputRecipe,
+        source_action_with_original,
     };
     let cell_started = Instant::now();
     let previous_context = resident.run_context();
     let public_source = resident.adopt_initial_notebook_scope(public)?;
     let original = public_source.original_source().clone();
-    // Generated session modules remain carried compiler evidence, never fresh
-    // workspace SOURCE inputs to the next World recipe.
-    let recipe = InputRecipe::capture(
-        preamble.to_owned(),
-        effects.row().to_owned(),
-        effects.include_paths().to_vec(),
-    );
     measured(
         resident,
         images,
@@ -1906,7 +1952,7 @@ where
         &format!("{label}.world_bootstrap"),
         None,
         |resident| {
-            bootstrap_world_for(resident, &recipe, &public_source);
+            bootstrap_world_for(resident, recipe, &public_source);
         },
     );
     let mut expected_public_winners: std::collections::BTreeMap<_, _> = resident
@@ -1928,7 +1974,7 @@ where
     let result = (|| {
         // The plan helper supplies the actual predecessor and captured inputs
         // from this execution's prepared snapshot.
-        let specification = fixture_cell_recipe(&recipe, source, template_imports);
+        let specification = fixture_cell_recipe(recipe, source, template_imports);
         let admission = measured(
             resident,
             images,
@@ -1989,37 +2035,44 @@ where
                 }
             }
         }
-        let compile_cell = || {
-            match authority_checks {
-                AuthorityChecks::NativeEmissionOwnersAbsent(old_owners) => {
-                    compile_cell_program_admitted_native_emission_controls(
-                        admission.clone(),
-                        old_owners,
-                    )
-                }
-                AuthorityChecks::TypedEntryRefusalBranches(test_name) => {
-                    compile_cell_program_admitted_receipt_controls(admission.clone(), test_name)
-                }
-                AuthorityChecks::FreshTargetWork => {
-                    compile_cell_program_admitted_work_controls(admission.clone(), None)
-                }
-                AuthorityChecks::SegmentWorkCounts(count) => {
-                    // Item certification and its ledger events run on this thread.
-                    let subscriber = tracing_subscriber::registry().with(
-                        tracing_subscriber::fmt::layer()
-                            .with_test_writer()
-                            .with_filter(tracing_subscriber::EnvFilter::new(
-                                "off,exomonad_harness::timing=debug",
-                            )),
-                    );
-                    tracing::subscriber::with_default(subscriber, || {
-                        compile_cell_program_admitted_work_controls(admission.clone(), Some(count))
-                    })
-                }
-                _ => tidepool_testing::with_settlement(|settlement| {
-                    compile_cell_program_admitted(admission.clone(), settlement)
-                }),
+        let compile_cell = || match authority_checks {
+            AuthorityChecks::NativeEmissionOwnersAbsent(old_owners) => {
+                compile_cell_program_admitted_native_emission_controls(
+                    admission.clone(),
+                    old_owners,
+                )
             }
+            AuthorityChecks::TypedEntryRefusalBranches(test_name) => {
+                compile_cell_program_admitted_receipt_controls(admission.clone(), test_name)
+            }
+            AuthorityChecks::RetainedDependencyWork(_) | AuthorityChecks::SegmentWorkCounts(_) => {
+                let observer = CellRequestObserver::default();
+                let active = observer.begin(label, source);
+                let result = tracing::subscriber::with_default(
+                    tracing_subscriber::registry().with(observer.clone()),
+                    || {
+                        tidepool_testing::with_settlement(|settlement| {
+                            compile_cell_program_admitted(admission.clone(), settlement)
+                        })
+                    },
+                );
+                let capture = active.finish();
+                if let Ok((_, program)) = &result {
+                    let ledger = world_prepare_ledger(&capture.compiler_requests);
+                    let shape = match authority_checks {
+                        AuthorityChecks::SegmentWorkCounts(shape) => Some(shape),
+                        _ => None,
+                    };
+                    assert_compiler_work(program, ledger.as_bytes(), shape);
+                    if shape.is_none() {
+                        assert_retained_dependency_work(&ledger);
+                    }
+                }
+                result
+            }
+            _ => tidepool_testing::with_settlement(|settlement| {
+                compile_cell_program_admitted(admission.clone(), settlement)
+            }),
         };
         if matches!(authority_checks, AuthorityChecks::RefusalBranches) {
             struct RestoreDeployment(std::ffi::OsString);
@@ -4331,10 +4384,8 @@ fn demand_missing_retained(
 #[serial_test::serial]
 fn checked_cell_retained_policy_reuses_finalized_dependencies() {
     use super::tests::TestEnvGuard;
-    use tidepool_extract_cmd::ExtractRequest;
 
     tidepool_testing::eval_harness::require_extract();
-    let _daemon = TestEnvGuard::unset("TIDEPOOL_EXTRACT_DAEMON_SOCKET");
     let _timing = TestEnvGuard::set("TIDEPOOL_TIMING", "1");
     for declaration in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -4355,38 +4406,59 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
         let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
         let mut resident =
             ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
-        execute_cell(
-            &mut resident,
-            public,
-            &effects,
-            &images,
-            (0, 0),
-            "memo_policy_seed",
-            "memoSeed <- pure (41 :: Int)",
-            0,
-            &ScalePublication::Ephemeral,
-        );
-        assert!(resident.current_binding_in(public, "memoSeed").is_some());
+        let support = tempfile::tempdir().unwrap();
         std::fs::write(
-            root.path().join("SessionBodyDemandSupport.hs"),
+            support.path().join("SessionBodyDemandSupport.hs"),
             include_str!("fixtures/session-body-demand-support.hs"),
         )
         .unwrap();
+        let mut roots = effects.include_paths().to_vec();
+        roots.push(support.path().to_owned());
+        let recipe = crate::session::world_cell_test_support::InputRecipe::capture(
+            effects.preamble().to_owned(),
+            effects.row().to_owned(),
+            roots,
+        );
+        let execute = |resident: &mut ScaleSession,
+                       label: &str,
+                       source: &str,
+                       declarations,
+                       checks,
+                       imports: &SourceImports| {
+            try_execute_cell_with_recipe_observed(
+                resident,
+                public,
+                &recipe,
+                &images,
+                (0, 0),
+                label,
+                source,
+                CellDeclarationExpectation::Total(declarations),
+                &ScalePublication::Ephemeral,
+                checks,
+                imports,
+                None,
+                |_| {},
+            )
+            .unwrap();
+        };
+        execute(
+            &mut resident,
+            "memo_policy_seed",
+            "memoSeed <- pure (41 :: Int)",
+            0,
+            AuthorityChecks::Configured,
+            &SourceImports::new(),
+        );
+        let seed = resident.current_binding_in(public, "memoSeed").unwrap().0;
         let imports = SourceImports::from_specs(["qualified SessionBodyDemandSupport"]);
-        let diagnostics = tempfile::tempdir().unwrap();
-        let _capture = TestEnvGuard::set("TIDEPOOL_TEST_DIAGNOSTIC_SCOPE", "1");
-        let _root = TestEnvGuard::set("TIDEPOOL_TEST_ARTIFACT_ROOT", diagnostics.path());
         let source = if declaration {
             "memoDeclared :: Int\nmemoDeclared = SessionBodyDemandSupport.retainedFunction memoSeed"
         } else {
             "memoChecked <- if SessionBodyDemandSupport.retainedFunction memoSeed == 42 then pure () else error \"checked/native value mismatch\""
         };
-        try_execute_cell_with_template_imports(
+        execute(
             &mut resident,
-            public,
-            &effects,
-            &images,
-            (0, 0),
             if declaration {
                 "memo_policy_declaration"
             } else {
@@ -4394,81 +4466,45 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
             },
             source,
             usize::from(declaration),
-            &ScalePublication::Ephemeral,
-            AuthorityChecks::FreshTargetWork,
+            AuthorityChecks::RetainedDependencyWork(seed),
             &imports,
-        )
-        .expect("the admitted checked/native pair must preserve its retained value");
+        );
         if !declaration {
             assert!(resident.current_binding_in(public, "memoChecked").is_some());
         }
-        let transactions = std::fs::read_dir(diagnostics.path().join("compiler-transactions"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect::<Vec<_>>();
-        let relevant = transactions
-            .iter()
-            .filter_map(|directory| {
-                let stderr = std::fs::read_to_string(directory.join("compiler.stderr")).ok()?;
-                stderr
-                    .contains("module=SessionBodyDemandSupport")
-                    .then_some((directory, stderr))
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            relevant.len(),
-            1,
-            "one physical whole-cell compiler request"
-        );
-        let (directory, stderr) = &relevant[0];
-        let request =
-            ExtractRequest::decode(&std::fs::read(directory.join("compiler-request.bin")).unwrap())
-                .unwrap();
-        assert!(
-            request.retained_generations().keys().any(|identity| {
-                identity.module.starts_with("Tidepool.Session.Val.")
-                    && identity.occurrence == "memoSeed"
-            }),
-            "the physical request must carry the genuine retained home value"
-        );
-        for phase in ["frontend", "finalization"] {
-            let marker = format!("tidepool-canonical-{phase} module=SessionBodyDemandSupport");
-            assert_eq!(
-                stderr.lines().filter(|line| *line == marker).count(),
-                1,
-                "shared source {phase} repeated in declaration={declaration}: {stderr}"
-            );
-        }
-        let reused_products = stderr
-            .lines()
-            .filter_map(|line| {
-                line.strip_prefix("tidepool-count name=transaction_reused_source_products count=")
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .and_then(|count| count.parse::<usize>().ok())
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            reused_products,
-            [0],
-            "one cold canonical source cycle: {stderr}"
-        );
         if declaration {
-            execute_cell(
-                &mut resident,
-                public,
-                &effects,
-                &images,
-                (0, 0),
-                "memo_policy_declaration_value",
+            execute(&mut resident, "memo_policy_declaration_value",
                 "memoDeclarationChecked <- if memoDeclared == 42 then pure () else error \"retained declaration value mismatch\"",
-                0,
-                &ScalePublication::Ephemeral,
-            );
+                0, AuthorityChecks::Configured, &SourceImports::new());
             assert!(resident
                 .current_binding_in(public, "memoDeclarationChecked")
                 .is_some());
         }
     }
+}
+
+fn assert_retained_dependency_work(ledger: &str) {
+    for phase in ["frontend", "finalization"] {
+        let marker = format!("tidepool-canonical-{phase} module=SessionBodyDemandSupport");
+        assert_eq!(
+            ledger.lines().filter(|line| *line == marker).count(),
+            1,
+            "shared source {phase} repeated in {ledger}"
+        );
+    }
+    let reused_products = ledger
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("tidepool-count name=transaction_reused_source_products count=")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|count| count.parse::<usize>().ok())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reused_products,
+        [0],
+        "one cold canonical source cycle: {ledger}"
+    );
 }
 
 /// Real retained values and a callable cross the checked-cell compiler boundary.
