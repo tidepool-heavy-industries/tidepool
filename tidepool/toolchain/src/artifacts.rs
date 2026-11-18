@@ -2178,6 +2178,12 @@ impl AuthoredNativeSourceSelection {
     }
 }
 
+/// The source evidence for one HOME occurrence selected by its receiving target.
+pub enum PhysicalNativeGroup<'a> {
+    Current(PhysicalCurrentNativeGroup<'a>),
+    Historical(PhysicalHistoricalNativeGroup<'a>),
+}
+
 /// An exact historical HOME occurrence and its recorded Original carrier.
 /// This lends immutable definition facts, never runtime source authority.
 pub struct PhysicalHistoricalNativeGroup<'a> {
@@ -2340,11 +2346,11 @@ impl<'a> ResolvedNativeSourceProducts<'a> {
 
     /// Consume this target's source receipt without reconstructing membership
     /// from code custody or another target's equal linkage completion.
-    pub fn physical_current_for<'s>(
-        &self,
+    pub fn physical_group_for<'s>(
+        &'s self,
         selection: &'s Arc<crate::linked_native::LinkedNativeTarget>,
-        selected: &crate::linked_native::AcquiredNativeCode,
-    ) -> Result<Option<PhysicalCurrentNativeGroup<'s>>, CompileError> {
+        selected: &'s crate::linked_native::AcquiredNativeCode,
+    ) -> Result<PhysicalNativeGroup<'s>, CompileError> {
         self.validate_source_target(selection)?;
         if !selection.owns_acquired(selected) {
             return Err(CompileError::ExtractFailed(
@@ -2369,38 +2375,21 @@ impl<'a> ResolvedNativeSourceProducts<'a> {
                         "native source receipt names another physical row".into(),
                     ));
                 }
-                Ok(Some(PhysicalCurrentNativeGroup { group }))
+                return Ok(PhysicalNativeGroup::Current(PhysicalCurrentNativeGroup {
+                    group,
+                }));
             }
-            Some(crate::linked_native::TargetHomeSource::HistoricalInput) => Ok(None),
-            None => Err(CompileError::ExtractFailed(
-                "selected HOME occurrence lacks target source classification".into(),
-            )),
+            Some(crate::linked_native::TargetHomeSource::HistoricalInput) => {}
+            None => {
+                return Err(CompileError::ExtractFailed(
+                    "selected HOME occurrence lacks target source classification".into(),
+                ));
+            }
         }
-    }
-
-    pub fn physical_historical_for<'s>(
-        &'s self,
-        selection: &'s Arc<crate::linked_native::LinkedNativeTarget>,
-        selected: &'s crate::linked_native::AcquiredNativeCode,
-    ) -> Result<PhysicalHistoricalNativeGroup<'s>, CompileError> {
-        if self.physical_current_for(selection, selected)?.is_some() {
-            return Err(CompileError::ExtractFailed(
-                "native source receipt is current, not historical".into(),
-            ));
-        }
-        let crate::linked_native::NativeCodeGrant::Home {
-            binding: group,
-            product,
-        } = selected.grant()
-        else {
-            return Err(CompileError::ExtractFailed(
-                "historical source receipt is not HOME code".into(),
-            ));
-        };
-        let (binding, entry) = crate::artifact_inventory::SelectedOriginalGroupScope::selected(
+        let (artifact, entry) = crate::artifact_inventory::SelectedOriginalGroupScope::selected(
             self._resolved.artifacts(),
         )
-        .group_acquisition(group)?;
+        .group_acquisition(binding)?;
         let crate::artifact_inventory::ArtifactPayload::Original(original) = &entry.payload else {
             return Err(CompileError::ExtractFailed(
                 "historical source receipt lacks its Original carrier".into(),
@@ -2408,19 +2397,21 @@ impl<'a> ResolvedNativeSourceProducts<'a> {
         };
         if !certified_products::authenticates_original_native_group(
             original,
-            group.original_ordinal,
+            binding.original_ordinal,
             product,
         ) {
             return Err(CompileError::ExtractFailed(
                 "historical source receipt names another physical group".into(),
             ));
         }
-        Ok(PhysicalHistoricalNativeGroup {
-            binding,
-            original,
-            group: product,
-            ordinal: group.original_ordinal,
-        })
+        Ok(PhysicalNativeGroup::Historical(
+            PhysicalHistoricalNativeGroup {
+                binding: artifact,
+                original,
+                group: product,
+                ordinal: binding.original_ordinal,
+            },
+        ))
     }
 
     pub(crate) fn issue(

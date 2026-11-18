@@ -1678,10 +1678,16 @@ fn first_historical_result_site_demand_preserves_original_source() {
             let second_target = second.linked_native_target().unwrap();
             assert!(!Arc::ptr_eq(first_target, second_target));
             assert_eq!(first_group.code().id(), second_group.code().id());
-            first.physical_historical_for(first_target, first_group).unwrap();
-            second.physical_historical_for(second_target, second_group).unwrap();
-            assert!(first.physical_historical_for(second_target, second_group).is_err(), "equal code cannot replace the exact receiving source issuer");
-            assert!(second.physical_historical_for(first_target, first_group).is_err());
+            assert!(matches!(
+                first.physical_group_for(first_target, first_group).unwrap(),
+                tidepool_toolchain::artifacts::PhysicalNativeGroup::Historical(_)
+            ));
+            assert!(matches!(
+                second.physical_group_for(second_target, second_group).unwrap(),
+                tidepool_toolchain::artifacts::PhysicalNativeGroup::Historical(_)
+            ));
+            assert!(first.physical_group_for(second_target, second_group).is_err(), "equal code cannot replace the exact receiving source issuer");
+            assert!(second.physical_group_for(first_target, first_group).is_err());
             assert!(!observed.lock().is_empty(), "selected historical helper must own protected result sites");
         },
     );

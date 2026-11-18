@@ -1607,26 +1607,21 @@ impl<'a> CurrentNativeSources<'a> {
         selected: &tidepool_toolchain::linked_native::AcquiredNativeCode,
     ) -> Result<super::prepared::NativeInstallationSource, super::prepared::PreparedRuntimeError>
     {
-        if let Some(group) = self
-            .products
-            .physical_current_for(selection, selected)
-            .map_err(|error| {
-                super::prepared::PreparedRuntimeError::NativeSourceEvidence(Box::new(error))
-            })?
-        {
-            return Ok(super::prepared::NativeInstallationSource::Current(
-                self.source.for_current_group(group),
-            ));
-        }
+        use tidepool_toolchain::artifacts::PhysicalNativeGroup;
+        use super::prepared::{NativeInstallationSource, PreparedRuntimeError};
+
         let group = self
             .products
-            .physical_historical_for(selection, selected)
-            .map_err(|error| {
-                super::prepared::PreparedRuntimeError::NativeSourceEvidence(Box::new(error))
-            })?;
-        Ok(super::prepared::NativeInstallationSource::Historical(
-            self.historical.select(&group),
-        ))
+            .physical_group_for(selection, selected)
+            .map_err(|error| PreparedRuntimeError::NativeSourceEvidence(Box::new(error)))?;
+        Ok(match group {
+            PhysicalNativeGroup::Current(group) => {
+                NativeInstallationSource::Current(self.source.for_current_group(group))
+            }
+            PhysicalNativeGroup::Historical(group) => {
+                NativeInstallationSource::Historical(self.historical.select(&group))
+            }
+        })
     }
 }
 

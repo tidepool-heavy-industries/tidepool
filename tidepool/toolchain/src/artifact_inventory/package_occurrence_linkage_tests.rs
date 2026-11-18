@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::artifact_inventory::NativeGroupBinding;
 use crate::artifacts::test_support::compile_invocation;
-use crate::artifacts::CompileInvocation;
+use crate::artifacts::{CompileInvocation, PhysicalNativeGroup};
 use crate::linked_native::{
     AcquiredNativeCode, AcquiredNativeImport, LinkedNativeTarget, LinkedNativeTargetImport,
     NativeCodeGrant,
@@ -272,11 +272,12 @@ fn assert_current_handles_are_target_bound(
         let NativeCodeGrant::Home { binding, .. } = acquired.grant() else {
             continue;
         };
-        if sources
-            .physical_current_for(linked, &acquired)
-            .expect("receiving target retains its source receipt")
-            .is_none()
-        {
+        if matches!(
+            sources
+                .physical_group_for(linked, &acquired)
+                .expect("receiving target retains its source receipt"),
+            PhysicalNativeGroup::Historical(_)
+        ) {
             continue;
         }
         let historical = linked
@@ -285,7 +286,7 @@ fn assert_current_handles_are_target_bound(
             .expect("same exact closure lends a historical handle");
         assert!(!linked.owns_acquired(&historical));
         assert!(
-            sources.physical_current_for(linked, &historical).is_err(),
+            sources.physical_group_for(linked, &historical).is_err(),
             "a historical handle cannot borrow receiving Current authority"
         );
         checked += 1;
@@ -566,10 +567,10 @@ fn repeated_fresh_home_targets_reuse_exact_ordinal_bindings() {
             .unwrap();
         for acquired in homes(selected) {
             assert!(
-                sources
-                    .physical_current_for(selected, &acquired)
-                    .unwrap()
-                    .is_some(),
+                matches!(
+                    sources.physical_group_for(selected, &acquired).unwrap(),
+                    PhysicalNativeGroup::Current(_)
+                ),
                 "{target} preserves receiving Current for ordinal {}",
                 home_binding(&acquired).original_ordinal
             );
@@ -584,7 +585,7 @@ fn repeated_fresh_home_targets_reuse_exact_ordinal_bindings() {
         .expect("actual current HOME occurrence");
     assert!(
         left_sources
-            .physical_current_for(&result2, &shared)
+            .physical_group_for(&result2, &shared)
             .is_err(),
         "another target cannot authenticate the same source receipt"
     );
