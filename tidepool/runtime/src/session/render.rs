@@ -186,23 +186,22 @@ impl ExportItem {
     /// `Class(..)` so later instances can see its methods.
     #[must_use]
     pub fn render_entry(&self) -> String {
-        match self {
-            ExportItem::Value { name } => op_wrap(name),
-            ExportItem::Pattern { name } => format!("pattern {}", op_wrap(name)),
-            // A type synonym or family (empty cons) renders as a bare head;
-            // `(..)` is rejected by GHC for synonyms.
-            ExportItem::Type { name, cons } if cons.is_empty() => {
-                let rendered = op_wrap(name);
-                if rendered != *name {
-                    format!("type {rendered}")
-                } else {
-                    rendered
-                }
-            }
-            ExportItem::Type { name, .. } => format!("{}(..)", op_wrap(name)),
-            // A class always exports with `(..)` so methods are visible to instances.
-            ExportItem::Class { name, .. } => format!("{}(..)", op_wrap(name)),
-        }
+        let (name, children) = match self {
+            Self::Value { name } => return op_wrap(name),
+            Self::Pattern { name } => return format!("pattern {}", op_wrap(name)),
+            Self::Type { name, cons } => (name, !cons.is_empty()),
+            Self::Class { name, .. } => (name, true),
+        };
+        let head = op_wrap(name);
+        // GHC accepts a constructor operator such as (:+:)(..) without
+        // ExplicitNamespaces. A variable operator still needs a type prefix.
+        let prefix = if head.starts_with('(') && !(children && head.starts_with("(:")) {
+            "type "
+        } else {
+            ""
+        };
+        let suffix = if children { "(..)" } else { "" };
+        format!("{prefix}{head}{suffix}")
     }
 }
 
@@ -2011,6 +2010,18 @@ mod tests {
         assert!(rendered
             .source
             .contains("import Tidepool.Session.Lib.G1 hiding (pattern PublishedPattern)"));
+    }
+
+    #[test]
+    fn symbolic_type_exports_with_children_select_the_type_namespace() {
+        assert_eq!(ty("%%", &["Pair"]).render_entry(), "type (%%)(..)");
+        let class = ExportItem::Class {
+            name: "%%".into(),
+            methods: vec!["combine".into()],
+        };
+        assert_eq!(class.render_entry(), "type (%%)(..)");
+        assert_eq!(val("%%").render_entry(), "(%%)");
+        assert_eq!(ty(":+:", &[":+:"]).render_entry(), "(:+:)(..)");
     }
 
     #[test]
