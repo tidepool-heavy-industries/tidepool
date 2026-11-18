@@ -7448,9 +7448,7 @@ mod tests {
                 } else {
                     AuthorityChecks::NativeEmissionOwnersAbsent(&old_owners)
                 };
-                let source = format!(
-                    "tiny{index} <- if CheckedTiny.tinyValue == {expected} then pure () else error \"wrong support value\""
-                );
+                let source = format!("tiny{index} <- pure CheckedTiny.tinyValue");
                 scaling_tests::try_execute_cell_with_recipe_observed(
                     &mut resident,
                     public,
@@ -7466,21 +7464,44 @@ mod tests {
                     None,
                     |program| {
                         let products = program.items()[0].native_products().unwrap();
-                        let view = products.artifact_view();
-                        let original = view
+                        let demanded = products.native_source_products().unwrap();
+                        let tiny = demanded
+                            .groups()
+                            .find(|row| {
+                                row.group().group().binders().iter().any(|binder| {
+                                    binder.module == "CheckedTiny"
+                                        && binder.occurrence == "tinyValue"
+                                })
+                            })
+                            .expect("the bind must select the real CheckedTiny.tinyValue group");
+                        let original = products
+                            .artifact_view()
                             .descriptors()
                             .into_iter()
                             .find(|descriptor| {
                                 descriptor.kind == ArtifactKind::OriginalModule
-                                    && descriptor.owner.module == "CheckedTiny"
+                                    && descriptor.id == tiny.binding().binding.artifact()
                             })
                             .unwrap();
-                        assert!(view
-                            .selected_native_groups()
-                            .iter()
-                            .any(|key| key.artifact == original.id));
                         originals.push(original);
                     },
+                )
+                .unwrap();
+                let check = format!("tinyChecked{index} <- if tiny{index} == {expected} then pure () else error \"wrong support value\"");
+                scaling_tests::try_execute_cell_with_recipe_observed(
+                    &mut resident,
+                    public,
+                    recipe,
+                    &images,
+                    (0, 0),
+                    "checked_tiny_value",
+                    &check,
+                    CellDeclarationExpectation::Total(0),
+                    &ScalePublication::Ephemeral,
+                    AuthorityChecks::Configured,
+                    &SourceImports::new(),
+                    None,
+                    |_| {},
                 )
                 .unwrap();
             }
@@ -8007,6 +8028,7 @@ mod tests {
             value_items.len(),
             "every executable item owns its actual produced native certificate"
         );
+        let mut checked_captured_import = false;
         for item in value_items {
             let reservation = crate::session::world_cell_test_support::source_action_with_original(
                 &mut resident,
@@ -8035,24 +8057,29 @@ mod tests {
             proof
                 .validate_settled_native_bindings(snapshot.settled_native_bindings())
                 .unwrap();
-            let mut edited_rows = snapshot
-                .settled_native_bindings()
-                .map(|(name, identity, generation, id)| {
-                    (name.to_owned(), identity.clone(), generation, id)
-                })
-                .collect::<Vec<_>>();
-            if let Some(row) = edited_rows.first_mut() {
-                row.3 ^= 1;
-                assert!(proof
-                    .validate_settled_native_bindings(edited_rows.iter().map(
-                        |(name, identity, generation, id)| (
-                            name.as_str(),
-                            identity,
-                            *generation,
-                            *id
-                        )
-                    ))
-                    .is_err());
+            let required = proof.required_native_imports().collect::<Vec<_>>();
+            proof
+                .validate_required_native_imports(required.iter().copied())
+                .unwrap();
+            if let Some((selected, generation)) = required.iter().find(|(identity, generation)| {
+                snapshot
+                    .settled_native_bindings()
+                    .any(|(_, actual, version, _)| actual == *identity && version == *generation)
+            }) {
+                let edited = required.iter().map(|(identity, version)| {
+                    (
+                        *identity,
+                        if identity == selected {
+                            generation ^ 1
+                        } else {
+                            *version
+                        },
+                    )
+                });
+                assert!(matches!(proof.validate_required_native_imports(edited),
+                    Err(CompileError::CompilerEvidence(cause)) if matches!(cause.as_ref(),
+                        tidepool_toolchain::certified_products::CertificationError::Mismatch("typed native import"))));
+                checked_captured_import = true;
             }
             if item.kind() == tidepool_toolchain::checked_cell::CheckedItemKind::Bind {
                 crate::session::world_cell_test_support::source_action_with_original(
@@ -8095,6 +8122,10 @@ mod tests {
             );
             assert!(context.recovery_products().contains(&original_product));
         }
+        assert!(
+            checked_captured_import,
+            "a later item must demand a completed native value"
+        );
         let private_winners = resident
             .public_visibility_snapshot_in(execution.private_scope())
             .unwrap()
