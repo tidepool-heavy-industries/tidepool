@@ -1177,6 +1177,21 @@ pub(crate) enum CheckedPurpose {
     ActivationPreview,
 }
 
+#[derive(Clone, Copy)]
+enum InspectionPurpose {
+    Query,
+    Reload,
+}
+
+impl InspectionPurpose {
+    fn checked(self) -> CheckedPurpose {
+        match self {
+            Self::Query => CheckedPurpose::Inspection,
+            Self::Reload => CheckedPurpose::ReloadInspection,
+        }
+    }
+}
+
 impl CheckedPurpose {
     /// Every owning encoder emits its complete wire purpose directly.
     pub(crate) const fn wire_tag(self) -> &'static str {
@@ -1475,7 +1490,7 @@ impl ModuleCandidateOffer {
         retained: &[Arc<crate::checked_cell::CheckedValueArtifact>],
     ) -> Result<Self, CompileError> {
         Self::select_inspection_for(
-            CheckedPurpose::Inspection,
+            InspectionPurpose::Query,
             producer,
             include,
             scratch,
@@ -1496,7 +1511,7 @@ impl ModuleCandidateOffer {
         retained: &[Arc<crate::checked_cell::CheckedValueArtifact>],
     ) -> Result<Self, CompileError> {
         Self::select_inspection_for(
-            CheckedPurpose::ReloadInspection,
+            InspectionPurpose::Reload,
             producer,
             include,
             scratch,
@@ -1509,7 +1524,7 @@ impl ModuleCandidateOffer {
     }
 
     fn select_inspection_for(
-        purpose: CheckedPurpose,
+        purpose: InspectionPurpose,
         producer: &[u8],
         include: &[PathBuf],
         scratch: &Path,
@@ -1545,17 +1560,21 @@ impl ModuleCandidateOffer {
         );
         let context = compile_context_with_declarations(context, declarations.clone());
         let authorization = checked_search_authorization(
-            encode_inspection_authorization_for(purpose, &owners, inputs.baseline_authorization()),
+            encode_inspection_authorization_for(
+                purpose.checked(),
+                &owners,
+                inputs.baseline_authorization(),
+            ),
             include,
         )?;
         let selected =
             immutable_candidates_in_context(&declarations, producer, include, scratch, owners)?;
         let root = scratch.join("exact-scope");
         let exact = match purpose {
-            CheckedPurpose::Inspection => {
+            InspectionPurpose::Query => {
                 context.prepare_inspection(&root, producer, Some(authorization))?
             }
-            CheckedPurpose::ReloadInspection => {
+            InspectionPurpose::Reload => {
                 let private =
                     private_native_availability(&declarations, producer, selected.as_deref())?;
                 context.prepare_compilation_with_private_input(
@@ -1564,11 +1583,6 @@ impl ModuleCandidateOffer {
                     Some(authorization),
                     private,
                 )?
-            }
-            _ => {
-                return Err(CompileError::ExtractFailed(
-                    "unexpected checked inspection purpose".into(),
-                ))
             }
         };
         Ok(Self {

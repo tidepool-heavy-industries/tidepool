@@ -5068,7 +5068,8 @@ fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
             offer
         })
         .collect::<Vec<_>>();
-    let projection = CompilerInputProjection::from_issued_entries(&[canonical]).unwrap();
+    let projection =
+        CompilerInputProjection::from_issued_entries(std::slice::from_ref(&canonical)).unwrap();
     let custody = base
         .retain_custody(&views[0])
         .unwrap()
@@ -5159,7 +5160,6 @@ fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
         let cold = context
             .capture_world_primary_inputs(producer.sha256())
             .unwrap();
-        let before = NATIVE_TRANSPORT_LOWERINGS.with(std::cell::Cell::get);
         let inspection_root = tempfile::tempdir().unwrap();
         let inspection = ExactCompileContext::new(Arc::new(context.clone()))
             .prepare_inspection(inspection_root.path(), PRODUCER, None)
@@ -5171,6 +5171,7 @@ fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
             canonical.descriptor.id,
             "the transported interface is the exact selected canonical binding",
         );
+        let before = NATIVE_TRANSPORT_LOWERINGS.with(std::cell::Cell::get);
         let error = NativeCompilerTransport::lower_metadata(cold.inputs())
             .err()
             .expect("finite compiler selection must refuse competing bodies");

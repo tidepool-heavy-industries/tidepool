@@ -5511,16 +5511,42 @@ struct NativeCompilerTransport {
     metadata: Arc<CompilerArtifactMetadata>,
 }
 
+#[derive(Clone, Copy)]
+enum FiniteCompilerPurpose {
+    Compilation,
+    Inspection,
+}
+
 impl NativeCompilerTransport {
     fn lower(inputs: Arc<ExactRequestInputs>) -> Result<Self, CompileError> {
-        let metadata = Self::lower_metadata(inputs.compiler())?;
+        Self::for_purpose(inputs, FiniteCompilerPurpose::Compilation)
+    }
+
+    fn for_purpose(
+        inputs: Arc<ExactRequestInputs>,
+        purpose: FiniteCompilerPurpose,
+    ) -> Result<Self, CompileError> {
+        let metadata = Self::metadata_for(inputs.compiler(), purpose)?;
         Ok(Self { inputs, metadata })
     }
 
+    #[cfg(test)]
     fn lower_metadata(
         inputs: &RequestCompilerInputs,
     ) -> Result<Arc<CompilerArtifactMetadata>, CompileError> {
-        let advertised = inputs.native_selection.candidates.select_all()?;
+        Self::metadata_for(inputs, FiniteCompilerPurpose::Compilation)
+    }
+
+    fn metadata_for(
+        inputs: &RequestCompilerInputs,
+        purpose: FiniteCompilerPurpose,
+    ) -> Result<Arc<CompilerArtifactMetadata>, CompileError> {
+        let advertised = match purpose {
+            FiniteCompilerPurpose::Compilation => {
+                inputs.native_selection.candidates.select_all()?
+            }
+            FiniteCompilerPurpose::Inspection => AdvertisedNativeOriginals::default(),
+        };
         let mut metadata = CompilerArtifactMetadata {
             retained: Arc::clone(&inputs.metadata.retained),
             entries: inputs.metadata.entries.clone(),
@@ -6282,17 +6308,13 @@ impl ExactCompileContext {
         let compiler = self
             .protected_scaffold
             .compiler_inputs(&self.declarations, None)?;
-        let metadata = Arc::new(CompilerArtifactMetadata {
-            retained: Arc::clone(&compiler.metadata.retained),
-            entries: compiler.metadata.entries.clone(),
-        });
         let inputs = ExactRequestInputs::issue(
             Arc::clone(&self.declarations),
             self.protected_scaffold.clone(),
             None,
             compiler,
         );
-        NativeCompilerTransport { inputs, metadata }
+        NativeCompilerTransport::for_purpose(inputs, FiniteCompilerPurpose::Inspection)?
             .prepare(
                 root,
                 producer,
