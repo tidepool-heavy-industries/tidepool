@@ -1372,7 +1372,10 @@ mod tests {
         let mut two_edges = TypeWorkBudget::new(2);
         let mut constructors = family.constructors(&mut two_edges);
         assert_eq!(constructors.next(), Some(Ok(ConstructorId(0))));
-        assert_eq!(constructors.next(), Some(Err(TypeGraphError::TraversalWork)));
+        assert_eq!(
+            constructors.next(),
+            Some(Err(TypeGraphError::TraversalWork))
+        );
         assert_eq!(constructors.next(), None);
     }
 
