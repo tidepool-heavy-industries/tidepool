@@ -503,6 +503,7 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         owner = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(owner)
         for name, expected in {
+            "module_candidates::tests::real_worker_source_boot_products_reuse_and_refuse_changed_boot": "cold_workers",
             "module_candidates::fixture_packets::published_fixture_intent_refuses_malformed_or_combined_selections": "owned",
             "module_candidates::fixture_packets::packet_helpers::source_boot_published_candidate_packet_producer": "packet_helpers",
             "module_candidates::fixture_packets::process_helpers::source_boot_candidate_packet_producer": "process_helpers",
@@ -514,6 +515,10 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         }.items():
             choices = [family for family, policy in contract["families"].items() if owner.family_matches(policy, name)]
             self.assertEqual(choices, [expected], name)
+        cold_workers = contract["families"]["cold_workers"]
+        self.assertEqual(cold_workers["compiler"], "owned-rooted")
+        self.assertEqual(cold_workers["env"]["TIDEPOOL_TEST_COMPILER_ROTATE_AFTER"], "1")
+        self.assertIn("TIDEPOOL_SOURCE_BOOT_FIXTURES", cold_workers["resource_env"])
         self.assertEqual(contract["families"]["packet_helpers"]["compiler"], "owned-rooted")
         self.assertEqual(contract["families"]["process_helpers"]["disposition"], "support_process")
         self.assertEqual(contract["families"]["retained_diagnostics"]["disposition"], "manual_measurement")

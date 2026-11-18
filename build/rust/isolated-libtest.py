@@ -1629,6 +1629,8 @@ def run_one(binary, name, ignored, timeout, record=None, execution_requirement=N
         if artifact_root is None or not frontend:
             raise RuntimeError('owned-resident requires a declared compiler and per-case artifact root')
         options = []
+        if rotation := requirement['env'].get('TIDEPOOL_TEST_COMPILER_ROTATE_AFTER'):
+            options.extend(['--rotate-after', rotation])
         if compiler_workers is not None:
             options.extend(['--workers', str(compiler_workers)])
         for flag, value in (('--foreground-jobs', foreground_jobs), ('--preparation-jobs', preparation_jobs)):

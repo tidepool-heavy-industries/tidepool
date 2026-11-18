@@ -5204,7 +5204,6 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&frontend, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _frontend = TestEnvGuard::set("TIDEPOOL_EXTRACT", &frontend);
-        let _daemon = TestEnvGuard::unset("TIDEPOOL_EXTRACT_DAEMON_SOCKET");
         let unknown = TestEnvGuard::unset("TIDEPOOL_COMPILER_DEPLOYMENT");
         let error = tidepool_testing::with_settlement(|settlement| {
             classify_block(&["let value = 42"], settlement)

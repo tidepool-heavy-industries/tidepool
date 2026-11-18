@@ -898,6 +898,12 @@ def rooted_runtime_inputs(base):
     return inputs
 
 
+def cold_worker_inputs(base):
+    inputs = rooted_runtime_inputs(base)
+    inputs.env.update({"TIDEPOOL_TEST_COMPILER_ROTATE_AFTER": "1", "TIDEPOOL_TEST_TRACE_PROFILE": "full"})
+    return inputs
+
+
 def runtime_arguments(inputs: RuntimeInputs):
     lines = []
     if inputs.env:
@@ -1133,6 +1139,9 @@ def unit_families(package, target):
     if package == "tidepool-runtime":
         observer = "session::turn::scaling_tests::cell_request_observer_tests"
         pure = ["failclass", "render", "span_blocking", "session::render", "session::binding_table", observer]
+        fake_frontend = "session::turn::tests::runtime_classification_refuses_unknown_or_mismatched_deployment_before_worker_body"
+        metadata = "session::inspection::tests::qualified_info_and_browse_share_one_checked_target"
+        hidden_join = "session::resident::world_cell_test_support::source_hidden_join::paired_join_compiles_source_hidden_checked_bind_in_fresh_worker"
         fresh = "session::resident::exact_recovery_acceptance_tests"
         child = fresh + "::process_helpers"
         active_only = "session::resident::activation_input_tests::world_disposal_history"
@@ -1148,8 +1157,10 @@ def unit_families(package, target):
         durable_inputs = rooted_runtime_inputs(base)
         durable_inputs.resource_env["TIDEPOOL_PERFORMANCE_WORKSPACE_ROOT"] = None
         return {
-            "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": pure}),
-            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": ["session", "retained_core_receive_tests", "tests"], "exclude_exact": [retained_policy], "exclude_modules": ["session::render", "session::binding_table", observer, fresh, active_only, world_components, direct_measurements, durable_measurements, packet_replay]}, delegated=True),
+            "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": pure, "exact": [fake_frontend]}),
+            "direct": TestFamily(CompilerOwnership.PORTABLE, base, {"exact": [metadata]}),
+            "cold_workers": TestFamily(CompilerOwnership.OWNED_ROOTED, cold_worker_inputs(base), {"exact": [hidden_join]}, delegated=True),
+            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": ["session", "retained_core_receive_tests", "tests"], "exclude_exact": [retained_policy, fake_frontend, metadata, hidden_join], "exclude_modules": ["session::render", "session::binding_table", observer, fresh, active_only, world_components, direct_measurements, durable_measurements, packet_replay]}, delegated=True),
             "active_only": TestFamily(CompilerOwnership.OWNED_ROOTED, active_inputs, {"modules": [active_only]}, delegated=True),
             "world_component": TestFamily(CompilerOwnership.OWNED_ROOTED, world_component_inputs, {"modules": [world_components], "exact": [retained_policy]}, delegated=True),
             "direct_measurements": TestFamily(CompilerOwnership.PORTABLE, base, {"modules": [direct_measurements]}, FamilyDisposition.MANUAL),
@@ -1242,6 +1253,11 @@ def unit_families(package, target):
             haskell_worker=True,
         )
         activation_renderer_cases = ["artifacts::module_product_tests::activation_renderer_preserves_ordinary_input_group_issuers"]
+        source_boot_case = "module_candidates::tests::real_worker_source_boot_products_reuse_and_refuse_changed_boot"
+        source_boot_inputs = cold_worker_inputs(base)
+        source_boot_resources = "//bridge/haskell:source_boot_cache_fixtures"
+        source_boot_inputs.resource_env["TIDEPOOL_SOURCE_BOOT_FIXTURES"] = "$(location " + source_boot_resources + ")"
+        source_boot_inputs.resources.append(source_boot_resources)
         activation_renderer_inputs = rooted_runtime_inputs(base)
         activation_renderer_inputs.resource_env.update({
             "TIDEPOOL_EFFECTS_SOURCE_ROOT": "$(location //bridge/mcp:effects_generated)",
@@ -1254,7 +1270,8 @@ def unit_families(package, target):
         world_growth = "artifacts::module_product_tests::captured_growth_measurements"
         return {
             "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base),
-                                {"modules": owned_modules, "exclude_exact": activation_renderer_cases, "exclude_modules": [*helpers, *manual, active_only, packet_helpers, world_growth]}),
+                                {"modules": owned_modules, "exclude_exact": [*activation_renderer_cases, source_boot_case], "exclude_modules": [*helpers, *manual, active_only, packet_helpers, world_growth]}),
+            "cold_workers": TestFamily(CompilerOwnership.OWNED_ROOTED, source_boot_inputs, {"exact": [source_boot_case]}),
             "world_growth_measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base),
                 {"modules": [world_growth]}, FamilyDisposition.MANUAL),
             "activation_renderer": TestFamily(CompilerOwnership.OWNED_ROOTED, activation_renderer_inputs,
