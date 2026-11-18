@@ -327,33 +327,23 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         );
     }
     let hidden_module = original.product().owner().module.as_str();
-    for (expression, imports, expected) in [
-        (
-            "makeResult (41 :: Int) :: HiddenResult",
-            SourceImports::new(),
-            "HiddenResult",
-        ),
-        (
-            "HiddenOriginal.answer (41 :: Int)",
-            SourceImports::from_specs([format!("qualified {hidden_module} as HiddenOriginal")]),
-            hidden_module,
-        ),
-    ] {
+    let hidden_import =
+        format!("import qualified {hidden_module} as Probe\nProbe.answer (41 :: Int)");
+    let mut check = |expression: &str| {
         let attempt = begin_execution(&mut resident, &source);
-        let specification = fixture_cell_recipe(&recipe, expression, &imports);
-        let error =
+        let specification = fixture_cell_recipe(&recipe, expression, &SourceImports::new());
+        let checked =
             match plan_fixture_specification_for(&mut resident, specification, attempt.clone()) {
                 Err(WorldInspectionError::Runtime(crate::RuntimeError::Compile(error)))
                 | Err(WorldInspectionError::Runtime(crate::RuntimeError::Session(
                     crate::session::SessionError::Compile(error),
-                ))) => error,
+                ))) => Err(error),
                 Err(other) => panic!("unexpected World plan refusal: {other:?}"),
-                Ok(admission) => {
-                    let failure = tidepool_testing::with_settlement(|settlement| {
-                        turn::compile_cell_program_admitted(admission, settlement)
-                    })
-                    .err()
-                    .expect("hidden owner or wrong nominal type must refuse");
+                Ok(admission) => tidepool_testing::with_settlement(|settlement| {
+                    turn::compile_cell_program_admitted(admission, settlement)
+                })
+                .map(|_| ())
+                .map_err(|failure| {
                     assert!(
                         failure
                             .compiler_close
@@ -361,33 +351,48 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
                             .is_some_and(|close| close.resources_retired()),
                         "{failure:?}"
                     );
-                    let turn::CellCheckCause::Compiler(error) = failure.cause else {
-                        panic!("unexpected checked-cell failure: {failure:?}")
-                    };
-                    error
-                }
+                    match failure.cause {
+                        turn::CellCheckCause::Compiler(error) => error,
+                        other => panic!("unexpected checked-cell failure: {other:?}"),
+                    }
+                }),
             };
-        match error {
-            CompileError::Diagnostics(diagnostics) | CompileError::InputRejected(diagnostics) => {
-                assert!(
-                    diagnostics
-                        .iter()
-                        .any(|diagnostic| diagnostic.message.contains(expected)),
-                    "{expression}: {diagnostics:?}"
-                )
-            }
-            CompileError::SourceAdmission(failure) if expected == hidden_module => {
-                assert_eq!(failure.owner.unit, original.product().owner().unit);
-                assert_eq!(failure.owner.module, original.product().owner().module);
-                assert_eq!(
-                    failure.reason,
-                    tidepool_toolchain::SourceAdmissionRefusal::HiddenOriginalPromotion
-                );
-            }
-            other => panic!("unexpected refusal for {expression}: {other:?}"),
-        }
         resident.retire_scope(attempt.private_scope());
-    }
+        checked
+    };
+    check("import qualified Prelude as Probe\nProbe.id (41 :: Int)")
+        .expect("an ordinary authored import compiles in the same World");
+    let wrong_nominal = check("makeResult (41 :: Int) :: HiddenResult");
+    let Err(CompileError::Diagnostics(diagnostics)) = wrong_nominal else {
+        panic!("expected nominal type mismatch: {wrong_nominal:?}");
+    };
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            let message = &diagnostic.message;
+            message.contains("Couldn't match expected type")
+                && message.contains("with actual type")
+                && message.contains(&format!("{hidden_module}.HiddenResult"))
+                && message.contains(&SessionModule::lib(replacements[0]).module_name())
+        }),
+        "{diagnostics:?}"
+    );
+    let hidden = check(&hidden_import);
+    let Err(CompileError::WorldCellPreparationRefused(refusal)) = hidden else {
+        panic!("expected hidden authored import refusal: {hidden:?}");
+    };
+    assert_eq!(
+        refusal.reason(),
+        tidepool_toolchain::compiler_world::WorldQueryRejection::Unavailable
+    );
+    assert!(!refusal.observation().truncated);
+    let diagnostic: serde_json::Value =
+        serde_json::from_str(refusal.observation().stderr.trim()).unwrap();
+    let message = diagnostic["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("world input acquisition rejected: world carried import\n")
+            && message.ends_with("detail: current source import lacks captured source"),
+        "{message}"
+    );
 
     let binding = begin_execution(&mut resident, &source);
     let (checked, reservation) = compile_single(
