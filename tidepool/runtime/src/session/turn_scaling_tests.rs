@@ -4378,9 +4378,8 @@ fn demand_missing_retained(
     (identity, generation)
 }
 
-/// Exercise Main's actual checked/native pair with a nonempty admitted retained
-/// policy. The generated targets stay fresh; an independent source dependency
-/// is finalized once and reused by the next phase in the same transaction.
+/// Bind and declaration consumers select the same retained seed and reuse the
+/// source version finalized by its cold World preparation.
 #[test]
 #[serial_test::serial]
 fn checked_cell_retained_policy_reuses_finalized_dependencies() {
@@ -4388,121 +4387,109 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
 
     tidepool_testing::eval_harness::require_extract();
     let _timing = TestEnvGuard::set("TIDEPOOL_TIMING", "1");
-    for declaration in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let _cache = TestEnvGuard::set("TIDEPOOL_COMPILE_CACHE_DIR", cache.path());
-        let effects = TestEffectSurface::minimal(&[]).unwrap();
-        let images = Arc::new(ImageRegistry::new());
-        let lib = SessionLib::open(
-            SessionId(1018),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(effects.include_paths().to_vec());
-        let mut persistent = PersistentSession::new(Some(lib), 1024 * 1024);
-        persistent.set_image_registry(images.clone());
-        let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
-        let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
-        let mut resident =
-            ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
-        let support = tempfile::tempdir().unwrap();
-        std::fs::write(
-            support.path().join("SessionBodyDemandSupport.hs"),
-            include_str!("fixtures/session-body-demand-support.hs"),
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let _cache = TestEnvGuard::set("TIDEPOOL_COMPILE_CACHE_DIR", cache.path());
+    let effects = TestEffectSurface::minimal(&[]).unwrap();
+    let images = Arc::new(ImageRegistry::new());
+    let lib = SessionLib::open(
+        SessionId(1018),
+        root.path(),
+        ModuleEnv::standalone_default(),
+    )
+    .unwrap()
+    .with_validation_include(effects.include_paths().to_vec());
+    let mut persistent = PersistentSession::new(Some(lib), 1024 * 1024);
+    persistent.set_image_registry(images.clone());
+    let public = persistent.mint_scope(ScopeId::ROOT).unwrap();
+    let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
+    let mut resident =
+        ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
+    let support = tempfile::tempdir().unwrap();
+    std::fs::write(
+        support.path().join("SessionBodyDemandSupport.hs"),
+        include_str!("fixtures/session-body-demand-support.hs"),
+    )
+    .unwrap();
+    let mut roots = effects.include_paths().to_vec();
+    roots.push(support.path().to_owned());
+    let recipe = crate::session::world_cell_test_support::InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        roots,
+    );
+    let execute = |resident: &mut ScaleSession,
+                   label: &str,
+                   source: &str,
+                   declarations,
+                   checks,
+                   imports: &SourceImports| {
+        try_execute_cell_with_recipe_observed(
+            resident,
+            public,
+            &recipe,
+            &images,
+            (0, 0),
+            label,
+            source,
+            CellDeclarationExpectation::Total(declarations),
+            &ScalePublication::Ephemeral,
+            checks,
+            imports,
+            None,
+            |_| {},
         )
         .unwrap();
-        let mut roots = effects.include_paths().to_vec();
-        roots.push(support.path().to_owned());
-        let recipe = crate::session::world_cell_test_support::InputRecipe::capture(
-            effects.preamble().to_owned(),
-            effects.row().to_owned(),
-            roots,
-        );
-        let execute = |resident: &mut ScaleSession,
-                       label: &str,
-                       source: &str,
-                       declarations,
-                       checks,
-                       imports: &SourceImports| {
-            try_execute_cell_with_recipe_observed(
-                resident,
-                public,
-                &recipe,
-                &images,
-                (0, 0),
-                label,
-                source,
-                CellDeclarationExpectation::Total(declarations),
-                &ScalePublication::Ephemeral,
-                checks,
-                imports,
-                None,
-                |_| {},
-            )
+    };
+    let cold_version = std::cell::OnceCell::new();
+    let imports = SourceImports::from_specs(["qualified SessionBodyDemandSupport"]);
+    let cold_probe = |_: &tidepool_toolchain::checked_cell::CellProgram, ledger: &str| {
+        cold_version
+            .set(assert_retained_dependency_work(ledger, false))
             .unwrap();
-        };
-        let cold_version = std::cell::OnceCell::new();
-        let imports = SourceImports::from_specs(["qualified SessionBodyDemandSupport"]);
-        let cold_probe = |_: &tidepool_toolchain::checked_cell::CellProgram, ledger: &str| {
-            cold_version
-                .set(assert_retained_dependency_work(ledger, false))
-                .unwrap();
-        };
-        execute(
-            &mut resident,
-            "memo_policy_seed",
-            "memoSeed <- pure (SessionBodyDemandSupport.retainedFunction (40 :: Int))",
-            0,
-            AuthorityChecks::CompilerWork(&cold_probe),
-            &imports,
+    };
+    execute(
+        &mut resident,
+        "memo_policy_seed",
+        "memoSeed <- pure (SessionBodyDemandSupport.retainedFunction (40 :: Int))",
+        0,
+        AuthorityChecks::CompilerWork(&cold_probe),
+        &imports,
+    );
+    let seed = resident.current_binding_in(public, "memoSeed").unwrap().0;
+    let warm_probe = |program: &tidepool_toolchain::checked_cell::CellProgram, ledger: &str| {
+        assert!(
+            program.items().iter().any(|item| item
+                .checked_item()
+                .world_selected_runtime_inputs()
+                .inputs()
+                .iter()
+                .any(|input| input.session_var() == seed && input.occurrence() == "memoSeed")),
+            "the checked stage must demand the genuine retained seed"
         );
-        let seed = resident.current_binding_in(public, "memoSeed").unwrap().0;
-        let warm_probe = |program: &tidepool_toolchain::checked_cell::CellProgram, ledger: &str| {
-            assert!(
-                program.items().iter().any(|item| item
-                    .checked_item()
-                    .world_selected_runtime_inputs()
-                    .inputs()
-                    .iter()
-                    .any(|input| input.session_var() == seed && input.occurrence() == "memoSeed")),
-                "the checked stage must demand the genuine retained seed"
-            );
-            assert_eq!(
-                &assert_retained_dependency_work(ledger, true),
-                cold_version.get().unwrap()
-            );
-        };
-        let source = if declaration {
-            "memoDeclared :: Int\nmemoDeclared = SessionBodyDemandSupport.retainedFunction memoSeed"
-        } else {
-            "memoChecked <- if SessionBodyDemandSupport.retainedFunction memoSeed == 42 then pure () else error \"checked/native value mismatch\""
-        };
-        execute(
-            &mut resident,
-            if declaration {
-                "memo_policy_declaration"
-            } else {
-                "memo_policy_native"
-            },
-            source,
-            usize::from(declaration),
-            AuthorityChecks::CompilerWork(&warm_probe),
-            &imports,
+        assert_eq!(
+            &assert_retained_dependency_work(ledger, true),
+            cold_version.get().unwrap()
         );
-        if !declaration {
-            assert!(resident.current_binding_in(public, "memoChecked").is_some());
-        }
-        if declaration {
-            execute(&mut resident, "memo_policy_declaration_value",
-                "memoDeclarationChecked <- if memoDeclared == 42 then pure () else error \"retained declaration value mismatch\"",
-                0, AuthorityChecks::Configured, &SourceImports::new());
-            assert!(resident
-                .current_binding_in(public, "memoDeclarationChecked")
-                .is_some());
-        }
-    }
+    };
+    execute(&mut resident, "memo_policy_native",
+        "memoChecked <- if SessionBodyDemandSupport.retainedFunction memoSeed == 42 then pure () else error \"checked/native value mismatch\"",
+        0, AuthorityChecks::CompilerWork(&warm_probe), &imports);
+    assert!(resident.current_binding_in(public, "memoChecked").is_some());
+    execute(
+        &mut resident,
+        "memo_policy_declaration",
+        "memoDeclared :: Int\nmemoDeclared = SessionBodyDemandSupport.retainedFunction memoSeed",
+        1,
+        AuthorityChecks::CompilerWork(&warm_probe),
+        &imports,
+    );
+    execute(&mut resident, "memo_policy_declaration_value",
+        "memoDeclarationChecked <- if memoDeclared == 42 then pure () else error \"retained declaration value mismatch\"",
+        0, AuthorityChecks::Configured, &SourceImports::new());
+    assert!(resident
+        .current_binding_in(public, "memoDeclarationChecked")
+        .is_some());
 }
 
 fn assert_retained_dependency_work(ledger: &str, warm: bool) -> String {
