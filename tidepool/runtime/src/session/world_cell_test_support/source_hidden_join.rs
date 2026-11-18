@@ -85,6 +85,7 @@ fn inspect_published_nominal_types(
     let injected = view.injected_module_names();
     let queries = [
         InspectionQuery::TypeOf("length (show (makeResult (41 :: Int)))".into()),
+        InspectionQuery::TypeOf("PublicResult :: HiddenResult".into()),
         InspectionQuery::TypeOf("makeResult (41 :: Int) :: HiddenResult".into()),
     ];
     let results = tidepool_testing::with_settlement(|report| {
@@ -112,7 +113,11 @@ fn inspect_published_nominal_types(
         "{results:?}"
     );
     assert!(
-        matches!(&results[1], InspectionResult::Rejected { diagnostic }
+        matches!(&results[1], InspectionResult::Type { display, .. } if display.ends_with("HiddenResult")),
+        "{results:?}"
+    );
+    assert!(
+        matches!(&results[2], InspectionResult::Rejected { diagnostic }
         if diagnostic.contains("HiddenResult")),
         "{results:?}"
     );
