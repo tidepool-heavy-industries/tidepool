@@ -152,7 +152,7 @@ scenario = withScratch $ \work -> do
   source <- either fail pure (renderCellCheckSource checkWrapper checking)
   writeFile checkFile source
   checked <- runPipelineSessionSelected CheckedEnvironment Set.empty GeneralCompile
-    Nothing checkFile [work] Nothing
+    Nothing checkFile [work,"lib"] Nothing
   signatures <- cellCheckedBinderSignatures checked
   unless (any (any (\name -> signatureModule name == originalName
       && signatureOccurrence name == "Box") . signatureNames) signatures) $
