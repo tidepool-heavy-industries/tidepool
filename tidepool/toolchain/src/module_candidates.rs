@@ -3396,7 +3396,6 @@ pub(crate) mod tests {
                 &[work.path().to_path_buf()],
                 |_, _, _| {},
             )
-            .unwrap()
         };
         let assert_origin =
             |artifacts: &crate::artifacts::CompiledArtifacts, expected| {
@@ -3410,38 +3409,33 @@ pub(crate) mod tests {
                         .any(|group| group.owner().module == name && group.origin() != expected));
                 }
             };
-        let cold = compile(0);
+        let cold = compile(0).unwrap();
         assert_origin(&cold, ProductOrigin::Fresh);
-        let warm = compile(1);
+        let warm = compile(1).unwrap();
         assert_origin(&warm, ProductOrigin::Cached);
-        let fresh = compile(2);
+        let fresh = compile(2).unwrap();
         assert_origin(&fresh, ProductOrigin::Cached);
         let boot = work.path().join("CacheEven.hs-boot");
         let original = fs::read(&boot).unwrap();
         fs::write(&boot, b"module CacheEven where\neven' :: Bool -> Bool\n").unwrap();
-        assert!(crate::artifacts::test_support::compile_targets(
-            &format!("{wrapper}\n-- changed boot\n"),
-            &["result"],
-            &[work.path().to_path_buf()],
-            |_, _, _| {}
-        )
-        .is_err());
+        let failure = compile(3).err().expect("incompatible boot interface");
+        let crate::CompileError::Diagnostics(diagnostics) = failure else {
+            panic!("expected a GHC source diagnostic for the changed boot interface: {failure:?}");
+        };
+        assert!(diagnostics
+            .iter()
+            .any(|diag| diag.message.contains("CacheEven.Parity")));
         fs::write(&boot, &original).unwrap();
-        assert_origin(&compile(3), ProductOrigin::Cached);
+        assert_origin(&compile(4).unwrap(), ProductOrigin::Cached);
         fs::write(
             &boot,
             [b"{-# LANGUAGE CPP #-}\n".as_slice(), &original].concat(),
         )
         .unwrap();
-        assert!(crate::artifacts::test_support::compile_targets(
-            &format!("{wrapper}\n-- untracked boot CPP\n"),
-            &["result"],
-            &[work.path().to_path_buf()],
-            |_, _, _| {}
-        )
-        .is_err());
+        // CPP makes the original SCC ineligible for reuse, while this source remains valid.
+        assert_origin(&compile(5).unwrap(), ProductOrigin::Fresh);
         fs::write(&boot, &original).unwrap();
-        assert_origin(&compile(5), ProductOrigin::Cached);
+        assert_origin(&compile(6).unwrap(), ProductOrigin::Cached);
     }
 
     fn digest(bytes: &[u8]) -> String {

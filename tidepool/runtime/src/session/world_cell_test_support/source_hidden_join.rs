@@ -320,9 +320,10 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         .unwrap()
         .shares_target(compiled.prepared()));
     assert!(certification
-        .groups
+        .artifact_view
+        .selected_native_groups()
         .iter()
-        .any(|group| group.owner() == original.product().owner()));
+        .any(|group| group.artifact == original_artifact));
     let mut edited = bound[0].clone();
     edited.name = "edited".into();
     assert!(source_action_with_original(
