@@ -3380,37 +3380,11 @@ pub(crate) mod tests {
     fn real_worker_source_boot_products_reuse_and_refuse_changed_boot() {
         use crate::certified_products::ProductOrigin;
 
-        struct RestoreEnvironment(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for RestoreEnvironment {
-            fn drop(&mut self) {
-                for (name, value) in self.0.drain(..) {
-                    match value {
-                        Some(value) => unsafe { std::env::set_var(name, value) },
-                        None => unsafe { std::env::remove_var(name) },
-                    }
-                }
-            }
-        }
-        let names = [
-            "TIDEPOOL_COMPILE_CACHE_DIR",
-            tidepool_extract_cmd::DAEMON_SOCKET_ENV,
-        ];
-        let _restore = RestoreEnvironment(
-            names
-                .iter()
-                .map(|&name| (name, std::env::var_os(name)))
-                .collect(),
-        );
-        let cache = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
-        unsafe {
-            std::env::set_var("TIDEPOOL_COMPILE_CACHE_DIR", cache.path());
-            // Every invocation below starts a new worker. The test must not
-            // accidentally validate reuse through a surrounding shared daemon.
-            std::env::remove_var(tidepool_extract_cmd::DAEMON_SOCKET_ENV);
-        }
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bridge/haskell/test-source-boot/fixtures");
+        let fixtures = PathBuf::from(
+            std::env::var_os("TIDEPOOL_SOURCE_BOOT_FIXTURES")
+                .expect("declared SOURCE boot fixtures"),
+        );
         for name in ["CacheEven.hs", "CacheEven.hs-boot", "CacheOdd.hs"] {
             fs::copy(fixtures.join(name), work.path().join(name)).unwrap();
         }

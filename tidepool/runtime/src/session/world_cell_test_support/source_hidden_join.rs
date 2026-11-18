@@ -7,7 +7,6 @@ use crate::session::{
     SessionId, SessionLib,
 };
 use crate::CompileError;
-use std::collections::BTreeSet;
 use tidepool_repr::SessionModule;
 
 #[derive(Clone)]
@@ -193,7 +192,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         view.library(),
         Some(SessionModule::lib(original_generation))
     );
-    assert_ne!(view.library().unwrap().module_name(), library_import);
+    assert_ne!(library_import, original.product().owner().module);
     assert!(context
         .lexical_graph()
         .iter()
@@ -203,13 +202,12 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         .iter()
         .all(|node| node.owner.module != original.product().owner().module));
     let original_artifact = context.authored_native_root(original_generation.0).unwrap();
-    let issued_groups = original
+    assert!(original
         .artifact_view()
-        .selected_native_groups()
-        .into_iter()
-        .filter(|key| key.artifact == original_artifact)
-        .collect::<BTreeSet<_>>();
-    assert!(!issued_groups.is_empty());
+        .capture_graph_selection()
+        .native_groups
+        .iter()
+        .any(|group| group.binding.artifact() == original_artifact));
     assert!(context
         .artifact_view()
         .selected_native_groups()
@@ -217,10 +215,6 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         .all(|key| key.artifact != original_artifact));
     let published_digest = context.semantic_sha256();
 
-    // This compiler-only observation deliberately starts a fresh direct worker.
-    // World execution below continues through its actual resident endpoint.
-    let socket = std::env::var_os(tidepool_extract_cmd::DAEMON_SOCKET_ENV);
-    std::env::remove_var(tidepool_extract_cmd::DAEMON_SOCKET_ENV);
     let imports = view.turn_imports(&SourceImports::new());
     let include = view.include_paths(&recipe.include);
     let include = include.iter().map(PathBuf::as_path).collect::<Vec<_>>();
@@ -276,11 +270,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
             report,
         )
     });
-    match socket {
-        Some(socket) => std::env::set_var(tidepool_extract_cmd::DAEMON_SOCKET_ENV, socket),
-        None => {}
-    }
-    let inspected = inspected.expect("fresh direct worker reads the retained joined interfaces");
+    let inspected = inspected.expect("fresh compiler worker reads the retained joined interfaces");
     assert!(matches!(&inspected[0], InspectionResult::Type { .. }));
     assert!(matches!(&inspected[1], InspectionResult::Type { display, .. } if display == "Int"));
     assert!(matches!(&inspected[2], InspectionResult::Type { .. }));
@@ -300,7 +290,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         Ok(results) => assert!(results.iter().all(|result| matches!(result, InspectionResult::Rejected { diagnostic } if diagnostic.contains(&original.product().owner().module)))),
         other => panic!("hidden original import must reach lexical refusal: {other:?}"),
     }
-    eprintln!("fresh direct worker: retained interface succeeds; replacement nominal and hidden owner refuse");
+    eprintln!("fresh compiler worker: retained interface succeeds; replacement nominal and hidden owner refuse");
 
     let binding = begin_execution(&mut resident, &source);
     let (checked, reservation) = compile_single(

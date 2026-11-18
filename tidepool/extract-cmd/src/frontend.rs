@@ -2143,15 +2143,19 @@ mod tests {
 
     #[test]
     fn owned_compiler_workers_flow_to_existing_admission_command() {
-        for (options, expected) in [
-            (vec![], 1),
-            (vec!["--workers", "1"], 1),
-            (vec!["--workers", "2"], 2),
+        for (options, expected, rotation) in [
+            (vec![], 1, None),
+            (vec!["--workers", "1"], 1, None),
+            (vec!["--workers", "2", "--rotate-after", "3"], 2, Some(3)),
         ] {
             let mut args = vec![OsString::from("/tmp/owned")];
             args.extend(options.into_iter().map(OsString::from));
             args.extend(["--", "/selected/child", "--child-option"].map(OsString::from));
             let invocation = parse_owned_invocation(&args).unwrap();
+            assert_eq!(
+                invocation.rotate_after.map(std::num::NonZeroUsize::get),
+                rotation
+            );
             assert_eq!(invocation.root, OsStr::new("/tmp/owned"));
             let OwnedAction::Workload {
                 program,
@@ -2179,6 +2183,8 @@ mod tests {
             );
         }
         for options in [
+            vec!["--rotate-after", "0", "--", "child"],
+            vec!["--rotate-after", "1", "--rotate-after", "2", "--", "child"],
             vec!["--workers", "0", "--", "child"],
             vec!["--workers", "-1", "--", "child"],
             vec!["--workers", "18446744073709551616", "--", "child"],
