@@ -607,6 +607,7 @@ fn worker_count(count: u64) -> Result<usize, FrontendError> {
 struct OwnedInvocation<'a> {
     root: &'a OsStr,
     workers: usize,
+    rotate_after: Option<std::num::NonZeroUsize>,
     allowances: crate::CompilerJobAllowances,
     action: OwnedAction<'a>,
 }
@@ -622,18 +623,20 @@ enum OwnedAction<'a> {
 fn parse_owned_invocation(args: &[OsString]) -> Result<OwnedInvocation<'_>, FrontendError> {
     let usage = || {
         FrontendError::Usage(
-        "--owned-daemon-run ROOT [--workers N] [--foreground-jobs N] [--preparation-jobs N] -- PROGRAM [ARGS]".into(),
+        "--owned-daemon-run ROOT [--rotate-after N] [--workers N] [--foreground-jobs N] [--preparation-jobs N] -- PROGRAM [ARGS]".into(),
     )
     };
     let (root, mut remaining) = args.split_first().ok_or_else(usage)?;
     let mut workers = None;
     let mut allowances = crate::CompilerJobAllowances::default();
+    let mut rotate_after = None;
     while remaining.first().is_some_and(|arg| arg != "--") {
         let [flag, count, rest @ ..] = remaining else {
             return Err(usage());
         };
         let selected = match flag.to_str() {
             Some("--workers") if workers.is_none() => &mut workers,
+            Some("--rotate-after") if rotate_after.is_none() => &mut rotate_after,
             Some("--foreground-jobs") if allowances.foreground.is_none() => {
                 &mut allowances.foreground
             }
@@ -645,7 +648,7 @@ fn parse_owned_invocation(args: &[OsString]) -> Result<OwnedInvocation<'_>, Fron
         let flag = flag.to_str().unwrap();
         let mut count = std::iter::once(count);
         let count = number(&mut count, flag)?;
-        *selected = Some(if flag == "--workers" {
+        *selected = Some(if matches!(flag, "--workers" | "--rotate-after") {
             let count = usize::try_from(count)
                 .map_err(|_| FrontendError::Usage(format!("{flag} is too large")))?;
             std::num::NonZeroUsize::new(count)
@@ -666,6 +669,7 @@ fn parse_owned_invocation(args: &[OsString]) -> Result<OwnedInvocation<'_>, Fron
     Ok(OwnedInvocation {
         root,
         workers: workers.map_or(1, std::num::NonZeroUsize::get),
+        rotate_after,
         allowances,
         action: OwnedAction::Workload {
             program,
@@ -699,6 +703,7 @@ fn owned_daemon_serve(args: &[OsString]) -> Result<u8, FrontendError> {
     config.persistent = true;
     owned_daemon(OwnedInvocation {
         root,
+        rotate_after: None,
         workers: config.workers.unwrap_or(1),
         allowances: crate::CompilerJobAllowances {
             foreground: config.foreground_jobs.and_then(std::num::NonZeroUsize::new),
@@ -728,6 +733,7 @@ fn owned_daemon(invocation: OwnedInvocation<'_>) -> Result<u8, FrontendError> {
     let OwnedInvocation {
         root,
         workers,
+        rotate_after,
         allowances,
         action: owned_action,
     } = invocation;
@@ -832,8 +838,11 @@ fn owned_daemon(invocation: OwnedInvocation<'_>) -> Result<u8, FrontendError> {
         };
         owner.report.socket_path = Some(socket.clone());
         let daemon_log = File::create(root.join("daemon.stderr.log")).map_err(FrontendError::Io)?;
-        let arguments =
+        let mut arguments =
             crate::persistent_daemon_arguments(&socket, &log, run_id, workers, rss, allowances);
+        if let Some(limit) = rotate_after {
+            arguments.extend([OsString::from("--rotate-after"), limit.to_string().into()]);
+        }
         let mut command = owned_timing_command(&frontend, profile);
         let (mut owner_control, daemon_control) =
             std::os::unix::net::UnixStream::pair().map_err(FrontendError::Io)?;
