@@ -748,27 +748,21 @@ impl PersistentSession {
         }
         let private = private_visibility;
         let lib = self.lib();
-        let chain = lib.log.chain_from_root(private.declaration_tip);
-        let start = if admitted.declaration_tip == Generation(0) {
-            0
-        } else {
-            chain
-                .iter()
-                .position(|generation| *generation == admitted.declaration_tip)
-                .ok_or_else(|| {
-                    invalid_at(
-                        &lib.root,
-                        "private declaration suffix does not descend from its admitted base",
-                    )
-                })?
-                + 1
-        };
+        let suffix = lib
+            .log
+            .suffix_after(admitted.declaration_tip, private.declaration_tip)?
+            .ok_or_else(|| {
+                invalid_at(
+                    &lib.root,
+                    "private declaration suffix does not descend from its admitted base",
+                )
+            })?;
         let private_base = tip(lib, admitted.declaration_tip)?;
-        let mut writes = Vec::new();
-        for generation in &chain[start..] {
+        let mut writes = Vec::with_capacity(suffix.len());
+        for generation in suffix {
             let evidence = lib
                 .log
-                .certified_authored_arc_at(*generation)
+                .certified_authored_arc_at(generation)
                 .ok_or_else(|| {
                     invalid_at(
                         &lib.root,
@@ -777,7 +771,7 @@ impl PersistentSession {
                 })?;
             let turn = lib
                 .log
-                .turn(*generation)
+                .turn(generation)
                 .ok_or(SessionError::StaleStagedDeclaration)?
                 .clone();
             let retractions =
@@ -789,7 +783,7 @@ impl PersistentSession {
                 .native_sources
                 .for_declaration(&evidence)?;
             writes.push(AuthoredWrite {
-                generation: *generation,
+                generation,
                 turn,
                 evidence,
                 native_source,

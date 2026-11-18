@@ -831,17 +831,43 @@ impl DeclLog {
     /// module) can build its own scope-keyed folds (e.g. `decl_value_names_in`)
     /// on the same walk.
     pub(crate) fn chain_from_root(&self, tip: Generation) -> Vec<Generation> {
-        let mut chain = Vec::new();
-        let mut cur = (tip.0 > 0).then_some(tip);
-        while let Some(g) = cur {
-            chain.push(g);
-            cur = self
-                .turn(g)
-                .expect("scope tip must reference a committed declaration")
-                .parent;
+        self.suffix_after(Generation(0), tip)
+            .expect("scope tip must reference a committed declaration chain")
+            .expect("the root is an ancestor of every declaration")
+    }
+
+    /// Oldest-first changes after `base` through `tip`. Two committed tips on
+    /// different branches have no such suffix. An uncommitted turn is an error.
+    pub(super) fn suffix_after(
+        &self,
+        base: Generation,
+        mut tip: Generation,
+    ) -> Result<Option<Vec<Generation>>, super::SessionError> {
+        if base.0 != 0 && self.turn(base).is_none() {
+            return Err(super::SessionError::StaleStagedDeclaration);
         }
-        chain.reverse();
-        chain
+        let mut suffix = Vec::new();
+        while tip != base {
+            if tip == Generation(0) {
+                return Ok(None);
+            }
+            let turn = self
+                .turn(tip)
+                .ok_or(super::SessionError::StaleStagedDeclaration)?;
+            if let Some(parent) = turn.parent {
+                if parent.0 == 0 || parent.0 >= tip.0 {
+                    return Err(super::DeclarationFactsFailure::InvalidParent {
+                        generation: tip,
+                        parent,
+                    }
+                    .into());
+                }
+            }
+            suffix.push(tip);
+            tip = turn.parent.unwrap_or(Generation(0));
+        }
+        suffix.reverse();
+        Ok(Some(suffix))
     }
 
     /// The currently in-scope declaration heads (value/type/class names) paired
@@ -2496,6 +2522,29 @@ mod tests {
         assert!(log.is_reserved(reserved));
         assert!(log.turn(reserved).is_none());
         assert_eq!(log.reserve(), Generation(4));
+    }
+
+    #[test]
+    fn publication_suffix_preserves_retraction_order_and_distinguishes_missing_turns() {
+        let mut log = DeclLog::new();
+        let base = push_chained(&mut log, turn("x = 1", vec![val("x")]));
+        let withdrawal = push_chained(&mut log, retract_turn(&["x"]));
+        let rebound = push_chained(&mut log, turn("x = 2", vec![val("x")]));
+        let mut sibling = turn("y = 3", vec![val("y")]);
+        sibling.parent = Some(base);
+        let sibling = log.push(sibling);
+
+        assert_eq!(log.suffix_after(base, rebound).unwrap(), Some(vec![withdrawal, rebound]));
+        assert_eq!(log.suffix_after(base, base).unwrap(), Some(Vec::new()));
+        assert_eq!(log.suffix_after(sibling, rebound).unwrap(), None);
+
+        let reserved = log.reserve();
+        for (base, tip) in [(base, reserved), (reserved, rebound), (reserved, reserved)] {
+            assert!(matches!(
+                log.suffix_after(base, tip),
+                Err(super::super::SessionError::StaleStagedDeclaration)
+            ));
+        }
     }
 
     #[test]
