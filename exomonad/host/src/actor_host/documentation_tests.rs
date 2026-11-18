@@ -4286,7 +4286,7 @@ async fn selected_nominal_capture_excludes_ambient_sibling_from_native_notebook(
         let hidden = dispatch_haskell_script(target.policy.as_ref(),
             "let ambientNominalWitness = Nothing :: Maybe AmbientNominal").await;
         super::test_campaign::require_ghc_compile_rejection(
-            &hidden, &["type constructor or class", "AmbientNominal"],
+            &hidden, &["Not in scope: type constructor or class", "AmbientNominal"],
         ).unwrap_or_else(|error| panic!("{error}: {hidden}"));
         let reply = dispatch_haskell_script(target.policy.as_ref(),
             "case sessionInput of SelectedNominal value -> respond (value + 1)").await;
