@@ -1294,17 +1294,17 @@ fn retained_function_and_redefined_body_survive_a_rejected_edit_on_cold_replay()
     use super::super::tests::TestEnvGuard;
     use tidepool_toolchain::declaration_join::ExportNamespace;
 
-    let first = "notebookF x = (x :: Int) + 1";
-    let second = "notebookF x = (x :: Int) * 3";
-    let retain = "oldNotebookF <- pure notebookF";
-    let apply = "segmentRecord (oldNotebookF 7)\nsegmentRecord (notebookF 7)";
+    let first = "f x = (x :: Int) + 1";
+    let second = "f x = (x :: Int) * 2";
+    let retain = "old <- pure f";
+    let apply = "segmentRecord (old 10)\nsegmentRecord (f 10)";
     let oracle = ghc_trace(&format!("let {first}\n{retain}\nlet {second}\n{apply}"));
-    assert_eq!(oracle, [8, 21]);
+    assert_eq!(oracle, [11, 20]);
 
     let owner = |session: &SemanticSession| {
         session
             .resident
-            .exact_exports_in_namespace(session.public, ExportNamespace::Value, &["notebookF"])
+            .exact_exports_in_namespace(session.public, ExportNamespace::Value, &["f"])
             .unwrap()
             .source_module()
             .expect("an authored function has a published source module")
@@ -1328,7 +1328,7 @@ fn retained_function_and_redefined_body_survive_a_rejected_edit_on_cold_replay()
         let rejected = session
             .execute(
                 "rejected_replacement",
-                "segmentRecord 999\nnotebookF x = (x :: Int) + True",
+                "segmentRecord 999\nf x = (x :: Int) + True",
                 1,
             )
             .unwrap_err();
@@ -1348,8 +1348,10 @@ fn retained_function_and_redefined_body_survive_a_rejected_edit_on_cold_replay()
         session.execute("apply_both_bodies", apply, 0).unwrap();
         assert_eq!(session.observed(), oracle);
 
+        // Qualified calls observe which published declaration each module exposes.
+        // Physical installation provenance is checked by the historical source-site test.
         let qualified = format!(
-            "segmentRecord ({}.notebookF 7)\nsegmentRecord ({}.notebookF 7)",
+            "segmentRecord ({}.f 10)\nsegmentRecord ({}.f 10)",
             first_owner.module_name(),
             second_owner.module_name(),
         );
