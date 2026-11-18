@@ -3,5 +3,3 @@ module SessionDecls where
 import Prelude
 {{CELL_IMPORTS}}
 {{TURN}}
-__result :: IO ()
-__result = pure ()

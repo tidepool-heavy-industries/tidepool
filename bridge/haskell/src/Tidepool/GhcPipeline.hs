@@ -269,7 +269,7 @@ import Tidepool.HomeProducts
   , validateCandidateInterfaceRequirements, validateCapturedAdmittedCore )
 import Tidepool.CompileInputPolicy (pluginInputIssues)
 import Tidepool.PlannedDeclaration
-  ( PlannedDeclaration, plannedModule, plannedSource, plannedSourceImports, plannedSourceLineOffset, plannedCheckPlan, certifyPlannedDeclaration, plannedOriginalOwner, preparePlannedDeclaration, originalDeclarationWrapper, replaceTemplateModuleHeader, PlannedDeclarationInventory, plannedDeclarationImportInventory )
+  ( PlannedDeclaration, plannedModule, plannedSource, plannedSourceImports, plannedSourceLineOffset, plannedCheckPlan, certifyPlannedDeclaration, plannedOriginalOwner, preparePlannedDeclaration, installPlannedDeclaration, originalDeclarationWrapper, replaceTemplateModuleHeader, PlannedDeclarationInventory, plannedDeclarationImportInventory )
 import Tidepool.DeclarationJoin (DeclarationExport)
 import Tidepool.CheckedPrefixImports
   ( refineParsedDeclarationImports, refineProgramDeclarationImports, selectedImportNames
@@ -3523,7 +3523,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   let declarationImports = previousImports ++ map plannedDeclarationImportInventory inventories
       refineDeclarationImports environment parsed = do
         local <- case originalPurpose purpose of
-          OriginalDeclarationCompile -> refineParsedDeclarationImports environment parsed
+          OriginalDeclarationCompile -> refineOriginalDeclaration purpose environment parsed
           _ -> pure parsed
         refineProgramDeclarationImports declarationImports environment local
   accumulated <- liftIO (newIORef privateInputs)
@@ -4854,10 +4854,19 @@ nativeParsedModuleFor parsed = do
   driver <- either (fail . show) pure (matchDriverImports syntax parsed)
   pure (unannotatedModule (beginImportRefinement driver))
 
+refineOriginalDeclaration :: CompilePurpose -> HscEnv -> NativeParsedModule -> IO NativeParsedModule
+refineOriginalDeclaration purpose env parsed = do
+  original <- case worldPlannedDeclaration purpose of
+    Just planned -> mapNativeModule (installPlannedDeclaration planned) parsed
+    Nothing -> pure parsed
+  refineParsedDeclarationImports env original
+
 transformFor :: CompilePurpose -> ModuleName -> HscEnv -> ModSummary -> NativeParsedModule -> IO NativeParsedModule
 transformFor GeneralCompile _ _ _ = pure
 transformFor WorldSegmentCompile _ _ _ = pure
-transformFor (WorldPlannedDeclarationCompile _) target env summary = transformFor OriginalDeclarationCompile target env summary
+transformFor purpose@(WorldPlannedDeclarationCompile _) target env summary
+  | ms_mod_name summary == target = refineOriginalDeclaration purpose env
+  | otherwise = pure
 transformFor OriginalDeclarationCompile target env summary
   | ms_mod_name summary == target = refineParsedDeclarationImports env
   | otherwise = pure
@@ -5338,7 +5347,7 @@ resolveWorldModuleInputs plan authority support admitted = do
     quoteInputs = worldModuleQuoteInputs parsedDemand (wmpImportBasis plan) accumulated
     refineDeclarationImports env parsed = do
       local <- case originalPurpose (wmpPurpose plan) of
-        OriginalDeclarationCompile -> refineParsedDeclarationImports env parsed
+        OriginalDeclarationCompile -> refineOriginalDeclaration (wmpPurpose plan) env parsed
         _ -> pure parsed
       refineProgramDeclarationImports (wmpDeclarationImports plan) env local
 

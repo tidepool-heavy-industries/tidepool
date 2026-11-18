@@ -9,5 +9,3 @@ import Foreign as Selected (Box(..))
 {{CELL_IMPORTS}}
 {{COMPILER_DEFAULTS}}
 {{TURN}}
-__result :: ()
-__result = ()

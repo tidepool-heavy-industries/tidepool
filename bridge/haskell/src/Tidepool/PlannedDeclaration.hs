@@ -4,7 +4,7 @@
 module Tidepool.PlannedDeclaration
   ( PlannedDeclaration, plannedModule, plannedSource, plannedSourceImports, plannedSourceLineOffset, plannedCheckPlan
   , PlannedDeclarationRejection(..), preparePlannedDeclaration, replaceTemplateModuleHeader
-  , originalDeclarationWrapper
+  , originalDeclarationWrapper, installPlannedDeclaration
   , PlannedDeclarationInventory, plannedExports, plannedInstances
   , plannedOriginalOwner, plannedInterfaceFingerprint, plannedSourceMatches, plannedFamilyClosure
   , renderPlannedDeclarationInventory
@@ -19,6 +19,11 @@ import Data.Char (isSpace)
 import Data.List (intercalate, isPrefixOf, nub, sort, tails)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import GHC (ParsedSource)
+import GHC.Hs
+import GHC.Types.Basic (Boxity(Boxed))
+import GHC.Types.Name.Reader (mkRdrUnqual)
+import GHC.Types.SrcLoc (GenLocated(..), noSrcSpan, unLoc)
 import GHC.Core.Coercion.Axiom (coAxiomName)
 import GHC.Core.FamInstEnv (FamInst(..))
 import GHC.Driver.Env (HscEnv, hsc_HPT, hsc_HUG, hscEPS, hsc_home_unit)
@@ -32,7 +37,7 @@ import GHC.Unit.Module.ModIface (mi_module, mi_src_hash, mi_iface_hash, mi_final
 import GHC.Unit.Types (unitString)
 import GHC.Utils.Fingerprint (Fingerprint, fingerprintByteString)
 import GHC.Types.Name.Occurrence
-  ( isSymOcc, mkTcOcc, mkVarOcc, mkDataOcc )
+  ( mkTcOcc, mkVarOcc, mkDataOcc )
 import Tidepool.Binders
   ( CellSourcePlan(..), CellAnalysisItem(..), CellAnalysisSourceItem(..), CellSourceSpan(..)
   , StmtBinders(..), TurnKind(..), ExportItem(..)
@@ -59,7 +64,7 @@ data PlannedDeclaration = PlannedDeclaration
   , plannedSourceImports :: ImportRendering
   , plannedSourceLineOffset :: Int
   , plannedCheckPlan :: CellSourcePlan
-  , authoredHeads :: [(DeclarationKind, ExportNamespace, String, Maybe String)]
+  , plannedExportItems :: [ExportItem]
   } deriving (Eq, Show)
 
 data PlannedDeclarationRejection
@@ -81,7 +86,7 @@ originalDeclarationWrapper template = do
   let stripped = T.replace (T.pack "{{CELL_PRAGMAS}}") T.empty prefix
   unless (not (T.pack "{{" `T.isInfixOf` T.replace (T.pack "{{CELL_IMPORTS}}") T.empty stripped))
     (Left "original declaration wrapper has an unknown placeholder")
-  pure (T.unpack stripped ++ "\n{{TURN}}\n__result :: ()\n__result = ()\n")
+  pure (T.unpack stripped ++ "\n{{TURN}}\n")
 
 data PlannedDeclarationInventory = PlannedDeclarationInventory
   { plannedExports :: [DeclarationExport]
@@ -162,15 +167,14 @@ preparePlannedDeclaration reserved wrapper plan = do
   unless (occurrences "{{TURN}}" wrapper == 1)
     (Left InvalidTurnPlaceholder)
   let exports = nub (sbDeclItems (cellAnalysisVerdict declaration))
-      heads = nub (map exportHead exports)
+      heads = nub (map plannedHead exports)
   unless (all (\(_,_,name,_) -> name /= scaffoldTargetName) heads)
     (Left ReservedResultDeclaration)
-  let headerPragmas = ["{-# LANGUAGE ExplicitNamespaces #-}" | any symbolicTypeHead exports]
-      header = "module " ++ reserved ++ " (" ++ intercalate ", " (map renderExport exports) ++ ") where"
+  let header = "module " ++ reserved ++ " where"
   originalWrapper <- either (Left . InvalidOriginalHeader) Right
     (replaceTemplateModuleHeader header wrapper)
   (source,lineOffset) <- either (Left . InvalidOriginalRendering) Right
-    (renderDeclarationForTemplateWithImports headerPragmas originalWrapper
+    (renderDeclarationForTemplateWithImports originalWrapper
       (DeclarationSource (cellPlanPrologue plan) (cellAnalysisSource declaration)))
   let cleared item
         | sbKind (cellAnalysisVerdict item) == KDecl = item {cellAnalysisSource = ""}
@@ -186,28 +190,39 @@ preparePlannedDeclaration reserved wrapper plan = do
         , cellPlanStructuralDisplayDeclarations = ""
         , cellPlanStructuralDisplayTargets = []
         }
-  pure (PlannedDeclaration reserved (importRenderingSource source) source lineOffset check heads)
+  pure (PlannedDeclaration reserved (importRenderingSource source) source lineOffset check exports)
   where
     occurrences needle = length . filter (needle `isPrefixOf`) . tails
-    exportHead (EValue name) = (ValueDeclaration, ValueNamespace, name, Nothing)
-    exportHead (EPattern name) = (ValueDeclaration, ConstructorNamespace, name, Nothing)
-    exportHead (EType name _) = (TypeDeclaration, TypeNamespace, name, Nothing)
-    exportHead (EClass name _) = (ClassDeclaration, TypeNamespace, name, Nothing)
-    renderExport (EValue name) = renderName mkVarOcc name
-    renderExport (EPattern name) = "pattern " ++ renderName mkDataOcc name
-    renderExport (EType name children) = renderTypeHead name
-      ++ if null children then "" else "(..)"
-    renderExport (EClass name _) = renderTypeHead name ++ "(..)"
-    symbolicTypeHead item = case item of
-      EType name _ -> isSymOcc (mkTcOcc name)
-      EClass name _ -> isSymOcc (mkTcOcc name)
-      _ -> False
-    renderTypeHead name
-      | isSymOcc (mkTcOcc name) = "type (" ++ name ++ ")"
-      | otherwise = name
-    renderName occurrence name
-      | isSymOcc (occurrence name) = "(" ++ name ++ ")"
-      | otherwise = name
+
+plannedHead :: ExportItem -> (DeclarationKind, ExportNamespace, String, Maybe String)
+plannedHead (EValue name) = (ValueDeclaration, ValueNamespace, name, Nothing)
+plannedHead (EPattern name) = (ValueDeclaration, ConstructorNamespace, name, Nothing)
+plannedHead (EType name _) = (TypeDeclaration, TypeNamespace, name, Nothing)
+plannedHead (EClass name _) = (ClassDeclaration, TypeNamespace, name, Nothing)
+
+-- The source exports its own declarations under their authored language flags.
+-- Native preparation additionally needs a private unit root. Install its binder
+-- and the namespace-preserving export list together, before GHC renames either.
+installPlannedDeclaration :: PlannedDeclaration -> ParsedSource -> IO ParsedSource
+installPlannedDeclaration planned (L location parsed) = do
+  unless (fmap (moduleNameString . unLoc) (hsmodName parsed) == Just (plannedModule planned))
+    (fail "planned declaration transform has a different owner")
+  pure (L location parsed
+    { hsmodExports = Just (noLocA (map exportItem (plannedExportItems planned)))
+    , hsmodDecls = hsmodDecls parsed ++ [noLocA (ValD noExtField (unLoc binding))]
+    })
+  where
+    binding = mkHsVarBind noSrcSpan (mkRdrUnqual (mkVarOcc scaffoldTargetName))
+      (noLocA (ExplicitTuple noAnn [] Boxed))
+    wrapped occurrence = noLocA (IEName noExtField (noLocA (mkRdrUnqual occurrence)))
+    exportItem :: ExportItem -> LIE GhcPs
+    exportItem (EValue name) = noLocA (IEVar Nothing (wrapped (mkVarOcc name)) Nothing)
+    exportItem (EPattern name) = noLocA (IEVar Nothing
+      (noLocA (IEPattern noAnn (noLocA (mkRdrUnqual (mkDataOcc name))))) Nothing)
+    exportItem (EType name []) = noLocA (IEThingAbs Nothing (wrapped (mkTcOcc name)) Nothing)
+    exportItem (EType name _) = withChildren name
+    exportItem (EClass name _) = withChildren name
+    withChildren name = noLocA (IEThingAll (Nothing,(noAnn,noAnn,noAnn)) (wrapped (mkTcOcc name)) Nothing)
 
 -- Generated original and checking wrappers share one strict header renderer.
 -- Their module owners are selected by the compiler, independently of the
@@ -243,8 +258,8 @@ certifyPlannedDeclaration planned env = case
           let heads = nub [(exportKind item, exportNamespace (exportHead item)
                 ,exportOccurrence (exportHead item), exportRecordParent (exportHead item))
                 | item <- plannedExports inventory]
-          unless (length heads == length (authoredHeads planned)
-              && all (`elem` authoredHeads planned) heads)
+          unless (length heads == length (plannedExportItems planned)
+              && all (`elem` map plannedHead (plannedExportItems planned)) heads)
             (Left "planned original declaration exports differ from parser-owned heads")
           Right inventory
 

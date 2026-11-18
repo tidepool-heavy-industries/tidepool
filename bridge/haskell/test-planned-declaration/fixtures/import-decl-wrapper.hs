@@ -5,5 +5,3 @@ import Foreign (Remaining(Keep), ForeignRecord(ForeignRecord, untouched))
 import qualified Foreign (Box(..), Remaining(..), ForeignRecord(..), (<+>))
 {{CELL_IMPORTS}}
 {{TURN}}
-__result :: IO ()
-__result = pure ()

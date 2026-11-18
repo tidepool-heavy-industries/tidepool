@@ -65,6 +65,16 @@ tests = testGroup "test-planned-declaration"
   , testCase "certified original declaration lifecycle" scenario
   ]
 
+plannedPurpose :: String -> PlannedDeclaration -> FilePath -> IO CompilePurpose
+plannedPurpose wrapper original file = do
+  defaults <- defaultParserDynFlags
+  flags <- templateParserFlags defaults wrapper >>= either (fail . show) pure
+  captured <- either fail pure (captureProtectedTemplateImportsAt "{{CELL_IMPORTS}}" flags wrapper)
+  protected <- either fail pure (renderProtectedTemplateImports (plannedSourceLineOffset original) captured)
+  recipe <- generatedCheckingTemplateRecipeWithImportRendering flags (CheckedTemplateImports [] [])
+    protected wrapper (plannedSourceImports original) file (plannedModule original) >>= either fail pure
+  pure (GeneratedScaffoldCompile recipe (WorldPlannedDeclarationCompile original))
+
 scenario :: IO ()
 scenario = withScratch $ \work -> do
   authored <- readFile "test-planned-declaration/fixtures/cell.hs"
@@ -78,9 +88,22 @@ scenario = withScratch $ \work -> do
   createDirectoryIfMissing True (work </> "Tidepool/Session/Lib")
   retainedFamily <- readFile "test-planned-declaration/fixtures/RetainedFamily.hs"
   writeFile (work </> "RetainedFamily.hs") retainedFamily
+  let invalidFixity = unlines (concatMap (\line -> if line == "type (%%) a b = (a, b)"
+        then ["infixl 5 type %%", line] else [line]) (lines authored))
+  invalidPlan <- analyzeCell checkWrapper invalidFixity >>= either (fail . show) pure
+  invalid <- either (fail . show) pure (preparePlannedDeclaration originalName wrapper invalidPlan)
+  writeFile originalFile (plannedSource invalid)
+  invalidPurpose <- plannedPurpose wrapper invalid originalFile
+  refused <- try (runPipelineSessionSelected CheckedEnvironment Set.empty invalidPurpose Nothing originalFile [work,"lib"] Nothing)
+    :: IO (Either SourceError CheckedEnvironmentResult)
+  unless (case refused of
+      Left failure -> any (isInfixOf "ExplicitNamespaces" . dMessage) (diagsFromSourceError failure)
+      Right _ -> False) $
+    fail "NoExplicitNamespaces admitted an authored type-specific fixity"
   writeFile originalFile (plannedSource planned)
+  plannedPurpose <- plannedPurpose wrapper planned originalFile
   original <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty
-    CertifyHomeProductsCompile Nothing originalFile [work] Nothing
+    plannedPurpose Nothing originalFile [work,"lib"] Nothing
   certified <- certifyPlannedDeclaration planned (prHscEnv (pprPipelineResult original))
     >>= either fail pure
   let operatorNamespaces = [exportNamespace headName | item <- plannedExports certified
@@ -159,8 +182,9 @@ scenario = withScratch $ \work -> do
   foreignSource <- readFile "test-planned-declaration/fixtures/Foreign.hs"
   writeFile (work </> "Foreign.hs") foreignSource
   writeFile originalFile (plannedSource importedOriginal)
+  importedOriginalPurpose <- plannedPurpose importedDeclWrapper importedOriginal originalFile
   importedProducts <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty
-    CertifyHomeProductsCompile Nothing originalFile [work] Nothing
+    importedOriginalPurpose Nothing originalFile [work,"lib"] Nothing
   let importedEnv = prHscEnv (pprPipelineResult importedProducts)
   importedInventory <- certifyPlannedDeclaration importedOriginal importedEnv >>= either fail pure
   importedCheck <- either fail pure (renderCellCheckSource importedCheckWrapper (plannedCheckPlan importedOriginal))
@@ -202,8 +226,9 @@ scenario = withScratch $ \work -> do
   fieldPlan <- analyzeCell fieldCheckWrapper fieldCell >>= either (fail . show) pure
   fieldOriginal <- either (fail . show) pure (preparePlannedDeclaration originalName wrapper fieldPlan)
   writeFile originalFile (plannedSource fieldOriginal)
+  fieldOriginalPurpose <- plannedPurpose wrapper fieldOriginal originalFile
   fieldProducts <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty
-    CertifyHomeProductsCompile Nothing originalFile [work] Nothing
+    fieldOriginalPurpose Nothing originalFile [work,"lib"] Nothing
   let fieldEnv = prHscEnv (pprPipelineResult fieldProducts)
   fieldInventory <- certifyPlannedDeclaration fieldOriginal fieldEnv >>= either fail pure
   fieldCheck <- either fail pure (renderCellCheckSource fieldCheckWrapper (plannedCheckPlan fieldOriginal))
@@ -248,11 +273,11 @@ checkOriginalDeclarationShadow work = do
   recipe <- generatedCheckingTemplateRecipeWithImportRendering parserFlags (CheckedTemplateImports [] [])
     protected wrapper (plannedSourceImports original) originalFile originalName >>= either fail pure
   checked <- runPipelineSessionSelected CheckedEnvironment Set.empty
-    (GeneratedScaffoldCompile recipe (GeneratedInstanceCheck (cellGeneratedInstanceRecipe plan) OriginalDeclarationCompile))
+    (GeneratedScaffoldCompile recipe (GeneratedInstanceCheck (cellGeneratedInstanceRecipe plan) (WorldPlannedDeclarationCompile original)))
     Nothing originalFile [directory,"lib"] Nothing
   assertShadowNames originalName previousName (crTargetRdrEnv checked)
   prepared <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty
-    (GeneratedScaffoldCompile recipe (OriginalDeclarationCompile)) Nothing originalFile [directory,"lib"] Nothing
+    (GeneratedScaffoldCompile recipe (WorldPlannedDeclarationCompile original)) Nothing originalFile [directory,"lib"] Nothing
   _ <- certifyPlannedDeclaration original (prHscEnv (pprPipelineResult prepared)) >>= either fail pure
   assertShadowNames originalName previousName (prTargetRdrEnv (pprPipelineResult prepared))
   where
