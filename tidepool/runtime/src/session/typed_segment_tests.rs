@@ -1328,14 +1328,28 @@ fn retained_function_and_redefined_body_survive_a_rejected_edit_on_cold_replay()
         let rejected = session
             .execute(
                 "rejected_replacement",
-                "segmentRecord 999\nf x = (x :: Int) + True",
+                "f x = (x :: Int) + True\nsegmentRecord 999",
                 1,
             )
             .unwrap_err();
-        assert!(matches!(rejected,
-            ResidentError::Session(crate::session::SessionError::Compile(
-                crate::CompileError::Diagnostics(ref diagnostics)
-            )) if !diagnostics.is_empty()));
+        let ResidentError::Session(crate::session::SessionError::Compile(
+            crate::CompileError::Diagnostics(diagnostics),
+        )) = rejected
+        else {
+            panic!("expected a type error in the replacement body: {rejected:?}");
+        };
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.severity == crate::diag::DiagnosticSeverity::Error
+                    && diagnostic.span.as_ref().is_some_and(|span| {
+                        span.file == "<cell>" && span.start_line == 1 && span.end_line == 1
+                    })
+                    && diagnostic.message.contains("match")
+                    && diagnostic.message.contains("Int")
+                    && diagnostic.message.contains("Bool")
+            }),
+            "expected the Int/Bool mismatch on the authored f line: {diagnostics:?}"
+        );
         assert_eq!(
             session
                 .resident
