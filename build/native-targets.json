@@ -3693,7 +3693,7 @@
           ]
         },
         "//tidepool/runtime:runtime_world_segment_component_tests": {
-          "family": "owned",
+          "family": "world_component",
           "tests": [
             "session::turn::scaling_tests::typed_segment_tests::world_component_controls::world_checked_items_refuse_cross_item_mutations_before_effects",
             "session::turn::scaling_tests::typed_segment_tests::world_component_controls::world_inference_ledgers_record_single_pass_segments",
@@ -3841,13 +3841,16 @@
             "isolation": "delegated",
             "members": {
               "exact": [],
-              "exclude_exact": [],
+              "exclude_exact": [
+                "session::turn::scaling_tests::checked_cell_retained_policy_reuses_finalized_dependencies"
+              ],
               "exclude_modules": [
                 "session::render",
                 "session::binding_table",
                 "session::turn::scaling_tests::cell_request_observer_tests",
                 "session::resident::exact_recovery_acceptance_tests",
                 "session::resident::activation_input_tests::world_disposal_history",
+                "session::turn::scaling_tests::typed_segment_tests::world_component_controls",
                 "session::turn::scaling_tests::direct_measurements",
                 "session::turn::scaling_tests::durable_measurements",
                 "session::turn::compiler_packet_replay"
@@ -3956,6 +3959,40 @@
               "TIDEPOOL_TEST_SYSTEMCTL",
               "TIDEPOOL_TEST_SYSTEMD_RUN"
             ]
+          },
+          "world_component": {
+            "compiler": "owned-rooted",
+            "disposition": "ordinary",
+            "env": {
+              "TIDEPOOL_KEEP_TEST_LOGS": "1",
+              "TIDEPOOL_TEST_TRACE_PROFILE": "full"
+            },
+            "isolation": "delegated",
+            "members": {
+              "exact": [
+                "session::turn::scaling_tests::checked_cell_retained_policy_reuses_finalized_dependencies"
+              ],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": [
+                "session::turn::scaling_tests::typed_segment_tests::world_component_controls"
+              ]
+            },
+            "resource_env": [
+              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
+              "TIDEPOOL_EXTRACT",
+              "TIDEPOOL_EXTRACT_WORKER",
+              "TIDEPOOL_FREER_RESUME_FIXTURE_DIR",
+              "TIDEPOOL_FREER_RETENTION_FIXTURE_DIR",
+              "TIDEPOOL_GHC",
+              "TIDEPOOL_HASKELL_ACTORS_DIR",
+              "TIDEPOOL_M3_FIXTURE_DIR",
+              "TIDEPOOL_PRELUDE_DIR",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ],
+            "service_slice": "tidepool-completion-build.slice"
           }
         },
         "schema": 1
@@ -3992,6 +4029,10 @@
         "pure": {
           "disposition": "ordinary",
           "target": "//tidepool/runtime:tidepool_runtime_pure_tests"
+        },
+        "world_component": {
+          "disposition": "ordinary",
+          "target": "//tidepool/runtime:tidepool_runtime_world_component_tests"
         }
       }
     },
