@@ -171,7 +171,8 @@ where
                         }
                         if waiting.is_none() {
                             waiting = Some(observation.await_form(
-                                mounted.cleanup.mount.clone(), publication.operation.clone(),
+                                mounted.cleanup.mount.clone(),
+                                publication.operation.clone(),
                             ));
                         }
                         changed.await?;
