@@ -4912,39 +4912,38 @@ mod tests {
         let (watch, initial) = registry.register_watch(owner, vec![left, right]).unwrap();
         assert!(initial.is_empty());
 
-        let mut reply_claim_left = Some(registry.begin_reply(left_target, left).unwrap());
-        assert!(crate::request::test_support::complete_optional_reply(
-            &registry,
-            &mut reply_claim_left,
-            None
-        )
-        .is_empty());
-        let mut reply_claim_right = Some(registry.begin_reply(right_target, right).unwrap());
-        let notifications = crate::request::test_support::complete_optional_reply(
-            &registry,
-            &mut reply_claim_right,
-            None,
-        );
-        assert_eq!(notifications.len(), 1);
-        assert_eq!(notifications[0].watch, watch);
-        assert_eq!(notifications[0].label, "watch");
-        assert_eq!(notifications[0].previous, WatchStateProjection::Pending);
-        assert_eq!(notifications[0].current, WatchStateProjection::Ready);
-        assert_eq!(notifications[0].sequence, ActorEventSequence(1));
-        assert_eq!(notifications[0].watermark, ActorEventSequence(1));
-        assert_eq!(notifications[0].transition, WatchTransition::Ready);
-        assert_eq!(
-            crate::request::test_support::complete_optional_reply(
-                &registry,
-                &mut reply_claim_right,
-                None
-            ),
-            Vec::new()
-        );
+        let left_claim = registry.begin_reply(left_target, left).unwrap();
+        assert!(test_support::complete_reply(&registry, left_claim, None).is_empty());
+        let right_claim = registry.begin_reply(right_target, right).unwrap();
+        let notifications = test_support::complete_reply(&registry, right_claim, None);
+        let [wake] = notifications.as_slice() else {
+            panic!("expected one fan-in notification, got {notifications:?}");
+        };
+        assert_eq!(wake.watch, watch);
+        assert_eq!(wake.label, "watch");
+        assert_eq!(wake.previous, WatchStateProjection::Pending);
+        assert_eq!(wake.current, WatchStateProjection::Ready);
         assert_eq!(
             registry.begin_reply(right_target, right),
             Err(ReplyError::AlreadySettled)
         );
+
+        let offers =
+            std::iter::from_fn(|| registry.next_model_notice_delivery()).collect::<Vec<_>>();
+        let notices = offers
+            .iter()
+            .map(|offer| offer.notice())
+            .collect::<Vec<_>>();
+        let [crate::ModelNotice::Settlement(first), crate::ModelNotice::Settlement(second), crate::ModelNotice::Watch(last)] =
+            notices.as_slice()
+        else {
+            panic!("expected both settlements and one fan-in notification, got {notices:?}");
+        };
+        assert_eq!((first.request, second.request), (left, right));
+        assert!(notices.iter().all(|notice| notice.owner() == owner));
+        assert!(first.sequence < second.sequence && second.sequence < last.sequence);
+        assert_eq!(last, wake);
+        assert_eq!(last.watermark, last.sequence);
         assert!(matches!(
             registry.observe_watch(owner, watch),
             Ok(WatchObservation::Ready(_))
