@@ -11721,9 +11721,8 @@ where
     /// run ([`finish_prepared`], [`Self::complete_prepared`]); a refused
     /// answer leaves the frame parked and the hole open. `Abort` consumes the
     /// frame without entering it and fails the ask through the normal abort contract.
-    /// `Handle`/`FramedHandle` deliver an already-retained value by borrow,
-    /// framed-custody delivery (`docs/continuation-parking-contract.md`): the handle's root
-    /// is untouched by the resume either way.
+    /// Handle inputs borrow an already-retained value, directly or inside a
+    /// constructor. Its owner retains the root throughout resumption.
     fn reenter_prepared(
         &mut self,
         cont_id: &str,

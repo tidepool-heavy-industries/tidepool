@@ -4323,14 +4323,9 @@ impl PreparedEngine {
         })
     }
 
-    /// [`Self::resume_parked`], but `answer` is BORROWED rather than
-    /// consumed: it is delivered to the resume entry and left exactly as
-    /// live afterward, ownership unchanged — borrowed-handle delivery
-    /// (`docs/continuation-parking-contract.md`), which reads a handle's
-    /// current heap pointer without releasing its root. No resource-scope check: a
-    /// handle is meant to move between parked continuations across resource
-    /// scopes (see `ValueHandle`'s own doc), unlike a freshly built answer,
-    /// which is always scoped to the frame's resource scope.
+    /// Deliver the current heap pointer of a borrowed answer to the parked
+    /// entry. Its owner retains the root. A [`ValueHandle`] may move between
+    /// parked continuations across resource scopes.
     fn resume_parked_borrowed(
         &mut self,
         id: ContinuationId,
@@ -4380,10 +4375,9 @@ impl PreparedEngine {
     /// Re-enter the frame parked under `id` with a constructor whose final
     /// field borrows `raw` verbatim. Prefix fields stream through the same
     /// typed structural visitor as ordinary host answers; the borrowed field
-    /// is spliced in unvalidated beyond its `RuntimeRep`, under the framed-delivery contract
-    /// (`docs/continuation-parking-contract.md`). The built constructor is
-    /// released as usual once the resume entry has read it; `raw`'s root is
-    /// untouched throughout.
+    /// must already have the declared source type. The builder checks its
+    /// physical representation. After the resume entry reads the constructor,
+    /// the engine releases the constructor and the caller retains `raw`'s root.
     pub fn resume_with_framed_handle(
         &mut self,
         id: ContinuationId,
