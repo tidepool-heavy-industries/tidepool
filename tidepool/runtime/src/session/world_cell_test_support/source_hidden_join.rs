@@ -73,6 +73,51 @@ fn begin_execution(
     )
 }
 
+fn inspect_published_nominal_types(
+    view: &crate::session::SessionCompileView,
+    recipe: &InputRecipe,
+) {
+    use crate::session::{run_inspections, InspectionQuery, InspectionRequest, InspectionResult};
+
+    let imports = view.turn_imports(&SourceImports::new());
+    let include = view.include_paths(&recipe.include);
+    let include = include.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+    let injected = view.injected_module_names();
+    let queries = [
+        InspectionQuery::TypeOf("length (show (makeResult (41 :: Int)))".into()),
+        InspectionQuery::TypeOf("makeResult (41 :: Int) :: HiddenResult".into()),
+    ];
+    let results = tidepool_testing::with_settlement(|report| {
+        run_inspections(
+            InspectionRequest {
+                exact_context: view.exact_compile_context(),
+                preamble: &recipe.preamble,
+                imports: &imports,
+                include: &include,
+                session_root: view.session_root(),
+                inject_modules: &injected,
+                queries: &queries,
+                effects: Some(&crate::session::HaskellTypeSource::from(
+                    recipe.row.as_str(),
+                )),
+            },
+            report,
+        )
+    })
+    .expect(
+        "type inspection uses the published facade and the hidden result's derived Show instance",
+    );
+    assert!(
+        matches!(&results[0], InspectionResult::Type { display, .. } if display == "Int"),
+        "{results:?}"
+    );
+    assert!(
+        matches!(&results[1], InspectionResult::Rejected { diagnostic }
+        if diagnostic.contains("HiddenResult")),
+        "{results:?}"
+    );
+}
+
 #[test]
 fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
     tidepool_testing::eval_harness::require_extract();
@@ -214,6 +259,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         .iter()
         .all(|key| key.artifact != original_artifact));
     let published_digest = context.semantic_sha256();
+    inspect_published_nominal_types(&view, &recipe);
 
     use tidepool_toolchain::compiler_world::{
         WorldObservationOutcome, WorldObservationProfile, WorldObservationQuestion,
