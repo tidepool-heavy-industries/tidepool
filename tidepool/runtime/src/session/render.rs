@@ -1219,7 +1219,11 @@ fn item_matches_import_entry(item: &ExportItem, entry: &str) -> bool {
         if namespace != item.head_namespace() {
             return false;
         }
-    } else if matches!(item, ExportItem::Pattern { .. }) {
+    } else if matches!(item, ExportItem::Pattern { .. })
+        || (body.starts_with('(')
+            && !body.starts_with("(:")
+            && !matches!(item, ExportItem::Value { .. }))
+    {
         return false;
     }
     let head = import_entry_head(body);
@@ -1227,9 +1231,11 @@ fn item_matches_import_entry(item: &ExportItem, entry: &str) -> bool {
 }
 
 fn import_entry_head(entry: &str) -> &str {
-    match entry.split('(').next().map(str::trim) {
-        Some("") | None => entry,
-        Some(head) => head,
+    if entry.starts_with('(') {
+        // An operator's parentheses end before its optional subordinate list.
+        entry.find(')').map_or(entry, |end| &entry[..=end])
+    } else {
+        entry.split('(').next().unwrap_or(entry).trim()
     }
 }
 
@@ -2022,6 +2028,15 @@ mod tests {
         assert_eq!(class.render_entry(), "type (%%)(..)");
         assert_eq!(val("%%").render_entry(), "(%%)");
         assert_eq!(ty(":+:", &[":+:"]).render_entry(), "(:+:)(..)");
+        let imports = "import M (type (%%)(..), (%%), (:+:)(..))";
+        assert_eq!(
+            hide_session_heads(imports, &[&class]),
+            "import M ((%%), (:+:)(..))"
+        );
+        assert_eq!(
+            hide_session_heads(imports, &[&val("%%"), &ty(":+:", &[":+:"])]),
+            "import M (type (%%)(..))"
+        );
     }
 
     #[test]
