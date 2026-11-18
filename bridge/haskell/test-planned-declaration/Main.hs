@@ -101,9 +101,9 @@ scenario = withScratch $ \work -> do
       Right _ -> False) $
     fail "NoExplicitNamespaces admitted an authored type-specific fixity"
   writeFile originalFile (plannedSource planned)
-  plannedPurpose <- plannedPurpose wrapper planned originalFile
+  originalPurpose <- plannedPurpose wrapper planned originalFile
   original <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty
-    plannedPurpose Nothing originalFile [work,"lib"] Nothing
+    originalPurpose Nothing originalFile [work,"lib"] Nothing
   certified <- certifyPlannedDeclaration planned (prHscEnv (pprPipelineResult original))
     >>= either fail pure
   let operatorNamespaces = [exportNamespace headName | item <- plannedExports certified
