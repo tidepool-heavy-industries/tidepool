@@ -4285,11 +4285,14 @@ async fn selected_nominal_capture_excludes_ambient_sibling_from_native_notebook(
         assert_eq!(selected["status"], "committed", "{selected}");
         let hidden = dispatch_haskell_script(target.policy.as_ref(),
             "let ambientNominalWitness = Nothing :: Maybe AmbientNominal").await;
-        assert_eq!(hidden["status"], "rejected", "{hidden}");
-        let reply = dispatch_haskell_script(target.policy.as_ref(), "case sessionInput of SelectedNominal value -> respond value").await;
+        super::test_campaign::require_ghc_compile_rejection(
+            &hidden, &["type constructor or class", "AmbientNominal"],
+        ).unwrap_or_else(|error| panic!("{error}: {hidden}"));
+        let reply = dispatch_haskell_script(target.policy.as_ref(),
+            "case sessionInput of SelectedNominal value -> respond (value + 1)").await;
         assert_eq!(reply["status"], "replied", "{reply}");
         let original = displayed(campaign, root.as_ref(),
-            "let waitMembrane = do { observed <- pollResponse membraneResponse; case observed of { ResponseReady result -> pure result; ResponseUnavailable failure -> error (T.pack (show failure)); _ -> sleep (milliseconds 1) >> waitMembrane } }\nresult <- waitMembrane\n_ <- display (case AmbientNominal 42 of AmbientNominal value -> value)").await;
-        assert_eq!(explicit_display_texts(&original), vec!["42"], "{original}");
+            "Right received <- await (result membraneResponse)\n_ <- display (case AmbientNominal received of AmbientNominal value -> value)").await;
+        assert_eq!(explicit_display_texts(&original), vec!["43"], "{original}");
     })).await;
 }
