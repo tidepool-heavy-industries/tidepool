@@ -106,6 +106,12 @@ scenario = withScratch $ \work -> do
     originalPurpose Nothing originalFile [work,"lib"] Nothing
   certified <- certifyPlannedDeclaration planned (prHscEnv (pprPipelineResult original))
     >>= either fail pure
+  let privateOwners = [moduleNameString (moduleName owner)
+        | entry <- globalRdrEnvElts (prTargetRdrEnv (pprPipelineResult original))
+        , mkRdrUnqual (mkVarOcc "__result") `elem` greRdrNames entry
+        , Just owner <- [nameModule_maybe (greName entry)]]
+  unless (privateOwners == [originalName]) $
+    fail ("native preparation lost its local private result: " ++ show privateOwners)
   let operatorNamespaces = [exportNamespace headName | item <- plannedExports certified
         , let headName = exportHead item, exportOccurrence headName == "%%"]
   unless (length operatorNamespaces == 2 && all (`elem` operatorNamespaces) [TypeNamespace, ValueNamespace]) $
