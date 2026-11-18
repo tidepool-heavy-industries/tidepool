@@ -314,10 +314,13 @@ impl Fixture {
 
     fn destination(&mut self, owner: ActorRef, request: RequestId) -> RequestResultDestination {
         let (hole, _, site) = self.submission(request);
-        let witness = self
-            .resident
-            .request_result_type_witness(site, &hole)
-            .unwrap();
+        let witness = Arc::new(
+            self.resident
+                .request_submission_layout(site, &hole)
+                .unwrap()
+                .response()
+                .clone(),
+        );
         self.abort_submission(&hole);
         RequestResultDestination::new(
             owner,
@@ -439,7 +442,7 @@ pub(crate) fn request_signature_sites() -> Vec<tidepool_runtime::YieldSite> {
     let (submission, _, site) = fixture.submission(RequestId(51));
     fixture
         .resident
-        .request_result_type_witness(site, &submission)
+        .request_submission_layout(site, &submission)
         .unwrap();
     let first = fixture
         .resident
@@ -466,7 +469,7 @@ pub(crate) fn request_signature_sites() -> Vec<tidepool_runtime::YieldSite> {
     let site = u64::try_from(site).unwrap();
     fixture
         .resident
-        .request_result_type_witness(site, &submission)
+        .request_submission_layout(site, &submission)
         .unwrap();
     let second = fixture
         .resident
@@ -626,10 +629,14 @@ fn capture_reply_tool_request(
     else {
         panic!("prepared reply tool must precede its typed submission")
     };
-    let witness = fixture
-        .resident
-        .request_result_type_witness(u64::try_from(site).unwrap(), &submission)
-        .unwrap();
+    let witness = Arc::new(
+        fixture
+            .resident
+            .request_submission_layout(u64::try_from(site).unwrap(), &submission)
+            .unwrap()
+            .response()
+            .clone(),
+    );
     let destination = RequestResultDestination::new(
         owner,
         FIXTURE_SESSION,

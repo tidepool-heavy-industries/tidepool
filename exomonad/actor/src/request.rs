@@ -140,6 +140,7 @@ pub(crate) struct RequestActivationOrigin {
 }
 
 pub(crate) struct RequestPresentation {
+    pub(crate) facades: Option<Arc<[tidepool_runtime::session::MaterializedFacade]>>,
     pub(crate) cancellation: Option<CancellationReason>,
     pub(crate) origin: Option<RequestActivationOrigin>,
 }
@@ -513,6 +514,7 @@ struct OperationState {
     activation: Option<activation::ActivationRecord>,
     reservation_owner: Option<RequestReservationOwner>,
     submission_origin: Option<RequestActivationOrigin>,
+    queued_facades: Option<Arc<[tidepool_runtime::session::MaterializedFacade]>>,
     target_path: Option<String>,
     stage: OperationStage,
     deadline: Option<ActiveRequestDeadline>,
@@ -547,6 +549,9 @@ impl OperationState {
     }
 
     fn set_target_state(&mut self, next: TargetState) {
+        if matches!(next, TargetState::Closed) {
+            self.queued_facades = None;
+        }
         match &mut self.stage {
             OperationStage::Unadmitted(state)
             | OperationStage::Released(state)
@@ -841,6 +846,7 @@ impl RequestStateTable {
                     activation: None,
                     reservation_owner,
                     submission_origin: None,
+                    queued_facades: None,
                     target_path: None,
                     stage: OperationStage::Unadmitted(TargetState::Reserved),
                     deadline: None,
@@ -1994,7 +2000,7 @@ impl RequestRegistry {
         target: ActorRef,
         request: RequestId,
     ) -> Result<(), ReplyError> {
-        self.mark_queued_with_deadline(owner, target, request, None, None)
+        self.mark_queued_with_deadline(owner, target, request, None, None, Vec::new())
     }
 
     pub(crate) fn mark_queued_with_deadline(
@@ -2004,6 +2010,7 @@ impl RequestRegistry {
         request: RequestId,
         deadline: Option<ActiveRequestDeadline>,
         submission_owner: Option<RequestReservationOwner>,
+        facades: Vec<tidepool_runtime::session::MaterializedFacade>,
     ) -> Result<(), ReplyError> {
         let mut state = self.state.lock();
         if state.cleaning.contains(&owner) || state.cleaning.contains(&target) {
@@ -2024,6 +2031,8 @@ impl RequestRegistry {
                     .operation_mut()?
                     .set_target_state(TargetState::Queued);
                 record.operation_mut()?.deadline = deadline;
+                record.operation_mut()?.queued_facades =
+                    (!facades.is_empty()).then(|| facades.into());
                 if let Some(RequestReservationOwner::Workbench { execution, attempt }) =
                     submission_owner
                 {
@@ -2079,6 +2088,7 @@ impl RequestRegistry {
                 Ok(RequestPresentation {
                     cancellation: None,
                     origin: record.operation()?.submission_origin.clone(),
+                    facades: record.operation_mut()?.queued_facades.take(),
                 })
             }
             TargetState::CancellationRequested {
@@ -2095,6 +2105,7 @@ impl RequestRegistry {
                 Ok(RequestPresentation {
                     cancellation: Some(reason),
                     origin: record.operation()?.submission_origin.clone(),
+                    facades: record.operation_mut()?.queued_facades.take(),
                 })
             }
             TargetState::Closed => Err(ReplyError::AlreadySettled),
@@ -5100,10 +5111,24 @@ mod tests {
             ..target
         };
         assert!(registry
-            .mark_queued_with_deadline(owner, wrong_target, request, None, Some(submission.clone()))
+            .mark_queued_with_deadline(
+                owner,
+                wrong_target,
+                request,
+                None,
+                Some(submission.clone()),
+                Vec::new()
+            )
             .is_err());
         assert!(registry
-            .mark_queued_with_deadline(actor(3), target, request, None, Some(submission.clone()))
+            .mark_queued_with_deadline(
+                actor(3),
+                target,
+                request,
+                None,
+                Some(submission.clone()),
+                Vec::new()
+            )
             .is_err());
         assert!(registry.state.lock().requests[&request]
             .operation()
@@ -5111,7 +5136,14 @@ mod tests {
             .submission_origin
             .is_none());
         registry
-            .mark_queued_with_deadline(owner, target, request, None, Some(submission.clone()))
+            .mark_queued_with_deadline(
+                owner,
+                target,
+                request,
+                None,
+                Some(submission.clone()),
+                Vec::new(),
+            )
             .unwrap();
         let expected = registry.state.lock().requests[&request]
             .operation()
@@ -5127,7 +5159,7 @@ mod tests {
             Some(reservation.clone())
         );
         assert!(registry
-            .mark_queued_with_deadline(owner, target, request, None, Some(reservation))
+            .mark_queued_with_deadline(owner, target, request, None, Some(reservation), Vec::new())
             .is_err());
         assert_eq!(
             registry.state.lock().requests[&request]
@@ -5179,11 +5211,11 @@ mod tests {
             let request = registry.reserve_for_operation(owner, target, "generated".into(), true,
                                                          Some(original.clone()));
             test_support::admit_destination(&registry, owner, request);
-            registry.mark_queued_with_deadline(owner, target, request, None, submitted.clone()).unwrap();
+            registry.mark_queued_with_deadline(owner, target, request, None, submitted.clone(), Vec::new()).unwrap();
             let expected = registry.state.lock().requests[&request].operation().unwrap().submission_origin.clone();
             for _ in 0..retries {
                 proptest::prop_assert!(registry.mark_queued_with_deadline(owner, target, request, None,
-                                                                         Some(original.clone())).is_err());
+                                                                         Some(original.clone()), Vec::new()).is_err());
                 proptest::prop_assert_eq!(registry.state.lock().requests[&request].operation().unwrap().submission_origin.clone(), expected.clone());
             }
             if cancel {
@@ -5217,7 +5249,7 @@ mod tests {
             let target = actor(2);
             let request = registry.reserve(owner, target);
             registry
-                .mark_queued_with_deadline(owner, target, request, None, submission)
+                .mark_queued_with_deadline(owner, target, request, None, submission, Vec::new())
                 .unwrap();
             assert!(registry
                 .present_with_progress_type(target, request, None)
@@ -5241,6 +5273,7 @@ mod tests {
                 request,
                 Some(ActiveRequestDeadline::start(deadline).expect("active deadline")),
                 None,
+                Vec::new(),
             )
             .unwrap();
 

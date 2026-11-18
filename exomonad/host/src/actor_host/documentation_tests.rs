@@ -4334,5 +4334,19 @@ async fn selected_nominal_capture_excludes_ambient_sibling_from_native_notebook(
         let original = displayed(campaign, root.as_ref(),
             "Right received <- await (result membraneResponse)\n_ <- display (case AmbientNominal received of AmbientNominal value -> value)").await;
         assert_eq!(explicit_display_texts(&original), vec!["43"], "{original}");
+
+        committed(root.as_ref(),
+            "Right laterResponse <- request @Int membraneTarget (7 :: Int) defaultRequestOptions").await;
+        campaign.await_native_activation(target.actor.identity(), "next request activation", Duration::from_secs(120)).await;
+        let prior = dispatch_haskell_script(target.policy.as_ref(),
+            "let oldRequestType = Nothing :: Maybe SelectedNominal").await;
+        super::test_campaign::require_ghc_compile_rejection(
+            &prior, &["Not in scope: type constructor or class", "SelectedNominal"],
+        ).unwrap_or_else(|error| panic!("{error}: {prior}"));
+        let later = dispatch_haskell_script(target.policy.as_ref(), "respond (2 * sessionInput)").await;
+        assert_eq!(later["status"], "replied", "{later}");
+        let later = displayed(campaign, root.as_ref(), "Right laterValue <- await (result laterResponse)\n_ <- display laterValue").await;
+        assert_eq!(explicit_display_texts(&later), vec!["14"], "{later}");
+
     })).await;
 }

@@ -296,6 +296,7 @@ pub(crate) struct RequestReservation {
 }
 
 pub(crate) struct RequestSubmission {
+    pub facades: Vec<tidepool_runtime::session::MaterializedFacade>,
     pub destination: crate::owned_result::RequestResultDestination,
     pub continuation: ResidentHole,
     pub request: RequestId,

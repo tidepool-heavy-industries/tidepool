@@ -6855,6 +6855,19 @@ impl ActorWorkbenchSource {
             None => None,
         };
         let imports = self.template_imports(context);
+        let selected = context
+            .source_imports
+            .request_facades()
+            .iter()
+            .map(|facade| {
+                facade
+                    .projection()
+                    .map(|projection| projection.composition().clone())
+                    .ok_or(crate::ActorStartCaptureError::Facade(
+                        tidepool_runtime::session::ExactFacadeError::UncertifiedSelection,
+                    ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Arc::new(
             WorldObservationScaffold::new(
                 profile,
@@ -6864,6 +6877,7 @@ impl ActorWorkbenchSource {
                 input_type,
                 type_interfaces,
             )
+            .and_then(|scaffold| scaffold.with_declaration_projections(selected))
             .map_err(ResidentActorWorkbenchError::Compile)?,
         ))
     }
@@ -13158,7 +13172,12 @@ where
     H: DispatchEffect<O> + Send + 'static,
     O: OutputSink + Sync + 'static,
 {
-    let facades = context.source_imports.declaration_projections()?;
+    let facades: Vec<_> = context
+        .source_imports
+        .initial_facades()?
+        .into_iter()
+        .filter_map(|facade| facade.projection().cloned())
+        .collect();
     if !facades.is_empty() {
         context
             .source_dependency()
@@ -14994,7 +15013,11 @@ where
                         let site = u64::try_from(site).map_err(|_| ResidentActorWorkbenchError::ActorProtocol(
                             "request submission has a negative site".into()
                         ))?;
-                        let witness = session.request_result_type_witness(site, &hole)?;
+                        let layout = session.request_submission_layout(site, &hole)?;
+                        let witness = Arc::new(layout.response().clone());
+                        let facades = crate::start::materialize_request_facades(
+                            session, &layout, context, &source.base_include, settlement,
+                        )?;
                         let destination = crate::owned_result::RequestResultDestination::new(
                             context.actor, context.placement.session, witness, session.lease_bindings(&[]),
                         );
@@ -15017,6 +15040,7 @@ where
                                 ),
                                 deadline,
                                 destination,
+                                facades,
                             },
                         ))
                     }

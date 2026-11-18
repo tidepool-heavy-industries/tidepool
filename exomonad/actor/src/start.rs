@@ -413,15 +413,65 @@ where
     H: DispatchEffect<O> + Send,
     O: OutputSink + Sync,
 {
+    materialize_nominal_facades(
+        session,
+        context,
+        base_include,
+        rooted_incarnations(provenance)?,
+        settlement,
+    )
+}
+
+/// Select only the notebook Names in this request site's original input, reply
+/// and progress contracts. Package and workspace names keep their declared imports.
+pub(crate) fn materialize_request_facades<H, O>(
+    session: &ResidentSession<H, O>,
+    layout: &tidepool_runtime::RequestInputLayout<'_>,
+    context: &crate::ActorSessionContext,
+    base_include: &[std::path::PathBuf],
+    settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
+) -> Result<Vec<MaterializedFacade>, ActorStartCaptureError>
+where
+    H: DispatchEffect<O> + Send,
+    O: OutputSink + Sync,
+{
+    let signatures = layout.signatures();
+    let heads = std::iter::once(layout.input().signature())
+        .chain(std::iter::once(signatures.reply()))
+        .chain(signatures.progress())
+        .flat_map(|signature| signature.names())
+        .filter(|name| name.namespace() == "type")
+        .map(|name| tidepool_runtime::NominalHead {
+            unit: name.unit().to_owned(),
+            module: name.module().to_owned(),
+            name: name.occurrence().to_owned(),
+        });
+    materialize_nominal_facades(
+        session,
+        context,
+        base_include,
+        nominal_incarnations(heads)?,
+        settlement,
+    )
+}
+
+fn materialize_nominal_facades<H, O>(
+    session: &ResidentSession<H, O>,
+    context: &crate::ActorSessionContext,
+    base_include: &[std::path::PathBuf],
+    rooted: std::collections::BTreeMap<String, tidepool_runtime::NominalHead>,
+    settlement: &mut dyn FnMut(tidepool_runtime::CompilerTransactionClose),
+) -> Result<Vec<MaterializedFacade>, ActorStartCaptureError>
+where
+    H: DispatchEffect<O> + Send,
+    O: OutputSink + Sync,
+{
     use tidepool_toolchain::declaration_join::{ExportIdentity, ExportNamespace};
-    // Acquire once: parent release refuses new observations but cannot revoke
-    // immutable custody already acquired for this unpublished launch.
-    let mut inherited = context.source_imports.exact_facades()?;
-    inherited.sort_by_key(MaterializedFacade::module_name);
-    let rooted = rooted_incarnations(provenance)?;
     if rooted.is_empty() {
         return Ok(Vec::new());
     }
+    let mut inherited = context.source_imports.exact_facades()?;
+    inherited.sort_by_key(MaterializedFacade::module_name);
     let scope = session.run_context().lexical_scope;
     let view = session
         .compile_view_in(scope)
@@ -533,22 +583,24 @@ fn rooted_incarnations(
     provenance: &tidepool_runtime::session::ProgramProvenance,
 ) -> Result<std::collections::BTreeMap<String, tidepool_runtime::NominalHead>, ActorStartCaptureError>
 {
+    nominal_incarnations(provenance.sites().into_iter().flat_map(|site| {
+        site.heads
+            .into_iter()
+            .chain(site.inputs.into_iter().flat_map(|input| input.heads))
+    }))
+}
+
+fn nominal_incarnations(
+    heads: impl Iterator<Item = tidepool_runtime::NominalHead>,
+) -> Result<std::collections::BTreeMap<String, tidepool_runtime::NominalHead>, ActorStartCaptureError>
+{
     let mut rooted: std::collections::BTreeMap<String, BTreeSet<tidepool_runtime::NominalHead>> =
         Default::default();
-    for head in provenance
-        .sites()
-        .iter()
-        .flat_map(|site| {
-            site.heads
-                .iter()
-                .chain(site.inputs.iter().flat_map(|input| input.heads.iter()))
-        })
-        .filter(|head| head.module.starts_with("Tidepool.Session.Lib.G"))
-    {
-        rooted
-            .entry(head.name.clone())
-            .or_default()
-            .insert(head.clone());
+    for head in heads.filter(|head| {
+        tidepool_repr::SessionModule::from_module_name(&head.module)
+            .is_some_and(|module| module.kind == tidepool_repr::SessionModuleKind::Lib)
+    }) {
+        rooted.entry(head.name.clone()).or_default().insert(head);
     }
     rooted
         .into_iter()

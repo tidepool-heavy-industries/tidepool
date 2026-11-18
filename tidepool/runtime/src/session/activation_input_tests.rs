@@ -8622,9 +8622,13 @@ fn owned_callable_result_authenticates_joint_capture_and_survives_source_retirem
     let reservation = fixture.start(&mut source);
     let (submission, activation) = fixture.deliver(&mut source, reservation, 41);
     let site = parked_site(&mut source, &submission);
-    let expected = source
-        .request_result_type_witness(site, &submission)
-        .unwrap();
+    let expected = Arc::new(
+        source
+            .request_submission_layout(site, &submission)
+            .unwrap()
+            .response()
+            .clone(),
+    );
     assert!(matches!(
         source.original_result_type_witness(site, &submission),
         Err(ResidentError::InvalidActivationInput { .. })
@@ -8947,12 +8951,14 @@ fn request_input_layout_captures_original_nominal_input_and_optional_progress() 
             .iter()
             .any(|name| name.module() == "Tidepool.Agent.Reply.Internal"
                 && name.occurrence() == "ResponseResult"));
-        let expected_response = resident
-            .request_result_type_witness(site, &submission)
+        let submitted = resident
+            .request_submission_layout(site, &submission)
             .unwrap();
-        assert_eq!(expected_response.as_ref(), layout.response());
+        assert_eq!(submitted.input(), layout.input());
+        assert_eq!(submitted.signatures(), layout.signatures());
+        assert_eq!(submitted.response(), layout.response());
         assert!(matches!(
-            resident.request_result_type_witness(site ^ 1, &submission),
+            resident.request_submission_layout(site ^ 1, &submission),
             Err(ResidentError::InvalidActivationInput { site: rejected, .. }) if rejected == site ^ 1
         ));
 
@@ -9002,7 +9008,7 @@ fn request_input_layout_captures_original_nominal_input_and_optional_progress() 
         let retired_submission = submission.clone();
         let outcome = settle_request_submission(&mut resident, submission);
         assert!(matches!(
-            resident.request_result_type_witness(site, &retired_submission),
+            resident.request_submission_layout(site, &retired_submission),
             Err(ResidentError::InvalidActivationInput { site: rejected, .. }) if rejected == site
         ));
         if index == 0 {

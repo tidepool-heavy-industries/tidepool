@@ -6951,22 +6951,19 @@ where
         })
     }
 
-    /// Admission uses the submitted original site's final canonical response
-    /// input, while its static unit reply remains independent.
-    pub fn request_result_type_witness(
-        &mut self,
+    /// Authenticate all input, progress and reply obligations at this exact parked submission.
+    pub fn request_submission_layout(
+        &self,
         site: u64,
         hole: &ResidentHole,
-    ) -> Result<Arc<tidepool_toolchain::checked_cell::CanonicalInputTypeWitness>, ResidentError>
-    {
+    ) -> Result<crate::RequestInputLayout<'_>, ResidentError> {
         let parked = self.authenticated_parked_site(hole.cont_id(), Some(site))?;
-        let layout = parked.metadata.request_input_layout().map_err(|error| {
+        parked.metadata.request_input_layout().map_err(|error| {
             ResidentError::InvalidActivationInput {
                 site,
                 reason: ActivationInputRefusal::RequestLayout(error),
             }
-        })?;
-        Ok(Arc::new(layout.response().clone()))
+        })
     }
 
     /// An observer's own parked typed helper issues its expected result type.

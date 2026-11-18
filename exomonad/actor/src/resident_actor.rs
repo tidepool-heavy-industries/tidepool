@@ -2413,6 +2413,7 @@ struct OutstandingInteractive {
     response: crate::ResponseExpectation,
     request: crate::RequestId,
     type_evidence: Arc<tidepool_runtime::session::SiteTypeEvidence>,
+    facades: Option<Arc<[tidepool_runtime::session::MaterializedFacade]>>,
     input_binding: tidepool_repr::SessionVarId,
     input_scope: tidepool_codegen::scope::ScopeId,
 }
@@ -2420,6 +2421,7 @@ struct OutstandingInteractive {
 impl OutstandingInteractive {
     fn new(
         request: &crate::interactive_session::InteractiveSessionRequest,
+        facades: Option<Arc<[tidepool_runtime::session::MaterializedFacade]>>,
         input_binding: tidepool_repr::SessionVarId,
         input_scope: tidepool_codegen::scope::ScopeId,
     ) -> Self {
@@ -2427,6 +2429,7 @@ impl OutstandingInteractive {
             response: request.response.clone(),
             request: request.request,
             type_evidence: request.type_evidence.clone(),
+            facades,
             input_binding,
             input_scope,
         }
@@ -4332,6 +4335,9 @@ impl<H, O> ResidentKernelBehavior<H, O> {
         O: OutputSink + Sync + 'static,
     {
         let mut context = self.context(actor);
+        if let Some(active) = &self.outstanding_interactive {
+            context.source_imports.for_request(active.facades.clone());
+        }
         let initial_context_invocation = invocation.initial_context;
         let (request, operation, capture, context_binding) = invocation.into_parts();
         let (mut request, execution) = ensure_workbench_execution_id(request);
@@ -7506,6 +7512,7 @@ where
                         submission.request,
                         request_deadline.clone(),
                         effect_owner.submission_owner(),
+                        submission.facades,
                     ) {
                         return self
                             .environment
@@ -8147,8 +8154,12 @@ where
             drop(input);
             return Ok(InteractivePark::Cancelled(request.request));
         }
+        let mut request_context = context.clone();
+        request_context
+            .source_imports
+            .for_request(presentation.facades.clone());
         let (public_compile_context, public_authority) = WorkbenchCompilationAuthority::admit(
-            context.clone(),
+            request_context.clone(),
             activation_source.clone(),
             installed_tools.clone(),
             self.environment.source_layers.as_ref(),
@@ -8178,7 +8189,7 @@ where
         let private = Arc::new(private);
         let result = activation_cleanup
             .scope(async {
-                let mut private_context = context.clone();
+                let mut private_context = request_context.clone();
                 private_context.placement.lexical_scope = private.private_scope;
                 let (compile_context, authority) = WorkbenchCompilationAuthority::admit(
                     private_context.clone(),
@@ -8350,6 +8361,7 @@ where
                             self.assignment_base = assignment_base;
                             self.outstanding_interactive = Some(OutstandingInteractive::new(
                                 &request,
+                                presentation.facades,
                                 input_binding,
                                 context.placement.lexical_scope,
                             ));

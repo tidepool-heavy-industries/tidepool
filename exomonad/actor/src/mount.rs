@@ -32,6 +32,7 @@ pub struct ActorSourceImports {
     imports: SourceImports,
     inherited_scope: Option<std::sync::Arc<InheritedScopeCapture>>,
     selected_facades: Option<std::sync::Arc<SelectedFacadeCapture>>,
+    request_facades: Option<std::sync::Arc<[MaterializedFacade]>>,
 }
 
 #[derive(Debug)]
@@ -48,6 +49,11 @@ struct InheritedScopeCapture {
 
 impl PartialEq for ActorSourceImports {
     fn eq(&self, other: &Self) -> bool {
+        match (&self.request_facades, &other.request_facades) {
+            (Some(left), Some(right)) if !std::sync::Arc::ptr_eq(left, right) => return false,
+            (None, Some(_)) | (Some(_), None) => return false,
+            _ => {}
+        }
         self.imports == other.imports
             && match (&self.inherited_scope, &other.inherited_scope) {
                 (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
@@ -339,6 +345,7 @@ impl ActorSourceImports {
         Self {
             imports: SourceImports::from_specs(facades.iter().map(|facade| facade.module_name())),
             inherited_scope: None,
+            request_facades: None,
             selected_facades: (!facades.is_empty()).then(|| {
                 std::sync::Arc::new(SelectedFacadeCapture {
                     facades: parking_lot::Mutex::new(Some(facades.into_iter().cloned().collect())),
@@ -356,6 +363,7 @@ impl ActorSourceImports {
                 lease: parking_lot::Mutex::new(Some(scope)),
             })),
             selected_facades: None,
+            request_facades: None,
         }
     }
 
@@ -404,6 +412,20 @@ impl ActorSourceImports {
     /// Successfully acquired immutable custody survives release of this slot.
     /// A child must retain it in its own capture slot, not clone this owner.
     pub(crate) fn exact_facades(&self) -> Result<Vec<MaterializedFacade>, ActorCompileViewError> {
+        let mut facades = self.initial_facades()?;
+        facades.extend_from_slice(self.request_facades());
+        Ok(facades)
+    }
+
+    pub(crate) fn request_facades(&self) -> &[MaterializedFacade] {
+        self.request_facades.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn for_request(&mut self, facades: Option<std::sync::Arc<[MaterializedFacade]>>) {
+        self.request_facades = facades;
+    }
+
+    pub(crate) fn initial_facades(&self) -> Result<Vec<MaterializedFacade>, ActorCompileViewError> {
         let Some(capture) = &self.selected_facades else {
             return Ok(Vec::new());
         };
@@ -1024,8 +1046,16 @@ impl ActorSessionContext {
     }
 
     pub(crate) fn selected_source_imports(&self) -> SourceImports {
-        self.haskell_effects_alias
-            .source_imports(&self.source_imports.imports)
+        let mut imports = self
+            .haskell_effects_alias
+            .source_imports(&self.source_imports.imports);
+        imports.extend(&SourceImports::from_specs(
+            self.source_imports
+                .request_facades()
+                .iter()
+                .map(MaterializedFacade::module_name),
+        ));
+        imports
     }
 
     pub(crate) fn compile_view_with_inputs(
