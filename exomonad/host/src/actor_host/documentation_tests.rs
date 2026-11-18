@@ -1067,20 +1067,22 @@ async fn published_request_example_retains_success_and_target_cancellation() {
         result = &mut running => panic!("request example ended before child installation: {result:?}"),
     };
     let _binding = open_test_workspace(campaign, &child);
-    campaign
-        .next_deployment(
+    campaign.acknowledge_native_spawn(&child);
+    tokio::select! {
+        _ = campaign.next_deployment(
             "published typed request activates its child",
             Duration::from_secs(120),
             |event| match event {
                 LocalResidentDeployment::SessionReady { activation }
                     if activation.id.actor() == child.actor.identity() =>
                 {
-                    Ok(())
+                    Ok(activation)
                 }
                 other => Err(other),
             },
-        )
-        .await;
+        ) => {}
+        result = &mut running => panic!("request example ended before child activation: {result:?}"),
+    }
     let reply = dispatch_haskell_script(child.policy.as_ref(), "respond sessionInput").await;
     assert_eq!(reply["status"], "replied", "{reply}");
     let store = super::display_output::open_run_store(campaign.session_root.path()).unwrap();
