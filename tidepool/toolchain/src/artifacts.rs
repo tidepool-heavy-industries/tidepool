@@ -5933,23 +5933,30 @@ mod typed_site_tests {
         }
         let directory = tempfile::tempdir().unwrap();
         let frontend = directory.path().join("frontend");
-        let executed = directory.path().join("executed");
+        let received = directory.path().join("frontend.received");
         std::fs::write(
             &frontend,
             format!(
-                "#!/bin/sh\nprintf 'TPCID002{}{}'\nif IFS= read -r row; then touch '{}'; fi\n",
+                "#!/bin/sh\nprintf 'TPCID002{}{}'\nhead -c 1 >> \"$0.received\"\n",
                 "a".repeat(32),
                 "b".repeat(32),
-                executed.display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&frontend, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Direct requests are binary and need not contain a newline.
+        let probe = directory.path().join("probe");
+        std::fs::write(&probe, [0]).unwrap();
+        let output = std::process::Command::new(&frontend)
+            .stdin(std::fs::File::open(probe).unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(std::fs::read(&received).unwrap(), [0]);
         let _restore = Restore(
             [
                 crate::toolchain::ENV_EXTRACT,
                 crate::toolchain::ENV_COMPILER_DEPLOYMENT,
-                tidepool_extract_cmd::DAEMON_SOCKET_ENV,
             ]
             .into_iter()
             .map(|name| (name, std::env::var_os(name)))
@@ -5958,7 +5965,6 @@ mod typed_site_tests {
         unsafe {
             std::env::set_var(crate::toolchain::ENV_EXTRACT, &frontend);
             std::env::remove_var(crate::toolchain::ENV_COMPILER_DEPLOYMENT);
-            std::env::remove_var(tidepool_extract_cmd::DAEMON_SOCKET_ENV);
         }
         let mut closes = Vec::new();
         let error = crate::artifacts::compile_targets(
@@ -5977,8 +5983,9 @@ mod typed_site_tests {
         assert!(
             matches!(error,CompileError::ExtractFailed(ref message) if message.contains("no configured deployment authority"))
         );
-        assert!(
-            !executed.exists(),
+        assert_eq!(
+            std::fs::read(&received).unwrap(),
+            [0],
             "an observed endpoint executed unauthorised compiler work"
         );
     }
@@ -5987,29 +5994,6 @@ mod typed_site_tests {
     #[serial_test::serial]
     fn safe_refusal_rederives_producer_and_build_products_identity() {
         use std::os::unix::fs::PermissionsExt;
-
-        struct RestoreDaemon(Option<std::ffi::OsString>);
-        impl Drop for RestoreDaemon {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(socket) => unsafe {
-                        std::env::set_var(tidepool_extract_cmd::DAEMON_SOCKET_ENV, socket);
-                    },
-                    None => unsafe {
-                        std::env::remove_var(tidepool_extract_cmd::DAEMON_SOCKET_ENV);
-                    },
-                }
-            }
-        }
-
-        let _restore_daemon =
-            RestoreDaemon(std::env::var_os(tidepool_extract_cmd::DAEMON_SOCKET_ENV));
-        // This test binds two explicit producers. A surrounding battery may
-        // provide a resident daemon, which would otherwise replace both and
-        // make the producer identities identical.
-        unsafe {
-            std::env::remove_var(tidepool_extract_cmd::DAEMON_SOCKET_ENV);
-        }
 
         let root = tempfile::tempdir().expect("temporary endpoint root");
         let endpoints = [root.path().join("refused"), root.path().join("rebound")];

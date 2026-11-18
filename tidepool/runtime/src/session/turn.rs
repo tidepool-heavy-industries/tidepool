@@ -5191,18 +5191,26 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let frontend = directory.path().join("frontend");
-        let executed = directory.path().join("executed");
+        let received = directory.path().join("frontend.received");
         std::fs::write(
             &frontend,
             format!(
-                "#!/bin/sh\nprintf 'TPCID002{}{}'\nif IFS= read -r row; then touch '{}'; fi\n",
+                "#!/bin/sh\nprintf 'TPCID002{}{}'\nhead -c 1 >> \"$0.received\"\n",
                 "a".repeat(32),
                 "b".repeat(32),
-                executed.display(),
             ),
         )
         .unwrap();
         std::fs::set_permissions(&frontend, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Direct requests are binary and need not contain a newline.
+        let probe = directory.path().join("probe");
+        std::fs::write(&probe, [0]).unwrap();
+        let output = std::process::Command::new(&frontend)
+            .stdin(std::fs::File::open(probe).unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(std::fs::read(&received).unwrap(), [0]);
         let _frontend = TestEnvGuard::set("TIDEPOOL_EXTRACT", &frontend);
         let unknown = TestEnvGuard::unset("TIDEPOOL_COMPILER_DEPLOYMENT");
         let error = tidepool_testing::with_settlement(|settlement| {
@@ -5211,7 +5219,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, CompileError::ExtractFailed(ref message)
             if message.contains("no configured deployment authority")));
-        assert!(!executed.exists());
+        assert_eq!(std::fs::read(&received).unwrap(), [0]);
         drop(unknown);
         let manifest = directory.path().join("deployment.json");
         let configuration = tidepool_toolchain::toolchain::CompilerDeploymentAuthority {
@@ -5231,8 +5239,9 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, CompileError::ExtractFailed(ref message)
             if message.contains("bound producer differs from configured deployment")));
-        assert!(
-            !executed.exists(),
+        assert_eq!(
+            std::fs::read(&received).unwrap(),
+            [0],
             "deployment mismatch executed compiler work"
         );
     }
@@ -8343,7 +8352,6 @@ mod tests {
     /// crossing fail this otherwise trivial no-op.
     #[test]
     fn classify_block_empty_items_short_circuits_without_spawning() {
-        let _daemon = TestEnvGuard::unset("TIDEPOOL_EXTRACT_DAEMON_SOCKET");
         let _extract = TestEnvGuard::set("TIDEPOOL_EXTRACT", "/nonexistent/tidepool-extract-test");
 
         let result =
@@ -8791,13 +8799,11 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn run_turn_does_not_retry_template_after_configured_endpoint_failure() {
-        tidepool_testing::eval_harness::require_extract();
         let session_root = TempDir::new().unwrap();
         let _extract = TestEnvGuard::set(
             "TIDEPOOL_EXTRACT",
             session_root.path().join("missing-compiler-endpoint"),
         );
-        let _daemon = TestEnvGuard::unset("TIDEPOOL_EXTRACT_DAEMON_SOCKET");
         let submissions_before = tidepool_extract_cmd::extract_spawn_count();
         let templates = vec![
             TurnTemplate {
