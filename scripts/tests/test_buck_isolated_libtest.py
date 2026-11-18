@@ -88,7 +88,7 @@ class IsolatedLibtestTests(unittest.TestCase):
         return runner.main(self.execution_arguments(arguments))
 
     def run_case(self, binary, name, ignored, timeout, record=None, service_slice=None,
-                 artifact_root=None, compiler='none', declared_resources=(), **kwargs):
+                 artifact_root=None, compiler='none', declared_resources=(), family_env=None, **kwargs):
         resources = list(declared_resources)
         fixture = {}
         if compiler in ('rooted', 'owned-rooted'):
@@ -96,6 +96,8 @@ class IsolatedLibtestTests(unittest.TestCase):
             fixture.update({key: os.environ[key] for key in fixture if key in os.environ})
             resources = list(set(resources) | set(fixture))
         requirement = self.requirement(compiler, 'delegated' if service_slice else 'process', resources)
+        if family_env is not None:
+            requirement['env'] = family_env
         if service_slice:
             requirement['service_slice'] = service_slice
         if compiler == 'portable':
@@ -979,7 +981,7 @@ class IsolatedLibtestTests(unittest.TestCase):
             write_owned_service_report(root / 'compiler')
             return completed_process(args, 0,
                 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
-        with patch.dict(os.environ, {'TIDEPOOL_EXTRACT': str(frontend)}), \
+        with patch.dict(os.environ, {'TIDEPOOL_EXTRACT': str(frontend), 'TIDEPOOL_TEST_COMPILER_ROTATE_AFTER': '7'}), \
              patch.object(runner, 'execute', side_effect=run):
             passed, _, _ = self.run_case(str(self.binary), 'suite::works', False,
                 10, artifact_root=root, compiler='owned-rooted')
@@ -1140,6 +1142,41 @@ class IsolatedLibtestTests(unittest.TestCase):
         self.assertTrue(passed)
         self.assertEqual(record['compiler_allowances'], {'requested_foreground_jobs': 2,
             'requested_preparation_jobs': 16, 'worker_processes': 2})
+
+    def test_cold_worker_family_requires_distinct_owned_processes_for_physical_jobs(self):
+        for label, worker_pids, daemon_pid, passed in (
+            ('cold', [91, 92], 73, True),
+            ('shared', [91, 91], 73, False),
+            ('missing', [], 73, False),
+            ('single', [91], 73, False),
+            ('foreign', [91, 92], 74, False),
+        ):
+            with self.subTest(label=label):
+                root = Path(self.tmp.name) / label
+                def run(args, timeout, environment=None):
+                    self.assertEqual(args[3:5], ['--rotate-after', '1'])
+                    compiler = root / 'compiler'
+                    compiler.mkdir()
+                    write_owned_service_report(compiler)
+                    rows = []
+                    for admission, pid in enumerate(worker_pids, start=1):
+                        identity = {'daemon_epoch': '02' * 32, 'admission_id': admission}
+                        rows.append({'fields': {**identity, 'message': 'compiler job dequeued',
+                            'phase': 'compiler_queue', 'queue_ms': 0, 'daemon_pid': daemon_pid,
+                            'worker_slot': admission - 1, 'worker_pid': pid}})
+                        rows.append({'fields': {**identity, 'execution_layer': 'physical',
+                            'physical_execution': f'physical-{admission}'}})
+                    (compiler / 'compiler.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                    return completed_process(args, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
+
+                record = {}
+                with patch.dict(os.environ, {'TIDEPOOL_EXTRACT': str(self.binary)}), \
+                     patch.object(runner, 'execute', side_effect=run):
+                    outcome, _, _ = self.run_case(str(self.binary), 'suite::works', False, 10, record,
+                        artifact_root=root, compiler='owned-rooted',
+                        family_env={'TIDEPOOL_TEST_COMPILER_ROTATE_AFTER': '1'})
+                self.assertEqual(outcome, passed)
+                self.assertEqual(record['cold_workers_confirmed'], passed)
 
     def test_worker_topology_refuses_invalid_counts_and_direct_requirement_before_start(self):
         for value in (0, -1, True):
@@ -3610,6 +3647,15 @@ class IsolatedLibtestTests(unittest.TestCase):
         self.assertEqual(record['trace_profile'], 'full')
         self.assertEqual(execute.call_args.kwargs['environment']['TIDEPOOL_TIMING'], '1')
         self.assertEqual(json.loads((root / 'case.json').read_text())['trace_profile'], 'full')
+
+    def test_conflicting_family_trace_profile_refuses_before_discovery(self):
+        family = self.requirement(env={'TIDEPOOL_TEST_TRACE_PROFILE': 'full'})
+        with patch.object(runner, 'names') as discover, contextlib.redirect_stderr(io.StringIO()) as errors:
+            status = self.run_main([str(self.binary), *self.contract_arguments(default=family),
+                '--trace-profile', 'minimal', '--output-dir', str(Path(self.tmp.name) / 'results')])
+        self.assertNotEqual(status, 0)
+        self.assertIn("family requires trace profile 'full'", errors.getvalue())
+        discover.assert_not_called()
 
     def test_rooted_outer_libtest_does_not_start_a_second_owned_daemon(self):
         resources = self.owned_service_resources()

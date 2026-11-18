@@ -1153,7 +1153,8 @@ def diagnostic_summaries(artifact_root, compiler_mode='direct'):
                                 prior = queued[job]['row'].get('fields', queued[job]['row'])
                                 if (queued[job]['queue_ms'] != elapsed
                                         or any(prior.get(key) != fields.get(key) for key in
-                                               ('compiler_workload', 'compiler_jobs', 'compiler_capabilities'))):
+                                               ('compiler_workload', 'compiler_jobs', 'compiler_capabilities',
+                                                'worker_pid', 'worker_slot', 'daemon_pid'))):
                                     queue_unknown += 1
                             elif len(queued) < TRACE_QUEUE_LIMIT and queue_bytes + line_bytes <= TRACE_QUEUE_BYTE_LIMIT:
                                 queued[job] = {'daemon_epoch': epoch, 'admission_id': admission,
@@ -1555,12 +1556,42 @@ def project_family_environment(requirement, declared_resources, declared_environ
     return environment
 
 
+def family_trace_profile(requirement, requested):
+    fixed = requirement['env'].get('TIDEPOOL_TEST_TRACE_PROFILE')
+    if fixed is not None and fixed not in ('minimal', 'full'):
+        raise ValueError(f'unsupported family trace profile {fixed!r}')
+    if fixed is not None and requested is not None and fixed != requested:
+        raise ValueError(f'family requires trace profile {fixed!r}, received {requested!r}')
+    return fixed or requested
+
+
+def cold_worker_observation(summaries):
+    owner = summaries.get('owned_service', {})
+    queue = summaries.get('compiler_job_queue', {})
+    workers = set()
+    if not owner.get('complete') or not queue.get('complete'):
+        return 'owned daemon or compiler job trace is incomplete'
+    for job in queue['records']:
+        fields = job['row'].get('fields', job['row'])
+        pid, slot = fields.get('worker_pid'), fields.get('worker_slot')
+        if (job['daemon_epoch'] != owner['daemon_epoch'] or fields.get('daemon_pid') != owner['daemon_pid']
+                or type(pid) is not int or pid <= 0 or type(slot) is not int or slot < 0):
+            return 'compiler job lacks a worker identity from the owned daemon'
+        if pid in workers:
+            return f'worker PID {pid} served multiple compiler jobs'
+        workers.add(pid)
+    if queue['physical_job_count'] < 2:
+        return 'fewer than two physical compiler jobs observed'
+    return None
+
+
 def run_one(binary, name, ignored, timeout, record=None, execution_requirement=None,
             artifact_root=None, declared_resources=(),
             retain_artifacts=False, foreground_jobs=None, preparation_jobs=None,
             trace_profile=None, compiler_workers=None, compiler_diagnostics='capture',
             declared_environment=()):
     requirement = execution_contract.validate_requirement(execution_requirement)
+    trace_profile = family_trace_profile(requirement, trace_profile)
     compiler_mode = 'owned-resident' if requirement['compiler'] == 'owned-rooted' else 'direct'
     service_slice = (requirement.get('service_slice', 'app.slice')
                      if requirement['isolation'] == 'delegated' else None)
@@ -1671,6 +1702,12 @@ def run_one(binary, name, ignored, timeout, record=None, execution_requirement=N
             artifact_root, compiler_mode, record)
         passed = (passed and cleanup_complete
                   and record.get('owned_service_action_consistent', True))
+        if requirement['env'].get('TIDEPOOL_TEST_COMPILER_ROTATE_AFTER') == '1':
+            problem = cold_worker_observation(record.get('diagnostic_summaries', {}))
+            record['cold_workers_confirmed'] = problem is None
+            if problem:
+                passed = False
+                errors += f'\ncold compiler worker qualification: {problem}'
         record['acceptance_before_disposal'] = passed
         stderr += errors
         remove_artifacts = (passed and artifact_root is not None and evidence_complete
@@ -2041,6 +2078,7 @@ def main(argv=None):
             requirement = validate_family_resources(family, options.resource_env,
                 foreground_jobs=options.foreground_jobs, preparation_jobs=options.preparation_jobs,
                 compiler_workers=options.compiler_workers)
+            options.trace_profile = family_trace_profile(requirement, options.trace_profile)
             os.environ.update(retained_workspace_binding(requirement, options.retained_workspace))
             resolve_resource_environment(options.resource_env)
             selected_environment = project_family_environment(requirement, options.resource_env,

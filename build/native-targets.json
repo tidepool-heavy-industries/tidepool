@@ -3907,6 +3907,8 @@
               "exclude_exact": [
                 "session::turn::scaling_tests::checked_cell_retained_policy_reuses_finalized_dependencies",
                 "session::turn::tests::runtime_classification_refuses_unknown_or_mismatched_deployment_before_worker_body",
+                "session::turn::tests::classify_block_empty_items_short_circuits_without_spawning",
+                "session::turn::tests::run_turn_does_not_retry_template_after_configured_endpoint_failure",
                 "session::inspection::tests::qualified_info_and_browse_share_one_checked_target",
                 "session::resident::world_cell_test_support::source_hidden_join::paired_join_compiles_source_hidden_checked_bind_in_fresh_worker"
               ],
@@ -4010,7 +4012,9 @@
             "isolation": "process",
             "members": {
               "exact": [
-                "session::turn::tests::runtime_classification_refuses_unknown_or_mismatched_deployment_before_worker_body"
+                "session::turn::tests::runtime_classification_refuses_unknown_or_mismatched_deployment_before_worker_body",
+                "session::turn::tests::classify_block_empty_items_short_circuits_without_spawning",
+                "session::turn::tests::run_turn_does_not_retry_template_after_configured_endpoint_failure"
               ],
               "exclude_exact": [],
               "exclude_modules": [],
@@ -4606,6 +4610,8 @@
               "exact": [],
               "exclude_exact": [
                 "artifacts::module_product_tests::activation_renderer_preserves_ordinary_input_group_issuers",
+                "artifacts::typed_site_tests::observed_compiler_cannot_compile_without_configured_deployment",
+                "artifacts::typed_site_tests::safe_refusal_rederives_producer_and_build_products_identity",
                 "module_candidates::tests::real_worker_source_boot_products_reuse_and_refuse_changed_boot"
               ],
               "exclude_modules": [
@@ -4707,6 +4713,25 @@
               "TIDEPOOL_TEST_SYSTEMD_RUN"
             ]
           },
+          "pure": {
+            "compiler": "none",
+            "disposition": "ordinary",
+            "env": {},
+            "isolation": "process",
+            "members": {
+              "exact": [
+                "artifacts::typed_site_tests::observed_compiler_cannot_compile_without_configured_deployment",
+                "artifacts::typed_site_tests::safe_refusal_rederives_producer_and_build_products_identity"
+              ],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": []
+            },
+            "resource_env": [
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ]
+          },
           "retained_diagnostics": {
             "compiler": "none",
             "disposition": "manual_measurement",
@@ -4783,6 +4808,10 @@
         "process_helpers": {
           "disposition": "support_process",
           "target": "//tidepool/toolchain:tidepool_toolchain_process_helpers_tests"
+        },
+        "pure": {
+          "disposition": "ordinary",
+          "target": "//tidepool/toolchain:tidepool_toolchain_pure_tests"
         },
         "retained_diagnostics": {
           "disposition": "manual_measurement",
