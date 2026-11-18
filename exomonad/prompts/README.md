@@ -56,7 +56,7 @@ The host composes `base.md` followed by `api-guide.md` as the base selection,
 plus `agent.md` and host-owned invariant/tool guidance. Workspace `base`, `agent`
 and `[prompts].api_guide` overrides are relative to `.exomonad`. Without a profile
 guide the shared API guide is selected; it remains available through
-`doc api-guide`. Native multi-agent tooling remains disabled.
+`.exomonad/guides/api-guide.md`. Native multi-agent tooling remains disabled.
 
 An actor generation captures prompt bytes together with source and compatible
 tool implementations. Explicit `reload` publishes edited workspace prompts with

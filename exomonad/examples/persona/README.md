@@ -26,7 +26,7 @@ The seed supplies both `prompts/base.md` and `prompts/agent.md`. The workspace
 base override carries composition and lifecycle guidance for an open-ended
 companion; the host appends the profile guide through its generation-owned prompt composition.
 The seed selects a compact profile API guide. The full shared guide remains
-available with `doc api-guide`. Existing TypeSafe excerpts and
+available with `.exomonad/guides/api-guide.md`. Existing TypeSafe excerpts and
 ancestor suggestions remain optional ordinary files under
 `.exomonad/prompts/references/`; they are not preloaded as direction.
 Keep the shared workspace at `.exomonad/workspace`; it supplies the pinned Jev facade.

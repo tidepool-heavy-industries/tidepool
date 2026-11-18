@@ -25,6 +25,7 @@ def _exomonad_host_build_inputs_impl(ctx):
             "build/native-workspace-gitlink.json": ctx.attrs.workspace_gitlink,
             "build/harness-browser-source-identity.json": ctx.attrs.browser_source_identity,
             "bridge/haskell": ctx.attrs.haskell_sources[DefaultInfo].default_outputs[0],
+            "exomonad/prompts": ctx.attrs.guide_sources[DefaultInfo].default_outputs[0],
             "exomonad/examples/workspace": ctx.attrs.workspace_sources[DefaultInfo].default_outputs[0],
         },
         has_content_based_path = True,
@@ -38,6 +39,7 @@ exomonad_host_build_inputs = rule(
         "workspace_gitlink": attrs.source(),
         "browser_source_identity": attrs.source(default = "root//web:browser_runtime_source_identity"),
         "haskell_sources": attrs.dep(),
+        "guide_sources": attrs.dep(default = "//exomonad/prompts:scaffold_guides"),
         "workspace_sources": attrs.dep(),
     },
 )

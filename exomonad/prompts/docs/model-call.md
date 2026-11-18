@@ -53,6 +53,6 @@ identity, `ModelResult`, any decision derived from it and observed downstream
 outcomes. A receipt refers to retained host evidence; it does not certify a
 claim's truth or that a proposed action ran. Keep continuation functions in
 Haskell and serialize only their metadata. For a complete Jev distribution
-with original payloads, read `doc jev` and its registered `choiceWeights`
+with original payloads, read `.exomonad/workspace/skills/exomonad-jev/SKILL.md` and its registered `choiceWeights`
 example; it also shows recording and exact-request replay without executing
 those payloads.

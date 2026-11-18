@@ -1,5 +1,11 @@
 load("@prelude//:rules.bzl", "export_file", "filegroup")
 
+filegroup(
+    name = "scaffold_guides",
+    srcs = {source: source for source in glob(["api-guide.md", "docs/*.md"])},
+    visibility = ["PUBLIC"],
+)
+
 export_file(
     name = "base_prompt",
     src = "base.md",
@@ -25,86 +31,8 @@ export_file(
 )
 
 export_file(
-    name = "doc_actors",
-    src = "docs/actors.md",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "doc_cleanup",
-    src = "docs/cleanup.md",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "doc_deadline",
-    src = "docs/deadline.md",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "doc_jev",
-    src = "docs/jev.md",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "doc_lineage",
-    src = "docs/lineage.md",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "doc_model_call",
-    src = "docs/model-call.md",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "doc_recovery",
-    src = "docs/recovery.md",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "doc_refinement",
-    src = "docs/refinement.md",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
     name = "doc_reflect",
     src = "docs/reflect.md",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "doc_request",
-    src = "docs/request.md",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "doc_tree",
-    src = "docs/tree.md",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "doc_agents",
-    src = "docs/agents.md",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "doc_watch",
-    src = "docs/watch.md",
-    visibility = ["PUBLIC"],
-)
-
-export_file(
-    name = "doc_workbench",
-    src = "docs/workbench.md",
     visibility = ["PUBLIC"],
 )
 

@@ -145,6 +145,16 @@ async fn installed_file_tools_repair_a_draft_after_notebook_refusal_without_comp
             reason: tidepool_runtime::session::WorkbenchNotPublishedReason::Failed,
         }));
         assert!(!path.try_exists().unwrap(), "refused Create publishes no file");
+        // The authored Persona guide is selected at launch, and the complete shared
+        // guide is an ordinary file in the scaffolded project.
+        let guide = ".exomonad/guides/api-guide.md";
+        created.function("read-shared-guide", "read_file", json!({"path":guide,"expectedVersion":null,"range":{"firstLine":1,"lastLine":1}}));
+        let created = host.while_operation_succeeds(&repair,
+            next_hosted_child_round(&mut requests, &mut pending, &child_identity.actor, &root, "file-repair-request")).await.unwrap();
+        let receipt = presented_json(&created.settled_output("read-shared-guide"));
+        let canonical = include_str!("../../../prompts/api-guide.md");
+        assert_eq!(receipt["Right"]["file"]["version"], blake3::hash(canonical.as_bytes()).to_hex().to_string());
+        assert_eq!(receipt["Right"]["content"].as_str().unwrap().trim_end(), canonical.lines().next().unwrap());
         created.function("create-draft", "write_file", json!({"operation":{"tag":"Create","path":DRAFT,"contents":FIRST}}));
         let replaced = host.while_operation_succeeds(&repair,
             next_hosted_child_round(&mut requests, &mut pending, &child_identity.actor, &root, "file-repair-request")).await.unwrap();

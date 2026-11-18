@@ -1,8 +1,7 @@
 Raw Haskell, not GHCi. Batch work; split at decisions.
 Inspect receipts before retrying. `display value` gives bounded output.
 When the notebook admits `Introspection`, use qualified
-`Tidepool.Introspection.info` and `typeOf` for names and types. Query
-`doc workbench` for details.
+`Tidepool.Introspection.info` and `typeOf` for names and types.
 
 `haskell` is asynchronous; `haskell_sync` waits with the same effects.
 Only synchronous profiles admit `ContextReadWrite` (`setNextModel`, `setNextReasoning`).

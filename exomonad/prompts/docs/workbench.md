@@ -10,7 +10,7 @@ AgentSpec supplies tools and effects. Record actors interpret typed calls and
 events against persistent state; Jev alternatives can carry
 values, closures or actions into their next transition. Keep one-off definitions
 in the notebook and adapt them as you learn. See `exomonad-workbench` for the
-composing vocabulary, `doc actors` for stateful machines and `doc jev` for semantic
+composing vocabulary, `.exomonad/guides/actors.md` for stateful machines and `.exomonad/workspace/skills/exomonad-jev/SKILL.md` for semantic
 glue.
 
 Send one notebook cell of ordinary Haskell. A cell may contain declarations,
@@ -133,8 +133,7 @@ not accept colon commands or `:{` / `:}` delimiters.
 
 Opaque functions are useful values. When the admitted notebook lists
 `Introspection`, ask qualified `Tidepool.Introspection.info` for a name's
-declaration or `Tidepool.Introspection.typeOf` for its canonical type. Query
-`doc` for the available guides or `doc workbench` for this one. The `status`
+declaration or `Tidepool.Introspection.typeOf` for its canonical type. The `status`
 tool defaults to `summary`; its
 `detailed`, `recovery`, `lineage`, `trace`, and `bindings` views answer runtime
 questions without disturbing the cell.

@@ -349,11 +349,11 @@ pub fn effect_documentation_for(
     use exomonad_tool::{ActorEffectKey, ToolEffectKey};
     let external = match key {
         ToolEffectKey::Actor(ActorEffectKey::Replies) => Some((
-            "Typed request observation and one-shot target settlement. Use the active request's reply capability; request IDs do not issue reply authority. Progress and the final reply are independent. Cancelling a request does not retire its target actor. See doc request and doc exomonad-agent-work for callable examples.",
+            "Typed request observation and one-shot target settlement. Use the active request's reply capability; request IDs do not issue reply authority. Progress and the final reply are independent. Cancelling a request does not retire its target actor.",
             "import qualified Tidepool.Agent.Reply as Reply",
         )),
         ToolEffectKey::Actor(ActorEffectKey::Watches) => Some((
-            "Compositional readiness over typed requests. result and settlement project Await values; await observes readiness. Applicative waits require every branch; eitherOf retains the first terminal decision. Cancelling a wait does not cancel its request. Watch and route handles retain their own observation lifetimes. See doc request and doc exomonad-agent-work for callable examples.",
+            "Compositional readiness over typed requests. result and settlement project Await values; await observes readiness. Applicative waits require every branch; eitherOf retains the first terminal decision. Cancelling a wait does not cancel its request. Watch and route handles retain their own observation lifetimes.",
             "import qualified Tidepool.Agent.Watch as Watch",
         )),
         _ => None,

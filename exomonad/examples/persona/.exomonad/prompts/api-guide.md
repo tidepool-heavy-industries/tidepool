@@ -120,7 +120,7 @@ activate authored text. Read `.exomonad/Persona/Orientation.hs` and
 
 ## Exact discovery
 
-`doc <topic>` names documentation and is not Haskell syntax. When the admitted
+Read workspace guides with the installed `read_file` tool or the notebook’s file reader. When the admitted
 notebook lists `Introspection`, use qualified `Tidepool.Introspection.info` and
 `typeOf` to inspect names such as `Files.readFile` or `Persona.Web.search` for
 their declarations. Both take a `NameQuery`: `here "name"` selects the current
@@ -139,14 +139,14 @@ display (show detail)
 
 | Question | Documentation |
 | --- | --- |
-| Full shared callable examples | `doc api-guide` |
-| Notebook publication and reload | `doc workbench`, `doc exomonad-agent-spec` |
-| Agent requests, Await and settlement | `doc exomonad-agent-work`, `doc request` |
-| Stateful actors and mailbox constraints | `doc exomonad-define-actors` |
-| Resource ownership and cleanup receipts | `doc exomonad-cleanup` |
-| Bounded text or typed model calls | `doc model-call` |
-| Semantic judgments and continuations | `doc exomonad-jev` |
-| Optional Git delivery and review | `doc exomonad-project-work`, `doc exomonad-review` |
+| Full shared callable examples | `.exomonad/guides/api-guide.md` |
+| Notebook publication and reload | `.exomonad/guides/workbench.md`, `.exomonad/workspace/skills/exomonad-agent-spec/SKILL.md` |
+| Agent requests, Await and settlement | `.exomonad/workspace/skills/exomonad-agent-work/SKILL.md`, `.exomonad/guides/request.md` |
+| Stateful actors and mailbox constraints | `.exomonad/workspace/skills/exomonad-define-actors/SKILL.md` |
+| Resource ownership and cleanup receipts | `.exomonad/workspace/skills/exomonad-cleanup/SKILL.md` |
+| Bounded text or typed model calls | `.exomonad/guides/model-call.md` |
+| Semantic judgments and continuations | `.exomonad/workspace/skills/exomonad-jev/SKILL.md` |
+| Optional Git delivery and review | `.exomonad/workspace/skills/exomonad-project-work/SKILL.md`, `.exomonad/workspace/skills/exomonad-review/SKILL.md` |
 
 Optional inherited compositions and ancestor suggestions are ordinary files:
 `.exomonad/prompts/references/companion-compositions.md` and
@@ -154,6 +154,6 @@ Optional inherited compositions and ancestor suggestions are ordinary files:
 `Files.readFile` when useful. They are possibilities, not standing direction.
 
 The root notebook admits `ModelCall`; helpers retain their separately declared
-effect row. `doc model-call` gives a complete NoTools example parameterized by
+effect row. `.exomonad/guides/model-call.md` gives a complete NoTools example parameterized by
 the generated `Exomonad.Models` choices. Selection resolves against frozen workspace policy; credentials
 and an actual successful provider receipt remain separate observations.

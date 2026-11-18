@@ -786,8 +786,6 @@
               ]
             },
             "resource_env": [
-              "EXOMONAD_WORKSPACE_GITLINK",
-              "EXOMONAD_WORKSPACE_GIT_BUNDLE",
               "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
               "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
               "TIDEPOOL_EXTRACT",
@@ -798,8 +796,7 @@
               "TIDEPOOL_PRELUDE_DIR",
               "TIDEPOOL_TEST_FIXTURE_ROOT",
               "TIDEPOOL_TEST_SYSTEMCTL",
-              "TIDEPOOL_TEST_SYSTEMD_RUN",
-              "TIDEPOOL_WORKSPACE_TEST_GIT"
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
             ],
             "service_slice": "tidepool-completion-build.slice"
           },
@@ -838,11 +835,8 @@
               ]
             },
             "resource_env": [
-              "EXOMONAD_WORKSPACE_GITLINK",
-              "EXOMONAD_WORKSPACE_GIT_BUNDLE",
               "TIDEPOOL_TEST_SYSTEMCTL",
-              "TIDEPOOL_TEST_SYSTEMD_RUN",
-              "TIDEPOOL_WORKSPACE_TEST_GIT"
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
             ]
           }
         },

@@ -393,8 +393,7 @@ mutually exclusive situation; reach for a noul or a choice first.
 
 When the answer resolves nothing useful, return to ordinary reasoning with the
 packet's evidence still bound in the cell. Nothing is recomputed, and a
-recurring handback is the signal to write that branch by hand. The `doc jev`
-topic points back to this skill as its canonical reference.
+recurring handback is the signal to write that branch by hand.
 
 ## Compose a human dialogue
 

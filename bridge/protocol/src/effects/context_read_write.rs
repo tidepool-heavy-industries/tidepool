@@ -35,7 +35,7 @@ pub fn context_read_write() -> Effect {
             "Context references and native blocks retain host-owned evidence provenance, while system and developer instructions remain host-controlled. ",
             "Saving an inspection preserves data and content versions, not authority; stage one version-bound patch and inspect its retained terminal receipt. ",
             "For curation followed by delegation, complete the synchronous context edit before capturing that context for `spawnSubagent`. Context and workspace are independent choices; see `exomonad-agent-work`. ",
-            "Only an explicitly admitted synchronous profile can carry this effect; see `doc workbench` for patch and receipt rules.",
+            "Only an explicitly admitted synchronous profile can carry this effect.",
         ],
         prompt_card: None,
         type_params: &[],

@@ -277,9 +277,9 @@ Handle refusal and retain cleanup; see `exomonad-define-actors`.
 
 ## Discover missing information
 
-Start with this guide and assignment. `doc <topic>` names documentation and is
-never Haskell syntax. `doc topics` lists guides and skills; load an installed
-skill from `.agents/skills/<name>/SKILL.md` first.
+Start with this guide and assignment. Projects created by this version of
+`exomonad new` install topic guides under `.exomonad/guides/` and skills under
+`.exomonad/workspace/skills/<name>/SKILL.md`. Read them when workspace files are accessible.
 
 When the admitted notebook lists `Introspection`, use qualified
 `Tidepool.Introspection.info` and `Tidepool.Introspection.typeOf` to inspect a
@@ -326,7 +326,7 @@ Effect names are not module names:
 `Tidepool.Actor.Source` owns record-actor event sources. For checked file
 updates, the existing compiled recipe
 `.exomonad/workspace/checks/file-snapshot-example.hs` uses `Tidepool.File`.
-`doc workbench` describes the notebook and its retained results. `polymorphic`
+The scaffolded `.exomonad/guides/workbench.md` describes the notebook and its retained results. `polymorphic`
 inspection results need call-site constraints; `unknown` results need type
 information. `status` offers `summary`,
 `detailed`, `watches`, `recovery`, `lineage`, `trace` and `bindings` without
@@ -334,6 +334,3 @@ compiling a cell.
 
 Examples cite tested fixtures, not current-workspace proof. Follow an exact
 locator for omitted code; never execute truncated examples.
-
-For unfamiliar boundaries, load the relevant installed skill. Documentation
-topics are the fallback.

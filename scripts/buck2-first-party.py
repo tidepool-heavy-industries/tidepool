@@ -529,20 +529,7 @@ EXTERNAL_SOURCE_LABELS = {
     "exomonad/prompts/scaffolding-agent.md": "//exomonad/prompts:scaffolding_agent_prompt",
     "exomonad/prompts/integration-agent.md": "//exomonad/prompts:integration_agent_prompt",
     "exomonad/prompts/haskell-tool-instructions.md": "//exomonad/prompts:haskell_tool_instructions",
-    "exomonad/prompts/docs/actors.md": "//exomonad/prompts:doc_actors",
-    "exomonad/prompts/docs/cleanup.md": "//exomonad/prompts:doc_cleanup",
-    "exomonad/prompts/docs/deadline.md": "//exomonad/prompts:doc_deadline",
-    "exomonad/prompts/docs/jev.md": "//exomonad/prompts:doc_jev",
-    "exomonad/prompts/docs/lineage.md": "//exomonad/prompts:doc_lineage",
-    "exomonad/prompts/docs/model-call.md": "//exomonad/prompts:doc_model_call",
-    "exomonad/prompts/docs/recovery.md": "//exomonad/prompts:doc_recovery",
-    "exomonad/prompts/docs/refinement.md": "//exomonad/prompts:doc_refinement",
     "exomonad/prompts/docs/reflect.md": "//exomonad/prompts:doc_reflect",
-    "exomonad/prompts/docs/request.md": "//exomonad/prompts:doc_request",
-    "exomonad/prompts/docs/tree.md": "//exomonad/prompts:doc_tree",
-    "exomonad/prompts/docs/unfold.md": "//exomonad/prompts:doc_unfold",
-    "exomonad/prompts/docs/watch.md": "//exomonad/prompts:doc_watch",
-    "exomonad/prompts/docs/workbench.md": "//exomonad/prompts:doc_workbench",
     "exomonad/examples/workspace/.exomonad/AgentSpec.hs": "//exomonad/examples/workspace:facade_agent_spec",
     "exomonad/examples/workspace/.exomonad/prompts/review.md": "//exomonad/examples/workspace:facade_review_prompt",
     ".exomonad/workspace/Jev/Operators.hs": "//:facade_test_jev_operators",
@@ -573,7 +560,6 @@ EXTERNAL_SOURCE_LABELS = {
     "exomonad/examples/workspace/.exomonad/skills/exomonad-workbench/SKILL.md": "//exomonad/examples/workspace:facade_workbench_skill",
     '.exomonad/workspace/skills/exomonad-agent-work/SKILL.md': '//:facade_doc__exomonad_workspace_skills_exomonad_agent_work_SKILL_md',
     'exomonad/prompts/agent.md': '//exomonad/prompts:agent_prompt',
-    'exomonad/prompts/docs/agents.md': '//exomonad/prompts:doc_agents',
 }
 
 def source_inputs(package, target, features=(), test_target=False):
@@ -751,14 +737,6 @@ class RuntimeInputs:
     companion_executables: dict[str, str] = field(default_factory=dict)
 
 
-def workspace_git_inputs():
-    return RuntimeInputs(resource_env={
-        "EXOMONAD_WORKSPACE_GITLINK": "$(location //build/rust:workspace_gitlink)",
-        "EXOMONAD_WORKSPACE_GIT_BUNDLE": "$(location //build/rust:workspace_git_bundle)",
-        "TIDEPOOL_WORKSPACE_TEST_GIT": "$(location toolchains//:exomonad_runtime_tools)/bin/git",
-    }, resources=["//build/rust:workspace_gitlink", "//build/rust:workspace_git_bundle", "toolchains//:exomonad_runtime_tools"])
-
-
 def test_runtime_inputs(package_name, target_name, unit=False):
     if package_name == "exomonad-host" and target_name == "run_map" and not unit:
         return RuntimeInputs()
@@ -883,9 +861,6 @@ def test_runtime_inputs(package_name, target_name, unit=False):
         resources.append("toolchains//:jev_sources")
         resource_env["TIDEPOOL_JEV_WORKSPACE_DIR"] = "$(location //exomonad/examples/workspace:facade_test_sources)/.exomonad"
         resources.append("//exomonad/examples/workspace:facade_test_sources")
-        workspace = workspace_git_inputs()
-        resource_env.update(workspace.resource_env)
-        resources.extend(workspace.resources)
     if package_name == "exomonad-worktree" and not unit and target_name == "worktree":
         for variable, name in (
             ("EXOMONAD_BINDING_DIRECTORY_FAULT_LIBRARY", "binding_directory_fault"),
@@ -1188,7 +1163,7 @@ def unit_families(package, target):
             "resident_actor::owned_workbench::model_tests::closed_notebook_realm_cleanup_preserves_forward_and_entry_fences",
         ]
         return {
-            "pure": TestFamily(CompilerOwnership.NONE, workspace_git_inputs(), {"modules": pure, "exact": pure_cases}),
+            "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": pure, "exact": pure_cases}),
             "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": owned, "exclude_exact": pure_cases, "exclude_modules": ["resident_actor::commands::render::tests"]}, delegated=True),
         }
     if package == "tidepool-extract-cmd":

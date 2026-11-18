@@ -21,5 +21,5 @@ repository or host action.
 For a parent with work in progress, continue after retiring an unrelated child.
 Do not use a shared group name as actor identity or cleanup authority. Actor
 identity, request ownership, workspace attachment, and filesystem retention are
-separate facts. Consult the live cleanup declarations and `doc cleanup` for the
+separate facts. Consult the live cleanup declarations for the
 specific operations available in this runtime.

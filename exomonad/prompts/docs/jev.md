@@ -1,5 +1,5 @@
 # Jev
 
-Read the canonical bundled Jev skill with `doc exomonad-jev`.
+Read the canonical bundled Jev skill with `.exomonad/workspace/skills/exomonad-jev/SKILL.md`.
 Its compiled continuation reference is available with
-`doc exomonad-jev/references/recent-changes.md`.
+`.exomonad/workspace/skills/exomonad-jev/references/recent-changes.md`.

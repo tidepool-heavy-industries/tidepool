@@ -137,6 +137,21 @@ fn emit_scaffold_package(repository: PathBuf) {
             .into_iter()
             .map(|(relative, path)| (format!("prompts/{relative}"), path)),
     );
+    // File-capable roles read these guides from the scaffolded project.
+    let guides = repository.join("exomonad/prompts");
+    entries.push((
+        "guides/api-guide.md".to_owned(),
+        guides.join("api-guide.md"),
+    ));
+    let topics = guides.join("docs");
+    println!("cargo:rerun-if-changed={}", topics.display());
+    let mut topic_entries = Vec::new();
+    collect_all(&topics, &topics, &mut topic_entries);
+    entries.extend(
+        topic_entries
+            .into_iter()
+            .map(|(name, path)| (format!("guides/{name}"), path)),
+    );
     entries.sort();
     let entries: Vec<(String, PathBuf)> = entries
         .into_iter()
