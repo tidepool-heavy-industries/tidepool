@@ -349,18 +349,34 @@ impl DataView {
     pub fn argument_count(&self) -> usize {
         self.arguments.len()
     }
-    pub fn constructors(&self) -> impl Iterator<Item = ConstructorId> + '_ {
-        self.owner
-            .ordered_edges(self.declaration)
-            .filter_map(|edge| {
-                if !matches!(edge.weight(), TypeEdge::Constructor(_)) {
-                    return None;
+    /// Charge every visited declaration edge, including binder kinds, and stop
+    /// the traversal at the first budget refusal.
+    pub fn constructors<'a>(
+        &'a self,
+        budget: &'a mut TypeWorkBudget,
+    ) -> impl Iterator<Item = Result<ConstructorId, TypeGraphError>> + 'a {
+        let mut edges = self.owner.ordered_edges(self.declaration);
+        let mut exhausted = false;
+        std::iter::from_fn(move || {
+            if exhausted {
+                return None;
+            }
+            for edge in edges.by_ref() {
+                if let Err(error) = budget.charge(1) {
+                    exhausted = true;
+                    return Some(Err(error));
                 }
-                match &self.owner.graph()[edge.target()] {
-                    TypeNode::ConstructorTemplate { constructor, .. } => Some(*constructor),
-                    _ => None,
+                if let TypeEdge::Constructor(_) = edge.weight() {
+                    let TypeNode::ConstructorTemplate { constructor, .. } =
+                        &self.owner.graph()[edge.target()]
+                    else {
+                        unreachable!("a validated constructor edge names a template")
+                    };
+                    return Some(Ok(*constructor));
                 }
-            })
+            }
+            None
+        })
     }
     pub fn fields(
         &self,
@@ -1323,7 +1339,9 @@ mod tests {
             let cursor = graph.open_root(root, &mut budget).unwrap();
             let data = data(&cursor, &mut budget);
             assert_eq!(
-                data.constructors().collect::<Vec<_>>(),
+                data.constructors(&mut budget)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
                 vec![ConstructorId(0), ConstructorId(1)]
             );
             assert_eq!(data.argument_count(), 1);

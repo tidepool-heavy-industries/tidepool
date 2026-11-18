@@ -1493,8 +1493,8 @@ impl ProgramFacts {
         ];
         let mut matched = [false; 6];
         let mut count = 0;
-        for constructor in data.constructors() {
-            budget.charge(1)?;
+        for constructor in data.constructors(budget) {
+            let constructor = constructor?;
             let Some(index) = expected
                 .iter()
                 .position(|host| self.constructor_host_id(constructor) == Some(*host))
@@ -1516,8 +1516,8 @@ impl ProgramFacts {
         host_id: DataConId,
         budget: &mut TypeWorkBudget,
     ) -> Result<Option<tidepool_repr::execution_schema::ConstructorId>, TypeGraphError> {
-        for constructor in data.constructors() {
-            budget.charge(1)?;
+        for constructor in data.constructors(budget) {
+            let constructor = constructor?;
             if self.constructor_host_id(constructor) == Some(host_id) {
                 return Ok(Some(constructor));
             }
@@ -2351,14 +2351,22 @@ fn reply_type_observation(facts: &ProgramFacts, node: TypeNodeId) -> ReplyTypeOb
         Err(source) => ReplyTypeObservation::Refused(source),
         Ok(cursor) => match cursor.view(&mut budget) {
             Err(source) => ReplyTypeObservation::Refused(source),
-            Ok(TypeView::Data(data)) => ReplyTypeObservation::Data {
-                family: TypeIdentity {
-                    symbol: conflict_identity(&data.family().symbol),
-                    version: data.family().version.clone(),
-                },
-                argument_count: data.argument_count(),
-                constructor_count: data.constructors().count(),
-            },
+            Ok(TypeView::Data(data)) => {
+                let constructor_count = data
+                    .constructors(&mut budget)
+                    .try_fold(0, |count, member| member.map(|_| count + 1));
+                match constructor_count {
+                    Ok(constructor_count) => ReplyTypeObservation::Data {
+                        family: TypeIdentity {
+                            symbol: conflict_identity(&data.family().symbol),
+                            version: data.family().version.clone(),
+                        },
+                        argument_count: data.argument_count(),
+                        constructor_count,
+                    },
+                    Err(source) => ReplyTypeObservation::Refused(source),
+                }
+            }
             Ok(TypeView::Text) => ReplyTypeObservation::Text,
             Ok(TypeView::Integer) => ReplyTypeObservation::Integer,
             Ok(TypeView::Natural) => ReplyTypeObservation::Natural,
@@ -8791,6 +8799,88 @@ pub(super) mod tests {
         assert_eq!((argument_count, constructor_count), (0, 6));
         assert_eq!(engine.sites[&7].owner, owner);
         assert_eq!(engine.programs.len(), 1);
+    }
+
+    #[test]
+    fn site_conflict_limits_constructor_count_to_its_diagnostic_budget() {
+        let text = typed_site_program(7, closed_reply_type(DeclarationForm::Text), 0, &[]);
+        let (engine, owner) = PreparedEngine::bootstrap(text).unwrap();
+
+        for size in [12_u32, 512] {
+            let mut wire = testing::wire_program();
+            wire.constructors = (1..=size)
+                .map(|tag| {
+                    mount_constructor(
+                        "Fixture",
+                        &format!("Choice{tag}"),
+                        "Fixture",
+                        "Choice",
+                        u64::from(tag),
+                        tag,
+                        size,
+                        vec![],
+                    )
+                })
+                .collect();
+            let family = wire.constructors[0].identity.family.clone();
+            let mut nodes = vec![
+                TypeNode::Root {
+                    domain: RootDomain::Closed,
+                    binders: vec![],
+                    rendered: "Choice".into(),
+                },
+                TypeNode::NominalApplication,
+                TypeNode::Declaration {
+                    identity: family.clone(),
+                    parameters: vec![],
+                    form: DeclarationForm::Data,
+                    restriction: SyntaxRestriction::None,
+                },
+            ];
+            let mut edges = vec![(0, 1, TypeEdge::Body), (1, 2, TypeEdge::Head)];
+            for (index, declaration) in wire.constructors.iter().enumerate() {
+                edges.push((
+                    2,
+                    nodes.len() as u32,
+                    TypeEdge::Constructor(declaration.tag),
+                ));
+                nodes.push(TypeNode::ConstructorTemplate {
+                    constructor: ConstructorId(index as u32),
+                    identity: declaration.identity.clone(),
+                });
+            }
+            wire.types = prepared_data::type_graph(nodes, &edges, &wire.constructors).unwrap();
+            wire.sites.push(SiteRow {
+                site: 7,
+                origin: "Fixture.Choice".into(),
+                ordinal: 0,
+                delivery: SiteDelivery::HostAnswer,
+                wire: TypeNodeId(0),
+                inputs: vec![],
+            });
+            let incoming = testing::prepare(wire).unwrap();
+            let error = engine.plan_sites(&ProgramFacts::of(&incoming)).unwrap_err();
+            let PreparedRuntimeError::SiteConflict { evidence, .. } = error else {
+                panic!("different reply families must conflict");
+            };
+            assert_eq!(evidence.boundary, SiteConflictBoundary::Wire);
+            assert_eq!(
+                evidence.existing.compared_type.unwrap().shape,
+                ReplyTypeObservation::Text
+            );
+            let expected = if size == 12 {
+                ReplyTypeObservation::Data {
+                    family,
+                    argument_count: 0,
+                    constructor_count: 12,
+                }
+            } else {
+                ReplyTypeObservation::Refused(TypeGraphError::TraversalWork)
+            };
+            assert_eq!(evidence.incoming.compared_type.unwrap().shape, expected);
+            assert_eq!(engine.sites[&7].owner, owner);
+            assert_eq!(engine.programs.len(), 1);
+        }
     }
 
     #[test]

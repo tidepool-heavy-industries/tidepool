@@ -501,7 +501,7 @@ proptest! {
         };
         prop_assert_eq!(primary_data.family(), sibling_data.family());
         prop_assert_eq!(primary_data.argument_count(), sibling_data.argument_count());
-        let constructor = primary_data.constructors().next().unwrap();
+        let constructor = primary_data.constructors(&mut TypeWorkBudget::new(1_000_000)).next().unwrap()?;
         let primary_fields = primary_data.fields(constructor, &mut TypeWorkBudget::new(1_000_000))?.unwrap();
         let sibling_fields = sibling_data.fields(constructor, &mut TypeWorkBudget::new(1_000_000))?.unwrap();
         prop_assert!(!primary_fields.is_empty(), "targeted constructor must exercise a field closure");
@@ -660,8 +660,9 @@ proptest! {
         prop_assert_eq!(data.family(), &model.inventory[0].identity.family);
         prop_assert_eq!(data.argument_count(), families[0].parameters.len());
         let expected_ids: Vec<_> = (0..families[0].constructors.len()).map(|i| ConstructorId(i as u32)).collect();
-        prop_assert_eq!(data.constructors().collect::<Vec<_>>(), expected_ids);
-        for constructor in data.constructors() {
+        prop_assert_eq!(data.constructors(&mut TypeWorkBudget::new(1_000_000)).collect::<Result<Vec<_>, _>>()?, expected_ids);
+        for constructor in data.constructors(&mut TypeWorkBudget::new(1_000_000)) {
+            let constructor = constructor?;
             let fields = data.fields(constructor, &mut TypeWorkBudget::new(1_000_000))?.unwrap();
             let template = model.nodes.iter().position(|node| matches!(node, TypeNode::ConstructorTemplate { constructor: id, .. } if *id == constructor)).unwrap();
             let expected = &model.adjacency()[template];
@@ -685,7 +686,8 @@ proptest! {
                 if let TypeView::Data(nested) = view {
                     // One more generation exercises composed environments and
                     // regular/nonregular recursion without expanding a tree.
-                    for nested_constructor in nested.constructors() {
+                    for nested_constructor in nested.constructors(&mut TypeWorkBudget::new(1_000_000)) {
+                        let nested_constructor = nested_constructor?;
                         let nested_fields = nested.fields(nested_constructor, &mut TypeWorkBudget::new(1_000_000))?.unwrap();
                         prop_assert_eq!(nested_fields.len(), model.inventory[nested_constructor.0 as usize].field_reps.len());
                         for nested_field in nested_fields {
