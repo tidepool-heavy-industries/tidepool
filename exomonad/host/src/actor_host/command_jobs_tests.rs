@@ -1159,6 +1159,13 @@ async fn extracted_effectful_closure_starts_work_in_receiver_after_response_rele
         )
         .await;
 
+    let waiting = dispatch_haskell_script(
+        observer.policy.as_ref(),
+        "pollResponse worker >>= \\state -> case state of { ResponseStarting _ -> pure (); ResponsePending _ -> pure (); _ -> error \"expected outstanding effectful request\" }",
+    )
+    .await;
+    require_committed(&waiting);
+
     let replied = dispatch_haskell_script(
         producer.policy.as_ref(),
         "respond ((\\() -> Cmd.start (Cmd.argv [\"pwd\"])) :: () -> Eff '[Replies, Commands, BoundWorktree] Cmd.Job)",
@@ -1171,11 +1178,11 @@ async fn extracted_effectful_closure_starts_work_in_receiver_after_response_rele
     )
     .await;
     assert_eq!(extracted["status"], "committed", "{extracted}");
-    let released = committed(campaign, "forgetResponse worker").await;
-    assert!(
-        released.to_string().contains("ResponseForgotten"),
-        "{released}"
-    );
+    committed(
+        campaign,
+        "forgetResponse worker >>= \\outcome -> case outcome of { ResponseForgotten -> pure (); _ -> error \"effectful response was not released\" }",
+    )
+    .await;
 
     let started = dispatch_haskell_script(
         observer.policy.as_ref(),

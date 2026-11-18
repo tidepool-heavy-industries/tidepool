@@ -221,7 +221,17 @@ impl TypeCursor {
                 ConstructionRefusal::RecursiveNewtype,
             ));
         };
-        Ok(match classify(&self.owner, &head, budget)? {
+        // A data constructor demands only its selected fields. An effect in a type
+        // argument can belong to an unselected alternative or an already-held value.
+        let class = match head.nominal().map(|id| &self.owner.graph()[id]) {
+            Some(TypeNode::Declaration {
+                form: DeclarationForm::Data,
+                restriction: SyntaxRestriction::None,
+                ..
+            }) => classify_head(&self.owner, &head)?,
+            _ => classify(&self.owner, &head, budget)?,
+        };
+        Ok(match class {
             HeadClass::Data => TypeView::Data(DataView {
                 owner: self.owner.clone(),
                 declaration: head
@@ -633,6 +643,10 @@ fn classify(
     if contains_effect(graph, head, budget)? {
         return Ok(HeadClass::Effectful);
     }
+    classify_head(graph, head)
+}
+
+fn classify_head(graph: &TypeGraph, head: &Head) -> Result<HeadClass, TypeGraphError> {
     Ok(match &head.kind {
         HeadKind::Nominal(declaration) => {
             let TypeNode::Declaration {
@@ -1279,11 +1293,27 @@ mod tests {
         let unknown = root(&mut graph, unknown, 1);
         let text = declaration(&mut graph, "Text", 0, DeclarationForm::Text);
         let text_type = application(&mut graph, text, &[]);
-        let function = function(&mut graph, text_type, text_type);
-        let known = application(&mut graph, family, &[function]);
+        let pure_function = function(&mut graph, text_type, text_type);
+        let known = application(&mut graph, family, &[pure_function]);
         let known = root(&mut graph, known, 0);
+        let effect = declaration(
+            &mut graph,
+            "Eff",
+            0,
+            DeclarationForm::Opaque {
+                head_kind: NominalHeadKind::Constructor,
+                reason: "effect".into(),
+            },
+        );
+        if let TypeNode::Declaration { restriction, .. } = &mut graph[effect] {
+            *restriction = SyntaxRestriction::EffectHead;
+        }
+        let action = application(&mut graph, effect, &[]);
+        let effectful_function = function(&mut graph, text_type, action);
+        let effectful = application(&mut graph, family, &[effectful_function]);
+        let effectful = root(&mut graph, effectful, 0);
         let graph = publish(graph, &inventory);
-        for root in [unknown, known] {
+        for root in [unknown, known, effectful] {
             let mut budget = TypeWorkBudget::new(10_000);
             let cursor = graph.open_root(root, &mut budget).unwrap();
             let data = data(&cursor, &mut budget);
