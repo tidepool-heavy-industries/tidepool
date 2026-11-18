@@ -1283,7 +1283,12 @@ mod tests {
         some.host_id = crate::DataConId(78);
         some.tag = 2;
         some.family_size = 2;
-        let inventory = vec![none, some];
+        let mut step = physical(vec![]);
+        step.identity.symbol = identity("Step", "data");
+        step.identity.family =
+            crate::execution_schema::testing::type_identity(identity("Eff", "type"));
+        step.host_id = crate::DataConId(79);
+        let inventory = vec![none, some, step];
         let mut graph = GraphStorage::new();
         let family = declaration(&mut graph, "Reply", 1, DeclarationForm::Data);
         let bound = graph.add_node(TypeNode::Bound(0));
@@ -1296,24 +1301,24 @@ mod tests {
         let pure_function = function(&mut graph, text_type, text_type);
         let known = application(&mut graph, family, &[pure_function]);
         let known = root(&mut graph, known, 0);
-        let effect = declaration(
-            &mut graph,
-            "Eff",
-            0,
-            DeclarationForm::Opaque {
-                head_kind: NominalHeadKind::Constructor,
-                reason: "effect".into(),
-            },
-        );
+        let effect = declaration(&mut graph, "Eff", 0, DeclarationForm::Data);
+        template(&mut graph, effect, ConstructorId(2), &inventory, &[]);
         if let TypeNode::Declaration { restriction, .. } = &mut graph[effect] {
             *restriction = SyntaxRestriction::EffectHead;
         }
         let action = application(&mut graph, effect, &[]);
+        let wrapped_action = application(&mut graph, family, &[action]);
+        let wrapped_action = root(&mut graph, wrapped_action, 0);
         let effectful_function = function(&mut graph, text_type, action);
         let effectful = application(&mut graph, family, &[effectful_function]);
         let effectful = root(&mut graph, effectful, 0);
         let graph = publish(graph, &inventory);
-        for root in [unknown, known, effectful] {
+        for (root, expected) in [
+            (unknown, ConstructionRefusal::Polymorphic),
+            (known, ConstructionRefusal::Function),
+            (effectful, ConstructionRefusal::Effectful),
+            (wrapped_action, ConstructionRefusal::Effectful),
+        ] {
             let mut budget = TypeWorkBudget::new(10_000);
             let cursor = graph.open_root(root, &mut budget).unwrap();
             let data = data(&cursor, &mut budget);
@@ -1328,10 +1333,14 @@ mod tests {
                 .unwrap()
                 .is_empty());
             let fields = data.fields(ConstructorId(1), &mut budget).unwrap().unwrap();
-            assert!(matches!(
-                fields[0].view(&mut budget).unwrap(),
-                TypeView::Unconstructible(_)
-            ));
+            let TypeView::Unconstructible(refusal) = fields[0].view(&mut budget).unwrap() else {
+                panic!("selected payload must refuse structural construction");
+            };
+            assert_eq!(
+                std::mem::discriminant(&refusal),
+                std::mem::discriminant(&expected),
+                "selected payload refused as {refusal}"
+            );
             assert!(data
                 .fields(ConstructorId(99), &mut budget)
                 .unwrap()
