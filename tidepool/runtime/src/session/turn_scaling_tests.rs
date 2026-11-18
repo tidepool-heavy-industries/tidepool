@@ -1210,7 +1210,7 @@ pub(super) enum AuthorityChecks<'a> {
     Configured,
     RefusalBranches,
     TypedEntryRefusalBranches(&'static str),
-    RetainedDependencyWork(tidepool_repr::SessionVarId),
+    CompilerWork(&'a dyn Fn(&tidepool_toolchain::checked_cell::CellProgram, &str)),
     PrivateAuthoredLifetime(tidepool_repr::SessionModule),
     SegmentWorkCounts(SegmentWorkShape),
     NativeEmissionOwnersAbsent(&'a std::collections::BTreeSet<(String, String)>),
@@ -1627,9 +1627,9 @@ fn world_prepare_ledger(requests: &[CompilerRequest]) -> String {
     ledger
 }
 
-pub(super) fn assert_compiler_work(
+fn assert_compiler_work(
     program: &tidepool_toolchain::checked_cell::CellProgram,
-    stderr: &[u8],
+    ledger: &str,
     expected_shape: Option<SegmentWorkShape>,
 ) {
     if let Some(shape) = expected_shape {
@@ -1662,8 +1662,7 @@ pub(super) fn assert_compiler_work(
             "one segment must retain one original source owner"
         );
     }
-    let stderr = std::str::from_utf8(stderr).unwrap();
-    let rows = stderr
+    let rows = ledger
         .lines()
         .filter_map(|line| line.strip_prefix("tidepool-reuse "))
         .map(|row| serde_json::from_str::<serde_json::Value>(row).unwrap())
@@ -1682,7 +1681,11 @@ pub(super) fn assert_compiler_work(
                         && row["decision"] == "work"
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(work.len(), 1, "fresh {module} {stage} work: {stderr}");
+            assert_eq!(
+                work.len(),
+                1,
+                "expected fresh {unit}:{module} {stage} work for {purpose}"
+            );
             let (work_index, row) = work[0];
             assert_eq!(row["schema"], 1);
             assert_eq!(row["items"], 1);
@@ -1733,7 +1736,7 @@ pub(super) fn assert_compiler_work(
     for (unit, module) in owners.keys() {
         let prefix =
             format!("tidepool-count name=world.cell.source_frontends.{unit}:{module} count=");
-        let counts = stderr
+        let counts = ledger
             .lines()
             .filter_map(|line| line.strip_prefix(&prefix))
             .map(|rest| {
@@ -1744,11 +1747,7 @@ pub(super) fn assert_compiler_work(
                     .unwrap()
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            counts,
-            [1],
-            "one actual World frontend for {unit}:{module}: {stderr}"
-        );
+        assert_eq!(counts, [1], "one actual World frontend for {unit}:{module}");
     }
 }
 
@@ -2045,7 +2044,7 @@ where
             AuthorityChecks::TypedEntryRefusalBranches(test_name) => {
                 compile_cell_program_admitted_receipt_controls(admission.clone(), test_name)
             }
-            AuthorityChecks::RetainedDependencyWork(_) | AuthorityChecks::SegmentWorkCounts(_) => {
+            AuthorityChecks::CompilerWork(_) | AuthorityChecks::SegmentWorkCounts(_) => {
                 let observer = CellRequestObserver::default();
                 let active = observer.begin(label, source);
                 let result = tracing::subscriber::with_default(
@@ -2063,9 +2062,9 @@ where
                         AuthorityChecks::SegmentWorkCounts(shape) => Some(shape),
                         _ => None,
                     };
-                    assert_compiler_work(program, ledger.as_bytes(), shape);
-                    if shape.is_none() {
-                        assert_retained_dependency_work(&ledger);
+                    assert_compiler_work(program, &ledger, shape);
+                    if let AuthorityChecks::CompilerWork(observe) = authority_checks {
+                        observe(program, &ledger);
                     }
                 }
                 result
@@ -4442,16 +4441,37 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
             )
             .unwrap();
         };
+        let cold_version = std::cell::OnceCell::new();
+        let imports = SourceImports::from_specs(["qualified SessionBodyDemandSupport"]);
+        let cold_probe = |_: &tidepool_toolchain::checked_cell::CellProgram, ledger: &str| {
+            cold_version
+                .set(assert_retained_dependency_work(ledger, false))
+                .unwrap();
+        };
         execute(
             &mut resident,
             "memo_policy_seed",
-            "memoSeed <- pure (41 :: Int)",
+            "memoSeed <- pure (SessionBodyDemandSupport.retainedFunction (40 :: Int))",
             0,
-            AuthorityChecks::Configured,
-            &SourceImports::new(),
+            AuthorityChecks::CompilerWork(&cold_probe),
+            &imports,
         );
         let seed = resident.current_binding_in(public, "memoSeed").unwrap().0;
-        let imports = SourceImports::from_specs(["qualified SessionBodyDemandSupport"]);
+        let warm_probe = |program: &tidepool_toolchain::checked_cell::CellProgram, ledger: &str| {
+            assert!(
+                program.items().iter().any(|item| item
+                    .checked_item()
+                    .world_selected_runtime_inputs()
+                    .inputs()
+                    .iter()
+                    .any(|input| input.session_var() == seed && input.occurrence() == "memoSeed")),
+                "the checked stage must demand the genuine retained seed"
+            );
+            assert_eq!(
+                &assert_retained_dependency_work(ledger, true),
+                cold_version.get().unwrap()
+            );
+        };
         let source = if declaration {
             "memoDeclared :: Int\nmemoDeclared = SessionBodyDemandSupport.retainedFunction memoSeed"
         } else {
@@ -4466,7 +4486,7 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
             },
             source,
             usize::from(declaration),
-            AuthorityChecks::RetainedDependencyWork(seed),
+            AuthorityChecks::CompilerWork(&warm_probe),
             &imports,
         );
         if !declaration {
@@ -4483,28 +4503,37 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
     }
 }
 
-fn assert_retained_dependency_work(ledger: &str) {
-    for phase in ["frontend", "finalization"] {
-        let marker = format!("tidepool-canonical-{phase} module=SessionBodyDemandSupport");
-        assert_eq!(
-            ledger.lines().filter(|line| *line == marker).count(),
-            1,
-            "shared source {phase} repeated in {ledger}"
-        );
-    }
-    let reused_products = ledger
+fn assert_retained_dependency_work(ledger: &str, warm: bool) -> String {
+    let rows = ledger
         .lines()
-        .filter_map(|line| {
-            line.strip_prefix("tidepool-count name=transaction_reused_source_products count=")
-                .and_then(|rest| rest.split_whitespace().next())
-                .and_then(|count| count.parse::<usize>().ok())
-        })
+        .filter_map(|line| line.strip_prefix("tidepool-reuse "))
+        .map(|row| serde_json::from_str::<serde_json::Value>(row).unwrap())
+        .filter(|row| row["unit"] == "main" && row["module"] == "SessionBodyDemandSupport")
         .collect::<Vec<_>>();
-    assert_eq!(
-        reused_products,
-        [0],
-        "one cold canonical source cycle: {ledger}"
-    );
+    let mut version = None;
+    for stage in ["source_frontend", "finalized_core"] {
+        let completed = rows
+            .iter()
+            .filter(|row| {
+                row["stage"] == stage && (row["decision"] == "work" || row["decision"] == "hit")
+            })
+            .collect::<Vec<_>>();
+        let [row] = completed.as_slice() else {
+            panic!("expected one {stage} outcome, got {completed:?}")
+        };
+        assert_eq!(row["decision"], if warm { "hit" } else { "work" }, "{row}");
+        assert_eq!(
+            row["reason"],
+            if warm { "matched" } else { "absent" },
+            "{row}"
+        );
+        let observed = row["version"].as_str().unwrap();
+        assert!(!observed.is_empty());
+        if let Some(previous) = version.replace(observed) {
+            assert_eq!(previous, observed);
+        }
+    }
+    version.unwrap().to_owned()
 }
 
 /// Real retained values and a callable cross the checked-cell compiler boundary.
