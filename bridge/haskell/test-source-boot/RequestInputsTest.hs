@@ -1807,6 +1807,21 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
     requireCorrupt (Just "world declaration facade has another selected interface artifact") "world-crossed-declaration-interface"
       (packet 6 (restorationWithLexical 6 context primary emptyBinding changedRoot)
         primary changedPairs base [] acquisition emptyBinding)
+    interface <- worldFixturePrimaryInterface blockPairs primary (unit,name)
+    let row digest = TList [text unit,text name,TBytes digest,TBytes (encodeDeclarationExports [])]
+        requestSurface specs rows = encode (TList [TString "TPCWLEX3",TList [],TNull
+          ,TList [TInt 0,text observationFragment,TList (map text specs),TNull],TList rows])
+    forM_ [("empty",requestSurface [] [],"empty request declaration projection")
+          ,("duplicate",requestSurface [name] [row interface,row interface],"unordered or repeated request declaration owners")
+          ,("unimported",requestSurface [] [row interface],"request declaration facade lacks its protected source import")
+          ,("crossed",requestSurface [name] [row (BS.replicate 32 0)],"world declaration facade has another selected interface artifact")
+          ,("source-as-join",requestSurface [name] [row interface],"request declaration facade lacks its selected lexical Join")
+          ] $ \(label,body,reason) -> do
+      root <- worldFixtureCID body
+      pairs <- reachable [primary,emptyBinding,root] ((root,body):blockPairs)
+      requireCorrupt (Just reason) ("world-request-facade-" ++ label)
+        (packet 6 (restorationWithLexical 6 context primary emptyBinding root)
+          primary pairs base [] acquisition emptyBinding)
   withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> scopedRunGhc compiler $ do
     environment <- getSession
     let template = "module LexicalCell where\n{{CELL_IMPORTS}}\n{{CELL_DECLS}}\ncell = do { {{CELL_BODY}} }\n"
@@ -1940,7 +1955,7 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
         owner <- liftIO newExactInputOwner
         result <- liftIO (hydrateWorldDeclarationInputs owner emptyHydratedInterfaceClosure environment facts)
         liftIO $ case result of
-          Right (_,_,Just verified) | accept
+          Right (_,_,[verified]) | accept
             , (exactUnit (verifiedWorldDeclarationInterface verified),exactModule (verifiedWorldDeclarationInterface verified)) == key
             , verifiedWorldDeclarationExports verified == normalizeDeclarationExports exports -> pure ()
           Left _ | not accept -> pure ()
@@ -3893,7 +3908,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   inputOwner <- liftIO newExactInputOwner
                   admission <- liftIO (hydrateWorldDeclarationInputs inputOwner emptyHydratedInterfaceClosure environment selected)
                   case admission of
-                    Right (_,_,Just declaration) -> do
+                    Right (_,_,[declaration]) -> do
                       let key entry = let artifact = worldTypeEntryArtifact entry in (exactUnit artifact,exactModule artifact)
                           available = Set.fromList (map key (verifiedWorldDeclarationTypeInputs declaration))
                       liftIO $ unless (all (`Set.member` available)

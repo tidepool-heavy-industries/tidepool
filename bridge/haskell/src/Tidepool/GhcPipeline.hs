@@ -1461,7 +1461,7 @@ data WorldSourceInputBasis = WorldSourceInputBasis
   , wsibAccumulated :: IORef HydratedInterfaceClosure
   , wsibImports :: WorldImportBasis
   , wsibPrefix :: WorldPrefixLexicalOwners
-  , wsibDeclaration :: Maybe VerifiedWorldDeclarationSurface
+  , wsibDeclarations :: [VerifiedWorldDeclarationSurface]
   , wsibIntents :: [ImportIntent]
   , wsibHydratedImports :: HydratedExactInterfaces
   }
@@ -1593,12 +1593,12 @@ projectWorldLexicalGraph (SourceGraphObservation observedGraph _) sourceGraph le
   pure (selected {hsc_mod_graph=mkModuleGraph nodes},worldVirtualImportGraph lexical)
 
 readWorldImportBasis :: ExactInputOwner -> HscEnv -> WorldInputFacts
-  -> Maybe VerifiedWorldDeclarationSurface -> [ImportIntent] -> ParsedModuleDemand -> IO WorldImportStageInputs
+  -> [VerifiedWorldDeclarationSurface] -> [ImportIntent] -> ParsedModuleDemand -> IO WorldImportStageInputs
 readWorldImportBasis = readWorldImportBasisWithRoots Set.empty
 
 readWorldImportBasisWithRoots :: Set.Set (String,String) -> ExactInputOwner -> HscEnv -> WorldInputFacts
-  -> Maybe VerifiedWorldDeclarationSurface -> [ImportIntent] -> ParsedModuleDemand -> IO WorldImportStageInputs
-readWorldImportBasisWithRoots graphDemandedRoots owner environment facts declaration intents parsed = do
+  -> [VerifiedWorldDeclarationSurface] -> [ImportIntent] -> ParsedModuleDemand -> IO WorldImportStageInputs
+readWorldImportBasisWithRoots graphDemandedRoots owner environment facts declarations intents parsed = do
   -- Exact TYPE hydration registers source-less locations in its Finder. Source
   -- presence must instead be observed under the actual captured search roots;
   -- the subsequent canonical validator checks bytes, imports and package facts.
@@ -1763,14 +1763,13 @@ readWorldImportBasisWithRoots graphDemandedRoots owner environment facts declara
       other -> pure other) discovered
     pure (WorldImportStageInputs entries candidates)
   where
-    verifiedJoin entry = case declaration of
-      Just facade
-        | worldTypeEntryArtifact entry == verifiedWorldDeclarationInterface facade
-        , LexicalJoinEvidence <- worldTypeEntryEvidence entry
-        , any (\selected -> worldTypeEntryArtifact selected == worldTypeEntryArtifact entry
-            && worldTypeEntryEvidence selected == LexicalJoinEvidence)
-            (verifiedWorldDeclarationTypeInputs facade) -> Just facade
-      _ -> Nothing
+    verifiedJoin entry
+      | LexicalJoinEvidence <- worldTypeEntryEvidence entry = find
+          (\facade -> worldTypeEntryArtifact entry == verifiedWorldDeclarationInterface facade
+            && any (\selected -> worldTypeEntryArtifact selected == worldTypeEntryArtifact entry
+                && worldTypeEntryEvidence selected == LexicalJoinEvidence)
+                (verifiedWorldDeclarationTypeInputs facade)) declarations
+      | otherwise = Nothing
     unsupported :: String -> (String,String) -> ExactInterfaceEvidence -> IO value
     unsupported stage (unit,name) evidence = throwIO (WorldInputsFailure WorldInputsCorrupt
       ("carried import lacks canonical source-import provenance; phase=" ++ stage
@@ -1835,7 +1834,7 @@ qualifyWorldImportSources accumulated actual initial = do
 -- captured TYPE and source classifier as the initial basis. Prior candidate
 -- classifications remain authoritative when the graph reaches them again.
 completeWorldImportBasis :: IORef HydratedInterfaceClosure -> ExactInputOwner -> HscEnv
-  -> WorldInputFacts -> Maybe VerifiedWorldDeclarationSurface -> [ImportIntent]
+  -> WorldInputFacts -> [VerifiedWorldDeclarationSurface] -> [ImportIntent]
   -> ParsedModuleDemand -> WorldImportBasis -> HydratedExactInterfaces -> ModuleGraph
   -> Ghc (WorldImportBasis, HydratedExactInterfaces)
 completeWorldImportBasis accumulated owner sourceEnvironment facts declaration intents parsed initial initialHydrated graph = do
@@ -3506,20 +3505,18 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
     (mergeHydratedInterfaceClosures [priorInputs,hydratedExactInputs operandOwner])
   setSession withOperand
   declarationInputs <- liftIO (hydrateWorldDeclarationInputs (universeOriginalInputs universe) operandInputs withOperand facts)
-  (current,privateInputs,verifiedDeclaration) <- either (\reason -> liftIO $ do
+  (current,privateInputs,verifiedDeclarations) <- either (\reason -> liftIO $ do
     emitWorldAcquisitionRejection "world declaration type input" path reason
     traceStageIO "declaration-inputs-refused" [("detail", LogText reason)]
     throwIO WorldCellCorrupt) pure declarationInputs
-  previousImports <- liftIO $ case verifiedDeclaration of
-    Nothing -> pure []
-    Just declaration -> do
-      let artifact = verifiedWorldDeclarationInterface declaration
-          entries = [entry | entry <- verifiedWorldDeclarationTypeInputs declaration
-            , worldTypeEntryArtifact entry == artifact]
-      iface <- case entries of
-        [entry] -> pure (worldTypeEntryInterface entry)
-        _ -> throwIO WorldCellCorrupt
-      pure [(mi_module iface,mi_iface_hash (mi_final_exts iface),verifiedWorldDeclarationExports declaration)]
+  previousImports <- liftIO $ forM verifiedDeclarations $ \declaration -> do
+    let artifact = verifiedWorldDeclarationInterface declaration
+        entries = [entry | entry <- verifiedWorldDeclarationTypeInputs declaration
+          , worldTypeEntryArtifact entry == artifact]
+    iface <- case entries of
+      [entry] -> pure (worldTypeEntryInterface entry)
+      _ -> throwIO WorldCellCorrupt
+    pure (mi_module iface,mi_iface_hash (mi_final_exts iface),verifiedWorldDeclarationExports declaration)
   let declarationImports = previousImports ++ map plannedDeclarationImportInventory inventories
       refineDeclarationImports environment parsed = do
         local <- case originalPurpose purpose of
@@ -3531,7 +3528,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   capturedRequests <- either (liftIO . fail) pure
     (capturedImportIntents (moduleDemandCapturedImports parsedDemand))
   pendingImports <- withHeldWorldSourceRefusal $ liftIO
-    (readWorldImportBasis (universeOriginalInputs universe) current facts verifiedDeclaration
+    (readWorldImportBasis (universeOriginalInputs universe) current facts verifiedDeclarations
       capturedRequests parsedDemand)
   traceStage "import-basis-issued" []
   prefixImports <- liftIO $ case operation of
@@ -3588,13 +3585,13 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         , pvWorldSources=Just WorldSourceInputBasis
             {wsibOwner=universeOriginalInputs universe,wsibFacts=facts,wsibReceipt=importsRef
             ,wsibDemand=parsedDemand,wsibAccumulated=accumulated,wsibImports=importBasis
-            ,wsibPrefix=prefixImports,wsibDeclaration=verifiedDeclaration,wsibIntents=capturedRequests
+            ,wsibPrefix=prefixImports,wsibDeclarations=verifiedDeclarations,wsibIntents=capturedRequests
             ,wsibHydratedImports=importHydrated}
         , pvHostBindingTypeInputs = \sourceBasis -> do
             completed <- requireWorldSourceInputBasis sourceBasis
             resolved <- requireResolved
             pure (worldResolvedTypes resolved ++ worldImportEntries (wsibImports completed)
-              ++ maybe [] verifiedWorldDeclarationTypeInputs (wsibDeclaration completed)
+              ++ concatMap verifiedWorldDeclarationTypeInputs (wsibDeclarations completed)
               ++ maybe [] (Map.elems . worldCellOperandTypes) operand)
         , pvTransformParsed = \sourceBasis admitted target environment summary parsed -> do
             completed <- requireWorldSourceInputBasis sourceBasis
@@ -3691,7 +3688,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
             (bindHydratedInterfacePhase (worldResolvedSelectedPhase resolved) final)
           let selectedTypeArtifacts = nub [worldTypeEntryArtifact entry
                 | entry <- worldResolvedTypes resolved ++ worldImportEntries completedImports
-                    ++ maybe [] verifiedWorldDeclarationTypeInputs verifiedDeclaration
+                    ++ concatMap verifiedWorldDeclarationTypeInputs verifiedDeclarations
                     ++ maybe [] (Map.elems . worldCellOperandTypes) operand]
           selectedTypes <- either (liftIO . throwIO) pure
             (selectHydratedInterfaceInputs selectedTypeArtifacts selectedInterfaces)
@@ -6460,7 +6457,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
       else elideUnusedQuasiQuoteCodegen timing driverTarget modGraphDownsweep
     completedWorldSources <- timeDetailPhase timing "ghc_setup" "world_import_basis" $ forM (pvWorldSources variant) $ \inputs -> withHeldWorldSourceRefusal $ do
       (completed,hydrated) <- completeWorldImportBasis (wsibAccumulated inputs) (wsibOwner inputs)
-        discoveryEnvironment (wsibFacts inputs) (wsibDeclaration inputs) (wsibIntents inputs)
+        discoveryEnvironment (wsibFacts inputs) (wsibDeclarations inputs) (wsibIntents inputs)
         (wsibDemand inputs) (wsibImports inputs) (wsibHydratedImports inputs) modGraphRaw
       setSession (hydratedExactEnvironment hydrated)
       pure inputs {wsibImports=completed,wsibHydratedImports=hydrated}

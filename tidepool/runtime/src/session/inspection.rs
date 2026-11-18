@@ -572,7 +572,11 @@ impl InspectionWorldBase {
 }
 
 pub(super) enum InspectionWorldInputs {
-    Published(std::sync::Arc<tidepool_toolchain::compiler_world::CompilerWorld>),
+    Published {
+        world: std::sync::Arc<tidepool_toolchain::compiler_world::CompilerWorld>,
+        primary:
+            Option<std::sync::Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
+    },
     Cold {
         primary:
             Option<std::sync::Arc<tidepool_toolchain::declaration_join::ExactDeclarationContext>>,
@@ -753,9 +757,11 @@ fn acquire_compiler_world(
 ) -> Result<std::sync::Arc<tidepool_toolchain::compiler_world::CompilerWorld>, WorldInspectionError>
 {
     match inputs {
-        InspectionWorldInputs::Published(world) => match observation {
+        InspectionWorldInputs::Published { world, primary } => match observation {
             None => Ok(world),
-            Some(observation) => Ok(world.with_observation_scaffold(Some(observation))?),
+            Some(observation) => {
+                Ok(world.with_observation_scaffold(primary.as_deref(), Some(observation))?)
+            }
         },
         InspectionWorldInputs::Cold {
             primary,
@@ -828,7 +834,7 @@ impl AdmittedInspectionWorld {
                 .names()
                 .map(binding_identifier)
                 .collect::<Result<Vec<_>, _>>()?,
-            InspectionWorldInputs::Published(world) => world
+            InspectionWorldInputs::Published { world, .. } => world
                 .restoration()
                 .binding_names()
                 .map(binding_identifier)

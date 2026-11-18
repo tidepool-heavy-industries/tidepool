@@ -36,7 +36,7 @@ impl CertifiedDeclarationProjection {
     pub fn receipt(&self) -> &Arc<AcceptedJoin> {
         self.composition.join()
     }
-    pub(crate) fn composition(&self) -> &PublicationComposition {
+    pub fn composition(&self) -> &PublicationComposition {
         &self.composition
     }
 }

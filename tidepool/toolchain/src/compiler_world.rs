@@ -1135,6 +1135,7 @@ pub struct WorldObservationScaffold {
     )>,
     input_type: Option<Arc<crate::checked_cell::ExactCheckedSignature>>,
     type_interfaces: Arc<[Arc<crate::declaration_context::SelectedTypeInterfaces>]>,
+    declaration_projections: Arc<[crate::declaration_join::PublicationComposition]>,
     metadata_bytes: u64,
 }
 
@@ -1145,9 +1146,24 @@ impl PartialEq for WorldObservationScaffold {
             && self.static_imports == other.static_imports
             && self.request_types == other.request_types
             && self.input_type == other.input_type
+            && same_declaration_projections(
+                &self.declaration_projections,
+                &other.declaration_projections,
+            )
     }
 }
 impl Eq for WorldObservationScaffold {}
+
+fn same_declaration_projections(
+    left: &[crate::declaration_join::PublicationComposition],
+    right: &[crate::declaration_join::PublicationComposition],
+) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| a.same_selected_acquisitions(b))
+}
 
 impl WorldObservationScaffold {
     pub fn new(
@@ -1188,6 +1204,7 @@ impl WorldObservationScaffold {
             request_types,
             input_type,
             type_interfaces: type_interfaces.into(),
+            declaration_projections: Arc::default(),
             metadata_bytes: 0,
         };
         let bytes = world_bytes(&scaffold.value())?.len() as u64;
@@ -1196,6 +1213,48 @@ impl WorldObservationScaffold {
         }
         scaffold.metadata_bytes = bytes;
         Ok(scaffold)
+    }
+
+    /// Attach declaration facades issued for the current request. A TYPE interface
+    /// alone does not select a source name or a native implementation.
+    pub fn with_declaration_projections(
+        mut self,
+        projections: Vec<crate::declaration_join::PublicationComposition>,
+    ) -> Result<Self, CompileError> {
+        let mut selected = BTreeMap::new();
+        for projection in projections {
+            let reference = projection.selected_facade_reference()?;
+            let owner = reference.owner();
+            if !self.static_imports.contains(&owner.module) {
+                return Err(source_failure(
+                    "request facade lacks its protected source import",
+                ));
+            }
+            if let Some(prior) = selected.insert(owner.clone(), projection.clone()) {
+                if !prior.same_selected_acquisitions(&projection) {
+                    return Err(source_failure(
+                        "request facades disagree on their selected compiler owner",
+                    ));
+                }
+            }
+        }
+        self.declaration_projections = selected.into_values().collect();
+        let mut bytes = world_bytes(&self.value())?.len() as u64;
+        for projection in self.declaration_projections.iter() {
+            let join = projection.join();
+            bytes = bytes
+                .checked_add(
+                    (join.reserved().unit.len() + join.reserved().module.len()) as u64 + 64,
+                )
+                .ok_or_else(source_size_failure)?;
+            bytes = declaration_metadata_bytes(bytes, join.exports())?;
+        }
+        let allowance = capture_allowance()?;
+        if bytes > allowance {
+            return Err(binding_capture_refusal(bytes, allowance));
+        }
+        self.metadata_bytes = bytes;
+        Ok(self)
     }
 
     /// Actual selected original TYPE owners, retained separately from wire data.
@@ -1247,7 +1306,35 @@ pub struct CompilerWorldLexicalSurface {
     metadata_bytes: u64,
 }
 
+fn declaration_metadata_bytes(
+    mut bytes: u64,
+    exports: &[crate::declaration_join::DeclarationExport],
+) -> Result<u64, CompileError> {
+    for export in exports {
+        crate::host_work::checkpoint()?;
+        bytes = bytes.checked_add(64).ok_or_else(source_size_failure)?;
+        for name in std::iter::once(&export.head).chain(&export.children) {
+            let text = name
+                .unit
+                .len()
+                .saturating_add(name.module.len())
+                .saturating_add(name.occurrence.len())
+                .saturating_add(name.record_parent.as_ref().map_or(0, String::len));
+            bytes = bytes
+                .checked_add(text as u64 + 128)
+                .ok_or_else(source_size_failure)?;
+        }
+    }
+    Ok(bytes)
+}
+
 impl CompilerWorldLexicalSurface {
+    fn declaration_projections(&self) -> &[crate::declaration_join::PublicationComposition] {
+        self.observation
+            .as_ref()
+            .map_or(&[], |scaffold| &scaffold.declaration_projections)
+    }
+
     /// Original TYPE selections attached by the protected source issuer.
     pub(crate) fn observation_type_interfaces(
         &self,
@@ -1284,21 +1371,7 @@ impl CompilerWorldLexicalSurface {
             Some(WorldDeclarationSelection::Recovered(tip)) => tip.exports(),
             None => &[],
         };
-        for export in exports {
-            crate::host_work::checkpoint()?;
-            bytes = bytes.checked_add(64).ok_or_else(source_size_failure)?;
-            for name in std::iter::once(&export.head).chain(&export.children) {
-                let text = name
-                    .unit
-                    .len()
-                    .saturating_add(name.module.len())
-                    .saturating_add(name.occurrence.len())
-                    .saturating_add(name.record_parent.as_ref().map_or(0, String::len));
-                bytes = bytes
-                    .checked_add(text as u64 + 128)
-                    .ok_or_else(source_size_failure)?;
-            }
-        }
+        bytes = declaration_metadata_bytes(bytes, exports)?;
         let allowance = capture_allowance()?;
         if bytes > allowance {
             return Err(binding_capture_refusal(bytes, allowance));
@@ -1339,89 +1412,108 @@ impl CompilerWorldLexicalSurface {
         primary: &ExactDeclarationContext,
         materializer: &mut Materializer<'_, BS>,
     ) -> Result<cid::Cid, CompileError> {
-        let declaration = match &self.declaration {
-            None => ciborium::value::Value::Null,
-            Some(selected) => {
-                let (owner, expected_artifact, expected_interface, exports) = match selected {
-                    WorldDeclarationSelection::Joined(join) => (
-                        crate::declaration_join::ExactModuleIdentity {
-                            unit: join.reserved().unit.clone(),
-                            module: join.reserved().module.clone(),
-                        },
-                        Some(join.artifact_id()),
-                        crate::checked_cell::hash(join.interface_bytes()),
-                        join.exports(),
-                    ),
-                    WorldDeclarationSelection::Recovered(tip) => {
-                        let roles = tip
-                            .context()
-                            .compiler_source_support()
-                            .projection()
-                            .snapshot_roles();
-                        let interface = roles
-                            .get(tip.root())
-                            .ok_or_else(|| {
-                                source_failure(
-                                    "recovered declaration facade lacks its issuing primary role",
-                                )
-                            })?
-                            .interface();
-                        (
-                            tip.root().clone(),
-                            Some(interface),
-                            tip.interface_sha256().to_owned(),
-                            tip.exports(),
-                        )
-                    }
-                };
-                let roles = primary
-                    .compiler_source_support()
-                    .projection()
-                    .snapshot_roles();
-                let interface = roles
-                    .get(&owner)
-                    .ok_or_else(|| {
-                        source_failure("selected declaration facade has no primary compiler role")
-                    })?
-                    .interface();
-                if expected_artifact.is_some_and(|expected| expected != interface) {
-                    return Err(source_failure(
-                        "selected declaration facade has another primary interface",
-                    ));
-                }
-                let payloads = primary
-                    .compiler_source_support()
-                    .artifacts()
-                    .retained_payloads();
-                let artifact = payloads.get(&interface).ok_or_else(|| {
-                    source_failure(
-                        "selected declaration facade lacks its primary interface custody",
+        let declaration_value = |selected: &WorldDeclarationSelection| -> Result<_, CompileError> {
+            let (owner, expected_artifact, expected_interface, exports) = match selected {
+                WorldDeclarationSelection::Joined(join) => (
+                    crate::declaration_join::ExactModuleIdentity {
+                        unit: join.reserved().unit.clone(),
+                        module: join.reserved().module.clone(),
+                    },
+                    Some(join.artifact_id()),
+                    crate::checked_cell::hash(join.interface_bytes()),
+                    join.exports(),
+                ),
+                WorldDeclarationSelection::Recovered(tip) => {
+                    let roles = tip
+                        .context()
+                        .compiler_source_support()
+                        .projection()
+                        .snapshot_roles();
+                    let interface = roles
+                        .get(tip.root())
+                        .ok_or_else(|| {
+                            source_failure(
+                                "recovered declaration facade lacks its issuing primary role",
+                            )
+                        })?
+                        .interface();
+                    (
+                        tip.root().clone(),
+                        Some(interface),
+                        tip.interface_sha256().to_owned(),
+                        tip.exports(),
                     )
-                })?;
-                if artifact.descriptor.owner != owner
-                    || world_hex(&artifact.descriptor.interface_sha256) != expected_interface
-                {
-                    return Err(source_failure(
-                        "selected declaration facade differs from its published interface",
-                    ));
                 }
-                let encoded_exports = crate::declaration_join::encode_declaration_exports(exports);
-                world_array(vec![
-                    world_text(owner.unit),
-                    world_text(owner.module),
-                    world_blob(interface.0),
-                    world_blob(encoded_exports),
-                ])
+            };
+            let roles = primary
+                .compiler_source_support()
+                .projection()
+                .snapshot_roles();
+            let interface = roles
+                .get(&owner)
+                .ok_or_else(|| {
+                    source_failure("selected declaration facade has no primary compiler role")
+                })?
+                .interface();
+            if expected_artifact.is_some_and(|expected| expected != interface) {
+                return Err(source_failure(
+                    "selected declaration facade has another primary interface",
+                ));
             }
+            let payloads = primary
+                .compiler_source_support()
+                .artifacts()
+                .retained_payloads();
+            let artifact = payloads.get(&interface).ok_or_else(|| {
+                source_failure("selected declaration facade lacks its primary interface custody")
+            })?;
+            if artifact.descriptor.owner != owner
+                || world_hex(&artifact.descriptor.interface_sha256) != expected_interface
+            {
+                return Err(source_failure(
+                    "selected declaration facade differs from its published interface",
+                ));
+            }
+            let encoded_exports = crate::declaration_join::encode_declaration_exports(exports);
+            Ok(world_array(vec![
+                world_text(owner.unit),
+                world_text(owner.module),
+                world_blob(interface.0),
+                world_blob(encoded_exports),
+            ]))
         };
-        let lexical = world_array(vec![
-            world_text("TPCWLEX2"),
+        let declaration = self
+            .declaration
+            .as_ref()
+            .map(declaration_value)
+            .transpose()?
+            .unwrap_or(ciborium::value::Value::Null);
+        let projections = self.declaration_projections();
+        let mut fields = vec![
+            world_text(if projections.is_empty() {
+                "TPCWLEX2"
+            } else {
+                "TPCWLEX3"
+            }),
             world_array(self.import_lines.iter().map(world_text).collect()),
             declaration,
             self.observation
                 .as_ref()
                 .map_or(ciborium::value::Value::Null, |scaffold| scaffold.value()),
-        ]);
+        ];
+        if !projections.is_empty() {
+            let mut facades = Vec::with_capacity(projections.len());
+            for projection in projections {
+                projection
+                    .selected_facade_reference()?
+                    .validate_in(primary)?;
+                facades.push(declaration_value(&WorldDeclarationSelection::Joined(
+                    projection.join().clone(),
+                ))?);
+            }
+            fields.push(world_array(facades));
+        }
+        let lexical = world_array(fields);
         let root = materializer
             .materialize_value(&lexical)
             .map_err(|error| source_failure(error.to_string()))?;
@@ -2049,6 +2141,7 @@ impl CompilerWorld {
     /// derived product of this held predecessor.
     pub fn with_observation_scaffold(
         self: &Arc<Self>,
+        scope_primary: Option<&ExactDeclarationContext>,
         observation: Option<Arc<WorldObservationScaffold>>,
     ) -> Result<Arc<Self>, CompileError> {
         let lexical = self
@@ -2057,6 +2150,28 @@ impl CompilerWorld {
             .lexical
             .clone()
             .with_observation(observation)?;
+        let prior = &self.restoration;
+        if !same_declaration_projections(
+            prior.inputs.lexical.declaration_projections(),
+            lexical.declaration_projections(),
+        ) {
+            // A new request replaces its private selection. Rebuild from the scope
+            // owner's current primary while preserving completion custody for live values.
+            let mut inputs = prior.inputs.clone();
+            inputs.lexical = lexical;
+            inputs.directory = Arc::new(crate::artifacts::compiler_scratch_directory()?);
+            let empty = ExactDeclarationContext::empty();
+            let primary = inputs
+                .capture_primary(scope_primary.unwrap_or(&empty), prior.producer)?
+                .with_native_completion_from(prior.primary_inputs.context())?
+                .primary;
+            let restoration = inputs.prepare_for(primary, prior.producer, prior.profile)?;
+            return Ok(Arc::new(Self {
+                restoration,
+                realization: Arc::new(Mutex::new(None)),
+                position: None,
+            }));
+        }
         self.with_primary_and_lexical(lexical.observation_type_interfaces(), Some(&lexical))
     }
 }
@@ -5044,20 +5159,33 @@ impl CompilerWorldOpenInputs {
         producer: [u8; 32],
         profile: [u8; 32],
     ) -> Result<Arc<CompilerWorldRestoration>, CompileError> {
-        let context = Arc::new((*self.primary_context).clone().admit_producer(producer)?);
-        crate::host_work::record_host_work(
-            crate::host_work::HostWorkCounter::ColdWorldCompilerBasisCapture,
-            1,
-        );
-        let primary = context.capture_world_primary_inputs(producer)?;
-        let advance =
-            primary.with_type_interfaces(self.resources.lexical.observation_type_interfaces())?;
-        self.resources
-            .prepare_for(advance.primary, producer, profile)
+        let primary = self
+            .resources
+            .capture_primary(&self.primary_context, producer)?;
+        self.resources.prepare_for(primary, producer, profile)
     }
 }
 
 impl WorldInputResources {
+    fn capture_primary(
+        &self,
+        base: &ExactDeclarationContext,
+        producer: [u8; 32],
+    ) -> Result<crate::declaration_context::WorldPrimaryInputs, CompileError> {
+        let mut context = base.clone().admit_producer(producer)?;
+        for projection in self.lexical.declaration_projections() {
+            context = context.admit_publication(projection)?;
+        }
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::ColdWorldCompilerBasisCapture,
+            1,
+        );
+        let primary = Arc::new(context).capture_world_primary_inputs(producer)?;
+        Ok(primary
+            .with_type_interfaces(self.lexical.observation_type_interfaces())?
+            .primary)
+    }
+
     fn materialize_primary(
         primary: &crate::declaration_context::WorldPrimaryInputs,
     ) -> Result<(DecodedContext, ReachableBlocks), CompileError> {

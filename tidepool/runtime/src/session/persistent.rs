@@ -1875,7 +1875,10 @@ impl PersistentSession {
             return Ok(AdmittedInspectionWorld {
                 base: association.base.clone(),
                 custody: association.base.acquire_custody(residency)?,
-                inputs: InspectionWorldInputs::Published(association.world.clone()),
+                inputs: InspectionWorldInputs::Published {
+                    world: association.world.clone(),
+                    primary: self.lib().current_exact_context_in(scope),
+                },
                 observation: None,
             });
         }
