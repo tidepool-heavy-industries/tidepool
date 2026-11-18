@@ -4923,6 +4923,7 @@ mod tests {
         assert_eq!(wake.label, "watch");
         assert_eq!(wake.previous, WatchStateProjection::Pending);
         assert_eq!(wake.current, WatchStateProjection::Ready);
+        assert_eq!(wake.transition, WatchTransition::Ready);
         assert_eq!(
             registry.begin_reply(right_target, right),
             Err(ReplyError::AlreadySettled)
