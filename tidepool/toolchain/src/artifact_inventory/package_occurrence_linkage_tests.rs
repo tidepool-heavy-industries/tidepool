@@ -584,9 +584,7 @@ fn repeated_fresh_home_targets_reuse_exact_ordinal_bindings() {
         .next()
         .expect("actual current HOME occurrence");
     assert!(
-        left_sources
-            .physical_group_for(&result2, &shared)
-            .is_err(),
+        left_sources.physical_group_for(&result2, &shared).is_err(),
         "another target cannot authenticate the same source receipt"
     );
     for (ordinal, left) in &result_roots {

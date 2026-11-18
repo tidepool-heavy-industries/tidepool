@@ -2534,7 +2534,10 @@ mod tests {
         sibling.parent = Some(base);
         let sibling = log.push(sibling);
 
-        assert_eq!(log.suffix_after(base, rebound).unwrap(), Some(vec![withdrawal, rebound]));
+        assert_eq!(
+            log.suffix_after(base, rebound).unwrap(),
+            Some(vec![withdrawal, rebound])
+        );
         assert_eq!(log.suffix_after(base, base).unwrap(), Some(Vec::new()));
         assert_eq!(log.suffix_after(sibling, rebound).unwrap(), None);
 

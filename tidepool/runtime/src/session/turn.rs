@@ -1607,8 +1607,8 @@ impl<'a> CurrentNativeSources<'a> {
         selected: &tidepool_toolchain::linked_native::AcquiredNativeCode,
     ) -> Result<super::prepared::NativeInstallationSource, super::prepared::PreparedRuntimeError>
     {
-        use tidepool_toolchain::artifacts::PhysicalNativeGroup;
         use super::prepared::{NativeInstallationSource, PreparedRuntimeError};
+        use tidepool_toolchain::artifacts::PhysicalNativeGroup;
 
         let group = self
             .products
