@@ -1,5 +1,6 @@
 use super::*;
 use crate::request::{RequestId, ResponseFailure};
+use crate::resident_tools::ParkedWaitStop;
 use crate::{ActorExitKind, ActorId, ActorRef, ActorTerminal, Incarnation, RetainedActorExit};
 use std::task::Poll;
 use std::time::Duration;
@@ -152,20 +153,14 @@ async fn either_finishes_with_one_request_and_all_waits_for_both() {
             assert!(matches!(futures_util::poll!(&mut waiting), Poll::Pending));
             let claim = fixture.registry.begin_reply(unrelated, request).unwrap();
             crate::request::test_support::complete_reply(&fixture.registry, claim, None);
-            assert!(matches!(
-                waiting.await,
-                WatchWaitEvent::Resume(Ok(WatchObservation::Ready(_)))
-            ));
+            assert!(matches!(waiting.await, Ok(Ok(WatchObservation::Ready(_)))));
         } else {
             assert!(matches!(futures_util::poll!(&mut waiting), Poll::Pending));
             let claim = fixture.registry.begin_reply(unrelated, request).unwrap();
             crate::request::test_support::complete_reply(&fixture.registry, claim, None);
             assert!(matches!(futures_util::poll!(&mut waiting), Poll::Pending));
             fixture.complete();
-            assert!(matches!(
-                waiting.await,
-                WatchWaitEvent::Resume(Ok(WatchObservation::Ready(_)))
-            ));
+            assert!(matches!(waiting.await, Ok(Ok(WatchObservation::Ready(_)))));
         }
     }
 }
@@ -182,12 +177,12 @@ async fn settlement_before_or_after_subscription_claims_the_original_control() {
             assert!(matches!(futures_util::poll!(&mut wait), Poll::Pending));
             fixture.complete();
         }
-        assert!(matches!(
-            wait.await,
-            WatchWaitEvent::Resume(Ok(WatchObservation::Ready(_)))
-        ));
+        assert!(matches!(wait.await, Ok(Ok(WatchObservation::Ready(_)))));
         assert!(
-            !fixture.control.claim_expiry(),
+            fixture
+                .control
+                .claim_parked_wake(&fixture.retirement)
+                .is_err(),
             "the original control is claimed only once"
         );
         assert!(
@@ -209,7 +204,7 @@ async fn unavailable_observation_keeps_its_exact_request_and_failure() {
         .unwrap();
     assert!(matches!(
         wait.await,
-        WatchWaitEvent::Resume(Ok(WatchObservation::Unavailable { request, failure: ResponseFailure::Abandoned }))
+        Ok(Ok(WatchObservation::Unavailable { request, failure: ResponseFailure::Abandoned }))
             if request == fixture.request
     ));
 }
@@ -220,7 +215,7 @@ async fn cancellation_does_not_acknowledge_cleanup_or_cancel_the_target_request(
     let mut wait = Box::pin(fixture.wait());
     assert!(matches!(futures_util::poll!(&mut wait), Poll::Pending));
     assert!(fixture.control.request_cancellation());
-    assert!(matches!(wait.await, WatchWaitEvent::Cancelled));
+    assert!(matches!(wait.await, Err(ParkedWaitStop::Cancelled)));
     assert!(
         fixture.control.cancellation_requested(),
         "only consumed native abort may acknowledge cancellation"
@@ -241,7 +236,10 @@ async fn cancellation_before_ready_never_resumes_even_when_both_wakes_are_ready(
     let fixture = Fixture::new_native();
     assert!(fixture.control.request_cancellation());
     fixture.complete();
-    assert!(matches!(fixture.wait().await, WatchWaitEvent::Cancelled));
+    assert!(matches!(
+        fixture.wait().await,
+        Err(ParkedWaitStop::Cancelled)
+    ));
     assert!(fixture.control.cancellation_requested());
     assert!(matches!(
         fixture.registry.observe_watch(fixture.owner, fixture.watch),
@@ -260,7 +258,7 @@ async fn prior_retirement_wins_when_watch_settlement_is_also_ready() {
     fixture.retirement.request_shutdown(terminal.clone());
     fixture.complete();
     assert!(
-        matches!(fixture.wait().await, WatchWaitEvent::Retired(observed) if observed == terminal)
+        matches!(fixture.wait().await, Err(ParkedWaitStop::Retired(observed)) if observed == terminal)
     );
     assert!(!fixture.control.cancellation_requested());
     assert!(matches!(
@@ -344,10 +342,10 @@ async fn issued_sibling_retirement_beats_ready_watch_in_both_cleanup_orders() {
         let event = tokio::time::timeout(Duration::from_secs(2), wait)
             .await
             .unwrap();
-        assert!(matches!(event, WatchWaitEvent::Retired(observed) if observed == terminal));
+        assert!(matches!(event, Err(ParkedWaitStop::Retired(observed)) if observed == terminal));
         assert!(!control.cancellation_requested());
         assert!(
-            control.claim_expiry(),
+            control.claim_parked_wake(&RetainedActorExit::new()).is_ok(),
             "retirement must not claim ready native work"
         );
         for (child, intent) in children {
@@ -386,7 +384,7 @@ async fn retirement_preserves_the_owner_terminal_without_claiming_or_acknowledgi
     let event = tokio::time::timeout(Duration::from_secs(2), wait)
         .await
         .unwrap();
-    assert!(matches!(event, WatchWaitEvent::Retired(observed) if observed == terminal));
+    assert!(matches!(event, Err(ParkedWaitStop::Retired(observed)) if observed == terminal));
     assert!(!fixture.control.cancellation_requested());
     assert!(fixture.registry.retains_watch(fixture.owner, fixture.watch));
 }
@@ -402,7 +400,7 @@ async fn dropping_the_wait_preserves_watch_and_later_target_settlement() {
     fixture.complete();
     assert!(matches!(
         fixture.wait().await,
-        WatchWaitEvent::Resume(Ok(WatchObservation::Ready(_)))
+        Ok(Ok(WatchObservation::Ready(_)))
     ));
     let weak = Arc::downgrade(&fixture.registry);
     drop(fixture);
@@ -429,10 +427,7 @@ async fn stale_watch_and_replacement_incarnation_remain_typed_refusals() {
         &fixture.retirement,
     )
     .await;
-    assert!(matches!(
-        refused,
-        WatchWaitEvent::Resume(Err(ReplyError::WrongIncarnation))
-    ));
+    assert!(matches!(refused, Ok(Err(ReplyError::WrongIncarnation))));
     assert!(fixture.registry.retains_watch(fixture.owner, fixture.watch));
 
     let mut wait = Box::pin(fixture.wait());
@@ -442,10 +437,7 @@ async fn stale_watch_and_replacement_incarnation_remain_typed_refusals() {
         .registry
         .forget_terminal_actor_metadata(fixture.owner)
         .unwrap();
-    assert!(matches!(
-        wait.await,
-        WatchWaitEvent::Resume(Err(ReplyError::Stale))
-    ));
+    assert!(matches!(wait.await, Ok(Err(ReplyError::Stale))));
 }
 
 #[tokio::test]
@@ -510,7 +502,7 @@ async fn direct_readiness_wakes_without_a_named_watch_notice_and_preserves_typed
     let (_, notices) = registry.abandon_response(owner, request).unwrap();
     assert!(notices.is_empty());
     assert!(matches!(waiting.await,
-        WatchWaitEvent::Resume(Ok(WatchObservation::Unavailable {
+        Ok(Ok(WatchObservation::Unavailable {
             request: observed, failure: ResponseFailure::Abandoned,
         })) if observed == request));
     registry.release_transient_watch(owner, watch).unwrap();
@@ -567,12 +559,7 @@ async fn direct_wait_success_and_cancellation_preserve_independent_owner_notice(
             }
             let result = fixture.wait().await;
             if cancelled {
-                assert!(matches!(result, WatchWaitEvent::Cancelled));
-            } else {
-                assert!(matches!(
-                    result,
-                    WatchWaitEvent::Resume(Ok(WatchObservation::Ready(_)))
-                ));
+                assert!(matches!(result, Err(ParkedWaitStop::Cancelled)));
             }
             drop(lease);
             let notices = fixture.registry.take_settlement_notifications();
@@ -781,11 +768,14 @@ async fn closed_channel_preserves_pending_notice_and_dropped_offer_is_unconfirme
 #[tokio::test]
 async fn an_unselected_wake_without_cancellation_does_not_invent_a_cause() {
     let fixture = Fixture::new_native();
-    assert!(fixture.control.claim_expiry());
+    assert!(fixture
+        .control
+        .claim_parked_wake(&fixture.retirement)
+        .is_ok());
     fixture.complete();
     assert!(matches!(
         fixture.wait().await,
-        WatchWaitEvent::UnselectedWake
+        Err(ParkedWaitStop::Unselected)
     ));
     assert_eq!(fixture.control.cancellation_cause(), None);
     assert!(!fixture

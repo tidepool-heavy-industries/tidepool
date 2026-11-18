@@ -1,4 +1,5 @@
 use super::*;
+use crate::resident_tools::ParkedWaitStop;
 use std::{task::Poll, time::Duration};
 
 fn completed(summary: &str) -> ActorTerminal {
@@ -33,11 +34,11 @@ async fn exact_terminal_is_observed_before_or_after_subscription() {
         let event = tokio::time::timeout(Duration::from_secs(2), wait)
             .await
             .unwrap();
-        assert!(matches!(&event, ExitWaitEvent::Observed(observed) if observed == &terminal));
+        assert!(matches!(&event, Ok(observed) if observed == &terminal));
         let continuation_cancel = control.native_cancel();
         assert!(control.request_cancellation());
         assert!(continuation_cancel.load(std::sync::atomic::Ordering::Acquire));
-        assert!(matches!(event, ExitWaitEvent::Observed(observed) if observed == terminal));
+        assert!(matches!(event, Ok(observed) if observed == terminal));
         control.finish_sleep();
         assert!(control.cancellation_requested());
         assert!(!control.request_cancellation());
@@ -56,7 +57,7 @@ async fn prior_cancellation_wins_without_changing_or_acknowledging_the_target() 
     assert!(control.request_cancellation());
     let terminal = completed("child completed independently");
     target.publish(terminal.clone()).unwrap();
-    assert!(matches!(wait.await, ExitWaitEvent::Cancelled));
+    assert!(matches!(wait.await, Err(ParkedWaitStop::Cancelled)));
     assert!(control.cancellation_requested());
     assert_eq!(target.get(), Some(terminal));
     assert!(target.cleanup().is_none());
@@ -77,7 +78,7 @@ async fn prior_owner_retirement_wins_when_target_exit_is_also_ready() {
     target.publish(target_terminal.clone()).unwrap();
     assert!(matches!(
         wait_exit_event(&target, &control, &retirement).await,
-        ExitWaitEvent::Retired(observed) if observed == owner_terminal
+        Err(ParkedWaitStop::Retired(observed)) if observed == owner_terminal
     ));
     assert!(!control.cancellation_requested());
     assert_eq!(target.get(), Some(target_terminal));
@@ -99,7 +100,7 @@ async fn original_owner_retirement_does_not_establish_native_cleanup() {
     let event = tokio::time::timeout(Duration::from_secs(2), wait)
         .await
         .unwrap();
-    assert!(matches!(event, ExitWaitEvent::Retired(observed) if observed == terminal));
+    assert!(matches!(event, Err(ParkedWaitStop::Retired(observed)) if observed == terminal));
     assert!(!control.cancellation_requested());
     assert!(target.get().is_none());
 }
@@ -117,7 +118,7 @@ async fn dropping_the_wait_preserves_later_observation() {
     target.publish(terminal.clone()).unwrap();
     assert!(matches!(
         wait_exit_event(&target, &control, &retirement).await,
-        ExitWaitEvent::Observed(observed) if observed == terminal
+        Ok(observed) if observed == terminal
     ));
 }
 
@@ -133,6 +134,6 @@ async fn a_successor_terminal_cannot_satisfy_the_original_observation() {
     assert!(matches!(futures_util::poll!(&mut wait), Poll::Pending));
     let terminal = completed("original");
     original.publish(terminal.clone()).unwrap();
-    assert!(matches!(wait.await, ExitWaitEvent::Observed(observed) if observed == terminal));
+    assert!(matches!(wait.await, Ok(observed) if observed == terminal));
     assert_eq!(successor.get(), Some(completed("successor")));
 }

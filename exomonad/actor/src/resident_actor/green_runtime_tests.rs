@@ -28,6 +28,12 @@ struct HostState {
 struct Host {
     scenario: Scenario,
     state: Mutex<HostState>,
+    competing_form_wake: Mutex<
+        Option<(
+            Arc<crate::WorkbenchExecutionControl>,
+            crate::RetainedActorExit,
+        )>,
+    >,
     both_waiting: tokio::sync::Semaphore,
     changed: tokio::sync::watch::Sender<()>,
 }
@@ -37,6 +43,7 @@ impl Host {
         Arc::new(Self {
             scenario,
             state: Mutex::new(Default::default()),
+            competing_form_wake: Mutex::new(None),
             both_waiting: tokio::sync::Semaphore::new(0),
             changed: tokio::sync::watch::channel(()).0,
         })
@@ -95,6 +102,9 @@ impl FormHost for Host {
             }
             Scenario::CancelSibling => state.awaited.len() == 2 && name == "two",
         };
+        if let Some((control, retirement)) = self.competing_form_wake.lock().take() {
+            assert!(ready && control.claim_parked_wake(&retirement).is_ok());
+        }
         Ok(ready.then(|| {
             FormAttempt::FormSubmitted(
                 FormAttemptId::FormAttemptToken(format!("{mount}:attempt")),
@@ -441,6 +451,37 @@ async fn compiled_single_form_uses_original_non_green_frontier() {
             .await,
     );
     assert_eq!(fixture.host.state.lock().committed, ["single"]);
+    fixture.assert_live_leases_released();
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn unselected_ready_form_aborts_before_the_authored_commit() {
+    let fixture = Fixture::new(759, Scenario::Single).await;
+    let actor = fixture.parent().await;
+    let control = crate::WorkbenchExecutionControl::untracked();
+    *fixture.host.competing_form_wake.lock() = Some((control.clone(), actor.terminal().clone()));
+    let reply = fixture
+        .execute(
+            &actor,
+            include_str!("green_runtime_single.hs"),
+            Some(control.clone()),
+        )
+        .await;
+    let failure = reply.expect_err("a competing wake already claimed this form continuation");
+    assert!(
+        failure
+            .to_string()
+            .contains("form await interrupted without a winning cancellation"),
+        "{failure:?}"
+    );
+    assert_eq!(control.cancellation_cause(), None);
+    {
+        let state = fixture.host.state.lock();
+        assert_eq!(state.awaited, BTreeSet::from(["single".to_string()]));
+        assert!(state.committed.is_empty());
+        assert_eq!(state.closed, state.awaited);
+    }
     fixture.assert_live_leases_released();
     fixture.finish().await;
 }

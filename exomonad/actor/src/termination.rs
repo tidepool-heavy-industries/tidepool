@@ -3552,7 +3552,7 @@ mod tests {
         let claimant = std::thread::spawn(move || {
             observation.recv_timeout(Duration::from_secs(5)).unwrap();
             entered.send(()).unwrap();
-            claiming_owner.claim_before_shutdown(|| claiming_control.claim_expiry())
+            claiming_control.claim_parked_wake(&claiming_owner)
         });
 
         RetainedActorExit::request_shutdown_batch(
@@ -3576,12 +3576,17 @@ mod tests {
             },
         );
 
-        assert_eq!(claimant.join().unwrap(), Err(terminal.clone()));
+        assert!(
+            matches!(claimant.join().unwrap(), Err(crate::resident_tools::ParkedWaitStop::Retired(observed)) if observed == terminal)
+        );
         assert_eq!(target.requested_shutdown(), Some(terminal.clone()));
         assert_eq!(waiting.requested_shutdown(), Some(terminal));
         assert!(target_changes.has_changed().unwrap());
         assert!(waiting_changes.has_changed().unwrap());
-        assert!(control.claim_expiry(), "ready wake never claimed execution");
+        assert!(
+            control.claim_parked_wake(&RetainedActorExit::new()).is_ok(),
+            "ready wake never claimed execution"
+        );
         assert!(target.get().is_none());
         assert!(waiting.get().is_none());
         assert!(target.cleanup().is_none());
@@ -3678,17 +3683,13 @@ mod tests {
     #[test]
     fn wake_claim_orders_before_concurrent_shutdown_intent() {
         let owner = RetainedActorExit::new();
-        let control = crate::WorkbenchExecutionControl::untracked();
-        control.arm_sleep();
         let claiming_owner = owner.clone();
-        let claiming_control = control.clone();
         let (entered, observed) = std::sync::mpsc::channel();
         let (release, proceed) = std::sync::mpsc::channel();
         let claiming = std::thread::spawn(move || {
             claiming_owner.claim_before_shutdown(|| {
                 entered.send(()).unwrap();
                 proceed.recv().unwrap();
-                claiming_control.claim_expiry()
             })
         });
         observed.recv().unwrap();
@@ -3706,16 +3707,10 @@ mod tests {
             Err(std::sync::mpsc::TryRecvError::Empty)
         ));
         release.send(()).unwrap();
-        assert_eq!(claiming.join().unwrap(), Ok(true));
+        assert_eq!(claiming.join().unwrap(), Ok(()));
         let terminal = completed_request.recv().unwrap();
         retiring.join().unwrap();
         assert_eq!(owner.requested_shutdown(), Some(terminal));
-        assert!(control.request_cancellation());
-        // The wake claim precedes shutdown, but the resumed cell remains
-        // cancellable until its own terminal publication.
-        control.finish_sleep();
-        assert!(control.cancellation_requested());
-        assert!(!control.claim_expiry());
     }
 
     #[tokio::test]

@@ -152,36 +152,43 @@ where
                 let control = control.unwrap_or_else(crate::WorkbenchExecutionControl::untracked);
                 control.arm_sleep();
                 let retirement = kernel.retained_exit();
-                let result: Result<FormAttempt, FormCause> = async {
+                let attempt = async {
                     let mounted = resolve(&environment, &context, realm, &lease)?;
                     let work = work.as_ref().ok_or(FormCause::FormUnauthorized)?;
                     let mut waiting = None;
                     loop {
-                        if mounted.cleanup.is_closed() { return Err(FormCause::FormClosed); }
+                        if mounted.cleanup.is_closed() {
+                            return Err(FormCause::FormClosed);
+                        }
                         let changed = mounted.cleanup.host.changed();
-                        if let Some(attempt) = admitted(interaction_control.as_ref(), work, || mounted.cleanup.host.attempt(context.actor, &mounted.cleanup.mount))? { return Ok(attempt); }
+                        if let Some(attempt) = admitted(interaction_control.as_ref(), work, || {
+                            mounted
+                                .cleanup
+                                .host
+                                .attempt(context.actor, &mounted.cleanup.mount)
+                        })? {
+                            return Ok(attempt);
+                        }
                         if waiting.is_none() {
                             waiting = Some(observation.await_form(
                                 mounted.cleanup.mount.clone(), publication.operation.clone(),
                             ));
                         }
-                        tokio::select! {
-                            biased;
-                            _ = retirement.wait_requested_shutdown() => { control.request_cancellation_with_cause(crate::WorkbenchCancellationCause::Retirement); return Err(FormCause::FormClosed); }
-                            _ = control.wait_for_cancellation() => return Err(FormCause::FormClosed),
-                            change = changed => change?,
-                        }
+                        changed.await?;
                     }
-                }.await;
-                if !control.claim_expiry() {
-                    if control.cancellation_cause().is_some() {
+                };
+                let result: Result<FormAttempt, FormCause> = match control
+                    .wait_parked(&retirement, attempt)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(stop) => {
                         return Err(environment
                             .runner
-                            .abort_cancelled_live(context, continuation, &control)
-                            .await);
+                            .abort_parked_wait(context, continuation, &control, stop, "form await")
+                            .await)
                     }
-                }
-
+                };
                 let outcome = environment
                     .runner
                     .resume_value(context, continuation, result)

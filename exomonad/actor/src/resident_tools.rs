@@ -114,6 +114,13 @@ pub enum CpuBudgetAdmissionError {
     },
 }
 
+#[derive(Debug)]
+pub(crate) enum ParkedWaitStop {
+    Cancelled,
+    Unselected,
+    Retired(crate::ActorTerminal),
+}
+
 pub struct WorkbenchExecutionControl {
     pub(crate) invocation: Option<WorkbenchCallKey>,
     pub(crate) provider_finalization: Arc<ProviderFinalization>,
@@ -535,7 +542,33 @@ impl WorkbenchExecutionControl {
         }
     }
 
-    pub(crate) fn claim_expiry(&self) -> bool {
+    pub(crate) async fn wait_parked<F: std::future::Future>(
+        &self,
+        retirement: &crate::RetainedActorExit,
+        waiting: F,
+    ) -> Result<F::Output, ParkedWaitStop> {
+        tokio::select! {
+            biased;
+            terminal = retirement.wait_requested_shutdown() => Err(ParkedWaitStop::Retired(terminal)),
+            _ = self.wait_for_cancellation() => Err(ParkedWaitStop::Cancelled),
+            value = waiting => self.claim_parked_wake(retirement).map(|()| value),
+        }
+    }
+
+    /// Order the ready observation against retirement before using its native hole.
+    pub(crate) fn claim_parked_wake(
+        &self,
+        retirement: &crate::RetainedActorExit,
+    ) -> Result<(), ParkedWaitStop> {
+        match retirement.claim_before_shutdown(|| self.claim_expiry()) {
+            Ok(true) => Ok(()),
+            Ok(false) if self.cancellation_cause().is_some() => Err(ParkedWaitStop::Cancelled),
+            Ok(false) => Err(ParkedWaitStop::Unselected),
+            Err(terminal) => Err(ParkedWaitStop::Retired(terminal)),
+        }
+    }
+
+    fn claim_expiry(&self) -> bool {
         let claimed = self
             .phase
             .compare_exchange(

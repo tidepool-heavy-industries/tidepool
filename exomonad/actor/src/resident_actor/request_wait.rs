@@ -43,12 +43,8 @@ impl Drop for TransientWatchLease {
     }
 }
 
-enum WatchWaitEvent {
-    Resume(Result<WatchObservation, ReplyError>),
-    Cancelled,
-    UnselectedWake,
-    Retired(crate::ActorTerminal),
-}
+type WatchWaitEvent =
+    Result<Result<WatchObservation, ReplyError>, crate::resident_tools::ParkedWaitStop>;
 
 /// The request registry owns subscription and exact-incarnation validation.
 /// Selecting cancellation never acknowledges native continuation cleanup.
@@ -59,24 +55,18 @@ async fn wait_watch_event(
     control: &Arc<crate::WorkbenchExecutionControl>,
     retirement: &crate::RetainedActorExit,
 ) -> WatchWaitEvent {
-    let waiting = requests.await_watch(actor, watch);
-    tokio::pin!(waiting);
-    tokio::select! {
-        biased;
-        terminal = retirement.wait_requested_shutdown() => WatchWaitEvent::Retired(terminal),
-        _ = control.wait_for_cancellation() => WatchWaitEvent::Cancelled,
-        observation = &mut waiting => {
-            tracing::debug!(?actor, ?watch, ?observation, "owned watch received settlement");
-            match retirement.claim_before_shutdown(|| control.claim_expiry()) {
-                Ok(true) => WatchWaitEvent::Resume(observation),
-                Ok(false) => match control.cancellation_cause() {
-                    Some(_) => WatchWaitEvent::Cancelled,
-                    None => WatchWaitEvent::UnselectedWake,
-                },
-                Err(terminal) => WatchWaitEvent::Retired(terminal),
-            }
-        }
-    }
+    control
+        .wait_parked(retirement, async {
+            let observation = requests.await_watch(actor, watch).await;
+            tracing::debug!(
+                ?actor,
+                ?watch,
+                ?observation,
+                "owned watch received settlement"
+            );
+            observation
+        })
+        .await
 }
 
 pub(super) async fn await_watch<H, O>(
@@ -102,7 +92,7 @@ where
     )
     .await
     {
-        WatchWaitEvent::Resume(observation) => {
+        Ok(observation) => {
             transient.armed = false;
             let observation = observation.map(|observation| {
                 watch_pending_observation(&environment, poll.watch, observation)
@@ -114,23 +104,9 @@ where
             control.finish_sleep();
             outcome
         }
-        WatchWaitEvent::UnselectedWake => {
-            let primary = ResidentActorWorkbenchError::ActorProtocol(
-                control.interruption_detail("awaitWatch"),
-            );
-            let abort = environment
-                .runner
-                .abort_live(context, poll.continuation)
-                .await;
-            Err(primary.after_abort(abort))
-        }
-        WatchWaitEvent::Cancelled => Err(environment
+        Err(stop) => Err(environment
             .runner
-            .abort_cancelled_live(context, poll.continuation, &control)
-            .await),
-        WatchWaitEvent::Retired(terminal) => Err(environment
-            .runner
-            .abort_retired_live(context, poll.continuation, &control, terminal)
+            .abort_parked_wait(context, poll.continuation, &control, stop, "awaitWatch")
             .await),
     }
 }

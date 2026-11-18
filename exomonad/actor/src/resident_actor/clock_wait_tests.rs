@@ -1,4 +1,5 @@
 use super::*;
+use crate::resident_tools::ParkedWaitStop;
 use crate::{ActorExitKind, ActorTerminal, RetainedActorExit};
 use std::task::Poll;
 
@@ -27,8 +28,8 @@ async fn timer_expiry_claims_the_original_control_once() {
     ));
     assert!(matches!(futures_util::poll!(&mut wait), Poll::Pending));
     tokio::time::advance(Duration::from_secs(5)).await;
-    assert!(matches!(wait.await, SleepWaitEvent::Expired));
-    assert!(!control.claim_expiry());
+    assert!(matches!(wait.await, Ok(())));
+    assert!(control.claim_parked_wake(&idle_owner).is_err());
     assert!(control.request_cancellation());
     assert!(control.cancellation_requested());
     // Expiry consumed the timer selection, not the enclosing cell's stop gate.
@@ -49,9 +50,9 @@ async fn cancellation_before_expiry_wins_when_both_wakes_are_ready() {
     assert!(matches!(futures_util::poll!(&mut wait), Poll::Pending));
     assert!(control.request_cancellation());
     tokio::time::advance(Duration::from_secs(5)).await;
-    assert!(matches!(wait.await, SleepWaitEvent::Cancelled));
+    assert!(matches!(wait.await, Err(ParkedWaitStop::Cancelled)));
     assert!(control.cancellation_requested());
-    assert!(!control.claim_expiry());
+    assert!(control.claim_parked_wake(&idle_owner).is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -60,11 +61,11 @@ async fn expiry_before_late_cancellation_never_becomes_abort_cleanup() {
     let control = control();
     let continuation_cancel = control.native_cancel();
     let selected = wait_sleep_event(&control, Duration::ZERO, &idle_owner).await;
-    assert!(matches!(selected, SleepWaitEvent::Expired));
+    assert!(matches!(selected, Ok(())));
     assert!(!continuation_cancel.load(std::sync::atomic::Ordering::Acquire));
     assert!(control.request_cancellation());
     assert!(continuation_cancel.load(std::sync::atomic::Ordering::Acquire));
-    assert!(matches!(selected, SleepWaitEvent::Expired));
+    assert!(matches!(selected, Ok(())));
     // The original wake still owns native resume. Finishing that wake cannot
     // erase cancellation delivered to its continuing cell.
     control.finish_sleep();
@@ -73,7 +74,7 @@ async fn expiry_before_late_cancellation_never_becomes_abort_cleanup() {
     control.arm_sleep();
     assert!(matches!(
         wait_sleep_event(&control, Duration::from_secs(300), &idle_owner).await,
-        SleepWaitEvent::Cancelled
+        Err(ParkedWaitStop::Cancelled)
     ));
     assert!(!control.request_cancellation());
 }
@@ -85,13 +86,13 @@ async fn cancellation_wake_preserves_unacknowledged_native_cleanup() {
     assert!(control.request_cancellation());
     assert!(matches!(
         wait_sleep_event(&control, Duration::from_secs(300), &idle_owner).await,
-        SleepWaitEvent::Cancelled
+        Err(ParkedWaitStop::Cancelled)
     ));
     assert!(control.cancellation_requested());
     // The pure selector cannot claim that the actual native hole was consumed.
     assert!(matches!(
         wait_sleep_event(&control, Duration::from_secs(300), &idle_owner).await,
-        SleepWaitEvent::Cancelled
+        Err(ParkedWaitStop::Cancelled)
     ));
     assert!(control.cancellation_requested());
 }
@@ -108,7 +109,7 @@ async fn retirement_selection_keeps_the_exact_terminal_for_its_native_owner() {
     assert!(matches!(futures_util::poll!(&mut wait), Poll::Pending));
     let requested = terminal();
     retirement.request_shutdown(requested.clone());
-    assert!(matches!(wait.await, SleepWaitEvent::Retired(observed) if observed == requested));
+    assert!(matches!(wait.await, Err(ParkedWaitStop::Retired(observed)) if observed == requested));
     assert!(!control.cancellation_requested());
     assert_eq!(control.cancellation_cause(), None);
 }
@@ -139,11 +140,11 @@ async fn one_cancelled_execution_never_claims_another_timer() {
     assert!(first.request_cancellation());
     assert!(matches!(
         wait_sleep_event(&first, Duration::from_secs(300), &idle_owner).await,
-        SleepWaitEvent::Cancelled
+        Err(ParkedWaitStop::Cancelled)
     ));
     assert!(matches!(
         wait_sleep_event(&second, Duration::ZERO, &idle_owner).await,
-        SleepWaitEvent::Expired
+        Ok(())
     ));
     assert!(first.cancellation_requested());
     assert!(!second.cancellation_requested());
@@ -152,7 +153,7 @@ async fn one_cancelled_execution_never_claims_another_timer() {
     assert!(second.cancellation_requested());
     assert!(first.cancellation_requested());
     assert!(!first.request_cancellation());
-    assert!(!first.claim_expiry());
+    assert!(first.claim_parked_wake(&idle_owner).is_err());
 }
 
 fn retiring_owner() -> crate::RetainedActorExit {
@@ -167,7 +168,7 @@ async fn prior_retirement_wins_when_timer_expiry_is_also_ready() {
     let owner = retiring_owner();
     assert!(matches!(
         wait_sleep_event(&control, Duration::ZERO, &owner).await,
-        SleepWaitEvent::Retired(observed) if observed == terminal()
+        Err(ParkedWaitStop::Retired(observed)) if observed == terminal()
     ));
     assert!(!control.cancellation_requested());
     assert_eq!(control.cancellation_cause(), None);

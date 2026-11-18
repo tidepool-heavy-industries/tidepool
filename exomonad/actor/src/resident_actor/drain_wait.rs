@@ -5,14 +5,10 @@ use super::*;
 pub(crate) enum DrainWaitEvent {
     Settled {
         result: Result<(), KernelInvocationFailure>,
-        deliver: bool,
+        claim: Result<(), crate::resident_tools::ParkedWaitStop>,
     },
     Cancelled,
     Retired(ActorTerminal),
-    RetiredAfterSettlement {
-        result: Result<(), KernelInvocationFailure>,
-        terminal: ActorTerminal,
-    },
 }
 
 pub(crate) async fn wait_drain_event(
@@ -25,10 +21,7 @@ pub(crate) async fn wait_drain_event(
         terminal = retirement.wait_requested_shutdown() => DrainWaitEvent::Retired(terminal),
         _ = control.wait_for_cancellation() => DrainWaitEvent::Cancelled,
         result = target.drain() => {
-            match retirement.claim_before_shutdown(|| control.claim_expiry()) {
-                Ok(deliver) => DrainWaitEvent::Settled { result, deliver },
-                Err(terminal) => DrainWaitEvent::RetiredAfterSettlement { result, terminal },
-            }
+            DrainWaitEvent::Settled { result, claim: control.claim_parked_wake(retirement) }
         }
     }
 }
@@ -57,35 +50,25 @@ where
 {
     let mut disposition = WorkbenchOperationDisposition::Unknown;
     match wait_drain_event(&target, &control, &kernel.retained_exit()).await {
-        DrainWaitEvent::Settled { result, deliver } => {
+        DrainWaitEvent::Settled { result, claim } => {
             disposition = drain_disposition(&result);
-            if deliver {
-                let outcome = match result {
-                    Ok(()) => environment.runner.resume_unit(context, continuation).await,
-                    Err(error) => Err(ResidentActorWorkbenchError::ActorProtocol(
-                        error.to_string(),
-                    )),
-                };
-                control.finish_sleep();
-                return commands::CommandResolution {
-                    disposition,
-                    outcome,
-                    supersession: None,
-                };
-            }
-            let error = if control.cancellation_cause().is_some() {
-                environment
+            let outcome = match claim {
+                Ok(()) => {
+                    let outcome = match result {
+                        Ok(()) => environment.runner.resume_unit(context, continuation).await,
+                        Err(error) => Err(ResidentActorWorkbenchError::ActorProtocol(
+                            error.to_string(),
+                        )),
+                    };
+                    control.finish_sleep();
+                    outcome
+                }
+                Err(stop) => Err(environment
                     .runner
-                    .abort_cancelled_live(context, continuation, &control)
-                    .await
-            } else {
-                let abort = environment.runner.abort_live(context, continuation).await;
-                ResidentActorWorkbenchError::ActorProtocol(
-                    control.interruption_detail("drainActor"),
-                )
-                .after_abort(abort)
+                    .abort_parked_wait(context, continuation, &control, stop, "drainActor")
+                    .await),
             };
-            commands::CommandResolution::settled(disposition, Err(error))
+            commands::CommandResolution::settled(disposition, outcome)
         }
         DrainWaitEvent::Cancelled => commands::CommandResolution::settled(
             disposition,
@@ -101,14 +84,5 @@ where
                 .abort_retired_live(context, continuation, &control, terminal)
                 .await),
         ),
-        DrainWaitEvent::RetiredAfterSettlement { result, terminal } => {
-            commands::CommandResolution::settled(
-                drain_disposition(&result),
-                Err(environment
-                    .runner
-                    .abort_retired_live(context, continuation, &control, terminal)
-                    .await),
-            )
-        }
     }
 }

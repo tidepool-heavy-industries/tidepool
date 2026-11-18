@@ -15818,6 +15818,30 @@ where
             .await
     }
 
+    pub(crate) async fn abort_parked_wait(
+        &self,
+        context: crate::ActorSessionContext,
+        hole: ResidentHole,
+        control: &crate::WorkbenchExecutionControl,
+        stop: crate::resident_tools::ParkedWaitStop,
+        operation: &str,
+    ) -> ResidentActorWorkbenchError {
+        use crate::resident_tools::ParkedWaitStop;
+        match stop {
+            ParkedWaitStop::Cancelled => self.abort_cancelled_live(context, hole, control).await,
+            ParkedWaitStop::Retired(terminal) => {
+                self.abort_retired_live(context, hole, control, terminal)
+                    .await
+            }
+            ParkedWaitStop::Unselected => {
+                let primary = ResidentActorWorkbenchError::ActorProtocol(
+                    control.interruption_detail(operation),
+                );
+                primary.after_abort(self.abort_live(context, hole).await)
+            }
+        }
+    }
+
     /// The owning control retains the actual cancellation cause. Native refusal
     /// never acknowledges cancellation, even if reconciliation consumed the hole.
     pub(crate) async fn abort_cancelled_live(
