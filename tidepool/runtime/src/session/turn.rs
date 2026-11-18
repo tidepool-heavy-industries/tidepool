@@ -5195,7 +5195,7 @@ mod tests {
         std::fs::write(
             &frontend,
             format!(
-                "#!/bin/sh\nprintf 'TPCID002{}{}'\nhead -c 1 >> \"$0.received\"\n",
+                "#!/bin/sh\nprintf 'TPCID002{}{}'\nexec head -c 1 >> \"$0.received\"\n",
                 "a".repeat(32),
                 "b".repeat(32),
             ),
