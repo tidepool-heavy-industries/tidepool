@@ -1811,11 +1811,11 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
     let row digest = TList [text unit,text name,TBytes digest,TBytes (encodeDeclarationExports [])]
         requestSurface specs rows = encode (TList [TString "TPCWLEX3",TList [],TNull
           ,TList [TInt 0,text observationFragment,TList (map text specs),TNull],TList rows])
-    forM_ [("empty",requestSurface [] [],"empty request declaration projection")
-          ,("duplicate",requestSurface [name] [row interface,row interface],"unordered or repeated request declaration owners")
-          ,("unimported",requestSurface [] [row interface],"request declaration facade lacks its protected source import")
+    forM_ [("empty",requestSurface [] [],"empty protected declaration projection")
+          ,("duplicate",requestSurface [name] [row interface,row interface],"unordered or repeated protected declaration owners")
+          ,("unimported",requestSurface [] [row interface],"declaration facade lacks its protected source import")
           ,("crossed",requestSurface [name] [row (BS.replicate 32 0)],"world declaration facade has another selected interface artifact")
-          ,("source-as-join",requestSurface [name] [row interface],"request declaration facade lacks its selected lexical Join")
+          ,("source-as-join",requestSurface [name] [row interface],"protected declaration facade lacks its selected lexical Join")
           ] $ \(label,body,reason) -> do
       root <- worldFixtureCID body
       pairs <- reachable [primary,emptyBinding,root] ((root,body):blockPairs)

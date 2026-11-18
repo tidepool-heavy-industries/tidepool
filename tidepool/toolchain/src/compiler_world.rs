@@ -1215,7 +1215,7 @@ impl WorldObservationScaffold {
         Ok(scaffold)
     }
 
-    /// Attach declaration facades issued for the current request. A TYPE interface
+    /// Attach declaration facades issued for the actor and its current request. A TYPE interface
     /// alone does not select a source name or a native implementation.
     pub fn with_declaration_projections(
         mut self,
@@ -1227,13 +1227,13 @@ impl WorldObservationScaffold {
             let owner = reference.owner();
             if !self.static_imports.contains(&owner.module) {
                 return Err(source_failure(
-                    "request facade lacks its protected source import",
+                    "declaration facade lacks its protected source import",
                 ));
             }
             if let Some(prior) = selected.insert(owner.clone(), projection.clone()) {
                 if !prior.same_selected_acquisitions(&projection) {
                     return Err(source_failure(
-                        "request facades disagree on their selected compiler owner",
+                        "declaration facades disagree on their selected compiler owner",
                     ));
                 }
             }
