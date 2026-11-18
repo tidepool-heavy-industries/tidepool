@@ -8028,7 +8028,6 @@ mod tests {
             value_items.len(),
             "every executable item owns its actual produced native certificate"
         );
-        let mut checked_captured_import = false;
         for item in value_items {
             let reservation = crate::session::world_cell_test_support::source_action_with_original(
                 &mut resident,
@@ -8057,29 +8056,8 @@ mod tests {
             proof
                 .validate_settled_native_bindings(snapshot.settled_native_bindings())
                 .unwrap();
-            let required = proof.required_native_imports().collect::<Vec<_>>();
-            proof
-                .validate_required_native_imports(required.iter().copied())
-                .unwrap();
-            if let Some((selected, generation)) = required.iter().find(|(identity, generation)| {
-                snapshot
-                    .settled_native_bindings()
-                    .any(|(_, actual, version, _)| actual == *identity && version == *generation)
-            }) {
-                let edited = required.iter().map(|(identity, version)| {
-                    (
-                        *identity,
-                        if identity == selected {
-                            generation ^ 1
-                        } else {
-                            *version
-                        },
-                    )
-                });
-                assert!(matches!(proof.validate_required_native_imports(edited),
-                    Err(CompileError::CompilerEvidence(cause)) if matches!(cause.as_ref(),
-                        tidepool_toolchain::certified_products::CertificationError::Mismatch("typed native import"))));
-                checked_captured_import = true;
+            if item.kind() == tidepool_toolchain::checked_cell::CheckedItemKind::Expression {
+                scaling_tests::assert_checked_capture_refusals(&compiled, &reservation);
             }
             if item.kind() == tidepool_toolchain::checked_cell::CheckedItemKind::Bind {
                 crate::session::world_cell_test_support::source_action_with_original(
@@ -8122,10 +8100,6 @@ mod tests {
             );
             assert!(context.recovery_products().contains(&original_product));
         }
-        assert!(
-            checked_captured_import,
-            "a later item must demand a completed native value"
-        );
         let private_winners = resident
             .public_visibility_snapshot_in(execution.private_scope())
             .unwrap()

@@ -1372,7 +1372,7 @@ fn assert_checked_native_entries<H>(
     );
 }
 
-fn assert_checked_capture_refusals(
+pub(super) fn assert_checked_capture_refusals(
     compiled: &CompiledTurn,
     reservation: &Arc<crate::session::RuntimeCheckedItemAdmission>,
 ) {
@@ -1452,7 +1452,9 @@ fn assert_checked_capture_refusals(
         })
         .collect::<Vec<_>>();
     assert!(
-        proof.validate_settled_native_bindings(edited).is_err(),
+        matches!(proof.validate_settled_native_bindings(edited),
+            Err(CompileError::ExtractFailed(reason))
+                if reason == "checked cell: prepared import lacks its exact completed native binding"),
         "transitive same-cell capture must retain its exact settled native identifier"
     );
     proof.validate_required_native_imports(actual).unwrap();
