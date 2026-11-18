@@ -165,11 +165,12 @@ preparePlannedDeclaration reserved wrapper plan = do
       heads = nub (map exportHead exports)
   unless (all (\(_,_,name,_) -> name /= scaffoldTargetName) heads)
     (Left ReservedResultDeclaration)
-  let header = "module " ++ reserved ++ " (" ++ intercalate ", " (map renderExport exports) ++ ") where"
+  let headerPragmas = ["{-# LANGUAGE ExplicitNamespaces #-}" | any symbolicTypeHead exports]
+      header = "module " ++ reserved ++ " (" ++ intercalate ", " (map renderExport exports) ++ ") where"
   originalWrapper <- either (Left . InvalidOriginalHeader) Right
     (replaceTemplateModuleHeader header wrapper)
   (source,lineOffset) <- either (Left . InvalidOriginalRendering) Right
-    (renderDeclarationForTemplateWithImports originalWrapper
+    (renderDeclarationForTemplateWithImports headerPragmas originalWrapper
       (DeclarationSource (cellPlanPrologue plan) (cellAnalysisSource declaration)))
   let cleared item
         | sbKind (cellAnalysisVerdict item) == KDecl = item {cellAnalysisSource = ""}
@@ -194,9 +195,16 @@ preparePlannedDeclaration reserved wrapper plan = do
     exportHead (EClass name _) = (ClassDeclaration, TypeNamespace, name, Nothing)
     renderExport (EValue name) = renderName mkVarOcc name
     renderExport (EPattern name) = "pattern " ++ renderName mkDataOcc name
-    renderExport (EType name children) = renderName mkTcOcc name
+    renderExport (EType name children) = renderTypeHead name
       ++ if null children then "" else "(..)"
-    renderExport (EClass name _) = renderName mkTcOcc name ++ "(..)"
+    renderExport (EClass name _) = renderTypeHead name ++ "(..)"
+    symbolicTypeHead item = case item of
+      EType name _ -> isSymOcc (mkTcOcc name)
+      EClass name _ -> isSymOcc (mkTcOcc name)
+      _ -> False
+    renderTypeHead name
+      | isSymOcc (mkTcOcc name) = "type (" ++ name ++ ")"
+      | otherwise = name
     renderName occurrence name
       | isSymOcc (occurrence name) = "(" ++ name ++ ")"
       | otherwise = name

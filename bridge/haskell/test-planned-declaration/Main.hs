@@ -43,7 +43,7 @@ import Tidepool.Binders
 import Tidepool.CheckedCell
   (CheckedSignature(..), CheckedSignatureName(..), NativeParsedModule, unannotatedModule, typecheckNativeModule)
 import Tidepool.ImportSyntax (captureImportSyntax, matchDriverImports, beginImportRefinement)
-import Tidepool.DeclarationJoin (InstanceInventory(..), DeclarationExport(..), ExportIdentity(..))
+import Tidepool.DeclarationJoin (InstanceInventory(..), DeclarationExport(..), ExportIdentity(..), ExportNamespace(..))
 import Tidepool.DiagJson (Diag(..), diagsFromSourceError)
 import Tidepool.GhcPipeline
   (CompilePurpose(..), PipelineSelection(..), pprPipelineResult, prHscEnv, prTargetRdrEnv, CheckedEnvironmentResult(..), runPipelineSessionSelected, cellCheckedBinderSignatures, cellGeneratedInstanceRecipe)
@@ -83,6 +83,10 @@ scenario = withScratch $ \work -> do
     CertifyHomeProductsCompile Nothing originalFile [work] Nothing
   certified <- certifyPlannedDeclaration planned (prHscEnv (pprPipelineResult original))
     >>= either fail pure
+  let operatorNamespaces = [exportNamespace headName | item <- plannedExports certified
+        , let headName = exportHead item, exportOccurrence headName == "%%"]
+  unless (length operatorNamespaces == 2 && all (`elem` operatorNamespaces) [TypeNamespace, ValueNamespace]) $
+    fail ("same-spelled type and value operators lost their GHC Names: " ++ show operatorNamespaces)
   publicationRoots <- issueDeclarationPublicationRoots original certified >>= either fail pure
   let publicationNames = Set.map symbolOccurrence (declarationPublicationBinders publicationRoots)
       hasPublicationName = (`Set.member` publicationNames) . T.pack

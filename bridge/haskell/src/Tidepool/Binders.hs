@@ -938,7 +938,7 @@ declarationSourceWithTemplateFlags dflags template source = do
 
 renderDeclarationForTemplate :: String -> DeclarationSource -> Either String String
 renderDeclarationForTemplate template source =
-  importRenderingSource . fst <$> renderDeclarationForTemplateWithImports template source
+  importRenderingSource . fst <$> renderDeclarationForTemplateWithImports [] template source
 
 locatedImportsRendering :: [LocatedImport] -> ImportRendering
 locatedImportsRendering = foldl appendImportRendering (literalImportRendering "") . map render
@@ -949,14 +949,16 @@ locatedImportsRendering = foldl appendImportRendering (literalImportRendering ""
       ProtectedCompilerImport -> protectedImportsRendering (ProtectedImports source)
       where source = locatedImportSource imported ++ "\n"
 
-renderDeclarationForTemplateWithImports :: String -> DeclarationSource -> Either String (ImportRendering,Int)
-renderDeclarationForTemplateWithImports template source = do
+renderDeclarationForTemplateWithImports :: [String] -> String -> DeclarationSource -> Either String (ImportRendering,Int)
+renderDeclarationForTemplateWithImports headerPragmas template source = do
   let (beforeModule, afterModule) = break moduleHeader (lines template)
   case afterModule of
     [] -> Left "declaration template has no module header"
     _ ->
-      let pragmas = concatMap ((++ "\n") . locatedPragmaSource)
-            (prologuePragmas (declarationPrologue source))
+      -- The generated export list may need syntax disabled by the authored
+      -- prologue. Its pragmas follow the already parsed declaration's options.
+      let pragmas = unlines (map locatedPragmaSource
+            (prologuePragmas (declarationPrologue source)) ++ headerPragmas)
           imports = locatedImportsRendering (prologueImports (declarationPrologue source))
           withPragmas = unlines beforeModule ++ pragmas ++ unlines afterModule
        in do
