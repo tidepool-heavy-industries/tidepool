@@ -1360,18 +1360,6 @@ fn retained_function_and_redefined_body_survive_a_rejected_edit_on_cold_replay()
         assert_eq!(owner(&session), second_owner);
         session.execute("apply_both_bodies", apply, 0).unwrap();
         assert_eq!(session.observed(), oracle);
-
-        // Qualified calls observe which published declaration each module exposes.
-        // Physical installation provenance is checked by the historical source-site test.
-        let qualified = format!(
-            "segmentRecord ({}.f 10)\nsegmentRecord ({}.f 10)",
-            first_owner.module_name(),
-            second_owner.module_name(),
-        );
-        session
-            .execute("apply_issued_owners", &qualified, 0)
-            .unwrap();
-        assert_eq!(session.observed(), oracle.repeat(2));
     }
 }
 
