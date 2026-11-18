@@ -506,7 +506,7 @@ impl PublicationComposition {
 pub struct PublicationComposition {
     join: Arc<AcceptedJoin>,
     context: Arc<ExactDeclarationContext>,
-    source_surface: AdmittedDeclarationSurface,
+    source_surface: Arc<AdmittedDeclarationSurface>,
 }
 
 impl PublicationComposition {
@@ -517,7 +517,7 @@ impl PublicationComposition {
     }
 
     pub fn same_selected_acquisitions(&self, other: &Self) -> bool {
-        self.join.same_selected_acquisitions(&other.join)
+        (Arc::ptr_eq(&self.join, &other.join) || self.join.same_selected_acquisitions(&other.join))
             && self.context.same_authenticated_context(&other.context)
             && self.source_surface == other.source_surface
     }
@@ -1646,7 +1646,7 @@ pub fn certify_publication_join(
             Ok(CertifiedPublicationJoin::Accepted(PublicationComposition {
                 join,
                 context: Arc::new(context),
-                source_surface,
+                source_surface: Arc::new(source_surface),
             }))
         }
         CertifiedDeclarationJoin::Rejected(rejected) => {

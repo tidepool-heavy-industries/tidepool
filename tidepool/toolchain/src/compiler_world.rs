@@ -1221,6 +1221,9 @@ impl WorldObservationScaffold {
         mut self,
         projections: Vec<crate::declaration_join::PublicationComposition>,
     ) -> Result<Self, CompileError> {
+        if projections.is_empty() && self.declaration_projections.is_empty() {
+            return Ok(self);
+        }
         let mut selected = BTreeMap::new();
         for projection in projections {
             let reference = projection.selected_facade_reference()?;
