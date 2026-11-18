@@ -92,14 +92,19 @@ scenario = withScratch $ \work -> do
         then ["infixl 5 type %%", line] else [line]) (lines authored))
   invalidPlan <- analyzeCell checkWrapper invalidFixity >>= either (fail . show) pure
   invalid <- either (fail . show) pure (preparePlannedDeclaration originalName wrapper invalidPlan)
+  unless ("infixl 5 type %%" `isInfixOf` plannedSource invalid) $
+    fail "invalid fixity was lost before checking the original"
   writeFile originalFile (plannedSource invalid)
   invalidPurpose <- plannedPurpose wrapper invalid originalFile
   refused <- try (runPipelineSessionSelected CheckedEnvironment Set.empty invalidPurpose Nothing originalFile [work,"lib"] Nothing)
     :: IO (Either SourceError CheckedEnvironmentResult)
-  unless (case refused of
-      Left failure -> any (isInfixOf "ExplicitNamespaces" . dMessage) (diagsFromSourceError failure)
-      Right _ -> False) $
-    fail "NoExplicitNamespaces admitted an authored type-specific fixity"
+  case refused of
+    Right _ -> fail "NoExplicitNamespaces admitted an authored type-specific fixity"
+    Left failure -> do
+      let diagnostics = diagsFromSourceError failure
+      unless (any (\diagnostic -> all (`isInfixOf` dMessage diagnostic)
+        ["Illegal use of the", "infixl 5 type %%", "in a fixity signature"]) diagnostics) $
+        fail ("unexpected fixity refusal: " ++ show diagnostics)
   writeFile originalFile (plannedSource planned)
   originalPurpose <- plannedPurpose wrapper planned originalFile
   original <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty
