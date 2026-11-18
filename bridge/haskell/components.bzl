@@ -4140,6 +4140,7 @@ def declare_haskell_components():
         "test-source-boot/fixtures/TwoBootEntry.hs": "test-source-boot/fixtures/TwoBootEntry.hs",
         "test-source-boot/fixtures/WatchReplyEvidence.hs": "test-source-boot/fixtures/WatchReplyEvidence.hs",
         "test-source-boot/fixtures/WatchReplyEvidenceWarmup.hs": "test-source-boot/fixtures/WatchReplyEvidenceWarmup.hs",
+        "test-source-boot/fixtures/WorldStartupImporter.hs": "test-source-boot/fixtures/WorldStartupImporter.hs",
         "test-support/Tidepool/Test/CandidateCodec.hs": "test-support/Tidepool/Test/CandidateCodec.hs",
         "test-support/Tidepool/Test/FixturePacket.hs": "test-support/Tidepool/Test/FixturePacket.hs",
         "test-support/Tidepool/Test/GenuineCandidate.hs": "test-support/Tidepool/Test/GenuineCandidate.hs",
