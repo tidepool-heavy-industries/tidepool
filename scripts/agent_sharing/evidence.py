@@ -6,12 +6,14 @@ from pathlib import Path
 import re
 from uuid import UUID
 
+from . import autonomy
 from .campaign import SCENARIOS
 
 PROGRAMS = {"host": "exomonad", "frontend": "tidepool-extract",
             "worker": "tidepool-extract-worker", "view_helper": "exomonad-view-helper"}
 CLEANUP_FLAGS = ("host_service_stopped", "host_lease_released", "compiler_retired", "tmux_removed")
 INVALID = (ValueError, KeyError, TypeError, IndexError, AttributeError)
+EVIDENCE_ERRORS = (OSError, ModuleNotFoundError, *INVALID)
 
 
 class StaleEvidence(ValueError):
@@ -176,6 +178,28 @@ def stop_evidence(root, admitted):
     return "confirmed"
 
 
+def problem(error):
+    if isinstance(error, StaleEvidence):
+        return "stale", str(error)
+    if isinstance(error, (FileNotFoundError, PermissionError, ModuleNotFoundError)):
+        return "unavailable", str(error)
+    return "invalid", str(error)
+
+
+def execution_evidence(root, admitted):
+    execution = read(root / "execution.json")
+    schema(execution)
+    for field in ("scenario", "run_id"):
+        match(execution[field], admitted[field], f"execution {field}")
+    require(type(execution["autonomous"]) is bool and isinstance(execution["interventions"], list),
+            "invalid intervention record")
+    require(execution["autonomous"] == (not execution["interventions"]), "contradictory intervention record")
+    owner = autonomy.assess(root, admitted["run_id"])
+    require(owner["status"] in ("unassisted", "intervened"), "unexpected operator input outcome")
+    match(owner["run_id"], admitted["run_id"], "operator input inventory")
+    return execution["autonomous"] and owner["status"] == "unassisted", owner
+
+
 def verify_trial(root: Path, admission: Path) -> dict:
     root, admission = root.resolve(), admission.resolve()
     result = {"passed": False, "status": "invalid", "scenario": None, "run_id": None,
@@ -184,50 +208,42 @@ def verify_trial(root: Path, admission: Path) -> dict:
         require(not admission.is_relative_to(root), "expected an independently held admission outside the trial")
         admitted = read(admission)
         validate_admission(admitted)
-        result.update(scenario=admitted["scenario"], run_id=admitted["run_id"])
-        try:
-            result["cleanup"] = stop_evidence(root, admitted)
-            cleanup_error = None
-        except FileNotFoundError as error:
-            cleanup_error = ("cleanup_unknown", str(error))
-        except StaleEvidence as error:
-            cleanup_error = ("stale", str(error))
-        except (OSError, *INVALID) as error:
-            cleanup_error = ("invalid", str(error))
+    except EVIDENCE_ERRORS as error:
+        result["status"], result["reason"] = problem(error)
+        return result
 
+    result.update(scenario=admitted["scenario"], run_id=admitted["run_id"])
+    issues = []
+    try:
+        result["cleanup"] = stop_evidence(root, admitted)
+        if result["cleanup"] != "confirmed":
+            issues.append(("cleanup_" + result["cleanup"], "host cleanup " + result["cleanup"]))
+    except EVIDENCE_ERRORS as error:
+        status, result["cleanup_reason"] = problem(error)
+        issues.append(("cleanup_unknown" if status == "unavailable" else status, result["cleanup_reason"]))
+
+    try:
         runtime_evidence(root, admitted)
         driver = import_module(f"agent_sharing.scenarios.{admitted['scenario']}.driver")
-        try:
-            result["observed"] = driver.verify(root, admitted["run_id"])
-            require(isinstance(result["observed"], dict), "expected a scenario observation")
-            result["semantic"] = "passed"
-        except AssertionError as error:
-            result.update(semantic="failed", status="wrong_result", reason=str(error) or "scenario assertion failed")
+        result["observed"] = driver.verify(root, admitted["run_id"])
+        require(isinstance(result["observed"], dict), "expected a scenario observation")
+        result["semantic"] = "passed"
+    except AssertionError as error:
+        result["semantic"] = "failed"
+        issues.append(("wrong_result", str(error) or "scenario assertion failed"))
+    except EVIDENCE_ERRORS as error:
+        issues.append(problem(error))
 
-        execution = read(root / "execution.json")
-        schema(execution)
-        for field in ("scenario", "run_id"):
-            match(execution[field], admitted[field], f"execution {field}")
-        require(type(execution["autonomous"]) is bool and isinstance(execution["interventions"], list),
-                "invalid intervention record")
-        require(execution["autonomous"] == (not execution["interventions"]), "contradictory intervention record")
-        result["autonomous"] = execution["autonomous"]
-        if cleanup_error:
-            status, message = cleanup_error
-            result["cleanup_reason"] = message
-            if status != "cleanup_unknown" or result["semantic"] == "passed":
-                result.update(status=status, reason=message)
-        elif result["semantic"] == "passed":
-            if result["cleanup"] != "confirmed":
-                result["status"] = "cleanup_" + result["cleanup"]
-            elif not result["autonomous"]:
-                result["status"] = "intervened"
-            else:
-                result.update(passed=True, status="passed")
-    except StaleEvidence as error:
-        result.update(status="stale", reason=str(error))
-    except (FileNotFoundError, PermissionError, ModuleNotFoundError) as error:
-        result.update(status="unavailable", reason=str(error))
-    except (OSError, *INVALID) as error:
-        result.update(status="invalid", reason=str(error))
+    try:
+        result["autonomous"], result["operator_inputs"] = execution_evidence(root, admitted)
+        if not result["autonomous"]:
+            issues.append(("intervened", "operator intervention recorded"))
+    except EVIDENCE_ERRORS as error:
+        issues.append(problem(error))
+
+    if issues:
+        priority = ("stale", "invalid", "wrong_result", "cleanup_failed", "cleanup_unknown", "unavailable", "intervened")
+        result["status"], result["reason"] = min(issues, key=lambda issue: priority.index(issue[0]))
+    else:
+        result.update(status="passed", passed=True)
     return result

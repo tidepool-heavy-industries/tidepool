@@ -111,7 +111,7 @@ class OfflineTrial(unittest.TestCase):
             items = []
             for index, (line, effect, display) in enumerate(effects):
                 ref = {"execution": execution, "inputUnitIndex": index, "effectOrdinal": 0}
-                item = {"span": {"startLine": line, "endLine": line}, "operations": [
+                item = {"status": "committed", "span": {"startLine": line, "endLine": line}, "operations": [
                     {"id": ref, "effect": effect, "disposition": "committed"}]}
                 if effect == "reply":
                     item["terminalTransfer"] = "replyAccepted"
@@ -237,6 +237,33 @@ class OfflineTrial(unittest.TestCase):
         path = self.evidence / "execution.json"
         put(path, {**get(path), "autonomous": False, "interventions": ["operator requested retry"]})
         self.assertIs(self.verify("intervened", "passed")["autonomous"], False)
+
+    def test_unrecorded_command_on_same_host_and_orphan_projection(self):
+        path = self.evidence / "operator-inputs.json"
+        data = get(path)
+        other = str(uuid4())
+        issued = {**data["inputs"][0], "operation_id": other, "envelope_id": "9"}
+        projected = {**data["projection"][0], "operation_id": other, "envelope_id": "9"}
+        data["inputs"].append(issued)
+        data["projection"].append(projected)
+        put(path, data)
+        result = self.verify("intervened", "passed")
+        self.assertEqual(result["operator_inputs"]["additional_inputs"], [other])
+        data["inputs"].pop()
+        put(path, data)
+        self.assertIsNone(self.verify("invalid", "passed")["autonomous"])
+
+    def test_admitted_projection_requires_source_pin_and_exact_role_set(self):
+        trial = self.evidence / "trial.json"
+        record = get(trial)
+        put(trial, {**record, "pin": "c" * 40})
+        self.assertIn("trial pin", self.verify("stale", "unknown")["reason"])
+        put(trial, record)
+        path = self.runtime / "runtime-inputs.json"
+        record = get(path)
+        record["programs"]["unexpected"] = record["programs"].pop("host")
+        put(path, record)
+        self.assertIn("programs", self.verify("stale", "unknown")["reason"])
 
 
 if __name__ == "__main__":
