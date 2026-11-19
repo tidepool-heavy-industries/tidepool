@@ -589,7 +589,9 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         .clone();
     let mut reopened =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
-    let recovered_issuer = reopened.retain_lexical_scope(scope).unwrap();
+    let recovered_issuer = reopened
+        .adopt_initial_notebook_scope_with_source(scope, None)
+        .unwrap();
     let selected = |session: &PublicationSession| {
         session.state.lib().tips[&scope]
             .native_sources
