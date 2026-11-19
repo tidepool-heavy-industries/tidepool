@@ -8532,12 +8532,25 @@ pub(crate) fn assert_selected_authored_private_inputs(
     native_context = native_context.rebuild(|facts| facts.compiler_support = support);
     let producer = CanonicalProducerIdentity::from_producer_bytes(producer_bytes);
     let authored_root = native_context.authored_native_root(generation).unwrap();
-    let selected_before = native_context
-        .owner
-        .facts
-        .compiler_support
-        .artifacts()
-        .selected_native_groups();
+    let own_offer = |certificate: &CertifiedAuthoredDeclaration, original| {
+        let offers = certificate
+            .compiler_source_support()
+            .native_offers()
+            .iter()
+            .filter(|offer| offer.original() == original)
+            .collect::<Vec<_>>();
+        let [offer] = offers.as_slice() else {
+            panic!("the fixture must issue one own native offer");
+        };
+        offer
+            .produced_publication_view(certificate.artifact_view())
+            .unwrap()
+    };
+    let offered_before = own_offer(certificate, authored_root).selected_native_groups();
+    assert!(native_context
+        .artifact_view()
+        .selected_native_groups()
+        .is_empty());
     let assert_exact_offer = |context: &ExactDeclarationContext,
                               name: &str,
                               expected: Option<Value>| {
@@ -8593,7 +8606,7 @@ pub(crate) fn assert_selected_authored_private_inputs(
         }
         assert!(context.same_authenticated_context(&before));
     };
-    let authored_groups = selected_before
+    let authored_groups = offered_before
         .iter()
         .filter(|group| group.artifact == authored_root)
         .copied()
@@ -8878,7 +8891,7 @@ pub(crate) fn assert_selected_authored_private_inputs(
     {
         let selected = match omitted {
             None => BTreeSet::new(),
-            Some(omitted) => selected_before
+            Some(omitted) => offered_before
                 .iter()
                 .filter(|group| *group != omitted)
                 .copied()
@@ -8913,6 +8926,16 @@ pub(crate) fn assert_selected_authored_private_inputs(
         let native_roles = CompilerInputProjection::from_issued_entries(&view.entries()).unwrap();
         let support = fixture_compiler_support(native_roles, view, &mut offer_validation)
             .for_source_owners(&BTreeSet::new())
+            .unwrap();
+        let support = support
+            .source_support(
+                &support
+                    .projection()
+                    .snapshot_roles()
+                    .keys()
+                    .cloned()
+                    .collect(),
+            )
             .unwrap();
         let partial = ExactDeclarationContext::new(&[], &[], Vec::new())
             .unwrap()
@@ -9015,8 +9038,7 @@ pub(crate) fn assert_selected_authored_private_inputs(
         .descriptor
         .id;
     assert!(
-        dependent
-            .artifact_view()
+        own_offer(dependent, dependent_native)
             .dependencies()
             .iter()
             .any(|(from, to, edge)| {

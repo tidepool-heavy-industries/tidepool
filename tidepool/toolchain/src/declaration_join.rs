@@ -3620,43 +3620,45 @@ mod authored_tests {
             baseline.toolchain_identity_sha256()
         );
         let module = SessionModule::lib(Generation(2));
-        let source = "module Tidepool.Session.Lib.G2 where\nimport Tidepool.Session.Lib.G1 (baseline)\nimport PrefixUnrelatedSupport ()\nanswer = baseline + 1\n{-# NOINLINE answer #-}\n";
+        let source = "module Tidepool.Session.Lib.G2 where\nimport Tidepool.Session.Lib.G1 (baseline)\nimport PrefixUnrelatedSupport (unrelated)\nanswer = baseline + unrelated\n{-# NOINLINE answer #-}\n";
         let path = root.path().join(module.relative_hs_path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, source).unwrap();
         assert!(context.source_scope().admits(&transitive_support));
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("PrefixUnrelatedSupport.hs")).unwrap(),
-            include_str!("../tests/fixtures/checked-prefix-publication/PrefixUnrelatedSupport.hs")
-        );
-        let error = match crate::artifacts::test_support::certify_authored_declaration_in_context(
+        let reused = crate::artifacts::test_support::certify_authored_declaration_in_context(
             module,
             &path,
             source,
             &[root.path().to_path_buf()],
             root.path(),
             context.clone(),
-        ) {
-            Err(error) => error,
-            Ok(authored) => panic!(
-                "the authored probe replayed a retained owner as newly selected SOURCE: {}",
-                authored.product.owner().module,
-            ),
-        };
-        let CompileError::InputRejected(diagnostics) = error else {
-            panic!("retained SOURCE replay must be an input refusal: {error:?}");
-        };
-        let [diagnostic] = diagnostics.as_slice() else {
-            panic!("retained SOURCE refusal must have one complete diagnostic");
-        };
-        assert_eq!(diagnostic.severity, crate::diag::DiagnosticSeverity::Error);
-        assert!(diagnostic.span.is_none());
-        assert_eq!(
-            diagnostic.message,
-            format!(
-                "OriginalSourceSelectionRejected (ExecutionSourceUnavailable ({:?},{:?}))",
-                transitive_support.unit, transitive_support.module,
-            )
+        )
+        .expect("a direct import may use its admitted transitive SOURCE dependency");
+        let g2_admission = reused.product().source_admission().unwrap();
+        assert!(g2_admission.admits_source(reused.product().owner(), &reused.source_sha256()));
+        assert!(reused.original_home_imports().any(|(owner, imports)| {
+            owner.module == module.module_name() && imports.contains(&transitive_support)
+        }));
+        let (issued_binding, issued) = context
+            .compiler_source_support()
+            .compiler_roles()
+            .original_selection(&transitive_support)
+            .unwrap();
+        let (reused_binding, retained) = reused
+            .compiler_source_support()
+            .compiler_roles()
+            .original_selection(&transitive_support)
+            .unwrap();
+        assert_eq!(reused_binding, issued_binding);
+        assert!(retained.same_issuing_authority(issued));
+        assert!(
+            g2_admission
+                .evidence()
+                .modules
+                .iter()
+                .all(|row| row.unit != transitive_support.unit
+                    || row.module != transitive_support.module),
+            "G2 must reuse the existing Original without compiling its source again"
         );
         let fresh_support = ExactModuleIdentity {
             unit: "main".into(),
@@ -3860,9 +3862,7 @@ mod authored_tests {
             .iter()
             .all(|role| role.original() != Some(first_root)));
         let selected_before = context.artifact_view().selected_native_groups();
-        assert!(selected_before
-            .iter()
-            .any(|group| group.artifact == result_root));
+        assert!(selected_before.is_empty());
         let compiled = crate::artifacts::test_support::compile_invocation_in_context(
             &invocation,
             Arc::clone(&context),
@@ -3891,10 +3891,16 @@ mod authored_tests {
             .expect("the consumer selects its retained authored implementation");
         assert_eq!(inherited.binding().binding.artifact(), result_root);
         assert!(context
-            .artifact_view()
-            .capture_graph_selection()
-            .native_groups
-            .contains(&inherited.binding()));
+            .compiler_source_support()
+            .native_offers()
+            .iter()
+            .filter(|offer| offer.original() == result_root)
+            .any(|offer| offer
+                .group_bindings(crate::artifact_inventory::NativeGroupKey {
+                    artifact: result_root,
+                    original_ordinal: inherited.binding().original_ordinal,
+                })
+                .any(|binding| binding == inherited.binding())));
         assert!(
             inherited.physical_current().is_none(),
             "a retained implementation is not a current physical output"
