@@ -16,10 +16,11 @@ import Data.Maybe (isNothing)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Tidepool.ExecutionSchema
-  ( NativeGroupKey, SymbolIdentity(..), ProjectedGroup(..), ProjectedGroupBody(..)
+  ( SymbolIdentity(..), ProjectedGroup(..), ProjectedGroupBody(..)
   , GlobalDecl(..) )
 import Tidepool.ModuleCandidates
   ( ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..) )
+import Tidepool.StageNativeInventory (OriginalDemandSeed(..), OriginalExternalDemand(..))
 import Tidepool.ExactScope
   ( ExactScope, ExactProduct(..), ExactOriginalGroup(..)
   , scopeAvailableOriginalProducts )
@@ -124,13 +125,6 @@ mergePriorHomeGroups = Map.foldlWithKey' add . Right
         Just previous | previous /= identities -> Left "prior HOME package imports changed"
         _ -> Right (Map.insert coordinate identities known)
 
-data OriginalExternalDemand = OriginalExternalDemand
-  { originalExternalHomeGroups :: Set.Set (String,String,Word)
-  , originalExternalPackageGlobals :: [SymbolIdentity]
-  , originalExternalPriorHomeGroups :: Map.Map PriorHomeGroup [SymbolIdentity]
-  , originalExternalHistoricalHomeImports :: Map.Map NativeGroupKey [SymbolIdentity]
-  } deriving (Eq, Show)
-
 emptyOriginalExternalDemand :: OriginalExternalDemand
 emptyOriginalExternalDemand = OriginalExternalDemand Set.empty [] Map.empty Map.empty
 
@@ -146,13 +140,6 @@ requiredOriginalExternalDemandWithPrior fresh cached exact retained prior =
   requiredOriginalExternalDemandForSeeds fresh cached exact retained prior
     . map (ExternalOriginalReference . globalIdentity)
     . filter ((== Nothing) . globalRequiredGeneration)
-
--- Local definitions can select only the current inventory. They never acquire
--- external authority from an earlier stage merely by sharing its symbol.
-data OriginalDemandSeed
-  = ExternalOriginalReference SymbolIdentity
-  | CurrentOriginalDefinition SymbolIdentity
-  deriving (Eq, Show)
 
 requiredOriginalExternalDemandForSeeds
   :: [(String, String, Either String [ProjectedGroup])] -> [ModuleCandidate]

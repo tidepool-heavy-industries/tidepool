@@ -3,6 +3,7 @@ module Tidepool.StageNativeInventory
   , StageNativeInventory, AdmittedHomeGroup, TargetProjectionScope, TargetNativeSelection, TargetOutputRoots(..)
   , targetProjectionScope, targetOriginalBindings, inventoryOriginalBinders
   , admittedDirectPackageIdentities, requiredAdmittedOriginalPackageDemand
+  , OriginalDemandSeed(..), OriginalExternalDemand(..)
   , AdmittedSourceCandidate
   , basisOriginalBindings, basisOriginalBinders, basisWorldOriginalReferences
   , basisRecoverableCanonicalSource, homeModuleProjectionScope
@@ -24,7 +25,6 @@ import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import Tidepool.ExecutionSchema
   ( SymbolIdentity(..), NativeGroupKey(..), ModuleOwnerKey(..), NativeCoordinateError, NativeInputRow(..)
   , groupOrdinalWord, sha256HexText )
-import Tidepool.OriginalProductRoots (OriginalDemandSeed(..), OriginalExternalDemand(..))
 import Tidepool.ExactScope (WorldOriginalReference)
 import Tidepool.HomeProducts (CanonicalOriginalInput)
 import Tidepool.StageNativeInventory.Internal
@@ -149,6 +149,20 @@ admittedDirectPackageIdentities :: AdmittedHomeGroup -> [SymbolIdentity]
 admittedDirectPackageIdentities group =
   [recordedInputIdentity row | row <- admittedGroupInputs group
     , ExternalPackageInput _ <- [recordedInputOwner row]]
+
+-- Local definitions can select only the current inventory. They never acquire
+-- external authority from an earlier stage merely by sharing its symbol.
+data OriginalDemandSeed
+  = ExternalOriginalReference SymbolIdentity
+  | CurrentOriginalDefinition SymbolIdentity
+  deriving (Eq, Show)
+
+data OriginalExternalDemand = OriginalExternalDemand
+  { originalExternalHomeGroups :: Set.Set (String,String,Word)
+  , originalExternalPackageGlobals :: [SymbolIdentity]
+  , originalExternalPriorHomeGroups :: Map.Map NativeGroupCoordinate [SymbolIdentity]
+  , originalExternalHistoricalHomeImports :: Map.Map NativeGroupKey [SymbolIdentity]
+  } deriving (Eq, Show)
 
 -- Only target seeds resolve through the current namespace. A Source import
 -- in an admitted group already names its exact child, including its version.
