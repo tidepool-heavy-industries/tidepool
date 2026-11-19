@@ -39143,11 +39143,12 @@ None,
         let producer =
             crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(PRODUCER)
                 .sha256();
-        let mixed_globals = fixture_root.is_some();
-        let (parent_name, prefix_ordinal, seed) = match fixture {
-            OriginalResolutionFixture::Standard => ("OverlayParent", 11, 1),
-            OriginalResolutionFixture::FirstHistory => ("FirstOverlayParent", 7, 3),
-            OriginalResolutionFixture::SecondHistory => ("SecondOverlayParent", 7, 4),
+        let separate_source_group = !matches!(fixture, OriginalResolutionFixture::Standard);
+        let mixed_globals = fixture_root.is_some() && !separate_source_group;
+        let (parent_name, seed) = match fixture {
+            OriginalResolutionFixture::Standard => ("OverlayParent", 1),
+            OriginalResolutionFixture::FirstHistory => ("FirstOverlayParent", 3),
+            OriginalResolutionFixture::SecondHistory => ("SecondOverlayParent", 4),
         };
         let child = fixture_finalized_product(
             original_groups_fixture_in_unit_with_sites(
@@ -39195,12 +39196,14 @@ None,
         .unwrap();
         let context = Arc::new(context);
         let directory = tempfile::tempdir().unwrap();
-        let request = (!mixed_globals).then(|| {
+        let request = fixture_root.is_none().then(|| {
             ExactCompileContext::new(Arc::clone(&context))
                 .prepare_compilation(directory.path(), PRODUCER)
                 .unwrap()
         });
-        let fixture_inputs = mixed_globals.then(|| context.fixture_compiler_inputs().unwrap());
+        let fixture_inputs = fixture_root
+            .is_some()
+            .then(|| context.fixture_compiler_inputs().unwrap());
         let compiler_inputs = request
             .as_ref()
             .map(|request| request.compiler_inputs())
@@ -39249,35 +39252,33 @@ None,
         // Compiler-shaped metadata is not executable authority. The physical
         // cohort below must earn the exact child edge from the resolved input.
         let mut pending_imports = Vec::new();
-        let prefix_binder = mixed_globals.then(|| {
-            child
-                .original_native()
-                .group(prefix_ordinal)
-                .unwrap()
-                .group()
-                .binders()[0]
-                .clone()
-        });
+        let prefix_binder = mixed_globals
+            .then(|| child.original_native().group(11).unwrap().group().binders()[0].clone());
         if let Some(prefix) = &prefix_binder {
             pending_imports.push(PendingImportOwner::Source {
                 owner: child.owner().clone(),
-                original_ordinal: prefix_ordinal,
+                original_ordinal: 11,
                 binder: prefix.clone(),
             });
         }
-        pending_imports.push(PendingImportOwner::Source {
+        let child_source = PendingImportOwner::Source {
             owner: child.owner().clone(),
             original_ordinal: 7,
             binder: binder.clone(),
-        });
+        };
+        pending_imports.push(child_source.clone());
+        let mut parent_groups = vec![(13, pending_imports)];
+        if separate_source_group {
+            parent_groups.push((17, vec![child_source]));
+        }
         let draft = original_groups_fixture_with_interface(
             parent_name,
-            vec![(13, pending_imports)],
+            parent_groups,
             2,
             &BTreeMap::new(),
             format!("{parent_name} interface").into_bytes(),
         );
-        let mut raw = parse_module_products(
+        let raw = parse_module_products(
             draft.product_bytes(),
             &crate::prepared_artifact::production_requirements().unwrap(),
             crate::module_candidates::product_decode_limits(),
@@ -39290,7 +39291,7 @@ None,
             source_metadata
                 .record(
                     child.owner(),
-                    prefix_ordinal,
+                    11,
                     prefix_binder.as_ref().unwrap(),
                     &operation,
                 )
@@ -39299,21 +39300,41 @@ None,
                 unit: child.owner().unit.clone(),
                 module: child.owner().module.clone(),
                 module_version: Some(child.owner().module_version.clone()),
-                original_ordinal: prefix_ordinal,
+                original_ordinal: 11,
                 binder: prefix_binder.as_ref().unwrap().clone(),
             });
         }
         references.push(reference.clone());
-        let group = Arc::new(AuthenticatedOriginalGroup {
-            site_metadata: None,
-            origin: ProductOrigin::Fresh,
-            owner: draft.owner().clone(),
-            group: Arc::new(raw.groups.remove(0)),
-            imports: references.into(),
-        });
+        let mut group_references = vec![references];
+        if separate_source_group {
+            source_metadata
+                .record(child.owner(), 7, &binder, &operation)
+                .unwrap();
+            group_references.push(vec![ReceiptImportOwner::Source {
+                unit: child.owner().unit.clone(),
+                module: child.owner().module.clone(),
+                module_version: Some(child.owner().module_version.clone()),
+                original_ordinal: 7,
+                binder: binder.clone(),
+            }]);
+        }
+        let groups = raw
+            .groups
+            .into_iter()
+            .zip(group_references)
+            .map(|(group, imports)| {
+                Arc::new(AuthenticatedOriginalGroup {
+                    site_metadata: None,
+                    origin: ProductOrigin::Fresh,
+                    owner: draft.owner().clone(),
+                    group: Arc::new(group),
+                    imports: imports.into(),
+                })
+            })
+            .collect::<Vec<_>>();
         let witness = issue_home_certification_with_validation(
             draft.owner(),
-            &[group],
+            &groups,
             &source_metadata,
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -39333,7 +39354,7 @@ None,
             producer,
         );
         let parent_entry = Arc::new(ArtifactEntry::original(producer, parent.clone()).unwrap());
-        if !mixed_globals {
+        if fixture_root.is_none() {
             assert!(native_requirements_from_witness(&witness)
                 .artifact_edges
                 .is_empty());
@@ -39454,11 +39475,7 @@ None,
             .unwrap();
         assert_eq!(
             rows.len(),
-            if mixed_globals && prefix_ordinal != 7 {
-                3
-            } else {
-                2
-            },
+            if mixed_globals { 3 } else { 2 },
             "the actual cohort must issue both parent and exact child rows"
         );
         let parent_binding = rows
@@ -39495,9 +39512,9 @@ None,
             .imports();
         assert_eq!(parent_imports.len(), if mixed_globals { 2 } else { 1 });
         assert!(parent_imports.iter().enumerate().all(|(index, import)| matches!(import,
-            SelectedNativeImport::Source { binding, .. } if binding.binding.artifact() == child_entry.descriptor.id && binding.original_ordinal == if mixed_globals && index == 0 { prefix_ordinal } else { 7 })));
+            SelectedNativeImport::Source { binding, .. } if binding.binding.artifact() == child_entry.descriptor.id && binding.original_ordinal == if mixed_globals && index == 0 { 11 } else { 7 })));
 
-        if !mixed_globals {
+        if fixture_root.is_none() {
             assert_original_binding_preview(
                 PRODUCER,
                 physical
