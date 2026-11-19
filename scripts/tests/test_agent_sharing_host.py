@@ -1,18 +1,36 @@
 """Bounded lifecycle regressions using a stalled CLI and durable owner coordinates."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 import uuid
 
-from . import host
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from agent_sharing import host
 
 
 class HostDeadlineTests(unittest.TestCase):
+    def test_changed_provider_config_is_refused_before_workspace_creation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = root / "config"
+            frozen = hashlib.sha256(b"original template").hexdigest()
+            config.write_bytes(b"replacement template")
+            with (patch.dict(os.environ, XDG_RUNTIME_DIR=temporary),
+                  patch.object(host, "_package", return_value={}),
+                  patch.object(host, "_run") as launch):
+                with self.assertRaisesRegex(ValueError, "differs from the frozen input"):
+                    host.start(root, "declaration", config, config, package=root / "package",
+                               config_sha256=frozen)
+            launch.assert_not_called()
+            self.assertFalse((root / "workspace").exists())
+
     def test_stalled_admission_and_cleanup_preserve_retryable_owner(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -27,6 +45,10 @@ class HostDeadlineTests(unittest.TestCase):
         workspace = root / "workspace"
         selection = dict(workspace="selected", source="origin", sha256="descriptor",
                          workspace_bundle_sha256="bundle")
+        seed = root / "seed"
+        (seed / "Persona").mkdir(parents=True)
+        (seed / "prompts").mkdir()
+        (seed / "AgentSpec.hs").touch()
         original_run = host._run
 
         def launch(exe, args, cwd, log, deadline):
@@ -40,13 +62,14 @@ class HostDeadlineTests(unittest.TestCase):
                 dict(run_id=run_id, workspace=str(workspace), session=session)))
             original_run(exe, args, cwd, log, deadline)
 
-        with (patch.object(host, "_package", return_value=selection),
+        with (patch.object(host, "SEED", seed),
+              patch.object(host, "_package", return_value=selection),
               patch.object(host, "_project_config", return_value=""),
               patch.object(host, "_git", return_value="selected"),
               patch.object(host, "_run", side_effect=launch)):
             with self.assertRaises(TimeoutError):
                 host.start(root, "declaration", entry, root / "config", package=root / "pkg",
-                           deadline=time.monotonic() + 1)
+                           config_sha256="0" * 64, deadline=time.monotonic() + 1)
         self.assertEqual((root / "init.log").read_text().strip(), "entered")
         trial = host._read(root / "trial.json")
         key = Path(trial["key"])

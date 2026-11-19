@@ -108,8 +108,11 @@ def _package(entry, package, deadline=None):
     }
 
 
-def _project_config(template, scenario, key, port):
-    private = tomllib.loads(template.read_text())
+def _project_config(template, scenario, key, port, config_sha256):
+    data = template.read_bytes()
+    if hashlib.sha256(data).hexdigest() != config_sha256:
+        raise ValueError("provider configuration differs from the frozen input")
+    private = tomllib.loads(data.decode("utf-8"))
     inference = private["inference"]
     profile = inference["profiles"][inference["profile"]]
     model = inference["models"][profile["default"]]
@@ -173,7 +176,7 @@ def _key_path(session):
     return Path(os.environ["XDG_RUNTIME_DIR"]).resolve(strict=True) / (session + ".key")
 
 
-def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path,
+def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path, config_sha256: str,
           deadline: float | None = None) -> dict:
     if deadline is None:
         deadline = time.monotonic() + 600
@@ -191,7 +194,7 @@ def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    project = _project_config(config, scenario, key, port)
+    project = _project_config(config, scenario, key, port, config_sha256)
     _run(entry, ["new", workspace], root, root / "new.log", deadline)
     authored = workspace / ".exomonad"
     if _git(authored / "workspace", "rev-parse", "HEAD", deadline=deadline) != selection["workspace"]:
