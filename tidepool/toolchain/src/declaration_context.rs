@@ -2985,7 +2985,9 @@ impl RequestNativeAvailability {
         budget: NativeDemandBudget<'_>,
         work: &mut DemandNativeInputsWork,
     ) -> Result<Self, CompileError> {
-        let mut roots_by_contribution = BTreeMap::new();
+        use crate::artifact_inventory::{NativeGroupBinding, NativeOfferContribution};
+        type ContributionRoots = (Arc<NativeOfferContribution>, BTreeSet<NativeGroupBinding>);
+        let mut roots_by_contribution = BTreeMap::<[u8; 32], Vec<ContributionRoots>>::new();
         for id in direct {
             budget.checkpoint()?;
             work.row_lookups += 1;
@@ -2994,31 +2996,43 @@ impl RequestNativeAvailability {
             })?;
             for contribution in row.contributions.iter() {
                 budget.checkpoint()?;
+                let mut groups = contribution.original_groups(*id).peekable();
+                if groups.peek().is_none() {
+                    continue;
+                }
+                // Equal recorded facts can belong to independent live acquisitions.
+                // Accumulate roots only when their contribution has the same issuer.
                 let identity = contribution.identity()?;
-                for group in contribution.original_groups(*id) {
+                let alternatives = match roots_by_contribution.entry(identity) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        budget.reserve::<([u8; 32], Vec<ContributionRoots>, [usize; 8])>(1)?;
+                        entry.insert(Vec::new())
+                    }
+                };
+                let mut source_index = None;
+                for (index, (prior, _)) in alternatives.iter().enumerate() {
+                    budget.checkpoint()?;
+                    if prior.same_acquisition(contribution) {
+                        source_index = Some(index);
+                        break;
+                    }
+                }
+                let index = match source_index {
+                    Some(index) => index,
+                    None => {
+                        budget.reserve::<[ContributionRoots; 2]>(1)?;
+                        let index = alternatives.len();
+                        alternatives.push((Arc::clone(contribution), BTreeSet::new()));
+                        index
+                    }
+                };
+                let roots = &mut alternatives[index].1;
+                for group in groups {
                     budget.checkpoint()?;
                     work.group_visits += 1;
-                    if !roots_by_contribution.contains_key(&identity) {
-                        budget.reserve::<(
-                            [u8; 32],
-                            Arc<crate::artifact_inventory::NativeOfferContribution>,
-                            BTreeSet<crate::artifact_inventory::NativeGroupBinding>,
-                            [usize; 8],
-                        )>(1)?;
-                        roots_by_contribution
-                            .insert(identity, (Arc::clone(contribution), BTreeSet::new()));
-                    }
-                    let roots = &mut roots_by_contribution
-                        .get_mut(&identity)
-                        .expect("inserted contribution")
-                        .1;
-                    // Every contribution is already in this exact row. Its
-                    // groups therefore satisfy the row's issued permission.
                     if !roots.contains(&group) {
-                        budget
-                            .reserve::<(crate::artifact_inventory::NativeGroupBinding, [usize; 4])>(
-                                1,
-                            )?;
+                        budget.reserve::<(NativeGroupBinding, [usize; 4])>(1)?;
                         roots.insert(group);
                     }
                 }
@@ -3028,7 +3042,7 @@ impl RequestNativeAvailability {
             ArtifactId,
             Vec<Arc<crate::artifact_inventory::NativeOfferContribution>>,
         > = BTreeMap::new();
-        for (_, (contribution, roots)) in roots_by_contribution {
+        for (contribution, roots) in roots_by_contribution.into_values().flatten() {
             let restricted = budget.restrict(&contribution, &roots, work)?;
             for id in restricted.originals() {
                 budget.checkpoint()?;
