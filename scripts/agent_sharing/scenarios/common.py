@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, build_opener, ProxyHandler
 import uuid
 
-from ..autonomy import record_driver_input
+from ..autonomy import record_driver_form, record_driver_input
 
 
 def wait_until(label, predicate, seconds=780):
@@ -117,6 +117,8 @@ class Client:
             self.cookie = response.headers["Set-Cookie"].split(";", 1)[0]
 
     def api(self, path, body=None):
+        if body is not None and path in ("actor-form/submit", "actor-form/dismiss"):
+            record_driver_form(self.snapshot.root, path, body)
         request = Request(self.origin + "/api/" + path,
                           data=None if body is None else json.dumps(body).encode(),
                           headers={"Cookie": self.cookie, "Origin": self.origin,

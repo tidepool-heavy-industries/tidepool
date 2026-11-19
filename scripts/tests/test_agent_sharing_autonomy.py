@@ -26,6 +26,7 @@ class AutonomyTest(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.executescript("""
             CREATE TABLE embedded_commands(run_id, operation_id, target, command, state, envelope_id, action, created_at);
+            CREATE TABLE actor_form_operations(identity, operation_id, payload);
             CREATE TABLE embedded_inputs(run_id, operation_id, agent_path, incarnation, envelope_id, item_hash);
         """)
         self.chat = []
@@ -101,6 +102,33 @@ class AutonomyTest(unittest.TestCase):
         self.observe()
         with self.assertRaisesRegex(ValueError, "owner disagree"):
             self.assess()
+
+    def test_external_retire_is_intervention_without_chat_entry(self):
+        op = str(uuid4())
+        self.db.execute("insert into embedded_commands values(?,?,?,?,?,?,?,?)",
+                        (self.run, op, json.dumps(self.target), "{}", "completed", None, "retire", 3))
+        self.db.commit()
+        evidence = self.assess()
+        self.assertEqual(evidence["status"], "intervened")
+        self.assertEqual(evidence["additional_controls"][0]["operation_id"], op)
+
+    def test_scripted_form_submit_and_unrelated_dismiss_are_distinguished(self):
+        origin = dict(run=self.run, nativeActor="3", incarnation="1")
+        mount = "gate"
+        body = dict(origin=origin, mountId=mount, operationId=str(uuid4()), draft={"f0": "release"})
+        autonomy.record_driver_form(self.root, "actor-form/submit", body)
+        identity = json.dumps([origin, mount])
+        self.db.execute("insert into actor_form_operations values(?,?,?)",
+                        (identity, body["operationId"], json.dumps(body["draft"])))
+        self.db.commit()
+        self.assertEqual(self.assess()["status"], "unassisted")
+        (self.root / "operator-inputs.json").unlink()
+        other = str(uuid4())
+        self.db.execute("insert into actor_form_operations values(?,?,?)", (identity, other, "null"))
+        self.db.commit()
+        evidence = self.assess()
+        self.assertEqual(evidence["status"], "intervened")
+        self.assertEqual(evidence["additional_forms"][0]["operation_id"], other)
 
     def test_stopped_owner_required_even_when_all_intents_are_matched(self):
         self.write("stop.json", {"result": {"value": dict(kind="stopped", run_id=self.run,

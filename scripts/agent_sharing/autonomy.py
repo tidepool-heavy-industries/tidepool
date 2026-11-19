@@ -80,9 +80,38 @@ def _database_inputs(database, run_id):
     return inputs
 
 
+def record_driver_form(root, path, body):
+    operation = {"action": path.split("/")[-1], "origin": body["origin"],
+                 "mount": body["mountId"], "operation_id": body["operationId"],
+                 "draft_sha256": _digest(body.get("draft"))}
+    _append(root / "driver-forms.jsonl", operation)
+
+
+def _mutations(database, run_id):
+    # Unlike regular chat, form writes have their own idempotency owner.
+    # Observe submissions/dismissals only; host open/resolve events are internal.
+    controls = []
+    forms = []
+    with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as connection:
+        for op, target, action, state in connection.execute(
+                "SELECT operation_id, target, action, state FROM embedded_commands "
+                "WHERE run_id=? AND action!='input' ORDER BY created_at, operation_id", (run_id,)):
+            target = json.loads(target)
+            _target(target, run_id)
+            controls.append(dict(operation_id=op, target=target, action=action, state=state))
+        for identity, op, payload in connection.execute(
+                "SELECT identity, operation_id, payload FROM actor_form_operations ORDER BY identity,operation_id"):
+            origin, mount = json.loads(identity)
+            if origin["run"] == run_id:
+                draft = json.loads(payload)
+                forms.append(dict(action="dismiss" if draft is None else "submit", origin=origin,
+                                  mount=mount, operation_id=op, draft_sha256=_digest(draft)))
+    return controls, forms
+
+
 def _projection(root, run_id):
     observed = {}
-    for path in sorted(root.glob("*chat_root.json")):
+    for path in sorted({*root.glob("*chat_root.json"), *root.glob("*root-chat.json")}):
         for row in _json(path):
             origin = row.get("inputOperation")
             if not origin:
@@ -109,7 +138,8 @@ def capture(root: Path, run_id: str):
     database = Path(admission["run_root"]) / "harness/store.sqlite"
     if not database.is_file():
         raise FileNotFoundError(database)
-    result = dict(schema=1, run_id=run_id, inputs=_database_inputs(database, run_id),
+    controls, forms = _mutations(database, run_id)
+    result = dict(schema=2, run_id=run_id, controls=controls, forms=forms, inputs=_database_inputs(database, run_id),
                   projection=_projection(root, run_id))
     target = root / "operator-inputs.json"
     if target.exists():
@@ -137,7 +167,7 @@ def assess(root: Path, run_id: str) -> dict:
     root = Path(root)
     _admission(root, run_id)
     owner = _json(root / "operator-inputs.json")
-    if owner["schema"] != 1 or owner["run_id"] != run_id:
+    if owner["schema"] != 2 or owner["run_id"] != run_id:
         raise ValueError("foreign or unsupported operator input inventory")
     issued = _unique(owner["inputs"], run_id)
     observed = _unique(owner["projection"], run_id)
@@ -170,9 +200,33 @@ def assess(root: Path, run_id: str) -> dict:
                 raise ValueError("invalid operator intervention journal")
             interventions.append(event)
     additional = sorted(issued.keys() - driver.keys())
-    if additional or interventions:
+    controls = _unique(owner["controls"], run_id)
+    if controls.keys() & issued.keys():
+        raise ValueError("duplicate operator control/input ID")
+
+    def form_index(rows):
+        operations = {}
+        for row in rows:
+            origin = row["origin"]
+            key = (origin["nativeActor"], origin["incarnation"], row["mount"], row["operation_id"])
+            if (origin["run"] != run_id or key in operations or row["action"] not in {"submit", "dismiss"}
+                    or not re.fullmatch("[0-9a-f]{64}", row["draft_sha256"])):
+                raise ValueError("invalid or duplicate form operation")
+            operations[key] = row
+        return operations
+
+    expected_forms = {}
+    form_journal = root / "driver-forms.jsonl"
+    if form_journal.exists():
+        expected_forms = form_index(json.loads(line) for line in form_journal.read_text().splitlines())
+    actual_forms = form_index(owner["forms"])
+    if any(actual_forms.get(key) != value for key, value in expected_forms.items()):
+        raise ValueError("driver form mutation lacks its owner operation")
+    other_forms = [value for key, value in actual_forms.items() if key not in expected_forms]
+    if additional or interventions or controls or other_forms:
         return dict(status="intervened", driver_inputs=driver, additional_inputs=additional,
-                    interventions=interventions, run_id=run_id)
+                    interventions=interventions, additional_controls=list(controls.values()),
+                    additional_forms=other_forms, driver_forms=len(expected_forms), run_id=run_id)
     if not driver:
         raise ValueError("no scripted input was reconciled")
     for op, row in issued.items():
@@ -181,7 +235,7 @@ def assess(root: Path, run_id: str) -> dict:
         if row["target"]["actor"] == "/root" and op not in observed:
             raise ValueError("root projection does not yet cover every admitted driver input")
     return dict(status="unassisted", driver_inputs=driver, additional_inputs=[],
-                interventions=[], run_id=run_id)
+                interventions=[], additional_controls=[], additional_forms=[], driver_forms=len(expected_forms), run_id=run_id)
 
 
 if __name__ == "__main__":
