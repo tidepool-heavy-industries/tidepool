@@ -1010,7 +1010,7 @@ pub(crate) fn assert_selectable_display_lifetime(
     callback: RootCustody,
     execution: crate::request::sources::CallbackExecution,
 ) {
-    let actor = execution.context.actor;
+    let actor = execution.context().actor;
     let displays = Arc::new(Mutex::new(ActorDisplays::default()));
     let (publication, _answer) = displays
         .lock()
@@ -1791,10 +1791,11 @@ where
         slot: identity.2,
         generation,
     };
+    let callback_context = execution.activation_context();
     let (page, callback) = environment
         .runner
         .navigate_display(
-            execution.context.clone(),
+            callback_context.clone(),
             callback,
             identity,
             key,
@@ -1804,7 +1805,7 @@ where
         .await?;
     let output = publish_actor_display(
         environment,
-        &execution.context.clone(),
+        &callback_context,
         execution,
         page,
         callback,
