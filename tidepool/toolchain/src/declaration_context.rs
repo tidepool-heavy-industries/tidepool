@@ -2112,6 +2112,17 @@ impl NativeTransportAvailability {
         })
     }
 
+    pub(crate) fn grants_from(
+        &self,
+        binding: crate::artifact_inventory::NativeGroupBinding,
+        offer: &crate::artifact_inventory::IssuedNativeOffer,
+    ) -> bool {
+        self.original_artifact_id() == binding.binding.artifact()
+            && self.contributions.iter().any(|contribution| {
+                contribution.offer().same_issuance(offer) && contribution.contains_group(binding)
+            })
+    }
+
     pub(crate) fn offers(
         &self,
     ) -> impl ExactSizeIterator<Item = &crate::artifact_inventory::IssuedNativeOffer> {
@@ -2954,7 +2965,7 @@ impl RequestNativeAvailability {
         roles: AdmittedCompilerRoles<'_>,
         artifacts: &ArtifactView,
     ) -> Result<Self, CompileError> {
-        self.for_scoped_compiler_roles(roles, artifacts, &BTreeMap::new())
+        self.for_scoped_compiler_roles(roles, artifacts, &BTreeSet::new())
     }
 
     pub(crate) fn for_facade_implementations(
@@ -2963,7 +2974,7 @@ impl RequestNativeAvailability {
         artifacts: &ArtifactView,
         public_sources: &BTreeSet<ExactModuleIdentity>,
     ) -> Result<Self, CompileError> {
-        let mut private = BTreeMap::new();
+        let mut private = BTreeSet::new();
         for row in self.rows() {
             let owner = &row.original.descriptor.owner;
             if public_sources.contains(owner)
@@ -2973,16 +2984,7 @@ impl RequestNativeAvailability {
             {
                 continue;
             }
-            let original = row.original_artifact_id();
-            let roots = match roles.native_decision(owner) {
-                crate::artifact_inventory::InputNativeDecision::IssuedChoices(groups) => groups
-                    .values()
-                    .copied()
-                    .filter(|group| group.binding.artifact() == original)
-                    .collect(),
-                crate::artifact_inventory::InputNativeDecision::UnissuedPolicy => BTreeSet::new(),
-            };
-            private.insert(original, roots);
+            private.insert(row.original_artifact_id());
         }
         self.for_scoped_compiler_roles(roles, artifacts, &private)
     }
@@ -2991,7 +2993,7 @@ impl RequestNativeAvailability {
         &self,
         roles: AdmittedCompilerRoles<'_>,
         artifacts: &ArtifactView,
-        private: &BTreeMap<ArtifactId, BTreeSet<crate::artifact_inventory::NativeGroupBinding>>,
+        private: &BTreeSet<ArtifactId>,
     ) -> Result<Self, CompileError> {
         if self.0.is_empty() {
             return Ok(self.clone());
@@ -3025,7 +3027,7 @@ impl RequestNativeAvailability {
         budget: NativeDemandBudget<'_>,
         work: &mut DemandNativeInputsWork,
     ) -> Result<Self, CompileError> {
-        self.for_private_compiler_roots(roles, artifacts, direct, &BTreeMap::new(), budget, work)
+        self.for_private_compiler_roots(roles, artifacts, direct, &BTreeSet::new(), budget, work)
     }
 
     #[track_caller]
@@ -3034,7 +3036,7 @@ impl RequestNativeAvailability {
         roles: AdmittedCompilerRoles<'_>,
         artifacts: &ArtifactView,
         direct: &BTreeSet<ArtifactId>,
-        private: &BTreeMap<ArtifactId, BTreeSet<crate::artifact_inventory::NativeGroupBinding>>,
+        private: &BTreeSet<ArtifactId>,
         budget: NativeDemandBudget<'_>,
         work: &mut DemandNativeInputsWork,
     ) -> Result<Self, CompileError> {
@@ -3052,9 +3054,12 @@ impl RequestNativeAvailability {
                 let mut groups = contribution
                     .original_groups(*id)
                     .filter(|group| {
-                        private
-                            .get(id)
-                            .is_none_or(|allowed| allowed.contains(group))
+                        !private.contains(id)
+                            || roles.selects_native_root_from(
+                                &row.original.descriptor.owner,
+                                *group,
+                                contribution.offer(),
+                            )
                     })
                     .peekable();
                 if groups.peek().is_none() {
@@ -3159,7 +3164,7 @@ impl RequestNativeAvailability {
             {
                 selected.mode = NativeTransportMode::IssuedGroups;
             }
-            if !direct.contains(&id) || private.contains_key(&id) {
+            if !direct.contains(&id) || private.contains(&id) {
                 let mut contributions: Vec<
                     Arc<crate::artifact_inventory::NativeOfferContribution>,
                 > = Vec::new();

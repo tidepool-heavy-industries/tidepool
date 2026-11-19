@@ -46,11 +46,7 @@ impl<'a> NativeDependencyCatalog<'a> {
                 .filter(|group| group.binding.artifact() == key.artifact)
             {
                 if let Some(selected) = self.selected_support(&module_identity(owner), *group) {
-                    if let Some(offer) = selected
-                        .acquisitions()
-                        .iter()
-                        .find(|offer| offer.contains_checked_group(*group))
-                    {
+                    if let Some(offer) = selected.checked_acquisitions(*group).next() {
                         supports.insert(*group, offer);
                     }
                 }
@@ -1436,8 +1432,8 @@ pub(super) fn bind_certified_input_demand(
                     .selected_native_support(&module_identity(owner), chosen);
                 let support = selected
                     .into_iter()
-                    .flat_map(|selected| selected.acquisitions())
-                    .find(|offer| offer.contains_checked_group(chosen))
+                    .flat_map(|selected| selected.checked_acquisitions(chosen))
+                    .next()
                     .map(crate::certified_products::CertifiedNativeGroupSupport::Issued)
                     .ok_or_else(|| {
                         native_admission_failure(

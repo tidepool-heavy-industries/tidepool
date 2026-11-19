@@ -403,6 +403,27 @@ impl<'a> AdmittedCompilerRoles<'a> {
             .selected_native_support(group)
     }
 
+    pub(crate) fn selects_native_root_from(
+        self,
+        owner: &ExactModuleIdentity,
+        group: NativeGroupBinding,
+        offer: &IssuedNativeOffer,
+    ) -> bool {
+        matches!(self.native_decision(owner), InputNativeDecision::IssuedChoices(groups)
+            if groups.get(&group.original_ordinal) == Some(&group))
+            && self
+                .selected_native_support(owner, group)
+                .is_some_and(|support| match support {
+                    SelectedNativeSupport::Acquired(_) => support
+                        .checked_acquisitions(group)
+                        .any(|selected| selected.same_issuance(offer)),
+                    SelectedNativeSupport::Missing(missing) => missing
+                        .restored_permission
+                        .as_ref()
+                        .is_some_and(|row| row.grants_from(group, offer)),
+                })
+    }
+
     pub fn get(self, owner: &ExactModuleIdentity) -> Option<CompilerRoleFacts<'a>> {
         self.selected
             .rows
@@ -2283,17 +2304,47 @@ pub(crate) struct RecordedInputNativeDecisions {
 #[derive(Clone, Debug)]
 pub(super) enum SelectedNativeSupport {
     Acquired(Arc<[IssuedNativeOffer]>),
-    Missing(Arc<[IssuedNativeOffer]>),
+    Missing(MissingNativeIssuance),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct MissingNativeIssuance {
+    acquisitions: Arc<[IssuedNativeOffer]>,
+    // Recovery authenticates the historical permission of this exact persisted
+    // row. It cannot reissue live support for a new physical root acquisition.
+    restored_permission: Option<Arc<crate::declaration_context::NativeTransportAvailability>>,
 }
 
 impl SelectedNativeSupport {
     pub(super) fn missing() -> Self {
-        Self::Missing(Arc::from([]))
+        Self::Missing(MissingNativeIssuance {
+            acquisitions: Arc::from([]),
+            restored_permission: None,
+        })
     }
 
     pub(super) fn acquisitions(&self) -> &[IssuedNativeOffer] {
         match self {
-            Self::Acquired(offers) | Self::Missing(offers) => offers,
+            Self::Acquired(offers) => offers,
+            Self::Missing(missing) => &missing.acquisitions,
+        }
+    }
+
+    pub(super) fn checked_acquisitions(
+        &self,
+        group: NativeGroupBinding,
+    ) -> impl Iterator<Item = &IssuedNativeOffer> {
+        self.acquisitions()
+            .iter()
+            .filter(move |offer| offer.contains_checked_group(group))
+    }
+
+    fn restored_permission(
+        &self,
+    ) -> Option<&Arc<crate::declaration_context::NativeTransportAvailability>> {
+        match self {
+            Self::Missing(missing) => missing.restored_permission.as_ref(),
+            Self::Acquired(_) => None,
         }
     }
 
@@ -2301,7 +2352,11 @@ impl SelectedNativeSupport {
         matches!(
             (self, other),
             (Self::Missing(_), Self::Missing(_)) | (Self::Acquired(_), Self::Acquired(_))
-        ) && self.acquisitions().len() == other.acquisitions().len()
+        ) && match (self.restored_permission(), other.restored_permission()) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        } && self.acquisitions().len() == other.acquisitions().len()
             && self
                 .acquisitions()
                 .iter()
@@ -2319,9 +2374,24 @@ impl SelectedNativeSupport {
                 changed = true;
             }
         }
-        if changed || missing != matches!(self, Self::Missing(_)) {
+        let restored_permission = self
+            .restored_permission()
+            .filter(|prior| {
+                other
+                    .restored_permission()
+                    .is_some_and(|incoming| Arc::ptr_eq(prior, incoming))
+            })
+            .cloned();
+        let lost_restored_permission =
+            self.restored_permission().is_some() && restored_permission.is_none();
+        if changed || lost_restored_permission || missing != matches!(self, Self::Missing(_)) {
             *self = if missing {
-                Self::Missing(acquired.into())
+                // A combined historical cause cannot supply another input's
+                // facade-reprojection proof.
+                Self::Missing(MissingNativeIssuance {
+                    acquisitions: acquired.into(),
+                    restored_permission,
+                })
             } else {
                 Self::Acquired(acquired.into())
             };
@@ -6227,9 +6297,19 @@ impl CompilerSourceSupport {
             let row = selected
                 .rows
                 .get(&owner)
-                .expect("authenticated recorded role")
+                .expect("authenticated recorded role");
+            let original = row
+                .original()
+                .expect("authenticated recorded Original")
+                .0
+                .artifact;
+            let missing = SelectedNativeSupport::Missing(MissingNativeIssuance {
+                acquisitions: Arc::from([]),
+                restored_permission: restored.native_availability.issued_row(original).cloned(),
+            });
+            let row = row
                 .clone()
-                .with_native_choice(fact.groups, |_| SelectedNativeSupport::missing());
+                .with_native_choice(fact.groups, |_| missing.clone());
             selected.changed_owners.insert(owner.clone());
             selected.rows.insert(owner, row);
         }
@@ -6673,33 +6753,36 @@ impl CompilerSourceSupport {
             let ArtifactPayload::Original(product) = &original.payload else {
                 return Err(failure("facade implementation is not an Original"));
             };
-            let InputNativeDecision::IssuedChoices(groups) = row.native_decision() else {
-                continue;
-            };
             let witness = product.original_native();
             if !witness.matches_original(product) {
                 return Err(failure(
                     "facade implementation differs from its Original native witness",
                 ));
             }
-            let narrowed = groups
-                .iter()
-                .filter(|(ordinal, _)| {
-                    witness.group(**ordinal).is_some_and(|issued| {
+            let mut projected = row.clone();
+            let mut narrowed = imbl::OrdMap::new();
+            if let InputNativeDecision::IssuedChoices(groups) = row.native_decision() {
+                for (ordinal, binding) in groups {
+                    if witness.group(*ordinal).is_some_and(|issued| {
                         issued
                             .group()
                             .binders()
                             .iter()
                             .any(|binder| names.contains(binder))
-                    })
-                })
-                .map(|(ordinal, binding)| (*ordinal, *binding))
-                .collect();
-            let projected = row.clone().with_native_choice(narrowed, |group| {
-                row.selected_native_support(group)
-                    .expect("existing issued native choice")
-                    .clone()
-            });
+                    }) {
+                        narrowed.insert(*ordinal, *binding);
+                    }
+                }
+            }
+            if narrowed.is_empty() {
+                projected.select_type_only();
+            } else {
+                projected = projected.with_native_choice(narrowed, |group| {
+                    row.selected_native_support(group)
+                        .expect("existing issued native choice")
+                        .clone()
+                });
+            }
             selected.rows.insert(owner.clone(), projected);
             selected.changed_owners.insert(owner.clone());
         }
