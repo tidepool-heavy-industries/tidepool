@@ -78,6 +78,20 @@ impl<H, O, T> ResidentRootPreparationFailure<H, O, T> {
     pub fn cleanup(&self) -> crate::CompilerPreparationCleanup {
         self.preparation.cleanup()
     }
+
+    /// Keep an unsettled machine and its compiler owner together. Once its
+    /// ENDs settle, the error no longer needs to own the unpublished machine.
+    pub async fn release_settled_draft(mut self, timeout: std::time::Duration) -> Self {
+        if self
+            .cleanup()
+            .wait_for_settlement(timeout)
+            .await
+            .is_confirmed()
+        {
+            self.draft.take();
+        }
+        self
+    }
 }
 
 impl<H, O, T> std::fmt::Debug for ResidentRootPreparationFailure<H, O, T> {

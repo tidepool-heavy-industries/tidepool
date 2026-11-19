@@ -4,6 +4,39 @@ use super::*;
 use harness::store::actor_output::{ActorOutputExecution, ActorOutputOrigin};
 use tidepool_runtime::session::ModuleEnv;
 
+async fn confirmed_post_factory_failure_releases_its_unpublished_host_lease(
+    program: Arc<tidepool_runtime::session::CompiledTurn>,
+    descriptor: ActorDescriptor,
+) {
+    // This prepared program's real placement belongs to another machine.
+    let machine = ResidentSession::unbootstrapped(
+        frunk::HNil,
+        CapturedOutput::new(),
+        DEFAULT_NURSERY_SIZE,
+        None,
+    );
+    let run = tempfile::tempdir().unwrap();
+    let anchor = tidepool_atomic_write::DirectoryAnchor::open_existing(run.path()).unwrap();
+    let lease = HostIncarnationLease::claim(&anchor).unwrap();
+    let failure = exomonad_actor::CompilerPreparationOwner::new()
+        .prepare_resident_root(|_| Ok((descriptor, machine, program, None, lease)))
+        .err()
+        .expect("a foreign root placement must refuse after the factory returns");
+    assert_eq!(
+        HostIncarnationLease::verify_released(run.path())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let report = failure.release_settled_draft(Duration::from_secs(5)).await;
+    assert!(
+        report.to_string().contains("root recipe placement differs"),
+        "{report}"
+    );
+    assert!(report.cleanup().observation().is_confirmed());
+    HostIncarnationLease::verify_released(run.path()).unwrap();
+}
+
 #[tokio::test]
 async fn prepared_first_display_returns_admission_before_consumer_and_survives_failure() {
     tidepool_testing::eval_harness::require_extract();
@@ -117,8 +150,16 @@ async fn prepared_first_display_returns_admission_before_consumer_and_survives_f
                 LivePayloadPolicy::HASKELL_EFFECT_VALUE,
             )
             .expect("initial display actor placement");
+        let compiled = Arc::new(compiled);
+        if !fails {
+            confirmed_post_factory_failure_releases_its_unpublished_host_lease(
+                compiled.clone(),
+                descriptor.clone(),
+            )
+            .await;
+        }
         let (root, ()) = exomonad_actor::CompilerPreparationOwner::new()
-            .prepare_resident_root(|_| Ok((descriptor, machine, Arc::new(compiled), None, ())))
+            .prepare_resident_root(|_| Ok((descriptor, machine, compiled, None, ())))
             .expect("actual affine root issuer installs without evaluating startup");
         let (forest, mut deployments, admission) = ResidentForest::from_prepared_root(
             ActorWorkbenchSource::new(preamble, include),

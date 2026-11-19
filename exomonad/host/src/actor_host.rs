@@ -2063,7 +2063,7 @@ async fn run_owned(
                 image_registry,
                 recovery_store,
             },
-        ) = preparation_owner.prepare_resident_root(|settlement| {
+        ) = match preparation_owner.prepare_resident_root(|settlement| {
             compile_root(
                 &config,
                 &config.run_directory,
@@ -2077,7 +2077,16 @@ async fn run_owned(
                 Some(startup_observation),
                 settlement,
             )
-        })?;
+        }) {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                return Err(Box::<dyn std::error::Error>::from(
+                    failure
+                        .release_settled_draft(APPLICATION_SHUTDOWN_TIMEOUT)
+                        .await,
+                ))
+            }
+        };
         let prior_actor_records = actor_recovery.records().await?;
         let accepted_source = active_source_identity(&run_root, config.workspace_inputs.is_some())?;
         let bootstrap_identity = root
@@ -2129,9 +2138,7 @@ async fn run_owned(
         Err(cause) => {
             // The forest and its actors have not been admitted. The browser
             // server and compiler preparation already have independent owners.
-            let preparation = preparation_cleanup
-                .wait_for_settlement(APPLICATION_SHUTDOWN_TIMEOUT)
-                .await;
+            let preparation = preparation_cleanup.observation();
             let applications = match embedded_service.shutdown().await {
                 Ok(()) => Component::Confirmed,
                 Err(detail) => Component::Unconfirmed { detail },
