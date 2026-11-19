@@ -1671,10 +1671,10 @@ impl ModuleCandidateOffer {
             producer,
         )?;
         let exact = crate::declaration_context::ExactCompileContext::new(declarations)
-            .prepare_compilation_with_private_input(
+            .prepare_activation_preview(
                 &scratch.join("exact-scope"),
                 producer,
-                Some(authorization),
+                authorization,
                 private,
             )?
             .with_source_search_context(include);

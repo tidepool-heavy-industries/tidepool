@@ -818,6 +818,12 @@ impl CertifiedModuleInterface {
         self.core.as_deref()
     }
 
+    pub(crate) fn can_prepare_original_from_core(&self) -> bool {
+        matches!(self.origin, CanonicalOrigin::SourceOriginal { .. })
+            && self.receipt.core.is_some()
+            && self.core.is_some()
+    }
+
     /// Only an independently admitted defining original can authorize a new
     /// native child. The worker cannot replace its canonical payload or seals.
     pub(super) fn validate_native_promotion(

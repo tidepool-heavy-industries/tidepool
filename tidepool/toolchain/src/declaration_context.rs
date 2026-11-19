@@ -3450,8 +3450,18 @@ impl NativeOwnerCandidates {
     }
 
     fn select_all(&self) -> Result<AdvertisedNativeOriginals, CompileError> {
+        self.select_finite(|_| false)
+    }
+
+    fn select_finite(
+        &self,
+        can_prepare_core: impl Fn(&ExactModuleIdentity) -> bool,
+    ) -> Result<AdvertisedNativeOriginals, CompileError> {
         let mut selected = imbl::OrdMap::new();
-        for owner in self.0.keys() {
+        for (owner, bodies) in self.0.iter() {
+            if bodies.len() > 1 && can_prepare_core(owner) {
+                continue;
+            }
             if let Some(id) = self.require_unique(owner)? {
                 selected.insert(owner.clone(), id);
             }
@@ -3521,6 +3531,7 @@ enum NativeRootDemand<'a> {
     },
 }
 
+#[derive(Clone)]
 struct SelectedNativeInputs {
     availability: RequestNativeAvailability,
     advertised: AdvertisedNativeOriginals,
@@ -5062,6 +5073,22 @@ impl NativeInputSelection {
                                 "census Original resolution changed its owner or binder",
                             ));
                         }
+                        let required = identity(unit, module);
+                        if self
+                            .candidates
+                            .0
+                            .get(&required)
+                            .is_some_and(|rows| rows.len() > 1)
+                            && metadata.entries.get(&required).is_some_and(|entry| {
+                                matches!(entry.payload, ArtifactPayload::Canonical(_))
+                            })
+                        {
+                            // This retained caller imports an exact historical body.
+                            // Preparing new code from Core cannot satisfy that import.
+                            return Err(admission_failure(
+                                ArtifactInventoryFailure::NativeOwnerAmbiguity { owner: required },
+                            ));
+                        }
                         let source = issued.owner();
                         let index = u32::try_from(index).map_err(failure)?;
                         let key = (
@@ -5508,6 +5535,7 @@ impl NativeInputSelection {
 /// Physical launch lowering adds advertised originals without changing semantic roles.
 struct NativeCompilerTransport {
     inputs: Arc<ExactRequestInputs>,
+    selected_native: SelectedNativeInputs,
     metadata: Arc<CompilerArtifactMetadata>,
 }
 
@@ -5515,6 +5543,7 @@ struct NativeCompilerTransport {
 enum FiniteCompilerPurpose {
     Compilation,
     Inspection,
+    ActivationPreview,
 }
 
 impl NativeCompilerTransport {
@@ -5526,27 +5555,63 @@ impl NativeCompilerTransport {
         inputs: Arc<ExactRequestInputs>,
         purpose: FiniteCompilerPurpose,
     ) -> Result<Self, CompileError> {
-        let metadata = Self::metadata_for(inputs.compiler(), purpose)?;
-        Ok(Self { inputs, metadata })
+        let compiler = inputs.compiler();
+        let advertised = match purpose {
+            FiniteCompilerPurpose::Compilation => {
+                compiler.native_selection.candidates.select_all()?
+            }
+            FiniteCompilerPurpose::Inspection => AdvertisedNativeOriginals::default(),
+            FiniteCompilerPurpose::ActivationPreview => {
+                // Each ambiguous owner can use only the defining Core selected by
+                // the activating execution. The worker prepares reached binders
+                // and certifies their new native product against those same seals.
+                compiler
+                    .native_selection
+                    .candidates
+                    .select_finite(|owner| {
+                        let Some(entry) = compiler.metadata.entries.get(owner) else {
+                            return false;
+                        };
+                        let Some(role) = inputs.context().compiler_roles().get(owner) else {
+                            return false;
+                        };
+                        role.original().is_none()
+                            && compiler.compiler_source_support().same_interface_binding(
+                                inputs.context().compiler_source_support(),
+                                owner,
+                                entry.descriptor.id,
+                            )
+                            && matches!(&entry.payload, ArtifactPayload::Canonical(interface)
+                            if interface.can_prepare_original_from_core())
+                    })?
+            }
+        };
+        let metadata = Self::metadata_for(compiler, &advertised);
+        let selected_native = SelectedNativeInputs {
+            availability: compiler.native_selection.availability.clone(),
+            advertised,
+        };
+        Ok(Self {
+            inputs,
+            selected_native,
+            metadata,
+        })
     }
 
     #[cfg(test)]
     fn lower_metadata(
         inputs: &RequestCompilerInputs,
     ) -> Result<Arc<CompilerArtifactMetadata>, CompileError> {
-        Self::metadata_for(inputs, FiniteCompilerPurpose::Compilation)
+        Ok(Self::metadata_for(
+            inputs,
+            &inputs.native_selection.candidates.select_all()?,
+        ))
     }
 
     fn metadata_for(
         inputs: &RequestCompilerInputs,
-        purpose: FiniteCompilerPurpose,
-    ) -> Result<Arc<CompilerArtifactMetadata>, CompileError> {
-        let advertised = match purpose {
-            FiniteCompilerPurpose::Compilation => {
-                inputs.native_selection.candidates.select_all()?
-            }
-            FiniteCompilerPurpose::Inspection => AdvertisedNativeOriginals::default(),
-        };
+        advertised: &AdvertisedNativeOriginals,
+    ) -> Arc<CompilerArtifactMetadata> {
         let mut metadata = CompilerArtifactMetadata {
             retained: Arc::clone(&inputs.metadata.retained),
             entries: inputs.metadata.entries.clone(),
@@ -5559,7 +5624,7 @@ impl NativeCompilerTransport {
         }
         #[cfg(test)]
         NATIVE_TRANSPORT_LOWERINGS.with(|count| count.set(count.get() + 1));
-        Ok(Arc::new(metadata))
+        Arc::new(metadata)
     }
 }
 
@@ -5570,6 +5635,7 @@ struct PreparedNativeCompilerTransport {
     producer: CanonicalProducerIdentity,
     authorization: Option<Value>,
     inputs: Arc<ExactRequestInputs>,
+    selected_native: SelectedNativeInputs,
     metadata: Arc<CompilerArtifactMetadata>,
     retained: Arc<RetainedArtifactMaterialization>,
     delivery: RequestInputTransport,
@@ -5584,7 +5650,11 @@ impl NativeCompilerTransport {
         authorization: Option<Value>,
         delivery: RequestInputTransport,
     ) -> Result<PreparedNativeCompilerTransport, CompileError> {
-        let Self { inputs, metadata } = self;
+        let Self {
+            inputs,
+            selected_native,
+            metadata,
+        } = self;
         let context = inputs.context();
         let view = inputs.compiler().artifacts();
         let producer = CanonicalProducerIdentity::from_producer_bytes(producer);
@@ -5688,6 +5758,7 @@ impl NativeCompilerTransport {
             producer,
             authorization,
             inputs,
+            selected_native,
             metadata,
             retained,
             delivery,
@@ -6305,16 +6376,49 @@ impl ExactCompileContext {
         producer: &[u8],
         authorization: Option<Value>,
     ) -> Result<ExactCompilationPlan, CompileError> {
+        self.prepare_specialized(
+            root,
+            producer,
+            authorization,
+            None,
+            FiniteCompilerPurpose::Inspection,
+        )
+    }
+
+    pub(crate) fn prepare_activation_preview(
+        &self,
+        root: &Path,
+        producer: &[u8],
+        authorization: Value,
+        private: Option<OriginalCompilerInputs>,
+    ) -> Result<ExactCompilationPlan, CompileError> {
+        self.prepare_specialized(
+            root,
+            producer,
+            Some(authorization),
+            private,
+            FiniteCompilerPurpose::ActivationPreview,
+        )
+    }
+
+    fn prepare_specialized(
+        &self,
+        root: &Path,
+        producer: &[u8],
+        authorization: Option<Value>,
+        private: Option<OriginalCompilerInputs>,
+        purpose: FiniteCompilerPurpose,
+    ) -> Result<ExactCompilationPlan, CompileError> {
         let compiler = self
             .protected_scaffold
-            .compiler_inputs(&self.declarations, None)?;
+            .compiler_inputs(&self.declarations, private.as_ref())?;
         let inputs = ExactRequestInputs::issue(
             Arc::clone(&self.declarations),
             self.protected_scaffold.clone(),
-            None,
+            private,
             compiler,
         );
-        NativeCompilerTransport::for_purpose(inputs, FiniteCompilerPurpose::Inspection)?
+        NativeCompilerTransport::for_purpose(inputs, purpose)?
             .prepare(
                 root,
                 producer,
@@ -9367,6 +9471,7 @@ pub(crate) enum RetainedGenerationPolicy {
 #[derive(Clone)]
 pub(crate) struct ExactRequestFacts {
     inputs: Arc<ExactRequestInputs>,
+    selected_native: SelectedNativeInputs,
     transport_metadata: Arc<CompilerArtifactMetadata>,
     // Checked-prefix identity is the persistent declaration baseline. The
     // encoded manifest/request hash additionally binds protected native roles.
@@ -11218,10 +11323,14 @@ impl<'a> ProductInputFacts<'a> {
         program: &'a ProgramSourceSupportState,
         groups: &'a CertifiedArtifactGroupBindings,
     ) -> Self {
+        let mut compiler = ProductCompilerInputs::from_exact(inputs.compiler())
+            .with_program_support(program.program_support.as_ref());
+        if std::ptr::eq(request.inputs.as_ref(), inputs) {
+            compiler.native_selection = ProductNativeInputs::Selected(&request.selected_native);
+        }
         Self {
             context: inputs.context(),
-            compiler: ProductCompilerInputs::from_exact(inputs.compiler())
-                .with_program_support(program.program_support.as_ref()),
+            compiler,
             groups: ProductInputGroups::Exact(groups),
             program_support: program.program_support.as_ref(),
             source_selected_support: program.source_selected_support.clone(),
@@ -18764,6 +18873,7 @@ impl PreparedNativeCompilerTransport {
             producer,
             authorization,
             inputs,
+            selected_native,
             metadata: transport_metadata,
             retained,
             delivery,
@@ -19049,6 +19159,7 @@ impl PreparedNativeCompilerTransport {
             operation,
             facts: ExactRequestFacts {
                 inputs,
+                selected_native,
                 transport_metadata,
                 semantic_sha256,
                 producer_sha256: producer.sha256(),

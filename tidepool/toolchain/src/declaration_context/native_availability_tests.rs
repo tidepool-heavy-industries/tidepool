@@ -5021,6 +5021,18 @@ fn native_availability_failed_merge_preserves_qualified_owner() {
 
 #[test]
 fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
+    let preview_transport = |context: &ExactDeclarationContext| {
+        let context = Arc::new(context.clone());
+        let compiler = context.fixture_compiler_inputs().unwrap();
+        let inputs = ExactRequestInputs::issue(
+            context,
+            ProtectedScaffoldRequirements::default(),
+            None,
+            compiler,
+        );
+        NativeCompilerTransport::for_purpose(inputs, FiniteCompilerPurpose::ActivationPreview)
+            .unwrap()
+    };
     let offer_operation = std::sync::Arc::new(
         tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
     );
@@ -5171,6 +5183,19 @@ fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
             canonical.descriptor.id,
             "the transported interface is the exact selected canonical binding",
         );
+        let preview = preview_transport(&context);
+        assert_eq!(
+            preview.metadata.entries[owner].descriptor.id,
+            canonical.descriptor.id
+        );
+        assert!(!preview.selected_native.advertised.0.contains_key(owner));
+        for historical in &entries {
+            assert!(preview
+                .selected_native
+                .availability
+                .0
+                .contains_key(&historical.descriptor.id));
+        }
         let before = NATIVE_TRANSPORT_LOWERINGS.with(std::cell::Cell::get);
         let error = NativeCompilerTransport::lower_metadata(cold.inputs())
             .err()
@@ -5325,8 +5350,13 @@ fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
         b"different canonical Core".to_vec(),
     )));
     let wrong_projection = CompilerInputProjection::from_issued_entries(&[wrong.clone()]).unwrap();
+    assert_eq!(
+        wrong.descriptor.interface_sha256,
+        canonical.descriptor.interface_sha256
+    );
+    assert_ne!(wrong.descriptor.id, canonical.descriptor.id);
     let wrong_view = inventory
-        .admit_shared(&inventory.empty_view(), vec![wrong])
+        .admit_shared(&inventory.empty_view(), vec![wrong.clone()])
         .unwrap()
         .retain_custody(&custody)
         .unwrap();
@@ -5334,6 +5364,25 @@ fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
         assert!(!offer.qualifies_assembly(wrong_projection.role_view(), &wrong_view));
         assert!(!offer.qualifies_assembly(projection.role_view(), &wrong_view));
     }
+    let changed = fixture_compiler_support(wrong_projection, wrong_view, &mut offer_validation);
+    let changed_context = ExactDeclarationContext::new(&[], &[], vec![])
+        .unwrap()
+        .extend_issued_compiler_support(&changed)
+        .unwrap()
+        .admit_producer(producer.sha256())
+        .unwrap();
+    let changed_preview = preview_transport(&changed_context);
+    assert_eq!(
+        changed_preview.metadata.entries[&wrong.descriptor.owner]
+            .descriptor
+            .id,
+        wrong.descriptor.id
+    );
+    assert!(!changed_preview
+        .selected_native
+        .advertised
+        .0
+        .contains_key(&wrong.descriptor.owner));
 }
 
 #[test]

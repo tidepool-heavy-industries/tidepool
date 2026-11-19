@@ -236,7 +236,7 @@ async fn captured_child_keeps_original_nominal_types_after_parent_shadowing_and_
         "Right originalOwnerRequest <- request @OriginalReply originalOwner (OriginalInput 41) defaultRequestOptions",
     )
     .await;
-    campaign
+    let activation = campaign
         .next_deployment(
             "captured child typed request activation",
             Duration::from_secs(120),
@@ -250,6 +250,10 @@ async fn captured_child_keeps_original_nominal_types_after_parent_shadowing_and_
             },
         )
         .await;
+    let assignment = activation.message.split_once("):\n\n").unwrap().1
+        .split_once("\n\nReturn with ").unwrap().0;
+    assert!(assignment.contains("OriginalInput") && assignment.contains("41"),
+        "child must render the captured constructor and field: {assignment}");
 
     committed(
         root.as_ref(),

@@ -275,11 +275,14 @@ implementations are inspected through the completed target's
   require their own joined execution evidence.
 - **Native candidates versus selection:** `NativeInputSelection` retains closed
   permission rows and all eligible exact candidates. Receiving two historical
-  bodies with one canonical interface does not choose either. Nominal native
-  demand and finite native compilation require a unique body. Finite type
-  inspection transports the selected compiler roles, including checked value
-  interfaces. Exact native demand carries resolved Original bindings and its
-  actual inventory operation through group certification.
+  bodies with one canonical interface leaves the native body choice open. Nominal
+  native demand and finite native compilation require a unique implementation.
+  Finite type inspection transports the selected compiler roles, including
+  checked value interfaces. A pure activation renderer may prepare a demanded
+  binder from the activating execution's sealed defining Core when historical
+  private bodies compete. A transported native caller's fixed Original binding
+  still requires its exact implementation. Exact native demand carries resolved
+  Original bindings and its actual inventory operation through group certification.
   Membership, namespace and issued group permission remain independent checks.
   TYPE additions may expose an already-held candidate without granting new native
   permission. Candidate refresh depends on both retained rows and exact offers;
