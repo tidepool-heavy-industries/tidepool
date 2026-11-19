@@ -3125,6 +3125,124 @@ mod authored_tests {
 
     #[test]
     #[ignore = "requires the matched Haskell worker and frontend"]
+    fn installed_facade_refuses_differently_bound_observation_of_the_same_owner() {
+        use crate::compiler_world::{
+            CompilerWorldLexicalSurface, WorldObservationProfile, WorldObservationScaffold,
+        };
+
+        let root = crate::artifacts::test_support::compiler_input_directory().unwrap();
+        let module = SessionModule::lib(Generation(1));
+        let path = root.path().join(module.relative_hs_path());
+        let source = "module Tidepool.Session.Lib.G1 where\nleftValue = (41 :: Int)\nrightValue = (42 :: Int)\n";
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, source).unwrap();
+        let includes = [root.path().to_path_buf()];
+        let original = Arc::new(
+            crate::artifacts::test_support::certify_authored_declaration(
+                module,
+                &path,
+                source,
+                &includes,
+                root.path(),
+            )
+            .unwrap(),
+        );
+        let surface = original
+            .extend_source_surface(&AdmittedDeclarationSurface::default())
+            .unwrap();
+        let context = ExactDeclarationContext::empty()
+            .admit_authored_publication(std::slice::from_ref(&original), &surface)
+            .unwrap();
+        let owner = ExactModuleIdentity {
+            unit: original.product().owner().unit.clone(),
+            module: module.module_name(),
+        };
+        let facade_module = "Tidepool.Actor.Surface.Shared";
+        let issue = |occurrence: &str| {
+            let export = original
+                .lexical_exports()
+                .iter()
+                .find(|export| export.head.occurrence == occurrence)
+                .unwrap();
+            let scratch = Arc::new(tempfile::tempdir().unwrap());
+            let inputs = context
+                .publication_join_inputs(scratch.clone(), &surface)
+                .unwrap();
+            let anchor = inputs.interface(&owner).unwrap();
+            let spec = DeclarationJoinSpec {
+                expected_public_version: "same-owner".into(),
+                public_module: None,
+                private_base: None,
+                private_tip: Some(ModuleSnapshot {
+                    module: anchor.module.clone(),
+                    path: anchor.path.clone(),
+                    sha256: anchor.sha256.clone(),
+                }),
+                writes: Vec::new(),
+                reserved: ReservedJoin {
+                    unit: owner.unit.clone(),
+                    module: facade_module.into(),
+                    path: scratch.path().join("projection.hi"),
+                },
+                family_closure: original.family_closure().to_vec(),
+                expected_exports: vec![export.clone()],
+                expected_instances: original.instances().clone(),
+            };
+            let CertifiedPublicationJoin::Accepted(publication) =
+                crate::artifacts::test_support::with_settlement(|settlement| {
+                    certify_publication_join(spec, inputs, &includes, root.path(), settlement)
+                })
+                .unwrap()
+            else {
+                panic!("failed to publish the selected export {occurrence}")
+            };
+            assert_eq!(publication.join().exports(), std::slice::from_ref(export));
+            let reference = publication.selected_facade_reference().unwrap();
+            reference.validate_in(publication.context()).unwrap();
+            let installed = CompilerWorldLexicalSurface::from_scope_imports(
+                vec![format!("import {facade_module}")],
+                None,
+                Arc::from([reference.clone()]),
+            )
+            .unwrap();
+            let observation = WorldObservationScaffold::new(
+                WorldObservationProfile::Workbench,
+                "observed = ()".into(),
+                vec![facade_module.into()],
+                None,
+                None,
+                Vec::new(),
+            )
+            .unwrap()
+            .with_declaration_projections(vec![publication])
+            .unwrap();
+            let observation = Arc::new(observation);
+            installed
+                .clone()
+                .with_observation(Some(observation.clone()))
+                .expect("an observed facade can select its own installed binding");
+            (reference, installed, observation)
+        };
+        let (left, installed_left, _) = issue("leftValue");
+        let (right, _, observed_right) = issue("rightValue");
+        assert_eq!(left.owner(), right.owner());
+        assert_ne!(left.binding(), right.binding());
+        match installed_left.with_observation(Some(observed_right)) {
+            Err(CompileError::ExtractFailed(reason)) => {
+                assert_eq!(
+                    reason,
+                    "observation differs from the installed declaration facade"
+                );
+            }
+            Err(other) => panic!("unexpected facade refusal: {other:?}"),
+            Ok(_) => {
+                panic!("an observation replaced a different installed binding for the same owner")
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the matched Haskell worker and frontend"]
     fn authored_declaration_in_exact_context_keeps_its_native_origin() {
         let root = crate::artifacts::test_support::compiler_input_directory().unwrap();
         let baseline_module = SessionModule::lib(Generation(1));
