@@ -999,3 +999,248 @@ async fn production_review_tool_retains_request_scope_and_fresh_consumer() {
         root.finish();
     })).await;
 }
+
+/// Holds each provider round until the issuing actor's request has been observed.
+struct SharedWorkerScript<'a> {
+    host: &'a HostedTestRuntime,
+    requests: tokio::sync::mpsc::UnboundedReceiver<HostedScriptRound>,
+    pending: VecDeque<HostedScriptRound>,
+}
+
+impl SharedWorkerScript<'_> {
+    async fn round(&mut self, path: &AgentPath) -> HostedScriptRound {
+        next(self.host, &mut self.requests, &mut self.pending, path).await
+    }
+
+    async fn display(
+        &mut self,
+        round: HostedScriptRound,
+        actor: ActorRef,
+        call: &str,
+        source: &str,
+    ) -> (HostedScriptRound, String) {
+        let path = identity(&round).actor;
+        round.call(call, source);
+        let round = self.round(&path).await;
+        let value = retained_committed_display_text(
+            &self.host.runtime.store(),
+            &actor_output_origin(self.host.runtime.run_identity(), actor),
+            &round.settled_output(call),
+        );
+        (round, value)
+    }
+
+    async fn reply(&mut self, round: HostedScriptRound, call: &str, source: &str) {
+        let path = identity(&round).actor;
+        round.call(call, source);
+        let round = self.round(&path).await;
+        replied(&round, call);
+        round.finish();
+    }
+}
+
+struct WorkerForms {
+    client: reqwest::Client,
+    endpoint: String,
+    secret: String,
+    origin: harness::server::browser_contract::ActorOutputOrigin,
+    query: Vec<(&'static str, String)>,
+}
+
+impl WorkerForms {
+    fn new(host: &HostedTestRuntime, worker: ActorRef) -> Self {
+        let settings = host.context.config.embedded.as_ref().unwrap();
+        let secret =
+            std::fs::read_to_string(settings.session_secret_file.as_ref().unwrap()).unwrap();
+        let origin = actor_output_origin(host.runtime.run_identity(), worker);
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(COLD_DEBUG_CELL_SETTLEMENT_BUDGET)
+                .build()
+                .unwrap(),
+            endpoint: format!("http://{}/api/actor-form", host.context.service_address),
+            secret,
+            query: vec![
+                ("run", origin.run.clone()),
+                ("actor", origin.native_actor.to_string()),
+                ("incarnation", origin.incarnation.to_string()),
+            ],
+            origin: (&origin).into(),
+        }
+    }
+
+    async fn get(&self, suffix: &str, mount: Option<&str>) -> serde_json::Value {
+        let mut request = self
+            .client
+            .get(format!("{}{suffix}", self.endpoint))
+            .bearer_auth(self.secret.trim())
+            .query(&self.query);
+        if let Some(mount) = mount {
+            request = request.query(&[("mount", mount)]);
+        }
+        request
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn open(
+        &self,
+        host: &HostedTestRuntime,
+        round: HostedScriptRound,
+        call: &str,
+        source: &str,
+        label: &str,
+    ) -> String {
+        let operation = operation(host, &round, call);
+        round.call(call, source);
+        host.while_operation_succeeds(
+            &operation,
+            tokio::time::timeout(COLD_DEBUG_CELL_SETTLEMENT_BUDGET, async {
+                loop {
+                    let page = self.get("/pending", None).await;
+                    let forms: Vec<_> = page["forms"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|form| form["state"] == "open")
+                        .collect();
+                    if let [form] = forms.as_slice() {
+                        let mount = form["mountId"].as_str().unwrap();
+                        let stored = self.get("", Some(mount)).await;
+                        assert_eq!(stored["opening"]["origin"], json!(self.origin));
+                        assert_eq!(stored["opening"]["form"]["root"]["label"], label);
+                        return mount.to_owned();
+                    }
+                    assert!(forms.is_empty(), "worker has competing open forms: {page}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .expect("requested worker form opened")
+    }
+
+    async fn submit(&self, mount: &str, answer: &str) {
+        let response: serde_json::Value = self.client.post(format!("{}/submit", self.endpoint))
+            .bearer_auth(self.secret.trim())
+            .json(&json!({"origin": self.origin, "mountId": mount, "operationId": mount, "draft": {"f0": answer}}))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(response["opening"]["mountId"], mount);
+        assert_eq!(response["state"], "submitted");
+    }
+}
+
+#[tokio::test]
+async fn production_shared_worker_isolates_simultaneous_request_owners_and_replay() {
+    let files = tempfile::tempdir().unwrap();
+    let settings = hosted_test_settings(&files, 3);
+    let (provider, requests) = hosted_script_provider_with_envelopes();
+    let host =
+        HostedTestRuntime::start_configured(&settings, &provider, prepared_default_sol_workspace)
+            .await
+            .unwrap();
+    host.run_scenario(|host| Box::pin(async move {
+        host.http_input("Exercise two request owners sharing a single worker.").await.unwrap();
+        let root_actor = host.context.actor.identity();
+        let root_path = AgentPath("/root".into());
+        let mut script = SharedWorkerScript { host, requests, pending: VecDeque::new() };
+        let root = script.round(&root_path).await;
+        let (root, first) = script.display(root, root_actor, "shared-launch", include_str!("fixtures/shared_worker_setup.hs")).await;
+        let first = exomonad_actor::RequestId(first.parse().unwrap());
+
+        let graph = host.context.forest.inspect_host_graph().await.unwrap();
+        let child = |label| {
+            let node = graph.iter().find(|node| node.creator == Some(root_actor) && node.label == label).unwrap();
+            assert!(node.model_actor);
+            assert_eq!(node.supervisor_parent, Some(root_actor));
+            let binding = host.context.binding(node.actor).unwrap();
+            (node.actor, binding.conversation().unwrap().identity().actor.clone())
+        };
+        let (worker_actor, worker_path) = child("shared-worker");
+        let (relay_actor, relay_path) = child("shared-relay");
+        assert_ne!(worker_actor, relay_actor);
+        let worker = script.round(&worker_path).await;
+        let (worker, target_first) = script.display(worker, worker_actor, "shared-first-input",
+            "import qualified Tidepool.Agent.Reply as Reply\nReply.RequestActive firstReply firstInput <- Reply.currentRequest @Int @Int\ndisplay (Reply.requestIdNumber (Reply.replyRequestId firstReply))").await;
+        assert_eq!(target_first, first.0.to_string());
+        let forms = WorkerForms::new(host, worker_actor);
+        let first_gate = forms.open(host, worker, "shared-first-reply",
+            "import qualified Tidepool.Form as F\nF.Submitted answer <- F.askUser (F.textInput \"First worker request\" Nothing)\nReply.reply firstReply (if answer == \"release first\" then firstInput + 1 else 0)", "First worker request").await;
+        let relay = script.round(&relay_path).await;
+        let (relay, forwarded) = script.display(relay, relay_actor, "shared-forward",
+            include_str!("fixtures/shared_worker_forward.hs")).await;
+        let forwarded = exomonad_actor::RequestId(forwarded.parse().unwrap());
+        assert_ne!(first, forwarded);
+
+        let graph = host.context.forest.inspect_host_graph().await.unwrap();
+        let worker_node = graph.iter().find(|node| node.actor == worker_actor).unwrap();
+        let mut admitted = worker_node.active_requests.clone();
+        admitted.extend(&worker_node.queued_requests);
+        admitted.sort();
+        let mut expected = [first, forwarded];
+        expected.sort();
+        assert_eq!(admitted, expected);
+        let (root, refused) = script.display(root, root_actor, "shared-first-pending",
+            "outcome <- forgetResponse original\ndisplay (outcome == ResponseForgetPending)").await;
+        assert_eq!(refused, "True");
+        let (relay, refused) = script.display(relay, relay_actor, "shared-foreign",
+            "denied <- forgetResponse foreignRequest\nown <- forgetResponse forwarded\ndisplay (denied == ResponseForgetRejected ReplyUnauthorized && own == ResponseForgetPending)").await;
+        assert_eq!(refused, "True");
+
+        forms.submit(&first_gate, "release first").await;
+        let worker = script.round(&worker_path).await;
+        replied(&worker, "shared-first-reply");
+        worker.finish();
+        let (root, released) = script.display(root, root_actor, "shared-first-forget",
+            include_str!("fixtures/shared_worker_forget.hs")).await;
+        assert_eq!(released, "True");
+        let (relay, survivor) = script.display(relay, relay_actor, "shared-survivor",
+            "stillLive <- forgetResponse forwarded\ndisplay (stillLive == ResponseForgetPending)").await;
+        assert_eq!(survivor, "True");
+
+        let worker = script.round(&worker_path).await;
+        let (worker, second) = script.display(worker, worker_actor, "shared-survivor-input",
+            "Reply.RequestActive survivingReply survivingInput <- Reply.currentRequest @Int @Int\ndisplay (Reply.requestIdNumber (Reply.replyRequestId survivingReply))").await;
+        assert_eq!(second, forwarded.0.to_string());
+        let survivor_gate = forms.open(host, worker, "shared-survivor-reply",
+            "F.Submitted answer <- F.askUser (F.textInput \"Surviving worker request\" Nothing)\nReply.reply survivingReply (if answer == \"release survivor\" then survivingInput + 1 else 0)", "Surviving worker request").await;
+        assert_ne!(survivor_gate, first_gate);
+        forms.submit(&survivor_gate, "release survivor").await;
+        let worker = script.round(&worker_path).await;
+        replied(&worker, "shared-survivor-reply");
+        worker.finish();
+        let (relay, answer) = script.display(relay, relay_actor, "shared-survivor-result",
+            include_str!("fixtures/shared_worker_survivor.hs")).await;
+        assert_eq!(answer, "True");
+        script.reply(relay, "shared-relay-reply", "respond answer").await;
+
+        let (root, replay) = script.display(root, root_actor, "shared-replay",
+            "Right replayed <- request @Int sharedWorker originalInput defaultRequestOptions\ndisplay (Reply.requestIdNumber (Reply.requestId replayed))").await;
+        let replay = exomonad_actor::RequestId(replay.parse().unwrap());
+        assert_ne!(replay, first);
+        assert_ne!(replay, forwarded);
+        let worker = script.round(&worker_path).await;
+        let (worker, current) = script.display(worker, worker_actor, "shared-replay-input",
+            "Reply.RequestActive replayReply replayInput <- Reply.currentRequest @Int @Int\ndisplay (Reply.requestIdNumber (Reply.replyRequestId replayReply))").await;
+        assert_eq!(current, replay.0.to_string());
+        script.reply(worker, "shared-replay-reply", "Reply.reply replayReply (replayInput + 1)").await;
+        let (root, released) = script.display(root, root_actor, "shared-cleanup",
+            include_str!("fixtures/shared_worker_cleanup.hs")).await;
+        assert_eq!(released, "True");
+        for actor in [relay_actor, worker_actor] {
+            let installation = host.context.observer.installation(actor).await;
+            let terminal = installation.actor.terminal();
+            tokio::time::timeout(Duration::from_secs(30), terminal.wait()).await.unwrap();
+            assert!(terminal.cleanup().unwrap().is_confirmed());
+            command_cleanup(host, actor).await;
+        }
+        root.finish();
+    })).await;
+}

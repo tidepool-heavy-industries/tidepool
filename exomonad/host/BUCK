@@ -605,6 +605,11 @@ rust_filegroup(
         "src/actor_host/fixtures/scripted_three_actor_cleanup.hs": "exomonad/host/src/actor_host/fixtures/scripted_three_actor_cleanup.hs",
         "src/actor_host/fixtures/scripted_three_actor_read.hs": "exomonad/host/src/actor_host/fixtures/scripted_three_actor_read.hs",
         "src/actor_host/fixtures/scripted_three_actor_setup.hs": "exomonad/host/src/actor_host/fixtures/scripted_three_actor_setup.hs",
+        "src/actor_host/fixtures/shared_worker_cleanup.hs": "exomonad/host/src/actor_host/fixtures/shared_worker_cleanup.hs",
+        "src/actor_host/fixtures/shared_worker_forget.hs": "exomonad/host/src/actor_host/fixtures/shared_worker_forget.hs",
+        "src/actor_host/fixtures/shared_worker_forward.hs": "exomonad/host/src/actor_host/fixtures/shared_worker_forward.hs",
+        "src/actor_host/fixtures/shared_worker_setup.hs": "exomonad/host/src/actor_host/fixtures/shared_worker_setup.hs",
+        "src/actor_host/fixtures/shared_worker_survivor.hs": "exomonad/host/src/actor_host/fixtures/shared_worker_survivor.hs",
         "src/actor_host/fixtures/three_actor_workload_roster.json": "exomonad/host/src/actor_host/fixtures/three_actor_workload_roster.json",
         "src/actor_host/form_output.rs": "exomonad/host/src/actor_host/form_output.rs",
         "src/actor_host/harness_usecase_performance.rs": "exomonad/host/src/actor_host/harness_usecase_performance.rs",
@@ -931,6 +936,11 @@ rust_filegroup(
         "src/actor_host/fixtures/scripted_three_actor_setup.hs": "exomonad/host/src/actor_host/fixtures/scripted_three_actor_setup.hs",
         "src/actor_host/fixtures/selected_nominal_membrane.hs": "exomonad/host/src/actor_host/fixtures/selected_nominal_membrane.hs",
         "src/actor_host/fixtures/selected_parent_spawn.hs": "exomonad/host/src/actor_host/fixtures/selected_parent_spawn.hs",
+        "src/actor_host/fixtures/shared_worker_cleanup.hs": "exomonad/host/src/actor_host/fixtures/shared_worker_cleanup.hs",
+        "src/actor_host/fixtures/shared_worker_forget.hs": "exomonad/host/src/actor_host/fixtures/shared_worker_forget.hs",
+        "src/actor_host/fixtures/shared_worker_forward.hs": "exomonad/host/src/actor_host/fixtures/shared_worker_forward.hs",
+        "src/actor_host/fixtures/shared_worker_setup.hs": "exomonad/host/src/actor_host/fixtures/shared_worker_setup.hs",
+        "src/actor_host/fixtures/shared_worker_survivor.hs": "exomonad/host/src/actor_host/fixtures/shared_worker_survivor.hs",
         "src/actor_host/fixtures/source_reload_coding_child.hs": "exomonad/host/src/actor_host/fixtures/source_reload_coding_child.hs",
         "src/actor_host/fixtures/startup_child_activate.hs": "exomonad/host/src/actor_host/fixtures/startup_child_activate.hs",
         "src/actor_host/fixtures/startup_child_reply.hs": "exomonad/host/src/actor_host/fixtures/startup_child_reply.hs",
@@ -1199,6 +1209,11 @@ tidepool_rust_binary(
         "exomonad/host/src/actor_host/fixtures/retained_handler_agent_spec.hs",
         "exomonad/host/src/actor_host/fixtures/retained_handler_tools.hs",
         "exomonad/host/src/actor_host/fixtures/saved-account-test.json",
+        "exomonad/host/src/actor_host/fixtures/shared_worker_cleanup.hs",
+        "exomonad/host/src/actor_host/fixtures/shared_worker_forget.hs",
+        "exomonad/host/src/actor_host/fixtures/shared_worker_forward.hs",
+        "exomonad/host/src/actor_host/fixtures/shared_worker_setup.hs",
+        "exomonad/host/src/actor_host/fixtures/shared_worker_survivor.hs",
         "exomonad/host/src/actor_host/fixtures/startup_child_activate.hs",
         "exomonad/host/src/actor_host/fixtures/startup_child_reply.hs",
         "exomonad/host/src/actor_host/fixtures/startup_children_spawn.hs",
@@ -4551,6 +4566,11 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/scripted_three_actor_setup.hs": "src/actor_host/fixtures/scripted_three_actor_setup.hs",
         "exomonad/host/src/actor_host/fixtures/selected_nominal_membrane.hs": "src/actor_host/fixtures/selected_nominal_membrane.hs",
         "exomonad/host/src/actor_host/fixtures/selected_parent_spawn.hs": "src/actor_host/fixtures/selected_parent_spawn.hs",
+        "exomonad/host/src/actor_host/fixtures/shared_worker_cleanup.hs": "src/actor_host/fixtures/shared_worker_cleanup.hs",
+        "exomonad/host/src/actor_host/fixtures/shared_worker_forget.hs": "src/actor_host/fixtures/shared_worker_forget.hs",
+        "exomonad/host/src/actor_host/fixtures/shared_worker_forward.hs": "src/actor_host/fixtures/shared_worker_forward.hs",
+        "exomonad/host/src/actor_host/fixtures/shared_worker_setup.hs": "src/actor_host/fixtures/shared_worker_setup.hs",
+        "exomonad/host/src/actor_host/fixtures/shared_worker_survivor.hs": "src/actor_host/fixtures/shared_worker_survivor.hs",
         "exomonad/host/src/actor_host/fixtures/source_reload_coding_child.hs": "src/actor_host/fixtures/source_reload_coding_child.hs",
         "exomonad/host/src/actor_host/fixtures/startup_child_activate.hs": "src/actor_host/fixtures/startup_child_activate.hs",
         "exomonad/host/src/actor_host/fixtures/startup_child_reply.hs": "src/actor_host/fixtures/startup_child_reply.hs",
@@ -6179,6 +6199,41 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f73656c65637465645f706172656e745f737061776e2e6873",
     src = "src/actor_host/fixtures/selected_parent_spawn.hs",
     out = "selected_parent_spawn.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7368617265645f776f726b65725f636c65616e75702e6873",
+    src = "src/actor_host/fixtures/shared_worker_cleanup.hs",
+    out = "shared_worker_cleanup.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7368617265645f776f726b65725f666f726765742e6873",
+    src = "src/actor_host/fixtures/shared_worker_forget.hs",
+    out = "shared_worker_forget.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7368617265645f776f726b65725f666f72776172642e6873",
+    src = "src/actor_host/fixtures/shared_worker_forward.hs",
+    out = "shared_worker_forward.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7368617265645f776f726b65725f73657475702e6873",
+    src = "src/actor_host/fixtures/shared_worker_setup.hs",
+    out = "shared_worker_setup.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f7368617265645f776f726b65725f7375727669766f722e6873",
+    src = "src/actor_host/fixtures/shared_worker_survivor.hs",
+    out = "shared_worker_survivor.hs",
     visibility = ["PUBLIC"],
 )
 
