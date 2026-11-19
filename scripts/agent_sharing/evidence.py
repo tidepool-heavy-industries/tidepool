@@ -194,10 +194,7 @@ def execution_evidence(root, admitted):
     require(type(execution["autonomous"]) is bool and isinstance(execution["interventions"], list),
             "invalid intervention record")
     require(execution["autonomous"] == (not execution["interventions"]), "contradictory intervention record")
-    owner = autonomy.assess(root, admitted["run_id"])
-    require(owner["status"] in ("unassisted", "intervened"), "unexpected operator input outcome")
-    match(owner["run_id"], admitted["run_id"], "operator input inventory")
-    return execution["autonomous"] and owner["status"] == "unassisted", owner
+    return execution
 
 
 def verify_trial(root: Path, admission: Path) -> dict:
@@ -235,11 +232,17 @@ def verify_trial(root: Path, admission: Path) -> dict:
         issues.append(problem(error))
 
     try:
-        result["autonomous"], result["operator_inputs"] = execution_evidence(root, admitted)
-        if not result["autonomous"]:
-            issues.append(("intervened", "operator intervention recorded"))
+        execution = execution_evidence(root, admitted)
+        if execution["interventions"]:
+            result.update(autonomous=False, interventions=execution["interventions"])
+        owner = autonomy.assess(root, admitted["run_id"])
+        require(owner["status"] in ("unassisted", "intervened"), "unexpected operator input outcome")
+        match(owner["run_id"], admitted["run_id"], "operator input inventory")
+        result.update(autonomous=execution["autonomous"] and owner["status"] == "unassisted", operator_inputs=owner)
     except EVIDENCE_ERRORS as error:
         issues.append(problem(error))
+    if result["autonomous"] is False:
+        issues.append(("intervened", "operator intervention recorded"))
 
     if issues:
         priority = ("stale", "invalid", "wrong_result", "cleanup_failed", "cleanup_unknown", "unavailable", "intervened")

@@ -237,6 +237,10 @@ class OfflineTrial(unittest.TestCase):
         path = self.evidence / "execution.json"
         put(path, {**get(path), "autonomous": False, "interventions": ["operator requested retry"]})
         self.assertIs(self.verify("intervened", "passed")["autonomous"], False)
+        (self.evidence / "operator-inputs.json").unlink()
+        result = self.verify("unavailable", "passed")
+        self.assertIs(result["autonomous"], False)
+        self.assertEqual(result["interventions"], ["operator requested retry"])
 
     def test_unrecorded_command_on_same_host_and_orphan_projection(self):
         path = self.evidence / "operator-inputs.json"
