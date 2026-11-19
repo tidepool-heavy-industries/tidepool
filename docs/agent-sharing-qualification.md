@@ -5,7 +5,7 @@ Use the matrix to select a witness for the boundary being changed. Each row desc
 | Boundary | Positive observation | Control |
 | --- | --- | --- |
 | Nominal request input | A child reads an active request using the type that its parent issued, then settles the request with the expected reply. | Read that same request through a different declaration with the same spelling and layout. The host must report `RequestTypeMismatch`, and the original request must still settle exactly once. |
-| Finite compiler transport | Follow each selected parent group through its exact child group to its leaf. Decode the emitted original-binding resolutions and historical groups before and after reopening the declaration context. | Give the unselected child group its own valid edge to a different leaf. Switching the selected group switches the emitted resolutions and groups. Direct selection of a hidden leaf's native source refuses. |
+| Finite compiler transport | Follow each selected parent group through its exact child group to its leaf. Decode the emitted original-binding resolutions and historical groups before and after reopening the declaration context. A separate runtime witness executes an old child beside a newer child with the same interface. | Give the unselected child group its own valid edge to a different leaf. Switching the selected group switches the emitted resolutions and groups. Direct selection of a hidden leaf's native source refuses. |
 | Retained function in a resident session | Capture data and a function, replace the function declaration, then force the retained and current values. Compare observable effects with the pinned GHC run on each cold replay. | Insert an ill-typed replacement before forcing. Check the authored type error, the surviving publication and the absence of effects from the rejected cell. |
 | Retained function across actors | A producer replies with data and an effectful function. An observer retains them, the request owner forgets the response, and the observer applies the function. | Check both the command arguments, which depend on the captured data and function body, and the actor that owns the resulting command. |
 | Two request owners, one worker | Two owners issue different request IDs to one actor. A watcher can still force the surviving reply after the other request is cancelled or its owner retires. | Cross-owner operations refuse and the distinct scalar values identify which response survived. The generated histories also exercise loss of a ready or forgotten response root. |
@@ -24,6 +24,7 @@ swarm-build just test-native "$family" --exact "$selector" --expected-count 1
 | --- | --- | --- |
 | [Nominal request input](../exomonad/host/src/actor_host/documentation_tests.rs) | `//exomonad/host:exomonad_host_hosted_tests` | `actor_host::documentation_tests::current_request_distinguishes_same_spelling_and_layout_across_generations` |
 | [Finite transport](../tidepool/toolchain/src/certified_products/tests/publication_request_history.rs) | `//tidepool/toolchain:tidepool_toolchain_owned_tests` | `certified_products::tests::publication_request_history::finite_transport_follows_only_the_selected_original_binding_branch` |
+| [Historical and current native calls](../tidepool/runtime/src/session/turn_scaling_tests.rs) | `//tidepool/runtime:runtime_historical_original_recovery_test` | `session::turn::scaling_tests::historical_original_executes_old_child_beside_current_same_interface_source` |
 | [Retained function in a session](../tidepool/runtime/src/session/typed_segment_tests.rs) | `//tidepool/runtime:tidepool_runtime_owned_tests` | `session::turn::scaling_tests::typed_segment_tests::retained_function_and_redefined_body_survive_a_rejected_edit_on_cold_replay` |
 | [Generated cold and warm capture histories](../tidepool/runtime/src/session/typed_segment_tests.rs) | `//tidepool/runtime:runtime_typed_segment_semantic_tests` | `session::turn::scaling_tests::typed_segment_tests::generated_capture_histories_match_ghc_cold_warm_and_recovery` |
 | [Fixed capture history](../tidepool/runtime/src/session/typed_segment_tests.rs) | `//tidepool/runtime:runtime_typed_segment_semantic_tests` | `session::turn::scaling_tests::typed_segment_tests::deterministic_capture_history_matches_ghc_cold_warm_and_recovery` |
@@ -34,9 +35,10 @@ swarm-build just test-native "$family" --exact "$selector" --expected-count 1
 
 ## Reproduce the packaged workflows
 
-The [campaign runner](../scripts/qualify-agent-sharing.py) schedules the four established topologies and `shared_worker`. Supply the independent production build receipt, private provider configuration and seed. Use the same inputs and directory when resuming a campaign.
+The [campaign runner](../scripts/qualify-agent-sharing.py) schedules the four established topologies and `shared_worker`. Build the independent production receipt on the selected clean checkout. Run the campaign with that receipt, the private provider configuration and the seed. Use the same inputs and directory when resuming a campaign.
 
 ```sh
+swarm-build python3 scripts/qualify-agent-sharing.py build --package "$package_receipt"
 python3 scripts/qualify-agent-sharing.py run \
   --campaign "$campaign" --package "$package_receipt" --config "$private_config" --seed "$seed"
 python3 scripts/qualify-agent-sharing.py verify --admission "$admission" --evidence "$trial_dir"
