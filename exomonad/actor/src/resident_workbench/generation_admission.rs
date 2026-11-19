@@ -64,6 +64,56 @@ impl BootstrapWorld {
         &self.0.prerequisite
     }
 
+    fn open_scope<'a>(
+        &'a self,
+        state: &'a WorldState,
+    ) -> Result<
+        Option<&'a Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>>,
+        GenerationAdmissionError,
+    > {
+        match &state.phase {
+            WorldPhase::Bootstrap if state.unconfirmed == 0 => {
+                Ok(self.0.scope.get().or_else(|| {
+                    self.prerequisite()
+                        .as_ref()
+                        .map(SourcePrerequisite::runtime_lease)
+                }))
+            }
+            WorldPhase::Bound(generation) => Ok(Some(generation.runtime_lease())),
+            _ => Err(GenerationAdmissionError::BootstrapUnavailable),
+        }
+    }
+
+    fn with_open_admission<T>(
+        &self,
+        admit: impl FnOnce() -> T,
+    ) -> Result<T, GenerationAdmissionError> {
+        let state = self.0.state.lock();
+        let Some(scope) = self.open_scope(&state)?.cloned() else {
+            return Ok(admit());
+        };
+        drop(state);
+        #[cfg(test)]
+        if let Some(observe) = tests::BOOTSTRAP_SCOPE_SELECTED.take() {
+            observe();
+        }
+        // Publication owns the runtime gate before comparing the World. Use
+        // that same order for reservation and recheck scope adoption under it.
+        scope.with_open_source_admission(|| {
+            let state = self.0.state.lock();
+            if !self
+                .open_scope(&state)?
+                .is_some_and(|current| Arc::ptr_eq(current, &scope))
+            {
+                return Err(GenerationAdmissionError::StaleSourceLease);
+            }
+            if matches!(state.phase, WorldPhase::Bound(_)) {
+                drop(state);
+            }
+            Ok(admit())
+        })?
+    }
+
     pub(crate) fn adopt_scope(
         &self,
         scope: Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
@@ -665,27 +715,7 @@ impl SourceDependency {
         admit: impl FnOnce() -> T,
     ) -> Result<T, GenerationAdmissionError> {
         match self {
-            Self::World(world) => {
-                let state = world.0.state.lock();
-                match &state.phase {
-                    WorldPhase::Bootstrap if state.unconfirmed == 0 => {
-                        if let Some(scope) = world.0.scope.get() {
-                            scope.with_open_source_admission(admit)
-                        } else {
-                            match &world.0.prerequisite {
-                                Some(parent) => parent.scope.with_open_source_admission(admit),
-                                None => Ok(admit()),
-                            }
-                        }
-                    }
-                    WorldPhase::Bound(dependency) => {
-                        let dependency = dependency.clone();
-                        drop(state);
-                        dependency.with_open_admission(admit)
-                    }
-                    _ => Err(GenerationAdmissionError::BootstrapUnavailable),
-                }
-            }
+            Self::World(world) => world.with_open_admission(admit),
             Self::Generation(dependency) => dependency.with_open_admission(admit),
             Self::Unqualified => Err(GenerationAdmissionError::Unqualified),
         }
@@ -2950,6 +2980,60 @@ mod tests {
                 fixture.assert_unavailable();
             }
         }
+    }
+
+    thread_local! {
+        pub(super) static BOOTSTRAP_SCOPE_SELECTED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn first_publication_can_finish_while_a_source_reservation_is_entering_its_gate() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let mut history = History::new();
+        let first = generation(&mut history, NotebookGenerationId::INITIAL, None);
+        let world = BootstrapWorld::new(None);
+        world.adopt_scope(first.runtime_lease().clone()).unwrap();
+        let alias = SourceDependency::World(world.clone());
+
+        let (selected, selecting) = mpsc::sync_channel(0);
+        let (resume, paused) = mpsc::channel();
+        let (committed, effects) = mpsc::channel();
+        let entrant = {
+            let alias = alias.clone();
+            let committed = committed.clone();
+            std::thread::spawn(move || {
+                BOOTSTRAP_SCOPE_SELECTED.set(Some(Box::new(move || {
+                    selected.send(()).unwrap();
+                    paused.recv_timeout(Duration::from_secs(10)).unwrap();
+                })));
+                alias.with_open_admission(|| committed.send("before publication").unwrap())
+            })
+        };
+        selecting.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (reserved, publisher) = mpsc::channel();
+        let publishing = {
+            let first = first.clone();
+            std::thread::spawn(move || reserved.send(world.begin_publication(&first)).unwrap())
+        };
+        let mut publication = publisher
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        resume.send(()).unwrap();
+        assert!(matches!(
+            entrant.join().unwrap(),
+            Err(GenerationAdmissionError::Closed { scope, .. }) if scope == first.runtime_lease().scope()
+        ));
+        assert!(matches!(effects.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        publication.visible(&first);
+        publication.confirmed();
+        alias
+            .with_open_admission(|| committed.send("after publication").unwrap())
+            .unwrap();
+        assert_eq!(effects.try_recv().unwrap(), "after publication");
+        publishing.join().unwrap();
     }
 
     #[test]
