@@ -218,6 +218,11 @@ mod process_helpers {
             let provider = Arc::new(Provider { root: root.clone(), phase: phase.clone(), calls: AtomicUsize::new(0) });
             let (hooks, _stop, assembly) = HostTestHooks::external_provider(provider);
             let host = host_with_test_hooks(HostOptions { run_id, run_root: selected_root }, hooks, root.join("resources/resources.sock"));
+            if phase == "failed-preparation" {
+                let error = host.await.expect_err("root preparation cannot open the retained session");
+                write_json(&evidence(&root, &phase, "failure.json"), &json!({"error":error.to_string()}));
+                return;
+            }
             tokio::pin!(host);
             tokio::select! {
                 result = &mut host => {
@@ -1295,23 +1300,19 @@ async fn failed_root_preparation_releases_browser_and_receipts_its_own_epoch() {
     std::fs::rename(&session, fixture.run.join("retained-session")).unwrap();
     std::fs::write(&session, b"unavailable directory").unwrap();
     let phase = "failed-preparation";
-    let provider = Arc::new(Provider {
-        root: fixture.root().to_owned(),
-        phase: phase.to_owned(),
-        calls: AtomicUsize::new(0),
-    });
-    let (hooks, _stop, _assembly) = HostTestHooks::external_provider(provider);
-    let error = host_with_test_hooks(
-        HostOptions {
-            run_id: run_id.clone(),
-            run_root: fixture.run.clone(),
-        },
-        hooks,
-        fixture.root().join("resources/resources.sock"),
+    let mut second = Process::start(fixture.root(), phase, None);
+    assert!(second.wait().await.success(), "inspect {phase}.log");
+    let failure: Value = serde_json::from_slice(
+        &std::fs::read(evidence(fixture.root(), phase, "failure.json")).unwrap(),
     )
-    .await
-    .expect_err("root preparation cannot open the retained session");
-    assert!(error.to_string().contains("compiler close:"), "{error}");
+    .unwrap();
+    assert!(
+        failure["error"]
+            .as_str()
+            .unwrap()
+            .contains("compiler close:"),
+        "{failure}"
+    );
     let (second_path, second_cleanup) = host_shutdown::read(&fixture.run, &run_id, 2).unwrap();
     let second: Value = serde_json::from_slice(&std::fs::read(second_path).unwrap()).unwrap();
     assert_eq!(second["termination"], "root_preparation_failed");
