@@ -70,7 +70,7 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Char (isHexDigit, isSpace)
 import Data.IORef (IORef, newIORef, readIORef, modifyIORef', writeIORef)
 import Data.List (isPrefixOf, foldl')
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (isJust, isNothing, maybeToList)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Bits (shiftL, testBit, popCount)
@@ -2473,8 +2473,10 @@ worldLexicalImportLines (WorldLexicalSurface imports _ _ _ _) = imports
 worldLexicalDeclaration :: WorldLexicalSurface -> Maybe WorldDeclarationSurface
 worldLexicalDeclaration (WorldLexicalSurface _ declaration _ _ _) = declaration
 
+-- Import refinement gives the last declaration group precedence. A published
+-- notebook declaration keeps the same shadowing it had in its authored cell.
 worldLexicalDeclarations :: WorldLexicalSurface -> [WorldDeclarationSurface]
-worldLexicalDeclarations (WorldLexicalSurface _ current projections _ _) = maybe projections (: projections) current
+worldLexicalDeclarations (WorldLexicalSurface _ current projections _ _) = projections ++ maybeToList current
 
 worldLexicalCharge :: WorldLexicalSurface -> (Integer,Int)
 worldLexicalCharge (WorldLexicalSurface _ _ _ _ charge) = charge
