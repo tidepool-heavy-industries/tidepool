@@ -230,7 +230,9 @@ fn run_history() {
         PublicManifestCommit::Durable
     ));
 
-    let current_source = original_source.replace("h = 41", "h = 99");
+    let current_source = original_source
+        .replace("h = 41", "h = 99")
+        .replace("alternateLeaf = 73", "alternateLeaf = 74");
     assert_ne!(current_source, original_source);
     std::fs::write(&source, current_source).unwrap();
     let current = tidepool_testing::with_settlement(|settlement| {
@@ -510,7 +512,7 @@ fn execute_alternate_branch(
         recipe,
         publication,
         "alternateResult <- pure HistoricalOriginalG.alternate",
-        Some(("alternateResult", 73)),
+        Some(("alternateResult", 74)),
         |program| {
             let [item] = program.items() else {
                 panic!("the alternate consumer must be a single checked bind");
