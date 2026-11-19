@@ -1073,7 +1073,10 @@ async fn inherited_command_helpers_start_fresh_jobs_in_each_callers_checkout() {
 
 #[tokio::test]
 async fn extracted_effectful_closure_starts_work_in_receiver_after_response_release() {
-    let campaign = TestCampaign::start().await;
+    let campaign = TestCampaign::start_with_config(
+        |admission| admission,
+        super::test_campaign::configure_command_path,
+    ).await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let launch = {
         let root = campaign.root_installation.policy.clone();
@@ -1170,7 +1173,7 @@ async fn extracted_effectful_closure_starts_work_in_receiver_after_response_rele
         producer.policy.as_ref(),
         concat!(
             "let producerTag = sessionInput :: Text\n",
-            "respond ((\"reply field\", \\arg -> Cmd.start (Cmd.argv [\"printf\", producerTag, arg])) ",
+            r#"respond (("reply field", \arg -> Cmd.start (Cmd.argv ["sh", "-c", "echo \"$0:$1\" >> callable-effects", producerTag, arg])) "#,
             ":: (Text, Text -> Eff '[Replies, Watches, Commands, BoundWorktree] Cmd.Job))"
         ),
     )
@@ -1227,24 +1230,34 @@ async fn extracted_effectful_closure_starts_work_in_receiver_after_response_rele
         .collect::<Vec<_>>();
     let [start] = starts.as_slice() else { panic!("expected one command start: {started}"); };
     assert_eq!(start["disposition"], "committed", "{started}");
-    let backend = TestCommands::completed("receiver checkout");
     let request = backend_request(campaign).await;
     assert_eq!(request.owner, observer.actor.identity());
     let checkout = |actor| resident_command_roots(
         &campaign.authority, &campaign.worktrees, campaign._repository.path(), actor,
     ).unwrap().directory;
-    let receiver_checkout = checkout(request.owner);
-    assert_ne!(receiver_checkout, checkout(producer.actor.identity()));
+    let owner = request.owner;
+    let receiver_checkout = checkout(owner);
+    let producer_checkout = checkout(producer.actor.identity());
+    assert_ne!(receiver_checkout, producer_checkout);
     assert_ne!(receiver_checkout, campaign._repository.path());
-    request.supply(Ok(backend.clone()));
-    let completed = dispatch_haskell_script(observer.policy.as_ref(), "Cmd.await createdJob").await;
-    assert_eq!(completed["status"], "committed", "{completed}");
-    assert_eq!(backend.executions(), 1);
+    let marker = "callable-effects";
+    assert!(!receiver_checkout.join(marker).try_exists().unwrap());
+    supply_resident_command_backend(
+        request, &campaign.config, &campaign.authority, &campaign.worktrees, owner,
+        Some(super::command_test_support::delegated_command_resources()),
+    );
+    let completed = dispatch_haskell_script(
+        observer.policy.as_ref(),
+        "done <- Cmd.await createdJob\n_ <- case Cmd.stdout done of { Right out | out == \"\" -> pure (); _ -> error \"receiver command did not finish successfully\" }",
+    ).await;
+    require_committed(&completed);
     campaign.assert_no_deployment("a single application starts one command", command);
-    {
-        let specs = backend.specs.lock();
-        assert_eq!(specs[0].argv, ["printf", "producer capture", "reply field"]);
-        assert!(specs[0].directory.is_none());
+    assert_eq!(
+        std::fs::read(receiver_checkout.join(marker)).unwrap(),
+        b"producer capture:reply field\n",
+    );
+    for other in [producer_checkout.as_path(), campaign._repository.path()] {
+        assert!(!other.join(marker).try_exists().unwrap());
     }
 })).await;
 }

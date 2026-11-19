@@ -9,6 +9,25 @@ use tidepool_bridge_effects::{
 };
 use tokio::sync::watch;
 
+pub(super) fn delegated_command_resources(
+) -> Arc<exomonad_node::command_resources::CommandResourceClient> {
+    use exomonad_node::command_resources::{
+        CommandResourceClient, CommandResourcePolicy, CommandResources, CommandRunIdentity,
+    };
+    let owner = CommandResources::delegated(CommandResourcePolicy {
+        general_bytes: 512 * 1024 * 1024,
+        protected_bytes: 0,
+        swap_max_bytes: 0,
+        ..Default::default()
+    })
+    .expect("the admitted test service delegates cgroups");
+    CommandResourceClient::local(
+        owner,
+        CommandRunIdentity::new("isolated-test".into(), 1).unwrap(),
+    )
+    .unwrap()
+}
+
 pub(super) struct TestCommands {
     pub(super) specs: Mutex<Vec<CommandSpec>>,
     pub(super) stdout: Mutex<String>,
