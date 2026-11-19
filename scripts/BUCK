@@ -252,11 +252,7 @@ filegroup(
 sh_test(
     name = "agent_sharing_tests",
     test = "run-unittests.sh",
-    args = [
-        "scripts.tests.test_agent_sharing_campaign",
-        "scripts.tests.test_agent_sharing_evidence",
-        "scripts.tests.test_agent_sharing_observations",
-    ],
+    args = ["scripts.tests." + path[6:-3] for path in glob(["tests/test_agent_sharing*.py"])],
     env = {
         "TIDEPOOL_TEST_PYTHON": "$(exe toolchains//:python)",
         "TIDEPOOL_SCRIPT_TEST_ROOT": "$(location :agent_sharing_sources)",

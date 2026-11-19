@@ -10,6 +10,7 @@ from pathlib import Path
 import random
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -108,7 +109,7 @@ def drive_before(scenario, root, remaining):
                 raise
 
 
-def run_slot(campaign, slot, entry, config):
+def run_slot(campaign, slot, entry, config, config_sha256):
     from .evidence import verify_trial
     from .host import start, stop
     from .observations import observe
@@ -127,6 +128,7 @@ def run_slot(campaign, slot, entry, config):
     resumed = root.exists()
     root.mkdir(mode=0o700, exist_ok=True)
     start_time = time.time()
+    deadline = time.monotonic() + DEADLINE
     if not resumed:
         write(root / "attempt.json", {**slot, "started": start_time})
     attempt = read(root / "attempt.json") if (root / "attempt.json").exists() else {}
@@ -138,12 +140,13 @@ def run_slot(campaign, slot, entry, config):
             if admission_path.exists():
                 admission = read(admission_path)
         else:
-            admission = start(root, scenario, entry, config, package=campaign / "package.json")
+            admission = start(root, scenario, entry, config, package=campaign / "package.json",
+                              deadline=deadline, config_sha256=config_sha256)
             write(admission_path, admission)
             write(root / "execution.json", {"schema": 1, "run_id": admission["run_id"],
                   "scenario": scenario, "autonomous": True, "interventions": []})
             result["status"] = "driver_error"
-            rc = drive_before(scenario, root, DEADLINE - (time.time() - start_time))
+            rc = drive_before(scenario, root, deadline - time.monotonic())
             result["driver_exit"] = rc
             if rc == 124:
                 result["status"] = "timeout"
@@ -154,13 +157,14 @@ def run_slot(campaign, slot, entry, config):
     except Exception:
         (root / "attempt-error.log").write_text(traceback.format_exc())
     finally:
+        work_finished = time.monotonic()
         try:
             stop(root, entry)
             result["capacity_released"] = True
         except Exception:
             (root / "stop-error.log").write_text(traceback.format_exc())
     finished = time.time()
-    if not resumed and finished - start_time > DEADLINE:
+    if not resumed and work_finished > deadline:
         result["status"] = "timeout"
     if admission:
         from .autonomy import capture
@@ -230,21 +234,33 @@ def run_campaign(campaign, package_path, config, seed):
         entry = Path(selection["entrypoint"])
 
         def execute(slot):
-            result = run_slot(campaign, slot, entry, config)
+            if clean_source() != selection["source"]:
+                raise ValueError("source revision changed since campaign admission")
+            result = run_slot(campaign, slot, entry, config, selection["config_sha256"])
             if not result.get("capacity_released"):
                 raise RuntimeError(f"{slot['slot']} has unconfirmed host shutdown. See its stop receipt.")
 
-        # A replacement slot starts only after its predecessor has released its host.
+        # A crash may leave live hosts anywhere in the current block. Settle
+        # every attempted slot before admitting a new one on resume.
+        remaining = []
+        for slot in selection["slots"]:
+            if (campaign / "trials" / slot["slot"]).exists():
+                execute(slot)
+            else:
+                remaining.append(slot)
         for block in range(1, BLOCKS + 1):
-            rows = iter(slot for slot in selection["slots"] if slot["block"] == block)
+            if frozen_inputs(package_path, config, seed) != selection:
+                raise ValueError("campaign inputs changed after admission")
+            rows = [slot for slot in remaining if slot["block"] == block]
             with ThreadPoolExecutor(max_workers=2) as pool:
-                active = {pool.submit(execute, next(rows)) for _ in range(2)}
+                active = {pool.submit(execute, slot) for slot in rows[:2]}
+                queued = iter(rows[2:])
                 while active:
                     done, active = wait(active, return_when=FIRST_COMPLETED)
                     for job in done:
                         job.result()
                     for _ in done:
-                        slot = next(rows, None)
+                        slot = next(queued, None)
                         if slot is not None:
                             active.add(pool.submit(execute, slot))
 
@@ -287,4 +303,21 @@ def report(campaign):
         if "started" in result:
             counts["attempted"] += 1
             counts["unconfirmed_cleanup"] += int(result["cleanup"] not in ("confirmed", "not_started"))
-    return {"source": manifest["source"], "by_scenario": totals, "slots": slots}
+    measurements = {}
+    for scenario in SCENARIOS:
+        group = [row for row in slots if row["scenario"] == scenario]
+        elapsed = [row["elapsed_seconds"] for row in group if "elapsed_seconds" in row]
+        measured = {"elapsed_trials": len(elapsed), "median_elapsed_seconds": statistics.median(elapsed) if elapsed else None,
+                    "elapsed_range_seconds": [min(elapsed), max(elapsed)] if elapsed else None}
+        observations = [row["observations"] for row in group if isinstance(row.get("observations"), dict)]
+        for unit in ("input_tokens", "output_tokens"):
+            values = [obs[unit] for obs in observations if type(obs.get(unit)) is int]
+            measured[unit] = sum(values) if values else None
+            measured[unit + "_trials"] = len(values)
+            measured[unit + "_requests"] = sum(obs["scope"].get(unit + "_requests", 0)
+                for obs in observations if isinstance(obs.get("scope"), dict))
+        issued = [obs["scope"]["issued_provider_requests"] for obs in observations
+                  if isinstance(obs.get("scope"), dict) and "issued_provider_requests" in obs["scope"]]
+        measured["issued_provider_requests"] = sum(issued) if issued else None
+        measurements[scenario] = measured
+    return {"source": manifest["source"], "by_scenario": totals, "measurements": measurements, "slots": slots}
