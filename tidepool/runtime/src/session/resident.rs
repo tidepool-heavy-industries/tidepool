@@ -7254,11 +7254,11 @@ where
             .collect();
         self.state
             .validate_new_binding_ids(bindings.values().map(|binding| binding.id))?;
+        let (handle, imports) = self.state.import_prepared_parcel(parcel, owner)?;
         let engine = self
             .state
             .prepared_mut()
             .expect("the preflighted engine remains installed");
-        let (handle, imports) = engine.import_parcel(parcel, owner)?;
         // Exact imports were checked before native allocation. Adopt their
         // binding handles to ROOT before the caller's realm can close.
         // The native preflight and report enumerate the same missing instance

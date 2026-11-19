@@ -21,10 +21,10 @@ use tidepool_codegen::machine::{CancelHandle, MachineDisposition};
 #[cfg(test)]
 use tidepool_codegen::prepared_program::SourceInstanceLease;
 use tidepool_codegen::prepared_program::{
-    ImageRegistry, NativeInstanceLease, ProgramId, ResidencyCounts,
+    ImageRegistry, NativeInstanceLease, Parcel, PreparedHandle, ProgramId, ResidencyCounts,
 };
 use tidepool_codegen::scope::{ScopeId, ScopeTree};
-use tidepool_codegen::suspension::{ContinuationId, RealmId};
+use tidepool_codegen::suspension::{ContinuationId, RealmId, ValueHandle};
 use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
 use tidepool_repr::{DataCon, DataConTable, Generation, SessionModule, SessionVarId};
 
@@ -1674,6 +1674,23 @@ impl PersistentSession {
             .installed_program_sources(program)
             .clone();
         Ok((program, sources))
+    }
+
+    /// Import native roots and admit their constructor declarations to the host
+    /// decoder together. A heap constructor can travel without its defining image.
+    pub(super) fn import_prepared_parcel(
+        &mut self,
+        parcel: Parcel,
+        owner: RealmId,
+    ) -> Result<(ValueHandle, Vec<(SymbolIdentity, PreparedHandle)>), PreparedRuntimeError> {
+        let admitted_metadata = self.stage_install_metadata(
+            None,
+            parcel.constructors().iter().map(|row| &row.declaration),
+            parcel.images().iter().flat_map(|entry| entry.image.constructor_declarations()),
+        )?;
+        let imported = self.require_prepared()?.import_parcel(parcel, owner)?;
+        self.session_table = admitted_metadata;
+        Ok(imported)
     }
 
     fn stage_install_metadata<'a>(
