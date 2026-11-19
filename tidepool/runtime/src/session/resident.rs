@@ -15571,6 +15571,15 @@ mod authored_publication_tests {
         assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
     }
 
+    fn parcel_image_field_wire() -> tidepool_repr::execution_schema::WireProgram {
+        let mut wire = prepared::tests::producer_wire();
+        let field = &mut wire.constructors[0];
+        field.host_id = tidepool_repr::DataConId(981);
+        field.identity.symbol.occurrence = "ImageField".into();
+        field.identity.family.symbol.occurrence = "ImageField".into();
+        wire
+    }
+
     fn parcel_source_fixture() -> (
         TestSession,
         ResidentParcel,
@@ -15681,8 +15690,10 @@ mod authored_publication_tests {
         let mut source = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
         let source_lease = source.mint_isolated_scope_with_lease().unwrap();
         let mut identities = Vec::new();
-        for (generation, name) in [(481, "first"), (482, "second")] {
-            let mut wire = crate::session::prepared::tests::producer_wire();
+        for (generation, name, mut wire) in [
+            (481, "first", prepared::tests::producer_wire()),
+            (482, "second", parcel_image_field_wire()),
+        ] {
             let Group::NonRecursive(top) = &mut wire.bindings[0] else {
                 unreachable!()
             };
@@ -15727,6 +15738,110 @@ mod authored_publication_tests {
         let custody = source.retain_binding_custody("payload").unwrap().unwrap();
         let parcel = source.export_shared(&custody).unwrap();
         (source, parcel, handle, identities)
+    }
+
+    fn parcel_constructor_recipient(
+        wire: tidepool_repr::execution_schema::WireProgram,
+    ) -> (TestSession, Arc<super::super::RuntimeLexicalScopeLease>) {
+        let mut session = TestSession::unbootstrapped(frunk::HNil, EmptyOutput, 1024, None);
+        let lease = session.mint_isolated_scope_with_lease().unwrap();
+        let program = tidepool_repr::execution_schema::testing::prepare(wire).unwrap();
+        source_action(&mut session, &lease, |session, _| {
+            session.state.install_prepared(program, None)
+        })
+        .unwrap();
+        (session, lease)
+    }
+
+    #[test]
+    fn parcel_constructor_admission_tracks_heap_and_image_owners() {
+        let (mut source, code, _, _) = parcel_source_fixture();
+        let lease = source.mint_isolated_scope_with_lease().unwrap();
+        source_action(&mut source, &lease, |source, _| {
+            let evaluated = prepared::tests::evaluated_publication_fixture(
+                &mut source.state, "evaluated", 484,
+            );
+            source.state.bind(evaluated)
+        })
+        .unwrap();
+        let evaluated = source.retain_binding_custody("evaluated").unwrap().unwrap();
+        let value = source.export_shared(&evaluated).unwrap();
+        let field = prepared::tests::producer_wire().constructors.remove(0);
+        let image_field = parcel_image_field_wire().constructors.remove(0);
+        assert!(value.native.images().is_empty());
+        assert!(matches!(value.native.constructors(), [row] if row.declaration == field));
+        assert!(code.native.constructors().iter().all(|row| row.declaration != image_field));
+        assert!(code.native.images().iter().any(|entry|
+            entry.image.constructor_declarations().any(|row| row == &image_field)
+        ));
+
+        let (mut receiver, lease) =
+            parcel_constructor_recipient(tidepool_repr::execution_schema::testing::wire_program());
+        for (declaration, parcel) in [(field, value), (image_field, code)] {
+            assert!(receiver.data_con_table().get(declaration.host_id).is_none());
+            let _arrived = source_action(&mut receiver, &lease, |receiver, _| {
+                receiver.import_parcel(parcel, RealmId::ROOT)
+            })
+            .unwrap();
+            let row = receiver.data_con_table().get(declaration.host_id).unwrap();
+            assert_eq!(row.identity, declaration.identity);
+            assert_eq!(row.tag, declaration.tag);
+            assert_eq!(row.rep_arity as usize, declaration.field_reps.len());
+        }
+    }
+
+    #[test]
+    fn parcel_constructor_conflict_preserves_recipient_state() {
+        use tidepool_codegen::prepared_program::ExecutionError;
+        use tidepool_repr::datacon_table::DataConCollision;
+        use tidepool_repr::execution_schema::{Atom, ExprFrame, RuntimeRep, ScalarLiteral};
+
+        let (mut source, original, _, _) = parcel_source_fixture();
+        let binding = source.retain_binding_custody("payload").unwrap().unwrap();
+        let repeated = source.export_shared(&binding).unwrap();
+        let field = prepared::tests::producer_wire().constructors.remove(0);
+        for (native_shape_conflict, parcel) in [(false, original), (true, repeated)] {
+            let mut wire = prepared::tests::producer_wire();
+            let row = &mut wire.constructors[0];
+            if native_shape_conflict {
+                // The host dispatch row agrees; the native field representation differs.
+                row.field_reps[0] = RuntimeRep::Word(64);
+                row.layout.fields[0].rep = RuntimeRep::Word(64);
+                let ExprFrame::Construct { fields, .. } = &mut wire.expressions.nodes[0]
+                else { unreachable!() };
+                fields[0] = Atom::Scalar(ScalarLiteral::Word {
+                    bits: 64, bytes: 99_u64.to_be_bytes().to_vec(),
+                });
+            } else {
+                row.identity.symbol.occurrence = "OtherField".into();
+            }
+            let (mut receiver, lease) = parcel_constructor_recipient(wire);
+            let table = receiver.data_con_table().clone();
+            let residency = receiver.residency();
+            let roots = receiver.value_handle_count();
+            let revision = receiver.state.bindings().mutation_revision();
+            assert!(table.get(parcel_image_field_wire().constructors[0].host_id).is_none());
+            let refusal = source_action(&mut receiver, &lease, |receiver, _| {
+                receiver.import_parcel(parcel, RealmId::ROOT)
+            })
+            .unwrap_err();
+            if native_shape_conflict {
+                assert!(matches!(refusal,
+                    ResidentError::Prepared(PreparedRuntimeError::Run(ExecutionError::DescriptorShape {
+                        identity, existing_field_reps, incoming_field_reps,
+                    })) if *identity == field.identity && existing_field_reps == [RuntimeRep::Word(64)]
+                        && incoming_field_reps == field.field_reps));
+            } else {
+                assert!(matches!(refusal,
+                    ResidentError::Prepared(PreparedRuntimeError::ConstructorMetadataCollision(
+                        DataConCollision::Id { id, second, .. }
+                    )) if id == field.host_id && second == field.identity));
+            }
+            assert_eq!(receiver.data_con_table(), &table);
+            assert_eq!(receiver.residency(), residency);
+            assert_eq!(receiver.value_handle_count(), roots);
+            assert_eq!(receiver.state.bindings().mutation_revision(), revision);
+        }
     }
 
     #[test]
