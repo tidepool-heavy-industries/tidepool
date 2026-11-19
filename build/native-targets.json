@@ -1036,13 +1036,13 @@
           ]
         },
         "//exomonad/host:facade_outer_restart_positive_test": {
-          "family": "cli",
+          "family": "hosted",
           "tests": [
             "exomonad::production_restart_acceptance_tests::outer_host_stop_and_crash_restore_accepted_source_and_selected_account_without_replay"
           ]
         },
         "//exomonad/host:facade_outer_restart_test": {
-          "family": "cli",
+          "family": "hosted",
           "tests": [
             "exomonad::production_restart_acceptance_tests::outer_host_stop_and_crash_restore_accepted_source_and_selected_account_without_replay",
             "exomonad::production_restart_acceptance_tests::outer_host_rolls_split_binding_admission_forward_and_refuses_missing_issued_evidence",
@@ -1302,7 +1302,7 @@
                 "exomonad::compiler_service",
                 "exomonad::workspace::tests",
                 "exomonad::workspace::source_capture_tests",
-                "exomonad::production_restart_acceptance_tests::process_helpers",
+                "exomonad::production_restart_acceptance_tests",
                 "exomonad::host_shutdown::tests::process_helpers",
                 "exomonad::tests::measurements"
               ],
@@ -1365,6 +1365,7 @@
                 "actor_host::scripted_three_actor_performance",
                 "actor_host::jev_tests::live_tests",
                 "actor_host::embedded_recovery_tests::process_helpers",
+                "exomonad::production_restart_acceptance_tests::process_helpers",
                 "actor_host::m1_host_tests::browser_tests"
               ],
               "modules": [
@@ -1441,7 +1442,8 @@
                 "actor_host::workspace_cleanup",
                 "exomonad::compiler_service",
                 "exomonad::workspace::tests",
-                "exomonad::workspace::source_capture_tests"
+                "exomonad::workspace::source_capture_tests",
+                "exomonad::production_restart_acceptance_tests"
               ]
             },
             "resource_env": [
