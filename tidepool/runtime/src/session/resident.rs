@@ -15758,9 +15758,8 @@ mod authored_publication_tests {
         let (mut source, code, _, _) = parcel_source_fixture();
         let lease = source.mint_isolated_scope_with_lease().unwrap();
         source_action(&mut source, &lease, |source, _| {
-            let evaluated = prepared::tests::evaluated_publication_fixture(
-                &mut source.state, "evaluated", 484,
-            );
+            let evaluated =
+                prepared::tests::evaluated_publication_fixture(&mut source.state, "evaluated", 484);
             source.state.bind(evaluated)
         })
         .unwrap();
@@ -15770,10 +15769,15 @@ mod authored_publication_tests {
         let image_field = parcel_image_field_wire().constructors.remove(0);
         assert!(value.native.images().is_empty());
         assert!(matches!(value.native.constructors(), [row] if row.declaration == field));
-        assert!(code.native.constructors().iter().all(|row| row.declaration != image_field));
-        assert!(code.native.images().iter().any(|entry|
-            entry.image.constructor_declarations().any(|row| row == &image_field)
-        ));
+        assert!(code
+            .native
+            .constructors()
+            .iter()
+            .all(|row| row.declaration != image_field));
+        assert!(code.native.images().iter().any(|entry| entry
+            .image
+            .constructor_declarations()
+            .any(|row| row == &image_field)));
 
         let (mut receiver, lease) =
             parcel_constructor_recipient(tidepool_repr::execution_schema::testing::wire_program());
@@ -15807,10 +15811,12 @@ mod authored_publication_tests {
                 // The host dispatch row agrees; the native field representation differs.
                 row.field_reps[0] = RuntimeRep::Word(64);
                 row.layout.fields[0].rep = RuntimeRep::Word(64);
-                let ExprFrame::Construct { fields, .. } = &mut wire.expressions.nodes[0]
-                else { unreachable!() };
+                let ExprFrame::Construct { fields, .. } = &mut wire.expressions.nodes[0] else {
+                    unreachable!()
+                };
                 fields[0] = Atom::Scalar(ScalarLiteral::Word {
-                    bits: 64, bytes: 99_u64.to_be_bytes().to_vec(),
+                    bits: 64,
+                    bytes: 99_u64.to_be_bytes().to_vec(),
                 });
             } else {
                 row.identity.symbol.occurrence = "OtherField".into();
@@ -15820,7 +15826,9 @@ mod authored_publication_tests {
             let residency = receiver.residency();
             let roots = receiver.value_handle_count();
             let revision = receiver.state.bindings().mutation_revision();
-            assert!(table.get(parcel_image_field_wire().constructors[0].host_id).is_none());
+            assert!(table
+                .get(parcel_image_field_wire().constructors[0].host_id)
+                .is_none());
             let refusal = source_action(&mut receiver, &lease, |receiver, _| {
                 receiver.import_parcel(parcel, RealmId::ROOT)
             })
