@@ -3089,33 +3089,31 @@ impl RequestNativeAvailability {
                 let mut contributions: Vec<
                     Arc<crate::artifact_inventory::NativeOfferContribution>,
                 > = Vec::new();
-                // A parent offer and the child's own offer can both carry one
-                // issued group. Intersect the scoped binding and its recorded
-                // import destinations before borrowing the child's permission.
-                for contribution in row.contributions.iter() {
+                // A prior child grant can authenticate the selected parent's
+                // group without becoming a new root of this projection.
+                for dependency in &dependencies[&id] {
                     budget.checkpoint()?;
                     let mut roots = BTreeSet::new();
-                    for dependency in &dependencies[&id] {
+                    for group in dependency.original_groups(id) {
                         budget.checkpoint()?;
-                        let same_offer = contribution.offer().same_issuance(dependency.offer());
-                        for group in dependency.original_groups(id) {
+                        work.group_visits += 1;
+                        for permission in row.contributions.iter() {
                             budget.checkpoint()?;
-                            work.group_visits += 1;
                             work.group_lookups += 1;
-                            if contribution.contains_group(group)
-                                && !roots.contains(&group)
-                                && (same_offer
-                                    || contribution
+                            if permission.contains_group(group)
+                                && (permission.offer().same_issuance(dependency.offer())
+                                    || permission
                                         .issued_group(group)?
                                         .same_selected_issuance(dependency.issued_group(group)?))
                             {
                                 budget.reserve::<(crate::artifact_inventory::NativeGroupBinding, [usize; 4])>(1)?;
                                 roots.insert(group);
+                                break;
                             }
                         }
                     }
                     if !roots.is_empty() {
-                        let restricted = budget.restrict(contribution, &roots, work)?;
+                        let restricted = budget.restrict(dependency, &roots, work)?;
                         if !contributions
                             .iter()
                             .any(|existing| existing.same_acquisition(&restricted))
