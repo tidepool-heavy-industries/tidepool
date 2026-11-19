@@ -267,19 +267,23 @@ impl HistoricalNativeSources {
         }
     }
 
-    fn forwarded_publications(&self, selected: &[super::RuntimePublishedSource]) -> Vec<super::RuntimePublishedSource> {
+    pub(super) fn selected_publications(
+        &self,
+        selected: &[Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>],
+    ) -> Vec<super::RuntimePublishedSource> {
         let mut forwarded = Vec::new();
         for source in selected {
             let before = forwarded.len();
             for held in &self.published {
-                if source.selection.same_publication_birth(&held.selection) {
+                if source.same_publication_birth(&held.selection) {
                     forwarded.push(super::RuntimePublishedSource {
-                        selection: source.selection.clone(), origin: held.origin.clone(),
+                        selection: source.clone(),
+                        origin: held.origin.clone(),
                     });
                 }
             }
             if before == forwarded.len() {
-                forwarded.push(source.clone());
+                forwarded.push(source.clone().into());
             }
         }
         forwarded
@@ -321,6 +325,7 @@ impl HistoricalNativeSources {
     pub(super) fn select(
         &self,
         group: &tidepool_toolchain::artifacts::PhysicalHistoricalNativeGroup<'_>,
+        selected: &[super::RuntimePublishedSource],
     ) -> HistoricalNativeSourceChoice {
         let mut originals = Vec::new();
         if let Some(candidates) = self.rows.get(&group.binding()) {
@@ -334,7 +339,7 @@ impl HistoricalNativeSources {
                 }
             }
         }
-        for published in &self.published {
+        for published in selected {
             if let Some(origin) = &published.origin {
                 if group.supplied_by(&published.selection)
                     && !originals.iter().any(|held| Arc::ptr_eq(held, origin))
@@ -697,7 +702,12 @@ impl CompiledProvenancePlan {
         Arc::new(ProgramProvenance {
             sites: self.sites.clone(),
             fresh_completion_sites: self.fresh_completion_sites.clone(),
-            source_originals: self.source_originals.iter().cloned().map(Into::into).collect(),
+            source_originals: self
+                .source_originals
+                .iter()
+                .cloned()
+                .map(Into::into)
+                .collect(),
             native_sites: self.native_sites.clone(),
             original_sources: NativeSourceCustody::unknown(self.sites.keys().copied()),
             authenticated_inputs: self
@@ -2671,9 +2681,7 @@ impl RootCustody {
 
     /// Source selections follow their issuing compiler through live installers.
     /// Site metadata and native inventory alone cannot issue a source selection.
-    pub fn published_source_original_selections(
-        &self,
-    ) -> &[super::RuntimePublishedSource] {
+    pub fn published_source_original_selections(&self) -> &[super::RuntimePublishedSource] {
         &self.provenance.source_originals
     }
 
@@ -2830,15 +2838,20 @@ impl PreparedSourceStartupEntry {
     /// Issue a publication only for the exact compiler input installed with
     /// this runtime source. Equal source bytes do not identify that input.
     pub fn published_source_original(
-        &self, source: &super::PreparedSourceEntry, revision: &str,
+        &self,
+        source: &super::PreparedSourceEntry,
+        revision: &str,
         root: &tidepool_toolchain::declaration_join::ExactModuleIdentity,
     ) -> Result<super::RuntimePublishedSource, ResidentError> {
         if !matches!(&self.entry.compile_identity, StartupCompileIdentity::Issued(issued)
-            if Arc::ptr_eq(issued, source.ordinary_original_compile_input())) {
+            if Arc::ptr_eq(issued, source.ordinary_original_compile_input()))
+        {
             return Err(ResidentError::UnsealedStartupEntry);
         }
         Ok(super::RuntimePublishedSource {
-            selection: source.published_source_original_selection(revision, root).map_err(SessionError::Compile)?,
+            selection: source
+                .published_source_original_selection(revision, root)
+                .map_err(SessionError::Compile)?,
             origin: Some(self.original_source.clone()),
         })
     }
@@ -4927,6 +4940,52 @@ where
     /// Existing provenance continues to retain its issuing run's index.
     pub fn set_activation_display_owners(&mut self, owners: Arc<ActivationDisplayOwners>) {
         self.display_owners = owners;
+    }
+
+    /// Restore native source custody after the selected frozen installer has
+    /// actually been installed. A recovered compiler graph alone has no
+    /// runtime source issuer; installation never changes the public namespace.
+    pub fn restore_installed_source_publication(
+        &mut self,
+        scope: ScopeId,
+        installed: &super::RuntimePublishedSource,
+    ) -> Result<(), ResidentError> {
+        let transaction =
+            self.state
+                .source_transaction
+                .as_ref()
+                .ok_or(SessionError::SourceAdmission(
+                    super::SourceAdmissionError::MissingTransaction,
+                ))?;
+        let origin = transaction
+            .admitted_original_source()
+            .map_err(SessionError::SourceAdmission)?;
+        if !installed
+            .origin
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(held, &origin))
+        {
+            return Err(SessionError::SourceAdmission(
+                super::SourceAdmissionError::ForeignTransaction,
+            )
+            .into());
+        }
+        let tip = self
+            .state
+            .lib_mut()
+            .tips
+            .get_mut(&scope)
+            .ok_or(SessionError::StaleStagedDeclaration)?;
+        for recorded in &tip.published_sources {
+            if recorded.is_recovered_birth_of(&installed.selection) {
+                tip.native_sources
+                    .retain_publication(&super::RuntimePublishedSource {
+                        selection: recorded.clone(),
+                        origin: Some(origin.clone()),
+                    });
+            }
+        }
+        Ok(())
     }
 
     pub fn stage_published_source_originals_in(
@@ -9342,11 +9401,13 @@ where
         }
         {
             let provenance = Arc::make_mut(&mut provenance);
-            if let Some(super::turn::TurnPurpose::Execution { prefix, .. }) =
-                code.certification.as_ref().as_ref().map(|certification| &certification.purpose)
+            if let Some(super::turn::TurnPurpose::Execution { prefix, execution }) = code
+                .certification()
+                .map(|certification| certification.purpose())
             {
-                provenance.source_originals = prefix.historical_native_sources()
-                    .forwarded_publications(&provenance.source_originals);
+                provenance.source_originals = prefix
+                    .historical_native_sources()
+                    .selected_publications(execution.selected_source_originals());
             }
             for original in retained {
                 provenance.merge_metadata(original)?;

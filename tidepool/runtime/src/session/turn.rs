@@ -1579,6 +1579,7 @@ pub(super) struct CurrentNativeSources<'a> {
     products: tidepool_toolchain::artifacts::ResolvedNativeSourceProducts<'a>,
     source: &'a super::resident::CapturedSourceOrigin,
     historical: &'a super::resident::HistoricalNativeSources,
+    publications: Vec<super::RuntimePublishedSource>,
 }
 
 impl<'a> CurrentNativeSources<'a> {
@@ -1618,9 +1619,9 @@ impl<'a> CurrentNativeSources<'a> {
             PhysicalNativeGroup::Current(group) => {
                 NativeInstallationSource::Current(self.source.for_current_group(group))
             }
-            PhysicalNativeGroup::Historical(group) => {
-                NativeInstallationSource::Historical(self.historical.select(&group))
-            }
+            PhysicalNativeGroup::Historical(group) => NativeInstallationSource::Historical(
+                self.historical.select(&group, &self.publications),
+            ),
         })
     }
 }
@@ -1742,6 +1743,9 @@ impl TurnCertification {
             products: products.native_source_products()?,
             source: prefix.captured_source_origin(),
             historical: prefix.historical_native_sources(),
+            publications: prefix
+                .historical_native_sources()
+                .selected_publications(execution.selected_source_originals()),
         }))
     }
     /// Carry an ordinary compiler target's complete certified import closure.

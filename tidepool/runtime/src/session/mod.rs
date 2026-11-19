@@ -41,8 +41,8 @@ mod recovery_test_fixture;
 pub use lexical_projection::CertifiedDeclarationProjection;
 pub use published_source::{
     finish_admitted_published_source_world, run_admitted_published_source_world,
-    AdmittedPublishedSourceWorld, CompletedPublishedSourceWorld, PendingPublishedSourceOriginals, RuntimePublishedSource,
-    PreparedPublishedSourceWorld,
+    AdmittedPublishedSourceWorld, CompletedPublishedSourceWorld, PendingPublishedSourceOriginals,
+    PreparedPublishedSourceWorld, RuntimePublishedSource,
 };
 pub mod inspection;
 mod paired_publication;

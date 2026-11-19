@@ -16,7 +16,7 @@ use crate::session::paired_publication::{
 };
 use crate::session::{
     recovery, turn, Generation, ModuleEnv, PublicManifestCommit, PublicationDecision,
-    PublicationPhase, RecoveryPublicOwner, SessionId, SessionLib,
+    PreparedSourceEntry, PublicationPhase, RecoveryPublicOwner, RuntimeOriginalSource, SessionId, SessionLib, SourceAdmissionError,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use tidepool_toolchain::declaration_join::{ExactDeclarationContext, ExportNamespace};
@@ -243,6 +243,7 @@ fn initial_family_source(
 ) -> (
     InputRecipe,
     Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>,
+    turn::CompiledTurn,
 ) {
     use crate::session::{assemble_expression_module, ExpressionLift, TemplateSelector};
     use tidepool_toolchain::declaration_join::ExactModuleIdentity;
@@ -312,13 +313,13 @@ fn initial_family_source(
             },
         )
         .unwrap();
-    (recipe, initial_source)
+    (recipe, initial_source, compiled)
 }
 
 #[test]
 fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
     let root = tempfile::tempdir().unwrap();
-    let (recipe, selection) = initial_family_source(root.path());
+    let (recipe, selection, compiled) = initial_family_source(root.path());
     let open = |id| {
         SessionLib::open(
             SessionId(id),
@@ -356,11 +357,25 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
     let bootstrap = resident
         .begin_durable_public_bootstrap(owner.clone(), scope)
         .unwrap();
+    let entry =
+        PreparedSourceEntry::prepare(Arc::new(compiled), Arc::new(ImageRegistry::new())).unwrap();
+    let install = |resident: &mut PublicationSession, issuer: &Arc<RuntimeOriginalSource>| {
+        source_action_with_original(resident, issuer.clone(), |resident, _| {
+            let startup = resident.prepare_source_startup_entry(&entry).unwrap();
+            startup
+                .published_source_original(&entry, selection.revision(), selection.public_root())
+                .unwrap()
+        })
+    };
+    // The notebook that receives this publication has a different source issuer.
+    let issuer = resident.mint_notebook_scope_with_lease(None).unwrap();
+    let publication = install(&mut resident, issuer.original_source());
+    let accepted_selection = publication.selection().clone();
     let before = resident.public_visibility_snapshot_in(scope).unwrap();
     let admitted = resident
         .capture_published_source_bootstrap_world(
             scope,
-            vec![selection.clone().into()],
+            vec![publication],
             Some(bootstrap),
             &recipe.reference,
             source.original_source(),
@@ -395,7 +410,7 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         .lib()
         .published_source_selections_in(scope)
         .iter()
-        .any(|retained| Arc::ptr_eq(retained, &selection)));
+        .any(|retained| Arc::ptr_eq(retained, &accepted_selection)));
     let expected = resident
         .state
         .lib()
@@ -405,6 +420,15 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         .state
         .validate_durable_public_admission(&owner, scope)
         .unwrap();
+    let inherited = resident.mint_scope(scope).unwrap();
+    let live = &resident.state.lib().tips[&inherited].native_sources;
+    assert!(live.selected_publications(&[]).is_empty());
+    let forwarded = live.selected_publications(std::slice::from_ref(&accepted_selection));
+    assert_eq!(forwarded.len(), 1);
+    assert!(Arc::ptr_eq(
+        forwarded[0].origin.as_ref().unwrap(),
+        issuer.original_source()
+    ));
     let retained = recovery.state();
     drop(resident);
     drop(source);
@@ -426,6 +450,47 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         persistent.lib().published_source_selections_in(scope).len(),
         1
     );
+    let original = persistent.lib().published_source_selections_in(scope)[0].clone();
+    let mut reopened =
+        ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
+    let recovered_issuer = reopened.retain_lexical_scope(scope).unwrap();
+    let selected = |session: &PublicationSession| {
+        session.state.lib().tips[&scope]
+            .native_sources
+            .selected_publications(std::slice::from_ref(&original))
+    };
+    assert!(selected(&reopened)[0].origin.is_none());
+    let receipt = install(&mut reopened, recovered_issuer.original_source());
+    let unrelated = reopened.mint_notebook_scope_with_lease(None).unwrap();
+    let crossed = source_action_with_original(
+        &mut reopened,
+        unrelated.original_source().clone(),
+        |resident, _| resident.restore_installed_source_publication(scope, &receipt),
+    );
+    assert!(matches!(
+        crossed,
+        Err(ResidentError::Session(SessionError::SourceAdmission(
+            SourceAdmissionError::ForeignTransaction
+        )))
+    ));
+    assert!(selected(&reopened)[0].origin.is_none());
+    let before = reopened.public_visibility_snapshot_in(scope);
+    source_action_with_original(
+        &mut reopened,
+        recovered_issuer.original_source().clone(),
+        |resident, _| {
+            resident
+                .restore_installed_source_publication(scope, &receipt)
+                .unwrap();
+        },
+    );
+    assert_eq!(reopened.public_visibility_snapshot_in(scope), before);
+    let restored = selected(&reopened);
+    assert_eq!(restored.len(), 1);
+    assert!(Arc::ptr_eq(
+        restored[0].origin.as_ref().unwrap(),
+        recovered_issuer.original_source()
+    ));
 }
 
 fn initial_family_publication(start: FamilyPublicationStart) {
@@ -438,7 +503,7 @@ fn initial_family_publication(start: FamilyPublicationStart) {
         .unwrap()
         .is_empty());
     let root = tempfile::tempdir().unwrap();
-    let (recipe, initial_source) = initial_family_source(root.path());
+    let (recipe, initial_source, _) = initial_family_source(root.path());
     let mut lib = SessionLib::open(
         SessionId(1006),
         &root.path().join("session"),
@@ -689,7 +754,7 @@ fn new_private_execution_preserves_families_added_after_the_public_receipt() {
 
 fn changed_public_source_family_history(fresh_private: bool) {
     let root = tempfile::tempdir().unwrap();
-    let (recipe, source_selection) = initial_family_source(root.path());
+    let (recipe, source_selection, _) = initial_family_source(root.path());
     let mut lib = SessionLib::open(
         SessionId(1007),
         &root.path().join("session"),

@@ -42,10 +42,54 @@ impl PublishedSourceOriginalSelection {
     /// An inherited compiler selection may narrow current demand while retaining
     /// the exact immutable birth that issued its public Original.
     pub fn same_publication_birth(&self, other: &Self) -> bool {
-        self.public_root == other.public_root && self.revision == other.revision
-            && self.context.compiler_source_support().publication_birth(&self.public_root)
-                .zip(other.context.compiler_source_support().publication_birth(&other.public_root))
+        self.public_root == other.public_root
+            && self.revision == other.revision
+            && self
+                .context
+                .compiler_source_support()
+                .publication_birth(&self.public_root)
+                .zip(
+                    other
+                        .context
+                        .compiler_source_support()
+                        .publication_birth(&other.public_root),
+                )
                 .is_some_and(|(left, right)| Arc::ptr_eq(left, right))
+    }
+
+    /// A recovered public role commits to its immutable source input, exact
+    /// compiler graph, lexical surface and native authority at birth. Comparing
+    /// this one restored role does not replace either live acquisition.
+    pub fn is_recovered_birth_of(&self, installed: &Self) -> bool {
+        if self.public_root != installed.public_root || self.revision != installed.revision {
+            return false;
+        }
+        let Some((_, entry)) = self
+            .context
+            .compiler_source_support()
+            .compiler_roles()
+            .original_selection(&self.public_root)
+        else {
+            return false;
+        };
+        if !matches!(&entry.payload, ArtifactPayload::Original(product) if product.source_admission().is_none())
+        {
+            return false;
+        }
+        let recorded = self
+            .context
+            .compiler_input_projection()
+            .snapshot_roles()
+            .get(&self.public_root);
+        matches!(
+            recorded,
+            Some(CompilerInputRole::PublishedSourceOriginal { .. })
+        ) && recorded
+            == installed
+                .context
+                .compiler_input_projection()
+                .snapshot_roles()
+                .get(&self.public_root)
     }
 
     pub(super) fn validate_retained_role(

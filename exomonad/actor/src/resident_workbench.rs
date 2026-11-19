@@ -1230,8 +1230,7 @@ enum ToolInstallationPurpose {
 pub(crate) struct PreparedToolInstallation {
     pub(crate) tools: ResidentWorkbenchTools,
     pub(crate) receiver: Option<PreparedRequestReceiver>,
-    pub(crate) source_originals:
-        Vec<tidepool_runtime::session::RuntimePublishedSource>,
+    pub(crate) source_originals: Vec<tidepool_runtime::session::RuntimePublishedSource>,
 }
 
 /// Code and values retained by the installation's real producer.
@@ -10547,32 +10546,44 @@ where
         let public_scope = context.placement.lexical_scope;
         let mut compile_context = context.clone();
         compile_context.haskell_effects_alias = dispatcher_effects.clone();
-        let (installation_scope, source_startup, public_original) = if let Some(prepared) = code.prepared().cloned()
-        {
-            self.access
-                .with_compiler_machine(context.clone(), move |session, _, _, _| {
-                    let entry = session.prepare_source_startup_entry(&prepared.entry)?;
-                    let public_original = prepared.resolved.checked_module().map(|module| {
-                        entry.published_source_original(
-                            &prepared.entry, &prepared.source_revision,
-                            &tidepool_toolchain::declaration_join::ExactModuleIdentity { unit: "main".into(), module },
-                        )
-                    }).transpose()?;
-                    Ok((entry.installation_scope().clone(), Some(entry), public_original))
-                })
-                .await?
-        } else {
-            let retained = self
-                .access
-                .with_machine(context.clone(), move |session, _, _| {
-                    let isolated = session.mint_isolated_scope();
-                    let retained = session.retain_lexical_scope(isolated)?;
-                    session.retire_scope(isolated);
-                    Ok(retained)
-                })
-                .await?;
-            (retained, None, None)
-        };
+        let (installation_scope, source_startup, public_original) =
+            if let Some(prepared) = code.prepared().cloned() {
+                self.access
+                    .with_compiler_machine(context.clone(), move |session, _, _, _| {
+                        let entry = session.prepare_source_startup_entry(&prepared.entry)?;
+                        let public_original = prepared
+                            .resolved
+                            .checked_module()
+                            .map(|module| {
+                                entry.published_source_original(
+                                    &prepared.entry,
+                                    &prepared.source_revision,
+                                    &tidepool_toolchain::declaration_join::ExactModuleIdentity {
+                                        unit: "main".into(),
+                                        module,
+                                    },
+                                )
+                            })
+                            .transpose()?;
+                        Ok((
+                            entry.installation_scope().clone(),
+                            Some(entry),
+                            public_original,
+                        ))
+                    })
+                    .await?
+            } else {
+                let retained = self
+                    .access
+                    .with_machine(context.clone(), move |session, _, _| {
+                        let isolated = session.mint_isolated_scope();
+                        let retained = session.retain_lexical_scope(isolated)?;
+                        session.retire_scope(isolated);
+                        Ok(retained)
+                    })
+                    .await?;
+                (retained, None, None)
+            };
         compile_context.placement.lexical_scope = installation_scope.scope();
         let abort_guard = ParkedHoleAbortGuard::with_retained_latest(
             &self.access,
@@ -10760,6 +10771,11 @@ where
                         }
                     };
                     require_tool_installation_completion(session, &settled)?;
+                    if matches!(purpose, ToolInstallationPurpose::RecoveredTools) {
+                        if let Some(source) = &source_original {
+                            session.restore_installed_source_publication(public_scope, source)?;
+                        }
+                    }
                     if let Some(prepared) = code.prepared() {
                         tracing::info!(target: "exomonad_actor::workbench_phase", actor = %context.actor, session = %context.placement.session, phase = "toolset_installed", installation_scope = ?(context.placement.session, installation_scope.scope()), source_revision = %prepared.source_revision, acquisition = ?prepared.acquisition, "actor phase");
                     } else {
@@ -28947,7 +28963,8 @@ let private = Arc::new(private);
                                 .published_source_original_selections()
                                 .unwrap();
                             assert_eq!(selected.len(), 1);
-                            assert!(selected[0].same_authenticated_selection(expected_source.selection()));
+                            assert!(selected[0]
+                                .same_authenticated_selection(expected_source.selection()));
                         }
                         let decision = tidepool_runtime::session::PublicationDecision::new();
                         if cancelled {
@@ -29175,7 +29192,8 @@ let private = Arc::new(private);
                                         .published_source_original_selections()
                                         .unwrap();
                                     assert_eq!(selected.len(), 1);
-                                    assert!(selected[0].same_authenticated_selection(expected.selection()));
+                                    assert!(selected[0]
+                                        .same_authenticated_selection(expected.selection()));
                                 }
                                 None => {
                                     assert!(candidate_view.exact_declaration_context().is_none())

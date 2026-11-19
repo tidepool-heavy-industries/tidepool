@@ -20,7 +20,10 @@ pub struct RuntimePublishedSource {
 
 impl From<Arc<PublishedSourceOriginalSelection>> for RuntimePublishedSource {
     fn from(selection: Arc<PublishedSourceOriginalSelection>) -> Self {
-        Self { selection, origin: None }
+        Self {
+            selection,
+            origin: None,
+        }
     }
 }
 
@@ -30,7 +33,8 @@ impl RuntimePublishedSource {
     }
 
     pub(super) fn same_custody(&self, other: &Self) -> bool {
-        self.selection.same_authenticated_selection(&other.selection)
+        self.selection
+            .same_authenticated_selection(&other.selection)
             && match (&self.origin, &other.origin) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
