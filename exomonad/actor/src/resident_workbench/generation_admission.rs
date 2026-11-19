@@ -3357,7 +3357,7 @@ mod tests {
             assert!(generation.depends_on(&root));
             drop(generation.runtime_lease().admit_source().unwrap());
         }
-        let _fence = record_scope.source_admission().fence().unwrap();
+        let fence = record_scope.source_admission().fence().unwrap();
         for generation in [&nested, &replacement] {
             assert!(matches!(
                 generation.runtime_lease().admit_source(),
@@ -3368,6 +3368,22 @@ mod tests {
             source.claim_child_prerequisite(),
             Err(GenerationAdmissionError::Closed { scope, .. }) if scope == record_scope.scope()
         ));
+        drop(root.runtime_lease().admit_source().unwrap());
+        fence
+            .reopen_with(record_scope.original_source(), |reopen| {
+                reopen.commit();
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+            .unwrap();
+        drop(nested.runtime_lease().admit_source().unwrap());
+        assert_eq!(history.session.retire_scope(placement).scopes_retired, 1);
+        for generation in [nested, replacement] {
+            assert!(matches!(
+                SourceDependency::Generation(generation).claim_child_prerequisite(),
+                Err(GenerationAdmissionError::StaleSourceLease)
+            ));
+        }
         drop(root.runtime_lease().admit_source().unwrap());
     }
 
