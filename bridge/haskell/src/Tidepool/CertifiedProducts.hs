@@ -9,7 +9,7 @@ module Tidepool.CertifiedProducts
   , encodeCertifiedOriginalProductsWithPrior
   , ItemPackageSelection, selectItemPackage, encodeCertifiedItemProductsWithInputs
   , issuePackageLinkIndex
-  , validatePriorNativeInputs, certifiedStageNativeStore, nativeGlobalWitness, candidateNativeGlobalWitness, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
+  , validatePriorNativeInputs, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , resolvePackageGlobal, captureSelectedPackageWitnesses, homeInterfaceUsageOwners, readyNativeProductSourceSha256
   , PackageOccurrence, PackageLinks, PackageLinkIndex
   , emptyPackageLinks, emptyPackageLinkIndex, encodePackageLinks
@@ -76,7 +76,7 @@ import Tidepool.ExecutionProjection
   ( PreparedPackageTarget, packageTargetName, packageTargetProgram, packageTargetImports
   , packageTargetOriginalImports, packageTargetPriorHomeImports, packageTargetLocalHomeBindings )
 import Tidepool.ExactScope
-  ( ExactScope , scopeAvailableNativeGroupObservations, scopeNativeOriginalResolution, scopeProducts, scopeInterfaces, ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
+  ( ExactScope , scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, originalCarrier, scopeNativeOriginalResolution, scopeProducts, scopeInterfaces, ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , WorldOriginalReference, worldOriginalReferenceOwner, worldOriginalReferenceBindings
   , CanonicalInterfaceProof, canonicalCertificateSha256, canonicalSourceSha256, originalGroupFromProjected
   , canonicalInterfaceInput, canonicalProofOriginalBody )
@@ -368,7 +368,7 @@ validatePriorNativeInputs prior basis = fmap (either (Left . PriorNativeInputCon
         groups <- maybe (Left "exact native backing differs from its admitted product") Right (lookup product observed)
         forM groups $ \group -> do
           globals <- forM (zip [0..] (Native.nativeGroupGlobals group)) $ \(index,global) ->
-            nativeGlobalWitness scope product (Native.nativeGroupOrdinal group) index global
+            nativeGlobalWitness scope (originalCarrier product) (Native.nativeGroupOrdinal group) index global
           pure ((T.pack (originalUnit product),T.pack (originalModule product),
             Just (T.pack (originalVersion product)),Native.nativeGroupOrdinal group),
             CertifiedGroup (Native.nativeGroupBinders group) globals)
@@ -479,14 +479,27 @@ validateTargetOriginalUsesUsing target binders lookupGroup roots witnesses decla
 
 -- Census observations retain every field of an authenticated native global.
 -- They add context topology only; emitted module and target rows remain local.
-nativeGlobalWitness :: ExactScope -> ExactProduct -> Word -> Word
+nativeGlobalWitness :: ExactScope -> Native.HomeOwner -> Word -> Word
   -> Native.NativeGlobalObservation -> Either String GlobalWitness
-nativeGlobalWitness scope product ordinal index global = do
+nativeGlobalWitness scope owner ordinal index global = do
   case Native.nativeGlobalImport global of
       Native.NativeOriginalBindingImport{} -> do
-        (unit,name,version,targetOrdinal) <- scopeNativeOriginalResolution scope product ordinal index global
+        (unit,name,version,targetOrdinal) <- scopeNativeOriginalResolution scope owner ordinal index global
         Right (nativeObservedWitness global (SourceOwner (T.pack unit) (T.pack name) (Just (T.pack version)) targetOrdinal))
       _ -> candidateNativeGlobalWitness global
+
+-- Dependency-only observations live in the versioned group store; their
+-- binders never enter the selected Name map or emitted certificate rows.
+historicalNativeRecords :: ExactScope -> Either String [(BinderOwner,CertifiedNativeGroup)]
+historicalNativeRecords scope = fmap concat $ forM (scopeHistoricalNativeGroups scope) $
+  \(carrier@(unit,name,version,iface,native),groups) -> forM groups $ \group -> do
+    let ordinal = Native.nativeGroupOrdinal group
+        coordinate = (T.pack unit,T.pack name,Just (T.pack version),ordinal)
+    globals <- forM (zip [0..] (Native.nativeGroupGlobals group)) $ \(index,global) ->
+      nativeGlobalWitness scope carrier ordinal index global
+    record <- certifiedNativeGroup coordinate (Just (T.pack version)) (T.pack iface) (T.pack native)
+      (CertifiedGroup (Native.nativeGroupBinders group) globals)
+    pure (coordinate,record)
 
 -- Candidates retain native census imports, not a new classification through the
 -- receiving symbol namespace. Direct Original references require continuation
@@ -1081,7 +1094,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
           (Left "native census observation leaves its reconciled exact product admission")
         forM [(product,group) | (product,groups) <- observations, group <- groups] $ \(product,group) -> do
           globals <- forM (zip [0..] (Native.nativeGroupGlobals group)) $ \(index,global) ->
-            nativeGlobalWitness scope product (Native.nativeGroupOrdinal group) index global
+            nativeGlobalWitness scope (originalCarrier product) (Native.nativeGroupOrdinal group) index global
           pure (product,(T.pack (originalUnit product), T.pack (originalModule product),
              Just (T.pack (originalVersion product)), Native.nativeGroupOrdinal group),
             Native.nativeGroupBinders group, globals)
@@ -1413,8 +1426,9 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                     (T.pack (originalIfaceSha256 product)) (T.pack (originalProductSha256 product))
                     (CertifiedGroup binders witnesses)
                   Right (coordinate,record)
+                historical <- concat <$> traverse historicalNativeRecords (maybe [] pure exact)
                 currentGroups <- foldM (\groups (coordinate,record) ->
-                    mergeCertifiedNativeGroups groups (Map.singleton coordinate record)) Map.empty (currentRecords ++ exactRecords)
+                    mergeCertifiedNativeGroups groups (Map.singleton coordinate record)) Map.empty (currentRecords ++ exactRecords ++ historical)
                 completeGroups <- mergeCertifiedNativeGroups currentGroups
                   (maybe Map.empty (certifiedNativeGroups . targetNativeStore) prior)
                 let context = makeContext completeGroups finalizedSeals
@@ -1634,7 +1648,9 @@ admittedNativeSourceSeals exact cached = foldM add Map.empty
    ++ [((T.pack (originalUnit product),T.pack (originalModule product)),
       (T.pack (originalVersion product),T.pack (originalIfaceSha256 product),
        T.pack (originalProductSha256 product)))
-      | scope <- maybe [] pure exact, product <- scopeProducts scope])
+      | scope <- maybe [] pure exact, product <- scopeProducts scope]
+   ++ [((T.pack unit,T.pack name),(T.pack version,T.pack iface,T.pack native))
+      | scope <- maybe [] pure exact, ((unit,name,version,iface,native),_) <- scopeHistoricalNativeGroups scope])
   where
     add known ((unit,name),seal@(version,_,_)) =
       mergeNativeSourceSeals known (Map.singleton (unit,name,Just version) seal)

@@ -82,7 +82,7 @@ import System.Mem.StableName (StableName, makeStableName)
 import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactSha256, artifactDigestBytes)
 import qualified Crypto.Hash.SHA256 as SHA256
 import Tidepool.CertifiedProducts
-  ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, nativeGlobalWitness, candidateNativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
+  ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , selectItemPackage, encodeCertifiedItemProductsWithInputs, readyNativeProductSourceSha256
   , issuePackageLinkIndex
   , PackageLinkIndex, emptyPackageLinkIndex )
@@ -98,7 +98,7 @@ import Tidepool.ImportAdmission
 import Tidepool.ExactScope
   ( WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
-  , scopeAvailableNativeGroupObservations
+  , originalCarrier, scopeAvailableNativeGroupObservations
   , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts
   , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureCanonicalMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), canonicalCertificateBytes, canonicalCertificatePath)
 import Tidepool.ExecutionEncode
@@ -872,10 +872,17 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
         key <- nativeKey (T.pack (originalUnit product),T.pack (originalModule product),
           Just (T.pack (originalVersion product)),originalOrdinal group)
         rows <- backingResult $ forM (zip [0..] (Native.nativeGroupGlobals observedGroup)) $ \(index,global) ->
-          nativeGlobalWitness scope product (originalOrdinal group) index global
+          nativeGlobalWitness scope (originalCarrier product) (originalOrdinal group) index global
         identity <- borrowedIdentity key (T.pack (originalVersion product))
           (T.pack (originalIfaceSha256 product)) (T.pack (originalProductSha256 product))
         pure (key,originalBinders group,NativeInventory.ExactHomeGroupBacking identity scope product group rows)
+    historical <- backingResult $ concat <$> traverse (historicalNativeRecords . snd) scopes
+    let historicalSeeds =
+          [(NativeInventory.borrowedGroupKey identity,certifiedGroupBinders evidence,
+            NativeInventory.HistoricalHomeGroupBacking identity (certifiedGroupGlobals evidence))
+          | (_,record) <- historical
+          , let identity = NativeInventory.certifiedNativeGroupBacking record
+                evidence = NativeInventory.certifiedNativeGroupEvidence record]
     priorSeeds <- fmap concat $ forM (maybe [] pure prior) $ \store ->
       forM (Map.toAscList (NativeInventory.certifiedNativeGroups store)) $ \(coordinate,record) -> do
         key <- nativeKey coordinate
@@ -893,7 +900,7 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
           ++ Map.toAscList (maybe Map.empty NativeInventory.certifiedNativeReferences prior)
     selected <- foldM (\known (identity,reference) -> insertStanding known (identity,NativeInventory.NativeWorldBinding reference))
       bindings originalReferences
-    groups <- foldM (admitGroup selected) Map.empty (priorSeeds ++ currentSeeds)
+    groups <- foldM (admitGroup selected) Map.empty (historicalSeeds ++ priorSeeds ++ currentSeeds)
     forM_ candidates $ \admission -> do
       let census = NativeInventory.admittedCandidateNativeCensus admission
           sources = Native.nativeCensusSourceOwners census
@@ -1002,6 +1009,7 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
         NativeInventory.CandidateHomeGroupBacking _ _ group ->
           backingResult (traverse candidateNativeGlobalWitness (Native.nativeGroupGlobals group)) >>= traverse recordedWitness
         NativeInventory.ExactHomeGroupBacking _ _ _ _ witnesses -> traverse recordedWitness witnesses
+        NativeInventory.HistoricalHomeGroupBacking _ witnesses -> traverse recordedWitness witnesses
         NativeInventory.PriorHomeGroupBacking _ group -> traverse recordedWitness
           (certifiedGroupGlobals (NativeInventory.certifiedNativeGroupEvidence group))
       case Map.lookup key known of
@@ -1017,6 +1025,7 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
       Right (Left (NativeInventory.emittedModuleOwner module_,NativeInventory.emittedModuleSeals module_))
     backingIdentity _ (NativeInventory.CandidateHomeGroupBacking identity _ _) = Right (Right identity)
     backingIdentity _ (NativeInventory.ExactHomeGroupBacking identity _ _ _ _) = Right (Right identity)
+    backingIdentity _ (NativeInventory.HistoricalHomeGroupBacking identity _) = Right (Right identity)
     backingIdentity _ (NativeInventory.PriorHomeGroupBacking _ group) =
       Right (Right (NativeInventory.certifiedNativeGroupBacking group))
     classify selected row = do

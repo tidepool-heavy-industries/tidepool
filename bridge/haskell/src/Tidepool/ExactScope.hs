@@ -28,7 +28,7 @@ module Tidepool.ExactScope
   , revalidateExactScopesAtWithOutputs
   , extendExactExecutionSources, extendExactExecutionSourcesWithinBudget
   , scopeExecutionNativeOwners
-  , scopeAvailableOriginalProducts, scopeAvailableNativeGroupObservations, scopeNativeOriginalResolution
+  , scopeAvailableOriginalProducts, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, originalCarrier, scopeNativeOriginalResolution
   , originalGroupFromProjected, originalGroupFromCandidate
   , WorldInputFacts, CapturedWorldSources, WorldSourceRoot
   , WorldBinding, WorldBindingRow, worldInputsBindingScope, worldInputsBindings
@@ -141,6 +141,8 @@ data ExactScope = ExactScope
   , scopeInputs :: AdmittedScopeInputs
   , ownedScopeLexical :: [((String, String), [(String, String)])]
   , ownedScopeProducts :: [ExactScopeOriginal]
+  , ownedScopeHistoricalGroups :: [(Native.HomeOwner, [NativeGroupObservation])]
+  , ownedScopeOriginalResolutions :: NativeResolutionIndex
   , ownedScopeExecutionGraphs :: [ExecutionSourceGraph]
   , ownedScopeExecutionOwners :: [ExecutionSourceRef]
   , ownedScopePurpose :: ExactScopePurpose
@@ -431,7 +433,6 @@ data NativeAvailability = FullCarrier | IssuedGroups [ExactOriginalGroup]
   deriving (Eq, Show)
 data AdmittedOriginalCensus = AdmittedOriginalCensus
   FilePath String ExactProduct OriginalNativeCensus NativeAvailability
-  (Map.Map (Word,Word) NativeOriginalResolution)
   deriving (Eq, Show)
 
 -- Rust projects this association from its issued group authority. The receiving
@@ -629,7 +630,7 @@ scopeAvailableOriginalProducts :: ExactScope -> [ExactProduct]
 scopeAvailableOriginalProducts scope =
   [availableNativeProduct full availability
   | selected <- scopeProducts scope
-  , let AdmittedOriginalCensus _ _ full _ availability _ =
+  , let AdmittedOriginalCensus _ _ full _ availability =
           census Map.! (originalUnit selected,originalModule selected)]
   where AdmittedScopeInputs _ _ _ census _ = scopeInputs scope
 
@@ -641,75 +642,32 @@ scopeAvailableNativeGroupObservations scope = mapM available (scopeProducts scop
   where
     AdmittedScopeInputs _ _ _ census _ = scopeInputs scope
     available selected = do
-      AdmittedOriginalCensus _ _ full native availability _ <- maybe
+      admitted@(AdmittedOriginalCensus _ _ full _ availability) <- maybe
         (Left "admitted scope product lacks its authenticated native census") Right
         (Map.lookup (originalUnit selected, originalModule selected) census)
-      groups <- case availability of
-        FullCarrier -> Right (nativeCensusGroupObservations native)
-        IssuedGroups issued -> selectNativeCensusGroupObservations native (map originalOrdinal issued)
+      (_,groups) <- availableCensusGroups admitted
       pure (availableNativeProduct full availability, groups)
 
-scopeNativeOriginalResolution :: ExactScope -> ExactProduct -> Word -> Word
+-- Only versioned dependency edges can name these groups. They do not supply
+-- compiler Names, executable roots, or a module in the current namespace.
+scopeHistoricalNativeGroups :: ExactScope -> [(Native.HomeOwner, [NativeGroupObservation])]
+scopeHistoricalNativeGroups = ownedScopeHistoricalGroups
+
+originalCarrier :: ExactProduct -> Native.HomeOwner
+originalCarrier product = (originalUnit product,originalModule product,originalVersion product,
+  originalIfaceSha256 product,originalProductSha256 product)
+
+type NativeResolutionIndex = Map.Map (Native.HomeOwner,Word,Word) NativeOriginalResolution
+
+scopeNativeOriginalResolution :: ExactScope -> Native.HomeOwner -> Word -> Word
   -> Native.NativeGlobalObservation -> Either String (String,String,String,Word)
-scopeNativeOriginalResolution scope product ordinal index global = do
-  let AdmittedScopeInputs _ _ _ census _ = scopeInputs scope
-      key = (originalUnit product,originalModule product)
-  AdmittedOriginalCensus _ _ full _ _ resolutions <- maybe
-    (Left "native Original resolution lacks its admitted source census") Right (Map.lookup key census)
-  unless (product {originalGroups=[]} == full {originalGroups=[]})
-    (Left "native Original resolution has another source carrier")
+scopeNativeOriginalResolution scope owner ordinal index global = do
   resolution <- maybe (Left "native Original resolution is absent") Right
-    (Map.lookup (ordinal,index) resolutions)
+    (Map.lookup (owner,ordinal,index) (ownedScopeOriginalResolutions scope))
   unless (resolutionBinder resolution == Native.nativeGlobalIdentity global
       && resolutionImport resolution == Native.nativeGlobalImport global)
     (Left "native Original resolution differs from its exact global observation")
   pure (resolutionTarget resolution)
-
-admitNativeOriginalResolutions :: Map.Map InterfaceOwner AdmittedOriginalCensus
-  -> [NativeOriginalResolution] -> Either String (Map.Map InterfaceOwner AdmittedOriginalCensus)
-admitNativeOriginalResolutions census offered = do
-  let rows = Map.fromList [(resolutionSource row,row) | row <- offered]
-  unless (Map.size rows == length offered)
-    (Left "duplicate native Original resolution source observation")
-  unmatched <- foldM matchCensus rows (Map.elems census)
-  unless (Map.null unmatched)
-    (Left "native Original resolutions differ from available census observations")
-  let byOwner = Map.fromListWith Map.union
-        [((unit,name),Map.singleton (ordinal,index) row)
-        | row <- offered, let (unit,name,_,ordinal,index) = resolutionSource row]
-  pure (Map.mapWithKey (\key (AdmittedOriginalCensus path sha full native availability _) ->
-    AdmittedOriginalCensus path sha full native availability (Map.findWithDefault Map.empty key byOwner)) census)
-  where
-    matchCensus rows (AdmittedOriginalCensus _ _ full native availability _) = do
-      groups <- case availability of
-        FullCarrier -> Right (nativeCensusGroupObservations native)
-        IssuedGroups issued -> selectNativeCensusGroupObservations native (map originalOrdinal issued)
-      foldM (matchGroup full) rows groups
-    matchGroup full rows group = foldM (matchGlobal full (Native.nativeGroupOrdinal group))
-      rows (zip [0..] (Native.nativeGroupGlobals group))
-    matchGlobal full ordinal rows (index,global) = case Native.nativeGlobalImport global of
-      Native.NativeOriginalBindingImport{} -> do
-        let source = (originalUnit full,originalModule full,originalVersion full,ordinal,index)
-        row <- maybe (Left "native Original resolutions differ from available census observations") Right
-          (Map.lookup source rows)
-        unless (resolutionImport row == Native.nativeGlobalImport global
-            && resolutionBinder row == Native.nativeGlobalIdentity global)
-          (Left "native Original resolution differs from its exact binding pairs or binder")
-        let (unit,name,version,targetOrdinal) = resolutionTarget row
-        AdmittedOriginalCensus _ _ target native availability _ <- maybe
-          (Left "native Original resolution target lacks its admitted census") Right
-          (Map.lookup (unit,name) census)
-        group <- case selectNativeCensusGroups native [targetOrdinal] of
-          Right [group] -> Right group
-          _ -> Left "native Original resolution target lacks its exact available group binder"
-        let available = case availability of
-              FullCarrier -> True
-              IssuedGroups issued -> any ((== targetOrdinal) . originalOrdinal) issued
-        unless (originalVersion target == version
-            && available && resolutionBinder row `elem` originalBinders group)
-          (Left "native Original resolution target lacks its exact available group binder")
-        pure (Map.delete source rows)
-      _ -> Right rows
 
 availableNativeProduct :: ExactProduct -> NativeAvailability -> ExactProduct
 availableNativeProduct full FullCarrier = full
@@ -728,6 +686,8 @@ validateNativeSelection selected full census availability = do
 newtype NativeOrdinalSelection = NativeOrdinalSelection [Word]
 
 data OfferedNativeAvailability = OfferedFullCarrier | OfferedIssuedGroups NativeOrdinalSelection
+
+type OfferedHistoricalGroups = (Native.HomeOwner, (FilePath,String), NativeOrdinalSelection)
 
 type OfferedNativeProduct = (ExactProduct, NativeOrdinalSelection, (FilePath,String), OfferedNativeAvailability, NativeInputClassification)
 
@@ -753,13 +713,110 @@ admitOriginalCensusUsing readFacts producer evidence offered = Map.fromList <$> 
       OfferedIssuedGroups (NativeOrdinalSelection ordinals) ->
         IssuedGroups <$> either fail pure (selectNativeCensusGroups native ordinals)
     let full = selected {originalGroups=nativeCensusExactGroups native}
-    pure (key,AdmittedOriginalCensus path sha full native availability Map.empty))
+    pure (key,AdmittedOriginalCensus path sha full native availability))
+
+type CensusSelection = (OriginalNativeCensus,[NativeGroupObservation])
+
+admitHistoricalGroups :: (FilePath -> String -> IO OriginalNativeCensus)
+  -> Map.Map InterfaceOwner ExactInterfaceEvidence -> [OfferedHistoricalGroups] -> IO [CensusSelection]
+admitHistoricalGroups readCensus evidence = mapM admit
+  where
+    admit (owner@(unit,name,_,iface,_),(path,sha),NativeOrdinalSelection ordinals) = do
+      census <- readCensus path sha
+      unless (nativeCensusOwner census == owner) (fail "historical native census differs from its exact carrier")
+      canonical <- maybe (fail "historical native census lacks canonical certification") pure
+        (nativeCensusCanonicalCertificate census)
+      case Map.lookup (unit,name) evidence of
+        Just (ModuleInterfaceEvidence proof) | canonicalCertificateSha256 proof == canonical ->
+          unless (certificateInterface (canonicalFacts proof) == iface
+            && nativeCensusRequirements census == canonicalRequirements proof)
+            (fail "historical native census differs from its canonical certification")
+        _ -> pure ()
+      groups <- either fail pure (selectNativeCensusGroupObservations census ordinals)
+      pure (census,groups)
+
+availableCensusGroups :: AdmittedOriginalCensus -> Either String CensusSelection
+availableCensusGroups (AdmittedOriginalCensus _ _ _ census availability) = do
+  groups <- case availability of
+    FullCarrier -> Right (nativeCensusGroupObservations census)
+    IssuedGroups issued -> selectNativeCensusGroupObservations census (map originalOrdinal issued)
+  pure (census,groups)
+
+-- An inherited edge retains the physical carrier of its destination. Only
+-- authenticated edges from available direct groups can introduce history.
+admitNativeDependencies :: Map.Map InterfaceOwner AdmittedOriginalCensus -> [CensusSelection]
+  -> [NativeOriginalResolution] -> Either String NativeResolutionIndex
+admitNativeDependencies direct historical offered = do
+  current <- traverse availableCensusGroups (Map.elems direct)
+  let selections = current ++ historical
+      physicalKey (unit,name,version,_,_) = (unit,name,version)
+      carriers = Map.fromList [(physicalKey owner,owner) | (census,_) <- selections, let owner = nativeCensusOwner census]
+      groupRows inputs = [((nativeCensusOwner census,Native.nativeGroupOrdinal group),group)
+        | (census,groups) <- inputs, group <- groups]
+      directGroups = Map.fromList (groupRows current)
+      oldGroups = Map.fromList (groupRows historical)
+      allGroups = Map.union directGroups oldGroups
+      historicalKeys = Map.keysSet oldGroups
+      historicalVersions = Set.fromList [physicalKey (nativeCensusOwner census) | (census,_) <- historical]
+      offeredIndex = Map.fromList [(resolutionSource row,row) | row <- offered]
+      matchGroup fromHistory census sources group = do
+        let carrier@(unit,name,version,_,_) = nativeCensusOwner census
+            ordinal = Native.nativeGroupOrdinal group
+            requireTarget errorText key binder = do
+              unless (maybe False (elem binder . Native.nativeGroupBinders) (Map.lookup key allGroups))
+                (Left errorText)
+              pure [key | Set.member key historicalKeys]
+        edges <- forM (zip [0..] (Native.nativeGroupGlobals group)) $ \(index,global) ->
+          case Native.nativeGlobalImport global of
+            observation@Native.NativeOriginalBindingImport{} -> do
+              row <- maybe (Left "native Original resolutions differ from available census observations") Right
+                (Map.lookup (unit,name,version,ordinal,index) offeredIndex)
+              let binder = Native.nativeGlobalIdentity global
+              unless (resolutionImport row == observation && resolutionBinder row == binder)
+                (Left "native Original resolution differs from its exact binding pairs or binder")
+              let (u,m,v,targetOrdinal) = resolutionTarget row
+              target <- maybe (Left "native Original resolution target lacks its admitted census") Right
+                (Map.lookup (u,m,v) carriers)
+              children <- requireTarget "native Original resolution target lacks its exact available group binder"
+                (target,targetOrdinal) binder
+              pure (children,[((carrier,ordinal,index),row)])
+            Native.NativeSourceImport u m v targetOrdinal binder
+              | fromHistory || Set.member (u,m,v) historicalVersions -> do
+                target <- maybe (Left "native source dependency lacks its sealed destination carrier") Right
+                  (Map.lookup (u,m,v) sources)
+                children <- requireTarget "native source dependency lacks its sealed destination group or binder"
+                  (target,targetOrdinal) binder
+                pure (children,[])
+            _ -> pure ([],[])
+        pure ((carrier,ordinal),concatMap fst edges,concatMap snd edges)
+      match fromHistory (census,groups) =
+        let sources = Map.fromList [(physicalKey owner,owner) | owner <- Native.nativeCensusSourceOwners census]
+        in traverse (matchGroup fromHistory census sources) groups
+      visit _ seen [] = seen
+      visit edges seen (key:rest)
+        | Set.member key seen = visit edges seen rest
+        | otherwise = visit edges (Set.insert key seen) (Map.findWithDefault [] key edges ++ rest)
+  unless (Map.disjoint oldGroups directGroups)
+    (Left "historical native groups overlap the direct selection")
+  unless (length offered == Map.size offeredIndex) (Left "duplicate native Original resolution source observation")
+  unless (all (\(census,_) -> let owner = nativeCensusOwner census in Map.lookup (physicalKey owner) carriers == Just owner)
+      selections) (Left "conflicting exact native carrier seals for one version")
+  currentRows <- concat <$> traverse (match False) current
+  historicalRows <- concat <$> traverse (match True) historical
+  let dependencies = Map.fromList [(key,edges) | (key,edges,_) <- historicalRows]
+      roots = concat [edges | (_,edges,_) <- currentRows]
+      matched = Map.fromList (concat [rows | (_,_,rows) <- currentRows ++ historicalRows])
+  unless (Map.size matched == Map.size offeredIndex)
+    (Left "native Original resolutions differ from available census observations")
+  unless (visit dependencies Set.empty roots == historicalKeys)
+    (Left "historical native groups exceed the reached source closure")
+  pure matched
 
 selectedCensusProducts :: [OfferedNativeProduct] -> Map.Map InterfaceOwner AdmittedOriginalCensus -> IO [ExactScopeOriginal]
 selectedCensusProducts offered admitted = forM offered $ \(product,NativeOrdinalSelection ordinals,_,_,classify) -> do
   let key = (originalUnit product,originalModule product)
   case Map.lookup key admitted of
-    Just (AdmittedOriginalCensus _ _ full census availability _) -> do
+    Just (AdmittedOriginalCensus _ _ full census availability) -> do
       groups <- either fail pure (selectNativeCensusGroups census ordinals)
       let selected = product {originalGroups=groups}
       validateNativeSelection selected full census availability
@@ -888,7 +945,7 @@ validateInputClosure producer inputs products = do
     unless (Map.lookup key seals == Just (originalIfaceSha256 product') && hasCore)
       (fail "exact interface evidence is incomplete or lacks native module proof")
   let AdmittedScopeInputs _ _ _ census _ = inputs
-  forM_ (Map.toAscList census) $ \(key,AdmittedOriginalCensus _ _ full native availability _) ->
+  forM_ (Map.toAscList census) $ \(key,AdmittedOriginalCensus _ _ full native availability) ->
     case [product' | product' <- products, (originalUnit product',originalModule product') == key] of
       [selected] -> validateNativeSelection selected full native availability
       _ -> fail "admitted native census lacks its unique scope product"
@@ -1503,7 +1560,7 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
        timeDetailPhase timing "exact_scope" "read" $ do
         acquisition <- try (do
           unless (isAbsolute path) (fail "exact scope path must be absolute")
-          ((bytes,(offered,descriptors,interfaceEvidence,nativeDescriptors,acquisition,resolutions)),envelope) <-
+          ((bytes,(offered,descriptors,interfaceEvidence,nativeDescriptors,acquisition,resolutions,historicalDescriptors)),envelope) <-
             captureRequestInputs Nothing $ \readInput -> do
               bytes <- readInput path (4 * 1024 * 1024)
               decoded <- timeDetailPhase timing "exact_scope" "decode" $ case deserialiseFromBytes decodeScope (BL.fromStrict bytes) of
@@ -1518,7 +1575,7 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
                 emptyCapturedOriginalContent retained
           case acquisition of
             FreshFiles -> pure ()
-            ContinueOwnedOriginals _ -> validateOwnedInputImages offered descriptors interfaceEvidence nativeDescriptors images
+            ContinueOwnedOriginals _ -> validateOwnedInputImages offered descriptors interfaceEvidence nativeDescriptors historicalDescriptors images
           base <- case acquisition of
             FreshFiles -> pure envelope
             ContinueOwnedOriginals _ -> do
@@ -1558,12 +1615,15 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
            forM_ products $ \product -> do
              _ <- readVerified (originalProductPath product) (64 * 1024 * 1024) (originalProductSha256 product)
              pure ()
-           observedCensus <- admitOriginalCensusUsing (\artifact sha -> do
-             token <- readToken artifact (32 * 1024 * 1024)
-             either fail pure (checkArtifactSeal sha token)
-             memoOriginalFact counts timing "original_inputs.census" nativeState sha
-               (decodeOriginalNativeCensusBody sha token)) producer evidence nativeDescriptors
-           census <- either fail pure (admitNativeOriginalResolutions observedCensus resolutions)
+           let readCensus artifact sha = do
+                 token <- readToken artifact (32 * 1024 * 1024)
+                 either fail pure (checkArtifactSeal sha token)
+                 memoOriginalFact counts timing "original_inputs.census" nativeState sha
+                   (decodeOriginalNativeCensusBody sha token)
+           census <- admitOriginalCensusUsing readCensus producer evidence nativeDescriptors
+           history <- admitHistoricalGroups readCensus evidence historicalDescriptors
+           matches <- either fail pure (admitNativeDependencies census history resolutions)
+           let historical = [(nativeCensusOwner source,groups) | (source,groups) <- history]
            selectedProducts <- selectedCensusProducts nativeDescriptors census
            roots <- extendAdmittedPackageImportsWithFacts (\(iface,artifact,sha) -> do
              payload <- readVerified artifact (4 * 1024 * 1024) sha
@@ -1574,7 +1634,7 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
            let AdmittedScopeInputs order admitted _ _ _ = makeScopeInputs rows evidence roots
                inputs = AdmittedScopeInputs order admitted roots census Nothing
                sha = digest bytes
-               scope = ExactScope path sha producer semantic inputs lexical selectedProducts graphs references
+               scope = ExactScope path sha producer semantic inputs lexical selectedProducts historical matches graphs references
                  purpose types Set.empty (Set.fromList (map fst published)) (Set.fromList (concatMap snd published))
            case acquisition of
              FreshFiles -> forM_ (scopeValueInterfaces scope) $ \iface -> do
@@ -2215,12 +2275,14 @@ data OfferedScope = OfferedScope String String [(ExactIfaceArtifact,FilePath,Str
 
 validateOwnedInputImages :: OfferedScope -> [(String,FilePath)]
   -> [((String,String),ParsedInterfaceEvidence)] -> [OfferedNativeProduct]
-  -> [OriginalInputImage] -> IO ()
-validateOwnedInputImages (OfferedScope producer _ rows _ products _ _ _ _) graphs evidence census images = do
+  -> [OfferedHistoricalGroups] -> [OriginalInputImage] -> IO ()
+validateOwnedInputImages (OfferedScope producer _ rows _ products _ _ _ _) graphs evidence census historical images = do
   unless (Set.size (Set.fromList [key | OriginalInputImage _ key _ _ <- images]) == length images)
     (fail "selected exact scope has conflicting original image owners")
   let parts = [(kind,originalInputPath reference,originalInputSha256 reference)
         | OriginalInputImage _ _ _ inputs <- images, (kind,reference) <- inputs]
+      historicalParts = [((unit,name),(InputCensus,path,sha))
+        | ((unit,name,_,_,_),(path,sha),_) <- historical]
       expected = [(kind,path,sha) | (iface,packages,packageSha) <- rows
         , (kind,path,sha) <- [(InputInterface,exactPath iface,exactSha256 iface),(InputPackages,packages,packageSha)]]
         ++ concat [case proof of
@@ -2230,6 +2292,7 @@ validateOwnedInputImages (OfferedScope producer _ rows _ products _ _ _ _) graph
             _ -> [] | (_,proof) <- evidence]
         ++ [(InputNative,originalProductPath product,originalProductSha256 product) | product <- products]
         ++ [(InputCensus,path,sha) | (_,_,(path,sha),_,_) <- census]
+        ++ map snd historicalParts
         ++ [(InputGraph,path,sha) | (sha,path) <- graphs]
       ownedParts = [((exactUnit iface,exactModule iface),(kind,path,sha)) | (iface,packages,packageSha) <- rows
         , (kind,path,sha) <- [(InputInterface,exactPath iface,exactSha256 iface),(InputPackages,packages,packageSha)]]
@@ -2239,12 +2302,11 @@ validateOwnedInputImages (OfferedScope producer _ rows _ products _ _ _ _) graph
             _ -> [] | (key,proof) <- evidence]
         ++ [((originalUnit product,originalModule product),(InputNative,originalProductPath product,originalProductSha256 product)) | product <- products]
         ++ [((originalUnit product,originalModule product),(InputCensus,path,sha)) | (product,_,(path,sha),_,_) <- census]
-      byOwner = Map.fromListWith Set.union [(key,Set.singleton part) | (key,part) <- ownedParts]
-      owners = Set.fromList [(exactUnit iface,exactModule iface) | (iface,_,_) <- rows]
+      byOwner = Map.fromListWith Set.union [(key,Set.singleton part) | (key,part) <- ownedParts ++ historicalParts]
   unless (Set.fromList parts == Set.fromList expected)
     (fail "owned original images differ from the receiving exact input projection")
   forM_ images $ \(OriginalInputImage issued key _ inputs) -> do
-    unless (issued == producer && key `Set.member` owners)
+    unless (issued == producer && Map.member key byOwner)
       (fail "owned original image has another compiler producer or owner")
     let supplied = Set.fromList [(kind,originalInputPath reference,originalInputSha256 reference)
           | (kind,reference) <- inputs, kind /= InputGraph]
@@ -4300,12 +4362,12 @@ decodeNativeOriginalResolution = do
       pure value
 
 decodeScope :: Decoder s (OfferedScope, [(String, FilePath)], [((String,String),ParsedInterfaceEvidence)],
-  [OfferedNativeProduct],InputAcquisition,[NativeOriginalResolution])
+  [OfferedNativeProduct],InputAcquisition,[NativeOriginalResolution],[OfferedHistoricalGroups])
 decodeScope = do
   count <- decodeListLen
   magic <- string
   version <- string
-  unless (magic == "TPEXACTSCOPE" && version == "17" && count == 12)
+  unless (magic == "TPEXACTSCOPE" && version == "18" && count == 13)
     (fail "unsupported exact scope")
   semantic <- digestField
   producer <- digestField
@@ -4413,8 +4475,16 @@ decodeScope = do
   unique "published source roots" (map fst published)
   acquisition <- decodeInputAcquisition
   resolutions <- bounded 65536 decodeNativeOriginalResolution
+  historical <- bounded 4096 $ do
+    array 7
+    carrier <- (,,,,) <$> nonempty <*> nonempty <*> canonicalDigest <*> canonicalDigest <*> canonicalDigest
+    certificate <- array 2 >> (,) <$> absolute <*> canonicalDigest
+    selected@(NativeOrdinalSelection ordinals) <- nativeOrdinals "historical"
+    when (null ordinals) (fail "empty historical native group selection")
+    pure (carrier,certificate,selected)
+  unique "historical native carrier versions" [(unit,name,version) | ((unit,name,version,_,_),_,_) <- historical]
   pure (OfferedScope producer semantic interfaces lexical products executionOwners
-    checkedPurpose requestTypes published, descriptors, interfaceEvidence, nativeProducts,acquisition,resolutions)
+    checkedPurpose requestTypes published, descriptors, interfaceEvidence, nativeProducts,acquisition,resolutions,historical)
   where
     nativeOrdinals role = do
       ordinals <- bounded 65536 decodeWord

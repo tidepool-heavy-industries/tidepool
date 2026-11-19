@@ -129,6 +129,7 @@ data AdmittedHomeGroupBacking
   = EmittedHomeGroupBacking !AdmittedEmittedModule !ProjectedGroup
   | CandidateHomeGroupBacking !BorrowedBackingIdentity !AdmittedSourceCandidate !NativeGroupObservation
   | ExactHomeGroupBacking !BorrowedBackingIdentity !ExactScope !ExactProduct !ExactOriginalGroup ![GlobalWitnessFor WorldOriginalReference]
+  | HistoricalHomeGroupBacking !BorrowedBackingIdentity ![GlobalWitnessFor WorldOriginalReference]
   | PriorHomeGroupBacking !CertifiedStageNativeStore !CertifiedNativeGroup
 
 data AdmittedHomeGroup = AdmittedHomeGroup

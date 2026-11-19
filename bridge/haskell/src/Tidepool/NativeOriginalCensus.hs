@@ -3,7 +3,7 @@
 -- | Read-only projection of an already-issued TPHOMEOWNERS v6/v7 certificate.
 -- The constructor is private so callers cannot mint or alter native evidence.
 module Tidepool.NativeOriginalCensus
-  ( OriginalNativeCensus
+  ( OriginalNativeCensus, HomeOwner
   , readOriginalNativeCensus, readOriginalNativeCensusWith, decodeOriginalNativeCensusBody
   , nativeCensusOwner, nativeCensusSourceOwners
   , ExactOriginalGroup(..), nativeCensusExactGroups, selectNativeCensusGroups, nativeCensusSelectionMatches
