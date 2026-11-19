@@ -1808,7 +1808,7 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
     requireCorrupt (Just "world declaration facade has another selected interface artifact") "world-crossed-declaration-interface"
       (packet 6 (restorationWithLexical 6 context primary emptyBinding changedRoot)
         primary changedPairs base [] acquisition emptyBinding)
-    (hasOriginal,interface,selection) <- worldFixturePrimaryBinding blockPairs primary (unit,name)
+    interface <- worldFixturePrimaryInterface blockPairs primary (unit,name)
     let row digest = TList [text unit,text name,TBytes digest,TBytes (encodeDeclarationExports [])]
         requestSurface specs rows = encode (TList [TString "TPCWLEX3",TList [],TNull
           ,TList [TInt 0,text observationFragment,TList (map text specs),TNull],TList rows])
@@ -1823,27 +1823,37 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
       requireCorrupt (Just reason) ("world-request-facade-" ++ label)
         (packet 6 (restorationWithLexical 6 context primary emptyBinding root)
           primary pairs base [] acquisition emptyBinding)
-    let installed moduleName artifact selected = TList [text unit,text moduleName,TBytes artifact,TBytes selected]
-        goodRow = installed name interface selection
+  bindings <- forM selectedOwners $ \key -> do
+    binding <- worldFixturePrimaryBinding blockPairs primary key
+    pure (key,binding)
+  let sourceOnly = [(key,artifact,selection) | (key,(False,artifact,selection)) <- bindings]
+      originals = [(key,artifact,selection) | (key,(True,artifact,selection)) <- bindings]
+      wrongBinding = "installed declaration facade differs from its selected interface-only binding"
+      installed unit name artifact selection = TList [text unit,text name,TBytes artifact,TBytes selection]
+      surface lines' rows = encode (TList [TString "TPCWLEX4",TList (map text lines'),TNull,TNull,TList [],TList rows])
+      refuseInstalled (label,body,reason) = do
+        root <- worldFixtureCID body
+        pairs <- reachable [primary,emptyBinding,root] ((root,body):blockPairs)
+        requireCorrupt (Just reason) ("world-installed-facade-" ++ label)
+          (packet 6 (restorationWithLexical 6 context primary emptyBinding root)
+            primary pairs base [] acquisition emptyBinding)
+  when (isNothing published && null sourceOnly)
+    (fail "installed selection mutation needs a genuine interface-only source binding")
+  forM_ (take 1 sourceOnly) $ \((unit,name),interface,selection) -> do
+    let goodRow = installed unit name interface selection
         imported = "import " ++ name
-        surface lines' rows = encode (TList [TString "TPCWLEX4",TList (map text lines'),TNull,TNull,TList [],TList rows])
-        wrongBinding = "installed declaration facade differs from its selected interface-only binding"
-        wrongRole = if hasOriginal then wrongBinding else "protected declaration facade lacks its selected lexical Join"
         missing = "NeverSelected"
     forM_ [("empty",surface [imported] [],"empty installed declaration projection")
           ,("duplicate",surface [imported] [goodRow,goodRow],"unordered or repeated installed declaration owners")
           ,("unimported",surface [] [goodRow],"installed declaration facade lacks its published source import")
           ,("qualified-only",surface ["import qualified " ++ name] [goodRow],"installed declaration facade lacks its published source import")
-          ,("absent",surface ["import " ++ missing] [installed missing interface selection],"world declaration facade has no primary selected role")
-          ,("artifact",surface [imported] [installed name (BS.map (xor 1) interface) selection],wrongBinding)
-          ,("selection",surface [imported] [installed name interface (BS.map (xor 1) selection)],wrongBinding)
-          ,("ordinary-role",surface [imported] [goodRow],wrongRole)
-          ] $ \(label,body,reason) -> do
-      root <- worldFixtureCID body
-      pairs <- reachable [primary,emptyBinding,root] ((root,body):blockPairs)
-      requireCorrupt (Just reason) ("world-installed-facade-" ++ label)
-        (packet 6 (restorationWithLexical 6 context primary emptyBinding root)
-          primary pairs base [] acquisition emptyBinding)
+          ,("absent",surface ["import " ++ missing] [installed unit missing interface selection],"world declaration facade has no primary selected role")
+          ,("artifact",surface [imported] [installed unit name (BS.map (xor 1) interface) selection],wrongBinding)
+          ,("selection",surface [imported] [installed unit name interface (BS.map (xor 1) selection)],wrongBinding)
+          ,("source-role",surface [imported] [goodRow],"protected declaration facade lacks its selected lexical Join")
+          ] refuseInstalled
+  forM_ (take 1 originals) $ \((unit,name),artifact,selection) ->
+    refuseInstalled ("original-role",surface ["import " ++ name] [installed unit name artifact selection],wrongBinding)
   withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> scopedRunGhc compiler $ do
     environment <- getSession
     let template = "module LexicalCell where\n{{CELL_IMPORTS}}\n{{CELL_DECLS}}\ncell = do { {{CELL_BODY}} }\n"
