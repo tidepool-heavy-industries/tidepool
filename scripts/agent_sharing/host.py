@@ -1,5 +1,6 @@
 """Stage a Persona workspace and use its selected production package for lifecycle operations."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -347,14 +348,25 @@ def stop(root: Path, entry: Path, *, admitted: dict | None = None, deadline: flo
         preserve_attempt_stop(root)
     report = root / "stop.json"
     log = root / "stop.log"
-    if report.exists():
-        try:
+
+    def release_after_observation(*, cli_failed=False):
+        # Restart can select a new compiler before its host issues the next epoch.
+        lock = Path(owner["run_root"]) / "run-administration.owner.lock"
+        with lock.open("rb") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
             proof = capacity_evidence(root, owner)
-        except EVIDENCE_ERRORS:
-            pass
-        else:
+            if cli_failed and proof["settlement"] != "failed":
+                raise ValueError("stop exit disagrees with its settlement receipt")
             key.unlink(missing_ok=True)
             return proof
+
+    if report.exists():
+        try:
+            return release_after_observation()
+        except BlockingIOError:
+            raise
+        except EVIDENCE_ERRORS:
+            pass
     if report.exists() or log.exists():
         attempt = uuid.uuid4().hex
         for previous in (report, log):
@@ -366,13 +378,9 @@ def stop(root: Path, entry: Path, *, admitted: dict | None = None, deadline: flo
         if not report.is_file():
             raise
         # The CLI also exits nonzero after a physically settled application failure.
-        proof = capacity_evidence(root, owner)
-        if proof["settlement"] != "failed":
-            raise
+        return release_after_observation(cli_failed=True)
     else:
         try:
-            proof = capacity_evidence(root, owner)
+            return release_after_observation()
         except UnavailableEvidence as error:
             raise RuntimeError(str(error)) from error
-    key.unlink(missing_ok=True)
-    return proof

@@ -251,26 +251,32 @@ def capacity_evidence(root, admitted):
     report = root / "stop.json"
     contents = report.read_bytes()
     stop = lifecycle_value(parse(report, contents), "stop", admitted)
-    if stop.get("outcome") == "failed":
-        primary, cleanup = stop["primary"], stop["cleanup"]
-        require(primary["kind"] == "cleanup" and primary["stage"] == "host_cleanup"
-                and cleanup["outcome"] == "failed" and cleanup["stage"] == "host_cleanup",
-                "stop failed outside host application cleanup")
-        require(generation is not None, "no issued generation for the failed stop")
+    cleanup = stop["cleanup"]
+    if generation is not None:
         launch = read(owned(run_root, run_root / "launch.json"))
         match(launch["version"], 2, "launch schema")
         match(launch["run_id"], admitted["run_id"], "launch run")
         match(launch["workspace"], str(root / "workspace"), "launch workspace")
         match(launch["session"], read(root / "trial.json")["session"], "launch session")
-        stages = ["host_stop", "host_release", "compiler_retirement", "tmux_removal"]
-        if launch.get("run_resources") is not None:
-            stages = ["resource_observation", *stages, "run_slice_retirement"]
-        match(cleanup["confirmed_stages"], stages, "physically released shutdown stages")
-        compiler = read(owned(run_root, run_root / "compiler-owner.json"))
+        resources = launch.get("run_resources")
+        if resources is not None:
+            match(resources["run_id"], admitted["run_id"], "selected run slice")
+        pointer = owned(run_root, run_root / "compiler-owner.json")
+        compiler = read(pointer)
         match(compiler["version"], 1, "compiler owner schema")
         owner = str(UUID(compiler["owner"]))
         match(owned(run_root, absolute(cleanup["compiler_owner"], "retired compiler owner")),
               run_root / "compiler-owners" / owner, "retired compiler owner")
+    if stop.get("outcome") == "failed":
+        primary = stop["primary"]
+        require(primary["kind"] == "cleanup" and primary["stage"] == "host_cleanup"
+                and cleanup["outcome"] == "failed" and cleanup["stage"] == "host_cleanup",
+                "stop failed outside host application cleanup")
+        require(generation is not None, "no issued generation for the failed stop")
+        stages = ["host_stop", "host_release", "compiler_retirement", "tmux_removal"]
+        if resources is not None:
+            stages = ["resource_observation", *stages, "run_slice_retirement"]
+        match(cleanup["confirmed_stages"], stages, "physically released shutdown stages")
         receipt = read_shutdown(admitted, generation, cleanup["host_shutdown_receipt"])
         forest = forest_components(receipt)
         require(forest is not None and all(row["outcome"] == "confirmed" for row in forest)
@@ -284,7 +290,12 @@ def capacity_evidence(root, admitted):
         settlement, _ = _stop_at_latest_generation(root, admitted, generation)
         if settlement != "confirmed":
             raise UnavailableEvidence("owner did not confirm trial cleanup")
+        if generation is not None:
+            match(cleanup.get("run_slice_retired"), resources["slice"] if resources is not None else None,
+                  "retired run slice")
     match(report.read_bytes(), contents, "stop report during capacity observation")
+    if generation is not None:
+        match(read(pointer), compiler, "compiler owner during capacity observation")
     match(latest_generation(run_root), generation, "host generation during capacity observation")
     return {"outcome": "released", "run_id": admitted["run_id"], "host_generation": generation,
             "settlement": settlement, "stop_sha256": hashlib.sha256(contents).hexdigest()}

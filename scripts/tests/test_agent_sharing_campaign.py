@@ -136,7 +136,7 @@ class CampaignTests(unittest.TestCase):
             marker = workspace / ".exomonad/sessions" / session / "run-id"
             marker.parent.mkdir(parents=True)
             marker.write_text(run)
-            campaign.write(owner / "launch.json", {"run_id": run, "workspace": str(workspace), "session": session})
+            campaign.write(owner / "launch.json", {"version": 2, "run_id": run, "workspace": str(workspace), "session": session})
             campaign.write(work / "trial.json", {**campaign.read(work / "trial.json"), "session": session,
                 "exe": str(entry), "key": str(root / (session + ".key"))})
             (work / "init.log").touch()

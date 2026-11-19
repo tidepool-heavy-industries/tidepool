@@ -1,5 +1,6 @@
 """Bounded lifecycle regressions using a stalled CLI and durable owner coordinates."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -17,9 +18,12 @@ from agent_sharing import campaign, evidence, host
 
 
 def stop_receipt(run_root, generation):
+    (run_root / "run-administration.owner.lock").touch()
+    owner = str(uuid.uuid5(uuid.NAMESPACE_URL, str(run_root)))
+    campaign.write(run_root / "compiler-owner.json", {"version": 1, "owner": owner})
     cleanup = {key: True for key in evidence.CLEANUP_FLAGS}
     path = run_root / "host-shutdown" / f"{generation}.json"
-    cleanup.update(compiler_owner=str(run_root / "compiler-owners/worker"), host_shutdown_receipt=str(path))
+    cleanup.update(compiler_owner=str(run_root / "compiler-owners" / owner), host_shutdown_receipt=str(path))
     return {"schema": 1, "kind": "exomonad-lifecycle", "operation": "stop", "result": {"outcome": "succeeded",
             "value": {"kind": "stopped", "run_id": run_root.name, "run_root": str(run_root), "cleanup": cleanup}}}
 
@@ -40,6 +44,7 @@ class HostDeadlineTests(unittest.TestCase):
             run_id, compiler = str(uuid.uuid4()), str(uuid.uuid4())
             owner = root / "tidepool/exomonad/runs" / run_id
             owner.mkdir(parents=True)
+            (owner / "run-administration.owner.lock").touch()
             session = "sharing-" + "0" * 32
             workspace = root / "workspace"
             marker = workspace / ".exomonad/sessions" / session / "run-id"
@@ -80,6 +85,13 @@ class HostDeadlineTests(unittest.TestCase):
                 self.assertEqual(command.call_count, 1)
             self.assertFalse(key.exists())
             self.assertEqual(evidence.stop_evidence(root, admitted)[0], "failed")
+            key.touch()
+            with (owner / "run-administration.owner.lock").open("rb") as restart, patch.object(host, "_run") as cli:
+                fcntl.flock(restart, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    host.stop(root, entry, admitted=admitted)
+                self.assertTrue(key.exists())
+                cli.assert_not_called()
             for field, wrong, reason in (("confirmed_stages", stages[:-1], "shutdown stages"),
                                         ("compiler_owner", str(owner / "compiler-owners" / str(uuid.uuid4())), "retired compiler"),
                                         ("host_shutdown_receipt", str(path.with_name("2.json")), "last issued")):
@@ -89,7 +101,7 @@ class HostDeadlineTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, reason):
                         evidence.capacity_evidence(root, admitted)
             campaign.write(root / "stop.json", report)
-            campaign.write(owner / "launch.json", {**launch, "run_resources": {"slice": "run.slice"}})
+            campaign.write(owner / "launch.json", {**launch, "run_resources": {"run_id": run_id, "slice": "run.slice"}})
             with self.assertRaisesRegex(ValueError, "shutdown stages"):
                 evidence.capacity_evidence(root, admitted)
             campaign.write(owner / "launch.json", launch)
@@ -99,6 +111,21 @@ class HostDeadlineTests(unittest.TestCase):
                 evidence.capacity_evidence(root, admitted)
             campaign.write(owner / "host-incarnation.json", {"version": 1, "last_incarnation": 2})
             with self.assertRaisesRegex(ValueError, "last issued"):
+                evidence.capacity_evidence(root, admitted)
+
+            campaign.write(owner / "host-incarnation.json", {"version": 1, "last_incarnation": 1})
+            shutdown(owner, 1, "intentional_drain")
+            success = stop_receipt(owner, 1)
+            campaign.write(root / "stop.json", success)
+            self.assertEqual(evidence.capacity_evidence(root, admitted)["settlement"], "confirmed")
+            campaign.write(owner / "launch.json", {**launch, "run_resources": {"run_id": run_id, "slice": "selected.slice"}})
+            with self.assertRaisesRegex(ValueError, "retired run slice"):
+                evidence.capacity_evidence(root, admitted)
+            success["result"]["value"]["cleanup"]["run_slice_retired"] = "selected.slice"
+            campaign.write(root / "stop.json", success)
+            self.assertEqual(evidence.capacity_evidence(root, admitted)["settlement"], "confirmed")
+            campaign.write(owner / "compiler-owner.json", {"version": 1, "owner": str(uuid.uuid4())})
+            with self.assertRaisesRegex(ValueError, "retired compiler owner"):
                 evidence.capacity_evidence(root, admitted)
 
     def test_selected_commit_supplies_seed_and_scenario_despite_checkout_drift(self):
@@ -182,7 +209,7 @@ class HostDeadlineTests(unittest.TestCase):
             coordinates = root / "tidepool/exomonad/runs" / run_id
             coordinates.mkdir(parents=True)
             (coordinates / "launch.json").write_text(json.dumps(
-                dict(run_id=run_id, workspace=str(workspace), session=session)))
+                dict(version=2, run_id=run_id, workspace=str(workspace), session=session)))
             original_run(exe, args, cwd, log, deadline)
 
         with (patch.object(host, "_authored_inputs", return_value={Path("config.toml"): b""}),
