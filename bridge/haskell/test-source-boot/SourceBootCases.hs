@@ -4222,6 +4222,10 @@ originalProjectionProductsWithRequest compiler work request = do
   forM_ [packageful {symbolOccurrence="unissuedLocalDefinition"},packageful {symbolModule="UnissuedLocalOwner"}] $ \missing ->
     unless (currentDemand Set.empty [CurrentOriginalDefinition missing] == Left (TargetRootWithoutCurrentGroup missing)) $
       fail "missing current local definition borrowed or ignored prior authority"
+  let unissued = packageful {symbolOccurrence="unissuedExternal"}
+  unless (currentDemand Set.empty [ExternalOriginalReference unissued]
+      == Left (NativeInventoryMissingHomeBinding unissued)) $
+    fail "missing HOME import was classified as a package"
   laterPackageful <- laterDemand packageful
   laterPackagefree <- laterDemand packagefree
   forM_ [(packageful,laterPackageful),(packagefree,laterPackagefree)] $ \(symbol,certifiedDemand) -> do

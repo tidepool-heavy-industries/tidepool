@@ -22,7 +22,7 @@ import GHC.Unit.Module (Module, moduleName, moduleNameString, moduleUnit)
 import GHC.Unit.Types (unitString)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import Tidepool.ExecutionSchema
-  ( SymbolIdentity, NativeGroupKey(..), ModuleOwnerKey(..), NativeCoordinateError, NativeInputRow(..)
+  ( SymbolIdentity(..), NativeGroupKey(..), ModuleOwnerKey(..), NativeCoordinateError, NativeInputRow(..)
   , groupOrdinalWord, sha256HexText )
 import Tidepool.OriginalProductRoots (OriginalDemandSeed(..), OriginalExternalDemand(..))
 import Tidepool.ExactScope (WorldOriginalReference)
@@ -191,8 +191,11 @@ requiredAdmittedOriginalPackageDemand inventory retained seeds = do
         | otherwise -> case selected identity of
             Just (NativeHomeBinding key) -> Right (key:roots,uses)
             Just NativeWorldBinding{} -> Right (roots,identity:uses)
-            -- Direct package references already belong to the target projection.
-            Nothing -> Right state
+            Nothing
+              | symbolUnit identity `Set.member` inventoryHomeUnits inventory ->
+                  Left (NativeInventoryMissingHomeBinding identity)
+              -- Direct package references already belong to the target projection.
+              | otherwise -> Right state
     selected identity = Map.lookup identity (inventorySelectedBindings inventory)
     visit seen [] = Right seen
     visit seen (key:remaining)
