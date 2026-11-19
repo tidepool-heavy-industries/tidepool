@@ -18,8 +18,8 @@ impl std::fmt::Display for HandoffTestError {
 
 impl std::error::Error for HandoffTestError {}
 
-async fn finished_application_task() -> tokio::task::JoinHandle<Result<(), String>> {
-    let task = tokio::spawn(async { Ok(()) });
+async fn finished_application_task() -> ApplicationTask {
+    let task = tokio::spawn(async { Ok(ApplicationShutdownOutcome::default()) });
     while !task.is_finished() {
         tokio::task::yield_now().await;
     }
@@ -89,8 +89,7 @@ async fn application_handoff_keeps_both_typed_failures_and_primary_source() {
         "application run failed: run detail; application cleanup failed: cleanup detail"
     );
 
-    let unfinished =
-        tokio::spawn(async { futures_util::future::pending::<Result<(), String>>().await });
+    let unfinished = tokio::spawn(async { futures_util::future::pending().await });
     let both = handoff_application_owners(
         owners,
         unfinished,
@@ -155,6 +154,7 @@ async fn normal_shutdown_keeps_forest_observations_and_original_errors() {
         Err(applications),
         Err(run),
     )
+    .1
     .expect_err("normal shutdown retains every failure");
     let pair = error
         .downcast::<ApplicationRunCleanupError>()
@@ -205,7 +205,7 @@ async fn normal_shutdown_retains_unfinished_application_owners() {
     let (settle, pending) = oneshot::channel();
     let unfinished = tokio::spawn(async move {
         pending.await.expect("test controls application completion");
-        Ok::<(), String>(())
+        Ok(ApplicationShutdownOutcome::default())
     });
     let task_id = unfinished.id();
     let error = finish_normal_shutdown(
@@ -215,6 +215,7 @@ async fn normal_shutdown_retains_unfinished_application_owners() {
         Err(Box::new(HandoffTestError("application cleanup detail"))),
         Err(Box::new(HandoffTestError("run detail"))),
     )
+    .1
     .expect_err("unfinished applications retain their owners and observations");
     let retained = error
         .downcast::<RetainedInteractiveFleet>()
@@ -266,9 +267,10 @@ async fn normal_shutdown_preserves_clean_and_finished_application_results() {
         owners.clone(),
         finished_application_task().await,
         confirmed.clone(),
-        Ok(()),
+        Ok(ApplicationShutdownOutcome::default()),
         Ok(()),
     )
+    .1
     .is_ok());
     let application = Box::new(HandoffTestError("application cleanup only"));
     let application_address = std::ptr::from_ref(application.as_ref());
@@ -279,6 +281,7 @@ async fn normal_shutdown_preserves_clean_and_finished_application_results() {
         Err(application),
         Ok(()),
     )
+    .1
     .expect_err("confirmed forest does not replace the original application error");
     assert!(std::ptr::eq(
         error.downcast_ref::<HandoffTestError>().unwrap(),
@@ -289,9 +292,10 @@ async fn normal_shutdown_preserves_clean_and_finished_application_results() {
         owners,
         finished_application_task().await,
         vec![exomonad_actor::ForestRootShutdown::TimedOut { actor }],
-        Ok(()),
+        Ok(ApplicationShutdownOutcome::default()),
         Ok(()),
     )
+    .1
     .expect_err("finished applications do not confirm the forest");
     let forest = error
         .downcast::<ForestShutdownError>()

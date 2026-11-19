@@ -356,6 +356,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_application_run_preserves_lifecycle_failure_and_confirmed_shutdown_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let host = issue_host(root.path());
+        let generation = host.incarnation().0;
+        let options = host_options(root.path(), "driver-failure");
+        let error = settle_host_completion(
+            Ok(HostCompletion::IntentionalDrain {
+                cleanup: clean(),
+                retained: Some(std::io::Error::other("actor driver refused the round").into()),
+            }),
+            &options,
+            generation,
+        )
+        .expect_err("intentional drains have a distinct process exit");
+        assert!(matches!(error, HostCommandError::IntentionalDrain { .. }));
+        let status = read_retained_run_status(&options.status_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status.phase,
+            RunPhase::Failed {
+                error: "actor driver refused the round".into()
+            }
+        );
+        assert!(read(root.path(), &options.run_id, generation)
+            .unwrap()
+            .1
+            .is_confirmed());
+    }
+
+    #[test]
     fn missing_malformed_and_foreign_shutdown_receipts_refuse() {
         let root = tempfile::tempdir().unwrap();
         assert!(read(root.path(), "run", 1).is_err());

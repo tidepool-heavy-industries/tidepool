@@ -1545,7 +1545,7 @@ impl InteractiveApplicationOwner {
 /// not settlement of the unfinished supervisor.
 pub(crate) struct RetainedInteractiveFleet {
     owners: InteractiveOwners,
-    task: tokio::task::JoinHandle<Result<(), String>>,
+    task: ApplicationTask,
     failures: Vec<Box<dyn std::error::Error>>,
 }
 impl fmt::Debug for RetainedInteractiveFleet {
@@ -1615,7 +1615,7 @@ fn application_run_cleanup_error(
 
 fn handoff_application_owners(
     owners: InteractiveOwners,
-    task: tokio::task::JoinHandle<Result<(), String>>,
+    task: ApplicationTask,
     cleanup: Result<(), Box<dyn std::error::Error>>,
     run_result: Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1660,11 +1660,35 @@ impl std::error::Error for ForestShutdownError {
 
 fn finish_normal_shutdown(
     owners: InteractiveOwners,
-    task: tokio::task::JoinHandle<Result<(), String>>,
+    task: ApplicationTask,
     forest: Vec<exomonad_actor::ForestRootShutdown>,
-    cleanup: Result<(), Box<dyn std::error::Error>>,
+    applications: Result<ApplicationShutdownOutcome, Box<dyn std::error::Error>>,
     run: Result<(), Box<dyn std::error::Error>>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> (
+    crate::exomonad::host_shutdown::DrainCleanup,
+    Result<(), Box<dyn std::error::Error>>,
+) {
+    use crate::exomonad::host_shutdown::{Component, DrainCleanup, ForestCleanup};
+    let forest_observation = forest.iter().map(ForestCleanup::from).collect();
+    let (run, cleanup) = match applications {
+        Ok(outcome) => (
+            run.and(
+                outcome
+                    .driver_failure
+                    .map_or(Ok(()), |error| Err(runtime_error(error))),
+            ),
+            outcome
+                .cleanup_failure
+                .map_or(Ok(()), |error| Err(runtime_error(error))),
+        ),
+        Err(error) => (run, Err(error)),
+    };
+    let application_observation = match &cleanup {
+        Ok(()) => Component::Confirmed,
+        Err(error) => Component::Unconfirmed {
+            detail: error.to_string(),
+        },
+    };
     let unconfirmed = forest
         .into_iter()
         .filter(|outcome| !outcome.is_confirmed())
@@ -1677,7 +1701,24 @@ fn finish_normal_shutdown(
             applications: cleanup.err(),
         }) as Box<dyn std::error::Error>)
     };
-    handoff_application_owners(owners, task, cleanup, run)
+    let settlement = match &cleanup {
+        Err(error) => Component::Unconfirmed {
+            detail: error.to_string(),
+        },
+        Ok(()) if !task.is_finished() => Component::Unconfirmed {
+            detail: "interactive application supervisor remains unfinished".into(),
+        },
+        Ok(()) => Component::Confirmed,
+    };
+    let observations = DrainCleanup {
+        forest: forest_observation,
+        applications: application_observation,
+        settlement,
+    };
+    (
+        observations,
+        handoff_application_owners(owners, task, cleanup, run),
+    )
 }
 
 async fn apply_application_failure(
@@ -2639,7 +2680,6 @@ async fn run_owned(
         root_config_rx,
         embedded_service,
     ));
-    let mut applications_finished = false;
     let mut root_active = true;
     let test_stop = async {
         #[cfg(test)]
@@ -2660,14 +2700,10 @@ async fn run_owned(
                     break Err(runtime_error(format!("embedded run store requires authenticated recovery: {failure}")));
                 }
                 failure = &mut coordination_failure => {
-                    break Err(runtime_error(failure.unwrap_or_else(|_| "interactive application coordination owner stopped".into())));
+                    break failure.map_or(Ok(()), |detail| Err(runtime_error(detail)));
                 }
                 signal = operator_shutdown() => { signal?; host_stopped = true; break Ok(()); }
                 _ = &mut test_stop => { host_stopped = true; break Ok(()); },
-                result = &mut applications_task => {
-                    applications_finished = true;
-                    break result.map_err(join_error)?.map_err(runtime_error);
-                }
                 result = &mut root_task, if root_active => {
                     result.map_err(join_error)?;
                     root_actor.terminal().get().ok_or_else(|| runtime_error("root stopped without terminal"))?;
@@ -2689,50 +2725,24 @@ async fn run_owned(
         observer.forest_shutdown(&forest_shutdown);
     }
     shutdown.send_replace(ApplicationShutdown::ForestSettled);
-    let cleanup = if !applications_finished {
-        await_applications(&mut applications_task, APPLICATION_SHUTDOWN_TIMEOUT).await
-    } else {
-        Ok(())
-    };
-    use crate::exomonad::host_shutdown::{Component, DrainCleanup, ForestCleanup, HostCompletion};
-    let forest_observation = forest_shutdown.iter().map(ForestCleanup::from).collect();
-    let application_observation = match &cleanup {
-        Ok(()) => Component::Confirmed,
-        Err(error) => Component::Unconfirmed {
-            detail: error.to_string(),
-        },
-    };
-    let settled = finish_normal_shutdown(
+    let applications =
+        await_applications(&mut applications_task, APPLICATION_SHUTDOWN_TIMEOUT).await;
+    let (cleanup, settled) = finish_normal_shutdown(
         application_owners,
         applications_task,
         forest_shutdown,
-        cleanup,
+        applications,
         result,
     );
+    use crate::exomonad::host_shutdown::HostCompletion;
     if host_stopped {
-        let settlement = match &settled {
-            Ok(()) => Component::Confirmed,
-            Err(error) => Component::Unconfirmed {
-                detail: error.to_string(),
-            },
-        };
         Ok(HostCompletion::IntentionalDrain {
-            cleanup: DrainCleanup {
-                forest: forest_observation,
-                applications: application_observation,
-                settlement,
-            },
+            cleanup,
             retained: settled.err(),
         })
     } else {
         settled
-            .map(|()| HostCompletion::Completed {
-                cleanup: DrainCleanup {
-                    forest: forest_observation,
-                    applications: application_observation,
-                    settlement: Component::Confirmed,
-                },
-            })
+            .map(|()| HostCompletion::Completed { cleanup })
             .map_err(crate::exomonad::HostCommandError::other)
     }
 }
@@ -2762,9 +2772,9 @@ fn root_never_bound(
 /// incarnation attached to the retained conversation.
 
 async fn await_applications(
-    task: &mut tokio::task::JoinHandle<Result<(), String>>,
+    task: &mut ApplicationTask,
     timeout: Duration,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<ApplicationShutdownOutcome, Box<dyn std::error::Error>> {
     match tokio::time::timeout(timeout, &mut *task).await {
         Ok(result) => result.map_err(join_error)?.map_err(runtime_error),
         Err(_) => {
@@ -3991,8 +4001,10 @@ fn answer_release_waiters(
     }
 }
 
+type ApplicationTask = tokio::task::JoinHandle<Result<ApplicationShutdownOutcome, String>>;
+
 #[derive(Debug, Default, PartialEq, Eq)]
-struct EmbeddedShutdownOutcome {
+struct ApplicationShutdownOutcome {
     driver_failure: Option<String>,
     cleanup_failure: Option<String>,
 }
@@ -4006,8 +4018,8 @@ async fn drain_embedded_shutdown<L: Send + 'static>(
     grace: Duration,
     application_owners: &InteractiveOwners,
     release_waiters: &mut HashMap<ActorRef, Vec<Arc<exomonad_actor::ReleaseAwait>>>,
-) -> EmbeddedShutdownOutcome {
-    let mut result = EmbeddedShutdownOutcome::default();
+) -> ApplicationShutdownOutcome {
+    let mut result = ApplicationShutdownOutcome::default();
     match tokio::time::timeout(grace, async {
         while let Some(joined) = tasks.join_next_with_id().await {
             match joined {

@@ -2797,7 +2797,7 @@ fn settle_host_completion(
             }
         }
         Ok(host_shutdown::HostCompletion::IntentionalDrain { cleanup, retained }) => {
-            let phase = if cleanup.is_confirmed() {
+            let phase = if retained.is_none() && cleanup.is_confirmed() {
                 RunPhase::Exited
             } else {
                 RunPhase::Failed {

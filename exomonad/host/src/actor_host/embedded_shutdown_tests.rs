@@ -93,7 +93,7 @@ async fn embedded_shutdown_reports_driver_failure_and_accepts_confirmed_cancella
     let mut waiters = HashMap::new();
     assert_eq!(
         drain_embedded_shutdown(&mut tasks, Duration::from_secs(1), &owners, &mut waiters).await,
-        EmbeddedShutdownOutcome::default()
+        ApplicationShutdownOutcome::default()
     );
 
     let task = tasks.spawn(async move {
@@ -482,7 +482,7 @@ async fn final_driver_drain_records_completion_for_later_release_observations() 
     assert_eq!(observed_resource_release(actor, &owners), None);
     assert_eq!(
         drain_embedded_shutdown(&mut tasks, Duration::from_secs(1), &owners, &mut waiters).await,
-        EmbeddedShutdownOutcome::default()
+        ApplicationShutdownOutcome::default()
     );
     assert_eq!(reply.await.unwrap(), ResourceRelease::Released);
     assert!(waiters.is_empty());
@@ -535,7 +535,7 @@ async fn driver_join_after_forest_settlement_preserves_execution_and_cleanup_out
             shutdown,
         )
         .await;
-        assert_eq!(resident, EmbeddedShutdownOutcome::default());
+        assert_eq!(resident, ApplicationShutdownOutcome::default());
         assert_eq!(observed_resource_release(actor, &owners), None);
         complete.send(()).unwrap();
 
@@ -544,6 +544,12 @@ async fn driver_join_after_forest_settlement_preserves_execution_and_cleanup_out
                 .await;
         assert_eq!(final_drain.cleanup_failure.is_some(), cleanup_failed);
         assert_eq!(final_drain.driver_failure.is_some(), !cleanup_failed);
+        let cause = final_drain
+            .driver_failure
+            .as_ref()
+            .or(final_drain.cleanup_failure.as_ref())
+            .expect("the real Engine refused the round")
+            .clone();
         assert!(
             matches!(
                 observed_resource_release(actor, &owners),
@@ -555,6 +561,27 @@ async fn driver_join_after_forest_settlement_preserves_execution_and_cleanup_out
             with_embedded_state(&owners, actor, |state| state.task_id),
             Some(None)
         );
+        let mut supervisor = tokio::spawn(async move { Ok(final_drain) });
+        let applications = await_applications(&mut supervisor, Duration::from_secs(1)).await;
+        let (cleanup, run) = finish_normal_shutdown(
+            owners,
+            supervisor,
+            vec![exomonad_actor::ForestRootShutdown::RunResources(
+                exomonad_actor::CleanupComponentOutcome::Confirmed,
+            )],
+            applications,
+            Ok(()),
+        );
+        let error = run.expect_err("the real refusal survives host settlement");
+        assert_eq!(error.to_string(), cause);
+        let component = if cleanup_failed {
+            crate::exomonad::host_shutdown::Component::Unconfirmed { detail: cause }
+        } else {
+            crate::exomonad::host_shutdown::Component::Confirmed
+        };
+        assert_eq!(cleanup.applications, component);
+        assert_eq!(cleanup.settlement, component);
+        assert_eq!(cleanup.is_confirmed(), !cleanup_failed);
     }
 }
 

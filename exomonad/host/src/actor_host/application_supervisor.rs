@@ -64,7 +64,7 @@ pub(super) async fn run_interactive_applications(
     coordination_failed: oneshot::Sender<String>,
     mut root_config: watch::Receiver<ActorHostConfig>,
     mut embedded_service: embedded_service::EmbeddedService,
-) -> Result<(), String> {
+) -> Result<ApplicationShutdownOutcome, String> {
     let InteractiveFleet {
         provider_forest,
         recovery_store,
@@ -1072,11 +1072,10 @@ pub(super) async fn run_interactive_applications(
             None => Ok(()),
         });
     }
-    match (failure, cleanup_failure) {
-        (Some(error), Some(cleanup)) => Err(format!("{error}; cleanup: {cleanup}")),
-        (Some(error), None) | (None, Some(error)) => Err(error),
-        (None, None) => Ok(()),
-    }
+    Ok(ApplicationShutdownOutcome {
+        driver_failure: failure,
+        cleanup_failure,
+    })
 }
 
 fn observe_browser_command_join(
@@ -1188,7 +1187,7 @@ pub(super) async fn drain_resident_shutdown<L: Send + 'static>(
     command_resources: Option<&Arc<exomonad_node::command_resources::CommandResourceClient>>,
     release_waiters: &mut HashMap<ActorRef, Vec<Arc<exomonad_actor::ReleaseAwait>>>,
     mut shutdown: watch::Receiver<ApplicationShutdown>,
-) -> EmbeddedShutdownOutcome {
+) -> ApplicationShutdownOutcome {
     let mut failures = Vec::new();
     let mut driver_failures = Vec::new();
     loop {
@@ -1319,7 +1318,7 @@ pub(super) async fn drain_resident_shutdown<L: Send + 'static>(
             | LocalResidentDeployment::ChildExited { .. } => {}
         }
     }
-    EmbeddedShutdownOutcome {
+    ApplicationShutdownOutcome {
         driver_failure: (!driver_failures.is_empty()).then(|| driver_failures.join("; ")),
         cleanup_failure: (!failures.is_empty()).then(|| failures.join("; ")),
     }
@@ -1422,7 +1421,7 @@ mod tests {
                     &mut lifecycle, &mut tasks, &owners, &campaign.authority,
                     &mut notifications, &projection, None, &mut waiters, shutdown,
                 ).await;
-                assert_eq!(result, EmbeddedShutdownOutcome::default());
+                assert_eq!(result, ApplicationShutdownOutcome::default());
                 if published {
                     assert!(matches!(request.outcome(), Some(DisplayPublicationOutcome::Published(_))));
                 } else {
