@@ -116,11 +116,9 @@ def evidence(snapshot, phase, actor):
                     require(body["status"] == "replied" and unit.get("terminalTransfer") == "replyAccepted",
                             "reply lacks terminal acceptance")
                 key = effect_id(edge["id"])
-                texts = []
-                if edge["effect"] == "display":
-                    texts = [published_display(edge, row, actor["outputOrigin"]) for row in pages.get(key, [])]
+                display_rows = [(edge, row, actor["outputOrigin"]) for row in pages.get(key, [])]
                 matched.append((edge["effect"], [line.strip() for line in lines],
-                                {"operation": op, "effect": edge["id"]}, texts))
+                                {"operation": op, "effect": edge["id"]}, display_rows))
     return matched, assignments, rejected
 
 
@@ -136,8 +134,9 @@ def observed(events, effect, expression, expected=None):
         if kind == effect and any(same_statement(line, expression) for line in lines):
             if expected is not None:
                 require(len(pages) == 1, f"missing or ambiguous display for {expression}")
-                if " ".join(pages[0].split()) != " ".join(expected.split()):
-                    raise AssertionError(f"{expression} displayed {pages[0]!r}, expected {expected!r}")
+                text = published_display(*pages[0])
+                if " ".join(text.split()) != " ".join(expected.split()):
+                    raise AssertionError(f"{expression} displayed {text!r}, expected {expected!r}")
             matches.append(receipt)
     require(bool(matches), f"missing committed {effect} for {expression}")
     return matches
