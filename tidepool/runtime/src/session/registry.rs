@@ -1723,10 +1723,15 @@ mod tests {
             owned.restore_suspended_with(vec![Hole("h1")], |entry| {
                 assert!(entry.same_entry(&original));
                 probe.send(()).unwrap();
-                assert!(!result.recv().unwrap(), "machine became usable before acknowledgement");
+                assert!(
+                    !result.recv().unwrap(),
+                    "machine became usable before acknowledgement"
+                );
             })
         });
-        assert!(matches!(observed, CheckoutSettlement::Restored(entry) if entry.same_entry(&original)));
+        assert!(
+            matches!(observed, CheckoutSettlement::Restored(entry) if entry.same_entry(&original))
+        );
         let mut checkout = reg.checkout_resume(id, &Hole("h1")).unwrap();
         assert_eq!(checkout.machine().turns, 1);
         checkout.restore_suspended(vec![Hole("h1")]);

@@ -5185,7 +5185,10 @@ impl Drop for NotebookNativeSettlement {
 }
 
 impl NotebookNativeSettlement {
-    fn acknowledge_restoration(&mut self, entry: &tidepool_runtime::session::registry::SessionEntryIdentity) {
+    fn acknowledge_restoration(
+        &mut self,
+        entry: &tidepool_runtime::session::registry::SessionEntryIdentity,
+    ) {
         if self.ready && self.owner.entry.same_entry(entry) {
             *self.owner.state.lock() = NotebookNativeState::Confirmed;
             self.acknowledged = true;
@@ -9771,7 +9774,8 @@ where
                         .map(|_| ())
                         .map_err(ResidentActorWorkbenchError::RetiredBeforeAdmission)
                 });
-                operation_outcome = Some(admission.and_then(|()| operation(session, &source, &mut claimed)));
+                operation_outcome =
+                    Some(admission.and_then(|()| operation(session, &source, &mut claimed)));
                 timing.advance("settlement");
                 #[cfg(test)]
                 request_tests::post_operation_inspection_probe();
@@ -9796,8 +9800,12 @@ where
                 if let Some(claimed) = claimed.take() {
                     notebook_settlements.push(claimed);
                 }
-                notebook_settlements.extend(child_cleanup.notebook_cleanup_for(&checkout_entry)
-                    .into_iter().filter_map(|owner| owner.settle_in_checkout(session)));
+                notebook_settlements.extend(
+                    child_cleanup
+                        .notebook_cleanup_for(&checkout_entry)
+                        .into_iter()
+                        .filter_map(|owner| owner.settle_in_checkout(session)),
+                );
                 if session.compilation_failed() {
                     return Settlement::Retire {
                         reason: "machine became unavailable during notebook cleanup".into(),
@@ -9848,15 +9856,22 @@ where
                         } => {
                             let disposition = checkout.retire(reason);
                             child_cleanup.settle_notebook_registry(&disposition);
-                            if matches!(disposition, tidepool_runtime::session::registry::CheckoutSettlement::Retired(_)) {
-                                child_cleanup.finish_child_session_teardown(session_id, expected_child.as_ref());
+                            if matches!(
+                                disposition,
+                                tidepool_runtime::session::registry::CheckoutSettlement::Retired(_)
+                            ) {
+                                child_cleanup.finish_child_session_teardown(
+                                    session_id,
+                                    expected_child.as_ref(),
+                                );
                             }
                         }
                     }
                     tracing::info!(actor = %actor, session = ?session_id,
                         held_ms = held_since.elapsed().as_millis(),
                         "resident machine checkout released");
-                    let result = operation_outcome.expect("operation outcome retained through settlement");
+                    let result =
+                        operation_outcome.expect("operation outcome retained through settlement");
                     timing.finish(result.is_ok());
                     result
                 }
@@ -9870,7 +9885,10 @@ where
                         "machine became unavailable: a resident turn panicked ({message})"
                     ));
                     child_cleanup.settle_notebook_registry(&disposition);
-                    if matches!(disposition, tidepool_runtime::session::registry::CheckoutSettlement::Retired(_)) {
+                    if matches!(
+                        disposition,
+                        tidepool_runtime::session::registry::CheckoutSettlement::Retired(_)
+                    ) {
                         child_cleanup.finish_child_session_teardown(session_id, None);
                     }
                     tracing::info!(actor = %actor, session = ?session_id,
@@ -22725,29 +22743,53 @@ pub(crate) mod request_tests {
             let admission = &frontend.private_execution.as_ref().unwrap().admission;
             let wake_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let wakes = wake_count.clone();
-            let claim = native.claim_settlement(admission, Arc::new(move || {
-                wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })).unwrap();
+            let claim = native
+                .claim_settlement(
+                    admission,
+                    Arc::new(move || {
+                        wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }),
+                )
+                .unwrap();
             native.request_close();
             let (successor, _, _, _root) = host_mount_fixture_with_effects(|_| {}, &[], "'[]");
             let machines = frontend.access.machines.clone();
             let id = context.placement.session;
-            frontend.access.with_host_machine_in_entry_settling(
-                "replace-before-restore", id, None::<Duration>, Some(native.entry.clone()),
-                Some(claim), move |session, _, claimed| {
-                    let claimed = claimed.as_mut().unwrap();
-                    let progress = session.close_notebook_private_execution(claimed.cleanup.as_mut().unwrap())?;
-                    assert_eq!(progress, tidepool_runtime::session::PrivateExecutionCleanupProgress::Ready);
-                    claimed.ready = true;
-                    machines.insert_idle(id, Box::new(successor));
-                    Ok(())
-                },
-            ).await.unwrap();
-            assert!(matches!(*native.loss.lock(), Some(NotebookNativeLoss::Stale)));
-            assert!(matches!(*native.state.lock(), NotebookNativeState::Retained(_)));
+            frontend
+                .access
+                .with_host_machine_in_entry_settling(
+                    "replace-before-restore",
+                    id,
+                    None::<Duration>,
+                    Some(native.entry.clone()),
+                    Some(claim),
+                    move |session, _, claimed| {
+                        let claimed = claimed.as_mut().unwrap();
+                        let progress = session
+                            .close_notebook_private_execution(claimed.cleanup.as_mut().unwrap())?;
+                        assert_eq!(
+                            progress,
+                            tidepool_runtime::session::PrivateExecutionCleanupProgress::Ready
+                        );
+                        claimed.ready = true;
+                        machines.insert_idle(id, Box::new(successor));
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                *native.loss.lock(),
+                Some(NotebookNativeLoss::Stale)
+            ));
+            assert!(matches!(
+                *native.state.lock(),
+                NotebookNativeState::Retained(_)
+            ));
             assert!(!native.is_confirmed());
             assert_eq!(wake_count.load(std::sync::atomic::Ordering::SeqCst), 0);
-        }).await;
+        })
+        .await;
     }
 
     #[tokio::test]
