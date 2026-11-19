@@ -230,7 +230,15 @@ mod process_helpers {
             let host = host_with_test_hooks(HostOptions { run_id, run_root: selected_root }, hooks, root.join("resources/resources.sock"));
             if phase == "failed-preparation" {
                 let error = host.await.expect_err("root preparation cannot open the retained session");
-                write_json(&evidence(&root, &phase, "failure.json"), &json!({"error":error.to_string()}));
+                let mut cause: &(dyn std::error::Error + 'static) = &error;
+                let io = loop {
+                    if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                        break io;
+                    }
+                    cause = cause.source().expect("failed preparation retains its I/O cause");
+                };
+                assert_eq!(io.kind(), std::io::ErrorKind::AlreadyExists, "{error}");
+                write_json(&evidence(&root, &phase, "failure.json"), &json!({"error":error.to_string(),"os_error":io.raw_os_error()}));
                 return;
             }
             tokio::pin!(host);
@@ -1316,11 +1324,10 @@ async fn failed_root_preparation_releases_browser_and_receipts_its_own_epoch() {
         &std::fs::read(evidence(fixture.root(), phase, "failure.json")).unwrap(),
     )
     .unwrap();
-    assert!(
-        failure["error"]
-            .as_str()
-            .unwrap()
-            .contains("compiler close:"),
+    let observed_errno = failure["os_error"].as_i64().unwrap().try_into().unwrap();
+    assert_eq!(
+        std::io::Error::from_raw_os_error(observed_errno).kind(),
+        std::io::ErrorKind::AlreadyExists,
         "{failure}"
     );
     let (second_path, second_cleanup) = host_shutdown::read(&fixture.run, &run_id, 2).unwrap();
