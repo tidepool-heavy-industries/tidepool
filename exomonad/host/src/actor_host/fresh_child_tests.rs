@@ -584,28 +584,30 @@ async fn fresh_context_child_owns_and_retires_its_machine() {
     let parent_domain = observe_declaration_domain(&recovery_path, RecoveryDomainId::Root)
         .unwrap().expect("the root declaration domain is retained");
     let parent_allocation_ceiling = parent_domain.allocation_ceiling;
-    let (setup, installation) = campaign.dispatch_native_spawn_setup(
-        "cross-session child setup and native acknowledgement",
-        &tidepool_testing::fixture_source("exomonad/host/src/actor_host/fresh_selected_child_setup.hs"),
-        COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
-    ).await;
+    let observation_owner = campaign.forest.clone();
+    let forest = &observation_owner;
+    let (setup, installation, (child_session, mut child_teardown)) = campaign
+        .dispatch_native_spawn_setup_observing(
+            "cross-session child setup and native acknowledgement",
+            &tidepool_testing::fixture_source(
+                "exomonad/host/src/actor_host/fresh_selected_child_setup.hs",
+            ),
+            COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
+            |actor| async move {
+                let child_session = forest.actor_session(actor).await.unwrap()
+                    .expect("child actor has a session");
+                assert_ne!(child_session, root_session,
+                    "the explicit fresh-context launch must own its own machine");
+                let teardown = forest.observe_session_removal(child_session)
+                    .expect("fresh child's exact session epoch is admitted");
+                (child_session, teardown)
+            },
+        )
+        .await;
     assert_eq!(setup["status"], "committed", "{setup}");
     campaign.await_native_activation(
         installation.actor.identity(), "fresh child typed activation", Duration::from_secs(120),
     ).await;
-    let child_session = campaign
-        .forest
-        .actor_session(installation.actor.identity()).await.unwrap()
-        .expect("child actor has a session");
-    assert_ne!(
-        child_session, root_session,
-        "the explicit fresh-context launch must own its own machine"
-    );
-    let observation_owner = campaign.forest.clone();
-    let mut child_teardown = observation_owner
-        .observe_session_removal(child_session)
-        .expect("fresh child's exact session epoch is admitted");
-
     let child_before = observe_declaration_domain(&recovery_path, RecoveryDomainId::Session(child_session))
         .unwrap().expect("the typed child has retained its declaration domain")
         .declaration_generations().unwrap().into_iter().collect::<std::collections::BTreeSet<_>>();

@@ -851,6 +851,27 @@ impl TestCampaign {
         script: &str,
         limit: Duration,
     ) -> (serde_json::Value, exomonad_actor::LocalResidentInstallation) {
+        let (setup, child, ()) = self
+            .dispatch_native_spawn_setup_observing(what, script, limit, |_| std::future::ready(()))
+            .await;
+        (setup, child)
+    }
+
+    /// Capture installation evidence before acknowledging the child and releasing its parent.
+    pub async fn dispatch_native_spawn_setup_observing<T, F>(
+        &mut self,
+        what: &str,
+        script: &str,
+        limit: Duration,
+        observe: impl FnOnce(exomonad_actor::ActorRef) -> F,
+    ) -> (
+        serde_json::Value,
+        exomonad_actor::LocalResidentInstallation,
+        T,
+    )
+    where
+        F: std::future::Future<Output = T>,
+    {
         let policy = self.root_installation.policy.clone();
         tokio::time::timeout(limit, async {
             let setup = dispatch_haskell_script(policy.as_ref(), script);
@@ -864,8 +885,9 @@ impl TestCampaign {
                     other => Err(other),
                 }) => child,
             };
+            let observed = observe(child.actor.identity()).await;
             self.acknowledge_native_spawn(&child);
-            (setup.await, child)
+            (setup.await, child, observed)
         })
         .await
         .unwrap_or_else(|_| panic!("timed out after {limit:?} during {what}"))
