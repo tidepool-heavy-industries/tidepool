@@ -3089,21 +3089,26 @@ impl RequestNativeAvailability {
                 let mut contributions: Vec<
                     Arc<crate::artifact_inventory::NativeOfferContribution>,
                 > = Vec::new();
-                // Preserve the old row's exact permissions, but only through
-                // the same acquisition that supplies a selected root's closure.
+                // A parent offer and the child's own offer can both carry one
+                // issued group. Intersect the scoped binding and its recorded
+                // import destinations before borrowing the child's permission.
                 for contribution in row.contributions.iter() {
                     budget.checkpoint()?;
                     let mut roots = BTreeSet::new();
                     for dependency in &dependencies[&id] {
                         budget.checkpoint()?;
-                        if !contribution.offer().same_issuance(dependency.offer()) {
-                            continue;
-                        }
+                        let same_offer = contribution.offer().same_issuance(dependency.offer());
                         for group in dependency.original_groups(id) {
                             budget.checkpoint()?;
                             work.group_visits += 1;
                             work.group_lookups += 1;
-                            if contribution.contains_group(group) && !roots.contains(&group) {
+                            if contribution.contains_group(group)
+                                && !roots.contains(&group)
+                                && (same_offer
+                                    || contribution
+                                        .issued_group(group)?
+                                        .same_selected_issuance(dependency.issued_group(group)?))
+                            {
                                 budget.reserve::<(crate::artifact_inventory::NativeGroupBinding, [usize; 4])>(1)?;
                                 roots.insert(group);
                             }
