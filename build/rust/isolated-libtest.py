@@ -599,7 +599,7 @@ def parse_args(argv, *, require_binary=True):
     )
     parser.add_argument(
         '--timeout', type=float, default=DEFAULT_TIMEOUT,
-        help=f'maximum seconds per test process (default: {DEFAULT_TIMEOUT})',
+        help=f'default seconds per test process unless a case has its own timeout (default: {DEFAULT_TIMEOUT})',
     )
     parser.add_argument(
         '--case-timeout', action='append', default=[], metavar='NAME=SECONDS',
