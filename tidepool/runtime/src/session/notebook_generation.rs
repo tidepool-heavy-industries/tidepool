@@ -143,8 +143,7 @@ impl ActiveNotebookGeneration {
     }
 }
 pub(crate) struct PreparedGenerationSource {
-    pub(crate) selection:
-        std::sync::Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>,
+    pub(crate) selection: super::RuntimePublishedSource,
     pub(crate) context: super::recovery::ScopedCompilerContext,
 }
 

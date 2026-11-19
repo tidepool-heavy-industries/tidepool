@@ -9862,7 +9862,7 @@ impl PersistentSession {
         actor: &super::RecoveryPublicOwner,
         expected: Option<super::ActiveNotebookGeneration>,
         references: super::DurableGenerationReferences,
-        source: Option<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+        source: Option<super::RuntimePublishedSource>,
     ) -> Result<super::PreparedNotebookGeneration, SessionError> {
         references.validate()?;
         if expected.is_none() && source.is_some() {
@@ -9872,7 +9872,7 @@ impl PersistentSession {
             .map(|selection| {
                 let context =
                     tidepool_toolchain::declaration_join::ExactDeclarationContext::empty()
-                        .with_published_source_originals(&selection)?;
+                        .with_published_source_originals(selection.selection())?;
                 Ok::<_, SessionError>(super::notebook_generation::PreparedGenerationSource {
                     selection,
                     context: super::recovery::ScopedCompilerContext::new(Arc::new(context)),
@@ -10233,7 +10233,8 @@ impl PersistentSession {
             });
         if let Some(source) = &source {
             tip.exact_context = Some(source.context.clone());
-            tip.published_sources = vec![source.selection.clone()];
+            tip.published_sources = vec![source.selection.selection().clone()];
+            tip.native_sources.retain_publication(&source.selection);
         }
         self.public_visibility_epochs.try_reserve(1).map_err(|e| {
             SessionError::RecoveryManifest {

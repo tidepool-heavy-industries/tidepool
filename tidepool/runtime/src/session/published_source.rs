@@ -9,6 +9,36 @@ use tidepool_toolchain::declaration_join::ExactDeclarationContext;
 use super::admission::RuntimeAdmissionOwner;
 use super::{PersistentSession, PublicVisibilitySnapshot, SessionError, SessionTransitionReason};
 
+/// A compiler-issued source publication and the closed installation that can
+/// supply its historical native sites. Reopened compiler facts alone carry
+/// no live source issuer.
+#[derive(Clone, Debug)]
+pub struct RuntimePublishedSource {
+    pub(super) selection: Arc<PublishedSourceOriginalSelection>,
+    pub(super) origin: Option<Arc<super::RuntimeOriginalSource>>,
+}
+
+impl From<Arc<PublishedSourceOriginalSelection>> for RuntimePublishedSource {
+    fn from(selection: Arc<PublishedSourceOriginalSelection>) -> Self {
+        Self { selection, origin: None }
+    }
+}
+
+impl RuntimePublishedSource {
+    pub fn selection(&self) -> &Arc<PublishedSourceOriginalSelection> {
+        &self.selection
+    }
+
+    pub(super) fn same_custody(&self, other: &Self) -> bool {
+        self.selection.same_authenticated_selection(&other.selection)
+            && match (&self.origin, &other.origin) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 /// A source proposal bound to the exact current visibility. Dropping it changes
 /// neither the public compiler view nor its epoch.
 pub struct PendingPublishedSourceOriginals {
@@ -17,7 +47,7 @@ pub struct PendingPublishedSourceOriginals {
     admitted: PublicVisibilitySnapshot,
     view_digest: [u8; 32],
     context: Arc<ExactDeclarationContext>,
-    selections: Vec<Arc<PublishedSourceOriginalSelection>>,
+    selections: Vec<RuntimePublishedSource>,
 }
 
 static_assertions::assert_not_impl_any!(PendingPublishedSourceOriginals: Clone, Copy);
@@ -30,13 +60,13 @@ impl PersistentSession {
         scope: ScopeId,
         selection: Arc<PublishedSourceOriginalSelection>,
     ) -> Result<PendingPublishedSourceOriginals, SessionError> {
-        self.stage_published_source_original_selections_in(scope, vec![selection])
+        self.stage_published_source_original_selections_in(scope, vec![selection.into()])
     }
 
     pub fn stage_published_source_original_selections_in(
         &mut self,
         scope: ScopeId,
-        selections: Vec<Arc<PublishedSourceOriginalSelection>>,
+        selections: Vec<RuntimePublishedSource>,
     ) -> Result<PendingPublishedSourceOriginals, SessionError> {
         let admitted = self
             .public_visibility_snapshot_in(scope)
@@ -50,7 +80,7 @@ impl PersistentSession {
             None => ExactDeclarationContext::empty(),
         };
         for selection in &selections {
-            context = context.with_published_source_originals(selection)?;
+            context = context.with_published_source_originals(&selection.selection)?;
         }
         Ok(PendingPublishedSourceOriginals {
             owner: self.admission_owner().clone(),
@@ -205,7 +235,7 @@ impl PersistentSession {
     pub(super) fn capture_published_source_bootstrap_world(
         &mut self,
         scope: ScopeId,
-        selections: Vec<Arc<PublishedSourceOriginalSelection>>,
+        selections: Vec<RuntimePublishedSource>,
         bootstrap: Option<super::DurablePublicBootstrap>,
         source: &super::GenerationArtifactReference,
         original_source: &Arc<super::RuntimeOriginalSource>,
@@ -428,7 +458,9 @@ impl PersistentSession {
         tip.tip = pending.admitted.declaration_tip;
         tip.exact_context = Some(context);
         tip.inspection_world = Some(world.association.clone());
-        for selection in pending.selections {
+        for source in pending.selections {
+            tip.native_sources.retain_publication(&source);
+            let selection = source.selection;
             if !tip
                 .published_sources
                 .iter()

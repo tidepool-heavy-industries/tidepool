@@ -360,7 +360,7 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
     let admitted = resident
         .capture_published_source_bootstrap_world(
             scope,
-            vec![selection.clone()],
+            vec![selection.clone().into()],
             Some(bootstrap),
             &recipe.reference,
             source.original_source(),

@@ -76,7 +76,7 @@ enum ResidentResumeInput {
 pub struct ProgramProvenance {
     sites: BTreeMap<u64, YieldSite>,
     fresh_completion_sites: std::collections::BTreeSet<u64>,
-    source_originals: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+    source_originals: Vec<super::RuntimePublishedSource>,
     native_sites: tidepool_toolchain::checked_cell::SelectedNativeSites,
     // Authentication follows the original compiler bundle through owned roots.
     // Public metadata construction alone cannot authorize a host input mount.
@@ -253,6 +253,7 @@ impl AuthoredNativeSource {
 /// runtime origins; only the selected physical group can choose a candidate.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HistoricalNativeSources {
+    published: imbl::Vector<super::RuntimePublishedSource>,
     rows: imbl::OrdMap<
         tidepool_toolchain::artifact_inventory::ArtifactBinding,
         imbl::Vector<Arc<AuthoredNativeSource>>,
@@ -260,6 +261,30 @@ pub(crate) struct HistoricalNativeSources {
 }
 
 impl HistoricalNativeSources {
+    pub(super) fn retain_publication(&mut self, source: &super::RuntimePublishedSource) {
+        if source.origin.is_some() && !self.published.iter().any(|held| held.same_custody(source)) {
+            self.published.push_back(source.clone());
+        }
+    }
+
+    fn forwarded_publications(&self, selected: &[super::RuntimePublishedSource]) -> Vec<super::RuntimePublishedSource> {
+        let mut forwarded = Vec::new();
+        for source in selected {
+            let before = forwarded.len();
+            for held in &self.published {
+                if source.selection.same_publication_birth(&held.selection) {
+                    forwarded.push(super::RuntimePublishedSource {
+                        selection: source.selection.clone(), origin: held.origin.clone(),
+                    });
+                }
+            }
+            if before == forwarded.len() {
+                forwarded.push(source.clone());
+            }
+        }
+        forwarded
+    }
+
     pub(super) fn insert(&mut self, source: Arc<AuthoredNativeSource>) {
         let binding = source.selection.binding();
         let mut candidates = self.rows.get(&binding).cloned().unwrap_or_default();
@@ -306,6 +331,15 @@ impl HistoricalNativeSources {
                         .any(|source| Arc::ptr_eq(source, &candidate.origin.0))
                 {
                     originals.push(candidate.origin.0.clone());
+                }
+            }
+        }
+        for published in &self.published {
+            if let Some(origin) = &published.origin {
+                if group.supplied_by(&published.selection)
+                    && !originals.iter().any(|held| Arc::ptr_eq(held, origin))
+                {
+                    originals.push(origin.clone());
                 }
             }
         }
@@ -663,7 +697,7 @@ impl CompiledProvenancePlan {
         Arc::new(ProgramProvenance {
             sites: self.sites.clone(),
             fresh_completion_sites: self.fresh_completion_sites.clone(),
-            source_originals: self.source_originals.clone(),
+            source_originals: self.source_originals.iter().cloned().map(Into::into).collect(),
             native_sites: self.native_sites.clone(),
             original_sources: NativeSourceCustody::unknown(self.sites.keys().copied()),
             authenticated_inputs: self
@@ -1021,7 +1055,7 @@ impl ProgramProvenance {
                 .source_originals
                 .iter()
                 .zip(&other.source_originals)
-                .all(|(left, right)| left.same_authenticated_selection(right))
+                .all(|(left, right)| left.same_custody(right))
             && self
                 .native_sites
                 .same_selected_acquisitions(&other.native_sites)
@@ -1169,7 +1203,7 @@ impl ProgramProvenance {
             if !self
                 .source_originals
                 .iter()
-                .any(|held| held.same_authenticated_selection(source))
+                .any(|held| held.same_custody(source))
             {
                 self.source_originals.push(source.clone());
             }
@@ -2639,7 +2673,7 @@ impl RootCustody {
     /// Site metadata and native inventory alone cannot issue a source selection.
     pub fn published_source_original_selections(
         &self,
-    ) -> &[Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>] {
+    ) -> &[super::RuntimePublishedSource] {
         &self.provenance.source_originals
     }
 
@@ -2793,6 +2827,22 @@ pub struct PreparedSourceStartupEntry {
 }
 
 impl PreparedSourceStartupEntry {
+    /// Issue a publication only for the exact compiler input installed with
+    /// this runtime source. Equal source bytes do not identify that input.
+    pub fn published_source_original(
+        &self, source: &super::PreparedSourceEntry, revision: &str,
+        root: &tidepool_toolchain::declaration_join::ExactModuleIdentity,
+    ) -> Result<super::RuntimePublishedSource, ResidentError> {
+        if !matches!(&self.entry.compile_identity, StartupCompileIdentity::Issued(issued)
+            if Arc::ptr_eq(issued, source.ordinary_original_compile_input())) {
+            return Err(ResidentError::UnsealedStartupEntry);
+        }
+        Ok(super::RuntimePublishedSource {
+            selection: source.published_source_original_selection(revision, root).map_err(SessionError::Compile)?,
+            origin: Some(self.original_source.clone()),
+        })
+    }
+
     pub fn installation_scope(&self) -> &Arc<super::RuntimeLexicalScopeLease> {
         &self.installation_scope
     }
@@ -4892,7 +4942,7 @@ where
     pub fn stage_published_source_original_selections_in(
         &mut self,
         scope: ScopeId,
-        selections: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+        selections: Vec<super::RuntimePublishedSource>,
     ) -> Result<super::PendingPublishedSourceOriginals, ResidentError> {
         Ok(self
             .state
@@ -5150,7 +5200,7 @@ where
         actor: &super::RecoveryPublicOwner,
         expected: Option<super::ActiveNotebookGeneration>,
         references: super::DurableGenerationReferences,
-        source: Option<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+        source: Option<super::RuntimePublishedSource>,
     ) -> Result<super::PreparedNotebookGeneration, SessionError> {
         self.settle_dropped_custody();
         self.state
@@ -6188,7 +6238,7 @@ where
     pub fn capture_published_source_bootstrap_world(
         &mut self,
         scope: ScopeId,
-        selections: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+        selections: Vec<super::RuntimePublishedSource>,
         bootstrap: Option<super::DurablePublicBootstrap>,
         source: &super::GenerationArtifactReference,
         original_source: &Arc<super::RuntimeOriginalSource>,
@@ -9292,6 +9342,12 @@ where
         }
         {
             let provenance = Arc::make_mut(&mut provenance);
+            if let Some(super::turn::TurnPurpose::Execution { prefix, .. }) =
+                code.certification.as_ref().as_ref().map(|certification| &certification.purpose)
+            {
+                provenance.source_originals = prefix.historical_native_sources()
+                    .forwarded_publications(&provenance.source_originals);
+            }
             for original in retained {
                 provenance.merge_metadata(original)?;
             }

@@ -39,6 +39,15 @@ impl PublishedSourceOriginalSelection {
             && self.context.same_authenticated_context(&other.context)
     }
 
+    /// An inherited compiler selection may narrow current demand while retaining
+    /// the exact immutable birth that issued its public Original.
+    pub fn same_publication_birth(&self, other: &Self) -> bool {
+        self.public_root == other.public_root && self.revision == other.revision
+            && self.context.compiler_source_support().publication_birth(&self.public_root)
+                .zip(other.context.compiler_source_support().publication_birth(&other.public_root))
+                .is_some_and(|(left, right)| Arc::ptr_eq(left, right))
+    }
+
     pub(super) fn validate_retained_role(
         &self,
         support: &crate::artifact_inventory::CompilerSourceSupport,

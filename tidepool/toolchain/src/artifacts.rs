@@ -2211,7 +2211,7 @@ impl AuthoredNativeSourceSelection {
             && self.product.same_admission_and_transport(group.original)
             && certified_products::authenticates_original_native_group(
                 &self.product,
-                group.ordinal,
+                group.occurrence.original_ordinal,
                 group.group,
             )
     }
@@ -2229,10 +2229,31 @@ pub struct PhysicalHistoricalNativeGroup<'a> {
     binding: crate::artifact_inventory::ArtifactBinding,
     original: &'a crate::recovery_artifacts::CertifiedRecoveryProduct,
     group: &'a certified_products::PendingCertifiedGroup,
-    ordinal: u32,
+    occurrence: crate::artifact_inventory::NativeGroupBinding,
 }
 
 impl PhysicalHistoricalNativeGroup<'_> {
+    /// Both the scoped occurrence and its exact Original carrier must belong to
+    /// this publication's acquired birth, independently of the receiving stage.
+    pub fn supplied_by(&self, selection: &PublishedSourceOriginalSelection) -> bool {
+        let Some(birth) = selection.context().compiler_source_support()
+            .publication_birth(selection.public_root()) else { return false; };
+        let owner = self.original.owner();
+        let identity = crate::declaration_join::ExactModuleIdentity {
+            unit: owner.unit.clone(),
+            module: owner.module.clone(),
+        };
+        let Some((binding, entry)) = birth.compiler_roles().original_selection(&identity)
+            else { return false; };
+        let crate::artifact_inventory::ArtifactPayload::Original(original) = &entry.payload
+            else { return false; };
+        binding == self.binding
+            && original.same_durable_artifact(self.original)
+            && original.same_admission_and_transport(self.original)
+            && birth.native_availability().issued_row(binding.artifact)
+                .is_some_and(|row| row.exact_group_support(self.occurrence).is_some())
+    }
+
     pub fn binding(&self) -> crate::artifact_inventory::ArtifactBinding {
         self.binding
     }
@@ -2448,7 +2469,7 @@ impl<'a> ResolvedNativeSourceProducts<'a> {
                 binding: artifact,
                 original,
                 group: product,
-                ordinal: binding.original_ordinal,
+                occurrence: binding,
             },
         ))
     }

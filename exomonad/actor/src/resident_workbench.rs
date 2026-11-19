@@ -1201,7 +1201,7 @@ pub(crate) struct ResidentWorkbenchTools {
     /// actor's published declaration and value surface.
     _installation_scope: Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
     /// Exact source selection retained with a prepared candidate or installation.
-    _source_original: Option<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+    _source_original: Option<tidepool_runtime::session::RuntimePublishedSource>,
     code: InstalledToolCode,
     pub(crate) after_tool: Option<crate::tool_contract::AfterToolEntry>,
     pub(crate) initial_context: Option<crate::tool_contract::InitialContextEntry>,
@@ -1231,7 +1231,7 @@ pub(crate) struct PreparedToolInstallation {
     pub(crate) tools: ResidentWorkbenchTools,
     pub(crate) receiver: Option<PreparedRequestReceiver>,
     pub(crate) source_originals:
-        Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+        Vec<tidepool_runtime::session::RuntimePublishedSource>,
 }
 
 /// Code and values retained by the installation's real producer.
@@ -1864,7 +1864,7 @@ enum PreparingGenerationCommit {
     },
     Ephemeral {
         id: tidepool_runtime::session::NotebookGenerationId,
-        source: Option<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+        source: Option<tidepool_runtime::session::RuntimePublishedSource>,
     },
     Durable {
         prepared: tidepool_runtime::session::PreparedNotebookGeneration,
@@ -10544,35 +10544,21 @@ where
     ) -> Result<PreparedToolInstallation, ResidentActorWorkbenchError> {
         let installation = crate::agent_spec::installation_expression("", &admitted_base);
         let dispatcher_effects = installation.dispatcher_effect_row();
-        let public_original = code
-            .prepared()
-            .map(|prepared| {
-                prepared
-                    .resolved
-                    .checked_module()
-                    .map(|module| {
-                        prepared.entry.published_source_original_selection(
-                            &prepared.source_revision,
-                            &tidepool_toolchain::declaration_join::ExactModuleIdentity {
-                                unit: "main".into(),
-                                module,
-                            },
-                        )
-                    })
-                    .transpose()
-            })
-            .transpose()
-            .map_err(ResidentActorWorkbenchError::Compile)?
-            .flatten();
         let public_scope = context.placement.lexical_scope;
         let mut compile_context = context.clone();
         compile_context.haskell_effects_alias = dispatcher_effects.clone();
-        let (installation_scope, source_startup) = if let Some(prepared) = code.prepared().cloned()
+        let (installation_scope, source_startup, public_original) = if let Some(prepared) = code.prepared().cloned()
         {
             self.access
                 .with_compiler_machine(context.clone(), move |session, _, _, _| {
                     let entry = session.prepare_source_startup_entry(&prepared.entry)?;
-                    Ok((entry.installation_scope().clone(), Some(entry)))
+                    let public_original = prepared.resolved.checked_module().map(|module| {
+                        entry.published_source_original(
+                            &prepared.entry, &prepared.source_revision,
+                            &tidepool_toolchain::declaration_join::ExactModuleIdentity { unit: "main".into(), module },
+                        )
+                    }).transpose()?;
+                    Ok((entry.installation_scope().clone(), Some(entry), public_original))
                 })
                 .await?
         } else {
@@ -10585,7 +10571,7 @@ where
                     Ok(retained)
                 })
                 .await?;
-            (retained, None)
+            (retained, None, None)
         };
         compile_context.placement.lexical_scope = installation_scope.scope();
         let abort_guard = ParkedHoleAbortGuard::with_retained_latest(
@@ -13484,7 +13470,7 @@ where
         context: crate::ActorSessionContext,
         owner: Arc<crate::resident_actor::WorkbenchPublicOwner>,
         bootstrap: Option<tidepool_runtime::session::DurablePublicBootstrap>,
-        source_originals: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+        source_originals: Vec<tidepool_runtime::session::RuntimePublishedSource>,
         retirement: crate::RetainedActorExit,
     ) -> Result<tidepool_runtime::session::PublicManifestCommit, ResidentActorWorkbenchError> {
         if !owner.matches_context(&context) {
@@ -17672,7 +17658,7 @@ where
         &self,
         context: crate::ActorSessionContext,
         bootstrap: Option<tidepool_runtime::session::DurablePublicBootstrap>,
-        source_originals: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+        source_originals: Vec<tidepool_runtime::session::RuntimePublishedSource>,
     ) -> Result<tidepool_runtime::session::CompletedPublishedSourceWorld, ResidentActorWorkbenchError>
     {
         let source = public_module_query_source(&context.source_layer)
@@ -17734,7 +17720,7 @@ where
         &self,
         context: crate::ActorSessionContext,
         bootstrap: Option<tidepool_runtime::session::DurablePublicBootstrap>,
-        source_originals: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+        source_originals: Vec<tidepool_runtime::session::RuntimePublishedSource>,
     ) -> Result<tidepool_runtime::session::PublicManifestCommit, ResidentActorWorkbenchError> {
         let completed = self
             .prepare_source_bootstrap_world(context.clone(), bootstrap, source_originals)
@@ -28961,7 +28947,7 @@ let private = Arc::new(private);
                                 .published_source_original_selections()
                                 .unwrap();
                             assert_eq!(selected.len(), 1);
-                            assert!(selected[0].same_authenticated_selection(expected_source));
+                            assert!(selected[0].same_authenticated_selection(expected_source.selection()));
                         }
                         let decision = tidepool_runtime::session::PublicationDecision::new();
                         if cancelled {
@@ -29189,7 +29175,7 @@ let private = Arc::new(private);
                                         .published_source_original_selections()
                                         .unwrap();
                                     assert_eq!(selected.len(), 1);
-                                    assert!(selected[0].same_authenticated_selection(&expected));
+                                    assert!(selected[0].same_authenticated_selection(expected.selection()));
                                 }
                                 None => {
                                     assert!(candidate_view.exact_declaration_context().is_none())
@@ -36398,7 +36384,7 @@ let execution = Arc::new(execution);
         let admitted_world = session
             .capture_published_source_bootstrap_world(
                 context.placement.lexical_scope,
-                vec![Arc::clone(&producer_fixture.original)],
+                vec![Arc::clone(&producer_fixture.original).into()],
                 None,
                 &fixture_reference,
                 fixture_source.original_source(),

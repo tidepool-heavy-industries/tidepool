@@ -3039,7 +3039,7 @@ impl ChildExitObservations {
 struct PreparedInteractiveInstallation {
     installation: LocalResidentInstallation,
     source: crate::CheckpointSourceLayer,
-    source_originals: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+    source_originals: Vec<tidepool_runtime::session::RuntimePublishedSource>,
 }
 
 struct PreparedInteractivePublication {
@@ -8772,7 +8772,7 @@ where
         context: &ActorSessionContext,
         owner: Arc<WorkbenchPublicOwner>,
         bootstrap: Option<tidepool_runtime::session::DurablePublicBootstrap>,
-        source_originals: Vec<Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>>,
+        source_originals: Vec<tidepool_runtime::session::RuntimePublishedSource>,
     ) -> Result<(), ResidentActorWorkbenchError> {
         self.check_application_readiness(kernel, context).await?;
         if !self
