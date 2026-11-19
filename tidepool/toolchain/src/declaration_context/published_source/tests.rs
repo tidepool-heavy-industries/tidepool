@@ -1722,7 +1722,8 @@ impl ExactDeclarationContext {
         let world = context
             .capture_world_primary_inputs(context.toolchain_identity_sha256())
             .unwrap();
-        assert_unissued(world.context().compiler_source_support());
+        // Cold capture installs the request's selected input in its World context.
+        assert_empty_request_choice(world.context().compiler_source_support());
         assert_empty_request_choice(world.inputs().compiler_source_support());
         let catalog_entry = &world.inputs().metadata().retained.artifacts[&expected.descriptor.id];
         let incoming_entry = incoming
