@@ -1,0 +1,18 @@
+Please run this nested typed request graph via the haskell notebook. The designated child must spawn and request its own grandchild. Use exactly the following blocks in order, including every handle display. The operator has already checked the imports and source. Skip exploratory tools and introspection. The relay role declares SpawnAgent DeepSeek as well as its concrete grant. Do not manually perform the child's assignment, change the data flow, or retire the middle actor until the operator has verified its result. Finish after displaying the returned values.
+
+import qualified Persona.Spec as Spec
+import qualified Persona.Trial as Trial
+import Tidepool.Actors.Exomonad
+import Tidepool.Inspection (display)
+import Tidepool.Effects.Core (SpawnAgent, DeepSeek)
+let childGuidance = @RELAY_INSTRUCTIONS@
+let childOptions = (defaultSpawnOptions currentModel (Spec.helperSpec @(SpawnAgent DeepSeek ': Spec.HelperEffects))) {spawnLabel = Just "relay", spawnPermissions = modelPermissions [allowSpawnAgent currentModel], spawnInstructions = Just childGuidance}
+
+Right middleActor <- spawnSubagent (FreshCtx childGuidance) SameDir childOptions
+
+Right middleReq <- request @Trial.Relay middleActor (Trial.Seed 3 5 7) defaultRequestOptions
+display (show middleReq)
+
+Right outcome <- await (result middleReq)
+display (show outcome)
+display (Trial.consume outcome)

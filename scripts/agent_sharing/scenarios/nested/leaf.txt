@@ -1,0 +1,5 @@
+When your typed LeafJob request arrives, use haskell with exactly this cell. Return the computed typed answer via respond.
+import qualified Persona.Trial as Trial
+let outcome = Trial.evaluateJob (sessionInput :: Trial.LeafJob)
+display (show outcome)
+respond outcome

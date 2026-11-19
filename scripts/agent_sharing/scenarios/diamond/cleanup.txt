@@ -1,0 +1,3 @@
+The operator has preserved both outcomes. Retire exactly the three existing helpers in this Haskell cell, display the native stop outcomes and finish; do not spawn new actors.
+cleanupReceipts <- mapM stopAgent [leftActor,rightActor,mergeActor]
+display (show cleanupReceipts)

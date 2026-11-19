@@ -1,0 +1,9 @@
+Reuse the same existing merger actor and the same published returned values. Run exactly these two separate haskell cells in order. No new actors. If any step fails, report the error. Finish after the displayed results.
+
+Right reverseReq <- request @Trial.MergeResult mergeActor (Trial.MergeInput rightValue leftValue) defaultRequestOptions
+display (show reverseReq)
+
+Right reversedPair <- await (result reverseReq)
+display (show reversedPair)
+display (Trial.finalValue reversedPair)
+display (Trial.finalValue joined)

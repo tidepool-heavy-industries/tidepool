@@ -1,0 +1,30 @@
+Run this real typed diamond with your synchronous haskell tool in the cells below. Execute each supplied block separately in order, including every handle display. The operator has already checked the imports, source and role spec. Skip exploratory tools and introspection; start by executing block one. Keep all children available for operator inspection. Never replace a child with a local calculation. After a successful final display, finish. For a compiler rejection with no published bindings or completed effects, fix the rejected input and retry only that block. After partial publication, observe the existing bindings and continue without repeating a completed spawn or request. If the original operation cannot be established, report the failure and stop. No shell or file tools are needed. Each FreshCtx is a real worker's activation instructions.
+
+import qualified Persona.Spec as Spec
+import qualified Persona.Trial as Trial
+import Tidepool.Actors.Exomonad
+import Tidepool.Inspection (display)
+let opts = defaultSpawnOptions currentModel (Spec.helperSpec @Spec.HelperEffects)
+
+Right leftActor <- spawnSubagent (FreshCtx "Use your haskell tool. Import qualified Persona.Trial as Trial. Then in the notebook run respond (Trial.analyse (sessionInput :: Trial.BranchInput)). Do not compute in prose.") SameDir (opts {spawnLabel = Just "left"})
+
+Right rightActor <- spawnSubagent (FreshCtx "Use your haskell tool. Import qualified Persona.Trial as Trial. Then in the notebook run respond (Trial.analyse (sessionInput :: Trial.BranchInput)). Do not compute in prose.") SameDir (opts {spawnLabel = Just "right"})
+
+Right mergeActor <- spawnSubagent (FreshCtx "Use your haskell tool. Import qualified Persona.Trial as Trial. Then in the notebook run respond (Trial.merge (sessionInput :: Trial.MergeInput)). Do not compute in prose.") SameDir (opts {spawnLabel = Just "merge"})
+
+Right leftReq <- request @Trial.BranchResult leftActor (Trial.LeftShard 7 3 5) defaultRequestOptions
+display (show leftReq)
+
+Right rightReq <- request @Trial.BranchResult rightActor (Trial.RightShard 2 11 4) defaultRequestOptions
+display (show rightReq)
+
+Right (leftValue,rightValue) <- await ((,) <$> result leftReq <*> result rightReq)
+display (show leftValue)
+display (show rightValue)
+
+Right mergeReq <- request @Trial.MergeResult mergeActor (Trial.MergeInput leftValue rightValue) defaultRequestOptions
+display (show mergeReq)
+
+Right joined <- await (result mergeReq)
+display (show joined)
+display (Trial.finalValue joined)

@@ -1,0 +1,22 @@
+Your task is to create a real grandchild yourself. Use these Haskell cells IN ORDER. Keep the child's own LeafResult binding for your reply. Never substitute local calculation for the requested response. You have the selected model spawn permission.
+
+import qualified Persona.Spec as Spec
+import qualified Persona.Trial as Trial
+import Tidepool.Actors.Exomonad
+import Tidepool.Inspection (display)
+let leafGuidance = @LEAF_INSTRUCTIONS@
+let leafOptions = (defaultSpawnOptions currentModel (Spec.helperSpec @Spec.HelperEffects)) {spawnLabel = Just "leaf", spawnInstructions = Just leafGuidance}
+
+Right leafActor <- spawnSubagent (FreshCtx leafGuidance) SameDir leafOptions
+
+Right leafReq <- request @Trial.LeafResult leafActor (Trial.job (sessionInput :: Trial.Seed)) defaultRequestOptions
+display (show leafReq)
+
+Right leafAnswer <- await (result leafReq)
+display (show leafAnswer)
+let relayed = Trial.relay (sessionInput :: Trial.Seed) leafAnswer
+display (show relayed)
+
+retirement <- stopAgent leafActor
+display (show retirement)
+respond relayed
