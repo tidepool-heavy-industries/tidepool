@@ -15,6 +15,7 @@ runHidden x = otherKept x
 
 instance KeptClass Kept where
   keptNumber (Kept value) = value + 1
+  otherKept _ = -1
 
 type family KeptPayload flag
 
