@@ -411,6 +411,7 @@ fn run_history() {
     let evidence = diagnostic_root.join("historical-original-producer-evidence");
     std::fs::create_dir(&evidence).unwrap();
     let mut disposable_outputs = Vec::new();
+    let mut saw_finite_output = false;
     for output in transaction_directories().difference(&before_outputs) {
         let transaction_path = output.join("transaction.json");
         let transaction = match std::fs::read(&transaction_path) {
@@ -419,8 +420,20 @@ fn run_history() {
             Err(error) => panic!("cannot inspect completed compiler transaction: {error}"),
         };
         let record: serde_json::Value = serde_json::from_slice(&transaction).unwrap();
-        assert_eq!(record["phase"], "compiler_completed");
-        assert_eq!(record["compiler_process_success"], true);
+        match record["phase"].as_str() {
+            Some("compiler_completed") => {
+                assert_eq!(record["compiler_process_success"], true);
+                if output.join("turn.cbor").try_exists().unwrap() {
+                    assert!(output.join("certified-products.cbor").try_exists().unwrap());
+                    saw_finite_output = true;
+                }
+            }
+            Some("prepared") => {
+                assert_eq!(record["submission"], "not_attempted");
+                assert!(record["compiler_process_success"].is_null());
+            }
+            phase => panic!("unexpected compiler transaction phase {phase:?}"),
+        }
         assert_eq!(
             PathBuf::from(record["original_directory"].as_str().unwrap()),
             *output
@@ -452,8 +465,8 @@ fn run_history() {
         disposable_outputs.push(output.clone());
     }
     assert!(
-        !disposable_outputs.is_empty(),
-        "the absence control must observe actual compiler outputs"
+        saw_finite_output,
+        "the absence control must remove the actual finite producer’s certified turn"
     );
     std::fs::write(
         evidence.join("removed-output-inventory.json"),
