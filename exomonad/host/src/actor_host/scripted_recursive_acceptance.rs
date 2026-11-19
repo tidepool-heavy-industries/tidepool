@@ -1,6 +1,6 @@
 //! Real recursive model actors and native captures; only provider replies are scripted.
 
-use super::hosted_test_context::HostedTestRuntime;
+use super::hosted_test_context::{HostedOperatorSession, HostedTestRuntime};
 use super::test_campaign::{
     actor_output_origin, hosted_script_provider_with_envelopes, hosted_test_settings,
     next_hosted_script_round, require_ghc_compile_rejection, retained_committed_display_text,
@@ -1040,26 +1040,18 @@ impl SharedWorkerScript<'_> {
 }
 
 struct WorkerForms {
-    client: reqwest::Client,
+    session: HostedOperatorSession,
     endpoint: String,
-    secret: String,
     origin: harness::server::browser_contract::ActorOutputOrigin,
     query: Vec<(&'static str, String)>,
 }
 
 impl WorkerForms {
-    fn new(host: &HostedTestRuntime, worker: ActorRef) -> Self {
-        let settings = host.context.config.embedded.as_ref().unwrap();
-        let secret =
-            std::fs::read_to_string(settings.session_secret_file.as_ref().unwrap()).unwrap();
+    async fn new(host: &HostedTestRuntime, worker: ActorRef) -> Self {
         let origin = actor_output_origin(host.runtime.run_identity(), worker);
         Self {
-            client: reqwest::Client::builder()
-                .timeout(COLD_DEBUG_CELL_SETTLEMENT_BUDGET)
-                .build()
-                .unwrap(),
+            session: host.context.operator_session().await.unwrap(),
             endpoint: format!("http://{}/api/actor-form", host.context.service_address),
-            secret,
             query: vec![
                 ("run", origin.run.clone()),
                 ("actor", origin.native_actor.to_string()),
@@ -1080,7 +1072,8 @@ impl WorkerForms {
                 query.append_pair("mount", mount);
             }
         }
-        self.client.get(url).bearer_auth(self.secret.trim())
+        self.session
+            .request(reqwest::Method::GET, url)
             .send()
             .await
             .unwrap()
@@ -1130,8 +1123,7 @@ impl WorkerForms {
     }
 
     async fn submit(&self, mount: &str, answer: &str) {
-        let response: serde_json::Value = self.client.post(format!("{}/submit", self.endpoint))
-            .bearer_auth(self.secret.trim())
+        let response: serde_json::Value = self.session.request(reqwest::Method::POST, format!("{}/submit", self.endpoint))
             .json(&json!({"origin": self.origin, "mountId": mount, "operationId": mount, "draft": {"f0": answer}}))
             .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         assert_eq!(response["opening"]["mountId"], mount);
@@ -1172,7 +1164,7 @@ async fn production_shared_worker_isolates_simultaneous_request_owners_and_repla
         let (worker, target_first) = script.display(worker, worker_actor, "shared-first-input",
             "import qualified Tidepool.Agent.Reply as Reply\nReply.RequestActive firstReply firstInput <- Reply.currentRequest @Int @Int\ndisplay (Reply.requestIdNumber (Reply.replyRequestId firstReply))").await;
         assert_eq!(target_first, first.0.to_string());
-        let forms = WorkerForms::new(host, worker_actor);
+        let forms = WorkerForms::new(host, worker_actor).await;
         let first_gate = forms.open(host, worker, "shared-first-reply",
             "import qualified Tidepool.Form as F\nF.Submitted answer <- F.askUser (F.textInput \"First worker request\" Nothing)\nReply.reply firstReply (if answer == \"release first\" then firstInput + 1 else 0)", "First worker request").await;
         let relay = script.round(&relay_path).await;

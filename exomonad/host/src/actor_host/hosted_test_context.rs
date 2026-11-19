@@ -842,6 +842,25 @@ impl std::fmt::Display for RootExitedBeforeBarrier {
 
 impl std::error::Error for RootExitedBeforeBarrier {}
 
+pub(super) struct HostedOperatorSession {
+    client: reqwest::Client,
+    origin: String,
+    cookie: String,
+}
+
+impl HostedOperatorSession {
+    pub(super) fn request(
+        &self,
+        method: reqwest::Method,
+        url: impl reqwest::IntoUrl,
+    ) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, url)
+            .header(reqwest::header::ORIGIN, &self.origin)
+            .header(reqwest::header::COOKIE, &self.cookie)
+    }
+}
+
 impl HostedActorContext {
     pub(crate) fn store(&self) -> Arc<harness::store::Store> {
         self.runtime.store()
@@ -855,11 +874,7 @@ impl HostedActorContext {
             .ok_or_else(|| "assembled root has no production conversation".to_owned())
     }
 
-    pub(crate) async fn http_command(
-        &self,
-        operation_id: harness::embedding::ClientOperationId,
-        command: harness::server::HostCommand,
-    ) -> Result<(), String> {
+    pub(super) async fn operator_session(&self) -> Result<HostedOperatorSession, String> {
         let settings = self
             .config
             .embedded
@@ -895,14 +910,28 @@ impl HostedActorContext {
             .split(';')
             .next()
             .expect("cookie split has a first field");
+        Ok(HostedOperatorSession {
+            client,
+            origin,
+            cookie: cookie.to_owned(),
+        })
+    }
+
+    pub(crate) async fn http_command(
+        &self,
+        operation_id: harness::embedding::ClientOperationId,
+        command: harness::server::HostCommand,
+    ) -> Result<(), String> {
+        let session = self.operator_session().await?;
         let wire = harness::server::browser_contract::ClientCommand::Host {
             operation_id,
             command: (&command).into(),
         };
-        let receipt = client
-            .post(format!("{api}/commands"))
-            .header(reqwest::header::ORIGIN, &origin)
-            .header(reqwest::header::COOKIE, cookie)
+        let receipt = session
+            .request(
+                reqwest::Method::POST,
+                format!("http://{}/api/commands", self.service_address),
+            )
             .json(&wire)
             .send()
             .await
