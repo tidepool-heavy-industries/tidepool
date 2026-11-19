@@ -2931,7 +2931,13 @@ async fn route_reply_case(cancel: bool) {
         &tidepool_testing::fixture_source(".exomonad/workspace/checks/route-reply-setup.hs"),
     )
     .await;
-    let (lead, _lead_binding) = next_project_worker(campaign).await;
+    let (lead, _lead_binding, activation) = next_project_activation(campaign).await;
+    native_setup(
+        campaign,
+        lead.policy.as_ref(),
+        "let sharedReasoning = (\"checked\" :: Text)",
+    )
+    .await;
     native_setup(
         campaign,
         lead.policy.as_ref(),
@@ -2950,7 +2956,7 @@ async fn route_reply_case(cancel: bool) {
     }
     let replied = dispatch_haskell_script(
         worker.policy.as_ref(),
-        "respond (Candidate (GitOid \"exact-candidate\") [\"checked\"] [\"open gate\"])",
+        "respond (Candidate (GitOid \"exact-candidate\") [sharedReasoning] [\"open gate\"])",
     )
     .await;
     assert_eq!(replied["status"], "replied", "{replied}");
@@ -2974,7 +2980,13 @@ async fn route_reply_case(cancel: bool) {
         let exomonad_actor::WatchTransition::RouteFailed { detail } = transition else {
             panic!("expected the lead route to fail after cancellation: {transition:?}");
         };
-        assert!(detail.contains("CancellationRequested"), "{detail}");
+        assert_eq!(
+            detail,
+            format!(
+                "actor protocol violation: reply not settled: request {} is being cancelled; acknowledge the cancellation instead. Nothing was sent.",
+                activation.request.0
+            )
+        );
         let pending = displayed(
             campaign, lead.policy.as_ref(),
             "import Tidepool.Agent.Reply (pollReply)\n_ <- pollReply sessionReply >>= display . show",
