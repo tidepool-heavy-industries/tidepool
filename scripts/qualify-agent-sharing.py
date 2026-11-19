@@ -45,7 +45,10 @@ def main():
         return 0
     if args.command == "run":
         run_campaign(args.campaign.resolve(), args.package.resolve(), args.config.resolve(), args.seed)
-    print(json.dumps(report(args.campaign.resolve()), indent=2))
+    summary = report(args.campaign.resolve())
+    print(json.dumps(summary, indent=2))
+    if args.command == "run" and not all(row["passed"] for row in summary["slots"]):
+        return 1
     return 0
 
 

@@ -1,6 +1,6 @@
 """Schedule fixed live trial slots and account for each attempt exactly once."""
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import hashlib
 import importlib
@@ -118,7 +118,12 @@ def run_slot(campaign, slot, entry, config):
     result_path = root / "result.json"
     admission_path = campaign / "admissions" / f"{key}.json"
     if result_path.exists():
-        return read(result_path)
+        previous = read(result_path)
+        if previous.get("capacity_released") is not True:
+            stop(root, entry)
+            previous["capacity_released"] = True
+            write(result_path, previous)
+        return previous
     resumed = root.exists()
     root.mkdir(mode=0o700, exist_ok=True)
     start_time = time.time()
@@ -150,8 +155,8 @@ def run_slot(campaign, slot, entry, config):
         (root / "attempt-error.log").write_text(traceback.format_exc())
     finally:
         try:
-            if not (root / "stop.json").is_file():
-                stop(root, entry)
+            stop(root, entry)
+            result["capacity_released"] = True
         except Exception:
             (root / "stop-error.log").write_text(traceback.format_exc())
     finished = time.time()
@@ -182,19 +187,8 @@ def run_slot(campaign, slot, entry, config):
         except Exception:
             (root / "observation-error.log").write_text(traceback.format_exc())
             result["observations"] = {"scope": "unavailable"}
-    if result["cleanup"] != "confirmed":
-        # A failed scenario may have exited before its semantics could be assessed.
-        # Admission capacity still depends on the actual shutdown of this host.
-        try:
-            stopped = read(root / "stop.json")["result"]["value"]
-            started = read(root / "init.json")["result"]["value"]
-            if (stopped["kind"] == "stopped" and stopped["run_id"] == started["run_id"]
-                and stopped["run_root"] == started["run_root"]
-                and all(stopped["cleanup"][key] is True for key in
-                        ("host_service_stopped", "host_lease_released", "compiler_retired", "tmux_removed"))):
-                result["capacity_released"] = True
-        except (OSError, KeyError, TypeError, ValueError):
-            pass
+    if not (root / "init.log").exists() and not (root / "init.json").exists():
+        result["cleanup"] = "not_started"
     result["elapsed_seconds"] = round(finished - result["started"], 3)
     write(result_path, result)
     print(f"{key} {result['status']} ({result['elapsed_seconds']}s)", file=sys.stderr, flush=True)
@@ -237,17 +231,22 @@ def run_campaign(campaign, package_path, config, seed):
 
         def execute(slot):
             result = run_slot(campaign, slot, entry, config)
-            if ((campaign / "trials" / slot["slot"] / "init.json").exists()
-                and result["cleanup"] != "confirmed" and not result.get("capacity_released")):
+            if not result.get("capacity_released"):
                 raise RuntimeError(f"{slot['slot']} has unconfirmed host shutdown. See its stop receipt.")
 
-        # Finish each block before its successor. Keep at most two admitted slots,
-        # including cleanup. Only schedule the next pair once both have stopped.
+        # A replacement slot starts only after its predecessor has released its host.
         for block in range(1, BLOCKS + 1):
-            rows = [slot for slot in selection["slots"] if slot["block"] == block]
+            rows = iter(slot for slot in selection["slots"] if slot["block"] == block)
             with ThreadPoolExecutor(max_workers=2) as pool:
-                for i in range(0, len(rows), 2):
-                    list(pool.map(execute, rows[i:i + 2]))
+                active = {pool.submit(execute, next(rows)) for _ in range(2)}
+                while active:
+                    done, active = wait(active, return_when=FIRST_COMPLETED)
+                    for job in done:
+                        job.result()
+                    for _ in done:
+                        slot = next(rows, None)
+                        if slot is not None:
+                            active.add(pool.submit(execute, slot))
 
 
 def report(campaign):
@@ -262,12 +261,30 @@ def report(campaign):
         if not path.exists() and (root / "attempt.json").is_file():
             result["started"] = read(root / "attempt.json")["started"]
             result["cleanup"] = "unknown"
+        diagnosis = root / "diagnosis.json"
+        if diagnosis.exists():
+            details = read(diagnosis)
+            if (details.get("slot") != slot["slot"] or details.get("run_id") != result.get("run_id")
+                or details.get("category") not in ("product_failure", "provider_failure", "infrastructure_failure",
+                    "invalid_evidence", "agent_error", "unresolved") or not details.get("evidence")):
+                raise ValueError(f"invalid diagnosis for {slot['slot']}")
+            result["result_diagnosis"] = details
         slots.append(result)
         counts = totals[slot["scenario"]]
         counts["planned"] += 1
         counts["verified_autonomous_passes"] += int(result["passed"])
         counts[result["status"]] += 1
+        if result.get("result_diagnosis"):
+            counts["confirmed_" + result["result_diagnosis"]["category"]] += 1
+        verification = result.get("verification", {})
+        if verification.get("autonomous") is False:
+            counts["operator_interventions"] += 1
+        metrics = result.get("observations", {})
+        if isinstance(metrics.get("compile_rejections"), int) and metrics["compile_rejections"] > 0:
+            counts["trials_with_compile_rejection"] += 1
+        if isinstance(metrics.get("provider_failures"), int) and metrics["provider_failures"] > 0:
+            counts["trials_with_provider_failure"] += 1
         if "started" in result:
             counts["attempted"] += 1
-            counts["unconfirmed_cleanup"] += int(result["cleanup"] != "confirmed")
+            counts["unconfirmed_cleanup"] += int(result["cleanup"] not in ("confirmed", "not_started"))
     return {"source": manifest["source"], "by_scenario": totals, "slots": slots}
