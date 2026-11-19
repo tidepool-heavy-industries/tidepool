@@ -5145,8 +5145,28 @@ fn native_availability_failed_merge_preserves_qualified_owner() {
     assert!(incoming.same_acquisition(&incoming_before));
 }
 
+impl ExactCompilationRequest {
+    pub(crate) fn fixture_physical_source_selection(
+        &self,
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> crate::certified_products::CertifiedSourceSelection {
+        let receipt = self.receipt_admission();
+        let facts = ProductInputFacts::from_exact(
+            receipt.physical,
+            receipt.inputs,
+            receipt.program,
+            receipt.groups,
+        );
+        crate::certified_products::CertifiedSourceSelection::from_product_compiler_inputs(
+            &facts.compiler,
+            operation,
+        )
+        .unwrap()
+    }
+}
+
 fn assert_preview_preserves_parent_source_dependency() {
-    use crate::certified_products::{CertificationError, CertifiedSourceSelection};
+    use crate::certified_products::CertificationError;
 
     let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256();
     let inventory = ArtifactInventory::default();
@@ -5250,6 +5270,7 @@ fn assert_preview_preserves_parent_source_dependency() {
     assert_eq!(row[2], text(hex(&first.owner().module_version.0)));
     assert_eq!(row[4], text(hex(&first.owner().product_sha256)));
     assert_eq!(row[6], Value::Array(vec![Value::Integer(9.into())]));
+    assert_eq!(row[7], Value::Bytes(historical_ids[0].0.to_vec()));
 
     // Reuse the parent's actual import as a fresh target use. Only that
     // parent can use the historical group through its recorded dependency.
@@ -5263,19 +5284,10 @@ fn assert_preview_preserves_parent_source_dependency() {
         panic!("fixture parent must have one versioned Source import");
     };
     assert_eq!(version, &first.owner().module_version);
-    let receipt = request.receipt_admission();
-    let facts = ProductInputFacts::from_exact(
-        receipt.physical,
-        receipt.inputs,
-        receipt.program,
-        receipt.groups,
-    );
     let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
         Default::default(),
     ));
-    let selection =
-        CertifiedSourceSelection::from_product_compiler_inputs(&facts.compiler, &operation)
-            .unwrap();
+    let selection = request.fixture_physical_source_selection(&operation);
     slots.assert_preview_imports(
         &selection,
         first.owner(),

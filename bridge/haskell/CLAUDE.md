@@ -341,7 +341,8 @@ fields contain an execution parcel or null, a compiler-purpose authorization
 or null, the exact published source selection roots with their issued dependency originals,
 an input acquisition, authenticated Original-binding resolutions, and historical native group rows.
 Each historical row names the original unit, module, version, interface/native SHA, census
-path/SHA, and exact group ordinals. Its authenticated dependencies can resolve a versioned
+path/SHA, exact group ordinals, and Original artifact ID. A resolved Original-binding
+edge targeting this carrier must name that artifact. Its authenticated dependencies can resolve a versioned
 group independently of current module ownership. Historical rows add no compiler Names,
 module ownership, executable roots, or emitted certificate groups.
 Each publication row keeps its public root separate from dependency interface/product pairs.

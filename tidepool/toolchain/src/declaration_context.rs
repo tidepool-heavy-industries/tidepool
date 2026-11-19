@@ -5068,14 +5068,21 @@ impl NativeInputSelection {
                             ));
                         }
                         let required = identity(unit, module);
-                        if self
-                            .candidates
-                            .0
-                            .get(&required)
-                            .is_some_and(|rows| rows.len() > 1)
+                        let historical_binding = physical
+                            .historical
+                            .issued_row(original.artifact)
+                            .is_some_and(|row| {
+                                row.original_owner() == owner && row.permits(*original_ordinal)
+                            });
+                        if !historical_binding
+                            && self
+                                .candidates
+                                .0
+                                .get(&required)
+                                .is_some_and(|rows| rows.len() > 1)
                         {
-                            // This retained caller imports an exact historical body.
-                            // Preparing new code from Core cannot satisfy that import.
+                            // Only a versioned, independently issued dependency can
+                            // satisfy this exact pair outside the nominal selection.
                             return Err(admission_failure(
                                 ArtifactInventoryFailure::NativeOwnerAmbiguity { owner: required },
                             ));
@@ -18967,6 +18974,7 @@ impl HistoricalCensusInputs {
                         .map(|n| Value::Integer(n.into()))
                         .collect(),
                 ),
+                Value::Bytes(entry.descriptor.id.0.to_vec()),
             ]));
             parts
                 .entry(entry.descriptor.owner.clone())

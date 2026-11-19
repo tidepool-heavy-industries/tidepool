@@ -39513,9 +39513,7 @@ None,
         expected_resolution: &Value,
         validation: &mut PackageInterfaceValidation,
     ) {
-        use crate::artifact_inventory::{
-            ArtifactEntry, ArtifactInventoryFailure, ArtifactPayload, CompilerInputProjection,
-        };
+        use crate::artifact_inventory::{ArtifactEntry, ArtifactPayload, CompilerInputProjection};
         use crate::declaration_context::{
             issue_fixture_compiler_support, ExactCompileContext, ExactDeclarationContext,
         };
@@ -39586,14 +39584,50 @@ None,
             wire.as_array().unwrap()[11].as_array().unwrap().as_slice(),
             std::slice::from_ref(expected_resolution)
         );
-        let error = preview(&all).err().expect(
-            "a parent's exact Original binding cannot select the child's nominal renderer body",
+        let ambiguous = preview(&all).unwrap();
+        let wire: Value =
+            ciborium::de::from_reader(std::fs::File::open(&ambiguous.manifest).unwrap()).unwrap();
+        let fields = wire.as_array().unwrap();
+        assert_eq!(
+            fields[11].as_array().unwrap().as_slice(),
+            std::slice::from_ref(expected_resolution)
         );
-        assert!(
-            matches!(&error, crate::CompileError::ArtifactInventory(error)
-            if matches!(&error.failure, ArtifactInventoryFailure::NativeOwnerAmbiguity { owner } if owner == &child.descriptor.owner)),
-            "actual preview refusal: {error:?}"
+        let [historical] = fields[12].as_array().unwrap().as_slice() else {
+            panic!("the parent's Original must retain only its issued child");
+        };
+        let historical = historical.as_array().unwrap();
+        assert_eq!(
+            historical[2],
+            value_text(hex(&original.owner().module_version.0))
         );
+        assert_eq!(historical[6], Value::Array(vec![Value::Integer(7.into())]));
+        assert_eq!(historical[7], Value::Bytes(child.descriptor.id.0.to_vec()));
+
+        let selection = ambiguous.fixture_physical_source_selection(&validation.inventory);
+        let binder = &original
+            .original_native()
+            .group(7)
+            .unwrap()
+            .group()
+            .binders()[0];
+        for entry in [child, &alternative] {
+            let ArtifactPayload::Original(candidate) = &entry.payload else {
+                unreachable!()
+            };
+            let physical = candidate.owner();
+            let direct = ReceiptImportOwner::Source {
+                unit: physical.unit.clone(),
+                module: physical.module.clone(),
+                module_version: Some(physical.module_version.clone()),
+                original_ordinal: 7,
+                binder: binder.clone(),
+            };
+            assert!(matches!(
+                selection.target_source_entry(&direct),
+                Err(CertificationError::SourceOutsideCompilerSelection { owner, requested_version, original_ordinal: None })
+                    if owner == child.descriptor.owner && requested_version == physical.module_version
+            ));
+        }
     }
 
     #[test]
