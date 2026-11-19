@@ -5020,13 +5020,12 @@ candidateSourceExactOriginal = withTiming $ withScratch $ \work -> do
       changeRows f (TList rows) = TList (map f rows)
       changeRows _ _ = error "genuine admitted census lost a row table"
       changeGlobalOwners f = changeCensus 3 (changeRows (\case
-        TList [ordinal,binders,TList globals] -> TList [ordinal,binders,TList
-          [case global of
-             TList [identity,rep,signature,evaluated,owner] ->
-               TList [identity,rep,signature,evaluated,f owner]
-             _ -> error "genuine native global changed its shape"
-          | global <- globals]]
+        TList fields@(_:_:globals:_) ->
+          TList (putField 2 (changeRows (changeGlobalOwner f) globals) fields)
         _ -> error "genuine native group changed its shape"))
+      changeGlobalOwner f (TList [identity,rep,signature,evaluated,owner]) =
+        TList [identity,rep,signature,evaluated,f owner]
+      changeGlobalOwner _ _ = error "genuine native global changed its shape"
       flipSeal (TString sha) = case T.uncons sha of
         Just (first,rest) -> TString (T.cons (if first == '0' then '1' else '0') rest)
         Nothing -> error "genuine native seal is empty"
@@ -5060,7 +5059,8 @@ candidateSourceExactOriginal = withTiming $ withScratch $ \work -> do
     [value] -> pure value
     _ -> fail "raw binder mutation lost its offered candidate"
   validateCandidateNativeCensus (preparedCandidateProof admission) changedCandidate >>= \case
-    Left CandidateNativeCensusUnreadable{} -> pure ()
+    Left (CandidateNativeCensusUnreadable reason)
+      | "native source global disagrees with its owner" `isInfixOf` reason -> pure ()
     other -> fail ("inconsistent child binder escaped its actual census ingress: " ++ show other)
   let packageSeals = changeCensus 5 (changeRows (\case
         TList [unit,name,path,seal] -> TList [unit,name,path,flipSeal seal]
