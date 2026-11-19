@@ -7460,6 +7460,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_resource_retry_keeps_confirmations_when_a_retirement_worker_is_lost() {
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let (parent, task) = spawn_local_actor(None, observed_probe(&observations))
+            .await
+            .unwrap();
+        let context = observations.lock()[0].0.clone();
+        let confirmed = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let first_confirmation = Arc::new(tokio::sync::Semaphore::new(0));
+        let healthy = context
+            .spawn_resource(None, FenceResource, (), {
+                let confirmed = confirmed.clone();
+                let first_confirmation = first_confirmation.clone();
+                move |mode| {
+                    if matches!(mode, ResourceCleanup::Retire) {
+                        confirmed.fetch_add(1, Ordering::SeqCst);
+                        first_confirmation.add_permits(1);
+                    }
+                    Box::pin(async { crate::CleanupComponentOutcome::Confirmed })
+                }
+            })
+            .await
+            .unwrap();
+        let interrupted = context
+            .spawn_resource(None, FenceResource, (), {
+                let attempts = attempts.clone();
+                let first_confirmation = first_confirmation.clone();
+                move |mode| {
+                    let attempts = attempts.clone();
+                    let first_confirmation = first_confirmation.clone();
+                    Box::pin(async move {
+                        if matches!(mode, ResourceCleanup::Retire) {
+                            match attempts.fetch_add(1, Ordering::SeqCst) {
+                                0 => {
+                                    first_confirmation.acquire().await.unwrap().forget();
+                                    panic!("retirement worker lost after peer confirmation");
+                                }
+                                1 => panic!("second retirement worker lost"),
+                                _ => {}
+                            }
+                        }
+                        crate::CleanupComponentOutcome::Confirmed
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        context
+            .reserve_resource_lifetime_transfer(
+                &[healthy.get_cell(), interrupted.get_cell()],
+                false,
+                true,
+            )
+            .await
+            .unwrap()
+            .try_commit()
+            .unwrap()
+            .await
+            .unwrap();
+        for expected in [1, 2] {
+            assert_eq!(
+                context.directory.shutdown_run_resources().await,
+                crate::CleanupComponentOutcome::Unconfirmed(
+                    "resource retirement worker exited without settlement".into()
+                ),
+            );
+            assert_eq!(confirmed.load(Ordering::SeqCst), 1);
+            assert_eq!(attempts.load(Ordering::SeqCst), expected);
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                context.directory.shutdown_run_resources().await,
+                crate::CleanupComponentOutcome::Confirmed
+            );
+            assert_eq!(confirmed.load(Ordering::SeqCst), 1);
+            assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        }
+        parent
+            .shutdown(ActorTerminal::new(
+                ActorExitKind::Cancelled,
+                "retirement control complete",
+            ))
+            .await
+            .unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn native_resource_preparation_retains_issued_actor_before_registration() {
         let observations = Arc::new(Mutex::new(Vec::new()));
         let (parent, task) = spawn_local_actor(None, observed_probe(&observations))

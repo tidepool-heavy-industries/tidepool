@@ -809,9 +809,9 @@ pub(super) enum PreparationMessage {
         actor: ActorRef,
         lifecycle: Result<crate::kernel::LifecycleHandle, ReservationStartFailure>,
     },
-    ResourcesSettled {
-        owner: ResourceLifetime,
-        outcomes: Vec<(ractor::ActorId, crate::CleanupComponentOutcome)>,
+    ResourceRetirementUpdate {
+        worker: ractor::ActorId,
+        update: ResourceRetirementUpdate,
     },
     VerifyTerminal {
         worker: ractor::ActorId,
@@ -848,7 +848,6 @@ enum WorkerKind {
     },
     Retire {
         owner: ResourceLifetime,
-        resources: Vec<(ractor::ActorId, ResourceChild)>,
     },
     Abandoned {
         id: u64,
@@ -944,10 +943,10 @@ impl Actor for PreparationSupervisor {
                 for worker in state.workers.values_mut() { if let WorkerKind::Root { id: issued, native, .. } = &mut worker.kind { if *issued == id && matches!(native, Some(ProducedCustody::Placement { placement: exact, .. }) if *exact == placement) { *native = None; } } }
             }
             PreparationMessage::RetireResources { owner, resources } => {
-                let arguments = ResourceRetirementArguments { owner, resources: resources.clone(), supervisor: myself.clone() };
+                let arguments = ResourceRetirementArguments { resources, supervisor: myself.clone() };
                 match Actor::spawn_linked(None, ResourceRetirementWorker, arguments, myself.get_cell()).await {
                     Ok((worker, task)) => {
-                        state.workers.insert(worker.get_id(), TrackedWorker { cell: worker.get_cell(), kind: WorkerKind::Retire { owner, resources }, terminal: false, reported: false });
+                        state.workers.insert(worker.get_id(), TrackedWorker { cell: worker.get_cell(), kind: WorkerKind::Retire { owner }, terminal: false, reported: false });
                         drop(task); let _ = worker.send_message(());
                     }
                     Err(error) => { let _ = state.control.send_message(RunControlMessage::RunResourceWorkerFailed { owner, detail: format!("resource retirement worker failed to start: {error}") }); }
@@ -1012,9 +1011,13 @@ impl Actor for PreparationSupervisor {
                     if let ractor::MessagingErr::SendErr(RunControlMessage::ReservationReady { lifecycle: Ok(lifecycle), .. }) = error { lifecycle.close_abandoned(); }
                 }
             }
-            PreparationMessage::ResourcesSettled { owner, outcomes } => {
-                for worker in state.workers.values_mut() { if matches!(&worker.kind, WorkerKind::Retire { owner: issued, .. } if *issued == owner) { worker.reported = true; } }
-                let _ = state.control.send_message(RunControlMessage::RunResourcesSettled { owner, outcomes });
+            PreparationMessage::ResourceRetirementUpdate { worker, update } => {
+                let Some(record) = state.workers.get_mut(&worker) else { return Ok(()) };
+                let WorkerKind::Retire { owner } = &record.kind else { return Ok(()) };
+                if !record.reported {
+                    record.reported = matches!(update, ResourceRetirementUpdate::Finished(_));
+                    let _ = state.control.send_message(RunControlMessage::ResourceRetirementUpdate { owner: *owner, update });
+                }
             }
             PreparationMessage::AbandonedCleanupSettled { id, outcome } => {
                 for worker in state.workers.values_mut() { if matches!(&worker.kind, WorkerKind::Abandoned { id: issued, .. } if *issued == id) { worker.reported = true; } }
@@ -1054,7 +1057,12 @@ impl Actor for PreparationSupervisor {
                         terminal.request_shutdown(ActorTerminal::new(ActorExitKind::Cancelled, "actor reservation worker lost"));
                         let _ = state.control.send_message(RunControlMessage::ReservationReady { actor: *identity, lifecycle: Err(ReservationStartFailure::Unconfirmed("actor reservation worker exited without settlement".into())) });
                     }
-                    WorkerKind::Retire { owner, .. } => { let _ = state.control.send_message(RunControlMessage::RunResourceWorkerFailed { owner: *owner, detail: "resource retirement worker exited without settlement".into() }); }
+                    WorkerKind::Retire { owner } => {
+                        let _ = state.control.send_message(RunControlMessage::RunResourceWorkerFailed {
+                            owner: *owner, detail: "resource retirement worker exited without settlement".into(),
+                        });
+                        record.reported = true;
+                    }
                     WorkerKind::Abandoned { id, .. } => { let _ = state.control.send_message(RunControlMessage::PreparationSettled { id: *id, outcome: crate::CleanupComponentOutcome::Unconfirmed("abandoned root cleanup worker exited without settlement".into()) }); }
                 }
             }
@@ -1292,7 +1300,6 @@ impl Actor for ReservationStarter {
 
 struct ResourceRetirementWorker;
 struct ResourceRetirementArguments {
-    owner: ResourceLifetime,
     resources: Vec<(ractor::ActorId, ResourceChild)>,
     supervisor: RactorRef<PreparationMessage>,
 }
@@ -1335,15 +1342,26 @@ impl Actor for ResourceRetirementWorker {
                 (id, outcome)
             });
         }
-        let mut outcomes = Vec::new();
-        while let Some(outcome) = pending.next().await {
-            outcomes.push(outcome);
+        let mut combined = crate::CleanupComponentOutcome::Confirmed;
+        while let Some((id, outcome)) = pending.next().await {
+            // Publish each confirmed resource before polling another callback.
+            // A worker lost mid-attempt cannot revoke a peer's cleanup evidence.
+            if outcome == crate::CleanupComponentOutcome::Confirmed {
+                let _ =
+                    state
+                        .supervisor
+                        .send_message(PreparationMessage::ResourceRetirementUpdate {
+                            worker: myself.get_id(),
+                            update: ResourceRetirementUpdate::Confirmed(id),
+                        });
+            }
+            combined = combine_cleanup(combined, outcome);
         }
         let _ = state
             .supervisor
-            .send_message(PreparationMessage::ResourcesSettled {
-                owner: state.owner,
-                outcomes,
+            .send_message(PreparationMessage::ResourceRetirementUpdate {
+                worker: myself.get_id(),
+                update: ResourceRetirementUpdate::Finished(combined),
             });
         myself.stop(None);
         Ok(())

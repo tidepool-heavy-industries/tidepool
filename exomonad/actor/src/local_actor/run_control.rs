@@ -528,6 +528,11 @@ enum ResourceRetirement {
     Running,
     Settled(crate::CleanupComponentOutcome),
 }
+pub(super) enum ResourceRetirementUpdate {
+    Confirmed(ractor::ActorId),
+    Finished(crate::CleanupComponentOutcome),
+}
+
 enum PreparationIntent {
     Creation,
     ExistingInput,
@@ -960,9 +965,9 @@ pub(super) enum RunControlMessage {
     RetireRunResources {
         reply: oneshot::Sender<crate::CleanupComponentOutcome>,
     },
-    RunResourcesSettled {
+    ResourceRetirementUpdate {
         owner: ResourceLifetime,
-        outcomes: Vec<(ractor::ActorId, crate::CleanupComponentOutcome)>,
+        update: ResourceRetirementUpdate,
     },
     RunResourceWorkerFailed {
         owner: ResourceLifetime,
@@ -2109,21 +2114,19 @@ impl Actor for RunControl {
                     state.start_resource_retirement();
                 }
             }
-            RunControlMessage::RunResourcesSettled { owner, outcomes } => {
-                let mut combined = crate::CleanupComponentOutcome::Confirmed;
-                for (id, outcome) in outcomes {
-                    if outcome == crate::CleanupComponentOutcome::Confirmed {
-                        if let Some(resource) = state.resources.get_mut(&id) {
-                            if matches!(resource.owner, ResourceOwner::Owned(selected) if selected == owner)
-                            {
-                                resource.owner = ResourceOwner::Retired { owner };
-                            }
+            RunControlMessage::ResourceRetirementUpdate { owner, update } => match update {
+                ResourceRetirementUpdate::Confirmed(id) => {
+                    if let Some(resource) = state.resources.get_mut(&id) {
+                        if matches!(resource.owner, ResourceOwner::Owned(selected) if selected == owner)
+                        {
+                            resource.owner = ResourceOwner::Retired { owner };
                         }
                     }
-                    combined = combine_cleanup(combined, outcome);
                 }
-                state.finish_resources(owner, combined);
-            }
+                ResourceRetirementUpdate::Finished(outcome) => {
+                    state.finish_resources(owner, outcome)
+                }
+            },
             RunControlMessage::RunResourceWorkerFailed { owner, detail } => {
                 state.finish_resources(owner, crate::CleanupComponentOutcome::Unconfirmed(detail));
             }
