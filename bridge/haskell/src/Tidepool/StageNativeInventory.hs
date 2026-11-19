@@ -2,7 +2,7 @@ module Tidepool.StageNativeInventory
   ( StageNativeInputBasis, HomeModuleProjectionScope
   , StageNativeInventory, AdmittedHomeGroup, TargetProjectionScope, TargetNativeSelection, TargetOutputRoots(..)
   , targetProjectionScope, targetOriginalBindings, inventoryOriginalBinders
-  , admittedDirectPackageIdentities
+  , admittedDirectPackageIdentities, requiredAdmittedOriginalPackageDemand
   , AdmittedSourceCandidate
   , basisOriginalBindings, basisOriginalBinders, basisWorldOriginalReferences
   , basisRecoverableCanonicalSource, homeModuleProjectionScope
@@ -11,6 +11,8 @@ module Tidepool.StageNativeInventory
   ) where
 
 import Control.Exception (Exception)
+import Control.Monad (foldM)
+import qualified Data.Text as T
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Maybe (isNothing, mapMaybe)
@@ -19,7 +21,10 @@ import GHC.Types.Name (Name, nameModule_maybe)
 import GHC.Unit.Module (Module, moduleName, moduleNameString, moduleUnit)
 import GHC.Unit.Types (unitString)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
-import Tidepool.ExecutionSchema (SymbolIdentity, NativeGroupKey, NativeCoordinateError, NativeInputRow(..))
+import Tidepool.ExecutionSchema
+  ( SymbolIdentity, NativeGroupKey(..), ModuleOwnerKey(..), NativeCoordinateError, NativeInputRow(..)
+  , groupOrdinalWord, sha256HexText )
+import Tidepool.OriginalProductRoots (OriginalDemandSeed(..), OriginalExternalDemand(..))
 import Tidepool.ExactScope (WorldOriginalReference)
 import Tidepool.HomeProducts (CanonicalOriginalInput)
 import Tidepool.StageNativeInventory.Internal
@@ -144,3 +149,59 @@ admittedDirectPackageIdentities :: AdmittedHomeGroup -> [SymbolIdentity]
 admittedDirectPackageIdentities group =
   [recordedInputIdentity row | row <- admittedGroupInputs group
     , ExternalPackageInput _ <- [recordedInputOwner row]]
+
+-- Only target seeds resolve through the current namespace. A Source import
+-- in an admitted group already names its exact child, including its version.
+requiredAdmittedOriginalPackageDemand :: StageNativeInventory -> Set.Set SymbolIdentity
+  -> [OriginalDemandSeed] -> Either NativeInventoryError OriginalExternalDemand
+requiredAdmittedOriginalPackageDemand inventory retained seeds = do
+  (roots,worldUses) <- foldM seed ([],[]) seeds
+  reached <- visit Map.empty roots
+  let nativeGroups = Map.toAscList reached
+      ordinary = Set.fromList
+        [(T.unpack unit,T.unpack name,ordinal)
+        | (key,group) <- nativeGroups, let (unit,name,_,ordinal) = coordinate key
+        , case admittedGroupBacking group of
+            PriorHomeGroupBacking{} -> False
+            HistoricalHomeGroupBacking{} -> False
+            _ -> True]
+      prior = Map.fromList
+        [(coordinate key,admittedDirectPackageIdentities group)
+        | (key,group) <- nativeGroups, PriorHomeGroupBacking{} <- [admittedGroupBacking group]]
+      historical = Map.fromList
+        [(key,imports) | (key,group) <- nativeGroups
+        , HistoricalHomeGroupBacking{} <- [admittedGroupBacking group]
+        , let imports = admittedDirectPackageIdentities group, not (null imports)]
+      leaves = Set.fromList (worldUses ++
+        [recordedInputIdentity row | group <- Map.elems reached, row <- admittedGroupInputs group
+        , case recordedInputOwner row of
+            WorldOriginalInput{} -> True
+            ExternalPackageInput{} -> True
+            _ -> False])
+  pure (OriginalExternalDemand ordinary (Set.toAscList leaves) prior historical)
+  where
+    seed state@(roots,uses) demand = case demand of
+      CurrentOriginalDefinition identity -> case selected identity of
+        Just (NativeHomeBinding key) -> case Map.lookup key (inventoryGroups inventory) of
+          Just group | EmittedHomeGroupBacking{} <- admittedGroupBacking group -> Right (key:roots,uses)
+          _ -> Left (TargetRootWithoutCurrentGroup identity)
+        _ -> Left (TargetRootWithoutCurrentGroup identity)
+      ExternalOriginalReference identity
+        | identity `Set.member` retained -> Right state
+        | otherwise -> case selected identity of
+            Just (NativeHomeBinding key) -> Right (key:roots,uses)
+            Just NativeWorldBinding{} -> Right (roots,identity:uses)
+            -- Direct package references already belong to the target projection.
+            Nothing -> Right state
+    selected identity = Map.lookup identity (inventorySelectedBindings inventory)
+    visit seen [] = Right seen
+    visit seen (key:remaining)
+      | Map.member key seen = visit seen remaining
+      | otherwise = do
+          group <- maybe (Left (NativeInventoryMissingGroup key)) Right
+            (Map.lookup key (inventoryGroups inventory))
+          let children = [child | row <- admittedGroupInputs group, HomeGroupInput child <- [recordedInputOwner row]]
+          visit (Map.insert key group seen) (children ++ remaining)
+    coordinate key =
+      let ModuleOwnerKey unit name = ngkOwner key
+      in (unit,name,sha256HexText <$> ngkVersion key,groupOrdinalWord (ngkOrdinal key))

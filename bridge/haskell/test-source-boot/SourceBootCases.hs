@@ -1,7 +1,7 @@
 {-# LANGUAGE PatternSynonyms #-}
 module SourceBootCases where
 
-import Tidepool.StageNativeInventory (NativeInventoryError(..), TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings)
+import Tidepool.StageNativeInventory (NativeInventoryError(..), TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings, requiredAdmittedOriginalPackageDemand)
 import Tidepool.GhcPipeline (PhasePreparationWork(..), pprPhasePreparationWork, pprNativeInputBasis)
 import Tidepool.RequestCompletion (finishCompletion)
 import Tidepool.CompilerRequest
@@ -4153,32 +4153,25 @@ originalProjectionProductsWithRequest compiler work request = do
       rejectPrior label groups = case validateStagedPriorHomeGroups (Just sharedCertificate) groups of
         Left _ -> pure ()
         Right () -> fail ("prior HOME accepted " ++ label)
-  let currentInventory = [(unitString (moduleUnit owner),moduleNameString (moduleName owner),
-          either (Left . show) Right groups)
-        | (owner,groups) <- preparedModuleProductOutcomes completeProducts]
-      refuseSeed identity symbol
-        | symbol == identity = Left "local definition queried prior authority"
-        | otherwise = Right Nothing
-  localDemand <- either fail pure (requiredOriginalExternalDemandForSeeds currentInventory [] []
-    (Set.singleton packageful) (refuseSeed packageful) [CurrentOriginalDefinition packageful])
+  let currentDemand = requiredAdmittedOriginalPackageDemand (currentNativeInventory issued)
+  localDemand <- either (fail . show) pure (currentDemand (Set.singleton packageful)
+    [CurrentOriginalDefinition packageful])
   unless (not (Set.null (originalExternalHomeGroups localDemand))
       && not (null (originalExternalPackageGlobals localDemand))
       && Map.null (originalExternalPriorHomeGroups localDemand)) $
     fail "retained local definition lost its current group or package dependencies"
-  let missingLocal = packageful {symbolOccurrence="unissuedLocalDefinition"}
-  case requiredOriginalExternalDemandForSeeds currentInventory [] [] Set.empty
-      (const (Right (Just (PriorOriginalExternalDemand Set.empty Map.empty))))
-      [CurrentOriginalDefinition missingLocal] of
-    Left _ -> pure ()
-    Right _ -> fail "missing current local definition borrowed prior authority"
-  let missingOwner = packageful {symbolModule="UnissuedLocalOwner"}
-  case requiredOriginalExternalDemandForSeeds currentInventory [] [] Set.empty
-      (const (Right (Just (PriorOriginalExternalDemand Set.empty Map.empty))))
-      [CurrentOriginalDefinition missingOwner] of
-    Left _ -> pure ()
-    Right _ -> fail "missing current HOME owner borrowed or ignored prior authority"
+  forM_ [packageful {symbolOccurrence="unissuedLocalDefinition"},packageful {symbolModule="UnissuedLocalOwner"}] $ \missing ->
+    unless (currentDemand Set.empty [CurrentOriginalDefinition missing] == Left (TargetRootWithoutCurrentGroup missing)) $
+      fail "missing current local definition borrowed or ignored prior authority"
   laterPackageful <- laterDemand packageful
   laterPackagefree <- laterDemand packagefree
+  forM_ [(packageful,laterPackageful),(packagefree,laterPackagefree)] $ \(symbol,certifiedDemand) -> do
+    reached <- either (fail . show) pure (currentDemand Set.empty [ExternalOriginalReference symbol])
+    let certifiedGroups = Set.fromList [(T.unpack unit,T.unpack name,ordinal)
+          | (unit,name,_,ordinal) <- Map.keys (originalExternalPriorHomeGroups certifiedDemand)]
+    unless (originalExternalHomeGroups reached == certifiedGroups
+        && originalExternalPackageGlobals reached == originalExternalPackageGlobals certifiedDemand) $
+      fail "package demand disagrees with the published group's certified closure"
   let packagefulGroups = originalExternalPriorHomeGroups laterPackageful
       packagefreeGroups = originalExternalPriorHomeGroups laterPackagefree
   unless (not (Map.null packagefulGroups) && any (not . null) (Map.elems packagefulGroups)

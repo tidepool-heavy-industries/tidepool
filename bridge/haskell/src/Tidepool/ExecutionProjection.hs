@@ -12,7 +12,7 @@ module Tidepool.ExecutionProjection
   , PreparedPackageTarget, PreparedPackageProjection, projectPreparedPackageProjection
   , packageProjectionGlobals, packageProjectionDemandSeeds, attachPreparedPackageDemand
   , packageTargetName, packageTargetProgram, packageTargetConstructors, packageTargetGroups
-  , packageTargetImports, packageTargetHomeImports, packageTargetCurrentHomeGroups, packageTargetPriorHomeImports, packageTargetOriginalImports, packageTargetLocalHomeBindings
+  , packageTargetImports, packageTargetHomeImports, packageTargetCurrentHomeGroups, packageTargetPriorHomeImports, packageTargetHistoricalHomeImports, packageTargetOriginalImports, packageTargetLocalHomeBindings
   , ProjectedPackageGroup, projectPreparedPackageGroups
   , projectedPackageModule, projectedPackageDefiningVersion, projectedPackageInterfaceSha256, projectedPackageInterfaceBody, projectedPackageEncoding
   , projectedPackageConstructors, projectedPackageYieldSites
@@ -85,7 +85,7 @@ import Tidepool.StageNativeInventory
   ( StageNativeInputBasis, HomeModuleProjectionScope, NativeInventoryError(..), basisOriginalBindings
   , homeModuleProjectionScope, homeProjectionKeepsGroup )
 import Tidepool.OriginalProductRoots
-  ( OriginalDemandSeed(..), PriorHomeGroup, OriginalExternalDemand, originalExternalHomeGroups, originalExternalPriorHomeGroups
+  ( OriginalDemandSeed(..), PriorHomeGroup, OriginalExternalDemand, originalExternalHomeGroups, originalExternalPriorHomeGroups, originalExternalHistoricalHomeImports
   , ReconciledOriginalProducts, unrecoveredExactProducts )
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -1146,6 +1146,7 @@ data PreparedPackageTarget = PreparedPackageTarget
   , packageTargetHomeImports :: [(Text, Text, Word, [SymbolIdentity])]
   , targetCurrentHomeGroups :: Set (String, String, Word)
   , packageTargetPriorHomeImports :: Map PriorHomeGroup [SymbolIdentity]
+  , packageTargetHistoricalHomeImports :: Map NativeGroupKey [SymbolIdentity]
   -- These are this target's reached uses, including uses with no package leaves.
   -- The stage-wide acquisition is not an executable root for every target.
   , packageTargetOriginalImports :: Map (WorldOriginalReference, SymbolIdentity) [SymbolIdentity]
@@ -1308,7 +1309,7 @@ projectPreparedPackageProjection env hostBindings targetName context homeProduct
               [ globalIdentity global
               | global <- programGlobals program
               , isPackageImport global ]
-        pure (PreparedPackageTarget targetName program constructors products targetImports homeImports currentHome priorHomeImports originalImports
+        pure (PreparedPackageTarget targetName program constructors products targetImports homeImports currentHome priorHomeImports (originalExternalHistoricalHomeImports externalDemand) originalImports
           localHomeBindings)
   pure (PreparedPackageProjection candidate localHomeBindings attach)
   where

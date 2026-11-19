@@ -4,8 +4,7 @@ module Tidepool.OriginalProductRoots
   ( requiredOriginalPackageGlobals, requiredOriginalPackageGlobalsWithExact
   , requiredOriginalPackageGlobalsWithRetained, requiredOriginalExternalDemandWithPrior
   , OriginalDemandSeed(..), requiredOriginalExternalDemandForSeeds
-  , requiredOriginalExternalGlobalsWithPrior, OriginalExternalDemand
-  , originalExternalHomeGroups, originalExternalPackageGlobals, originalExternalPriorHomeGroups
+  , requiredOriginalExternalGlobalsWithPrior, OriginalExternalDemand(..)
   , emptyOriginalExternalDemand
   , PriorHomeGroup, PriorOriginalExternalDemand(..)
   , ReconciledOriginalProducts, reconcileOriginalProducts, unrecoveredExactProducts
@@ -17,7 +16,7 @@ import Data.Maybe (isNothing)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import Tidepool.ExecutionSchema
-  ( SymbolIdentity(..), ProjectedGroup(..), ProjectedGroupBody(..)
+  ( NativeGroupKey, SymbolIdentity(..), ProjectedGroup(..), ProjectedGroupBody(..)
   , GlobalDecl(..) )
 import Tidepool.ModuleCandidates
   ( ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..) )
@@ -126,20 +125,14 @@ mergePriorHomeGroups = Map.foldlWithKey' add . Right
         _ -> Right (Map.insert coordinate identities known)
 
 data OriginalExternalDemand = OriginalExternalDemand
-  (Set.Set (String, String, Word)) [SymbolIdentity] (Map.Map PriorHomeGroup [SymbolIdentity])
-  deriving (Eq, Show)
-
-originalExternalHomeGroups :: OriginalExternalDemand -> Set.Set (String,String,Word)
-originalExternalHomeGroups (OriginalExternalDemand groups _ _) = groups
-
-originalExternalPackageGlobals :: OriginalExternalDemand -> [SymbolIdentity]
-originalExternalPackageGlobals (OriginalExternalDemand _ packages _) = packages
-
-originalExternalPriorHomeGroups :: OriginalExternalDemand -> Map.Map PriorHomeGroup [SymbolIdentity]
-originalExternalPriorHomeGroups (OriginalExternalDemand _ _ groups) = groups
+  { originalExternalHomeGroups :: Set.Set (String,String,Word)
+  , originalExternalPackageGlobals :: [SymbolIdentity]
+  , originalExternalPriorHomeGroups :: Map.Map PriorHomeGroup [SymbolIdentity]
+  , originalExternalHistoricalHomeImports :: Map.Map NativeGroupKey [SymbolIdentity]
+  } deriving (Eq, Show)
 
 emptyOriginalExternalDemand :: OriginalExternalDemand
-emptyOriginalExternalDemand = OriginalExternalDemand Set.empty [] Map.empty
+emptyOriginalExternalDemand = OriginalExternalDemand Set.empty [] Map.empty Map.empty
 
 -- The read-only prior query stays with its certified owner. It is evaluated
 -- only for reached symbols, never flattened into this current-group index.
@@ -176,7 +169,7 @@ requiredOriginalExternalDemandForSeeds fresh cached exact retained prior =
     Right indexed -> \seeds -> do
       (roots,packages,priorGroups,localGroups) <- foldM (seed indexed) ([],Set.empty,Map.empty,Set.empty) seeds
       (reached, globals, reachedPrior) <- walk indexed localGroups packages priorGroups roots
-      Right (OriginalExternalDemand reached (Set.toAscList globals) reachedPrior)
+      Right (OriginalExternalDemand reached (Set.toAscList globals) reachedPrior Map.empty)
   where
     groups =
       [ ((unit, name, fromIntegral (projectedOriginalOrdinal group)),

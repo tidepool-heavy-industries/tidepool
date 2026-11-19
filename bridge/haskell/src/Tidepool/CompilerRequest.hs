@@ -57,7 +57,7 @@ import Tidepool.CompilerProducts
   , WorldStageInputs, exchangeWorldNativeDemand, bindWorldStageInputsWithNativeDemand, requireWorldStageInputs, withWorldStageBasis, worldStagePriorOriginals, withWorldStageBindings, withWorldStageCompilation, newPreparedWorldInterfaceArtifacts
   , stagedOriginalEntryOrdinal, stagedOriginalOutputFiles, publishStagedOriginalProducts
   , certifiedOriginalProducts, certifiedFinalizedArtifacts
-  , stagedOriginalBinders, stagedOriginalExternalDemand, stagedOriginalReference, withWorldStageInputs
+  , stagedOriginalBinders, stagedOriginalReference, withWorldStageInputs
   , issueDeclarationPublicationRoots, stagedDeclarationInputReferences
   , OriginalProductWorklist, observeOriginalProjectionWithRecovery, PreparedProductContext
   , prepareOriginalProductsWithCacheAndReuse, prepareOriginalProductsWithWorklist
@@ -65,7 +65,7 @@ import Tidepool.CompilerProducts
   , preparedCurrentOriginalInventory, preparedProductInventory, currentOriginalBinders
   , currentNativeInventory, currentReconciledOriginalProducts
   , currentOriginalGroupMetadata, lookupStageGroupMetadata )
-import Tidepool.StageNativeInventory (TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings)
+import Tidepool.StageNativeInventory (TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings, requiredAdmittedOriginalPackageDemand)
 import Tidepool.DiagJson (Diag, InputRejection(..), SourceRejection(..))
 import Tidepool.ExactHydration (ExactIfaceArtifact(..), ExactInterfaceOperations, OriginalInterfaceArtifacts)
 import Tidepool.ImportAdmission (compilationScope)
@@ -94,9 +94,9 @@ import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..))
 import Tidepool.WorkerServer (NativeDemandExchange)
 import Tidepool.DependencyPlan
 import Tidepool.OriginalProductRoots
-  ( OriginalDemandSeed(..), PriorOriginalExternalDemand(..), originalExternalPackageGlobals
-  , emptyOriginalExternalDemand, requiredOriginalExternalDemandForSeeds
-  , reconcileOriginalProducts, unrecoveredExactProducts )
+  ( OriginalDemandSeed(..), originalExternalPackageGlobals
+  , emptyOriginalExternalDemand
+  , reconcileOriginalProducts )
 import Tidepool.PreparedStg (PreparedModule, pmModule, pmYieldSites, pmIdentityResolver
   , preparedComponentVersion, preparedComponentModules, capturePreparedPackageInterfaces, packagePreparationEnvironment)
 import Tidepool.FatIface (fatOriginalOwner)
@@ -871,22 +871,8 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
             outputRoots = ExecutableOutputRoots (projectionEntry (contextFor firstTarget))
               (map (projectionEntry . contextFor) (tail targets)) (projectionAuxiliaryRoots firstContext)
             admittedOriginalBinders = Set.union externalOriginalBinders (currentOriginalBinders inventory)
-            originalProducts =
-              [(unitString (moduleUnit owner), moduleNameString (moduleName owner),
-                either (Left . show) Right outcome)
-              | (owner, outcome) <- preparedModuleProductOutcomes products]
-            exactOriginals =
-              [(originalUnit originalProduct, originalModule originalProduct,
-                [(originalOrdinal group, originalBinders group, originalGlobals group)
-                 | group <- originalGroups originalProduct])
-              | originalProduct <- unrecoveredExactProducts (currentReconciledOriginalProducts inventory)]
-            originalPackageGlobals seeds =
-              requiredOriginalExternalDemandForSeeds
-                originalProducts candidates exactOriginals (Map.keysSet retainedGenerations)
-                (\identity -> case Map.lookup identity (pprOriginalReferences prepared) of
-                  Just _ -> Right (Just (PriorOriginalExternalDemand (Set.singleton identity) Map.empty))
-                  Nothing -> stagedOriginalExternalDemand priorNative identity)
-                seeds
+            originalPackageGlobals = requiredAdmittedOriginalPackageDemand
+              (currentNativeInventory inventory) (Map.keysSet retainedGenerations)
         scope <- either throwIO pure (targetProjectionScope (currentNativeInventory inventory) outputRoots)
         let originalBindings = targetOriginalBindings scope
         pure (originalModules,Just productContext,originalBindings,admittedOriginalBinders,
@@ -943,7 +929,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
                 , ("native_replies_acquired", LogInteger (fromIntegral (Map.size acquired)))
                 ]
           project executableGlobals
-          demand <- either (ioError . userError) pure
+          demand <- either throwIO pure
             (originalPackageGlobals (case pending of
               PortableCandidate candidate -> map (ExternalOriginalReference . globalIdentity)
                 (filter (isNothing . globalRequiredGeneration) (candidateGlobals candidate))
