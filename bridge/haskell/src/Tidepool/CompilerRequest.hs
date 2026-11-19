@@ -62,10 +62,11 @@ import Tidepool.CompilerProducts
   , OriginalProductWorklist, observeOriginalProjectionWithRecovery, PreparedProductContext
   , prepareOriginalProductsWithCacheAndReuse, prepareOriginalProductsWithWorklist
   , prepareCompilerProjectionContext, requireOriginalExecutableGlobals, admitCurrentOriginalProducts, retainPreparedPackageTargets
-  , preparedCurrentOriginalInventory, currentOriginalBinders
+  , preparedCurrentOriginalInventory, preparedProductInventory, currentOriginalBinders
   , currentNativeInventory
   , currentOriginalGroupMetadata, lookupStageGroupMetadata )
 import Tidepool.StageNativeInventory (TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings, requiredAdmittedOriginalPackageDemand
+  , inventoryOriginalBindings, inventoryOriginalBinders, NativeInventoryError(..)
   , OriginalDemandSeed(..), originalExternalPackageGlobals, emptyOriginalExternalDemand)
 import Tidepool.DiagJson (Diag, InputRejection(..), SourceRejection(..))
 import Tidepool.ExactHydration (ExactIfaceArtifact(..), ExactInterfaceOperations, OriginalInterfaceArtifacts)
@@ -78,7 +79,7 @@ import Tidepool.ExecutionEncode (encodeWireProgram, moduleProductInput, projecte
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), prepareComponentProjectionWithReachability
   , PreparedCandidate, PreparedPackageProjection, projectSelectedCandidateWithHostBindings, candidateGlobals
-  , finalizePreparedCandidate
+  , finalizePreparedCandidate, preparedTopIdentities, preparedModuleProductOutcomes
   , preparedRootIdentity, PreparedPackageTarget, projectPreparedPackageProjection
   , packageProjectionGlobals, packageProjectionDemandSeeds, attachPreparedPackageDemand
   , packageTargetProgram, packageTargetConstructors, packageTargetGroups, projectedPackageModule, projectedPackageInterfaceSha256, projectedPackageEncoding
@@ -861,10 +862,23 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
         let outputRoots = ExecutableOutputRoots (projectionEntry (contextFor firstTarget))
               (map (projectionEntry . contextFor) (tail targets)) (projectionAuxiliaryRoots firstContext)
             admittedOriginalBinders = Set.union externalOriginalBinders (currentOriginalBinders inventory)
-            originalPackageGlobals = requiredAdmittedOriginalPackageDemand
-              (currentNativeInventory inventory) (Map.keysSet retainedGenerations)
-        scope <- either throwIO pure (targetProjectionScope (currentNativeInventory inventory) outputRoots)
-        let originalBindings = targetOriginalBindings scope
+            stage = currentNativeInventory inventory
+            roots = map (projectionEntry . contextFor) targets
+        (originalBindings, rootAdmission) <- case targetProjectionScope stage outputRoots of
+          Right scope -> pure (targetOriginalBindings scope, Right ())
+          Left failure@TargetRootWithoutCurrentGroup{} -> case
+              lookup targetModule (preparedModuleProductOutcomes (preparedProductInventory productContext)) of
+            Just (Left UnavailableOriginalHomeDependencies{}) -> do
+              -- Module settlement is atomic. Only the actual executable can
+              -- distinguish a selected unavailable dependency from a sibling's.
+              current <- Set.fromList <$> project (preparedTopIdentities [preparedModule])
+              unless (all (\root -> Set.member root current && Set.notMember root (inventoryOriginalBinders stage)) roots)
+                (throwIO failure)
+              pure (inventoryOriginalBindings stage, Left failure)
+            _ -> throwIO failure
+          Left failure -> throwIO failure
+        let originalPackageGlobals seeds = rootAdmission >>
+              requiredAdmittedOriginalPackageDemand stage (Map.keysSet retainedGenerations) seeds
         pure (originalModules,Just productContext,originalBindings,admittedOriginalBinders,
           currentOriginalGroupMetadata inventory,originalPackageGlobals)
     let withOriginals context = context {projectionCurrentOriginals = originalBindings}

@@ -1,7 +1,7 @@
 module Tidepool.StageNativeInventory
   ( StageNativeInputBasis, HomeModuleProjectionScope
   , StageNativeInventory, AdmittedHomeGroup, TargetProjectionScope, TargetNativeSelection, TargetOutputRoots(..)
-  , targetProjectionScope, targetOriginalBindings, inventoryOriginalBinders
+  , targetProjectionScope, targetOriginalBindings, inventoryOriginalBinders, inventoryOriginalBindings
   , admittedDirectPackageIdentities, requiredAdmittedOriginalPackageDemand
   , OriginalDemandSeed(..), OriginalExternalDemand, emptyOriginalExternalDemand
   , originalExternalHomeGroups, originalExternalHomeImports, originalExternalPackageGlobals, originalExternalPriorHomeGroups
@@ -137,7 +137,15 @@ targetProjectionScope inventory roots = do
       (currentGroup identity)
 
 targetOriginalBindings :: TargetProjectionScope -> Map.Map Name SymbolIdentity
-targetOriginalBindings (TargetProjectionScope inventory _ local) = Map.union
+targetOriginalBindings (TargetProjectionScope inventory _ local) = originalBindingsOutside inventory local
+
+-- A withdrawn module has no local emitted groups. Its diagnostic projection
+-- can import the same admitted Originals as an ordinary executable projection.
+inventoryOriginalBindings :: StageNativeInventory -> Map.Map Name SymbolIdentity
+inventoryOriginalBindings inventory = originalBindingsOutside inventory Set.empty
+
+originalBindingsOutside :: StageNativeInventory -> Set.Set NativeGroupKey -> Map.Map Name SymbolIdentity
+originalBindingsOutside inventory local = Map.union
   (basisOriginalBindings (inventoryInputBasis inventory))
   (Map.filter imported (inventoryCurrentNames inventory))
   where
