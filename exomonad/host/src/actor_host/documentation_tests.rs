@@ -4386,8 +4386,13 @@ async fn current_request_distinguishes_same_spelling_and_layout_across_generatio
                     .await;
                 let target = child.actor.identity();
                 let child = child.policy.as_ref();
-                let accessor = include_str!("fixtures/nominal_request_accessor.hs");
-                let original = displayed(campaign, child, accessor).await;
+                let accessor = |input: &str| {
+                    format!(
+                        "import qualified Tidepool.Agent.Reply as Reply\naccessed <- Reply.currentRequest @{input} @Int\n{}",
+                        include_str!("fixtures/nominal_request_accessor.hs")
+                    )
+                };
+                let original = displayed(campaign, child, &accessor("ScopeToken")).await;
                 assert_eq!(
                     explicit_display_texts(&original),
                     ["True", "False"],
@@ -4399,8 +4404,12 @@ async fn current_request_distinguishes_same_spelling_and_layout_across_generatio
                 )
                 .await;
 
-                committed(child, "data ScopeToken = ScopeToken Int").await;
-                let rival = displayed(campaign, child, accessor).await;
+                committed(
+                    child,
+                    "data ScopeToken = ScopeToken Int\ntype RivalScopeToken = ScopeToken",
+                )
+                .await;
+                let rival = displayed(campaign, child, &accessor("RivalScopeToken")).await;
                 assert_eq!(explicit_display_texts(&rival), ["False", "True"], "{rival}");
                 assert_eq!(
                     campaign.forest.open_request_without_reply(target),
