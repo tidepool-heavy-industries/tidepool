@@ -3256,7 +3256,19 @@ fn renderer_keeps_parent_group_without_issuing_its_owner_a_compiler_role() {
         .unwrap();
     let competing_owner = identity(&historical.owner().unit, "CompetingRenderer");
     for version in [41, 42] {
-        let body = product("CompetingRenderer", version);
+        let body = fixture_finalized_product(
+            crate::certified_products::tests::original_groups_fixture_in_unit_with_sites(
+                &competing_owner.unit,
+                &competing_owner.module,
+                vec![(7, vec![])],
+                version,
+                &BTreeMap::new(),
+                competing_owner.module.as_bytes().to_vec(),
+                &BTreeMap::new(),
+                &[version],
+            ),
+            producer,
+        );
         let alternative = support(&[body])
             .for_source_owners(&BTreeSet::new())
             .unwrap();
