@@ -212,6 +212,27 @@ def buck(command, labels, extra=(), *, profile="fast-dev", print_passing_details
     return subprocess.call(args, cwd=ROOT)
 
 
+def execute_tests_with_fresh_corpus(labels, profile, *, print_passing_details=False):
+    execute = partial(buck, "test", profile=profile, print_passing_details=print_passing_details)
+    fresh = "//bridge/haskell:corpus_suite_test"
+    if fresh not in labels:
+        return execute(labels)
+
+    # The bundled sh_test does not pass its rule timeout to the OSS executor.
+    # Its --timeout applies to every label in one invocation.
+    metadata = subprocess.run(
+        ["bash", str(ROOT / "scripts/buck2-run.sh"), "uquery", "-c", "remote.enabled=false",
+         "-c", f"tidepool.profile={profile}", "--json", "--output-attribute", "^test_rule_timeout_ms$", fresh],
+        cwd=ROOT, check=True, text=True, stdout=subprocess.PIPE)
+    timeout_ms = json.loads(metadata.stdout)["root" + fresh]["test_rule_timeout_ms"]
+    if type(timeout_ms) is not int or timeout_ms <= 0:
+        raise ValueError(f"{fresh}: invalid declared rule timeout {timeout_ms!r}")
+    fresh_status = execute([fresh], ["--timeout", str((timeout_ms + 999) // 1000)])
+    others = [label for label in labels if label != fresh]
+    other_status = execute(others) if others else 0
+    return fresh_status or other_status
+
+
 def validate_libtest_arguments(arguments, family, alias=None):
     """The runner owns option syntax and compiler/isolation requirements."""
     if any(value.startswith("test(") for value in arguments):
@@ -352,7 +373,7 @@ def main(argv=None):
             raise ValueError(f"unknown or duplicate cohorts {selected!r}; available: {', '.join(COHORTS)}")
         labels = ["//bridge/haskell:corpus_" + cohort.replace("-", "_") + "_test" for cohort in selected]
         probe_status = execute("build", ["//bridge/haskell:probe_opacity"])
-        test_status = execute("test", labels, print_passing_details=True)
+        test_status = execute_tests_with_fresh_corpus(labels, options.profile, print_passing_details=True)
         return probe_status or test_status
     if options.command == "lint":
         return execute("build", ["//build/rust:native_checks"])
@@ -393,7 +414,7 @@ def main(argv=None):
             raise ValueError("native Haskell suite discovery returned no valid owning targets")
         test_labels.update(suites)
         check_status = execute("build", ["//build/rust:native_checks", "//bridge/haskell:probe_opacity"])
-        test_status = execute("test", sorted(test_labels))
+        test_status = execute_tests_with_fresh_corpus(sorted(test_labels), options.profile)
         return check_status or test_status
     raise ValueError(f"unsupported command {options.command}")
 

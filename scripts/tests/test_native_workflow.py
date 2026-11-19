@@ -3,6 +3,7 @@ import importlib.util
 import contextlib
 import copy
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -19,6 +20,15 @@ spec.loader.exec_module(workflow)
 
 ROSTER = {"example": {"libraries": {"example": {"build": "//pkg:example", "test_build": "//pkg:unit", "test": "//pkg:unit_all"}},
                       "binaries": {}, "integration": {"scenario": {"test_build": "//pkg:scenario_binary", "test": "//pkg:scenario"}}}}
+
+
+FRESH_CORPUS = "//bridge/haskell:corpus_suite_test"
+
+
+def verify_query(command, **kwargs):
+    if command[-1] == FRESH_CORPUS:
+        return types.SimpleNamespace(stdout=json.dumps({"root" + FRESH_CORPUS: {"test_rule_timeout_ms": 42000}}))
+    return types.SimpleNamespace(stdout="root//bridge/haskell:control\n")
 
 
 class NativeWorkflowTests(unittest.TestCase):
@@ -231,7 +241,7 @@ class NativeWorkflowTests(unittest.TestCase):
     def test_verify_uses_canonical_ordinary_roster_without_generic_mixed_guard_or_alias(self):
         data = self.mixed_metadata(integration=True)
         with patch.object(workflow, 'roster', return_value=data), patch.object(workflow, 'buck', return_value=0) as buck, \
-             patch.object(workflow.subprocess, 'run', return_value=types.SimpleNamespace(stdout='root//bridge/haskell:control\n')), \
+             patch.object(workflow.subprocess, 'run', side_effect=verify_query), \
              contextlib.redirect_stderr(io.StringIO()) as omissions:
             self.assertEqual(workflow.main(['verify']), 0)
         targets = buck.call_args.args[1]
@@ -445,6 +455,18 @@ class NativeWorkflowTests(unittest.TestCase):
             self.assertEqual(buck.call_args_list[1].args, ("test", ["//bridge/haskell:corpus_containers_contract_test"]))
             self.assertTrue(buck.call_args_list[1].kwargs["print_passing_details"])
 
+    def test_fresh_corpus_forwards_its_declared_executor_budget_only_to_that_suite(self):
+        with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), \
+             patch.object(workflow.subprocess, "run", side_effect=verify_query) as query, \
+             patch.object(workflow.subprocess, "call", side_effect=[0, 7, 0]) as launch:
+            status = workflow.main(["fixtures-check", "suite", "text-contract"])
+        self.assertEqual(status, 7)
+        self.assertEqual(query.call_args.args[0][-4:], ["--json", "--output-attribute", "^test_rule_timeout_ms$", FRESH_CORPUS])
+        fresh, other = [call.args[0] for call in launch.call_args_list[1:]]
+        self.assertEqual(fresh[-4:], [FRESH_CORPUS, "--", "--timeout", "42"])
+        self.assertEqual(other[-1], "//bridge/haskell:corpus_text_contract_test")
+        self.assertNotIn("--timeout", other)
+
     def test_duplicate_cohorts_and_missing_suite_refuse_without_fallback(self):
         for arguments in (["fixtures-check", "suite", "suite"], ["suite", "missing"]):
             with self.subTest(arguments=arguments), patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), patch.object(workflow, "buck") as buck:
@@ -453,10 +475,9 @@ class NativeWorkflowTests(unittest.TestCase):
                 buck.assert_not_called()
 
     def test_verify_discovers_haskell_suite_targets_from_the_native_graph(self):
-        discovery = types.SimpleNamespace(stdout="root//bridge/haskell:control\n")
-        with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), patch.object(workflow, "buck", return_value=0) as buck, patch.object(workflow.subprocess, "run", return_value=discovery) as query:
+        with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), patch.object(workflow, "buck", return_value=0) as buck, patch.object(workflow.subprocess, "run", side_effect=verify_query) as query:
             self.assertEqual(workflow.main(["verify"]), 0)
-        self.assertIn("haskell_component_suite", query.call_args.args[0][-1])
+        self.assertIn("haskell_component_suite", query.call_args_list[0].args[0][-1])
         self.assertIn("root//bridge/haskell:control", buck.call_args_list[-1].args[1])
 
     def test_verify_refuses_empty_haskell_graph_selection(self):
@@ -575,8 +596,7 @@ class NativeWorkflowTests(unittest.TestCase):
                 self.assertIn("tidepool.profile=debug", command)
         with patch.object(workflow, "roster", return_value=self.metadata(ROSTER)), \
              patch.object(workflow.subprocess, "call", return_value=0) as call, \
-             patch.object(workflow.subprocess, "run", return_value=types.SimpleNamespace(
-                 stdout="root//bridge/haskell:control\n")) as query, \
+             patch.object(workflow.subprocess, "run", side_effect=verify_query) as query, \
              contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(workflow.main(["--profile", "production", "verify"]), 0)
         self.assertIn("tidepool.profile=production", query.call_args.args[0])
