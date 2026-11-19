@@ -321,12 +321,12 @@ pub struct PackageProductOutput {
 ///
 /// Wire (one paired value, version 4):
 /// ```text
-/// [4, stage_id, occurrences, target_roots, home_roots, original_use_roots, package_products]
+/// [5, stage_id, occurrences, target_roots, home_roots, original_use_roots, package_products]
 /// occurrence = [id, envelope_sha256, unit, module,
 ///               defining_interface_sha256, defining_version_sha256, imports]
 /// link = ["local", occurrence]
 /// target_roots = [[target_name, [occurrence, ..]], ..]
-/// home_roots   = [[[target_name, unit, module, original_ordinal],
+/// home_roots   = [[[target_name, unit, module, [physical_version,] original_ordinal],
 ///                  [occurrence, ..]], ..]
 /// ```
 /// Digest fields are raw 32-byte CBOR byte strings, matching `package_products`.
@@ -449,7 +449,49 @@ struct PackageHomeRootKey {
     target: String,
     unit: String,
     module: String,
+    version: Option<ModuleVersion>,
     original_ordinal: u32,
+}
+
+impl PackageHomeRootKey {
+    fn decode(value: &Value, versioned: bool) -> CertResult<Self> {
+        let (target, unit, module, version, ordinal) = match array(value)? {
+            [target, unit, module, ordinal] => (target, unit, module, None, ordinal),
+            [target, unit, module, version, ordinal] if versioned => (
+                target,
+                unit,
+                module,
+                Some(ModuleVersion(digest(version)?)),
+                ordinal,
+            ),
+            _ => return Err(CertificationError::Receipt("package HOME coordinate")),
+        };
+        let key = Self {
+            target: string(target)?.to_owned(),
+            unit: string(unit)?.to_owned(),
+            module: string(module)?.to_owned(),
+            version,
+            original_ordinal: u32::try_from(number(ordinal)?)
+                .map_err(|_| CertificationError::Receipt("package HOME ordinal"))?,
+        };
+        if key.target.is_empty() || key.unit.is_empty() || key.module.is_empty() {
+            return Err(CertificationError::Receipt("package HOME owner"));
+        }
+        Ok(key)
+    }
+
+    fn encode(&self) -> Value {
+        let mut fields = vec![
+            value_text(&self.target),
+            value_text(&self.unit),
+            value_text(&self.module),
+        ];
+        if let Some(version) = &self.version {
+            fields.push(value_text(hex(&version.0)));
+        }
+        fields.push(Value::Integer(self.original_ordinal.into()));
+        value_array(fields)
+    }
 }
 
 /// One checked item's narrow reference into an authenticated stage manifest.
@@ -560,10 +602,11 @@ impl ValidatedHomeContracts {
                 ));
             }
             operation.charge(receipt.modules.len())?;
-            let current = receipt
-                .modules
-                .iter()
-                .any(|module| module.unit == key.unit && module.module == key.module);
+            let current = key.version.is_none()
+                && receipt
+                    .modules
+                    .iter()
+                    .any(|module| module.unit == key.unit && module.module == key.module);
             let membership = if current {
                 operation.charge(source_selection.modules.len())?;
                 let native = source_selection
@@ -604,7 +647,7 @@ impl ValidatedHomeContracts {
                 let reference = crate::declaration_context::PriorNativeProductReference::Home {
                     unit: &key.unit,
                     module: &key.module,
-                    version: None,
+                    version: key.version.as_ref(),
                     ordinal: key.original_ordinal,
                 };
                 let prior =
@@ -683,6 +726,50 @@ impl CertifiedSourceSelection {
             Arc<IssuedSelectedNativeGroup>,
         )>,
     > {
+        if let Some(version) = &key.version {
+            // Only dependency groups actually sent by this request can issue new
+            // package links for historical backing. Direct lookup stays separate.
+            let mut selected = None;
+            for row in self.historical_home.rows() {
+                operation.charge(1)?;
+                let owner = row.original_owner();
+                if owner.unit != key.unit
+                    || owner.module != key.module
+                    || &owner.module_version != version
+                {
+                    continue;
+                }
+                let group = crate::artifact_inventory::NativeGroupKey {
+                    artifact: row.original_artifact_id(),
+                    original_ordinal: key.original_ordinal,
+                };
+                if let Some(support) = row.dependency_support(group, owner) {
+                    for binding in support.groups() {
+                        operation.charge(1)?;
+                        if selected
+                            .replace(binding)
+                            .is_some_and(|prior| prior != binding)
+                        {
+                            return Err(CertificationError::Mismatch(
+                                "competing historical HOME group issuers",
+                            ));
+                        }
+                    }
+                }
+            }
+            let Some(binding) = selected else {
+                return Ok(None);
+            };
+            let rows = self
+                .historical_home
+                .issued_group_rows(&BTreeSet::from([binding]), operation)
+                .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
+            let issued = rows.get(&binding).ok_or(CertificationError::Mismatch(
+                "historical HOME group issuance",
+            ))?;
+            check_ordered_home_package_links(issued.original_imports.iter(), links, occurrences)?;
+            return Ok(Some((binding, Arc::clone(issued))));
+        }
         let (row, owner, interface, original) =
             match self.modules.get(&(key.unit.clone(), key.module.clone())) {
                 Some(ReceiptSourceSelection::Native { interface, native }) => {
@@ -838,60 +925,66 @@ impl BoundPackageSelection {
         let contracts = self.contracts();
         let owner = row.group().owner();
         let binding = row.binding();
-        let coordinate = (
-            self.target_name(),
-            owner.unit.as_str(),
-            owner.module.as_str(),
-            binding.original_ordinal,
-        );
-        let Ok(index) = contracts.memberships.binary_search_by(|(key, _)| {
-            (
-                key.target.as_str(),
-                key.unit.as_str(),
-                key.module.as_str(),
-                key.original_ordinal,
-            )
-                .cmp(&coordinate)
-        }) else {
-            return Ok(None);
-        };
-        let (key, membership) = &contracts.memberships[index];
-        let original = match membership {
-            HomeMembership::CurrentReceipt { original } => *original,
-            HomeMembership::InputOriginal {
-                binding: selected,
-                issued,
-            } => {
-                if !matches!(
-                    row.source_association(),
-                    crate::artifact_inventory::ResolvedSourceAssociation::Historical
-                ) || selected != &binding
-                {
-                    return Ok(None);
+        for version in [Some(&owner.module_version), None] {
+            let coordinate = (
+                self.target_name(),
+                owner.unit.as_str(),
+                owner.module.as_str(),
+                version,
+                binding.original_ordinal,
+            );
+            let Ok(index) = contracts.memberships.binary_search_by(|(key, _)| {
+                (
+                    key.target.as_str(),
+                    key.unit.as_str(),
+                    key.module.as_str(),
+                    key.version.as_ref(),
+                    key.original_ordinal,
+                )
+                    .cmp(&coordinate)
+            }) else {
+                continue;
+            };
+            let (key, membership) = &contracts.memberships[index];
+            let original = match membership {
+                HomeMembership::CurrentReceipt { original } => *original,
+                HomeMembership::InputOriginal {
+                    binding: selected,
+                    issued,
+                } => {
+                    if !matches!(
+                        row.source_association(),
+                        crate::artifact_inventory::ResolvedSourceAssociation::Historical
+                    ) || selected != &binding
+                    {
+                        continue;
+                    }
+                    if !issued.matches_selected_product(row.group(), row.imports()) {
+                        return Err(CertificationError::Mismatch("HOME input selected issuance"));
+                    }
+                    selected.binding.artifact()
                 }
-                if !issued.matches_selected_product(row.group(), row.imports()) {
-                    return Err(CertificationError::Mismatch("HOME input selected issuance"));
+                HomeMembership::PriorProgram { product_index } => {
+                    let product = &contracts.prior_products[*product_index];
+                    product.row().original_artifact_id()
                 }
-                selected.binding.artifact()
+            };
+            // A target can also select a historical Original through its own exact
+            // use/completion. An annotation for another physical product is unused.
+            if original != binding.binding.artifact() {
+                continue;
             }
-            HomeMembership::PriorProgram { product_index } => {
-                let product = &contracts.prior_products[*product_index];
-                product.row().original_artifact_id()
-            }
-        };
-        // A target can also select a historical Original through its own exact
-        // use/completion. An annotation for another physical product is unused.
-        if original != binding.binding.artifact() {
-            return Ok(None);
+            let links =
+                contracts
+                    .manifest
+                    .home_roots
+                    .get(key)
+                    .ok_or(CertificationError::Mismatch(
+                        "HOME annotation lost its validated links",
+                    ))?;
+            return Ok(Some(ApplicableHomeContract { links }));
         }
-        let links = contracts
-            .manifest
-            .home_roots
-            .get(key)
-            .ok_or(CertificationError::Mismatch(
-                "HOME annotation lost its validated links",
-            ))?;
-        Ok(Some(ApplicableHomeContract { links }))
+        Ok(None)
     }
 
     pub(crate) fn occurrences(&self) -> &[PackageOccurrenceRow] {
@@ -1686,6 +1779,7 @@ impl CertifiedSegmentOriginals {
                 target: target.clone(),
                 unit: owner.unit,
                 module: owner.module,
+                version: None,
                 original_ordinal: ordinal,
             };
             let mut receipt = self.receipt.clone();
@@ -4207,7 +4301,7 @@ fn decode_package_links(
 ) -> CertResult<PackageLinks> {
     let row = sized(value, 7)?;
     let version = number(&row[0])?;
-    if version != 4 {
+    if !matches!(version, 4 | 5) {
         return Err(CertificationError::Receipt("package links version"));
     }
     let stage_id = bytes32(&row[1])?;
@@ -4301,16 +4395,8 @@ fn decode_package_links(
     let mut home_roots = BTreeMap::new();
     for entry in array(&row[4])? {
         let entry = sized(entry, 2)?;
-        let owner = sized(&entry[0], 4)?;
-        let target = string(&owner[0])?.to_owned();
-        let unit = string(&owner[1])?.to_owned();
-        let module = string(&owner[2])?.to_owned();
-        let original_ordinal = u32::try_from(number(&owner[3])?)
-            .map_err(|_| CertificationError::Receipt("package links home ordinal"))?;
-        if target.is_empty() || unit.is_empty() || module.is_empty() {
-            return Err(CertificationError::Receipt("package links home owner"));
-        }
-        if !target_roots.contains_key(&target) {
+        let key = PackageHomeRootKey::decode(&entry[0], version >= 5)?;
+        if !target_roots.contains_key(&key.target) {
             return Err(CertificationError::Receipt(
                 "package HOME root names an undeclared target",
             ));
@@ -4318,39 +4404,39 @@ fn decode_package_links(
         let links = decode_package_links_list(&entry[1], operation)?;
         check_package_link_range(&links, occurrences.len())?;
         operation.charge(
-            target
+            key.target
                 .len()
-                .saturating_add(unit.len())
-                .saturating_add(module.len()),
+                .saturating_add(key.unit.len())
+                .saturating_add(key.module.len()),
         )?;
-        if let Some(expected) =
-            home_package_groups.get(&(unit.clone(), module.clone(), original_ordinal))
-        {
-            if links.len() != *expected {
-                return Err(CertificationError::Receipt(
-                    "package HOME link count differs from its issued group",
-                ));
-            }
-        } else if let PackageLinkTargets::WorldStage(prior) = &targets {
-            if let Some(product) = prior.physical_product(&unit, &module, original_ordinal)? {
-                check_prior_home_package_links(product, original_ordinal, &links, &occurrences)?;
+        if key.version.is_none() {
+            if let Some(expected) = home_package_groups.get(&(
+                key.unit.clone(),
+                key.module.clone(),
+                key.original_ordinal,
+            )) {
+                if links.len() != *expected {
+                    return Err(CertificationError::Receipt(
+                        "package HOME link count differs from its issued group",
+                    ));
+                }
+            } else if let PackageLinkTargets::WorldStage(prior) = &targets {
+                if let Some(product) =
+                    prior.physical_product(&key.unit, &key.module, key.original_ordinal)?
+                {
+                    check_prior_home_package_links(
+                        product,
+                        key.original_ordinal,
+                        &links,
+                        &occurrences,
+                    )?;
+                }
             }
         }
         // Input and prior-stage membership require the captured request owner.
         // The mandatory ValidatedHomeContracts issuer checks every annotation
         // before a decoded receipt can become captured executable products.
-        if home_roots
-            .insert(
-                PackageHomeRootKey {
-                    target,
-                    unit,
-                    module,
-                    original_ordinal,
-                },
-                links,
-            )
-            .is_some()
-        {
+        if home_roots.insert(key, links).is_some() {
             return Err(CertificationError::Receipt("duplicate package links home"));
         }
     }
@@ -4372,7 +4458,7 @@ fn decode_package_links(
         ));
     }
     let links = PackageLinks {
-        version: 4,
+        version: version as u8,
         stage_id,
         occurrences: occurrences.into(),
         target_roots: Arc::new(target_roots),
@@ -4417,15 +4503,7 @@ fn package_stage_identity(
             ])
         })),
         value_array(links.home_roots.iter().map(|(key, roots)| {
-            value_array([
-                value_array([
-                    value_text(&key.target),
-                    value_text(&key.unit),
-                    value_text(&key.module),
-                    Value::Integer((key.original_ordinal as u64).into()),
-                ]),
-                value_array(roots.iter().map(encode_link)),
-            ])
+            value_array([key.encode(), value_array(roots.iter().map(encode_link))])
         })),
         original_packages::encode_roots(&links.original_use_roots),
         value_array(links.products.iter().map(|product| {
@@ -4447,7 +4525,8 @@ fn decode_package_selection(
     operation: &InventoryOperation,
 ) -> CertResult<PackageSelection> {
     let row = sized(value, 7)?;
-    if number(&row[0])? != 2 {
+    let version = number(&row[0])?;
+    if !matches!(version, 2 | 3) {
         return Err(CertificationError::Receipt("package selection version"));
     }
     let stage_id = bytes32(&row[1])?;
@@ -4460,39 +4539,20 @@ fn decode_package_selection(
     let mut home_roots = BTreeMap::new();
     for entry in array(&row[5])? {
         let entry = sized(entry, 2)?;
-        let owner = sized(&entry[0], 4)?;
-        let issuer = string(&owner[0])?.to_owned();
-        let unit = string(&owner[1])?.to_owned();
-        let module = string(&owner[2])?.to_owned();
-        let original_ordinal = u32::try_from(number(&owner[3])?)
-            .map_err(|_| CertificationError::Receipt("package selection HOME ordinal"))?;
-        if issuer.is_empty() || unit.is_empty() || module.is_empty() {
-            return Err(CertificationError::Receipt("package selection HOME owner"));
-        }
-        if issuer != target {
+        let key = PackageHomeRootKey::decode(&entry[0], version >= 3)?;
+        if key.target != target {
             return Err(CertificationError::Receipt(
                 "package selection HOME belongs to another target",
             ));
         }
         let links = decode_package_links_list(&entry[1], operation)?;
         operation.charge(
-            issuer
+            key.target
                 .len()
-                .saturating_add(unit.len())
-                .saturating_add(module.len()),
+                .saturating_add(key.unit.len())
+                .saturating_add(key.module.len()),
         )?;
-        if home_roots
-            .insert(
-                PackageHomeRootKey {
-                    target: issuer,
-                    unit,
-                    module,
-                    original_ordinal,
-                },
-                links,
-            )
-            .is_some()
-        {
+        if home_roots.insert(key, links).is_some() {
             return Err(CertificationError::Receipt(
                 "duplicate package selection HOME",
             ));
@@ -5313,6 +5373,7 @@ pub(crate) struct CertifiedSourceSelection {
     produced_types: Option<crate::checked_cell::ProducedValueTypeInterfaces>,
     private_native: crate::declaration_context::RequestNativeAvailability,
     private_advertised: crate::declaration_context::AdvertisedNativeOriginals,
+    historical_home: crate::declaration_context::RequestNativeAvailability,
     input_origin: CertifiedInputOrigin,
     original_bindings: Option<OriginalBindingSelection>,
     // Exact same-program producers consulted by this stage's metadata/target
@@ -6355,10 +6416,11 @@ impl CertifiedSourceSelection {
             products.push(Arc::clone(product));
         }
         for key in receipt.package_links.home_roots.keys() {
-            if receipt
-                .modules
-                .iter()
-                .any(|module| module.unit == key.unit && module.module == key.module)
+            if key.version.is_none()
+                && receipt
+                    .modules
+                    .iter()
+                    .any(|module| module.unit == key.unit && module.module == key.module)
             {
                 continue;
             }
@@ -6367,7 +6429,7 @@ impl CertifiedSourceSelection {
                 crate::declaration_context::PriorNativeProductReference::Home {
                     unit: &key.unit,
                     module: &key.module,
-                    version: None,
+                    version: key.version.as_ref(),
                     ordinal: key.original_ordinal,
                 },
                 operation,
@@ -6673,6 +6735,7 @@ impl CertifiedSourceSelection {
             produced_types: None,
             private_native: Default::default(),
             private_advertised: Default::default(),
+            historical_home: Default::default(),
             input_origin: CertifiedInputOrigin::NewProducts,
             original_bindings: None,
             prior_program_products: Arc::from([]),
@@ -6757,6 +6820,7 @@ impl CertifiedSourceSelection {
             CertifiedInputOrigin::Continuation(inputs.shared_compiler_source_support());
         selected.original_bindings = inputs.original_bindings().cloned();
         selected.private_native = inputs.private_native_availability();
+        selected.historical_home = inputs.historical_native_groups();
         selected.private_advertised = inputs
             .advertised_native_originals()
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
@@ -17714,6 +17778,7 @@ pub(crate) mod tests {
             target: "target".into(),
             unit: "fixture".into(),
             module: "InputHome".into(),
+            version: None,
             original_ordinal: 7,
         };
         let mut manifest = PackageLinks::empty_for_target("target");
@@ -19843,6 +19908,7 @@ pub(crate) mod tests {
                     target: "target".into(),
                     unit: unit.clone(),
                     module: "PriorNative".into(),
+                    version: None,
                     original_ordinal: ordinal,
                 },
                 Vec::new(),
@@ -20080,6 +20146,7 @@ pub(crate) mod tests {
                 target: "target".into(),
                 unit: unit.clone(),
                 module: "PriorNative".into(),
+                version: None,
                 original_ordinal: 7,
             },
             Vec::new(),
@@ -38035,7 +38102,7 @@ None,
         let stage_id =
             package_stage_identity(links, &InventoryOperation::new(Default::default())).unwrap();
         value_array([
-            Value::Integer(4.into()),
+            Value::Integer(links.version.into()),
             Value::Bytes(stage_id.to_vec()),
             value_array(links.occurrences.iter().map(|occurrence| {
                 value_array([
@@ -38065,12 +38132,7 @@ None,
             })),
             value_array(links.home_roots.iter().map(|(key, roots)| {
                 value_array([
-                    value_array([
-                        value_text(&key.target),
-                        value_text(&key.unit),
-                        value_text(&key.module),
-                        Value::Integer((key.original_ordinal as u64).into()),
-                    ]),
+                    key.encode(),
                     value_array(
                         roots
                             .iter()
@@ -38102,12 +38164,7 @@ None,
             ),
             value_array(selection.home_roots.iter().map(|(key, roots)| {
                 value_array([
-                    value_array([
-                        value_text(&key.target),
-                        value_text(&key.unit),
-                        value_text(&key.module),
-                        Value::Integer((key.original_ordinal as u64).into()),
-                    ]),
+                    key.encode(),
                     value_array(
                         roots
                             .iter()
@@ -39869,6 +39926,7 @@ None,
             target: "item".into(),
             unit: "home".into(),
             module: "Home".into(),
+            version: None,
             original_ordinal: 7,
         };
         let stage = PackageLinks {
@@ -40073,11 +40131,53 @@ None,
                     target: "target".into(),
                     unit: "home".into(),
                     module: "Home".into(),
+                    version: None,
                     original_ordinal: 3,
                 })
                 .map(Vec::as_slice),
             Some(&[PackageLink::Local { occurrence: 0 }][..])
         );
+
+        let mut extended = decoded.clone();
+        extended.version = 5;
+        let historical = PackageHomeRootKey {
+            target: "target".into(),
+            unit: "home".into(),
+            module: "Home".into(),
+            version: Some(ModuleVersion([36; 32])),
+            original_ordinal: 3,
+        };
+        let historical_links = vec![
+            PackageLink::Local { occurrence: 1 },
+            PackageLink::Local { occurrence: 0 },
+        ];
+        Arc::make_mut(&mut extended.home_roots)
+            .insert(historical.clone(), historical_links.clone());
+        let wire = package_links_value(&extended);
+        let observed = decode_package_links(
+            &wire,
+            &products,
+            PackageLinkTargets::Stage,
+            &fresh_home_groups,
+            &operation,
+        )
+        .unwrap();
+        assert_eq!(observed.home_roots[&historical], historical_links);
+        assert_ne!(observed.stage_id, decoded.stage_id);
+        let mut stale = wire.clone();
+        stale.as_array_mut().unwrap()[1] = Value::Bytes(decoded.stage_id.to_vec());
+        assert!(matches!(
+            decode_package_links(
+                &stale,
+                &products,
+                PackageLinkTargets::Stage,
+                &fresh_home_groups,
+                &operation
+            ),
+            Err(CertificationError::Receipt(
+                "package stage identity differs from its manifest"
+            ))
+        ));
     }
 
     #[test]

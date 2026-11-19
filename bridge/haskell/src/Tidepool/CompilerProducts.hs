@@ -84,7 +84,7 @@ import qualified Crypto.Hash.SHA256 as SHA256
 import Tidepool.CertifiedProducts
   ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , selectItemPackage, encodeCertifiedItemProductsWithInputs, readyNativeProductSourceSha256
-  , issuePackageLinkIndex
+  , issuePackageLinkIndex, historicalHomeGroups
   , PackageLinkIndex, emptyPackageLinkIndex )
 import Tidepool.OriginalProductRoots
   ( ReconciledOriginalProducts, reconcileOriginalProducts, PriorHomeGroup, PriorOriginalExternalDemand )
@@ -666,12 +666,15 @@ retainPreparedPackageTargets provenance targets captures context = do
       either fail pure (validateStagedPriorHomeGroups (preparedPriorOriginalProducts context) reached)
       pure (packageTargetName target,reached))
     let homeRows =
-          [ ((packageTargetName target, unit, name, ordinal), identities)
+          [ ((packageTargetName target, (unit, name, Nothing, ordinal)), identities)
           | target <- targets
           , (unit,name,ordinal, identities) <- packageTargetHomeImports target ]
-          ++ [ ((target,unit,name,ordinal),identities)
+          ++ [ ((target,coordinate),identities)
              | (target,reached) <- Map.toAscList priorHomeGroups
-             , ((unit,name,_,ordinal),identities) <- Map.toAscList reached ]
+             , (coordinate,identities) <- Map.toAscList reached ]
+          ++ [ ((packageTargetName target,coordinate),identities)
+             | target <- targets
+             , (coordinate,identities) <- Map.toAscList (historicalHomeGroups target) ]
     homeRoots <- foldM (insertHomeRoot ownersByTarget) Map.empty homeRows
     let expectedHomeRoots = Set.fromList (map fst homeRows)
     unless (Map.keysSet homeRoots == expectedHomeRoots)
@@ -702,9 +705,7 @@ retainPreparedPackageTargets provenance targets captures context = do
       | Map.member binder owners = fail ("package target repeats an exported binder: " ++ show binder)
       | otherwise = pure (Map.insert binder occurrence owners)
 
-    insertHomeRoot owners known (key, identities) = do
-      target <- case key of
-        (target,_,_,_) -> pure target
+    insertHomeRoot owners known (key@(target,_), identities) = do
       links <- mapM (resolveOwner owners target) identities
       if Map.member key known
         then fail ("fresh HOME package roots repeat " ++ show key)

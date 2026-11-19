@@ -8,7 +8,7 @@ module Tidepool.CertifiedProducts
   , CertifiedProductKind(..), TargetCertificationContext
   , encodeCertifiedOriginalProductsWithPrior
   , ItemPackageSelection, selectItemPackage, encodeCertifiedItemProductsWithInputs
-  , issuePackageLinkIndex
+  , issuePackageLinkIndex, historicalHomeGroups
   , validatePriorNativeInputs, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
   , resolvePackageGlobal, captureSelectedPackageWitnesses, homeInterfaceUsageOwners, readyNativeProductSourceSha256
   , PackageOccurrence, PackageLinks, PackageLinkIndex
@@ -74,7 +74,7 @@ import qualified Tidepool.ExecutionSchema as NativeKey
 import Tidepool.ExecutionEncode (encodeWireProgram)
 import Tidepool.ExecutionProjection
   ( PreparedPackageTarget, packageTargetName, packageTargetProgram, packageTargetImports
-  , packageTargetOriginalImports, packageTargetPriorHomeImports, packageTargetLocalHomeBindings )
+  , packageTargetOriginalImports, packageTargetPriorHomeImports, packageTargetHistoricalHomeImports, packageTargetLocalHomeBindings )
 import Tidepool.ExactScope
   ( ExactScope , scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, originalCarrier, scopeNativeOriginalResolution, scopeProducts, scopeInterfaces, ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , WorldOriginalReference, worldOriginalReferenceOwner, worldOriginalReferenceBindings
@@ -122,11 +122,13 @@ data PackageOccurrence = PackageOccurrence
 -- original ordinal so equal module names from separate projections never merge.
 -- Original-use roots retain the occurrence choices for external native demand;
 -- Rust joins these exact uses to its already acquired group and slot obligations.
+type HomePackageCoordinate = (T.Text, PriorHomeGroup)
+
 data PackageLinks = PackageLinks
   { packageLinksStageId :: !BS.ByteString
   , packageLinksOccurrences :: [PackageOccurrence]
   , packageLinksTargetRoots :: Map.Map T.Text [Word32]
-  , packageLinksHomeRoots :: Map.Map (T.Text,T.Text,T.Text,Word) [Word32]
+  , packageLinksHomeRoots :: Map.Map HomePackageCoordinate [Word32]
   , packageLinksOriginalRoots :: Map.Map (T.Text,WorldOriginalReference,SymbolIdentity) [(SymbolIdentity,Word32)]
   , packageLinksProducts :: [(FilePath, BS.ByteString)]
   } deriving (Eq, Show)
@@ -143,8 +145,8 @@ data PackageLinkIndex = PackageLinkIndex
   , packageLinkIndexOccurrences :: [PackageOccurrence]
   , packageLinkIndexTargetOwners :: Map.Map T.Text (Map.Map SymbolIdentity Word32)
   , packageLinkIndexTargetRoots :: Map.Map T.Text [Word32]
-  , packageLinkIndexHomeRoots :: Map.Map (T.Text,T.Text,T.Text,Word) [Word32]
-  , packageLinkIndexExpectedHomeRoots :: Set.Set (T.Text,T.Text,T.Text,Word)
+  , packageLinkIndexHomeRoots :: Map.Map HomePackageCoordinate [Word32]
+  , packageLinkIndexExpectedHomeRoots :: Set.Set HomePackageCoordinate
   , packageLinkIndexPriorHomeGroups :: Map.Map T.Text (Map.Map PriorHomeGroup [SymbolIdentity])
   , packageLinkIndexOriginalRoots :: Map.Map (T.Text,WorldOriginalReference,SymbolIdentity) [(SymbolIdentity,Word32)]
   , packageLinkIndexProducts :: [(FilePath, BS.ByteString)]
@@ -161,8 +163,8 @@ issuePackageLinkIndex
   :: [(BS.ByteString, T.Text, T.Text, BS.ByteString, BS.ByteString, [Word32])]
   -> Map.Map T.Text (Map.Map SymbolIdentity Word32)
   -> Map.Map T.Text [Word32]
-  -> Map.Map (T.Text,T.Text,T.Text,Word) [Word32]
-  -> Set.Set (T.Text,T.Text,T.Text,Word)
+  -> Map.Map HomePackageCoordinate [Word32]
+  -> Set.Set HomePackageCoordinate
   -> Map.Map T.Text (Map.Map PriorHomeGroup [SymbolIdentity])
   -> Map.Map (T.Text,WorldOriginalReference,SymbolIdentity) [(SymbolIdentity,Word32)]
   -> [(FilePath, BS.ByteString)]
@@ -172,9 +174,7 @@ issuePackageLinkIndex occurrenceFacts owners targetRoots homeRoots expected prio
       Left "fresh HOME package roots are incomplete or crossed"
   | not (Map.keysSet priorHomeGroups `Set.isSubsetOf` Map.keysSet owners)
       || not (Set.fromList
-        [(target,unit,name,ordinal)
-        | (target,groups) <- Map.toAscList priorHomeGroups
-        , ((unit,name,_,ordinal),_) <- Map.toAscList groups] `Set.isSubsetOf` expected) =
+        [(target,key) | (target,groups) <- Map.toAscList priorHomeGroups, key <- Map.keys groups] `Set.isSubsetOf` expected) =
       Left "prior HOME package roots name an unissued target or group"
   | any (\(envelope,unit,name,interface,version,_) ->
       BS.length envelope /= 32
@@ -194,7 +194,7 @@ issuePackageLinkIndex occurrenceFacts owners targetRoots homeRoots expected prio
       Left "package occurrence import is out of range"
   | any (any (>= fromIntegral (length occurrenceFacts))) (Map.elems homeRoots) =
       Left "fresh HOME package root is out of range"
-  | not (all (\(target,_,_,_) -> Map.member target owners) (Set.toList expected)) =
+  | not (all (\(target,_) -> Map.member target owners) (Set.toList expected)) =
       Left "fresh HOME package root names an unissued target"
   | any (\((target,_,_),roots) -> Map.notMember target owners
       || map fst roots /= Set.toAscList (Set.fromList (map fst roots))
@@ -211,11 +211,11 @@ issuePackageLinkIndex occurrenceFacts owners targetRoots homeRoots expected prio
 
 encodePackageLinks :: PackageLinks -> Encoding
 encodePackageLinks links = array
-  [ encodeWord 4
+  [ encodeWord 5
   , encodeBytes (packageLinksStageId links)
   , list encodeOccurrenceRow (zip [0 :: Word32 ..] (packageLinksOccurrences links))
   , list encodeTargetRoots (Map.toAscList (packageLinksTargetRoots links))
-  , list encodeHomeRoots (Map.toAscList (packageLinksHomeRoots links))
+  , list encodeHomePackageRoot (Map.toAscList (packageLinksHomeRoots links))
   , list encodeOriginalUseRoot (Map.toAscList (packageLinksOriginalRoots links))
   , list encodeProduct (packageLinksProducts links)
   ]
@@ -231,11 +231,22 @@ encodePackageLinks links = array
       ]
     encodeTargetRoots (target, roots) = array
       [encodeString target, list encodeLink roots]
-    encodeHomeRoots ((target, unit, name, ordinal), roots) = array
-      [array [encodeString target, encodeString unit, encodeString name, encodeWord ordinal]
-      , list encodeLink roots]
     encodeProduct (path, seal) =
       array [encodeString (T.pack path), encodeBytes seal]
+
+-- The stage digest, stage manifest, and item selection commit to identical HOME
+-- coordinates. Older versionless coordinates retain their original encoding.
+encodeHomePackageRoot :: (HomePackageCoordinate, [Word32]) -> Encoding
+encodeHomePackageRoot ((target,(unit,name,version,ordinal)),roots) = array
+  [ array ([encodeString target,encodeString unit,encodeString name]
+      ++ maybe [] (pure . encodeString) version ++ [encodeWord ordinal])
+  , list encodeLink roots ]
+
+historicalHomeGroups :: PreparedPackageTarget -> Map.Map PriorHomeGroup [SymbolIdentity]
+historicalHomeGroups target = Map.fromList
+  [ ((unit,name,NativeKey.sha256HexText <$> version,NativeKey.groupOrdinalWord ordinal),identities)
+  | (NativeKey.NativeGroupKey (NativeKey.ModuleOwnerKey unit name) version ordinal,identities)
+      <- Map.toAscList (packageTargetHistoricalHomeImports target) ]
 
 encodeLink :: Word32 -> Encoding
 encodeLink occurrence =
@@ -258,7 +269,7 @@ encodeOriginalUse reference binder =
 packageStageIdentity
   :: [PackageOccurrence]
   -> Map.Map T.Text [Word32]
-  -> Map.Map (T.Text,T.Text,T.Text,Word) [Word32]
+  -> Map.Map HomePackageCoordinate [Word32]
   -> Map.Map (T.Text,WorldOriginalReference,SymbolIdentity) [(SymbolIdentity,Word32)]
   -> [(FilePath, BS.ByteString)]
   -> BS.ByteString
@@ -267,7 +278,7 @@ packageStageIdentity occurrences targetRoots homeRoots originalRoots products = 
     [ encodeWord 2
     , list encodeOccurrence occurrences
     , list encodeTarget (Map.toAscList targetRoots)
-    , list encodeHome (Map.toAscList homeRoots)
+    , list encodeHomePackageRoot (Map.toAscList homeRoots)
     , list encodeOriginalUseRoot (Map.toAscList originalRoots)
     , list encodeProduct products
     ]))
@@ -282,9 +293,6 @@ packageStageIdentity occurrences targetRoots homeRoots originalRoots products = 
       ]
     encodeTarget (target, roots) = array
       [encodeString target, list encodeLink roots]
-    encodeHome ((target,unit,name,ordinal), roots) = array
-      [array [encodeString target,encodeString unit,encodeString name,encodeWord ordinal]
-      , list encodeLink roots]
     encodeProduct (path, seal) = array [encodeString (T.pack path),encodeBytes seal]
 
 validatePackageTargetRoots
@@ -630,7 +638,7 @@ data ItemPackageSelection = ItemPackageSelection
   , itemSelectionStageSha256 :: !BS.ByteString
   , itemSelectionTarget :: !T.Text
   , itemSelectionTargetRoots :: [Word32]
-  , itemSelectionHomeRoots :: Map.Map (T.Text,T.Text,T.Text,Word) [Word32]
+  , itemSelectionHomeRoots :: Map.Map HomePackageCoordinate [Word32]
   , itemSelectionLocalHomeBindings :: Set.Set SymbolIdentity
   , itemSelectionOriginalRoots :: Map.Map (T.Text,WorldOriginalReference,SymbolIdentity) [(SymbolIdentity,Word32)]
   }
@@ -662,8 +670,8 @@ selectItemPackage context target = do
     , itemSelectionTarget = name
     , itemSelectionTargetRoots = selectedRoots
     , itemSelectionHomeRoots = Map.fromList
-        [ ((homeTarget,unit,moduleName,original), roots)
-        | ((homeTarget,unit,moduleName,original), roots) <-
+        [ ((homeTarget,coordinate), roots)
+        | ((homeTarget,coordinate), roots) <-
             Map.toAscList (packageLinkIndexHomeRoots index)
         , homeTarget == name ]
     , itemSelectionLocalHomeBindings = packageTargetLocalHomeBindings target
@@ -1324,20 +1332,20 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                 | ((unit, name), options) <- Map.toList packages
                 , (path, sha) <- Set.toList options ]
               homeProductKeys = Set.fromList
-                [ (productUnit product, productModule product, candidateGroupOrdinal group)
+                [ (productUnit product, productModule product, Nothing, candidateGroupOrdinal group)
                 | (product, group, _) <- moduleRows ]
                 `Set.union` Set.fromList
                 [ (T.pack (candidateUnit candidate),T.pack (candidateModule candidate),
-                    candidateGroupOrdinal group)
+                    Nothing,candidateGroupOrdinal group)
                 | candidate <- cached
                 , group <- candidateGroups candidate ]
                 `Set.union` Set.fromList
-                [ (T.pack (originalUnit product),T.pack (originalModule product),originalOrdinal group)
+                [ (T.pack (originalUnit product),T.pack (originalModule product),Nothing,originalOrdinal group)
                 | product <- unrecoveredExactProducts reconciled
                 , group <- originalGroups product ]
               expectedHomeRoots = packageLinkIndexExpectedHomeRoots packageLinks
               expectedProductCoordinates = Set.fromList
-                [(unit,name,ordinal) | (_,unit,name,ordinal) <- Set.toList expectedHomeRoots]
+                [coordinate | (_,coordinate) <- Set.toList expectedHomeRoots]
               -- Each demanded target HOME group carries its issued package
               -- roots, whether its native product rows are current or cached.
               homeRoots = Map.restrictKeys
@@ -1437,7 +1445,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                     requiredNames = Set.unions
                       [Map.keysSet (packageLinkIndexTargetRoots packageLinks)
                       ,Map.keysSet (packageLinkIndexTargetOwners packageLinks)
-                      ,Set.fromList [name | (name,_,_,_) <- Map.keys (packageLinkIndexHomeRoots packageLinks)]
+                      ,Set.fromList [name | (name,_) <- Map.keys (packageLinkIndexHomeRoots packageLinks)]
                       ,Map.keysSet (packageLinkIndexPriorHomeGroups packageLinks)
                       ,Set.fromList [name | (name,_,_) <- Map.keys (packageLinkIndexOriginalRoots packageLinks)]]
                 unless (length validationTargets == Set.size retainedNames && retainedNames == requiredNames)
@@ -1452,6 +1460,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                       (Left "serialized ordinary targets differ from retained final targets")
                 forM_ validationRows $ \(target,result) -> do
                   witnesses <- result
+                  validatePriorHomeGroups context (historicalHomeGroups target)
                   validateTargetOriginalUses (packageTargetName target) context (packageTargetLocalHomeBindings target)
                     witnesses (Map.keysSet (packageTargetOriginalImports target))
                   let name = packageTargetName target
@@ -1473,13 +1482,13 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                 Nothing -> Left "prior HOME package root lacks its immediate predecessor"
                 Just previous -> validatePriorHomeGroups previous groups
             let priorHomeKeys = Set.fromList
-                  [(unit,name,ordinal)
-                  | groups <- Map.elems (packageLinkIndexPriorHomeGroups packageLinks)
-                  , ((unit,name,_,ordinal),_) <- Map.toAscList groups]
+                  [coordinate | groups <- Map.elems (packageLinkIndexPriorHomeGroups packageLinks)
+                  , coordinate <- Map.keys groups]
+                historicalHomeKeys = Set.unions (map (Map.keysSet . historicalHomeGroups) validationTargets)
             if or (Map.elems packageConflicts)
               then Left "prior native package owner changed its captured interface"
               else Right ()
-            if not (expectedProductCoordinates `Set.isSubsetOf` Set.union homeProductKeys priorHomeKeys)
+            if not (expectedProductCoordinates `Set.isSubsetOf` Set.unions [homeProductKeys, priorHomeKeys, historicalHomeKeys])
               then Left ("HOME package root has no issued native product: products="
                   ++ show homeProductKeys
                   ++ " expected=" ++ show expectedHomeRoots)
@@ -1583,20 +1592,14 @@ certifyItemProducts env context selection = do
 
 encodeItemPackageSelection :: ItemPackageSelection -> Encoding
 encodeItemPackageSelection selection = array
-  [ encodeWord 2
+  [ encodeWord 3
   , encodeBytes (itemSelectionStageSha256 selection)
   , encodeBytes (SHA256.hash (encodeWireProgram (itemSelectionProgram selection)))
   , encodeString (itemSelectionTarget selection)
   , list encodeLink (itemSelectionTargetRoots selection)
-  , list encodeHomeRoot (Map.toAscList (itemSelectionHomeRoots selection))
+  , list encodeHomePackageRoot (Map.toAscList (itemSelectionHomeRoots selection))
   , list encodeOriginalUseRoot (Map.toAscList (itemSelectionOriginalRoots selection))
   ]
-  where
-    encodeHomeRoot ((target,unit,name,ordinal), roots) = array
-      [array [encodeString target,encodeString unit,encodeString name,encodeWord ordinal]
-      , list encodeLink roots]
-    encodeLink occurrence =
-      array [encodeString "local", encodeWord (fromIntegral occurrence)]
 
 encodeFullWitness :: GlobalWitness -> Encoding
 encodeFullWitness (NativeInputRow identity rep signature evaluated owner) = array
