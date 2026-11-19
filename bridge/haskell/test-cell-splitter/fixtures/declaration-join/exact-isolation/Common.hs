@@ -3,7 +3,11 @@ module Common (C(..), oldBool, D(..), F, J, A(..), Hidden(..), pattern HiddenVie
 class C a where
   c, otherC :: a -> Int
   c _ = 0
-  otherC _ = 1
+  otherC x = privateOtherDefault (c x)
+  {-# NOINLINE otherC #-}
+privateOtherDefault :: Int -> Int
+privateOtherDefault n = n + 1
+{-# NOINLINE privateOtherDefault #-}
 instance C Bool where c _ = 19
 oldBool :: Int
 oldBool = c True
