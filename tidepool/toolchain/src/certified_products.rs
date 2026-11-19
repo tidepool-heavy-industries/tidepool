@@ -39127,6 +39127,61 @@ None,
             .expect("durable census fixture")
     }
 
+    fn original_fixture_with_receipts(
+        producer: [u8; 32],
+        draft: crate::recovery_artifacts::OriginalDraft,
+        group_references: Vec<Vec<ReceiptImportOwner>>,
+        source_metadata: &HomeSourceMetadata,
+    ) -> (
+        crate::recovery_artifacts::CertifiedRecoveryProduct,
+        HomeCertification,
+    ) {
+        let raw = parse_module_products(
+            draft.product_bytes(),
+            &crate::prepared_artifact::production_requirements().unwrap(),
+            crate::module_candidates::product_decode_limits(),
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(raw.groups.len(), group_references.len());
+        let groups = raw
+            .groups
+            .into_iter()
+            .zip(group_references)
+            .map(|(group, imports)| {
+                Arc::new(AuthenticatedOriginalGroup {
+                    site_metadata: None,
+                    origin: ProductOrigin::Fresh,
+                    owner: draft.owner().clone(),
+                    group: Arc::new(group),
+                    imports: imports.into(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let witness = issue_home_certification_with_validation(
+            draft.owner(),
+            &groups,
+            source_metadata,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            None,
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap();
+        let product = fixture_finalized_product(
+            crate::recovery_artifacts::OriginalDraft::from_certification(
+                draft.owner().clone(),
+                draft.interface_bytes().to_vec(),
+                draft.product_bytes().to_vec(),
+                draft.package_imports_bytes().to_vec(),
+                encode_home_witness(&witness).unwrap(),
+            ),
+            producer,
+        );
+        (product, witness)
+    }
+
     fn issued_original_binding_history(
         fixture_root: Option<&Path>,
         fixture: OriginalResolutionFixture,
@@ -39278,13 +39333,6 @@ None,
             &BTreeMap::new(),
             format!("{parent_name} interface").into_bytes(),
         );
-        let raw = parse_module_products(
-            draft.product_bytes(),
-            &crate::prepared_artifact::production_requirements().unwrap(),
-            crate::module_candidates::product_decode_limits(),
-        )
-        .unwrap()
-        .remove(0);
         let mut references = Vec::new();
         let mut source_metadata = HomeSourceMetadata::default();
         if mixed_globals {
@@ -39318,41 +39366,8 @@ None,
                 binder: binder.clone(),
             }]);
         }
-        let groups = raw
-            .groups
-            .into_iter()
-            .zip(group_references)
-            .map(|(group, imports)| {
-                Arc::new(AuthenticatedOriginalGroup {
-                    site_metadata: None,
-                    origin: ProductOrigin::Fresh,
-                    owner: draft.owner().clone(),
-                    group: Arc::new(group),
-                    imports: imports.into(),
-                })
-            })
-            .collect::<Vec<_>>();
-        let witness = issue_home_certification_with_validation(
-            draft.owner(),
-            &groups,
-            &source_metadata,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            None,
-            None,
-            &mut PackageInterfaceValidation::default(),
-        )
-        .unwrap();
-        let parent = fixture_finalized_product(
-            crate::recovery_artifacts::OriginalDraft::from_certification(
-                draft.owner().clone(),
-                draft.interface_bytes().to_vec(),
-                draft.product_bytes().to_vec(),
-                draft.package_imports_bytes().to_vec(),
-                encode_home_witness(&witness).unwrap(),
-            ),
-            producer,
-        );
+        let (parent, witness) =
+            original_fixture_with_receipts(producer, draft, group_references, &source_metadata);
         let parent_entry = Arc::new(ArtifactEntry::original(producer, parent.clone()).unwrap());
         if fixture_root.is_none() {
             assert!(native_requirements_from_witness(&witness)

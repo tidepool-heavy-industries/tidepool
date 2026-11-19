@@ -869,3 +869,255 @@ fn generated_publication_support_and_recovery_preserve_issuer_selection() {
         .iter()
         .all(|count| count.get() >= configured_cases as usize));
 }
+
+#[test]
+fn finite_transport_follows_only_the_selected_original_binding_branch() {
+    use crate::artifact_inventory::{ArtifactInventory, CompilerInputProjection};
+    let producer = CanonicalProducerIdentity::from_producer_bytes(BRANCH_PRODUCER).sha256();
+    let leaves = [("LeftLeaf", 17), ("RightLeaf", 31)].map(|(module, ordinal)| {
+        let product = fixture_finalized_product(
+            original_groups_fixture(module, vec![(ordinal, vec![])], 1, &BTreeMap::new()),
+            producer,
+        );
+        Arc::new(ArtifactEntry::original(producer, product).unwrap())
+    });
+    let inventory = ArtifactInventory::default();
+    let view = inventory
+        .admit_shared(&inventory.empty_view(), leaves.to_vec())
+        .unwrap();
+    let leaf_support = crate::declaration_context::issue_fixture_compiler_support(
+        CompilerInputProjection::from_issued_entries(&leaves).unwrap(),
+        view,
+        &mut PackageInterfaceValidation::default(),
+    )
+    .unwrap();
+    let source_context = |support: &crate::artifact_inventory::CompilerSourceSupport| {
+        ExactDeclarationContext::empty()
+            .extend_issued_compiler_support(support)
+            .unwrap()
+    };
+    let leaf_context = source_context(&leaf_support);
+    let (child_context, child, child_edges) = issue_branch_product(
+        &leaf_context,
+        "ForkingChild",
+        &[(7, &leaves[0], 17), (11, &leaves[1], 31)],
+    );
+    for (index, (ordinal, leaf_ordinal)) in [(7, 17), (11, 31)].into_iter().enumerate() {
+        let (whole, parent, parent_edges) =
+            issue_branch_product(&child_context, "FiniteParent", &[(13, &child, ordinal)]);
+        let support = whole
+            .compiler_source_support()
+            .source_support(&BTreeSet::from([parent.descriptor.owner.clone()]))
+            .unwrap();
+        let parent_only = source_context(&support);
+        for context in [parent_only.clone(), restored(&parent_only).unwrap()] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+            let compiler = ExactCompileContext::new(Arc::new(context));
+            let plans = [
+                compiler.prepare_inspection(directory.path(), BRANCH_PRODUCER, None),
+                compiler.prepare_compilation(directory.path(), BRANCH_PRODUCER),
+                compiler.prepare_activation_preview(
+                    directory.path(),
+                    BRANCH_PRODUCER,
+                    Value::Null,
+                    None,
+                ),
+            ];
+            for plan in plans {
+                let request = plan.unwrap().materialize(&mut resources).unwrap();
+                let manifest: Value =
+                    ciborium::de::from_reader(std::fs::File::open(&request.manifest).unwrap())
+                        .unwrap();
+                let fields = manifest.as_array().unwrap();
+                assert_eq!(fields.len(), 13);
+                assert_eq!(fields[1], value_text("18"));
+                let direct = fields[6].as_array().unwrap();
+                assert_eq!(direct.len(), 1);
+                assert_eq!(direct[0].as_array().unwrap()[1], value_text("FiniteParent"));
+                assert_eq!(
+                    direct[0].as_array().unwrap()[9],
+                    value_text("compiler-original")
+                );
+                let resolutions = fields[11].as_array().unwrap();
+                assert_eq!(
+                    resolutions.len(),
+                    2,
+                    "only the chosen child's OriginalBinding can enter the parent request"
+                );
+                for edge in [&parent_edges[0], &child_edges[index]] {
+                    assert!(
+                        resolutions.contains(edge),
+                        "missing certified resolution {edge:?} from {resolutions:?}"
+                    );
+                }
+                let history = fields[12].as_array().unwrap();
+                assert_eq!(history.len(), 2);
+                for (entry, group) in [(&child, ordinal), (&leaves[index], leaf_ordinal)] {
+                    let ArtifactPayload::Original(product) = &entry.payload else {
+                        unreachable!()
+                    };
+                    assert!(
+                        history.iter().any(|row| {
+                            let row = row.as_array().unwrap();
+                            row[0] == value_text(&product.owner().unit)
+                                && row[1] == value_text(&product.owner().module)
+                                && row[2] == value_text(hex(&product.owner().module_version.0))
+                                && row[6] == Value::Array(vec![Value::Integer(group.into())])
+                                && row[7] == Value::Bytes(entry.descriptor.id.0.to_vec())
+                        }),
+                        "missing exact historical group {group} for {}",
+                        entry.descriptor.owner.module
+                    );
+                }
+                let selection = request.fixture_physical_source_selection(
+                    &InventoryOperation::new(Default::default()),
+                );
+                for (leaf, leaf_ordinal) in leaves.iter().zip([17, 31]) {
+                    let ArtifactPayload::Original(product) = &leaf.payload else {
+                        unreachable!()
+                    };
+                    let owner = product.owner();
+                    let fresh = ReceiptImportOwner::Source {
+                        unit: owner.unit.clone(),
+                        module: owner.module.clone(),
+                        module_version: Some(owner.module_version.clone()),
+                        original_ordinal: leaf_ordinal,
+                        binder: product
+                            .original_native()
+                            .group(leaf_ordinal)
+                            .unwrap()
+                            .group()
+                            .binders()[0]
+                            .clone(),
+                    };
+                    assert!(matches!(selection.target_source_entry(&fresh),
+                        Err(CertificationError::SourceOutsideCompilerSelection {owner, ..}) if owner == leaf.descriptor.owner));
+                }
+            }
+        }
+    }
+}
+
+const BRANCH_PRODUCER: &[u8] = b"nested-original-resolution";
+
+/// Issue the exact compiler import pairs first, then certify the authored
+/// cohort that consumes them. The wire oracle records those pairs at issuance.
+fn issue_branch_product(
+    input: &ExactDeclarationContext,
+    module: &str,
+    imports: &[(u32, &Arc<ArtifactEntry>, u32)],
+) -> (ExactDeclarationContext, Arc<ArtifactEntry>, Vec<Value>) {
+    use crate::artifact_inventory::ArtifactPayload;
+    use crate::declaration_context::ProductCompilerInputs;
+    let producer = CanonicalProducerIdentity::from_producer_bytes(BRANCH_PRODUCER).sha256();
+    let input = Arc::new(input.clone()).fixture_compiler_inputs().unwrap();
+    let source = input.shared_compiler_source_support();
+    let mut groups = Vec::new();
+    let mut receipts = Vec::new();
+    let mut wire_edges = Vec::new();
+    let pair = |binding: ArtifactBinding| {
+        Value::Array(vec![
+            Value::Bytes(binding.artifact.0.to_vec()),
+            Value::Bytes(binding.selection.0.to_vec()),
+        ])
+    };
+    for &(ordinal, target, target_ordinal) in imports {
+        let ArtifactPayload::Original(product) = &target.payload else {
+            unreachable!()
+        };
+        let role = source
+            .compiler_primary_input(&target.descriptor.owner)
+            .unwrap()
+            .unwrap();
+        let interface = role.interface();
+        let original = role
+            .original()
+            .expect("the prior segment selected this Original");
+        let owner = product.owner();
+        let binder = product
+            .original_native()
+            .group(target_ordinal)
+            .unwrap()
+            .group()
+            .binders()[0]
+            .clone();
+        groups.push((
+            ordinal,
+            vec![PendingImportOwner::Source {
+                owner: owner.clone(),
+                original_ordinal: target_ordinal,
+                binder: binder.clone(),
+            }],
+        ));
+        receipts.push(vec![ReceiptImportOwner::OriginalBinding {
+            unit: owner.unit.clone(),
+            module: owner.module.clone(),
+            interface,
+            original,
+            binder: binder.clone(),
+        }]);
+        wire_edges.push(Value::Array(vec![
+            value_text("fixture"),
+            value_text(module),
+            value_text(hex(&[2; 32])),
+            Value::Integer(ordinal.into()),
+            Value::Integer(0.into()),
+            value_text(&owner.unit),
+            value_text(&owner.module),
+            pair(interface),
+            pair(original),
+            value_identity(&binder),
+            value_text(hex(&owner.module_version.0)),
+            Value::Integer(target_ordinal.into()),
+        ]));
+    }
+    let operation = Arc::new(InventoryOperation::new(Default::default()));
+    let resolved =
+        ResolvedOriginalBindings::issue(source, Arc::clone(&operation), receipts.iter().flatten())
+            .unwrap();
+    let inputs = ProductCompilerInputs::from_exact(&input)
+        .with_original_bindings(
+            OriginalBindingSelection::from_resolved(resolved),
+            &operation,
+        )
+        .unwrap();
+    let mut selection =
+        CertifiedSourceSelection::from_product_compiler_inputs(&inputs, &operation).unwrap();
+    let draft = original_groups_fixture(module, groups, 2, &BTreeMap::new());
+    let (product, _) =
+        original_fixture_with_receipts(producer, draft, receipts, &HomeSourceMetadata::default());
+    selection
+        .admit_current(
+            product.owner(),
+            ProductOrigin::Fresh,
+            product.module_interface(),
+            &operation,
+        )
+        .unwrap();
+    selection
+        .bind_produced_originals(
+            &IssuedGroupCandidates::bind(Arc::from([]), std::slice::from_ref(&product)).unwrap(),
+        )
+        .unwrap();
+    let entry = Arc::new(ArtifactEntry::original(producer, product).unwrap());
+    let physical = input
+        .artifacts()
+        .inventory()
+        .bind_segment(
+            input.artifacts(),
+            vec![entry.clone()],
+            &selection,
+            &mut PackageInterfaceValidation::with_inventory(operation),
+        )
+        .unwrap();
+    let context = ExactDeclarationContext::empty()
+        .extend_issued_compiler_support(
+            physical
+                .captured_stage()
+                .compiler_inputs()
+                .compiler_source_support(),
+        )
+        .unwrap();
+    (context, entry, wire_edges)
+}
