@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 from ..common import Client, Snapshot, typed_assignment, wait_until
+from ..display import published_display
 from ..stages import command_rows, committed_stage, matching_statement
 from . import prompts
 
@@ -79,7 +80,7 @@ def run(root: Path):
             history = Transcript(actor, rows, output)
             if not history.effects("pollResponse"):
                 continue
-            if "CALLABLE_PENDING" in history.pages.values():
+            if any(row["emission"]["page"]["text"] == "CALLABLE_PENDING" for row in history.pages.values()):
                 # The fork owns these effects. Its native poll can settle while
                 # the distinct producer is held at the gate.
                 history.witness(PENDING, "display", displayed="CALLABLE_PENDING")
@@ -176,12 +177,15 @@ class Transcript:
             if body["status"] == "replied":
                 current = None
 
+        self.origin = actor["outputOrigin"]
         self.pages = {}
         for row in outputs:
             emission = row["emission"]
             require(emission["origin"] == actor["outputOrigin"], "wrong actor output origin")
             if emission["execution"].get("kind") == "notebook":
-                self.pages[operation_id(emission["execution"])] = emission["page"]["text"]
+                key = operation_id(emission["execution"])
+                require(key not in self.pages, "duplicate stored callable display effect")
+                self.pages[key] = row
 
     def witness(self, fragment, effect, *, displayed=None, binding=None, assignment=None):
         observed = []
@@ -198,7 +202,12 @@ class Transcript:
                         continue
                     if effect == "reply" and part.get("terminalTransfer") != "replyAccepted":
                         continue
-                    value = self.pages.get(operation_id(edge["id"])) if displayed is not None else None
+                    value = None
+                    if displayed is not None:
+                        row = self.pages.get(operation_id(edge["id"]))
+                        if row is None:
+                            continue
+                        value = published_display(edge, row, self.origin)
                     if value is not None:
                         observed.append(value)
                     if displayed is None or value == displayed:

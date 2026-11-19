@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from ..common import Client, Snapshot, wait_until
+from ..display import published_display
 from ..stages import assignment_intervals, committed_stage, committed_statements
 
 
@@ -64,7 +65,7 @@ def evidence(snapshot, phase, actor):
         require(emission["origin"] == row["reference"]["origin"] == actor["outputOrigin"],
                 "display belongs to a different run or actor")
         key = effect_id(emission["execution"])
-        pages.setdefault(key, []).append(emission["page"]["text"])
+        pages.setdefault(key, []).append(row)
 
     calls = {}
     matched = []
@@ -115,8 +116,11 @@ def evidence(snapshot, phase, actor):
                     require(body["status"] == "replied" and unit.get("terminalTransfer") == "replyAccepted",
                             "reply lacks terminal acceptance")
                 key = effect_id(edge["id"])
+                texts = []
+                if edge["effect"] == "display":
+                    texts = [published_display(edge, row, actor["outputOrigin"]) for row in pages.get(key, [])]
                 matched.append((edge["effect"], [line.strip() for line in lines],
-                                {"operation": op, "effect": edge["id"]}, pages.get(key, [])))
+                                {"operation": op, "effect": edge["id"]}, texts))
     return matched, assignments, rejected
 
 

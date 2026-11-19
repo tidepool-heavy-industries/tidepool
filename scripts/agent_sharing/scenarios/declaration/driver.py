@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 
 from ..common import Client, Snapshot, wait_until
+from ..display import published_display
 from ..stages import assignment_intervals, committed_stage, matching_statement
 
 child_cell = """data FreshChildNominal = FreshChildNominal FreshParentInput
@@ -51,7 +52,7 @@ def _effect_id(effect):
     return effect["execution"], int(effect["inputUnitIndex"]), int(effect["effectOrdinal"])
 
 
-def _witness(calls, pages, statement, effect, expected=None):
+def _witness(calls, pages, statement, effect, expected=None, *, origin=None):
     for source, operation, body in calls:
         for item in body["items"]:
             if not matching_statement(source, item, statement):
@@ -62,8 +63,9 @@ def _witness(calls, pages, statement, effect, expected=None):
                 if effect == "reply" and item.get("terminalTransfer") != "replyAccepted":
                     continue
                 if expected is not None:
-                    value, = (r["emission"]["page"]["text"] for r in pages
+                    row, = (r for r in pages
                               if _effect_id(r["emission"]["execution"]) == _effect_id(edge["id"]))
+                    value = published_display(edge, row, origin)
                     if value != expected:
                         raise AssertionError(f"declaration {effect}: observed {value!r}, expected {expected!r}")
                 return {"operation": operation, "effect": edge}
@@ -124,12 +126,12 @@ def verify(root: Path, run_id: str) -> dict:
         "spawn": _witness(parent_calls, parent_pages, setup.splitlines()[-2], "startActor"),
         "await": _witness(parent_calls, parent_pages, observe.splitlines()[0], "awaitWatch"),
         "issued": _witness(parent_calls, parent_pages, request.splitlines()[0], "request"),
-        "handle": _witness(parent_calls, parent_pages, "display (show freshSelectedChild)", "display", handle),
-        "childProcessing": _witness(child_calls, child_pages, child_cell.splitlines()[-1], "display", "42"),
+        "handle": _witness(parent_calls, parent_pages, "display (show freshSelectedChild)", "display", handle, origin=parent["outputOrigin"]),
+        "childProcessing": _witness(child_calls, child_pages, child_cell.splitlines()[-1], "display", "42", origin=child["outputOrigin"]),
         "childReply": _witness(child_calls, child_pages, reply, "reply"),
-        "parentConsumed": _witness(parent_calls, parent_pages, observe.splitlines()[-1], "display", "42"),
+        "parentConsumed": _witness(parent_calls, parent_pages, observe.splitlines()[-1], "display", "42", origin=parent["outputOrigin"]),
         "stopAgent": _witness(cleanup_calls, cleanup_pages, retire.splitlines()[0], "stopAgent"),
-        "retired": _witness(cleanup_calls, cleanup_pages, retire.splitlines()[-1], "display", "StoppedNow"),
+        "retired": _witness(cleanup_calls, cleanup_pages, retire.splitlines()[-1], "display", "StoppedNow", origin=parent["outputOrigin"]),
     }
 
 
