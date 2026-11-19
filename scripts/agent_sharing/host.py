@@ -1,0 +1,257 @@
+"""Stage a Persona workspace and use its selected production package for lifecycle operations."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import tomllib
+import uuid
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+SEED = REPO / "exomonad/examples/persona/.exomonad"
+SCENARIOS = {"diamond", "nested", "callable", "declaration", "shared_worker"}
+PROGRAMS = {"host", "frontend", "worker", "view_helper"}
+CLEANUP = ("host_service_stopped", "host_lease_released", "compiler_retired", "tmux_removed")
+
+
+def _read(path):
+    return json.loads(path.read_bytes())
+
+
+def _digest(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _git(workspace, *args):
+    return subprocess.check_output(["git", "-C", workspace, *args], text=True).strip()
+
+
+def _package(entry, package):
+    selected = _read(package)
+    entry = entry.resolve(strict=True)
+    if entry != Path(selected["entrypoint"]).resolve(strict=True):
+        raise ValueError("entrypoint differs from selected package")
+    directory = entry.parent.parent
+    descriptor = directory / "share/exomonad/runtime-inputs.json"
+    trusted = Path(selected["descriptor"]).resolve(strict=True)
+    runtime = _read(descriptor)
+    if (entry != directory / "bin/exomonad" or runtime["schema"] != 1
+            or runtime["kind"] != "exomonad-local-runtime" or runtime["profile"] != "production"
+            or Path(runtime["root"]) != directory or _digest(descriptor) != selected["sha256"]
+            or _digest(trusted) != selected["sha256"]):
+        raise ValueError("production runtime differs from its admitted descriptor")
+    hashes = selected["programs"]
+    if set(hashes) != PROGRAMS or set(runtime["programs"]) != PROGRAMS:
+        raise ValueError("incomplete production program selection")
+    for name, program in runtime["programs"].items():
+        if hashes[name] != program["sha256"] or hashes[name] != _digest(Path(program["path"])):
+            raise ValueError(f"production {name} differs from admission")
+    assets = descriptor.parent
+    pin = _read(assets / "workspace-gitlink.json")["revision"]
+    bundle = assets / "workspace.bundle"
+    heads = _git(REPO, "bundle", "list-heads", str(bundle)).splitlines()
+    source = selected["source"]
+    if (not re.fullmatch(r"[0-9a-f]{40}", source) or pin != selected["workspace"]
+            or not any(line.split()[0] == pin for line in heads)
+            or _git(REPO, "ls-tree", source, "--", ".exomonad/workspace").split()[:3]
+            != ["160000", "commit", pin]):
+        raise ValueError("production source and bundled workspace pin disagree")
+    return {
+        "source": source, "workspace": pin, "descriptor": str(trusted),
+        "sha256": selected["sha256"], "programs": hashes,
+        "workspace_bundle_sha256": _digest(bundle),
+    }
+
+
+def _project_config(template, scenario, key, port):
+    private = tomllib.loads(template.read_text())
+    inference = private["inference"]
+    profile = inference["profiles"][inference["profile"]]
+    model = inference["models"][profile["default"]]
+    provider = inference["providers"][model["provider"]]
+    if (profile["default"] not in profile["allowed"] or provider["backend"] != "deepseek"
+            or model["model"] != "deepseek-flash" or model["effort"] != "high"):
+        raise ValueError("pilot requires a selected DeepSeek Flash/high profile")
+    credential = Path(provider["credential_file"])
+    if not credential.is_absolute() or not credential.is_file() or not os.access(credential, os.R_OK):
+        raise ValueError("provider credential-file reference unavailable")
+    seed = tomllib.loads((SEED / "config.toml").read_text())
+    hs = seed["haskell"]
+    modules = list(hs["modules"])
+    if scenario != "declaration":
+        modules.append("Persona.Trial")
+    quote = json.dumps
+    lines = [
+        "[haskell]", f"source_roots = {quote(hs['source_roots'])}",
+        f"modules = {quote(modules)}", f"spec = {quote(hs['spec'])}",
+        "[haskell.flake_sources]",
+        *(f"{quote(k)} = {quote(v)}" for k, v in hs["flake_sources"].items()),
+        "[prompts]", *(f"{k} = {quote(v)}" for k, v in seed["prompts"].items()),
+        "[launch]", 'backend = "embedded"',
+        f"systemd_slice = {quote(private['launch']['systemd_slice'])}",
+        "[launch.embedded]", 'public_origin_scheme = "http"',
+        f'listen = "127.0.0.1:{port}"', f"session_secret_file = {quote(str(key))}",
+        "[inference]", 'profile = "trial"', "[inference.providers.deepseek]",
+        'backend = "deepseek"', f"credential_file = {quote(str(credential))}",
+        "[inference.providers.deepseek.inference_limits]",
+    ]
+    for name, value in provider.get("inference_limits", {}).items():
+        if type(value) is not int:
+            raise ValueError("noninteger provider inference limit")
+        lines.append(f"{quote(name)} = {value}")
+    lines += [
+        "[inference.models.flash]", 'provider = "deepseek"', 'model = "deepseek-flash"',
+        'effort = "high"', "[inference.profiles.trial]", 'default = "flash"', 'allowed = ["flash"]',
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _run(entry, args, cwd, logfile):
+    with logfile.open("xb") as log:
+        subprocess.run([entry, *args], cwd=cwd, stdout=log, stderr=subprocess.STDOUT, check=True)
+
+
+def _success(report, operation, kind):
+    body = _read(report)
+    value = body["result"].get("value", {})
+    if (body["schema"] != 1 or body["kind"] != "exomonad-lifecycle"
+            or body["operation"] != operation or body["result"]["outcome"] != "succeeded"
+            or value.get("kind") != kind):
+        raise ValueError(f"missing successful {operation} receipt")
+    return value
+
+
+def _key_path(session):
+    if not re.fullmatch(r"sharing-[0-9a-f]{32}", session):
+        raise ValueError("invalid pilot session")
+    return Path(os.environ["XDG_RUNTIME_DIR"]).resolve(strict=True) / (session + ".key")
+
+
+def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path) -> dict:
+    root = root.resolve(strict=True)
+    entry = entry.resolve(strict=True)
+    if scenario not in SCENARIOS:
+        raise ValueError("unknown sharing scenario")
+    selection = _package(entry, package)
+    workspace = root / "workspace"
+    if workspace.exists() or (root / "trial.json").exists():
+        raise FileExistsError("trial workspace already staged")
+    session = "sharing-" + uuid.uuid4().hex
+    key = _key_path(session)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    project = _project_config(config, scenario, key, port)
+    _run(entry, ["new", workspace], root, root / "new.log")
+    authored = workspace / ".exomonad"
+    if _git(authored / "workspace", "rev-parse", "HEAD") != selection["workspace"]:
+        raise ValueError("scaffold installed another workspace pin")
+    for directory in ("Persona", "prompts"):
+        shutil.copytree(SEED / directory, authored / directory, dirs_exist_ok=True)
+    shutil.copyfile(SEED / "AgentSpec.hs", authored / "AgentSpec.hs")
+    if scenario != "declaration":
+        shutil.copyfile(HERE / "scenarios" / scenario / "Trial.hs", authored / "Persona/Trial.hs")
+    (authored / "config.toml").write_text(project)
+    _git(workspace, "add", ".exomonad")
+    _git(workspace, "-c", "user.name=Persona Qualification", "-c", "user.email=trial@localhost",
+         "commit", "--quiet", "-m", "Stage Persona sharing pilot")
+    trial = {
+        "scenario": scenario, "session": session, "base": selection["source"],
+        "pin": selection["workspace"], "workspace": _git(workspace, "rev-parse", "HEAD"),
+        "exe": str(entry), "runtime_descriptor_sha256": selection["sha256"],
+        "workspace_bundle_sha256": selection["workspace_bundle_sha256"],
+        "port": port, "key": str(key),
+    }
+    with (root / "trial.json").open("x") as receipt:
+        json.dump(trial, receipt, indent=2)
+    with os.fdopen(os.open(key, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "w") as secret:
+        secret.write(secrets.token_urlsafe(48))
+    _run(entry, ["init", "--workspace", workspace, "--no-attach", "--session", session,
+                 "--report", root / "init.json"], workspace, root / "init.log")
+    started = _success(root / "init.json", "init", "started")
+    run_id = str(uuid.UUID(started["run_id"]))
+    run_root = Path(started["run_root"]).resolve(strict=True)
+    if (started["workspace"] != str(workspace) or started["session"] != session
+            or run_root.name != run_id or Path(started["runtime_inputs"]) != run_root / "runtime-inputs.json"
+            or (authored / "sessions" / session / "run-id").read_text().strip() != run_id):
+        raise ValueError("init returned another run or workspace")
+    runtime = _read(run_root / "runtime-inputs.json")
+    if (runtime["kind"] != "exomonad-run-runtime" or runtime["schema"] != 1
+            or runtime["profile"] != "production" or runtime["run_root"] != str(run_root)
+            or {k: v["sha256"] for k, v in runtime["programs"].items()} != selection["programs"]):
+        raise ValueError("run-owned programs differ from admitted package")
+    return dict(schema=1, scenario=scenario, run_id=run_id, run_root=str(run_root),
+                workspace_path=str(workspace), **selection)
+
+
+def _cleanup_id(workspace, session):
+    marker = workspace / ".exomonad/sessions" / session / "run-id"
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+    runs = state / "tidepool/exomonad/runs"
+    # init admits immutable launch coordinates before writing the workspace's
+    # run-id. A failed launch can therefore be identified before that marker.
+    if marker.is_file():
+        expected = str(uuid.UUID(marker.read_text().strip()))
+        candidates = [runs / expected / "launch.json"]
+    else:
+        candidates = runs.glob("*/launch.json")
+    matches = []
+    for candidate in candidates:
+        launch = _read(candidate)
+        if launch.get("workspace") == str(workspace) and launch.get("session") == session:
+            run_id = str(uuid.UUID(launch["run_id"]))
+            if run_id != candidate.parent.name:
+                raise ValueError("inconsistent run launch coordinates")
+            matches.append(run_id)
+    if len(matches) != 1:
+        raise RuntimeError("init attempted without unique admitted launch coordinates; cleanup unconfirmed")
+    return matches[0]
+
+
+def _stopped(report, run_id):
+    stopped = _success(report, "stop", "stopped")
+    return stopped["run_id"] == run_id and all(stopped["cleanup"].get(k) is True for k in CLEANUP)
+
+
+def stop(root: Path, entry: Path) -> None:
+    root = root.resolve(strict=True)
+    if not (root / "trial.json").exists():
+        if (root / "init.log").exists():
+            raise ValueError("init attempted without a trial identity")
+        return
+    trial = _read(root / "trial.json")
+    key = _key_path(trial["session"])
+    entry = entry.resolve(strict=True)
+    if str(entry) != trial["exe"] or str(key) != trial["key"]:
+        raise ValueError("cleanup entrypoint or session differs from staged trial")
+    if not (root / "init.log").exists():
+        key.unlink(missing_ok=True)
+        return
+    workspace = root / "workspace"
+    run_id = _cleanup_id(workspace, trial["session"])
+    report = root / "stop.json"
+    log = root / "stop.log"
+    if report.exists():
+        try:
+            confirmed = _stopped(report, run_id)
+        except (KeyError, ValueError):
+            confirmed = False
+        if confirmed:
+            key.unlink(missing_ok=True)
+            return
+    if report.exists() or log.exists():
+        attempt = uuid.uuid4().hex
+        for previous in (report, log):
+            if previous.exists():
+                previous.rename(root / f"stop-{attempt}{previous.suffix}")
+    _run(entry, ["stop", "--run-id", run_id, "--report", report], workspace, log)
+    if not _stopped(report, run_id):
+        raise RuntimeError("owner did not confirm trial cleanup")
+    key.unlink(missing_ok=True)
