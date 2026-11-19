@@ -264,16 +264,18 @@ buildJoinedInterface hsc joined path originals exports selected familyClosure = 
             JoinRejected {} -> pure JoinAccepted
             JoinAccepted -> measureJoin timing "retained_family_consistency" forceDecision
               (pure (validateRetainedFamilyInstances (eps_fam_inst_env eps) allFamilies))
-          binders <- declarationBinders hsc SelectedFacade avails instances
-          let symbols = do
-                ids <- binders
-                roots <- traverse (maybe (Left "selected declaration implementation has no defining owner") Right
+          selectedRoots <- case firstRejection consistency familyConsistency of
+            Just rejection -> pure (Left rejection)
+            Nothing -> do
+              binders <- declarationBinders hsc SelectedFacade avails instances
+              pure $ do
+                ids <- either (Left . (Unprovable,)) Right binders
+                roots <- traverse (maybe (Left (Unprovable, "selected declaration implementation has no defining owner")) Right
                   . nameSymbolIdentity (T.pack "value") . idName) ids
                 pure (Set.toAscList (Set.fromList roots))
-          case (firstRejection consistency familyConsistency, symbols) of
-            (Just rejection, _) -> pure (Left rejection)
-            (_, Left reason) -> pure (Left (Unprovable, reason))
-            (Nothing, Right roots) -> do
+          case selectedRoots of
+            Left rejection -> pure (Left rejection)
+            Right roots -> do
               let deps = noDependencies
                     { dep_orphs = orphanOwners
                     , dep_finsts = familyOwners

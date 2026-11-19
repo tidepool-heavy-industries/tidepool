@@ -1569,7 +1569,7 @@ pub mod outer {
         for name in ("tidepool_extract_cmd_sources", "tidepool_extract_cmd_unit_tests_sources"):
             self.assertIn("bridge/haskell/src/Tidepool/WorkerServer.hs", extract[name].values())
 
-    def test_toolchain_unit_target_declares_legacy_and_v4_join_fixtures(self):
+    def test_toolchain_unit_target_declares_current_and_legacy_join_fixtures(self):
         result = self.generate()
         self.assertEqual(result.returncode, 0, result.stderr)
         runner = self.rule("tidepool/toolchain", "tidepool_toolchain_owned_tests", "tidepool_rust_test_cases")
