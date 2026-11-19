@@ -2988,6 +2988,31 @@ mod tests {
     }
 
     #[test]
+    fn scope_adoption_prevents_reservation_under_the_ancestor_alone() {
+        let mut history = History::new();
+        let root = generation(&mut history, NotebookGenerationId::INITIAL, None);
+        let world = BootstrapWorld::new(Some(root.clone().into()));
+        let alias = SourceDependency::World(world.clone());
+        let placement = history.session.mint_isolated_scope();
+        let adopted = history
+            .session
+            .adopt_initial_notebook_scope_with_source(placement, Some(root.runtime_lease().clone()))
+            .unwrap();
+        BOOTSTRAP_SCOPE_SELECTED.set(Some(Box::new(move || {
+            assert!(world.0.state.try_lock().is_some());
+            world.adopt_scope(adopted).unwrap();
+        })));
+        let mut committed = false;
+        assert!(matches!(
+            alias.with_open_admission(|| committed = true),
+            Err(GenerationAdmissionError::StaleSourceLease)
+        ));
+        assert!(!committed);
+        alias.with_open_admission(|| committed = true).unwrap();
+        assert!(committed);
+    }
+
+    #[test]
     fn first_publication_can_finish_while_a_source_reservation_is_entering_its_gate() {
         use std::sync::mpsc;
         use std::time::Duration;
