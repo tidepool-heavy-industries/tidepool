@@ -2,6 +2,16 @@ data Kept = Kept Int
 
 class KeptClass value where
   keptNumber :: value -> Int
+  otherKept :: value -> Int
+  otherKept x = privateOtherDefault (keptNumber x)
+
+{-# NOINLINE privateOtherDefault #-}
+privateOtherDefault :: Int -> Int
+privateOtherDefault x = x + 1
+
+{-# NOINLINE runHidden #-}
+runHidden :: KeptClass a => a -> Int
+runHidden x = otherKept x
 
 instance KeptClass Kept where
   keptNumber (Kept value) = value + 1

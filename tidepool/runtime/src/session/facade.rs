@@ -517,12 +517,41 @@ mod tests {
                     "Kept",
                     "KeptClass",
                     "KeptPayload",
+                    "runHidden",
                     "Hidden",
                     "HiddenClass",
                     "HiddenPayload",
                 ],
             )
             .unwrap();
+        let ExportAuthority::Certified {
+            baseline,
+            includes,
+            exports,
+        } = &full_surface.authority
+        else {
+            panic!("expected the authored declaration basis")
+        };
+        let mut partial = exports.clone();
+        let class = partial
+            .iter_mut()
+            .find(|export| export.head.occurrence == "KeptClass")
+            .unwrap();
+        assert!(class
+            .children
+            .iter()
+            .any(|child| child.occurrence == "otherKept"));
+        class
+            .children
+            .retain(|child| child.occurrence == "keptNumber");
+        let full_surface = ExactExportSurface::certified(
+            full_surface.session(),
+            full_surface.source_module(),
+            baseline.as_ref().clone(),
+            partial,
+            includes.clone(),
+        )
+        .unwrap();
         let view = session.compile_view_in(scope).unwrap();
         let facade = source_action(&mut session, &scope_lease, |session, settlement| {
             session.materialize_facade(&full_surface, &view, settlement)
@@ -560,12 +589,12 @@ mod tests {
             .filter(|export| {
                 matches!(
                     export.head.occurrence.as_str(),
-                    "Kept" | "KeptClass" | "KeptPayload"
+                    "Kept" | "KeptClass" | "KeptPayload" | "runHidden"
                 )
             })
             .cloned()
             .collect::<Vec<_>>();
-        assert_eq!(selected.len(), 3);
+        assert_eq!(selected.len(), 4);
         assert!(selected.iter().all(|export| {
             export.head.unit == "main"
                 && export.head.module == SessionModule::lib(generation).module_name()
@@ -904,6 +933,24 @@ mod tests {
             include: &include,
             fallback_module_name: "InheritedFacadeConsumer",
         };
+        for hidden in ["otherKept Fresh", "privateOtherDefault 40"] {
+            let rejected = source.replace("runHidden Fresh", hidden);
+            let result = tidepool_testing::with_settlement(|settlement| {
+                compile_invocation_in_context(
+                    &CompileInvocation {
+                        source: &rejected,
+                        ..invocation
+                    },
+                    Arc::clone(&reopened_context),
+                    |_, _, _| {},
+                    settlement,
+                )
+            });
+            assert!(
+                matches!(result, Err(crate::CompileError::Diagnostics(diagnostics))
+                if diagnostics.iter().any(|d| d.message.contains(hidden.split_whitespace().next().unwrap()) && d.message.to_lowercase().contains("not in scope")))
+            );
+        }
         let compiled = tidepool_testing::with_settlement(|settlement| {
             crate::finish_runtime_targets(
                 scope_lease
