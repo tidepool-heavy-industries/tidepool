@@ -262,7 +262,13 @@ pub(crate) struct HistoricalNativeSources {
 
 impl HistoricalNativeSources {
     pub(super) fn retain_publication(&mut self, source: &super::RuntimePublishedSource) {
-        if source.origin.is_some() && !self.published.iter().any(|held| held.same_custody(source)) {
+        let Some(origin) = &source.origin else { return };
+        if !self.published.iter().any(|held| {
+            held.origin
+                .as_ref()
+                .is_some_and(|other| Arc::ptr_eq(origin, other))
+                && source.selection.same_publication_birth(&held.selection)
+        }) {
             self.published.push_back(source.clone());
         }
     }
@@ -327,7 +333,11 @@ impl HistoricalNativeSources {
         group: &tidepool_toolchain::artifacts::PhysicalHistoricalNativeGroup<'_>,
         selected: &[super::RuntimePublishedSource],
     ) -> HistoricalNativeSourceChoice {
+        let sites: Vec<_> = group.sites().collect();
         let mut originals = Vec::new();
+        if sites.is_empty() {
+            return HistoricalNativeSourceChoice { originals, sites };
+        }
         if let Some(candidates) = self.rows.get(&group.binding()) {
             for candidate in candidates {
                 if candidate.selection.admits(group)
@@ -348,10 +358,7 @@ impl HistoricalNativeSources {
                 }
             }
         }
-        HistoricalNativeSourceChoice {
-            originals,
-            sites: group.sites().collect(),
-        }
+        HistoricalNativeSourceChoice { originals, sites }
     }
 }
 
