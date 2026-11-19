@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 from ..common import Client, Snapshot, wait_until
-from ..stages import committed_stage, committed_statements
+from ..stages import assignment_intervals, committed_stage, committed_statements
 
 
 def require(condition, message):
@@ -70,12 +70,11 @@ def evidence(snapshot, phase, actor):
     matched = []
     rejected = []
     assignments = []
+    if actor["parent"] is not None:
+        (assignment, rows), = assignment_intervals(rows, ident)
+        assignments.append(assignment)
     for row in rows:
         item = row.get("item") or {}
-        content = item.get("content")
-        if item.get("role") == "user" and isinstance(content, str):
-            if re.match(r"Request \d+\n", content):
-                assignments.append(content)
         if item.get("type") == "function_call" and item.get("name") in ("haskell", "haskell_sync"):
             call = item["call_id"]
             require(call not in calls, "duplicate Haskell call")
@@ -162,9 +161,8 @@ def verify(root: Path, run_id: str) -> dict:
     observed(parent_events, "source", grant)
 
     def link(events, assignments, target, typ, handle, request_source, await_source):
-        assignment, = assignments
-        request = int(assignment.splitlines()[0].split()[1])
-        require(request > 0 and f"sessionInput :: {typ}" in assignment, "wrong typed assignment")
+        (request, assigned_type), = assignments
+        require(request > 0 and assigned_type == typ, "wrong typed assignment")
         number = target["outputOrigin"]["nativeActor"]
         inc = target["identity"]["incarnation"]
         text = f"Request {{ request = RequestId {request}, actor = AgentRef ({number},{inc}) }}"

@@ -1,11 +1,10 @@
 """A fresh fork receives and wraps parent notebook constructors."""
 import json
 from pathlib import Path
-import re
 import subprocess
 
 from ..common import Client, Snapshot, wait_until
-from ..stages import committed_stage, matching_statement
+from ..stages import assignment_intervals, committed_stage, matching_statement
 
 child_cell = """data FreshChildNominal = FreshChildNominal FreshParentInput
 freshChildValue <- pure (FreshChildNominal sessionInput)
@@ -83,11 +82,7 @@ def verify(root: Path, run_id: str) -> dict:
     parent_key = parent["identity"]["actor"].replace("/", "_")
     child_key = child["identity"]["actor"].replace("/", "_")
 
-    def assignments(rows):
-        return [item["content"] for row in rows if (item := row.get("item") or {}).get("role") == "user"
-                and isinstance(item.get("content"), str) and re.match(r"Request \d+\n", item["content"])]
-
-    if assignments(snapshot.read(f"before-request-chat{child_key}.json")):
+    if assignment_intervals(snapshot.read(f"before-request-chat{child_key}.json"), child["identity"]):
         raise ValueError("child already received an assignment before the issued request")
     directories = snapshot.read("worktrees.json")
     workspace = snapshot.read("init.json")["result"]["value"]["workspace"]
@@ -97,7 +92,10 @@ def verify(root: Path, run_id: str) -> dict:
     parent_chat = snapshot.read(f"observed-chat{parent_key}.json")
     child_chat = snapshot.read(f"observed-chat{child_key}.json")
     parent_calls = list(_calls(parent_chat, parent["identity"]))
-    child_calls = list(_calls(child_chat, child["identity"]))
+    ((request_id, assigned_type), child_rows), = assignment_intervals(child_chat, child["identity"])
+    if assigned_type != "FreshParentInput":
+        raise ValueError("destination assignment has another type")
+    child_calls = list(_calls(child_rows, child["identity"]))
     def binding(calls, statement, kind, variable=None):
         witnesses = [
             operation for source, operation, body in calls for item in body["items"]
@@ -111,10 +109,6 @@ def verify(root: Path, run_id: str) -> dict:
     parent_types = [binding(parent_calls, statement, "declaration") for statement in declarations.splitlines()]
     nominal = binding(child_calls, child_cell.splitlines()[0], "declaration")
     wrapped = binding(child_calls, child_cell.splitlines()[1], "statement", "freshChildValue")
-    assignment, = assignments(child_chat)
-    if "sessionInput :: FreshParentInput" not in assignment:
-        raise ValueError("destination assignment has another type")
-    request_id = int(assignment.splitlines()[0].split()[1])
     handle = (f"Request {{ request = RequestId {request_id}, actor = AgentRef "
               f"({child['outputOrigin']['nativeActor']},{child['identity']['incarnation']}) }}")
     parent_pages = snapshot.read(f"observed-output{parent_key}.json")

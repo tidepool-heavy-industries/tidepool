@@ -1,10 +1,9 @@
 """Pass an actual effectful function between actors, forget its request, then call it."""
 import json
-import re
 import subprocess
 from pathlib import Path
 
-from ..common import Client, Snapshot, wait_until
+from ..common import Client, Snapshot, typed_assignment, wait_until
 from ..stages import command_rows, committed_stage, matching_statement
 from . import prompts
 
@@ -126,18 +125,32 @@ class Transcript:
     def __init__(self, actor, rows, outputs):
         self.rows = rows
         self.calls = []
+        self.assignment_data = {}
+        self.call_assignments = {}
+        current = None
         starts = {}
         for row in self.rows:
             item = row.get("item") or {}
+            if item.get("role") == "user":
+                current = None
+                typed = typed_assignment(row, actor["identity"])
+                if typed is not None:
+                    number, typ = typed
+                    require(number not in self.assignment_data, "duplicate native assignment")
+                    # Header and type are validated by the native-input matcher.
+                    body = item["content"].split("\n\n", 2)[2]
+                    payload = body.split("\n", 1)[0]
+                    self.assignment_data[number] = (typ, payload)
+                    current = number
             op = (row.get("tool") or {}).get("operation")
             if not op or any(op["origin"].get(k) != v for k, v in actor["identity"].items()):
                 continue  # ForkCtx includes inherited parent calls.
             cid = item.get("call_id")
             if item.get("type") == "function_call" and item.get("name") in ("haskell", "haskell_sync"):
-                starts[cid] = (json.loads(item["arguments"])["source"], op)
+                starts[cid] = (json.loads(item["arguments"])["source"], op, current)
             if item.get("type") != "function_call_output" or cid not in starts:
                 continue
-            source, start = starts[cid]
+            source, start, started_in = starts.pop(cid)
             require(start == op and cid == op["call"], "call did not match its original operation")
             result = json.loads(item["output"])
             native = result.get("nativeResult")
@@ -158,6 +171,10 @@ class Transcript:
                 continue
             require(body["status"] in ("committed", "replied"), "unsettled notebook receipt")
             self.calls.append((source, op, body))
+            if started_in is not None and started_in == current:
+                self.call_assignments[(op["request"], cid)] = current
+            if body["status"] == "replied":
+                current = None
 
         self.pages = {}
         for row in outputs:
@@ -166,9 +183,11 @@ class Transcript:
             if emission["execution"].get("kind") == "notebook":
                 self.pages[operation_id(emission["execution"])] = emission["page"]["text"]
 
-    def witness(self, fragment, effect, *, displayed=None, binding=None):
+    def witness(self, fragment, effect, *, displayed=None, binding=None, assignment=None):
         observed = []
         for source, op, body in self.calls:
+            if assignment is not None and self.call_assignments.get((op["request"], op["call"])) != assignment:
+                continue
             for part in body["items"]:
                 if not matching_statement(source, part, fragment):
                     continue
@@ -200,17 +219,7 @@ class Transcript:
                 and edge["disposition"] == "committed"]
 
     def assignments(self):
-        found = {}
-        for row in self.rows:
-            item = row.get("item") or {}
-            if item.get("role") != "user" or not isinstance(item.get("content"), str):
-                continue
-            match = re.match(r"Request (\d+)\n\nAssignment \(available as `sessionInput :: (.*?)`\):\n\n([^\n]+)", item["content"])
-            if match:
-                number, typ, payload = match.groups()
-                require(int(number) not in found, "duplicate assignment")
-                found[int(number)] = (typ, payload)
-        return found
+        return self.assignment_data
 
 
 def verify(root: Path, run_id: str) -> dict:
@@ -255,13 +264,14 @@ def verify(root: Path, run_id: str) -> dict:
     settled_pending.witness("display (show worker)", "display", displayed=handle)
     settled_pending.witness("initial <- pollResponse worker", "pollResponse", binding="initial")
     settled_pending.witness(PENDING, "display", displayed="CALLABLE_PENDING")
-    producer_reply = produced.witness(r'respond ((\() -> Cmd.start (Cmd.argv ["pwd"])) :: Trial.CommandAction)', "reply")
+    producer_reply = produced.witness(r'respond ((\() -> Cmd.start (Cmd.argv ["pwd"])) :: Trial.CommandAction)', "reply", assignment=request)
 
     extracted = Transcript.from_snapshot(snapshot, "extracted", observer)
-    ready_poll = extracted.witness("observed <- pollResponse worker", "pollResponse", binding="observed")
+    extract_request, = (number for number, value in extracted.assignments().items() if value == ("Text", "EXTRACT"))
+    ready_poll = extracted.witness("observed <- pollResponse worker", "pollResponse", binding="observed", assignment=extract_request)
     extracted.bound("saved", SAVE)
     extracted.witness(READY, "display", displayed="CALLABLE_READY")
-    extracted.witness('respond ("EXTRACTED" :: Text)', "reply")
+    extracted.witness('respond ("EXTRACTED" :: Text)', "reply", assignment=extract_request)
     Transcript.from_snapshot(snapshot, "extracted", root_actor).witness("display extractedAck", "display", displayed="EXTRACTED")
     require(not Transcript.from_snapshot(snapshot, "forgotten", observer).effects("command start"), "execution before forget")
     forgotten = Transcript.from_snapshot(snapshot, "forgotten", root_actor)
@@ -275,13 +285,13 @@ def verify(root: Path, run_id: str) -> dict:
     require(set(extracted.assignments()) == {roles["EXTRACT"]} and
             roles["INVOKE"] not in Transcript.from_snapshot(snapshot, "forgotten", observer).assignments(),
             "observer invocation overlaps owner release")
-    executed = receiver.witness("createdJob <- saved ()", "command start", binding="createdJob")
+    executed = receiver.witness("createdJob <- saved ()", "command start", binding="createdJob", assignment=roles["INVOKE"])
     require(len(receiver.effects("command start")) == 1, "receiver started more than one command")
     receiver.witness("completed <- Cmd.quiet (Cmd.await createdJob)", "command job", binding="completed")
     receiver.bound("actualDirectory", DIRECTORY)
     receiver.bound("saved", SAVE)
     receiver.bound("createdJob", "createdJob <- saved ()")
-    receiver.witness("respond actualDirectory", "reply")
+    receiver.witness("respond actualDirectory", "reply", assignment=roles["INVOKE"])
     worktrees = snapshot.read("worktrees-before-invoke.json")
     destination, = [path for path in worktrees if path != workspace_path]
     require(worktrees.count(workspace_path) == 1 and

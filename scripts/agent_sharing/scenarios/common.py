@@ -15,6 +15,23 @@ import uuid
 from ..autonomy import record_driver_form, record_driver_input
 
 
+def typed_assignment(row, identity):
+    """Return a typed request only when the native session activation issued this input."""
+    item = row.get("item") or {}
+    origin = row.get("inputOperation") or {}
+    if item.get("role") != "user" or origin.get("target") != identity:
+        return None
+    issued = re.fullmatch(r"session:([1-9]\d*):[1-9]\d*", str(origin.get("operationId")))
+    if issued is None:
+        return None
+    content = item.get("content")
+    header = r"Request (\d+)\n\nAssignment \(available as `sessionInput :: ([^`]+)`\)"
+    match = re.match(header, content) if isinstance(content, str) else None
+    if not match or issued[1] != match[1] or not re.fullmatch("[1-9][0-9]*", str(origin.get("envelopeId"))):
+        raise ValueError("native session admission and typed assignment disagree")
+    return int(issued[1]), match[2]
+
+
 def wait_until(label, predicate, seconds=780):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:

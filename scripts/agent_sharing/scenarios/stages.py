@@ -2,9 +2,27 @@
 
 import json
 
+from .common import typed_assignment
+
 
 class StageIncomplete(RuntimeError):
     """A settled provider turn ended before its requested native operation."""
+
+
+def assignment_intervals(rows, identity):
+    """Separate native request turns at every subsequent user input."""
+    intervals = []
+    active = None
+    for row in rows:
+        if (row.get("item") or {}).get("role") == "user":
+            active = None
+            assignment = typed_assignment(row, identity)
+            if assignment is not None:
+                active = []
+                intervals.append((assignment, active))
+        elif active is not None:
+            active.append(row)
+    return intervals
 
 
 def committed_statements(source, unit):

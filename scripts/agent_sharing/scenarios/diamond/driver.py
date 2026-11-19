@@ -3,7 +3,7 @@ import json
 import re
 from pathlib import Path
 
-from ..common import Client, Snapshot, wait_until
+from ..common import Client, Snapshot, typed_assignment, wait_until
 from ..stages import committed_stage, matching_statement
 
 FIXTURES = Path(__file__).parent
@@ -67,11 +67,8 @@ def matched_calls(rows, actor):
     assignment = None
     for row in rows:
         item = row.get("item") or {}
-        content = item.get("content")
-        if item.get("role") == "user" and isinstance(content, str):
-            received = re.match(r"Request (\d+)\n\nAssignment \(available as `sessionInput :: (\w+)`\)", content)
-            if received:
-                assignment = (int(received[1]), received[2])
+        if item.get("role") == "user":
+            assignment = typed_assignment(row, ident)
         if item.get("type") == "function_call" and item.get("name") in ("haskell", "haskell_sync"):
             call_id = item["call_id"]
             require(call_id not in pending, "duplicate Haskell invocation")
