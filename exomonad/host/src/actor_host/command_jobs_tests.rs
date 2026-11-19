@@ -1076,7 +1076,8 @@ async fn extracted_effectful_closure_starts_work_in_receiver_after_response_rele
     let campaign = TestCampaign::start_with_config(
         |admission| admission,
         super::test_campaign::configure_command_path,
-    ).await;
+    )
+    .await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let launch = {
         let root = campaign.root_installation.policy.clone();
