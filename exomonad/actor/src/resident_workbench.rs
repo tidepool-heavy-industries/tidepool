@@ -27061,9 +27061,11 @@ let private = Arc::new(private);
                 Arc::new(tidepool_runtime::session::ImageRegistry::new()),
             ))
             .await;
-        assert!(matches!(refused, Err(ResidentActorWorkbenchError::PreparationAdmission(error))
+        assert!(
+            matches!(refused, Err(ResidentActorWorkbenchError::PreparationAdmission(error))
             if matches!(&*error, ResidentActorWorkbenchError::SourceAdmission(
-                tidepool_runtime::session::SourceAdmissionError::Unqualified))));
+                tidepool_runtime::session::SourceAdmissionError::Unqualified)))
+        );
         assert!(observer.compiler_close_observations().is_empty());
         let source = source.with_source_dependency(context.source_dependency());
         let (entered, started) = tokio::sync::oneshot::channel();
