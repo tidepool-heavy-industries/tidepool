@@ -1168,13 +1168,22 @@ async fn extracted_effectful_closure_starts_work_in_receiver_after_response_rele
 
     let replied = dispatch_haskell_script(
         producer.policy.as_ref(),
-        "respond ((\\() -> Cmd.start (Cmd.argv [\"pwd\"])) :: () -> Eff '[Replies, Watches, Commands, BoundWorktree] Cmd.Job)",
+        concat!(
+            "let producerTag = sessionInput :: Text\n",
+            "respond ((\"reply field\", \\arg -> Cmd.start (Cmd.argv [\"printf\", producerTag, arg])) ",
+            ":: (Text, Text -> Eff '[Replies, Watches, Commands, BoundWorktree] Cmd.Job))"
+        ),
     )
     .await;
     assert_eq!(replied["status"], "replied", "{replied}");
     let extracted = dispatch_haskell_script(
         observer.policy.as_ref(),
-        "observed <- pollResponse worker\nlet freshClosure = case observed of { ResponseReady answer -> responseValue answer; _ -> error \"effectful response was not ready\" }",
+        concat!(
+            "observed <- pollResponse worker\n",
+            "let originalReply = case observed of { ResponseReady answer -> responseValue answer; ",
+            "_ -> error \"effectful response was not ready\" }\n",
+            "retainedReply <- pure originalReply"
+        ),
     )
     .await;
     assert_eq!(extracted["status"], "committed", "{extracted}");
@@ -1184,9 +1193,30 @@ async fn extracted_effectful_closure_starts_work_in_receiver_after_response_rele
     )
     .await;
 
+    let shadow = dispatch_haskell_script(
+        observer.policy.as_ref(),
+        "let originalReply = (\"receiver shadow\" :: Text)",
+    )
+    .await;
+    require_committed(&shadow);
+    let rejected = dispatch_haskell_script(
+        observer.policy.as_ref(),
+        "let originalReply = (True :: Int)",
+    )
+    .await;
+    super::test_campaign::require_ghc_compile_rejection(&rejected, &["Bool", "Int"]).unwrap();
+    let command = |event: &LocalResidentDeployment| {
+        matches!(event, LocalResidentDeployment::CommandBackend(request)
+            if request.purpose == CommandBackendPurpose::Command)
+    };
+    campaign.assert_no_deployment("no command before the retained closure is applied", command);
+
     let started = dispatch_haskell_script(
         observer.policy.as_ref(),
-        "createdJob <- freshClosure ()\nCmd.detach createdJob",
+        concat!(
+            "createdJob <- case originalReply of { \"receiver shadow\" -> snd retainedReply (fst retainedReply); ",
+            "_ -> error \"rejected edit replaced the receiver shadow\" }\nCmd.detach createdJob"
+        ),
     )
     .await;
     assert_eq!(started["status"], "committed", "{started}");
@@ -1197,9 +1227,10 @@ async fn extracted_effectful_closure_starts_work_in_receiver_after_response_rele
     let completed = dispatch_haskell_script(observer.policy.as_ref(), "Cmd.await createdJob").await;
     assert_eq!(completed["status"], "committed", "{completed}");
     assert_eq!(backend.executions(), 1);
+    campaign.assert_no_deployment("a single application starts one command", command);
     {
         let specs = backend.specs.lock();
-        assert_eq!(specs[0].argv, ["pwd"]);
+        assert_eq!(specs[0].argv, ["printf", "producer capture", "reply field"]);
         assert!(specs[0].directory.is_none());
     }
 })).await;

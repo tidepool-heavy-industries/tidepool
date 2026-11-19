@@ -1296,10 +1296,10 @@ fn retained_function_and_redefined_body_survive_a_rejected_edit_on_cold_replay()
 
     let first = "f x = (x :: Int) + 1";
     let second = "f x = (x :: Int) * 2";
-    let retain = "old <- pure f";
-    let apply = "segmentRecord (old 10)\nsegmentRecord (f 10)";
+    let retain = "old <- do { segmentRecord 73; pure (f 3, f) }";
+    let apply = "segmentRecord (fst old)\nsegmentRecord (snd old 10)\nsegmentRecord (f 10)";
     let oracle = ghc_trace(&format!("let {first}\n{retain}\nlet {second}\n{apply}"));
-    assert_eq!(oracle, [11, 20]);
+    assert_eq!(oracle, [73, 4, 11, 20]);
 
     let owner = |session: &SemanticSession| {
         session
@@ -1356,7 +1356,7 @@ fn retained_function_and_redefined_body_survive_a_rejected_edit_on_cold_replay()
                 .unwrap(),
             before
         );
-        assert!(session.observed().is_empty());
+        assert_eq!(session.observed(), [73]);
         assert_eq!(owner(&session), second_owner);
         session.execute("apply_both_bodies", apply, 0).unwrap();
         assert_eq!(session.observed(), oracle);
