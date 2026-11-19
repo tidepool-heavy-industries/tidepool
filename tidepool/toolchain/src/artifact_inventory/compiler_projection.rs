@@ -4235,7 +4235,13 @@ impl CompilerSourceSupport {
                 let facts = offer.snapshot_facts();
                 if &facts.owner != owner
                     || facts.interface != current.interface()
-                    || current.original().is_some_and(|id| id != facts.original)
+                    || match current.original() {
+                        Some(chosen) => chosen != facts.original,
+                        None => !context
+                            .native_availability()
+                            .issued_row(facts.original)
+                            .is_some_and(|row| row.has_own_offer()),
+                    }
                 {
                     continue;
                 }
