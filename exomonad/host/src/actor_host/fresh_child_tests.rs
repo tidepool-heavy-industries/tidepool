@@ -584,26 +584,15 @@ async fn fresh_context_child_owns_and_retires_its_machine() {
     let parent_domain = observe_declaration_domain(&recovery_path, RecoveryDomainId::Root)
         .unwrap().expect("the root declaration domain is retained");
     let parent_allocation_ceiling = parent_domain.allocation_ceiling;
-    let root_for_setup = root.clone();
-    let setup = tokio::spawn(async move {
-        dispatch_haskell_script(
-            root_for_setup.as_ref(),
-            &tidepool_testing::fixture_source(
-                "exomonad/host/src/actor_host/fresh_selected_child_setup.hs",
-            ),
-        )
-        .await
-    });
-    let installation = campaign
-        .next_deployment(
-            "cross-session child policy installation",
-            Duration::from_secs(120),
-            |event| match event {
-                LocalResidentDeployment::PolicyInstalled(child) => Ok(child),
-                other => Err(other),
-            },
-        )
-        .await;
+    let (setup, installation) = campaign.dispatch_native_spawn_setup(
+        "cross-session child setup and native acknowledgement",
+        &tidepool_testing::fixture_source("exomonad/host/src/actor_host/fresh_selected_child_setup.hs"),
+        COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
+    ).await;
+    assert_eq!(setup["status"], "committed", "{setup}");
+    campaign.await_native_activation(
+        installation.actor.identity(), "fresh child typed activation", Duration::from_secs(120),
+    ).await;
     let child_session = campaign
         .forest
         .actor_session(installation.actor.identity()).await.unwrap()
@@ -617,28 +606,6 @@ async fn fresh_context_child_owns_and_retires_its_machine() {
         .observe_session_removal(child_session)
         .expect("fresh child's exact session epoch is admitted");
 
-    campaign.acknowledge_native_spawn(&installation);
-    let setup = setup.await.unwrap();
-    assert_eq!(setup["status"], "committed", "{setup}");
-    campaign
-        .next_deployment(
-            "fresh child typed activation",
-            Duration::from_secs(120),
-            |event| match event {
-                LocalResidentDeployment::SessionReady { activation }
-                    if activation.id.actor() == installation.actor.identity() =>
-                {
-                    Ok(activation)
-                }
-                LocalResidentDeployment::Retired { actor, terminal }
-                    if actor == installation.actor.identity() =>
-                {
-                    panic!("fresh child retired before typed activation: {terminal:?}");
-                }
-                other => Err(other),
-            },
-        )
-        .await;
     let child_before = observe_declaration_domain(&recovery_path, RecoveryDomainId::Session(child_session))
         .unwrap().expect("the typed child has retained its declaration domain")
         .declaration_generations().unwrap().into_iter().collect::<std::collections::BTreeSet<_>>();
