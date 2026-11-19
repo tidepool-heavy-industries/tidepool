@@ -109,13 +109,20 @@ class OfflineTrial(unittest.TestCase):
                                   "arguments": json.dumps({"source": source})},
                          "tool": {"operation": {"origin": origin, "request": request, "call": call}}})
             items = []
-            for index, (line, effect, display) in enumerate(effects):
-                ref = {"execution": execution, "inputUnitIndex": index, "effectOrdinal": 0}
-                item = {"status": "committed", "span": {"startLine": line, "endLine": line}, "operations": [
-                    {"id": ref, "effect": effect, "disposition": "committed"}]}
+            for line, text in enumerate(source.splitlines(), 1):
+                span = {"startLine": line, "endLine": line}
+                kind = "declaration" if text.startswith("data ") else "statement"
+                unit = {"status": "committed", "kind": kind, "span": span, "sourceItems": [{"span": span}],
+                        "operations": []}
+                if text.startswith("freshChildValue <- "):
+                    unit["installedBindings"] = ["freshChildValue"]
+                items.append(unit)
+            for line, effect, display in effects:
+                item = items[line - 1]
+                ref = {"execution": execution, "inputUnitIndex": line - 1, "effectOrdinal": 0}
+                item["operations"].append({"id": ref, "effect": effect, "disposition": "committed"})
                 if effect == "reply":
                     item["terminalTransfer"] = "replyAccepted"
-                items.append(item)
                 if display is not None:
                     output_origin = actor["outputOrigin"]
                     pages.append({"reference": {"origin": output_origin}, "emission": {
@@ -160,8 +167,8 @@ class OfflineTrial(unittest.TestCase):
                     "item_hash": sha(source.encode())}
             projections.append(link)
             inputs.append({**link, "state": "input_admitted", "command_sha256": fingerprint})
-        put(self.evidence / "operator-inputs.json", {"schema": 1, "run_id": self.run, "inputs": inputs,
-                                                    "projection": projections})
+        put(self.evidence / "operator-inputs.json", {"schema": 2, "run_id": self.run, "inputs": inputs,
+                                                    "projection": projections, "controls": [], "forms": []})
         (self.evidence / "driver-inputs.jsonl").write_text("".join(json.dumps(x) + "\n" for x in submissions))
 
     def verify(self, status, semantic, cleanup="confirmed", admission=None):
@@ -256,6 +263,15 @@ class OfflineTrial(unittest.TestCase):
         data["inputs"].pop()
         put(path, data)
         self.assertIsNone(self.verify("invalid", "passed")["autonomous"])
+
+    def test_external_control_even_without_extra_chat(self):
+        path = self.evidence / "operator-inputs.json"
+        data = get(path)
+        control = {"operation_id": str(uuid4()), "target": data["inputs"][0]["target"],
+                   "action": "interrupt", "state": "control_requested"}
+        data["controls"].append(control)
+        put(path, data)
+        self.assertEqual(self.verify("intervened", "passed")["operator_inputs"]["additional_controls"], [control])
 
     def test_admitted_projection_requires_source_pin_and_exact_role_set(self):
         trial = self.evidence / "trial.json"
