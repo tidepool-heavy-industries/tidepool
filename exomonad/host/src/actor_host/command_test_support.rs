@@ -9,6 +9,24 @@ use tidepool_bridge_effects::{
 };
 use tokio::sync::watch;
 
+pub(super) fn committed_unbound_command_item(
+    response: &exomonad_actor::ResidentToolResponse,
+) -> &tidepool_runtime::session::WorkbenchItemReceipt {
+    let exomonad_actor::ResidentToolResponse::Workbench(receipt) = response else {
+        panic!("bash must return a typed workbench receipt: {response:?}");
+    };
+    assert_eq!(
+        receipt.status,
+        tidepool_runtime::session::WorkbenchRunStatus::Committed,
+        "{receipt:?}"
+    );
+    let [item] = receipt.items.as_slice() else {
+        panic!("expected one installed bash tool item: {receipt:?}");
+    };
+    assert!(item.installed_bindings.is_empty(), "{item:?}");
+    item
+}
+
 pub(super) fn delegated_command_resources(
 ) -> Arc<exomonad_node::command_resources::CommandResourceClient> {
     use exomonad_node::command_resources::{

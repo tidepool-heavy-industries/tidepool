@@ -1,4 +1,4 @@
-use super::command_test_support::TestCommands;
+use super::command_test_support::{committed_unbound_command_item, TestCommands};
 use super::test_campaign::{original_tool_call, TestCampaign, COLD_DEBUG_CELL_SETTLEMENT_BUDGET};
 use super::tests::dispatch_haskell_script;
 use super::*;
@@ -237,18 +237,19 @@ async fn structured_bash_uses_compiled_handler_and_shared_command_owner() {
             None,
         )),
     };
-    let first = tokio::spawn(policy.dispatch_json_boxed(invocation.clone()));
+    let first = tokio::spawn(policy.dispatch_boxed(invocation.clone()));
     let backend = TestCommands::new();
     backend.finish.send_replace(true);
     backend_request(campaign)
         .await
         .supply(Ok(backend.clone()));
     let receipt = first.await.unwrap().unwrap();
+    committed_unbound_command_item(&receipt);
+    let receipt = receipt.into_json().unwrap();
     assert_eq!(receipt["status"], "committed", "{receipt}");
     let output = receipt["items"][0]["output"].as_str().unwrap();
     assert!(output.contains("result"), "{receipt}");
     let session = command_session(&receipt);
-    assert!(receipt["items"][0]["installedBindings"].as_array().unwrap().is_empty(), "{receipt}");
     assert_eq!(
         policy
             .dispatch_json_boxed(invocation.clone())
@@ -283,12 +284,14 @@ async fn structured_bash_uses_compiled_handler_and_shared_command_owner() {
         )),
     };
     let before_second = tidepool_toolchain::artifacts::host_binding_interface_request_count();
-    let second = tokio::spawn(policy.dispatch_json_boxed(second_invocation.clone()));
+    let second = tokio::spawn(policy.dispatch_boxed(second_invocation.clone()));
     let second_backend = TestCommands::completed("second-result");
     backend_request(campaign)
         .await
         .supply(Ok(second_backend.clone()));
     let second_receipt = second.await.unwrap().unwrap();
+    committed_unbound_command_item(&second_receipt);
+    let second_receipt = second_receipt.into_json().unwrap();
     let second_compiles = tidepool_toolchain::artifacts::host_binding_interface_request_count() - before_second;
     assert!(
         second_compiles == 0,
@@ -297,7 +300,6 @@ async fn structured_bash_uses_compiled_handler_and_shared_command_owner() {
     assert_eq!(second_receipt["status"], "committed", "{second_receipt}");
 
     let second_session = command_session(&second_receipt);
-    assert!(second_receipt["items"][0]["installedBindings"].as_array().unwrap().is_empty());
     assert_ne!(session, second_session);
     let before_replays = tidepool_extract_cmd::extract_spawn_count();
     for (call, original) in [(invocation, &receipt), (second_invocation, &second_receipt)] {
@@ -308,13 +310,14 @@ async fn structured_bash_uses_compiled_handler_and_shared_command_owner() {
         );
     }
     assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before_replays);
-    let recovered = committed(
-        campaign,
-        &format!(
+    let recovery = format!(
             "firstJob <- Cmd.lookupJob (pack {session:?})\nsecondJob <- Cmd.lookupJob (pack {second_session:?})\nretainedFirst <- Cmd.readStdout firstJob\nretainedSecond <- Cmd.readStdout secondJob\ndisplay (retainedFirst == Right \"result\" && retainedSecond == Right \"second-result\" && firstJob /= secondJob)"
-        ),
-    )
-    .await;
+    );
+    let output_store = super::display_output::open_run_store(campaign.session_root.path()).unwrap();
+    let recovered = campaign.drive_actor_output(
+        &output_store,
+        dispatch_haskell_script(policy.as_ref(), &recovery),
+    ).await;
     assert_eq!(
         super::test_campaign::committed_display_text(&recovered),
         "True",
@@ -566,15 +569,14 @@ async fn structured_bash_oversized_output_retains_a_real_job() {
                 *backend.stdout.lock() = format!("BEGIN\n{}\nEND\n", "λ".repeat(32_000));
                 backend.finish.send_replace(true);
                 let policy = campaign.root_installation.policy.clone();
-                let running = tokio::spawn(policy.dispatch_json_boxed(ToolInvocation {
+                let running = tokio::spawn(policy.dispatch_boxed(ToolInvocation {
                     context: None,
                     name: "bash".into(),
                     arguments: ToolArguments::Structured(serde_json::json!({"cmd":"large"})),
                 }));
                 backend_request(campaign).await.supply(Ok(backend.clone()));
                 let response = running.await.unwrap().unwrap();
-                assert_eq!(response["status"], "committed", "{response}");
-                let output = response["items"][0]["output"].as_str().unwrap();
+                let output = &committed_unbound_command_item(&response).output;
                 let session = output
                     .split("session_id: ")
                     .nth(1)
@@ -626,7 +628,6 @@ async fn structured_bash_oversized_output_retains_a_real_job() {
                 );
                 assert_eq!(second_facts["omitted_text_bytes"], 0, "{next_page}");
                 assert_eq!(second_facts["next_offset"], second_facts["end_offset"], "{next_page}");
-                assert!(response["items"][0]["installedBindings"].as_array().unwrap().is_empty());
                 assert_eq!(backend.specs.lock().len(), 1);
             })
         })

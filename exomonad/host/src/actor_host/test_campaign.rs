@@ -1561,7 +1561,12 @@ pub(super) async fn dispatch_haskell_script_response(
     endpoint: &dyn exomonad_actor::ResidentToolEndpoint,
     script: &str,
 ) -> Result<exomonad_actor::ResidentToolResponse, exomonad_actor::ResidentToolError> {
-    dispatch_haskell_script_response_named(endpoint, exomonad_actor::HASKELL_TOOL, script).await
+    dispatch_original_tool_response(
+        endpoint,
+        exomonad_actor::HASKELL_TOOL,
+        ToolArguments::Raw(script.into()),
+    )
+    .await
 }
 
 /// Select the notebook declaration explicitly, retaining ordinary admission and completion.
@@ -1570,17 +1575,17 @@ pub(super) async fn dispatch_haskell_script_named(
     name: &str,
     script: &str,
 ) -> serde_json::Value {
-    dispatch_haskell_script_response_named(endpoint, name, script)
+    dispatch_original_tool_response(endpoint, name, ToolArguments::Raw(script.into()))
         .await
         .unwrap_or_else(|error| panic!("{name} script failed:\n{script}\n\n{error}"))
         .into_json()
         .expect("encoded notebook result")
 }
 
-async fn dispatch_haskell_script_response_named(
+pub(super) async fn dispatch_original_tool_response(
     endpoint: &dyn exomonad_actor::ResidentToolEndpoint,
     name: &str,
-    script: &str,
+    arguments: ToolArguments,
 ) -> Result<exomonad_actor::ResidentToolResponse, exomonad_actor::ResidentToolError> {
     let call_id = uuid::Uuid::new_v4().simple().to_string();
     let (invocation, completion) = original_tool_call(OriginalOperation {
@@ -1594,7 +1599,7 @@ async fn dispatch_haskell_script_response_named(
         .dispatch_boxed(ToolInvocation {
             context: Some(invocation),
             name: name.into(),
-            arguments: ToolArguments::Raw(script.into()),
+            arguments,
         })
         .await;
     endpoint

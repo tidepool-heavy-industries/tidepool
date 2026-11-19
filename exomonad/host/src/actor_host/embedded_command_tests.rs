@@ -1174,20 +1174,13 @@ async fn execute_resident_shell(
     .expect("resident command settles")
     .expect("resident command task joins")
     .expect("resident command succeeds");
-    let exomonad_actor::ResidentToolResponse::Workbench(receipt) = response else {
-        panic!("bash must return a typed workbench receipt: {response:?}");
-    };
-    assert_eq!(
-        receipt.status,
-        tidepool_runtime::session::WorkbenchRunStatus::Committed,
-        "{receipt:?}"
-    );
-    let [item] = <[_; 1]>::try_from(receipt.items)
-        .expect("one installed bash tool produces one workbench item");
-    assert!(item.installed_bindings.is_empty(), "{item:?}");
-    let facts = item.value.expect("bash returns its semantic command facts");
+    let item = super::command_test_support::committed_unbound_command_item(&response);
+    let facts = item
+        .value
+        .as_ref()
+        .expect("bash returns its semantic command facts");
     assert_eq!(facts["tag"], "ObservedCommand", "{facts}");
-    (item.output, facts)
+    (item.output.clone(), facts.clone())
 }
 
 #[tokio::test]

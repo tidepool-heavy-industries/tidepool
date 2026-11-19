@@ -223,10 +223,10 @@ async fn template_bash_native_view_preserves_facts_and_unbound_hook_authority() 
         "y".repeat(5000)
     );
     let mut invoked = tokio::spawn(async move {
-        dispatch_structured_tool(
+        super::test_campaign::dispatch_original_tool_response(
             invoked_policy.as_ref(),
             "bash",
-            serde_json::json!({
+            exomonad_tool::ToolArguments::Structured(serde_json::json!({
                 "cmd": command,
                 "workdir": null,
                 "environment": null,
@@ -237,7 +237,7 @@ async fn template_bash_native_view_preserves_facts_and_unbound_hook_authority() 
                 "max_output_bytes": 2048,
                 "intent": "retain the decisive diagnostic",
                 "focus": focus
-            }),
+            })),
         )
         .await
     });
@@ -250,7 +250,9 @@ async fn template_bash_native_view_preserves_facts_and_unbound_hook_authority() 
         result = &mut invoked => panic!("bash completed before requesting its command backend: {result:?}"),
     };
     request.supply(Ok(commands.clone()));
-    let response = invoked.await.unwrap();
+    let response = invoked.await.unwrap().expect("named bash succeeds");
+    super::command_test_support::committed_unbound_command_item(&response);
+    let response = response.into_json().unwrap();
     assert_eq!(response["status"], "committed", "{response}");
     let output = response["items"][0]["output"].as_str().unwrap();
     assert!(output.contains("ESSENTIAL-diagnostic"), "{output}");
@@ -260,7 +262,6 @@ async fn template_bash_native_view_preserves_facts_and_unbound_hook_authority() 
     assert_eq!(facts["stderr_end"], "ESSENTIAL-diagnostic\n".len());
     assert_eq!(facts["complete"], false);
     assert!(output.contains("read_output(session_id="), "{output}");
-    assert!(response["items"][0]["installedBindings"].as_array().unwrap().is_empty());
     assert_eq!(response["items"][0]["afterTool"]["annotation"], serde_json::json!({
         "kind": "abstained",
         "reason": "canonical tool result is unavailable; keeping the displayed result unchanged"
