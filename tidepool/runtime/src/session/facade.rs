@@ -804,6 +804,27 @@ mod tests {
             local
         );
         resident.retire_scope(execution.private_scope());
+        let parent_original = |context: &ExactDeclarationContext| {
+            context
+                .recovery_products()
+                .into_iter()
+                .find(|product| {
+                    product.owner().unit == "main"
+                        && product.owner().module == SessionModule::lib(generation).module_name()
+                })
+                .expect("the selected facade retains the original parent")
+        };
+        let sender = parent_original(narrowed.context());
+        let receiving = parent_original(
+            resident
+                .compile_view_in(restored)
+                .unwrap()
+                .exact_declaration_context()
+                .unwrap(),
+        );
+        assert_eq!(sender.owner(), receiving.owner());
+        assert!(sender.source_admission().is_some());
+        assert!(receiving.source_admission().is_none());
         observe_declaration_facade_for(&mut resident, &recipe, &lease, Some(narrowed));
         let overlapping = Arc::new(
             source_action_with_original(
