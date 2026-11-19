@@ -723,11 +723,22 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> OwnedCheckout<M, H> {
 
     /// Restore with the machine's actual post-turn parked holes. A stale owner
     /// disposes its old machine without modifying the current entry.
+    pub fn restore_suspended(self, holes: Vec<H>) -> CheckoutSettlement {
+        self.restore_suspended_with(holes, |_| {})
+    }
+
+    /// Publish the exact entry's completed work before another checkout can
+    /// acquire its restored machine. The acknowledgement runs under registry
+    /// exclusion and must neither enter the registry nor call external code.
     #[allow(
         clippy::expect_used,
         reason = "machine present until consumed by settlement"
     )]
-    pub fn restore_suspended(mut self, holes: Vec<H>) -> CheckoutSettlement {
+    pub fn restore_suspended_with(
+        mut self,
+        holes: Vec<H>,
+        acknowledge: impl FnOnce(&SessionEntryIdentity),
+    ) -> CheckoutSettlement {
         let machine = self.machine.take().expect("machine present until settled");
         let mut displaced = if holes.is_empty() {
             Slot::Idle(machine)
@@ -738,6 +749,7 @@ impl<M, H: Clone + PartialEq + std::fmt::Debug> OwnedCheckout<M, H> {
             let mut slots = self.registry.slots.lock();
             let restored = match slots.get_mut(&self.identity.id) {
                 Some(entry) if self.identity.matches(entry) => {
+                    acknowledge(&self.identity);
                     std::mem::swap(&mut entry.slot, &mut displaced);
                     true
                 }

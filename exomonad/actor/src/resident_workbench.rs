@@ -5185,7 +5185,7 @@ impl Drop for NotebookNativeSettlement {
 }
 
 impl NotebookNativeSettlement {
-    fn restored(mut self, entry: &tidepool_runtime::session::registry::SessionEntryIdentity) {
+    fn acknowledge_restoration(&mut self, entry: &tidepool_runtime::session::registry::SessionEntryIdentity) {
         if self.ready && self.owner.entry.same_entry(entry) {
             *self.owner.state.lock() = NotebookNativeState::Confirmed;
             self.acknowledged = true;
@@ -9835,12 +9835,12 @@ where
                 Ok(settlement) => {
                     match settlement {
                         Settlement::Restore(holes) => {
-                            let disposition = checkout.restore_suspended(holes);
-                            if let tidepool_runtime::session::registry::CheckoutSettlement::Restored(entry) = &disposition {
-                                for settlement in notebook_settlements.drain(..) {
-                                    settlement.restored(entry);
+                            let disposition = checkout.restore_suspended_with(holes, |entry| {
+                                for settlement in &mut notebook_settlements {
+                                    settlement.acknowledge_restoration(entry);
                                 }
-                            }
+                            });
+                            drop(notebook_settlements);
                             child_cleanup.settle_notebook_registry(&disposition);
                         }
                         Settlement::Retire {
