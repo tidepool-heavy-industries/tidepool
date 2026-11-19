@@ -922,117 +922,119 @@ fn finite_transport_follows_only_the_selected_original_binding_branch() {
     for (index, (ordinal, leaf_ordinal, whole, parent, parent_edges)) in
         branches.into_iter().enumerate()
     {
-        let support = whole
-            .compiler_source_support()
-            .source_support(&BTreeSet::from([parent.descriptor.owner.clone()]))
-            .unwrap();
-        // Declaration publication retains issued physical inputs separately from
-        // its selected namespace. Both sibling resolutions are in real custody.
-        let parent_only = source_context(&support)
+        let roots = BTreeSet::from([parent.descriptor.owner.clone()]);
+        let whole = whole.compiler_source_support();
+        let parent_only = source_context(&whole.source_support(&roots).unwrap())
             .retain_issued_native_inputs(&retained_child)
             .unwrap();
-        for cold in [false, true] {
-            let context = if cold {
-                restored(&parent_only).unwrap()
-            } else {
-                parent_only.clone()
-            };
-            let prior = context
-                .compiler_source_support()
-                .native_availability()
-                .issued_row(child.descriptor.id)
-                .expect("the actual child has both certified branches");
-            if !cold {
-                assert!(
-                    prior.permits(7) && prior.permits(11),
-                    "hot held rows for mask {ordinal}: {prior:?}; issuing request: {:?}",
-                    retained_child
-                        .native_availability()
-                        .issued_row(child.descriptor.id),
-                );
-            }
-            let directory = tempfile::tempdir().unwrap();
-            let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
-            let compiler = ExactCompileContext::new(Arc::new(context));
-            let plans = [
-                compiler.prepare_inspection(directory.path(), BRANCH_PRODUCER, None),
-                compiler.prepare_compilation(directory.path(), BRANCH_PRODUCER),
-                compiler.prepare_activation_preview(
-                    directory.path(),
-                    BRANCH_PRODUCER,
-                    Value::Null,
-                    None,
-                ),
-            ];
-            for plan in plans {
-                let request = plan.unwrap().materialize(&mut resources).unwrap();
-                let manifest: Value =
-                    ciborium::de::from_reader(std::fs::File::open(&request.manifest).unwrap())
-                        .unwrap();
-                let fields = manifest.as_array().unwrap();
-                assert_eq!(fields.len(), 13);
-                assert_eq!(fields[1], value_text("18"));
-                let direct = fields[6].as_array().unwrap();
-                assert_eq!(direct.len(), 1);
-                assert_eq!(direct[0].as_array().unwrap()[1], value_text("FiniteParent"));
-                assert_eq!(
-                    direct[0].as_array().unwrap()[9],
-                    value_text("compiler-original")
-                );
-                let resolutions = fields[11].as_array().unwrap();
-                assert_eq!(
-                    resolutions.len(),
-                    2,
-                    "only the chosen child's OriginalBinding can enter the parent request"
-                );
-                for edge in [&parent_edges[0], &child_edges[index]] {
-                    assert!(
-                        resolutions.contains(edge),
-                        "missing certified resolution {edge:?} from {resolutions:?}"
-                    );
+        // A TYPE row may legitimately retain both executable offers in custody.
+        // Inspection still serves only the closure of its rendered direct Original.
+        let with_types = source_context(&whole.for_source_owners(&roots).unwrap())
+            .retain_issued_native_inputs(&retained_child)
+            .unwrap();
+        for (includes_types, issued) in [(false, &parent_only), (true, &with_types)] {
+            for cold in [false, true] {
+                let context = if cold {
+                    restored(issued).unwrap()
+                } else {
+                    issued.clone()
+                };
+                let prior = context
+                    .compiler_source_support()
+                    .native_availability()
+                    .issued_row(child.descriptor.id)
+                    .unwrap();
+                assert!(prior.permits(ordinal));
+                let other = if ordinal == 7 { 11 } else { 7 };
+                assert_eq!(prior.permits(other), includes_types,
+                "sibling custody before lowering: selected={ordinal}, type={includes_types}, cold={cold}");
+                let directory = tempfile::tempdir().unwrap();
+                let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+                let compiler = ExactCompileContext::new(Arc::new(context));
+                let mut plans =
+                    vec![compiler.prepare_inspection(directory.path(), BRANCH_PRODUCER, None)];
+                if !includes_types {
+                    plans.push(compiler.prepare_compilation(directory.path(), BRANCH_PRODUCER));
+                    plans.push(compiler.prepare_activation_preview(
+                        directory.path(),
+                        BRANCH_PRODUCER,
+                        Value::Null,
+                        None,
+                    ));
                 }
-                let history = fields[12].as_array().unwrap();
-                assert_eq!(history.len(), 2);
-                for (entry, group) in [(&child, ordinal), (&leaves[index], leaf_ordinal)] {
-                    let ArtifactPayload::Original(product) = &entry.payload else {
-                        unreachable!()
-                    };
-                    assert!(
-                        history.iter().any(|row| {
-                            let row = row.as_array().unwrap();
-                            row[0] == value_text(&product.owner().unit)
-                                && row[1] == value_text(&product.owner().module)
-                                && row[2] == value_text(hex(&product.owner().module_version.0))
-                                && row[6] == Value::Array(vec![Value::Integer(group.into())])
-                                && row[7] == Value::Bytes(entry.descriptor.id.0.to_vec())
-                        }),
-                        "missing exact historical group {group} for {}",
-                        entry.descriptor.owner.module
+                for plan in plans {
+                    let request = plan.unwrap().materialize(&mut resources).unwrap();
+                    let manifest: Value =
+                        ciborium::de::from_reader(std::fs::File::open(&request.manifest).unwrap())
+                            .unwrap();
+                    let fields = manifest.as_array().unwrap();
+                    assert_eq!(fields.len(), 13);
+                    assert_eq!(fields[1], value_text("18"));
+                    let direct = fields[6].as_array().unwrap();
+                    assert_eq!(direct.len(), 1);
+                    assert_eq!(direct[0].as_array().unwrap()[1], value_text("FiniteParent"));
+                    assert_eq!(
+                        direct[0].as_array().unwrap()[9],
+                        value_text("compiler-original")
                     );
-                }
-                let selection = request.fixture_physical_source_selection(
-                    &InventoryOperation::new(Default::default()),
-                );
-                for (leaf, leaf_ordinal) in leaves.iter().zip([17, 31]) {
-                    let ArtifactPayload::Original(product) = &leaf.payload else {
-                        unreachable!()
-                    };
-                    let owner = product.owner();
-                    let fresh = ReceiptImportOwner::Source {
-                        unit: owner.unit.clone(),
-                        module: owner.module.clone(),
-                        module_version: Some(owner.module_version.clone()),
-                        original_ordinal: leaf_ordinal,
-                        binder: product
-                            .original_native()
-                            .group(leaf_ordinal)
-                            .unwrap()
-                            .group()
-                            .binders()[0]
-                            .clone(),
-                    };
-                    assert!(matches!(selection.target_source_entry(&fresh),
+                    let resolutions = fields[11].as_array().unwrap();
+                    assert_eq!(
+                        resolutions.len(),
+                        2,
+                        "only the chosen child's OriginalBinding can enter the parent request"
+                    );
+                    for edge in [&parent_edges[0], &child_edges[index]] {
+                        assert!(
+                            resolutions.contains(edge),
+                            "missing certified resolution {edge:?} from {resolutions:?}"
+                        );
+                    }
+                    let history = fields[12].as_array().unwrap();
+                    assert_eq!(history.len(), 2);
+                    for (entry, group) in [(&child, ordinal), (&leaves[index], leaf_ordinal)] {
+                        let ArtifactPayload::Original(product) = &entry.payload else {
+                            unreachable!()
+                        };
+                        assert!(
+                            history.iter().any(|row| {
+                                let row = row.as_array().unwrap();
+                                row[0] == value_text(&product.owner().unit)
+                                    && row[1] == value_text(&product.owner().module)
+                                    && row[2] == value_text(hex(&product.owner().module_version.0))
+                                    && row[6] == Value::Array(vec![Value::Integer(group.into())])
+                                    && row[7] == Value::Bytes(entry.descriptor.id.0.to_vec())
+                            }),
+                            "missing exact historical group {group} for {}",
+                            entry.descriptor.owner.module
+                        );
+                    }
+                    if includes_types {
+                        continue;
+                    }
+                    let selection = request.fixture_physical_source_selection(
+                        &InventoryOperation::new(Default::default()),
+                    );
+                    for (leaf, leaf_ordinal) in leaves.iter().zip([17, 31]) {
+                        let ArtifactPayload::Original(product) = &leaf.payload else {
+                            unreachable!()
+                        };
+                        let owner = product.owner();
+                        let fresh = ReceiptImportOwner::Source {
+                            unit: owner.unit.clone(),
+                            module: owner.module.clone(),
+                            module_version: Some(owner.module_version.clone()),
+                            original_ordinal: leaf_ordinal,
+                            binder: product
+                                .original_native()
+                                .group(leaf_ordinal)
+                                .unwrap()
+                                .group()
+                                .binders()[0]
+                                .clone(),
+                        };
+                        assert!(matches!(selection.target_source_entry(&fresh),
                         Err(CertificationError::SourceOutsideCompilerSelection {owner, ..}) if owner == leaf.descriptor.owner));
+                    }
                 }
             }
         }
