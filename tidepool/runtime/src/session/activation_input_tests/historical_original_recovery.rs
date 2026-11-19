@@ -213,45 +213,36 @@ fn run_history() {
     };
     assert_accepted_join(&accepted_join);
     drop(accepted_join);
-    let cold_owner = RecoveryPublicOwner::new(
-        &tidepool_repr::ActorPath::parse("root/historical-original/capture").unwrap(),
-        1,
-    )
-    .unwrap();
-    let captured = resident.mint_detached_scope(public).unwrap();
-    let captured_lease = resident
-        .state
-        .prepared_lexical_scope_lease(captured)
-        .unwrap();
-    assert!(matches!(
-        resident
-            .initialize_durable_public_scope(cold_owner.clone(), captured)
-            .unwrap(),
-        PublicManifestCommit::Durable
-    ));
-
     let current_source = original_source
         .replace("h = 41", "h = 99")
         .replace("alternateLeaf = 73", "alternateLeaf = 74");
     assert_ne!(current_source, original_source);
     std::fs::write(&source, current_source).unwrap();
-    let current = tidepool_testing::with_settlement(|settlement| {
-        crate::compile_runtime_targets(
-            &tidepool_toolchain::artifacts::CompileInvocation {
-                source: include_str!("../fixtures/historical-original-probe.hs"),
-                targets: &["__prepared"],
-                include: &include,
-                fallback_module_name: "HistoricalOriginalProbe",
+    let recipe = InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        include.clone(),
+    );
+    let current = compile_current_original(&recipe, &root.path().join("finite-current"));
+    let selected = current
+        .published_source_original_selection(
+            current
+                .ordinary_original_compile_input()
+                .unwrap()
+                .original_input_identity(),
+            &tidepool_toolchain::declaration_join::ExactModuleIdentity {
+                unit: "main".into(),
+                module: "HistoricalOriginalG".into(),
             },
-            |_, _, _| {},
-            settlement,
         )
-    })
-    .unwrap();
+        .expect("completed current source issues the direct G import");
     let current_products = current
-        .artifacts()
-        .native_source_products("__prepared")
+        .certification()
         .unwrap()
+        .original_output
+        .as_ref()
+        .unwrap()
+        .native_source_products()
         .unwrap();
     let current_implementation = current_products
         .groups()
@@ -349,14 +340,40 @@ fn run_history() {
             "the actual World stage must select the current child independently"
         );
     };
-    // A new captured source snapshot observes H=99 while the published reader
-    // retains its issued historical G/H dependency bindings.
-    let recipe = InputRecipe::capture(
-        effects.preamble().to_owned(),
-        effects.row().to_owned(),
-        include.clone(),
+    let staged = source_action(&mut resident, |resident, _| {
+        resident.stage_published_source_originals_in(public, selected)
+    })
+    .expect("stage the exact current G/H source of the completed turn");
+    let public_source = resident.public_source.clone();
+    let world = crate::session::world_cell_test_support::prepare_source_world_for(
+        &mut resident.resident,
+        &recipe,
+        &public_source,
+        staged,
     );
-    resident.bootstrap_world(&recipe);
+    assert!(matches!(
+        resident
+            .commit_published_source_world(world, &PublicationDecision::new())
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+    let cold_owner = RecoveryPublicOwner::new(
+        &tidepool_repr::ActorPath::parse("root/historical-original/capture").unwrap(),
+        1,
+    )
+    .unwrap();
+    let captured = resident.mint_detached_scope(public).unwrap();
+    let captured_lease = resident
+        .state
+        .prepared_lexical_scope_lease(captured)
+        .unwrap();
+    assert!(matches!(
+        resident
+            .initialize_durable_public_scope(cold_owner.clone(), captured)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+
     let _ = execute_historical_cell(
         &mut resident,
         &recipe,
@@ -500,6 +517,46 @@ fn run_history() {
     assert_accepted_join(&recovered_join);
     drop(recovered_join);
     execute_alternate_branch(&mut resident, &recipe, &publication);
+}
+
+fn compile_current_original(recipe: &InputRecipe, directory: &std::path::Path) -> CompiledTurn {
+    std::fs::create_dir(directory).unwrap();
+    let preamble = insert_preamble_imports(&recipe.preamble, "qualified HistoricalOriginalG");
+    let templates = [turn::TurnTemplate {
+        kind: crate::session::TemplateSelector::Expr,
+        source: crate::session::assemble_expression_module(
+            &preamble,
+            "__result",
+            &recipe.row,
+            "{{TURN}}",
+            crate::session::ExpressionLift::Effectful,
+        ),
+    }];
+    let include = recipe
+        .include
+        .iter()
+        .map(PathBuf::as_path)
+        .collect::<Vec<_>>();
+    compiled(
+        tidepool_testing::with_settlement(|settlement| {
+            run_turn(
+                TurnRequest {
+                    exact_context: None,
+                    session_id: None,
+                    turn_text: include_str!("../fixtures/historical-original-probe.hs"),
+                    templates: &templates,
+                    include: &include,
+                    session_root: directory,
+                    inject_modules: &[],
+                    gen: 1,
+                    verdict: None,
+                    retained_imports: &[],
+                },
+                settlement,
+            )
+        })
+        .expect("compile the current source through its finite publication issuer"),
+    )
 }
 
 fn execute_alternate_branch(
