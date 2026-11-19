@@ -1143,7 +1143,7 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                 [TString "ordinary",_,_,TList rows,_,_,_,_,_,links]]) | BL.null rest -> pure (rows,links)
               _ -> fail "native writer emitted a malformed package witness table"
             ordinaryStageId <- case packageLinks of
-              TList [TInt 4,TBytes stageId,TList occurrences,TList roots,TList _,TList originalUses,TList products] -> do
+              TList [TInt 5,TBytes stageId,TList occurrences,TList roots,TList _,TList originalUses,TList products] -> do
                 byTarget <- forM roots $ \root -> case root of
                   TList [TString target,TList ids] -> pure (target,ids)
                   _ -> fail "native writer emitted malformed target package roots"
@@ -1207,7 +1207,7 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                 case deserialiseFromBytes decodeTerm (BL.fromStrict itemCertificate) of
                   Right (rest,TList [TString "TPCERT",TInt 14,TList
                     [TString "segment-item",_,_,TList
-                      [TInt 2,TBytes stageId,TBytes programSha,TString target,TList _,TList _,TList []]]])
+                      [TInt 3,TBytes stageId,TBytes programSha,TString target,TList _,TList _,TList []]]])
                     | BL.null rest
                     , stageId == ordinaryStageId
                     , programSha == SHA256.hash (paBytes artifact)
