@@ -1070,15 +1070,17 @@ impl WorkerForms {
     }
 
     async fn get(&self, suffix: &str, mount: Option<&str>) -> serde_json::Value {
-        let mut request = self
-            .client
-            .get(format!("{}{suffix}", self.endpoint))
-            .bearer_auth(self.secret.trim())
-            .query(&self.query);
-        if let Some(mount) = mount {
-            request = request.query(&[("mount", mount)]);
+        let mut url = reqwest::Url::parse(&format!("{}{suffix}", self.endpoint)).unwrap();
+        {
+            let mut query = url.query_pairs_mut();
+            for (key, value) in &self.query {
+                query.append_pair(key, value);
+            }
+            if let Some(mount) = mount {
+                query.append_pair("mount", mount);
+            }
         }
-        request
+        self.client.get(url).bearer_auth(self.secret.trim())
             .send()
             .await
             .unwrap()
