@@ -16784,7 +16784,7 @@ where
         let entry = self
             .transfer_custody(
                 entry,
-                execution.context.placement.session,
+                execution.context().placement.session,
                 context.placement.session,
                 context.placement.resource_scope,
             )

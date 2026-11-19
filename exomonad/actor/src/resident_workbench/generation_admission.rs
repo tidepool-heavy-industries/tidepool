@@ -3304,17 +3304,17 @@ mod tests {
             .session_context(actor);
         let from_context =
             crate::request::sources::CallbackExecution::from_context(context.clone());
-        let execution = crate::request::sources::CallbackExecution {
+        let execution = crate::request::sources::CallbackExecution::capture(
             context,
-            snapshot: Some(super::super::ActorRequestSnapshot::SourceCallback(
+            Some(super::super::ActorRequestSnapshot::SourceCallback(
                 super::super::InstalledToolLease::source_callback_custody(
                     actor,
                     crate::CheckpointSourceLayer::default(),
                     SourceDependency::Generation(dependency.clone()),
                 ),
             )),
-            scope: None,
-        };
+            None,
+        );
         assert!(execution.snapshot.as_ref().unwrap().generation().is_none());
         assert!(execution
             .source_dependency()

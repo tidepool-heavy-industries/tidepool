@@ -4313,7 +4313,7 @@ impl<H, O> ResidentKernelBehavior<H, O> {
     }
     fn context(&self, actor: ActorRef) -> ActorSessionContext {
         if let Some(callback) = &self.actor_callback_execution {
-            return callback.context.clone();
+            return callback.context().clone();
         }
         self.actor_program_snapshot
             .as_ref()
@@ -6688,11 +6688,11 @@ where
         let prepared = self
             .prepare_display_boundary(
                 context,
-                crate::request::sources::CallbackExecution {
-                    context: context.clone(),
-                    snapshot: effect_owner.issued_snapshot().cloned(),
-                    scope: effect_owner.callback_scope(),
-                },
+                crate::request::sources::CallbackExecution::capture(
+                    context.clone(),
+                    effect_owner.issued_snapshot().cloned(),
+                    effect_owner.callback_scope(),
+                ),
                 boundary,
                 DEFAULT_DISPLAY_CHARACTER_ALLOWANCE,
                 None,
@@ -10249,11 +10249,11 @@ where
                                     fragment: &mut *next_fragment,
                                     remaining: &mut unit.display_budget.explicit,
                                 }),
-                                crate::request::sources::CallbackExecution {
-                                    context: context.clone(),
-                                    snapshot: execution_state.issued_snapshot.clone(),
-                                    scope: execution_state.callback_scope.clone(),
-                                },
+                                crate::request::sources::CallbackExecution::capture(
+                                    context.clone(),
+                                    execution_state.issued_snapshot.clone(),
+                                    execution_state.callback_scope.clone(),
+                                ),
                             )
                             .await?;
                         current

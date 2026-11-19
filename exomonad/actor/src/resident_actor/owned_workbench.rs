@@ -1825,11 +1825,11 @@ where
                                     allowance,
                                     operation,
                                     Some(receipt),
-                                    crate::request::sources::CallbackExecution {
-                                        context: context.clone(),
-                                        snapshot: owned.state.effects.issued_snapshot.clone(),
-                                        scope: owned.state.effects.callback_scope.clone(),
-                                    },
+                                    crate::request::sources::CallbackExecution::capture(
+                                        context.clone(),
+                                        owned.state.effects.issued_snapshot.clone(),
+                                        owned.state.effects.callback_scope.clone(),
+                                    ),
                                 )
                                 .await;
                             if let Ok((_, Some(display))) = &prepared {
@@ -3370,6 +3370,32 @@ mod authority_tests {
         let (selected, authority) =
             WorkbenchCompilationAuthority::admit_request(operator, &snapshot, Some(&layers))
                 .unwrap();
+        let callback = crate::request::sources::CallbackExecution::capture(
+            selected.clone(),
+            Some(snapshot.clone()),
+            Some(original_scope.clone()),
+        );
+        assert!(matches!(
+            callback.context().claim_child_source(),
+            Err(GenerationAdmissionError::BootstrapUnavailable)
+        ));
+        let recipient = crate::ActorDescriptor::new("callback recipient", placement)
+            .admit_independent_world()
+            .session_context(crate::ActorRef::first(crate::ActorId(10)));
+        for destination in [selected.clone(), recipient] {
+            let relocated = callback.relocated(destination);
+            relocated.admit_activation().unwrap();
+            let activated = relocated.activation_context();
+            assert!(Arc::ptr_eq(
+                &original_scope,
+                &activated.source_dependency().source_lease().unwrap()
+            ));
+            assert!(matches!(
+                activated.claim_child_source(),
+                Err(GenerationAdmissionError::BootstrapUnavailable)
+            ));
+        }
+        drop(callback);
         drop((capsule, tools, snapshot));
         let (claim, prerequisite) = selected.claim_child_source().unwrap();
         let child_placement = crate::ActorPlacement {

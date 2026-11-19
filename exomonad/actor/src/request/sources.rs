@@ -21,12 +21,31 @@ pub(crate) enum SourceTarget {
 
 #[derive(Clone)]
 pub(crate) struct CallbackExecution {
-    pub context: crate::ActorSessionContext,
+    context: crate::ActorSessionContext,
     pub snapshot: Option<crate::resident_workbench::ActorRequestSnapshot>,
     pub scope: Option<Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>>,
 }
 
 impl CallbackExecution {
+    pub(crate) fn capture(
+        mut context: crate::ActorSessionContext,
+        snapshot: Option<crate::resident_workbench::ActorRequestSnapshot>,
+        scope: Option<Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>>,
+    ) -> Self {
+        // The workbench installation granted child creation to the selected
+        // invocation. Callback code retains its source and execution scope.
+        context.bootstrap_source = None;
+        Self {
+            context,
+            snapshot,
+            scope,
+        }
+    }
+
+    pub(crate) fn context(&self) -> &crate::ActorSessionContext {
+        &self.context
+    }
+
     pub(crate) fn source_dependency(
         &self,
     ) -> &crate::resident_workbench::generation_admission::SourceDependency {
@@ -70,16 +89,16 @@ impl CallbackExecution {
                 ),
             )
         });
-        Self {
+        Self::capture(
             context,
             snapshot,
-            scope: self.scope.clone().or_else(|| {
+            self.scope.clone().or_else(|| {
                 self.snapshot
                     .as_ref()
                     .and_then(|snapshot| snapshot.generation())
                     .map(|generation| generation.scope().clone())
             }),
-        }
+        )
     }
 
     pub(crate) fn activation_context(&self) -> crate::ActorSessionContext {
@@ -88,11 +107,7 @@ impl CallbackExecution {
         context
     }
     pub(crate) fn from_context(context: crate::ActorSessionContext) -> Self {
-        Self {
-            context,
-            snapshot: None,
-            scope: None,
-        }
+        Self::capture(context, None, None)
     }
 }
 
@@ -304,7 +319,6 @@ impl ActorSourceConnections {
     ) -> Result<(), crate::KernelCallFailure> {
         self.recipient.send(delivery)
     }
-
 }
 
 impl Drop for ActorSourceConnections {

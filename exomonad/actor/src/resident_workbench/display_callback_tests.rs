@@ -211,11 +211,7 @@ async fn prepare_callback_fixture(
         admission,
         callback: Arc::new(callback),
         initial,
-        execution: crate::request::sources::CallbackExecution {
-            context,
-            snapshot: None,
-            scope,
-        },
+        execution: crate::request::sources::CallbackExecution::capture(context, None, scope),
     }
 }
 
@@ -253,7 +249,7 @@ async fn expansion_fences_immediate_handler_with_compiler_owner(
         execution,
         ..
     } = fixture;
-    let context = execution.context;
+    let context = execution.context().clone();
     let identity = (1_i64, 1_i64, 1_i64);
     let error = runner
         .expand_display(context.clone(), Arc::clone(&callback), identity, 1, 8192)
@@ -310,7 +306,7 @@ async fn retained_display_runs_after_private_admission_settles_and_current_scope
         ),
     )
     .await;
-    let scope_a = fixture.execution.context.placement.lexical_scope;
+    let scope_a = fixture.execution.context().placement.lexical_scope;
     drop(fixture.admission.take());
     let descriptor =
         crate::ActorDescriptor::new("display fixture", fixture.public_context.placement);
@@ -350,7 +346,7 @@ async fn retained_display_runs_after_private_admission_settles_and_current_scope
     let (page, _) = fixture
         .runner
         .expand_display(
-            fixture.execution.context.clone(),
+            fixture.execution.context().clone(),
             fixture.callback.clone(),
             (1, 1, 1),
             1,
@@ -381,7 +377,7 @@ async fn retained_display_runs_after_private_admission_settles_and_current_scope
     let error = fixture
         .runner
         .expand_display(
-            fixture.execution.context.clone(),
+            fixture.execution.context().clone(),
             fixture.callback.clone(),
             (1, 1, 1),
             1,

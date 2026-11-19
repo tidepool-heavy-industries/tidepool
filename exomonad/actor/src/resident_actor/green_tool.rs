@@ -229,11 +229,11 @@ where
                         DEFAULT_DISPLAY_CHARACTER_ALLOWANCE,
                         None,
                         None,
-                        crate::request::sources::CallbackExecution {
-                            context: context.clone(),
-                            snapshot: owner.issued_snapshot().cloned(),
-                            scope: owner.callback_scope(),
-                        },
+                        crate::request::sources::CallbackExecution::capture(
+                            context.clone(),
+                            owner.issued_snapshot().cloned(),
+                            owner.callback_scope(),
+                        ),
                     )
                     .await?;
                 match self

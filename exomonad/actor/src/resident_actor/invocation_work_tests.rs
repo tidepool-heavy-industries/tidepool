@@ -1364,11 +1364,11 @@ async fn callback_without_snapshot_never_borrows_recipient_program_authority() {
         owner.issued_snapshot().is_none(),
         "metadata absence cannot select recipient source"
     );
-    let nested = CallbackExecution {
-        context: behavior.context(actor),
-        snapshot: owner.issued_snapshot().cloned(),
-        scope: owner.callback_scope(),
-    };
+    let nested = CallbackExecution::capture(
+        behavior.context(actor),
+        owner.issued_snapshot().cloned(),
+        owner.callback_scope(),
+    );
     assert!(matches!(
         nested.admit_activation(),
         Err(SourceAdmissionError::Closed { .. })
