@@ -42,6 +42,8 @@ class OfflineTrial(unittest.TestCase):
         (self.runtime / "host-shutdown").mkdir()
         self.workspace = str(self.evidence / "workspace")
         self.admission = self.home / "admission.json"
+        self.output_sequence = 0
+        self.display_slots = {}
         self.package_receipts()
         self.host_receipts()
         self.declaration_receipts()
@@ -121,13 +123,25 @@ class OfflineTrial(unittest.TestCase):
             for line, effect, display in effects:
                 item = items[line - 1]
                 ref = {"execution": execution, "inputUnitIndex": line - 1, "effectOrdinal": 0}
-                item["operations"].append({"id": ref, "effect": effect, "disposition": "committed"})
+                edge = {"id": ref, "effect": effect, "disposition": "committed"}
+                item["operations"].append(edge)
                 if effect == "reply":
                     item["terminalTransfer"] = "replyAccepted"
                 if display is not None:
                     output_origin = actor["outputOrigin"]
-                    pages.append({"reference": {"origin": output_origin}, "emission": {
-                        "origin": output_origin, "execution": ref, "page": {"text": display}}})
+                    actor_id = (int(output_origin["nativeActor"]), int(output_origin["incarnation"]))
+                    slot = self.display_slots.get(actor_id, 0) + 1
+                    self.display_slots[actor_id] = slot
+                    self.output_sequence += 1
+                    output = {"run": self.run, "sequence": self.output_sequence}
+                    identity = [*actor_id, slot]
+                    edge["display"] = {"identity": identity, "output": output, "text": display, "unavailable": False}
+                    edge["displayPublication"] = {"status": "published", "output": output,
+                                                  "publication": {"display": identity, "pageOrdinal": 1}}
+                    pages.append({"reference": {"origin": output_origin, "sequence": str(self.output_sequence)},
+                                  "emission": {"origin": output_origin, "execution": ref,
+                                               "id": {"displaySlot": str(slot), "pageOrdinal": "1"},
+                                               "page": {"text": display, "unavailable": False}}})
             status = "replied" if any(e[1] == "reply" for e in effects) else "committed"
             payload = {"nativeResult": {"operation": {"origin": origin, "request_id": request, "call_id": call},
                                         "body": {"status": status, "items": items}}}
@@ -136,7 +150,7 @@ class OfflineTrial(unittest.TestCase):
         put(self.evidence / (phase + "-chat" + name), chat)
         put(self.evidence / (phase + "-output" + name), pages)
 
-    def declaration_receipts(self):
+    def declaration_receipts(self, child_display="42"):
         parent = self.actor("/root", "1", None)
         child = self.actor("/root/worker", "2", parent["identity"])
         for prefix in ("before-request", "observed"):
@@ -149,7 +163,7 @@ class OfflineTrial(unittest.TestCase):
             (driver.request, [(1, "request", None), (2, "display", "Request { request = RequestId 7, actor = AgentRef (2,1) }")]),
             (driver.observe, [(1, "awaitWatch", None), (2, "display", "42")])])
         self.capture_calls("observed", child, [
-            (driver.child_cell, [(3, "display", "42")]), (driver.reply, [(1, "reply", None)])],
+            (driver.child_cell, [(3, "display", child_display)]), (driver.reply, [(1, "reply", None)])],
             assignment={"inputOperation": {"target": child["identity"], "operationId": "session:7:1", "envelopeId": "9"},
                         "item": {"role": "user", "content":
                                  "Request 7\n\nAssignment (available as `sessionInput :: FreshParentInput`):\n\nFreshParentInput 41"}})
@@ -190,12 +204,20 @@ class OfflineTrial(unittest.TestCase):
         self.assertEqual(observed["childReply"]["effect"]["effect"], "reply")
         self.assertEqual(observed["request"], 7)
         page = self.evidence / "observed-output_root_worker.json"
-        data = get(page)
-        data[0]["emission"]["page"]["text"] = "17"
-        put(page, data)
+        self.declaration_receipts(child_display="17")
         self.verify("wrong_result", "failed")
         page.unlink()
         self.verify("unavailable", "unknown")
+
+    def test_same_text_in_another_published_page_cannot_supply_the_child_witness(self):
+        page = self.evidence / "observed-output_root_worker.json"
+        data = get(page)
+        parent_row, = [row for row in get(self.evidence / "observed-output_root.json")
+                       if row["emission"]["page"]["text"] == data[0]["emission"]["page"]["text"]]
+        self.assertNotEqual(parent_row["reference"]["sequence"], data[0]["reference"]["sequence"])
+        data[0]["reference"]["sequence"] = parent_row["reference"]["sequence"]
+        put(page, data)
+        self.assertIn("Store reference", self.verify("invalid", "unknown")["reason"])
 
     def test_foreign_output_and_duplicate_actor(self):
         page = self.evidence / "observed-output_root_worker.json"
