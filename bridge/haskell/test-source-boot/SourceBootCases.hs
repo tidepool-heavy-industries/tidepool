@@ -3891,8 +3891,12 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
       [[u,m,v,iface,body,_,_,census,_,_]] -> pure [u,m,v,iface,body,census]
       _ -> fail "genuine child lacks its unique native descriptor"
     _ -> fail "issued Original fixture lost its product table"
-  let withHistorical descriptor ordinals = replaceScopeCodecField ScopeCodecHistoricalGroups
-        (TList [TList (descriptor ++ [TList (map TInt ordinals)])])
+  childArtifact <- case Native.nativeGlobalImport global of
+    Native.NativeOriginalBindingImport _ _ _ (artifact,_) -> pure artifact
+    _ -> fail "issued parent lost its Original binding"
+  let withArtifact artifact descriptor ordinals = replaceScopeCodecField ScopeCodecHistoricalGroups
+        (TList [TList (descriptor ++ [TList (map TInt ordinals),TBytes artifact])])
+      withHistorical = withArtifact childArtifact
       historical descriptor ordinals = withHistorical descriptor ordinals . withoutChild ScopeCodecNativeProducts
       offered = historical childDescriptor [7,11] zeroRoots
       noType = withoutChild ScopeCodecInterfaces offered
@@ -3927,6 +3931,10 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
       && [(owner,map Native.nativeGroupOrdinal groups) | (owner,groups) <- scopeHistoricalNativeGroups splitScope]
         == [(originalCarrier child,[11])]) $
     fail "disjoint direct and historical ordinals of the same carrier lost their separate grants"
+  refused "historical-artifact" "differs from its historical Original artifact"
+    (withArtifact (BS.map (`xor` 1) childArtifact) childDescriptor [7,11] (withoutChild ScopeCodecNativeProducts fixture))
+  refused "short-historical-artifact" "invalid historical Original artifact"
+    (withArtifact (BS.drop 1 childArtifact) childDescriptor [7,11] (withoutChild ScopeCodecNativeProducts fixture))
   refused "historical-overlap" "historical native groups overlap the direct selection"
     (withHistorical childDescriptor [11] zeroRoots)
   refused "historical-missing-source" "sealed destination group" (historical childDescriptor [7] fixture)

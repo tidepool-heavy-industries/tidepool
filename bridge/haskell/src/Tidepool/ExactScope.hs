@@ -687,7 +687,7 @@ newtype NativeOrdinalSelection = NativeOrdinalSelection [Word]
 
 data OfferedNativeAvailability = OfferedFullCarrier | OfferedIssuedGroups NativeOrdinalSelection
 
-type OfferedHistoricalGroups = (Native.HomeOwner, (FilePath,String), NativeOrdinalSelection)
+type OfferedHistoricalGroups = (Native.HomeOwner, (FilePath,String), NativeOrdinalSelection, BS.ByteString)
 
 type OfferedNativeProduct = (ExactProduct, NativeOrdinalSelection, (FilePath,String), OfferedNativeAvailability, NativeInputClassification)
 
@@ -718,10 +718,15 @@ admitOriginalCensusUsing readFacts producer evidence offered = Map.fromList <$> 
 type CensusSelection = (OriginalNativeCensus,[NativeGroupObservation])
 
 admitHistoricalGroups :: (FilePath -> String -> IO OriginalNativeCensus)
-  -> Map.Map InterfaceOwner ExactInterfaceEvidence -> [OfferedHistoricalGroups] -> IO [CensusSelection]
-admitHistoricalGroups readCensus evidence = mapM admit
+  -> Map.Map InterfaceOwner ExactInterfaceEvidence -> Map.Map InterfaceOwner AdmittedOriginalCensus
+  -> [OfferedHistoricalGroups] -> IO [(BS.ByteString,CensusSelection)]
+admitHistoricalGroups readCensus evidence direct = mapM admit
   where
-    admit (owner@(unit,name,_,iface,_),(path,sha),NativeOrdinalSelection ordinals) = do
+    admit (owner@(unit,name,_,iface,_),(path,sha),NativeOrdinalSelection ordinals,artifact) = do
+      case Map.lookup (unit,name) direct of
+        Just (AdmittedOriginalCensus _ directSha product _ _) | originalCarrier product == owner ->
+          unless (directSha == sha) (fail "historical and direct groups have different native censuses")
+        _ -> pure ()
       census <- readCensus path sha
       unless (nativeCensusOwner census == owner) (fail "historical native census differs from its exact carrier")
       canonical <- maybe (fail "historical native census lacks canonical certification") pure
@@ -733,7 +738,7 @@ admitHistoricalGroups readCensus evidence = mapM admit
             (fail "historical native census differs from its canonical certification")
         _ -> pure ()
       groups <- either fail pure (selectNativeCensusGroupObservations census ordinals)
-      pure (census,groups)
+      pure (artifact,(census,groups))
 
 availableCensusGroups :: AdmittedOriginalCensus -> Either String CensusSelection
 availableCensusGroups (AdmittedOriginalCensus _ _ _ census availability) = do
@@ -744,11 +749,14 @@ availableCensusGroups (AdmittedOriginalCensus _ _ _ census availability) = do
 
 -- An inherited edge retains the physical carrier of its destination. Only
 -- authenticated edges from available direct groups can introduce history.
-admitNativeDependencies :: Map.Map InterfaceOwner AdmittedOriginalCensus -> [CensusSelection]
+admitNativeDependencies :: Map.Map InterfaceOwner AdmittedOriginalCensus -> [(BS.ByteString,CensusSelection)]
   -> [NativeOriginalResolution] -> Either String NativeResolutionIndex
-admitNativeDependencies direct historical offered = do
+admitNativeDependencies direct history offered = do
   current <- traverse availableCensusGroups (Map.elems direct)
-  let selections = current ++ historical
+  let historical = map snd history
+      artifactOwners = Map.fromList [(id_,nativeCensusOwner census) | (id_,(census,_)) <- history]
+      ownerArtifacts = Map.fromList [(owner,id_) | (id_,owner) <- Map.toList artifactOwners]
+      selections = current ++ historical
       physicalKey (unit,name,version,_,_) = (unit,name,version)
       carriers = Map.fromList [(physicalKey owner,owner) | (census,_) <- selections, let owner = nativeCensusOwner census]
       groupRows inputs = [((nativeCensusOwner census,Native.nativeGroupOrdinal group),group)
@@ -768,7 +776,7 @@ admitNativeDependencies direct historical offered = do
               pure [key | Set.member key historicalKeys]
         edges <- forM (zip [0..] (Native.nativeGroupGlobals group)) $ \(index,global) ->
           case Native.nativeGlobalImport global of
-            observation@Native.NativeOriginalBindingImport{} -> do
+            observation@(Native.NativeOriginalBindingImport _ _ _ (artifact,_)) -> do
               row <- maybe (Left "native Original resolutions differ from available census observations") Right
                 (Map.lookup (unit,name,version,ordinal,index) offeredIndex)
               let binder = Native.nativeGlobalIdentity global
@@ -777,6 +785,10 @@ admitNativeDependencies direct historical offered = do
               let (u,m,v,targetOrdinal) = resolutionTarget row
               target <- maybe (Left "native Original resolution target lacks its admitted census") Right
                 (Map.lookup (u,m,v) carriers)
+              case (Map.lookup artifact artifactOwners,Map.lookup target ownerArtifacts) of
+                (Nothing,Nothing) -> pure ()
+                (Just expected,Just actual) | expected == target && actual == artifact -> pure ()
+                _ -> Left "native Original resolution differs from its historical Original artifact"
               children <- requireTarget "native Original resolution target lacks its exact available group binder"
                 (target,targetOrdinal) binder
               pure (children,[((carrier,ordinal,index),row)])
@@ -1621,9 +1633,9 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
                  memoOriginalFact counts timing "original_inputs.census" nativeState sha
                    (decodeOriginalNativeCensusBody sha token)
            census <- admitOriginalCensusUsing readCensus producer evidence nativeDescriptors
-           history <- admitHistoricalGroups readCensus evidence historicalDescriptors
+           history <- admitHistoricalGroups readCensus evidence census historicalDescriptors
            matches <- either fail pure (admitNativeDependencies census history resolutions)
-           let historical = [(nativeCensusOwner source,groups) | (source,groups) <- history]
+           let historical = [(nativeCensusOwner source,groups) | (_,(source,groups)) <- history]
            selectedProducts <- selectedCensusProducts nativeDescriptors census
            roots <- extendAdmittedPackageImportsWithFacts (\(iface,artifact,sha) -> do
              payload <- readVerified artifact (4 * 1024 * 1024) sha
@@ -2282,7 +2294,7 @@ validateOwnedInputImages (OfferedScope producer _ rows _ products _ _ _ _) graph
   let parts = [(kind,originalInputPath reference,originalInputSha256 reference)
         | OriginalInputImage _ _ _ inputs <- images, (kind,reference) <- inputs]
       historicalParts = [((unit,name),(InputCensus,path,sha))
-        | ((unit,name,_,_,_),(path,sha),_) <- historical]
+        | ((unit,name,_,_,_),(path,sha),_,_) <- historical]
       expected = [(kind,path,sha) | (iface,packages,packageSha) <- rows
         , (kind,path,sha) <- [(InputInterface,exactPath iface,exactSha256 iface),(InputPackages,packages,packageSha)]]
         ++ concat [case proof of
@@ -4476,13 +4488,16 @@ decodeScope = do
   acquisition <- decodeInputAcquisition
   resolutions <- bounded 65536 decodeNativeOriginalResolution
   historical <- bounded 4096 $ do
-    array 7
+    array 8
     carrier <- (,,,,) <$> nonempty <*> nonempty <*> canonicalDigest <*> canonicalDigest <*> canonicalDigest
     certificate <- array 2 >> (,) <$> absolute <*> canonicalDigest
     selected@(NativeOrdinalSelection ordinals) <- nativeOrdinals "historical"
     when (null ordinals) (fail "empty historical native group selection")
-    pure (carrier,certificate,selected)
-  unique "historical native carrier versions" [(unit,name,version) | ((unit,name,version,_,_),_,_) <- historical]
+    artifact <- decodeBytes
+    unless (BS.length artifact == 32) (fail "invalid historical Original artifact identity")
+    pure (carrier,certificate,selected,artifact)
+  unique "historical Original artifacts" [artifact | (_,_,_,artifact) <- historical]
+  unique "historical native carrier versions" [(unit,name,version) | ((unit,name,version,_,_),_,_,_) <- historical]
   pure (OfferedScope producer semantic interfaces lexical products executionOwners
     checkedPurpose requestTypes published, descriptors, interfaceEvidence, nativeProducts,acquisition,resolutions,historical)
   where
