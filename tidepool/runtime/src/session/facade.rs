@@ -675,21 +675,27 @@ mod tests {
             session.lib().scope_tip(captured),
             tidepool_repr::Generation(0)
         );
-        let reopened_store =
-            crate::session::recovery_test_fixture::RecoveryFixture::reopen(recovery.owner.clone());
-        let mut reopened_lib = SessionLib::open(
-            SessionId(9917),
-            root.path(),
-            ModuleEnv::standalone_default(),
-        )
-        .unwrap()
-        .with_validation_include(effects.include_paths().to_vec());
-        tidepool_testing::with_settlement(|settlement| {
-            reopened_store.attach_root(&mut reopened_lib, settlement)
-        })
-        .unwrap();
-        let mut reopened = PersistentSession::new(Some(reopened_lib), crate::DEFAULT_NURSERY_SIZE);
-        let restored = reopened.recover_public_scope(&captured_owner).unwrap();
+        let reopen_captured = || {
+            let reopened_store = crate::session::recovery_test_fixture::RecoveryFixture::reopen(
+                recovery.owner.clone(),
+            );
+            let mut reopened_lib = SessionLib::open(
+                SessionId(9917),
+                root.path(),
+                ModuleEnv::standalone_default(),
+            )
+            .unwrap()
+            .with_validation_include(effects.include_paths().to_vec());
+            tidepool_testing::with_settlement(|settlement| {
+                reopened_store.attach_root(&mut reopened_lib, settlement)
+            })
+            .unwrap();
+            let mut reopened =
+                PersistentSession::new(Some(reopened_lib), crate::DEFAULT_NURSERY_SIZE);
+            let restored = reopened.recover_public_scope(&captured_owner).unwrap();
+            (reopened, restored)
+        };
+        let (mut reopened, restored) = reopen_captured();
         assert_eq!(
             reopened.lib().scope_tip(restored),
             tidepool_repr::Generation(0)
@@ -726,6 +732,68 @@ mod tests {
             .is_none());
 
         let reopened_context = reopened.lib().current_exact_context_in(restored).unwrap();
+        let restored_lease = reopened.adopt_initial_notebook_scope(restored).unwrap();
+        let local = source_action(&mut reopened, &restored_lease, |session, settlement| {
+            session.define_scoped_in(
+                restored,
+                &["fromInstalled :: Kept -> Int\nfromInstalled = keptNumber"],
+                settlement,
+            )
+        })
+        .expect("the selected installed facade supplies Kept and its method");
+        assert_ne!(local, Generation(0));
+        assert_eq!(
+            reopened
+                .lib()
+                .initial_facades_in(restored)
+                .unwrap()
+                .references(),
+            std::slice::from_ref(&reference)
+        );
+        drop(restored_lease);
+        drop(reopened);
+        let (mut after_local, recovered_local) = reopen_captured();
+        assert_eq!(after_local.lib().scope_tip(recovered_local), local);
+        assert_eq!(
+            after_local
+                .lib()
+                .initial_facades_in(recovered_local)
+                .unwrap()
+                .references(),
+            std::slice::from_ref(&reference)
+        );
+        assert_eq!(
+            after_local.lib().workbench_imports_in(recovered_local),
+            expected_imports
+        );
+        let recovered_lease = after_local
+            .adopt_initial_notebook_scope(recovered_local)
+            .unwrap();
+        let applied = source_action(&mut after_local, &recovered_lease, |session, settlement| {
+            session.define_scoped_in(
+                recovered_local,
+                &["appliedInstalled :: Int\nappliedInstalled = fromInstalled (Kept 41)"],
+                settlement,
+            )
+        })
+        .expect("recovered local and installed declarations compose");
+        let hidden = "excludedInstalled :: Hidden -> Int\nexcludedInstalled _ = 0";
+        let error = source_action(&mut after_local, &recovered_lease, |session, settlement| {
+            session.define_scoped_in(recovered_local, &[hidden], settlement)
+        })
+        .expect_err("the full parent's hidden type stays outside the installed facade");
+        let crate::session::SessionError::ValidationFailed(failure) = error else {
+            panic!("expected declaration validation to reject the hidden type: {error:?}");
+        };
+        let rejection = failure.rejection_for_input("<installed facade>", hidden);
+        assert!(
+            rejection.diagnostics.iter().any(|diagnostic| {
+                diagnostic.message.contains("Not in scope") && diagnostic.message.contains("Hidden")
+            }),
+            "{rejection:?}"
+        );
+        assert_eq!(after_local.lib().scope_tip(recovered_local), applied);
+
         let source = include_str!("fixtures/inherited-facade-subset-consumer.hs")
             .replace("DECLARATION_FACADE_MODULE", narrowed.module_name());
         let invocation = CompileInvocation {
