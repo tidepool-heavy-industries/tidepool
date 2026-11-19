@@ -73,9 +73,7 @@ import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>))
 import System.Process (proc, readCreateProcessWithExitCode)
-import Tidepool.OriginalProductRoots
-  ( emptyOriginalExternalDemand, reconcileOriginalProducts, OriginalDemandSeed(..)
-  , requiredOriginalExternalDemandForSeeds, originalExternalHomeGroups )
+import Tidepool.StageNativeInventory (emptyOriginalExternalDemand)
 import Tidepool.ExecutionProjection qualified as Projection
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), preparedTopIdentities, preparedTopIdentityBindings
@@ -89,7 +87,6 @@ import Tidepool.ExecutionProjection
 import Tidepool.ExecutionEncode (projectedGroupEncodingInput, projectedGroupEncodingBytes)
 import Tidepool.ExecutionSchema
   ( Architecture(..), Endianness(..), Group(..), HeapBinding(..)
-  , ModuleOwnerKey(..), groupOrdinal
   , GlobalDecl(..), HeapRhs(..), SymbolIdentity(..), ConstructorIdentity(..), TypeIdentity(..), TypeVersion(..), TargetDescriptor(..)
   , TopBinding(..), WireProgram(..), ProjectedGroup(..), ConstructorDecl(..) )
 import Tidepool.FatIface
@@ -105,7 +102,6 @@ import Tidepool.PreparedRecovery
   , recoverPreparedClosure, newPreparedRecovery, newPreparedRecoveryWithPackageRoots, newPreparedRecoveryWithDemand
   , preparedRecoveryClosure, growPreparedRecovery )
 import Tidepool.CompilerExecution (withCompilerExecutor, compilerExecutionGrant)
-import Tidepool.OriginalProductRoots (requiredOriginalPackageGlobalsWithRetained)
 import Tidepool.CertifiedProducts (resolvePackageGlobal)
 import Tidepool.PreparedStg
   ( PreparedCoverage(..), pmModule, pmIdentityResolver, pmCoverage, pmBindings, pmSiteRejections, RecoveredModuleFailure(..)
@@ -1381,55 +1377,18 @@ scenario = do
     liftIO $ do
       -- The target embeds its selected fresh HOME bodies, while package
       -- dependencies retain their separately projected module products.
-      let homeProducts = Map.fromList
-            [ (owner, Map.fromList [(projectedOriginalOrdinal group, group) | group <- groups])
-            | (owner, Right groups) <- Projection.preparedModuleProductOutcomes
-                (projectPreparedModuleProducts context (closureHomeModules closure)) ]
-      assert (Map.size homeProducts == length (closureHomeModules closure))
-        "every fresh HOME owner has its actual projected product"
-      reconciled <- either fail pure (reconcileOriginalProducts Nothing [])
-      let pairWith products demand = do
-            projection <- projectPreparedPackageProjection hsc [] "" context products [] reconciled
-              (closureHomeModules closure) (closureComponentSelections closure) (closureReachability closure)
-            attachPreparedPackageDemand projection demand Map.empty
-          packageRows = map (projectedGroupEncodingBytes . projectedPackageEncoding) . packageTargetGroups
-      paired <- either (fail . show) pure (pairWith homeProducts emptyOriginalExternalDemand)
+      let homes = closureHomeModules closure
+          projectedHomes = [(owner,groups) | (owner,Right groups) <- Projection.preparedModuleProductOutcomes
+            (projectPreparedModuleProducts context homes)]
+      assert (Set.fromList (map fst projectedHomes) == Set.fromList (map pmModule homes)
+          && length [() | (_,groups) <- projectedHomes, group <- groups
+                , projectionEntry context `elem` projectedBinders group] == 1)
+        "fresh HOME projection lost an owner or its unique entry group"
+      projection <- either (fail . show) pure (projectPreparedPackageProjection hsc [] "" context
+        homes (closureComponentSelections closure) (closureReachability closure))
+      paired <- either (fail . show) pure (attachPreparedPackageDemand projection emptyOriginalExternalDemand Map.empty)
       assert (null (Projection.packageTargetHomeImports paired))
         "fresh embedded HOME bodies require no external HOME coordinate"
-      -- Availability of a prepared module does not select its original groups.
-      -- The same real recovered target must need no HOME product table when
-      -- the issued demand contains no HOME coordinates.
-      withoutUnusedProducts <- either (fail . show) pure (pairWith Map.empty emptyOriginalExternalDemand)
-      assert (packageTargetProgram withoutUnusedProducts == packageTargetProgram paired
-          && packageRows withoutUnusedProducts == packageRows paired
-          && null (Projection.packageTargetHomeImports withoutUnusedProducts))
-        "unused HOME products changed the actual target or its package products"
-      (selectedOwner,selectedOrdinal) <- case
-          [(owner,ordinal) | (owner,groups) <- Map.toAscList homeProducts
-            , (ordinal,group) <- Map.toAscList groups
-            , projectionEntry context `elem` projectedBinders group] of
-        [selected] -> pure selected
-        _ -> fail "HOME demand control lacks its unique genuine target group"
-      demanded <- either fail pure (requiredOriginalExternalDemandForSeeds
-        [(unitString (moduleUnit owner),moduleNameString (moduleName owner),Right (Map.elems groups))
-          | (owner,groups) <- Map.toAscList homeProducts]
-        [] [] Set.empty (const (Right Nothing)) [CurrentOriginalDefinition (projectionEntry context)])
-      assert (Set.member (unitString (moduleUnit selectedOwner),moduleNameString (moduleName selectedOwner),
-          fromIntegral selectedOrdinal) (originalExternalHomeGroups demanded))
-        "HOME demand control did not select its genuine target group"
-      _ <- either (fail . show) pure (pairWith homeProducts demanded)
-      let selectedOwnerKey = ModuleOwnerKey
-            (Text.pack (unitString (moduleUnit selectedOwner)))
-            (Text.pack (moduleNameString (moduleName selectedOwner)))
-          missingModule = pairWith (Map.delete selectedOwner homeProducts) demanded
-          missingGroup = pairWith (Map.adjust (Map.delete selectedOrdinal) selectedOwner homeProducts) demanded
-      assert (case missingModule of
-          Left (MissingSelectedHomeModuleProduct owner) -> owner == selectedOwnerKey
-          _ -> False) "selected HOME module absence was treated as unused availability"
-      assert (case missingGroup of
-          Left (MissingSelectedHomeGroupProduct owner ordinal) ->
-            (owner,ordinal) == (selectedOwnerKey,groupOrdinal selectedOrdinal)
-          _ -> False) "selected HOME group absence was treated as unused availability"
       let exports = Set.fromList [identity | product <- packageTargetGroups paired
             , identity <- projectedBinders (projectedGroupEncodingInput (projectedPackageEncoding product))]
           target = packageTargetProgram paired
@@ -1768,9 +1727,8 @@ scenario = do
         found -> fail ("expected one recovered fst, got " ++ show (length found))
       let showUnits = [prepared | prepared <- closureModules hiddenClosure
             , moduleNameString (moduleName (pmModule prepared)) == "GHC.Internal.Show"]
-      showOwner <- case showUnits of
-        prepared : _ -> pure prepared
-        [] -> fail "recovered Show owner has no component units"
+      let showBinders = Set.fromList (either (error . show) id (preparedTopIdentities showUnits))
+      assert (not (Set.null showBinders)) "recovered Show owner has no component binders"
       let sourceRoot = identity home "homeValue"
           entry = identity home "homeOther"
           subset = home { preparedCoverage = ExactBodySubset
@@ -1781,24 +1739,18 @@ scenario = do
             , projectionCurrentOriginals = Map.union
                 (Map.filter (== sourceRoot) (preparedTopIdentityBindings [home]))
                 (preparedTopIdentityBindings showUnits) }
-          owner prepared = (unitString (moduleUnit (pmModule prepared)),
-            moduleNameString (moduleName (pmModule prepared)))
-          (showUnit, showName) = owner showOwner
-          (homeUnit, homeName) = owner home
-          showBinders = either (error . show) id (preparedTopIdentities showUnits)
-          -- Original outlines deliberately retain one package dependency per
-          -- group. The second original owner becomes demanded only after the
-          -- Text dictionary has been recovered and projected.
-          originals =
-            [(homeUnit, homeName, [(0, [sourceRoot], [(preparedRootIdentity textRoot, True)])]),
-             (showUnit, showName, [(0, showBinders, [(preparedRootIdentity fstRoot, True)])])]
           project roots closed = either (fail . show) (pure . fst) $
             prepareComponentProjectionWithReachability
               (fixtureContext { projectionAuxiliaryRoots = roots })
               (closureHomeModules closed) (closureComponentSelections closed)
               (closureReachability closed) >>= projectSelected
-          required program = either fail pure $
-            requiredOriginalPackageGlobalsWithRetained [] [] originals Set.empty (programGlobals program)
+          -- The recovery pump receives two explicit demands from this observer.
+          -- Each becomes visible only when the actual projection imports its trigger.
+          required program =
+            let imported = Set.fromList [globalIdentity global | global <- programGlobals program
+                  , globalRequiredGeneration global == Nothing]
+            in [preparedRootIdentity textRoot | sourceRoot `Set.member` imported]
+              ++ [preparedRootIdentity fstRoot | not (Set.disjoint showBinders imported)]
           resolve roots = forM roots $ \symbol -> do
             (binder, _) <- resolvePackageGlobal hsc symbol >>= either fail pure
             assert (preparedRootIdentity binder == symbol) "fixture resolved a noncanonical package root"
@@ -1810,17 +1762,17 @@ scenario = do
       factory <- newPreparedRecoveryWithPackageRoots hsc cache ownerCache bodyCache fixtureContext [subset] []
       (initial, initialCount) <- measurePreparations (factory entry)
       initialProgram <- project [] (preparedRecoveryClosure initial)
-      firstRoots <- required initialProgram
+      let firstRoots = required initialProgram
       assert (firstRoots == [preparedRootIdentity textRoot]) "initial original group did not demand Text"
       (first, firstCount) <- measurePreparations (resolve firstRoots >>= growPreparedRecovery initial)
       firstProgram <- project firstRoots (preparedRecoveryClosure first)
-      secondDemand <- required firstProgram
-      let allRoots = Set.toAscList (Set.fromList (firstRoots ++ secondDemand))
+      let secondDemand = required firstProgram
+          allRoots = Set.toAscList (Set.fromList (firstRoots ++ secondDemand))
       assert (preparedRootIdentity fstRoot `elem` secondDemand && allRoots /= firstRoots)
         "recovered Text code did not expose the second original group"
       (final, finalCount) <- measurePreparations (resolve allRoots >>= growPreparedRecovery first)
       finalProgram <- project allRoots (preparedRecoveryClosure final)
-      finalDemand <- required finalProgram
+      let finalDemand = required finalProgram
       assert (all (`elem` allRoots) finalDemand) "two-round fixture did not close package demand"
       forM_ [(cold, jobs) | cold <- [False, True], jobs <- [1,2]] $ \(cold, jobCount) -> do
         (pumpCache, pumpOwners, pumpBodies) <- if cold
@@ -1833,7 +1785,7 @@ scenario = do
                 let currentRoots = Set.toAscList (Set.fromList (map preparedRootIdentity packageRoots))
                 modifyIORef' waves (++ [Set.fromList currentRoots])
                 current <- project currentRoots closed
-                next <- required current
+                let next = required current
                 resolve (Set.toAscList (Set.fromList next `Set.difference` Set.fromList currentRoots))
           pumping <- newPreparedRecoveryWithDemand (Just executor) demand hsc pumpCache pumpOwners pumpBodies
             fixtureContext [subset] []
@@ -1892,7 +1844,7 @@ scenario = do
         prepareProjectionWithReachability
           (retainedContext { projectionAuxiliaryRoots = [preparedRootIdentity fstRoot] })
           (closureModules retainedClosure) (closureReachability retainedClosure) >>= projectSelected
-      retainedDemand <- required retainedProgram
+      let retainedDemand = required retainedProgram
       assert (null retainedDemand && any (\global -> globalIdentity global == sourceRoot
           && globalRequiredGeneration global == Just 11) (programGlobals retainedProgram))
         "root growth crossed a retained-generation original boundary"

@@ -11,7 +11,6 @@ import Control.Monad.IO.Class (liftIO)
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.ByteString qualified as BS
 import Data.Map.Strict qualified as Map
-import Data.Maybe (listToMaybe)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Word (Word32)
@@ -55,12 +54,9 @@ import Tidepool.GhcPipeline
 import Tidepool.PreparedSites (SiteRejection(..))
 import Tidepool.PreparedStg (pmModule, pmBindings, pmSiteRejections)
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
-import Tidepool.ModuleCandidates
-  ( CandidateGroup(..), CandidateGlobal(..), ModuleCandidate(..), readModuleCandidates )
+import Tidepool.ModuleCandidates (candidateModule)
 import Tidepool.Test.GenuineCandidate
   ( FixtureCompilerInput(..), captureCompilerFixture, writeGenuineCandidateManifestFor )
-import Tidepool.Test.CandidateCodec (CandidateCodecCase(..), writeCandidateCodecFixture)
-import Tidepool.OriginalProductRoots (requiredOriginalPackageGlobalsWithRetained)
 import Tidepool.CompilerProducts qualified as Products
 import Tidepool.StageNativeInventory qualified as Inventory
 
@@ -295,14 +291,6 @@ verifyOriginalProductCatalogue work = do
       b = directory </> "ModuleProductCatalogB.hs"
       replyInternal = directory </> "Tidepool" </> "Agent" </> "Reply" </> "Internal.hs"
   createDirectoryIfMissing True directory
-  -- Only unit/module/groups enter the pure cached-closure walk below. This
-  -- structural codec input makes no candidate admission or certification claim.
-  manifest <- writeCandidateCodecFixture directory EmptyCandidateInventory
-  candidateResult <- readModuleCandidates manifest
-  baseCandidate <- case candidateResult of
-    Right [candidate] -> pure candidate
-    Left reason -> ioError (userError reason)
-    _ -> ioError (userError "candidate template did not decode to one module")
   copyFile "test-prepared-stg/ModuleProductCatalogA.hs" a
   copyFile "test-prepared-stg/ModuleProductCatalogB.hs" b
   createDirectoryIfMissing True (takeDirectory replyInternal)
@@ -342,43 +330,14 @@ verifyOriginalProductCatalogue work = do
         pure program
       products = projectOriginalHomeModuleProducts (pprNativeInputBasis result) (prHscEnv (pprPipelineResult result))
         (pprProductInterfaces result) context mempty (pprModules result)
-      fresh =
-        [ (unitString (moduleUnit owner), moduleNameString (moduleName owner),
-            either (Left . show) Right groups)
-        | (owner, groups) <- preparedModuleProductOutcomes products ]
       productA = case [groups | (owner, Right groups) <- preparedModuleProductOutcomes products
           , moduleNameString (moduleName owner) == "ModuleProductCatalogA"] of
         [groups] -> groups
         _ -> []
-      freshClosure program = requiredOriginalPackageGlobalsWithRetained
-        fresh [] [] Set.empty (Schema.programGlobals program)
-      candidateGroup group = CandidateGroup
-        (fromIntegral (projectedOriginalOrdinal group))
-        (projectedBinders group)
-        [ CandidateGlobal
-            { candidateGlobalIdentity = Schema.globalIdentity global
-            , candidateGlobalRep = Schema.globalRep global
-            , candidateGlobalSignature = Schema.globalEntrySignature global >>= \(Schema.SignatureId index) ->
-                listToMaybe (drop (fromIntegral index) (projectedSignatures body))
-            , candidateGlobalEvaluated = Schema.globalRequiredEvaluated global
-            , candidateGlobalGeneration = fromIntegral <$> Schema.globalRequiredGeneration global
-            }
-        | global <- projectedGlobals body ]
-        where body = projectedBody group
-      cachedProduct = baseCandidate
-        { candidateUnit = unitString (moduleUnit (pmModule moduleA))
-        , candidateModule = "ModuleProductCatalogA"
-        , candidateGroups = map candidateGroup productA
-        }
       assertRejected label modul occurrence =
         case selectedProgram (pprModules result) modul occurrence of
           Left (RejectedTypedSite _) -> pure ()
           other -> ioError (userError (label ++ " was not rejected: " ++ show other))
-  safe <- either (ioError . userError . ("safe target projection failed: " ++) . show)
-    pure (selectedProgram (pprModules result) "ModuleProductCatalogB" "consumeSafe")
-  case freshClosure safe of
-    Right _ -> pure ()
-    Left reason -> ioError (userError ("fresh safe original product closure failed: " ++ reason))
   originalInterfaces <- newOriginalInterfaceArtifacts (prHscEnv (pprPipelineResult result))
     (pprFinalizedModules result) [] directory
   (originalModules, originalContext) <- Products.prepareOriginalProducts (pprNativeInputBasis result)
@@ -432,27 +391,31 @@ verifyOriginalProductCatalogue work = do
       unless (length groups < length (pmBindings moduleA)) $
         ioError (userError "fresh catalogue did not omit rejected and dependent groups")
     _ -> ioError (userError "fresh catalogue omitted eligible defining module")
-  cachedSafe <- either
-    (ioError . userError . ("cached safe target projection failed: " ++) . show)
-    pure (selectedProgram [moduleB] "ModuleProductCatalogB" "consumeSafe")
-  case requiredOriginalPackageGlobalsWithRetained [] [cachedProduct] [] Set.empty
-      (Schema.programGlobals cachedSafe) of
-    Right _ -> pure ()
-    Left reason -> ioError (userError ("cached safe product closure failed: " ++ reason))
-  cachedDependent <- either
-    (ioError . userError . ("cached dependent target projection failed: " ++) . show)
-    pure (selectedProgram [moduleB] "ModuleProductCatalogB" "consumeDependentProgress")
-  case requiredOriginalPackageGlobalsWithRetained [] [cachedProduct] [] Set.empty
-      (Schema.programGlobals cachedDependent) of
-    Left _ -> pure ()
-    Right _ -> ioError (userError "cached original closure included its omitted dependent helper")
-  let safeIdentity = Schema.SymbolIdentity
-        (T.pack (unitString (moduleUnit (pmModule moduleA))))
-        "ModuleProductCatalogA" "value" "safeValue" Nothing
-      cachedWithoutSafeValue = cachedProduct
-        { candidateGroups = filter (not . any ((== "safeValue") . Schema.symbolOccurrence)
-            . candidateGroupBinders) (candidateGroups cachedProduct) }
-  case requiredOriginalPackageGlobalsWithRetained [] [cachedWithoutSafeValue] []
-      (Set.singleton safeIdentity) (Schema.programGlobals cachedSafe) of
-    Right _ -> pure ()
-    Left reason -> ioError (userError ("retained generation did not close its imported original: " ++ reason))
+  let native = Products.currentNativeInventory inventory
+      packageDemand retained identities = Inventory.requiredAdmittedOriginalPackageDemand native retained
+        (map Inventory.ExternalOriginalReference identities)
+      owner = pmModule moduleA
+      coordinate group = (unitString (moduleUnit owner),moduleNameString (moduleName owner),
+        fromIntegral (projectedOriginalOrdinal group))
+  (safe,expectedGroup) <- case [(identity,coordinate group)
+      | identity <- currentSafe, group <- productA, identity `elem` projectedBinders group] of
+    [found] -> pure found
+    _ -> fail "safe imported global lost its defining original group"
+  accepted <- either (fail . show) pure (packageDemand Set.empty [safe])
+  unless (expectedGroup `Set.member` Inventory.originalExternalHomeGroups accepted) $
+    fail "target's imported global did not select the admitted safe group"
+
+  consumer <- either (fail . show) pure
+    (selectedProgram [moduleB] "ModuleProductCatalogB" "consumeDependentProgress")
+  omitted <- case [Schema.globalIdentity global | global <- Schema.programGlobals consumer
+      , Schema.symbolModule (Schema.globalIdentity global) == "ModuleProductCatalogA"
+      , Schema.globalIdentity global `notElem` concatMap projectedBinders productA
+      , Schema.globalRequiredGeneration global == Nothing] of
+    [found] -> pure found
+    observed -> fail ("expected the consumer's omitted helper import, got " ++ show observed)
+  unless (packageDemand Set.empty [omitted] == Left (Inventory.NativeInventoryMissingHomeBinding omitted)) $
+    fail "absent original helper received a HOME package demand"
+  retained <- either (fail . show) pure (packageDemand (Set.singleton omitted) [omitted])
+  unless (Set.null (Inventory.originalExternalHomeGroups retained)
+      && null (Inventory.originalExternalPackageGlobals retained)) $
+    fail "retained helper crossed its generation boundary"
