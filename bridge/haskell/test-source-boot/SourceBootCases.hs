@@ -164,7 +164,7 @@ import Tidepool.ExecutionEncode (encodeModuleProducts, encodeProjectedGroup, mod
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), projectPreparedModuleGroups, projectPreparedModuleGroupsSelected
   , projectPreparedModuleProducts, projectOriginalHomeModuleProducts, preparedModuleProductOutcomes, preparedModuleProductConstructors, preparedModuleProductYieldSites, settleOriginalHomeModuleProductsWithoutOwners, closeUnavailableOriginalGroups, closeUnavailableOriginalModules, preparedTopIdentities, topBinders
-  , ReferenceFact(..), preparedModuleReferenceFacts, preparedRootIdentity, projectPrepared
+  , ReferenceFact(..), preparedModuleReferenceFacts, preparedRootIdentity, projectPrepared, projectPreparedTarget
   , projectRawOriginalHomeModuleProducts, rawOriginalProductBinders, rawOriginalProductDemands )
 import Tidepool.ExecutionProjection (packageTargetGroups, packageTargetLocalHomeBindings, projectedPackageModule, projectedPackageInterfaceBody)
 import Tidepool.ExecutionProjection (OriginalGroupOmission(..), OriginalGroupOmissionReason(..), resolveTextPackageUnit, inheritOriginalProjectionOwner, lookupCachedOriginalHomeModuleProducts, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions, newOriginalProjectionCache)
@@ -4121,17 +4121,17 @@ originalProjectionProductsWithRequest compiler work request = do
       && case safeOutcome of Just (Right groups) -> not (null groups); _ -> False) $
     fail "unavailable module sibling did not reject its consumers while preserving an independent owner"
   let safeContext = pairedContext { projectionEntry = safe }
-  safeProgram <- either (fail . show) pure (projectPrepared safeContext [independent])
+  safeProgram <- either (fail . show) pure (projectPreparedTarget safeContext [independent])
   unless (requireOriginalExecutableGlobals pairedEnv incompleteBinders
       (programGlobals safeProgram) == Right ()) $
     fail "unselected unavailable home owner rejected an independent executable"
-  siblingProgram <- either (fail . show) pure (projectPrepared pairedContext [ownerModule])
+  siblingProgram <- either (fail . show) pure (projectPreparedTarget pairedContext [ownerModule])
   unless (requireOriginalExecutableGlobals pairedEnv incompleteBinders
       (programGlobals siblingProgram) == Right ()) $
     fail "a withdrawn module's independent root acquired its sibling's unavailable HOME dependency"
   bad <- findBinder ownerModule "bad"
   badProgram <- either (fail . show) pure
-    (projectPrepared (pairedContext {projectionEntry = bad}) [ownerModule])
+    (projectPreparedTarget (pairedContext {projectionEntry = bad}) [ownerModule])
   let demanded = Set.fromList
         [globalIdentity global | global <- programGlobals badProgram
           , globalIdentity global `Set.member` providerBinders]
