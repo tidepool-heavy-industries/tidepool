@@ -3223,6 +3223,123 @@ fn value_interface_append_keeps_materialized_inputs_until_last_context_release()
 }
 
 #[test]
+fn renderer_keeps_parent_group_without_issuing_its_owner_a_compiler_role() {
+    use crate::certified_products::{CertificationError, CertifiedSourceSelection};
+    use sha2::Digest;
+
+    let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256();
+    let inventory = ArtifactInventory::default();
+    let support = |products: &[CertifiedRecoveryProduct]| {
+        let entries = recovered_witness_fixtures(products)
+            .into_iter()
+            .map(|witness| Arc::new(ArtifactEntry::original(producer, witness.product).unwrap()))
+            .collect::<Vec<_>>();
+        let artifacts = inventory
+            .admit_shared(&inventory.empty_view(), entries.clone())
+            .unwrap();
+        fixture_compiler_support(
+            CompilerInputProjection::from_issued_entries(&entries).unwrap(),
+            artifacts,
+            &mut PackageInterfaceValidation::default(),
+        )
+    };
+    let historical = product("HistoricalDependency", 31);
+    let parent = dependent_product(
+        "SelectedParent",
+        32,
+        vec![(3, vec![source_import(&historical, 7)])],
+    );
+    let parent_owner = identity(&parent.owner().unit, &parent.owner().module);
+    let historical_owner = identity(&historical.owner().unit, &historical.owner().module);
+    let mut issued = support(&[historical.clone(), parent.clone()])
+        .source_support(&BTreeSet::from([parent_owner.clone()]))
+        .unwrap();
+    let competing_owner = identity(&historical.owner().unit, "CompetingRenderer");
+    for version in [41, 42] {
+        let body = product("CompetingRenderer", version);
+        let alternative = support(&[body])
+            .for_source_owners(&BTreeSet::new())
+            .unwrap();
+        issued = issued.merge(&alternative).unwrap();
+    }
+    assert!(issued
+        .compiler_roles()
+        .get(&parent_owner)
+        .unwrap()
+        .original()
+        .is_some());
+    assert!(issued.compiler_roles().get(&historical_owner).is_none());
+    let context = ExactDeclarationContext::new(&[], &[], vec![])
+        .unwrap()
+        .extend_issued_compiler_support(&issued)
+        .unwrap();
+    let cold = context.capture_world_primary_inputs(producer).unwrap();
+    let candidates = &cold.inputs.native_selection.candidates;
+    assert_eq!(candidates.0[&competing_owner].len(), 2);
+    assert_eq!(candidates.require_unique(&historical_owner).unwrap(), None);
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+    let request = ExactCompileContext::new(Arc::new(context))
+        .prepare_activation_preview(directory.path(), PRODUCER, Value::Null, None)
+        .expect("the fixed parent imports one issued group without a nominal child selection")
+        .materialize(&mut resources)
+        .unwrap();
+    let manifest: Value =
+        ciborium::de::from_reader(std::fs::File::open(&request.manifest).unwrap()).unwrap();
+    let fields = manifest.as_array().unwrap();
+    assert_eq!(
+        fields[5],
+        Value::Array(vec![]),
+        "no lexical roots were issued"
+    );
+    for field in [&fields[4], &fields[6]] {
+        assert!(
+            field.as_array().unwrap().iter().all(|entry| {
+                let row = entry.as_array().unwrap();
+                row[0] != text(&historical_owner.unit) || row[1] != text(&historical_owner.module)
+            }),
+            "a versioned dependency cannot add an interface or direct native row"
+        );
+    }
+    let [entry] = fields[12].as_array().unwrap().as_slice() else {
+        panic!("only the selected parent's historical dependency was issued");
+    };
+    let row = entry.as_array().unwrap();
+    assert_eq!(row[0], text(&historical_owner.unit));
+    assert_eq!(row[1], text(&historical_owner.module));
+    assert_eq!(row[2], text(hex(&historical.owner().module_version.0)));
+    assert_eq!(row[3], text(hex(&historical.owner().skinny_iface_sha256)));
+    assert_eq!(row[4], text(hex(&historical.owner().product_sha256)));
+    let census = row[5].as_array().unwrap();
+    let census_sha: [u8; 32] = sha2::Sha256::digest(historical.certification_bytes()).into();
+    assert_eq!(census[1], text(hex(&census_sha)));
+    assert_eq!(row[6], Value::Array(vec![Value::Integer(7.into())]));
+
+    let imports = crate::certified_products::original_native_group_imports(&parent, 3).unwrap();
+    let [dependency] = imports else {
+        panic!("the parent must import one historical group");
+    };
+    let receipt = request.receipt_admission();
+    let facts = ProductInputFacts::from_exact(
+        receipt.physical,
+        receipt.inputs,
+        receipt.program,
+        receipt.groups,
+    );
+    let selected = CertifiedSourceSelection::from_product_compiler_inputs(
+        &facts.compiler,
+        &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
+    )
+    .unwrap();
+    assert!(matches!(
+        selected.target_source_entry(dependency),
+        Err(CertificationError::SourceOutsideCompilerSelection { owner, requested_version, .. })
+            if owner == historical_owner && requested_version == historical.owner().module_version
+    ));
+}
+
+#[test]
 fn custody_only_native_offer_keeps_materialized_inputs_after_issuer_release() {
     let offer_operation = std::sync::Arc::new(
         tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
