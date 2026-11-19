@@ -45,6 +45,7 @@ data ScopeCodecFixture = ScopeCodecFixture
   , codecScopePublished :: Term
   , codecScopeAcquisition :: Term
   , codecScopeOriginalResolutions :: Term
+  , codecScopeHistoricalGroups :: Term
   }
 
 data ScopeCodecField
@@ -55,6 +56,7 @@ data ScopeCodecField
   | ScopeCodecPurpose
   | ScopeCodecAcquisition
   | ScopeCodecOriginalResolutions
+  | ScopeCodecHistoricalGroups
 
 data ScopeCodecAcquisition
   = FreshCodecInputs
@@ -66,8 +68,8 @@ readScopeCodecFixture path = do
   scope <- readExactScope path >>= either fail pure
   term <- readCodecTerm path
   fixture <- case term of
-    TList [magic,version,semantic,producer,interfaces,lexical,products,execution,purpose,published,acquisition,resolutions] ->
-      pure (ScopeCodecFixture magic version semantic producer interfaces lexical products execution purpose published acquisition resolutions)
+    TList [magic,version,semantic,producer,interfaces,lexical,products,execution,purpose,published,acquisition,resolutions,historical] ->
+      pure (ScopeCodecFixture magic version semantic producer interfaces lexical products execution purpose published acquisition resolutions historical)
     _ -> fail "production-admitted exact scope needs a current mutation adapter"
   pure (scope,fixture)
 
@@ -80,6 +82,7 @@ scopeCodecField field fixture = case field of
   ScopeCodecPurpose -> codecScopePurpose fixture
   ScopeCodecAcquisition -> codecScopeAcquisition fixture
   ScopeCodecOriginalResolutions -> codecScopeOriginalResolutions fixture
+  ScopeCodecHistoricalGroups -> codecScopeHistoricalGroups fixture
 
 replaceScopeCodecField :: ScopeCodecField -> Term -> ScopeCodecFixture -> ScopeCodecFixture
 replaceScopeCodecField field value fixture = case field of
@@ -90,6 +93,7 @@ replaceScopeCodecField field value fixture = case field of
   ScopeCodecPurpose -> fixture {codecScopePurpose=value}
   ScopeCodecAcquisition -> fixture {codecScopeAcquisition=value}
   ScopeCodecOriginalResolutions -> fixture {codecScopeOriginalResolutions=value}
+  ScopeCodecHistoricalGroups -> fixture {codecScopeHistoricalGroups=value}
 
 scopeCodecAcquisition :: ScopeCodecFixture -> Maybe ScopeCodecAcquisition
 scopeCodecAcquisition fixture = case codecScopeAcquisition fixture of
@@ -110,7 +114,8 @@ scopeCodecTerm fixture = TList $
   [ codecScopeMagic fixture, codecScopeVersion fixture, codecScopeSemantic fixture
   , codecScopeProducer fixture, codecScopeInterfaces fixture, codecScopeLexical fixture
   , codecScopeProducts fixture, codecScopeExecution fixture, codecScopePurpose fixture
-  , codecScopePublished fixture, codecScopeAcquisition fixture, codecScopeOriginalResolutions fixture ]
+  , codecScopePublished fixture, codecScopeAcquisition fixture, codecScopeOriginalResolutions fixture
+  , codecScopeHistoricalGroups fixture ]
 
 data PurposeCodecCase
   = CodecInspectionPurpose

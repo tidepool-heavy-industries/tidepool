@@ -265,7 +265,7 @@ import Tidepool.ImportAdmission
 import Tidepool.ExactScope
   ( ExactScope, scopeManifestPath, scopeRequestSha256, scopeProducerSha256
   , scopeLexical, scopeSourceSelectedOwners, scopeProducts, scopeRecipeOriginals, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes
-  , scopeInterfaces, scopeInterfaceEvidence, scopeAvailableOriginalProducts, scopeAvailableNativeGroupObservations, scopeNativeOriginalResolution, scopeOriginalBytes, extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..)
+  , scopeInterfaces, scopeInterfaceEvidence, scopeAvailableOriginalProducts, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, originalCarrier, scopeNativeOriginalResolution, scopeOriginalBytes, extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..)
   , scopeValueInterfaces, scopeIncludePaths, readExactScope, revalidateExactScope, scopeInterfaceBytes, readScopedInterfaceClosure, validateExactScopeEnvironment
   , ExactScopeRequestFailure(..)
   , CanonicalOrigin(..), canonicalOrigin, isSourceOriginal
@@ -3593,8 +3593,7 @@ originalNativeAvailabilityChecks environment scope emitted = do
   unless (unrecoveredExactProducts retry == unrecoveredExactProducts disjoint) $
     fail "refused native replacement changed a pristine retry"
 
--- Reuse the Rust issuer's complete HOME v5 bytes and schema 15 scope. Selected
--- groups and availability may narrow; the admitted census has no test constructor.
+-- Narrow the Rust issuer's authenticated original census through its wire descriptor.
 originalNativeCensusRoundTripChecks
   :: HscEnv -> ExactScope -> (String,String) -> [ExactProduct] -> IO ()
 originalNativeCensusRoundTripChecks environment scope owner available = do
@@ -3788,7 +3787,7 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
     [reference] -> pure reference
     _ -> fail "issued resolution fixture lacks its unique authenticated Original use"
   target@(unit,name,version,ordinal) <- either fail pure
-    (scopeNativeOriginalResolution scope parent (Native.nativeGroupOrdinal group) index global)
+    (scopeNativeOriginalResolution scope (originalCarrier parent) (Native.nativeGroupOrdinal group) index global)
   unless (originalModule parent == "OverlayParent" && Native.nativeGroupOrdinal group == 13
       && index == 1 && name == "OverlayChild" && ordinal == 7
       && any (\product -> originalUnit product == unit && originalModule product == name
@@ -3855,27 +3854,87 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
     TList [a,b,c,_,e] -> pure (TList [a,b,c,TString "foreign",e])
     _ -> fail "issued resolution fixture lost its exact binder"
   refused "binder" "exact binding pairs or binder" (row (change 9 binder))
-  refused "target-version" "exact available group binder" (row (change 10 (changedDigest (fields !! 10))))
+  refused "target-version" "target lacks its admitted census" (row (change 10 (changedDigest (fields !! 10))))
   refused "target-ordinal" "exact available group binder" (row (change 11 (changedIndex (fields !! 11))))
   forM_ [3,4,11] $ \position ->
     refused ("index-overflow-" ++ show position) "index exceeds u32" (row (change position (TInteger 4294967296)))
   refused "old-scope-version" "unsupported exact scope"
     (replaceScopeCodecField ScopeCodecVersion (TString "16") fixture)
-  let withoutGroups owner = case scopeCodecField ScopeCodecNativeProducts fixture of
+  let withGroups owner ordinals = case scopeCodecField ScopeCodecNativeProducts fixture of
         TList entries -> replaceScopeCodecField ScopeCodecNativeProducts (TList
           [case entry of
             TList values@(TString u:TString m:_) | (T.unpack u,T.unpack m) == owner -> TList
-              [case i of 6 -> TList []; 8 -> TList [TString "issued-groups",TList []]; _ -> value
+              [case i of 6 -> TList []; 8 -> TList [TString "issued-groups",TList (map TInt ordinals)]; _ -> value
                 | (i,value) <- zip [0::Int ..] values]
             _ -> entry | entry <- entries]) fixture
         _ -> fixture
-  refused "unavailable-target" "exact available group binder" (withoutGroups (unit,name))
+  refused "unavailable-target" "exact available group binder" (withGroups (unit,name) [])
   let unavailableParent = replaceScopeCodecField ScopeCodecOriginalResolutions (TList [])
-        (withoutGroups (originalUnit parent,originalModule parent))
+        (withGroups (originalUnit parent,originalModule parent) [])
   narrowed <- readChanged "unavailable-source" unavailableParent >>= either fail pure
   narrowedGroups <- either fail pure (scopeAvailableNativeGroupObservations narrowed)
   unless (all (\(product,groups) -> originalModule product /= originalModule parent || null groups) narrowedGroups) $
     fail "unavailable source retained native dependency observations"
+
+  -- The raw Source edge needs child group 11, while the unchanged exact
+  -- Original-binding row resolves to group 7. Neither group selects a Name.
+  (child,childGroups) <- case filter ((== name) . originalModule . fst) observations of
+    [observed] -> pure observed
+    _ -> fail "issued Original fixture lacks its child census"
+  let isChild (TList (TString u:TString m:_)) = (T.unpack u,T.unpack m) == (unit,name)
+      isChild _ = False
+      withoutChild role base = case scopeCodecField role base of
+        TList entries -> replaceScopeCodecField role (TList (filter (not . isChild) entries)) base
+        _ -> error "native fixture lost its owner table"
+  childDescriptor <- case scopeCodecField ScopeCodecNativeProducts fixture of
+    TList entries -> case [fields | entry@(TList fields) <- entries, isChild entry] of
+      [[u,m,v,iface,body,_,_,census,_,_]] -> pure [u,m,v,iface,body,census]
+      _ -> fail "genuine child lacks its unique native descriptor"
+    _ -> fail "issued Original fixture lost its product table"
+  let withHistorical descriptor ordinals = replaceScopeCodecField ScopeCodecHistoricalGroups
+        (TList [TList (descriptor ++ [TList (map TInt ordinals)])])
+      historical descriptor ordinals = withHistorical descriptor ordinals . withoutChild ScopeCodecNativeProducts
+      offered = historical childDescriptor [7,11] zeroRoots
+      noType = withoutChild ScopeCodecInterfaces offered
+      childOwner = (unit,name)
+  unless (map Native.nativeGroupOrdinal childGroups == [7,11]
+      && childOwner `notElem` concat [owner : imports | (owner,imports) <- scopeLexical scope]) $
+    fail "historical fixture must supply the actual two issued groups without a lexical grant"
+  let otherProducts = filter ((/= name) . originalModule)
+  forM_ [(True,offered),(False,noType)] $ \(retainsType,variant) -> do
+    let label = if retainsType then "historical-with-type" else "historical-without-type"
+        raw = originalProductPath child
+        held = work </> "outside-the-historical-projection.native"
+    historicalScope <- bracket (renameFile raw held) (const (renameFile held raw)) $ \_ ->
+      readChanged label variant >>= either fail pure
+    continued <- extendExactScopeGeneration historicalScope [] [] >>= either fail pure
+    forM_ [historicalScope,continued] $ \selected -> do
+      direct <- either fail pure (scopeAvailableNativeGroupObservations selected)
+      resolved <- either fail pure
+        (scopeNativeOriginalResolution selected (originalCarrier parent) (Native.nativeGroupOrdinal group) index global)
+      let typeOwners = [(exactUnit iface,exactModule iface) | (iface,_,_) <- scopeInterfaces selected]
+      unless (resolved == target && scopeHistoricalNativeGroups selected == [(originalCarrier child,childGroups)]
+          && direct == filter ((/= name) . originalModule . fst) noRootObservations
+          && scopeProducts selected == otherProducts (scopeProducts noRoots)
+          && scopeRecipeOriginals selected == otherProducts (scopeRecipeOriginals noRoots)
+          && scopeLexical selected == scopeLexical scope
+          && (childOwner `elem` typeOwners) == retainsType) $
+        fail "historical witnesses changed their exact destinations or acquired a direct grant"
+  splitScope <- readChanged "historical-disjoint-same-version"
+    (withHistorical childDescriptor [11] (withGroups childOwner [7])) >>= either fail pure
+  splitDirect <- either fail pure (scopeAvailableNativeGroupObservations splitScope)
+  unless ([map Native.nativeGroupOrdinal groups | (product,groups) <- splitDirect, originalModule product == name] == [[7]]
+      && [(owner,map Native.nativeGroupOrdinal groups) | (owner,groups) <- scopeHistoricalNativeGroups splitScope]
+        == [(originalCarrier child,[11])]) $
+    fail "disjoint direct and historical ordinals of the same carrier lost their separate grants"
+  refused "historical-overlap" "historical native groups overlap the direct selection"
+    (withHistorical childDescriptor [11] zeroRoots)
+  refused "historical-missing-source" "sealed destination group" (historical childDescriptor [7] fixture)
+  refused "historical-missing-original" "exact available group binder" (historical childDescriptor [11] fixture)
+  refused "historical-unissued-ordinal" "absent from its authenticated census" (historical childDescriptor [7,12] fixture)
+  refused "historical-orphan" "exceed the reached" (historical childDescriptor [7,11] unavailableParent)
+  let wrongBody = take 4 childDescriptor ++ [changedDigest (childDescriptor !! 4)] ++ drop 5 childDescriptor
+  refused "historical-wrong-body" "census differs from its exact carrier" (historical wrongBody [7,11] fixture)
 
 originalProjectionProducts :: IO ()
 originalProjectionProducts = withScratch $ \work ->

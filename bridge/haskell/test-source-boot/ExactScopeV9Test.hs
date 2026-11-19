@@ -99,7 +99,8 @@ exactScopeChecksFor kind manifest = do
         refuse manifest expected (evidence replacement)
   forM_ ["2","4","6","7","8","9","10","11","12","13"] $ \version ->
     refuse manifest "unsupported exact scope" (scopeCodecTerm (replaceScopeCodecField ScopeCodecVersion (TString version) fixture))
-  forM_ [8,9] $ \count ->
+  refuse manifest "unsupported exact scope" (TList (replace 1 (TString "17") (take 12 fields)))
+  forM_ [8,9,12] $ \count ->
     refuse manifest "unsupported exact scope" (TList (take count fields))
   checkedPurposeCases manifest fixture
   originRoleCases manifest scope fixture interfaces
