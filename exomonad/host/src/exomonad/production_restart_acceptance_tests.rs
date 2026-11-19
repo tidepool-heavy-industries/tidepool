@@ -242,8 +242,16 @@ mod process_helpers {
                 return;
             }
             tokio::pin!(host);
-            tokio::select! {
-                result = &mut host => {
+            let assembled = tokio::select! {
+                result = &mut host => Err(result),
+                context = assembly => match context {
+                    Ok(context) => Ok(context),
+                    Err(_) => Err((&mut host).await),
+                },
+            };
+            let context = match assembled {
+                Ok(context) => context,
+                Err(result) => {
                     if phase.starts_with("refusal-") {
                         let error = result.expect_err("missing evidence must refuse startup");
                         let permanent = matches!(error, HostCommandError::BootRefusal(_));
@@ -252,29 +260,26 @@ mod process_helpers {
                         return;
                     }
                     panic!("outer host exited before assembly: {result:?}");
-                },
-                context = assembly => {
-                    assert!(!phase.starts_with("refusal-"), "host assembled despite missing admitted evidence");
-                    let context = context.expect("production assembly must issue observations");
-                    let identity = loop {
-                        if let Ok(identity) = context.conversation_identity() {
-                            break identity;
-                        }
-                        tokio::select! {
-                            result = &mut host => panic!("production host exited before conversation binding: {result:?}"),
-                            terminal = context.actor.terminal().wait() => panic!("original actor terminated before conversation binding: {terminal:?}"),
-                            _ = tokio::time::sleep(Duration::from_millis(10)) => {},
-                        }
-                    };
-                    write_json(&evidence(&root, &phase, "assembled.json"), &json!({
-                        "identity":identity, "actor":context.actor.identity(), "address":context.service_address,
-                        "selected_account":context.store().run_account(&identity.run).unwrap(),
-                    }));
-                    // Assembly handles carry authority; release them before the
-                    // production host's physical lease acknowledgement can complete.
-                    drop(context);
                 }
-            }
+            };
+            assert!(!phase.starts_with("refusal-"), "host assembled despite missing admitted evidence");
+            let identity = loop {
+                if let Ok(identity) = context.conversation_identity() {
+                    break identity;
+                }
+                tokio::select! {
+                    result = &mut host => panic!("production host exited before conversation binding: {result:?}"),
+                    terminal = context.actor.terminal().wait() => panic!("original actor terminated before conversation binding: {terminal:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+                }
+            };
+            write_json(&evidence(&root, &phase, "assembled.json"), &json!({
+                "identity":identity, "actor":context.actor.identity(), "address":context.service_address,
+                "selected_account":context.store().run_account(&identity.run).unwrap(),
+            }));
+            // Assembly handles carry authority; release them before the
+            // production host's physical lease acknowledgement can complete.
+            drop(context);
             match host.await {
                 Ok(()) => {},
                 Err(HostCommandError::IntentionalDrain { receipt, retained }) => {
