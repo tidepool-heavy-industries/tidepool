@@ -150,6 +150,8 @@ def run_slot(campaign, slot, entry, config, config_sha256):
             result["driver_exit"] = rc
             if rc == 124:
                 result["status"] = "timeout"
+            elif rc == 2:
+                result["status"] = "incomplete_turn"
             elif rc == 0:
                 result["status"] = "pending_verification"
     except (TimeoutError, subprocess.TimeoutExpired):

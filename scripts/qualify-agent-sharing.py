@@ -37,8 +37,12 @@ def main():
         print(json.dumps(result, indent=2))
         return 0 if result["passed"] else 1
     if args.command == "drive":
+        from agent_sharing.scenarios.stages import StageIncomplete
         try:
             drive(args.scenario, args.evidence.resolve())
+        except StageIncomplete as error:
+            print(str(error), file=sys.stderr)
+            return 2
         except TimeoutError as error:
             print(str(error), file=sys.stderr)
             return 124
