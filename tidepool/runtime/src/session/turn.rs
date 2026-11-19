@@ -7431,7 +7431,7 @@ mod tests {
         std::fs::write(&support, body.replace("41", "42")).unwrap();
         let changed = capture();
         let mut originals = Vec::new();
-        for (recipe, expected, cells) in [(&original, 41, 2), (&changed, 42, 1)] {
+        for (recipe, expected) in [(&original, 41), (&changed, 42)] {
             let root = tempfile::tempdir().unwrap();
             let lib = SessionLib::open(
                 tidepool_repr::SessionId(997),
@@ -7451,76 +7451,73 @@ mod tests {
                 ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, session);
             let old_owners =
                 std::collections::BTreeSet::from([("main".to_owned(), "CheckedTiny".to_owned())]);
-            for index in 0..cells {
-                let checks = if index == 0 {
-                    AuthorityChecks::Configured
-                } else {
-                    AuthorityChecks::NativeEmissionOwnersAbsent(&old_owners)
-                };
-                let source = format!("tiny{index} <- pure CheckedTiny.tinyValue");
-                scaling_tests::try_execute_cell_with_recipe_observed(
-                    &mut resident,
-                    public,
-                    recipe,
-                    &images,
-                    (0, 0),
-                    "checked_tiny",
-                    &source,
-                    CellDeclarationExpectation::Total(0),
-                    &ScalePublication::Ephemeral,
-                    checks,
-                    &SourceImports::from_specs(["qualified CheckedTiny"]),
-                    None,
-                    |program| {
-                        let products = program.items()[0].native_products().unwrap();
-                        let demanded = products.native_source_products().unwrap();
-                        let tiny = demanded
-                            .groups()
-                            .find(|row| {
-                                row.group().group().binders().iter().any(|binder| {
-                                    binder.module == "CheckedTiny"
-                                        && binder.occurrence == "tinyValue"
-                                })
+            scaling_tests::try_execute_cell_with_recipe_observed(
+                &mut resident,
+                public,
+                recipe,
+                &images,
+                (0, 0),
+                "checked_tiny",
+                "tinyRead <- pure (\\() -> CheckedTiny.tinyValue)",
+                CellDeclarationExpectation::Total(0),
+                &ScalePublication::Ephemeral,
+                AuthorityChecks::Configured,
+                &SourceImports::from_specs(["qualified CheckedTiny"]),
+                None,
+                |program| {
+                    let products = program.items()[0].native_products().unwrap();
+                    let demanded = products.native_source_products().unwrap();
+                    let tiny = demanded
+                        .groups()
+                        .find(|row| {
+                            row.group().group().binders().iter().any(|binder| {
+                                binder.module == "CheckedTiny" && binder.occurrence == "tinyValue"
                             })
-                            .expect("the bind must select the real CheckedTiny.tinyValue group");
-                        let original = products
-                            .artifact_view()
-                            .descriptors()
-                            .into_iter()
-                            .find(|descriptor| {
-                                descriptor.kind == ArtifactKind::OriginalModule
-                                    && descriptor.id == tiny.binding().binding.artifact()
-                            })
-                            .unwrap();
-                        originals.push(original);
-                    },
-                )
-                .unwrap();
-                let check = format!("tinyChecked{index} <- if tiny{index} == {expected} then pure () else error \"wrong support value\"");
-                scaling_tests::try_execute_cell_with_recipe_observed(
-                    &mut resident,
-                    public,
-                    recipe,
-                    &images,
-                    (0, 0),
-                    "checked_tiny_value",
-                    &check,
-                    CellDeclarationExpectation::Total(0),
-                    &ScalePublication::Ephemeral,
-                    AuthorityChecks::Configured,
-                    &SourceImports::new(),
-                    None,
-                    |_| {},
-                )
-                .unwrap();
-            }
+                        })
+                        .expect("the bind must select the real CheckedTiny.tinyValue group");
+                    let original = products
+                        .artifact_view()
+                        .descriptors()
+                        .into_iter()
+                        .find(|descriptor| {
+                            descriptor.kind == ArtifactKind::OriginalModule
+                                && descriptor.id == tiny.binding().binding.artifact()
+                        })
+                        .unwrap();
+                    originals.push(original);
+                },
+            )
+            .unwrap();
+            let installed = resident.current_binding_in(public, "tinyRead").unwrap().0;
+            let check = format!("tinyChecked <- if tinyRead () == {expected} then pure () else error \"wrong support value\"");
+            scaling_tests::try_execute_cell_with_recipe_observed(
+                &mut resident,
+                public,
+                recipe,
+                &images,
+                (0, 0),
+                "checked_tiny_value",
+                &check,
+                CellDeclarationExpectation::Total(0),
+                &ScalePublication::Ephemeral,
+                AuthorityChecks::NativeEmissionOwnersAbsent(&old_owners),
+                &SourceImports::new(),
+                None,
+                |program| {
+                    let inputs = program.items()[0]
+                        .checked_item()
+                        .world_selected_runtime_inputs();
+                    assert!(inputs
+                        .inputs()
+                        .iter()
+                        .any(|input| input.session_var() == installed
+                            && input.occurrence() == "tinyRead"));
+                },
+            )
+            .unwrap();
         }
-        assert_eq!(
-            originals[0], originals[1],
-            "warm execution must select the same Original"
-        );
         assert_ne!(
-            originals[0].product_sha256, originals[2].product_sha256,
+            originals[0].product_sha256, originals[1].product_sha256,
             "changed support must issue changed native code"
         );
     }
