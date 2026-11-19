@@ -6505,10 +6505,10 @@ impl From<Arc<ExactDeclarationContext>> for ExactCompileContext {
 }
 
 const EXACT_SCOPE_BYTES_LIMIT: usize = 4 << 20;
-// Wire row-count limit shared with the ExactScope v17 decoder.
+// Wire row-count limit shared with the ExactScope decoder.
 const EXACT_SCOPE_ORIGINAL_RESOLUTIONS_LIMIT: usize = 65536;
-const EXACT_SCOPE_SCHEMA_VERSION: &str = "17";
-const EXACT_SCOPE_SCHEMA_FIELDS: usize = 12;
+const EXACT_SCOPE_SCHEMA_VERSION: &str = "18";
+const EXACT_SCOPE_SCHEMA_FIELDS: usize = 13;
 const EXACT_SCOPE_GRAPHS_LIMIT: usize = 4096;
 
 fn validate_execution_graph_budget<'a>(
@@ -6725,6 +6725,7 @@ fn encode_scope_manifest(
         Value::Array(vec![]),
         Value::Array(vec![text("fresh-files")]),
         Value::Array(vec![]),
+        Value::Array(vec![]),
         &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
     )
 }
@@ -6736,6 +6737,7 @@ fn encode_scope_manifest_with_published(
     published: Value,
     acquisition: Value,
     original_resolutions: Value,
+    historical_census: Value,
     operation: &tidepool_repr::execution_schema::InventoryOperation,
 ) -> Result<Vec<u8>, CompileError> {
     fields[1] = text(EXACT_SCOPE_SCHEMA_VERSION);
@@ -6744,6 +6746,7 @@ fn encode_scope_manifest_with_published(
     fields.push(published);
     fields.push(acquisition);
     fields.push(original_resolutions);
+    fields.push(historical_census);
     if fields.len() != EXACT_SCOPE_SCHEMA_FIELDS {
         return Err(failure("invalid current exact scope field count"));
     }
@@ -9549,6 +9552,7 @@ pub(crate) struct ExactCompilationPlan {
     published: Value,
     acquisition: original_inputs::OriginalInputAcquisition,
     original_resolutions: Value,
+    historical_census: Value,
     operation: Arc<tidepool_repr::execution_schema::InventoryOperation>,
 }
 impl std::ops::Deref for ExactCompilationPlan {
@@ -9595,6 +9599,7 @@ impl ExactCompilationPlan {
             self.published.clone(),
             acquisition,
             self.original_resolutions.clone(),
+            self.historical_census.clone(),
             &self.operation,
         )?;
         crate::host_work::record_host_work(

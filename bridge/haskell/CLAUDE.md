@@ -336,10 +336,13 @@ cannot become a release event; a scope-release event is not a transport END ack.
 After index retirement, release observations belong inside the same captured
 release action as backing cleanup, so observer cancellation retains that debt.
 
-Exact-scope manifests use strict `TPEXACTSCOPE` version 17 with twelve fields. The final
+Exact-scope manifests use strict `TPEXACTSCOPE` version 18 with thirteen fields. The final
 fields contain an execution parcel or null, a compiler-purpose authorization
 or null, the exact published source selection roots with their issued dependency originals,
-an input acquisition, and authenticated Original-binding resolutions.
+an input acquisition, authenticated Original-binding resolutions and historical native census rows.
+Each historical row binds one owner's native version, interface and native digests,
+authenticated census and issued ordinals. Group traversal consumes these rows by
+their exact versioned keys. Direct binder and module lookup use their own selections.
 Each publication row keeps its public root separate from dependency interface/product pairs.
 Normal requests reuse this completed selection; reload inspection still validates current source.
 Acquisition is `["fresh-files"]` or `["continue-originals", arenaDescriptors, images]`. Each arena descriptor binds a canonical absolute `/proc/<owner-pid>/fd/<fd>` endpoint and sealed extent; parts select the table index and bounded offset, with their existing positive length. Cold reads verify all four memfd seals, extent, range and SHA on the same opened FD. The host retains the actual files through compiler close; a replacement worker can capture them independently. Durable recovery and exported fixtures use authenticated files, never process endpoints. Each image

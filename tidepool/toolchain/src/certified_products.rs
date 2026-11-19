@@ -22623,9 +22623,9 @@ pub(crate) mod tests {
                             let bytes = std::fs::read(&next_request.manifest).unwrap();
                             let scope: Value = ciborium::de::from_reader(bytes.as_slice()).unwrap();
                             let scope = scope.as_array().unwrap();
-                            assert_eq!(scope.len(), 12);
+                            assert_eq!(scope.len(), 13);
                             assert_eq!(scope[0], Value::Text("TPEXACTSCOPE".into()));
-                            assert_eq!(scope[1], Value::Text("17".into()));
+                            assert_eq!(scope[1], Value::Text("18".into()));
                             let mut wire_rows = BTreeMap::new();
                             for value in scope[6].as_array().unwrap() {
                                 let [unit, module, _, _, _, _, ordinals, _, mode, _] =
@@ -27528,9 +27528,9 @@ pub(crate) mod tests {
         let bytes = std::fs::read(&next.manifest).unwrap();
         let wire: Value = ciborium::de::from_reader(bytes.as_slice()).unwrap();
         let fields = wire.as_array().unwrap();
-        assert_eq!(fields.len(), 12);
+        assert_eq!(fields.len(), 13);
         assert_eq!(fields[0], Value::Text("TPEXACTSCOPE".into()));
-        assert_eq!(fields[1], Value::Text("17".into()));
+        assert_eq!(fields[1], Value::Text("18".into()));
         let rows = fields[6]
             .as_array()
             .unwrap()
@@ -39218,8 +39218,8 @@ None,
         let wire: Value =
             ciborium::de::from_reader(std::fs::File::open(&next.manifest).unwrap()).unwrap();
         let fields = wire.as_array().unwrap();
-        assert_eq!(fields.len(), 12);
-        assert_eq!(fields[1], Value::Text("17".into()));
+        assert_eq!(fields.len(), 13);
+        assert_eq!(fields[1], Value::Text("18".into()));
         let resolutions = fields[11].as_array().unwrap();
         assert_eq!(resolutions.len(), 1);
         let row = resolutions[0].as_array().unwrap();
