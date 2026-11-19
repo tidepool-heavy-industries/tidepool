@@ -1972,6 +1972,13 @@ pub fn decode_declaration_join_outcome(
         .filter(|entry| entry.namespace != ExportNamespace::Type)
         .chain(
             input
+                .expected_exports
+                .iter()
+                .filter(|export| export.kind == DeclarationKind::Class)
+                .map(|export| &export.head),
+        )
+        .chain(
+            input
                 .expected_instances
                 .classes
                 .iter()
@@ -2494,6 +2501,42 @@ mod tests {
             },
             decision,
         }
+    }
+
+    #[test]
+    fn class_defaults_do_not_authorize_an_abstract_data_type_implementation() {
+        let mut input = input();
+        input.expected_exports.push(DeclarationExport {
+            kind: DeclarationKind::Class,
+            head: ExportIdentity {
+                unit: "main".into(),
+                module: "Provider".into(),
+                namespace: ExportNamespace::Type,
+                occurrence: "C".into(),
+                record_parent: None,
+            },
+            children: Vec::new(),
+        });
+        let encode = |input: &DeclarationJoinInput| {
+            let mut outcome = receipt(input, JoinDecision::Accepted);
+            outcome
+                .implementation_roots
+                .push(tidepool_repr::execution_schema::SymbolIdentity {
+                    unit: "main".into(),
+                    module: "Provider".into(),
+                    namespace: "value".into(),
+                    occurrence: "$dmmethod".into(),
+                    record_parent: None,
+                });
+            serde_json::to_vec(&outcome).unwrap()
+        };
+        let accepted = decode_declaration_join_outcome(&input, &encode(&input)).unwrap();
+        assert_eq!(accepted.implementation_roots.len(), 1);
+        input.expected_exports[0].kind = DeclarationKind::Type;
+        let refusal = decode_declaration_join_outcome(&input, &encode(&input)).unwrap_err();
+        assert!(refusal
+            .to_string()
+            .contains("invalid selected declaration implementation roots"));
     }
 
     #[test]

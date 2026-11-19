@@ -187,10 +187,15 @@ declarationBinders hsc scope avails instances = do
           defaults <- collect [runtimeName name | (method,Just (name,_)) <- classOpItems clas, method == identifier]
           pure ((identifier :) <$> defaults)
       | otherwise = pure (Right [identifier])
-    runtimeIds thing@(ATyCon tycon) = case scope of
-      SelectedFacade -> pure (Right [])
-      AuthoredInterface -> collect (map runtimeIds (implicitTyThings thing) ++
-        [runtimeName name | clas <- maybe [] pure (tyConClass_maybe tycon), (_,Just (name,_)) <- classOpItems clas])
+    runtimeIds thing@(ATyCon tycon) =
+      -- A consumer can declare an instance of a selected class. GHC fills
+      -- omitted method slots from their defaults, including hidden methods.
+      let defaults = [runtimeName name | clas <- maybe [] pure (tyConClass_maybe tycon)
+            , (_,Just (name,_)) <- classOpItems clas]
+          implicit = case scope of
+            AuthoredInterface -> map runtimeIds (implicitTyThings thing)
+            SelectedFacade -> []
+      in collect (implicit ++ defaults)
     runtimeIds (AConLike (PatSynCon pat)) =
       let (matcher,_,_) = patSynMatcher pat
       in collect (map runtimeName (matcher : [builder | Just (builder,_,_) <- [patSynBuilder pat]]))

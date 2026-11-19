@@ -1,5 +1,5 @@
 {-# LANGUAGE PatternSynonyms, FunctionalDependencies, MultiParamTypeClasses, TypeFamilies, TypeFamilyDependencies #-}
-module Common (C(..), oldBool, D(..), F, J, A(..), Hidden(..), pattern HiddenView) where
+module Common (C(..), runHidden, oldBool, D(..), F, J, A(..), Hidden(..), pattern HiddenView) where
 class C a where
   c, otherC :: a -> Int
   c _ = 0
@@ -8,6 +8,9 @@ class C a where
 privateOtherDefault :: Int -> Int
 privateOtherDefault n = n + 1
 {-# NOINLINE privateOtherDefault #-}
+runHidden :: C a => a -> Int
+runHidden value = otherC value
+{-# NOINLINE runHidden #-}
 instance C Bool where c _ = 19
 oldBool :: Int
 oldBool = c True

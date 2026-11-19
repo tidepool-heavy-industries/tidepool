@@ -46,7 +46,8 @@ import System.Environment (lookupEnv)
 import System.FilePath ((</>))
 import System.IO (hClose, openTempFile)
 import System.IO.Error (isDoesNotExistError, isPermissionError, isUserError)
-import System.Process (callProcess, readProcess)
+import System.Process (callProcess, readProcess, readProcessWithExitCode)
+import System.Exit (ExitCode(..))
 import Tidepool.DeclarationJoin
 import Tidepool.ExecutionSchema (SymbolIdentity(..))
 import Tidepool.ExactHydration
@@ -129,16 +130,37 @@ declarationJoinScenario = bracket temporary removeDirectoryRecursive $ \root -> 
       exports <- liftIO $ (++) <$> interfaceExports hydrated commonIface <*> interfaceExports hydrated oldIface
       let selectedExports =
             [ group { exportChildren = filter ((== "c") . exportOccurrence) (exportChildren group) }
-            | group <- exports, exportOccurrence (exportHead group) `elem` ["Hidden","HiddenView","C"] ]
+            | group <- exports, exportOccurrence (exportHead group) `elem` ["Hidden","HiddenView","C","runHidden"] ]
           projectionOwner = mkModule (stringToUnit "main") (mkModuleName "SelectedEntries")
       projected <- liftIO $ buildJoinedInterface hydrated projectionOwner (root </> "SelectedEntries.hi")
         ifaces selectedExports (InstanceInventory [] []) fullFamilies
       liftIO $ case projected of
         Right (_, roots) -> unless
           (roots == sort [SymbolIdentity "main" "Common" "value" name Nothing
-            | name <- ["$bHiddenView","$mHiddenView","c","$dmc"]])
+            | name <- ["$bHiddenView","$mHiddenView","c","$dmc","$dmotherC","runHidden"]])
           (fail ("selected pattern, class method and abstract type issued unexpected implementations: " ++ show roots))
         Left failure -> fail ("selected declaration projection failed: " ++ show failure)
+      let onlyClass = [group { exportChildren = [] } | group <- selectedExports, exportOccurrence (exportHead group) == "C"]
+          classOwner = mkModule (stringToUnit "main") (mkModuleName "AbstractClass")
+      abstract <- liftIO $ buildJoinedInterface hydrated classOwner (root </> "AbstractClass.hi")
+        ifaces onlyClass (InstanceInventory [] []) fullFamilies
+      liftIO $ case abstract of
+        Right (_, roots) -> unless (roots == [SymbolIdentity "main" "Common" "value" name Nothing
+            | name <- ["$dmc","$dmotherC"]])
+          (fail ("abstract class must retain only its instance defaults: " ++ show roots))
+        Left failure -> fail ("abstract class projection failed: " ++ show failure)
+      liftIO $ do
+        let scratch = root </> "fresh-default"
+            flags = ["-O0","-fforce-recomp","-i" ++ root,"-hidir",scratch,"-odir",scratch,"-c"]
+        createDirectory scratch
+        callProcess "ghc" (flags ++ [root </> "FreshDefault.hs","-o",scratch </> "fresh.o"])
+        callProcess "ghc" [scratch </> "fresh.o",root </> "Common.o","-o",scratch </> "run"]
+        observed <- readProcess (scratch </> "run") [] ""
+        unless (observed == "(40,41)\n") (fail ("fresh dictionary lost its hidden default: " ++ observed))
+        (status,_,diagnostic) <- readProcessWithExitCode "ghc" (flags ++ [root </> "BadOmittedMethod.hs"]) ""
+        case status of
+          ExitFailure _ | "Variable not in scope: otherC" `isInfixOf` diagnostic -> pure ()
+          _ -> fail ("hidden sibling selector had unexpected resolution: " ++ diagnostic)
       let input = DeclarationJoinInput "paired-public-snapshot" Nothing Nothing Nothing []
             (ReservedJoin "main" "Joined" (root </> "Joined.hi")) exports selected
             [DeclarationArtifact a Nothing | a <- artifacts] fullFamilies
@@ -409,7 +431,7 @@ requireIface ifaces name = case [iface | iface <- ifaces, moduleName (mi_module 
 
 sourceFiles :: [String]
 sourceFiles = map (++ ".hs")
-  ["Common", "Old", "Public", "Conflict", "AssociatedConflict", "DataConflict", "InjectiveConflict", "FamilyOnly", "RichInventory", "AmbiguousInventory", "Consumer", "BadClass", "BadFamily", "BadAssociated", "BadFD", "Next", "NextConsumer", "BadRetraction", "BadNextClass", "BadNextFamily"]
+  ["FreshDefault","BadOmittedMethod","Common", "Old", "Public", "Conflict", "AssociatedConflict", "DataConflict", "InjectiveConflict", "FamilyOnly", "RichInventory", "AmbiguousInventory", "Consumer", "BadClass", "BadFamily", "BadAssociated", "BadFD", "Next", "NextConsumer", "BadRetraction", "BadNextClass", "BadNextFamily"]
 
 temporary :: IO FilePath
 temporary = do
