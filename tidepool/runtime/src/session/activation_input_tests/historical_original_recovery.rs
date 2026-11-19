@@ -403,7 +403,12 @@ fn run_history() {
     ));
     let cold_current =
         capture_for_recovery(&mut resident, "root/historical-original/current-capture");
-    execute_current_branches(&mut resident, &current_recipe, &current_owner);
+    execute_current_branches(
+        &mut resident,
+        &current_recipe,
+        &current_owner,
+        [current_parent, current_leaf],
+    );
     drop(current_scope);
     drop(current_recipe);
     drop(recipe);
@@ -558,7 +563,12 @@ fn run_history() {
     resident.set_run_context(resident.public_context()).unwrap();
     let recipe = InputRecipe::capture(current_preamble, effects.row().to_owned(), current_include);
     resident.bootstrap_world(&recipe);
-    execute_current_branches(&mut resident, &recipe, &cold_current);
+    execute_current_branches(
+        &mut resident,
+        &recipe,
+        &cold_current,
+        [current_parent, current_leaf],
+    );
 }
 
 fn public_owner(path: &str) -> RecoveryPublicOwner {
@@ -621,6 +631,7 @@ fn execute_current_branches(
     resident: &mut TestSession,
     recipe: &InputRecipe,
     publication: &RecoveryPublicOwner,
+    issued: [tidepool_toolchain::artifact_inventory::NativeGroupBinding; 2],
 ) {
     let branches = [
         ("g", "h", "currentResult", 99),
@@ -652,6 +663,18 @@ fn execute_current_branches(
                 let direct = named("HistoricalOriginalG", entry).expect("selected current entry");
                 let leaf = named("HistoricalOriginalH", implementation)
                     .expect("selected current implementation");
+                let observed = [direct.binding(), leaf.binding()];
+                assert_eq!(
+                    observed.map(|group| group.binding),
+                    issued.map(|group| group.binding),
+                    "the consumer must retain the current finite producer's group issuers"
+                );
+                if index == 0 {
+                    assert_eq!(
+                        observed, issued,
+                        "the finite producer selected these exact groups"
+                    );
+                }
                 assert!(direct.imports().iter().any(|import| matches!(import, SelectedNativeImport::Source { binding, .. } if *binding == leaf.binding())));
                 assert!(named("HistoricalOriginalG", other_entry).is_none());
                 assert!(named("HistoricalOriginalH", other_implementation).is_none());
