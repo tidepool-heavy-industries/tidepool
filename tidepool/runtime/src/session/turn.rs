@@ -7428,10 +7428,26 @@ mod tests {
         };
         std::fs::write(&support, body).unwrap();
         let original = capture();
+        let replay = capture();
         std::fs::write(&support, body.replace("41", "42")).unwrap();
         let changed = capture();
         let mut originals = Vec::new();
-        for (recipe, expected) in [(&original, 41), (&changed, 42)] {
+        let mut versions = Vec::new();
+        for (recipe, expected, warm) in [
+            (&original, 41, false),
+            (&replay, 41, true),
+            (&changed, 42, false),
+        ] {
+            let version = std::cell::OnceCell::new();
+            let observe_work = |_: &tidepool_toolchain::checked_cell::CellProgram, ledger: &str| {
+                version
+                    .set(scaling_tests::assert_dependency_work(
+                        ledger,
+                        "CheckedTiny",
+                        warm,
+                    ))
+                    .unwrap();
+            };
             let root = tempfile::tempdir().unwrap();
             let lib = SessionLib::open(
                 tidepool_repr::SessionId(997),
@@ -7461,7 +7477,7 @@ mod tests {
                 "tinyRead <- pure (\\() -> CheckedTiny.tinyValue)",
                 CellDeclarationExpectation::Total(0),
                 &ScalePublication::Ephemeral,
-                AuthorityChecks::Configured,
+                AuthorityChecks::CompilerWork(&observe_work),
                 &SourceImports::from_specs(["qualified CheckedTiny"]),
                 None,
                 |program| {
@@ -7484,10 +7500,16 @@ mod tests {
                                 && descriptor.id == tiny.binding().binding.artifact()
                         })
                         .unwrap();
+                    eprintln!(
+                        "checked-tiny native_origin={:?} original={:?} expected_value={expected}",
+                        tiny.group().origin(),
+                        original.id
+                    );
                     originals.push(original);
                 },
             )
             .unwrap();
+            versions.push(version.into_inner().unwrap());
             let installed = resident.current_binding_in(public, "tinyRead").unwrap().0;
             let check = format!("tinyChecked <- if tinyRead () == {expected} then pure () else error \"wrong support value\"");
             scaling_tests::try_execute_cell_with_recipe_observed(
@@ -7516,8 +7538,16 @@ mod tests {
             )
             .unwrap();
         }
+        assert_eq!(
+            versions[0], versions[1],
+            "reacquired identical sources must match the finalized compiler version"
+        );
         assert_ne!(
-            originals[0].product_sha256, originals[1].product_sha256,
+            versions[0], versions[2],
+            "edited source must miss and receive a new compiler version"
+        );
+        assert_ne!(
+            originals[0].product_sha256, originals[2].product_sha256,
             "changed support must issue changed native code"
         );
     }

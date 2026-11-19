@@ -4445,7 +4445,11 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
     let imports = SourceImports::from_specs(["qualified SessionBodyDemandSupport"]);
     let cold_probe = |_: &tidepool_toolchain::checked_cell::CellProgram, ledger: &str| {
         cold_version
-            .set(assert_retained_dependency_work(ledger, false))
+            .set(assert_dependency_work(
+                ledger,
+                "SessionBodyDemandSupport",
+                false,
+            ))
             .unwrap();
     };
     execute(
@@ -4468,7 +4472,7 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
             "the checked stage must demand the genuine retained seed"
         );
         assert_eq!(
-            &assert_retained_dependency_work(ledger, true),
+            &assert_dependency_work(ledger, "SessionBodyDemandSupport", true),
             cold_version.get().unwrap()
         );
     };
@@ -4492,12 +4496,12 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
         .is_some());
 }
 
-fn assert_retained_dependency_work(ledger: &str, warm: bool) -> String {
+pub(super) fn assert_dependency_work(ledger: &str, module: &str, warm: bool) -> String {
     let rows = ledger
         .lines()
         .filter_map(|line| line.strip_prefix("tidepool-reuse "))
         .map(|row| serde_json::from_str::<serde_json::Value>(row).unwrap())
-        .filter(|row| row["unit"] == "main" && row["module"] == "SessionBodyDemandSupport")
+        .filter(|row| row["unit"] == "main" && row["module"] == module)
         .collect::<Vec<_>>();
     let mut version = None;
     for stage in ["source_frontend", "finalized_core"] {
