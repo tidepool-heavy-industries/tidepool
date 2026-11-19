@@ -2724,7 +2724,7 @@ async fn host_owned(
     let settled = settle_host_completion(result, &options, generation);
     if let Err(HostCommandError::IntentionalDrain { receipt, retained }) = &settled {
         if let Some(error) = retained {
-            tracing::warn!(run_id = %options.run_id, receipt = %receipt.display(), %error, "Exomonad actor host intentionally drained with retained cleanup");
+            tracing::warn!(run_id = %options.run_id, receipt = %receipt.display(), %error, "Exomonad actor host intentionally drained after a failure");
         } else {
             tracing::info!(run_id = %options.run_id, receipt = %receipt.display(), "Exomonad actor host intentionally drained");
         }
