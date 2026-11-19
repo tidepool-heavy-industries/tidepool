@@ -1808,7 +1808,7 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
     requireCorrupt (Just "world declaration facade has another selected interface artifact") "world-crossed-declaration-interface"
       (packet 6 (restorationWithLexical 6 context primary emptyBinding changedRoot)
         primary changedPairs base [] acquisition emptyBinding)
-    interface <- worldFixturePrimaryInterface blockPairs primary (unit,name)
+    (hasOriginal,interface,selection) <- worldFixturePrimaryBinding blockPairs primary (unit,name)
     let row digest = TList [text unit,text name,TBytes digest,TBytes (encodeDeclarationExports [])]
         requestSurface specs rows = encode (TList [TString "TPCWLEX3",TList [],TNull
           ,TList [TInt 0,text observationFragment,TList (map text specs),TNull],TList rows])
@@ -1821,6 +1821,27 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
       root <- worldFixtureCID body
       pairs <- reachable [primary,emptyBinding,root] ((root,body):blockPairs)
       requireCorrupt (Just reason) ("world-request-facade-" ++ label)
+        (packet 6 (restorationWithLexical 6 context primary emptyBinding root)
+          primary pairs base [] acquisition emptyBinding)
+    let installed moduleName artifact selected = TList [text unit,text moduleName,TBytes artifact,TBytes selected]
+        goodRow = installed name interface selection
+        imported = "import " ++ name
+        surface lines' rows = encode (TList [TString "TPCWLEX4",TList (map text lines'),TNull,TNull,TList [],TList rows])
+        wrongBinding = "installed declaration facade differs from its selected interface-only binding"
+        wrongRole = if hasOriginal then wrongBinding else "protected declaration facade lacks its selected lexical Join"
+        missing = "NeverSelected"
+    forM_ [("empty",surface [imported] [],"empty installed declaration projection")
+          ,("duplicate",surface [imported] [goodRow,goodRow],"unordered or repeated installed declaration owners")
+          ,("unimported",surface [] [goodRow],"installed declaration facade lacks its published source import")
+          ,("qualified-only",surface ["import qualified " ++ name] [goodRow],"installed declaration facade lacks its published source import")
+          ,("absent",surface ["import " ++ missing] [installed missing interface selection],"world declaration facade has no primary selected role")
+          ,("artifact",surface [imported] [installed name (BS.map (xor 1) interface) selection],wrongBinding)
+          ,("selection",surface [imported] [installed name interface (BS.map (xor 1) selection)],wrongBinding)
+          ,("ordinary-role",surface [imported] [goodRow],wrongRole)
+          ] $ \(label,body,reason) -> do
+      root <- worldFixtureCID body
+      pairs <- reachable [primary,emptyBinding,root] ((root,body):blockPairs)
+      requireCorrupt (Just reason) ("world-installed-facade-" ++ label)
         (packet 6 (restorationWithLexical 6 context primary emptyBinding root)
           primary pairs base [] acquisition emptyBinding)
   withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> scopedRunGhc compiler $ do
@@ -2178,23 +2199,27 @@ worldFixtureField _ _ = fail "world fixture needs its descriptor map"
 
 worldFixturePrimaryInterface :: [(BS.ByteString,BS.ByteString)] -> BS.ByteString
   -> (String,String) -> IO BS.ByteString
-worldFixturePrimaryInterface pairs primary (unit,name) = do
+worldFixturePrimaryInterface pairs primary owner = do
+  (_,artifact,_) <- worldFixturePrimaryBinding pairs primary owner
+  pure artifact
+
+worldFixturePrimaryBinding :: [(BS.ByteString,BS.ByteString)] -> BS.ByteString
+  -> (String,String) -> IO (Bool,BS.ByteString,BS.ByteString)
+worldFixturePrimaryBinding pairs primary (unit,name) = do
   selected <- worldFixtureHamtRows pairs primary
-  interfaces <- fmap concat $ forM selected $ \(owner,reference) -> do
+  bindings <- fmap concat $ forM selected $ \(owner,reference) -> do
     actualUnit <- worldFixtureField "unit" owner
     actualModule <- worldFixtureField "module" owner
     if (actualUnit,actualModule) /= (TString (T.pack unit),TString (T.pack name)) then pure [] else do
       fact <- worldFixtureLink reference >>= worldFixtureBlock pairs
       case fact of
-        TList [TString "TPCWPRIMARY2",TList (_:interface:_),_] -> do
-          artifact <- worldFixtureField "artifact" interface
-          case artifact of
-            TList values -> pure [BS.pack [fromIntegral value | TInt value <- values]]
-            _ -> fail "actual selected primary omitted its interface artifact identity"
+        TList [TString "TPCWPRIMARY2",TList (TInt kind:interface:_),_] -> do
+          (artifact,selection) <- worldValueBindingOrder interface
+          pure [(kind == 1,artifact,selection)]
         _ -> fail "lexical control needs an actual selected primary variant"
-  case interfaces of
-    [value] | BS.length value == 32 -> pure value
-    _ -> fail "lexical control needs one actual selected interface artifact"
+  case bindings of
+    [binding] -> pure binding
+    _ -> fail "lexical control needs one actual selected interface binding"
 
 worldFixtureHamtRows :: [(BS.ByteString,BS.ByteString)] -> BS.ByteString -> IO [(Term,Term)]
 worldFixtureHamtRows pairs root = worldFixtureBlock pairs root >>= \term -> case term of
