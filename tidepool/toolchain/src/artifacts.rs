@@ -9197,6 +9197,41 @@ mod module_product_tests {
 
     #[test]
     #[ignore = "requires the matched Haskell worker and frontend"]
+    fn cold_cached_candidate_uses_its_issued_package_interfaces() {
+        use crate::certified_products::ProductOrigin;
+
+        let root = test_support::compiler_input_directory().unwrap();
+        let source = root.path().join("PackageConsumer.hs");
+        std::fs::write(&source, "module PackageConsumer where\nimport Data.Char (toUpper)\n{-# NOINLINE convert #-}\nconvert :: Char -> Char\nconvert c = toUpper c\n").unwrap();
+        let include = [root.path().to_path_buf()];
+        let compile = |suffix| {
+            let wrapper = format!("module Wrapper where\nimport PackageConsumer\nvalue = convert 'a'\n-- {suffix}\n");
+            crate::artifacts::test_support::compile_targets(&wrapper, &["value"], &include, |_, _, _| {})
+        };
+        let first = compile(1).unwrap();
+        assert!(first.certified_groups.iter().any(|group|
+            group.owner().module == "PackageConsumer" && group.origin() == ProductOrigin::Fresh));
+        let product = first.recovery_products.iter().find(|product|
+            product.owner().module == "PackageConsumer").unwrap();
+        let selected = certified_products::inherited_package_witnesses_with_validation(
+            std::slice::from_ref(product),
+            &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
+        ).unwrap();
+        assert!(!selected.is_empty(), "producer must actually select package interfaces");
+        for witness in selected.values() {
+            // Diagnostic mode can retain the issuing transaction's scratch.
+            if witness.selected_path.exists() {
+                std::fs::remove_file(&witness.selected_path).unwrap();
+            }
+        }
+        drop(first);
+        let next = compile(2).expect("reopen cached HOME with its retained package interface tokens");
+        assert!(next.certified_groups.iter().any(|group|
+            group.owner().module == "PackageConsumer" && group.origin() == ProductOrigin::Cached));
+    }
+
+    #[test]
+    #[ignore = "requires the matched Haskell worker and frontend"]
     fn real_worker_products_survive_the_production_compile_front_door() {
         let root =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/haskell/test-prepared-stg");
