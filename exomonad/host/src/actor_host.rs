@@ -2079,12 +2079,11 @@ async fn run_owned(
             )
         }) {
             Ok(prepared) => prepared,
-            Err(failure) => {
-                return Err(Box::<dyn std::error::Error>::from(
-                    failure
-                        .release_settled_draft(APPLICATION_SHUTDOWN_TIMEOUT)
-                        .await,
-                ))
+            Err(mut failure) => {
+                failure
+                    .release_settled_draft(APPLICATION_SHUTDOWN_TIMEOUT)
+                    .await;
+                return Err(Box::<dyn std::error::Error>::from(failure));
             }
         };
         let prior_actor_records = actor_recovery.records().await?;

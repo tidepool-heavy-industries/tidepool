@@ -18,7 +18,7 @@ async fn confirmed_post_factory_failure_releases_its_unpublished_host_lease(
     let run = tempfile::tempdir().unwrap();
     let anchor = tidepool_atomic_write::DirectoryAnchor::open_existing(run.path()).unwrap();
     let lease = HostIncarnationLease::claim(&anchor).unwrap();
-    let failure = exomonad_actor::CompilerPreparationOwner::new()
+    let mut report = exomonad_actor::CompilerPreparationOwner::new()
         .prepare_resident_root(|_| Ok((descriptor, machine, program, None, lease)))
         .err()
         .expect("a foreign root placement must refuse after the factory returns");
@@ -28,7 +28,7 @@ async fn confirmed_post_factory_failure_releases_its_unpublished_host_lease(
             .kind(),
         std::io::ErrorKind::WouldBlock
     );
-    let report = failure.release_settled_draft(Duration::from_secs(5)).await;
+    report.release_settled_draft(Duration::from_secs(5)).await;
     assert!(
         report.to_string().contains("root recipe placement differs"),
         "{report}"

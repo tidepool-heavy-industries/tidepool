@@ -81,7 +81,7 @@ impl<H, O, T> ResidentRootPreparationFailure<H, O, T> {
 
     /// Keep an unsettled machine and its compiler owner together. Once its
     /// ENDs settle, the error no longer needs to own the unpublished machine.
-    pub async fn release_settled_draft(mut self, timeout: std::time::Duration) -> Self {
+    pub async fn release_settled_draft(&mut self, timeout: std::time::Duration) {
         if self
             .cleanup()
             .wait_for_settlement(timeout)
@@ -90,7 +90,6 @@ impl<H, O, T> ResidentRootPreparationFailure<H, O, T> {
         {
             self.draft.take();
         }
-        self
     }
 }
 
