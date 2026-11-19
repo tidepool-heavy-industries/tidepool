@@ -614,7 +614,7 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
     assert!(matches!(
         reopened.publish_recovered_source_bootstrap(bootstrap, foreign),
         Err(SessionError::SourceAdmission(
-            SourceAdmissionError::ForeignTransaction
+            SourceAdmissionError::DifferentOriginalSource
         ))
     ));
     assert_eq!(reopened.public_visibility_snapshot_in(scope), before);

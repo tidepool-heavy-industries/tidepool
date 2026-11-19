@@ -4061,7 +4061,7 @@ impl PersistentSession {
         let scope = self.validate_durable_public_bootstrap(&bootstrap)?.scope;
         let target = self.source_lease_in(scope)?;
         if !Arc::ptr_eq(target.original_source(), &installed.origin) {
-            return Err(super::SourceAdmissionError::ForeignTransaction.into());
+            return Err(super::SourceAdmissionError::DifferentOriginalSource.into());
         }
         let tip = self
             .lib()
