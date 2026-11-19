@@ -1189,11 +1189,13 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                   Right (rest,TList [TString "TPCERT",TInt 14,TList
                     [TString "segment-originals",TList modules,_,TList witnesses,_,_,_,_,_]])
                     | BL.null rest -> do
-                      let references = Set.fromList
-                            [index | TList fields <- modules
-                            , TList groups <- take 1 (drop 8 fields)
-                            , TList [_,TList globals] <- groups
-                            , TInt index <- globals]
+                      references <- fmap (Set.fromList . concat . concat) $ forM modules $ \entry -> case entry of
+                        TList [_,_,_,_,_,_,_,_,TList groups,_] -> forM groups $ \group -> case group of
+                          TList [TInt _,TList globals,_] -> forM globals $ \global -> case global of
+                            TInt index -> pure index
+                            _ -> fail "stage group has a malformed witness index"
+                          _ -> fail "stage has a malformed typed HOME group"
+                        _ -> fail "stage has a malformed HOME module"
                       unless (references == Set.fromList [0 .. length witnesses - 1])
                         (fail "stage validation added witnesses outside emitted HOME groups")
                   _ -> fail "stage validation changed the original-only certificate shape"
