@@ -497,6 +497,12 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
     );
     assert!(selected[0].same_publication_birth(&accepted_selection));
     let history = &resident.state.lib().tips[&execution.private_scope()].native_sources;
+    let competing = history.selected_publications(std::slice::from_ref(&rival_selection));
+    assert_eq!(competing.len(), 1);
+    assert!(Arc::ptr_eq(
+        competing[0].origin.as_ref().unwrap(),
+        rival_issuer.original_source()
+    ));
     let forwarded = history.selected_publications(selected);
     assert_eq!(forwarded.len(), 1);
     assert!(Arc::ptr_eq(
@@ -522,6 +528,14 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
             if group.sites().next().is_none() {
                 continue;
             }
+            assert!(Arc::ptr_eq(
+                history
+                    .select(&group, &competing)
+                    .original()
+                    .unwrap()
+                    .unwrap(),
+                rival_issuer.original_source(),
+            ));
             assert!(
                 group.supplied_by(&accepted_selection) && group.supplied_by(&rival_selection),
                 "both acquired births contain the same protected-source carrier"
