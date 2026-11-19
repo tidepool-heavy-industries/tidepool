@@ -113,7 +113,7 @@ impl ResponsesTransport for Provider {
         let crash_output_observed = self.phase == "crash"
             && index > 0
             && request.input.iter().any(|item| {
-                item.0["call_id"] == "crash-0" && item.0["type"] == "custom_tool_call_output"
+                item.0["call_id"] == "crash-0" && item.0["type"] == "function_call_output"
             });
         if (index > 0 && self.phase != "crash") || crash_output_observed {
             let previous = if self.phase == "crash" {
@@ -125,7 +125,7 @@ impl ResponsesTransport for Provider {
                 .input
                 .iter()
                 .find(|item| {
-                    item.0["call_id"] == previous && item.0["type"] == "custom_tool_call_output"
+                    item.0["call_id"] == previous && item.0["type"] == "function_call_output"
                 })
                 .ok_or_else(|| {
                     self.failure(format!("successor omitted exact completed call {previous}"))
@@ -160,8 +160,14 @@ impl ResponsesTransport for Provider {
             _ => None,
         };
         let items = match code {
-            Some(input) => vec![Item(
-                json!({"type":"custom_tool_call", "call_id":format!("{}-{index}", self.phase), "name":if matches!(self.phase.as_str(), "crash" | "uncertain") { "haskell" } else { "haskell_sync" }, "async":matches!(self.phase.as_str(), "crash" | "uncertain"), "input":input}),
+            Some(input) => vec![crate::actor_host::test_campaign::scripted_tool_call(
+                &format!("{}-{index}", self.phase),
+                if matches!(self.phase.as_str(), "crash" | "uncertain") {
+                    "haskell"
+                } else {
+                    "haskell_sync"
+                },
+                harness::item::ToolInput::Function(json!({"source": input})),
             )],
             None => {
                 write_json(
@@ -824,7 +830,7 @@ fn projected_operation_output(
         .history
         .iter()
         .filter(|(_, _, item)| {
-            item.0["type"] == "custom_tool_call" && item.0["call_id"] == operation.call.0
+            item.0["type"] == "function_call" && item.0["call_id"] == operation.call.0
         })
         .collect::<Vec<_>>();
     let [(request, _, _)] = calls.as_slice() else {
@@ -841,7 +847,7 @@ fn projected_operation_output(
         .history
         .into_iter()
         .filter_map(|(_, _, item)| {
-            (item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == operation.call.0)
+            (item.0["type"] == "function_call_output" && item.0["call_id"] == operation.call.0)
                 .then_some(item)
         })
         .collect::<Vec<_>>();
@@ -1147,7 +1153,7 @@ async fn outer_host_stop_and_crash_restore_accepted_source_and_selected_account_
         resumed
             .input
             .iter()
-            .filter(|item| item.0["call_id"] == "crash-0" && item.0["type"] == "custom_tool_call")
+            .filter(|item| item.0["call_id"] == "crash-0" && item.0["type"] == "function_call")
             .count(),
         1
     );

@@ -7,7 +7,7 @@ use exomonad_tool::{
 use serde_json::Value;
 
 /// Scripted provider calls use the same flat function contract as production.
-pub(super) fn scripted_tool_call(
+pub(crate) fn scripted_tool_call(
     call_id: &str,
     name: &str,
     input: harness::item::ToolInput,
