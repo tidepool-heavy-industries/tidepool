@@ -2,6 +2,7 @@
 import sys
 import tempfile
 import unittest
+from uuid import uuid4
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,6 +11,76 @@ from agent_sharing import campaign
 
 
 class CampaignTests(unittest.TestCase):
+    def admit(self, root, slot, run_id=None):
+        run_id = run_id or str(uuid4())
+        work = root / "trials" / slot["slot"]
+        work.mkdir(parents=True, exist_ok=True)
+        admissions = root / "admissions"
+        admissions.mkdir(exist_ok=True)
+        campaign.write(admissions / (slot["slot"] + ".json"), {
+            "scenario": slot["scenario"], "run_id": run_id, "run_root": str(root / run_id),
+            "workspace_path": str(work / "workspace")})
+        return run_id
+
+    def pass_result(self, root, slot):
+        run_id = self.admit(root, slot)
+        result = {**slot, "run_id": run_id, "status": "passed", "passed": True,
+                  "started": 1, "capacity_released": True, "cleanup": "confirmed",
+                  "verification": {"scenario": slot["scenario"], "run_id": run_id,
+                      "passed": True, "status": "passed", "semantic": "passed",
+                      "autonomous": True, "cleanup": "confirmed"}}
+        campaign.write(root / "trials" / slot["slot"] / "result.json", result)
+        return result
+
+    def test_cross_slot_or_unverified_pass_is_refused_before_scheduling(self):
+        for corruption, reason in (("copied", "scheduled slot"), ("stale", "external admission"),
+                                   ("duplicate_unfinished", "share admitted run"),
+                                   ("assisted", "verified autonomous")):
+            with self.subTest(corruption=corruption), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                slots = campaign.schedule(31)
+                first, second = slots[:2]
+                manifest = {"source": "rev", "slots": slots, "entrypoint": "/exomonad"}
+                campaign.write(root / "campaign.json", manifest)
+                result = self.pass_result(root, first)
+                if corruption == "duplicate_unfinished":
+                    self.admit(root, second, result["run_id"])
+                elif corruption == "copied":
+                    self.admit(root, second)
+                    campaign.write(root / "trials" / second["slot"] / "result.json", result)
+                else:
+                    if corruption == "stale":
+                        result["run_id"] = str(uuid4())
+                    else:
+                        result["verification"]["autonomous"] = False
+                    campaign.write(root / "trials" / first["slot"] / "result.json", result)
+                with self.assertRaisesRegex(ValueError, reason):
+                    campaign.report(root)
+                with (patch.object(campaign, "frozen_inputs", return_value=manifest),
+                      patch.object(campaign, "run_slot") as execute):
+                    with self.assertRaisesRegex(ValueError, reason):
+                        campaign.run_campaign(root, root / "pkg", root / "config", 31)
+                execute.assert_not_called()
+
+    def test_cached_pass_reconciles_original_owner_before_reuse(self):
+        slot = campaign.schedule(31)[0]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            result = self.pass_result(root, slot)
+            work = root / "trials" / slot["slot"]
+            (work / "init.log").touch()
+            (work / "trial.json").touch()
+            entry = root / "entry"
+            with patch("agent_sharing.host.stop", side_effect=TimeoutError):
+                with self.assertRaises(TimeoutError):
+                    campaign.run_slot(root, slot, entry, root / "config", "digest")
+            campaign.write(work / "stop.json", {"schema": 1, "operation": "stop",
+                "kind": "exomonad-lifecycle", "result": {"outcome": "succeeded", "value": {
+                    "kind": "stopped", "run_id": result["run_id"], "run_root": str(root / result["run_id"])}}})
+            with patch("agent_sharing.host.stop") as stop:
+                self.assertEqual(campaign.run_slot(root, slot, entry, root / "config", "digest"), result)
+                stop.assert_called_once_with(work, entry)
+
     def test_resume_settles_all_possible_hosts_before_launching(self):
         slots = campaign.schedule(31)
         with tempfile.TemporaryDirectory() as temp:
@@ -47,6 +118,9 @@ class CampaignTests(unittest.TestCase):
             for slot, status in zip(slots, ("passed", "timeout", "launch_failed")):
                 path = root / "trials" / slot["slot"]
                 path.mkdir(parents=True)
+                if status == "passed":
+                    self.pass_result(root, slot)
+                    continue
                 campaign.write(path / "result.json", {**slot, "status": status, "started": 1,
                     "cleanup": "confirmed" if status == "passed" else "unknown",
                     "passed": status == "passed"})

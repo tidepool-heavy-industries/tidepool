@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import traceback
+from uuid import UUID
 
 SCENARIOS = ("diamond", "nested", "callable", "declaration", "shared_worker")
 BLOCKS = 6
@@ -109,6 +110,58 @@ def drive_before(scenario, root, remaining):
                 raise
 
 
+def slot_evidence(campaign, slot):
+    key, scenario = slot["slot"], slot["scenario"]
+    root = campaign / "trials" / key
+    path = campaign / "admissions" / f"{key}.json"
+    admission = read(path) if path.exists() else None
+    run_id = None
+    if path.exists():
+        if not isinstance(admission, dict):
+            raise ValueError(f"{key}: invalid external admission")
+        run_id = admission.get("run_id")
+        if (not isinstance(run_id, str) or str(UUID(run_id)) != run_id or admission.get("scenario") != scenario
+                or admission.get("workspace_path") != str((root / "workspace").resolve())
+                or not root.is_dir()):
+            raise ValueError(f"{key}: admission differs from scheduled slot")
+    result_path = root / "result.json"
+    result = read(result_path) if result_path.exists() else None
+    if result_path.exists():
+        if not isinstance(result, dict):
+            raise ValueError(f"{key}: invalid stored result")
+        if any(type(result.get(k)) is not type(slot[k]) or result[k] != slot[k]
+               for k in ("slot", "block", "scenario")):
+            raise ValueError(f"{key}: result differs from scheduled slot")
+        if result.get("run_id") != run_id:
+            raise ValueError(f"{key}: result run differs from external admission")
+        passed = result.get("passed")
+        if type(passed) is not bool or passed != (result.get("status") == "passed"):
+            raise ValueError(f"{key}: inconsistent pass status")
+        if passed:
+            verified = result.get("verification") or {}
+            if (run_id is None or verified.get("passed") is not True
+                    or verified.get("status") != "passed" or verified.get("semantic") != "passed"
+                    or verified.get("run_id") != run_id or verified.get("scenario") != scenario
+                    or verified.get("autonomous") is not True or verified.get("cleanup") != "confirmed"
+                    or result.get("cleanup") != "confirmed" or result.get("capacity_released") is not True):
+                raise ValueError(f"{key}: pass lacks matching verified autonomous result and cleanup")
+    return run_id, result
+
+
+def campaign_evidence(campaign, slots):
+    owners = {}
+    results = {}
+    for slot in slots:
+        run_id, result = slot_evidence(campaign, slot)
+        key = slot["slot"]
+        if run_id is not None:
+            if run_id in owners:
+                raise ValueError(f"{key} and {owners[run_id]} share admitted run {run_id}")
+            owners[run_id] = key
+        results[key] = result
+    return results
+
+
 def run_slot(campaign, slot, entry, config, config_sha256):
     from .evidence import verify_trial
     from .host import start, stop
@@ -119,9 +172,16 @@ def run_slot(campaign, slot, entry, config, config_sha256):
     result_path = root / "result.json"
     admission_path = campaign / "admissions" / f"{key}.json"
     if result_path.exists():
-        previous = read(result_path)
+        run_id, previous = slot_evidence(campaign, slot)
+        if run_id and not ((root / "trial.json").is_file() and (root / "init.log").is_file()):
+            raise ValueError(f"{key}: admitted host lacks local lifecycle coordinates")
+        stop(root, entry)
+        if run_id:
+            from .evidence import lifecycle
+            settled = lifecycle(root, "stop", read(admission_path))
+            if settled.get("outcome") == "failed":
+                raise ValueError(f"{key}: owner did not confirm release")
         if previous.get("capacity_released") is not True:
-            stop(root, entry)
             previous["capacity_released"] = True
             write(result_path, previous)
         return previous
@@ -233,6 +293,7 @@ def run_campaign(campaign, package_path, config, seed):
             shutil.copyfile(package["descriptor"], descriptor)
             write(campaign / "package.json", {**package, "descriptor": str(descriptor)})
             write(manifest, selection)
+        campaign_evidence(campaign, selection["slots"])
         entry = Path(selection["entrypoint"])
 
         def execute(slot):
@@ -269,13 +330,16 @@ def run_campaign(campaign, package_path, config, seed):
 
 def report(campaign):
     manifest = read(campaign / "campaign.json")
+    stored = campaign_evidence(campaign, manifest["slots"])
     slots = []
     totals = {case: Counter() for case in SCENARIOS}
     for slot in manifest["slots"]:
         root = campaign / "trials" / slot["slot"]
         path = root / "result.json"
-        result = read(path) if path.exists() else {
-            **slot, "status": "unfinished" if root.exists() else "not_started", "passed": False}
+        result = stored[slot["slot"]]
+        if result is None:
+            result = {
+                **slot, "status": "unfinished" if root.exists() else "not_started", "passed": False}
         if not path.exists() and (root / "attempt.json").is_file():
             result["started"] = read(root / "attempt.json")["started"]
             result["cleanup"] = "unknown"
