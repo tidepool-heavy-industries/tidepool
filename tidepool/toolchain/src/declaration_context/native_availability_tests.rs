@@ -13532,12 +13532,23 @@ pub(super) fn native_context(product: &CertifiedRecoveryProduct) -> Arc<ExactDec
 #[test]
 fn dependency_permission_follows_the_selected_group_issuer_across_restored_offers() {
     let child = product("AcquiredChild", 81);
-    let parent = dependent_product(
-        "AcquiredParent",
-        82,
-        vec![(3, vec![source_import(&child, 7)])],
-    );
     let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256();
+    let parent_module =
+        tidepool_repr::SessionModule::lib(tidepool_repr::Generation(1)).module_name();
+    let parent = crate::certified_products::fixture_native_declaration_product(
+        crate::certified_products::tests::original_groups_fixture_in_unit_with_sites(
+            "main",
+            &parent_module,
+            vec![(3, vec![source_import(&child, 7)])],
+            82,
+            &BTreeMap::new(),
+            parent_module.as_bytes().to_vec(),
+            &BTreeMap::new(),
+            &[],
+        ),
+        producer,
+        1,
+    );
     let issue = || {
         let inventory = ArtifactInventory::default();
         let entries = recovered_witness_fixtures(&[parent.clone(), child.clone()])
@@ -13632,6 +13643,56 @@ fn dependency_permission_follows_the_selected_group_issuer_across_restored_offer
         ],
         "only the matching parent can supply the exact child group, alone or in either merge order"
     );
+
+    let context = ExactDeclarationContext::empty()
+        .extend_issued_compiler_support(&parent_a)
+        .unwrap();
+    let restored = restore_fixture_support_in_view(&context, parent_a.artifacts().clone()).unwrap();
+    for source in [&parent_a, &restored] {
+        let authorized = source.native_availability().issued_row(parent_id).unwrap();
+        let backing = source.native_availability().issued_row(child_id).unwrap();
+        let issuer = authorized.contributions[0].offer();
+        assert!(!issuer.same_issuance(second.contributions[0].offer()));
+        for (parents, has_issuer) in [
+            (vec![authorized], true),
+            (vec![&second], false),
+            (vec![authorized, &second], true),
+            (vec![&second, authorized], true),
+        ] {
+            let rows = RequestNativeAvailability::from_issued_rows(
+                parents.into_iter().chain([backing]).cloned(),
+            )
+            .unwrap();
+            let facade = rows
+                .for_facade_implementations(
+                    source.compiler_roles(),
+                    source.artifacts(),
+                    &BTreeSet::new(),
+                )
+                .unwrap();
+            for (id, ordinal) in [(parent_id, 3), (child_id, 7)] {
+                let grants = facade
+                    .issued_row(id)
+                    .into_iter()
+                    .flat_map(|row| row.contributions.iter())
+                    .flat_map(|grant| {
+                        grant
+                            .original_groups(id)
+                            .map(move |binding| (binding.original_ordinal, grant.offer()))
+                    })
+                    .collect::<Vec<_>>();
+                if has_issuer {
+                    assert!(matches!(grants.as_slice(), [(actual, offer)] if *actual == ordinal && offer.same_issuance(issuer)),
+                        "the exported root and its dependency must keep the selected facade issuer for ordinal {ordinal}");
+                } else {
+                    assert!(
+                        grants.is_empty(),
+                        "a recorded-equal rival cannot grant facade ordinal {ordinal}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
