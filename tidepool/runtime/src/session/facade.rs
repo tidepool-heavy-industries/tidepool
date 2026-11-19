@@ -733,7 +733,7 @@ mod tests {
 
         let reopened_context = reopened.lib().current_exact_context_in(restored).unwrap();
         use crate::session::resident::world_cell_test_support::{
-            bootstrap_world_for, execute_fixture_cell_for, source_action_with_original,
+            bootstrap_public_world_for, execute_fixture_cell_for, source_action_with_original,
             FixtureOutput, InputRecipe,
         };
         use crate::session::{
@@ -754,12 +754,12 @@ mod tests {
                 ..SessionRunContext::ROOT
             })
             .unwrap();
-        bootstrap_world_for(&mut resident, &recipe, &lease);
+        bootstrap_public_world_for(&mut resident, &recipe, &lease, Some(&captured_owner));
         let execution = Arc::new(
             source_action_with_original(
                 &mut resident,
                 lease.original_source().clone(),
-                |resident, _| resident.begin_private_execution(restored),
+                |resident, _| resident.begin_durable_private_execution(&captured_owner, restored),
             )
             .unwrap(),
         );
