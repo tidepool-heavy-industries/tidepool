@@ -163,7 +163,7 @@ def campaign_evidence(campaign, slots):
 
 
 def run_slot(campaign, slot, entry, config, config_sha256):
-    from .evidence import verify_trial
+    from .evidence import preserve_attempt_stop, verify_trial
     from .host import start, stop
     from .observations import observe
 
@@ -173,18 +173,13 @@ def run_slot(campaign, slot, entry, config, config_sha256):
     admission_path = campaign / "admissions" / f"{key}.json"
     if result_path.exists():
         run_id, previous = slot_evidence(campaign, slot)
-        if run_id and not ((root / "trial.json").is_file() and (root / "init.log").is_file()):
-            raise ValueError(f"{key}: admitted host lacks local lifecycle coordinates")
-        stop(root, entry)
-        if run_id:
-            from .evidence import lifecycle
-            settled = lifecycle(root, "stop", read(admission_path))
-            if settled.get("outcome") == "failed":
-                raise ValueError(f"{key}: owner did not confirm release")
-        if previous.get("capacity_released") is not True:
-            previous["capacity_released"] = True
-            write(result_path, previous)
-        return previous
+        admitted = read(admission_path) if run_id else None
+        stop(root, entry, admitted=admitted)
+        if admitted:
+            previous = reported_attempt(root, admitted, previous)
+        # The stored verdict describes the original attempt. The latest stop
+        # receipt establishes current capacity independently of that verdict.
+        return {**previous, "capacity_released": True}
     resumed = root.exists()
     root.mkdir(mode=0o700, exist_ok=True)
     start_time = time.time()
@@ -221,7 +216,7 @@ def run_slot(campaign, slot, entry, config, config_sha256):
     finally:
         work_finished = time.monotonic()
         try:
-            stop(root, entry)
+            stop(root, entry, admitted=admission)
             result["capacity_released"] = True
         except Exception:
             (root / "stop-error.log").write_text(traceback.format_exc())
@@ -229,6 +224,7 @@ def run_slot(campaign, slot, entry, config, config_sha256):
     if not resumed and work_finished > deadline:
         result["status"] = "timeout"
     if admission:
+        preserve_attempt_stop(root)
         from .autonomy import capture
         try:
             capture(root, admission["run_id"])
@@ -237,6 +233,9 @@ def run_slot(campaign, slot, entry, config, config_sha256):
         result["run_id"] = admission["run_id"]
         try:
             verified = verify_trial(root, admission_path)
+            result["attempt_stop"] = original_settlement(root, admission)
+            if verified["passed"] and result["attempt_stop"]["outcome"] != "confirmed":
+                verified = {**verified, "passed": False, "status": "unverified"}
             result["verification"] = verified
             result["cleanup"] = verified["cleanup"]
             if result["status"] == "pending_verification" or (
@@ -328,7 +327,30 @@ def run_campaign(campaign, package_path, config, seed):
                             active.add(pool.submit(execute, slot))
 
 
+def original_settlement(root, admission, recorded=None, verified_generation=None):
+    from .evidence import EVIDENCE_ERRORS, attempt_stop, match
+    try:
+        proof = attempt_stop(root, admission)
+        if recorded is not None:
+            match(proof, recorded, "recorded original stop")
+        if verified_generation is not None:
+            match(proof["host_generation"], verified_generation, "original verified host generation")
+        return proof
+    except EVIDENCE_ERRORS as error:
+        return {"run_id": admission["run_id"], "outcome": "unverified", "reason": str(error)}
+
+
+def reported_attempt(root, admission, result):
+    proof = original_settlement(root, admission, result.get("attempt_stop"),
+                                (result.get("verification") or {}).get("host_generation"))
+    result = {**result, "attempt_stop": proof}
+    if result["passed"] and proof["outcome"] != "confirmed":
+        result.update(recorded_status=result["status"], status="unverified", passed=False)
+    return result
+
+
 def report(campaign):
+    from .evidence import settlement_report
     manifest = read(campaign / "campaign.json")
     stored = campaign_evidence(campaign, manifest["slots"])
     slots = []
@@ -351,6 +373,10 @@ def report(campaign):
                     "invalid_evidence", "agent_error", "unresolved") or not details.get("evidence")):
                 raise ValueError(f"invalid diagnosis for {slot['slot']}")
             result["result_diagnosis"] = details
+        if result.get("run_id"):
+            admission = read(campaign / "admissions" / (slot["slot"] + ".json"))
+            result = reported_attempt(root, admission, result)
+            result["latest_cleanup"] = settlement_report(root, admission)
         slots.append(result)
         counts = totals[slot["scenario"]]
         counts["planned"] += 1
@@ -386,4 +412,4 @@ def report(campaign):
                   if isinstance(obs.get("scope"), dict) and "issued_provider_requests" in obs["scope"]]
         measured["issued_provider_requests"] = sum(issued) if issued else None
         measurements[scenario] = measured
-    return {"source": manifest["source"], "by_scenario": totals, "measurements": measurements, "slots": slots}
+    return {"source": manifest["source"], "outcome_scope": "original_attempt", "by_scenario": totals, "measurements": measurements, "slots": slots}

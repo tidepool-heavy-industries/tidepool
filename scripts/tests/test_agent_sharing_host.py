@@ -12,7 +12,23 @@ from unittest.mock import patch
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agent_sharing import host
+from agent_sharing import campaign, evidence, host
+
+
+def stop_receipt(run_root, generation):
+    cleanup = {key: True for key in evidence.CLEANUP_FLAGS}
+    path = run_root / "host-shutdown" / f"{generation}.json"
+    cleanup.update(compiler_owner=str(run_root / "compiler-owners/worker"), host_shutdown_receipt=str(path))
+    return {"schema": 1, "kind": "exomonad-lifecycle", "operation": "stop", "result": {"outcome": "succeeded",
+            "value": {"kind": "stopped", "run_id": run_root.name, "run_root": str(run_root), "cleanup": cleanup}}}
+
+
+def shutdown(run_root, generation, termination):
+    done = {"outcome": "confirmed"}
+    path = run_root / "host-shutdown" / f"{generation}.json"
+    path.parent.mkdir(exist_ok=True)
+    campaign.write(path, {"schema": 1, "run": run_root.name, "host_generation": generation,
+                          "termination": termination, "cleanup": {"applications": done, "settlement": done, "forest": []}})
 
 
 class HostDeadlineTests(unittest.TestCase):
@@ -82,9 +98,10 @@ class HostDeadlineTests(unittest.TestCase):
 
         def finish(exe, args, cwd, log, deadline):
             self.assertEqual(args[:3], ["stop", "--run-id", run_id])
-            value = dict(kind="stopped", run_id=run_id, cleanup=dict.fromkeys(host.CLEANUP, True))
-            args[-1].write_text(json.dumps(dict(schema=1, kind="exomonad-lifecycle",
-                operation="stop", result=dict(outcome="succeeded", value=value))))
+            owner = root / "tidepool/exomonad/runs" / run_id
+            campaign.write(owner / "host-incarnation.json", {"version": 1, "last_incarnation": 1})
+            shutdown(owner, 1, "intentional_drain")
+            campaign.write(args[-1], stop_receipt(owner, 1))
 
         with patch.object(host, "_run", side_effect=finish) as stop:
             host.stop(root, entry)

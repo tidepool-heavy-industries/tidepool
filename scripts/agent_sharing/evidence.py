@@ -2,8 +2,10 @@
 import hashlib
 from importlib import import_module
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 from uuid import UUID
 
 from . import autonomy
@@ -86,7 +88,10 @@ def validate_admission(record):
 
 
 def lifecycle(root, operation, admitted):
-    record = read(root / (operation + ".json"))
+    return lifecycle_value(read(root / (operation + ".json")), operation, admitted)
+
+
+def lifecycle_value(record, operation, admitted):
     schema(record)
     require(record["kind"] == "exomonad-lifecycle" and record["operation"] == operation,
             f"expected {operation} lifecycle receipt")
@@ -100,6 +105,13 @@ def lifecycle(root, operation, admitted):
     match(value["run_id"], admitted["run_id"], f"{operation} run")
     match(value["run_root"], admitted["run_root"], f"{operation} run root")
     return value
+
+
+def started_generation(start, admitted):
+    match(start["status"]["run_id"], admitted["run_id"], "started status run")
+    generation = start["status"]["host_generation"]
+    require(type(generation) is int and 0 < generation < 2**64, "invalid original host generation")
+    return generation
 
 
 def runtime_evidence(root, admitted):
@@ -118,7 +130,6 @@ def runtime_evidence(root, admitted):
     if start.get("outcome") == "failed":
         raise UnavailableEvidence("startup did not issue a completed host admission")
     match(start["workspace"], admitted["workspace_path"], "started workspace")
-    match(start["status"]["run_id"], admitted["run_id"], "started status run")
     match(start["status"]["workspace"], admitted["workspace_path"], "started status workspace")
     run_root = Path(admitted["run_root"])
     runtime_path = owned(run_root, run_root / "runtime-inputs.json")
@@ -137,11 +148,24 @@ def runtime_evidence(root, admitted):
         match(digest(path), expected[name], f"run-owned {name} bytes")
     match(digest(owned(run_root, run_root / "runtime/workspace.bundle")),
           admitted["workspace_bundle_sha256"], "run-owned workspace bundle bytes")
+    return started_generation(start, admitted)
 
 
-def stop_evidence(root, admitted):
-    stop = lifecycle(root, "stop", admitted)
-    run_root = Path(admitted["run_root"])
+def latest_generation(run_root):
+    # An absent run directory cannot witness an unissued epoch.
+    run_root.stat()
+    try:
+        epoch = read(owned(run_root, run_root / "host-incarnation.json"))
+    except FileNotFoundError:
+        return None
+    require(set(epoch) == {"version", "last_incarnation"} and type(epoch["version"]) is int and epoch["version"] == 1,
+            "invalid host incarnation record")
+    generation = epoch["last_incarnation"]
+    require(type(generation) is int and 0 < generation < 2**64, "invalid last issued host generation")
+    return generation
+
+
+def stop_action(stop, run_root):
     if stop.get("outcome") == "failed":
         cleanup = stop["cleanup"]
         if cleanup["outcome"] == "failed" and cleanup.get("compiler_owner"):
@@ -154,22 +178,11 @@ def stop_evidence(root, admitted):
     require(all(type(flag) is bool for flag in flags), "invalid stop cleanup flags")
     if not all(flags):
         return "failed", None
-    path = cleanup.get("host_shutdown_receipt")
-    # An absent run directory cannot witness an unissued epoch.
-    run_root.stat()
-    try:
-        epoch = read(owned(run_root, run_root / "host-incarnation.json"))
-    except FileNotFoundError:
-        if path is not None:
-            return "unknown", None
-        start = lifecycle(root, "init", admitted)
-        if start.get("outcome") == "failed" and start["completed_action"] is None:
-            return "confirmed", None
-        return "unknown", None
-    require(set(epoch) == {"version", "last_incarnation"} and type(epoch["version"]) is int and epoch["version"] == 1,
-            "invalid host incarnation record")
-    generation = epoch["last_incarnation"]
-    require(type(generation) is int and 0 < generation < 2**64, "invalid last issued host generation")
+    return "confirmed", cleanup.get("host_shutdown_receipt")
+
+
+def issued_shutdown(admitted, generation, path):
+    run_root = Path(admitted["run_root"])
     if path is None:
         return "unknown", None
     path = owned(run_root, absolute(path, "host shutdown receipt"))
@@ -202,6 +215,72 @@ def stop_evidence(root, admitted):
     if any(component["outcome"] != "confirmed" for component in components):
         return "unknown", None
     return "confirmed", termination
+
+
+def stop_evidence(root, admitted):
+    return _stop_at_latest_generation(root, admitted, latest_generation(Path(admitted["run_root"])))
+
+
+def _stop_at_latest_generation(root, admitted, generation):
+    run_root = Path(admitted["run_root"])
+    status, path = stop_action(lifecycle(root, "stop", admitted), run_root)
+    if status != "confirmed":
+        return status, None
+    if generation is None:
+        if path is None:
+            start = lifecycle(root, "init", admitted)
+            if start.get("outcome") == "failed" and start["completed_action"] is None:
+                return "confirmed", None
+        return "unknown", None
+    return issued_shutdown(admitted, generation, path)
+
+
+def preserve_attempt_stop(root):
+    """Retain what the original attempt actually observed before a later stop can replace it."""
+    archived = root / "attempt-stop.json"
+    if archived.exists():
+        return
+    try:
+        contents = (root / "stop.json").read_bytes()
+    except FileNotFoundError:
+        contents = b'{"kind":"unavailable","reason":"no original stop receipt"}\n'
+    with tempfile.NamedTemporaryFile(dir=root) as temporary:
+        temporary.write(contents)
+        temporary.flush()
+        os.link(temporary.name, archived)
+
+
+def attempt_stop(root, admitted):
+    """Bind the original trial outcome to its startup epoch and its own successful stop."""
+    start = lifecycle(root, "init", admitted)
+    require(start.get("kind") == "started", "original host did not start")
+    generation = started_generation(start, admitted)
+    source = root / "attempt-stop.json"
+    try:
+        contents = source.read_bytes()
+    except FileNotFoundError:
+        source = root / "stop.json"
+        contents = source.read_bytes()
+    record = parse(source, contents)
+    if record.get("kind") == "unavailable":
+        raise UnavailableEvidence("no original stop receipt")
+    stop = lifecycle_value(record, "stop", admitted)
+    status, path = stop_action(stop, Path(admitted["run_root"]))
+    require(status == "confirmed", "original stop action did not confirm cleanup")
+    status, termination = issued_shutdown(admitted, generation, path)
+    require(status == "confirmed" and termination != "root_preparation_failed", "original shutdown unconfirmed")
+    return {"outcome": "confirmed", "run_id": admitted["run_id"], "host_generation": generation, "stop_receipt": source.name,
+            "stop_sha256": hashlib.sha256(contents).hexdigest(), "host_shutdown_receipt": path}
+
+
+def settlement_report(root, admitted):
+    latest = {"run_id": admitted["run_id"], "host_generation": None, "outcome": "unknown"}
+    try:
+        latest["host_generation"] = latest_generation(Path(admitted["run_root"]))
+        latest["outcome"], latest["termination"] = _stop_at_latest_generation(root, admitted, latest["host_generation"])
+    except EVIDENCE_ERRORS as error:
+        latest["reason"] = str(error)
+    return latest
 
 
 def problem(error):
@@ -248,7 +327,7 @@ def verify_trial(root: Path, admission: Path) -> dict:
         issues.append(("cleanup_unknown" if status == "unavailable" else status, result["cleanup_reason"]))
 
     try:
-        runtime_evidence(root, admitted)
+        result["host_generation"] = runtime_evidence(root, admitted)
         driver = import_module(f"agent_sharing.scenarios.{admitted['scenario']}.driver")
         result["observed"] = driver.verify(root, admitted["run_id"])
         require(isinstance(result["observed"], dict), "expected a scenario observation")

@@ -14,12 +14,13 @@ import time
 import tomllib
 import uuid
 
+from .evidence import EVIDENCE_ERRORS, preserve_attempt_stop, stop_evidence
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 SEED = REPO / "exomonad/examples/persona/.exomonad"
 SCENARIOS = {"diamond", "nested", "callable", "declaration", "shared_worker"}
 PROGRAMS = {"host", "frontend", "worker", "view_helper"}
-CLEANUP = ("host_service_stopped", "host_lease_released", "compiler_retired", "tmux_removed")
 
 
 def _read(path):
@@ -244,7 +245,7 @@ def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path
                 workspace_path=str(workspace), **selection)
 
 
-def _cleanup_id(workspace, session, deadline):
+def _cleanup_owner(workspace, session, deadline):
     marker = workspace / ".exomonad/sessions" / session / "run-id"
     state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
     runs = state / "tidepool/exomonad/runs"
@@ -261,27 +262,24 @@ def _cleanup_id(workspace, session, deadline):
         launch = _read(candidate)
         if launch.get("workspace") == str(workspace) and launch.get("session") == session:
             run_id = str(uuid.UUID(launch["run_id"]))
-            if run_id != candidate.parent.name:
+            run_root = candidate.parent.resolve(strict=True)
+            if run_id != candidate.parent.name or run_root.name != run_id:
                 raise ValueError("inconsistent run launch coordinates")
-            matches.append(run_id)
+            matches.append({"run_id": run_id, "run_root": str(run_root)})
     if len(matches) != 1:
         raise RuntimeError("init attempted without unique admitted launch coordinates; cleanup unconfirmed")
     return matches[0]
 
 
-def _stopped(report, run_id):
-    stopped = _success(report, "stop", "stopped")
-    return stopped["run_id"] == run_id and all(stopped["cleanup"].get(k) is True for k in CLEANUP)
-
-
-def stop(root: Path, entry: Path, *, deadline: float | None = None) -> None:
+def stop(root: Path, entry: Path, *, admitted: dict | None = None, deadline: float | None = None) -> None:
     # Cleanup has an independent envelope even after the admission budget expires.
     if deadline is None:
         deadline = time.monotonic() + 180
     _remaining(deadline)
     root = root.resolve(strict=True)
+    init_attempted = (root / "init.log").exists() or (root / "init.json").exists()
     if not (root / "trial.json").exists():
-        if (root / "init.log").exists():
+        if admitted is not None or init_attempted:
             raise ValueError("init attempted without a trial identity")
         return
     trial = _read(root / "trial.json")
@@ -289,17 +287,24 @@ def stop(root: Path, entry: Path, *, deadline: float | None = None) -> None:
     entry = entry.resolve(strict=True)
     if str(entry) != trial["exe"] or str(key) != trial["key"]:
         raise ValueError("cleanup entrypoint or session differs from staged trial")
-    if not (root / "init.log").exists():
+    if not init_attempted:
+        if admitted is not None:
+            raise ValueError("admitted host lacks local lifecycle coordinates")
         key.unlink(missing_ok=True)
         return
     workspace = root / "workspace"
-    run_id = _cleanup_id(workspace, trial["session"], deadline)
+    owner = _cleanup_owner(workspace, trial["session"], deadline)
+    if admitted is not None and (admitted["workspace_path"] != str(workspace)
+            or any(admitted[field] != value for field, value in owner.items())):
+        raise ValueError("cleanup owner differs from the external admission")
+    if (root / "result.json").is_file():
+        preserve_attempt_stop(root)
     report = root / "stop.json"
     log = root / "stop.log"
     if report.exists():
         try:
-            confirmed = _stopped(report, run_id)
-        except (KeyError, ValueError):
+            confirmed = stop_evidence(root, owner)[0] == "confirmed"
+        except EVIDENCE_ERRORS:
             confirmed = False
         if confirmed:
             key.unlink(missing_ok=True)
@@ -309,7 +314,7 @@ def stop(root: Path, entry: Path, *, deadline: float | None = None) -> None:
         for previous in (report, log):
             if previous.exists():
                 previous.rename(root / f"stop-{attempt}{previous.suffix}")
-    _run(entry, ["stop", "--run-id", run_id, "--report", report], workspace, log, deadline)
-    if not _stopped(report, run_id):
+    _run(entry, ["stop", "--run-id", owner["run_id"], "--report", report], workspace, log, deadline)
+    if stop_evidence(root, owner)[0] != "confirmed":
         raise RuntimeError("owner did not confirm trial cleanup")
     key.unlink(missing_ok=True)

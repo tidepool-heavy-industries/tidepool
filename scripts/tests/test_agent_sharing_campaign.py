@@ -1,4 +1,5 @@
 """Pilot slots, denominators and recovery from interrupted workflow execution."""
+import os
 import sys
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_sharing import campaign
+from scripts.tests.test_agent_sharing_host import shutdown, stop_receipt
 
 
 class CampaignTests(unittest.TestCase):
@@ -18,12 +20,21 @@ class CampaignTests(unittest.TestCase):
         admissions = root / "admissions"
         admissions.mkdir(exist_ok=True)
         campaign.write(admissions / (slot["slot"] + ".json"), {
-            "scenario": slot["scenario"], "run_id": run_id, "run_root": str(root / run_id),
+            "scenario": slot["scenario"], "run_id": run_id, "run_root": str(root / "tidepool/exomonad/runs" / run_id),
             "workspace_path": str(work / "workspace")})
         return run_id
 
     def pass_result(self, root, slot):
         run_id = self.admit(root, slot)
+        work = root / "trials" / slot["slot"]
+        owner = root / "tidepool/exomonad/runs" / run_id
+        owner.mkdir(parents=True)
+        campaign.write(work / "init.json", {"schema": 1, "operation": "init", "kind": "exomonad-lifecycle",
+            "result": {"outcome": "succeeded", "value": {"kind": "started", "run_id": run_id, "run_root": str(owner),
+                "status": {"run_id": run_id, "host_generation": 1}}}})
+        campaign.write(owner / "host-incarnation.json", {"version": 1, "last_incarnation": 1})
+        shutdown(owner, 1, "intentional_drain")
+        campaign.write(work / "stop.json", stop_receipt(owner, 1))
         result = {**slot, "run_id": run_id, "status": "passed", "passed": True,
                   "started": 1, "capacity_released": True, "cleanup": "confirmed",
                   "verification": {"scenario": slot["scenario"], "run_id": run_id,
@@ -62,24 +73,82 @@ class CampaignTests(unittest.TestCase):
                         campaign.run_campaign(root, root / "pkg", root / "config", 31)
                 execute.assert_not_called()
 
-    def test_cached_pass_reconciles_original_owner_before_reuse(self):
-        slot = campaign.schedule(31)[0]
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            result = self.pass_result(root, slot)
+    def test_resume_settles_the_last_epoch_without_revising_the_completed_attempt(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, XDG_STATE_HOME=temporary,
+                                                                   XDG_RUNTIME_DIR=temporary):
+            root = Path(temporary)
+            slot = campaign.schedule(31)[0]
+            campaign.write(root / "campaign.json", {"source": "rev", "slots": [slot]})
+            original = self.pass_result(root, slot)
             work = root / "trials" / slot["slot"]
+            run = original["run_id"]
+            owner = root / "tidepool/exomonad/runs" / run
+            entry = root / "stopper"
+            workspace = work / "workspace"
+            session = "sharing-" + "a" * 32
+            marker = workspace / ".exomonad/sessions" / session / "run-id"
+            marker.parent.mkdir(parents=True)
+            marker.write_text(run)
+            campaign.write(owner / "launch.json", {"run_id": run, "workspace": str(workspace), "session": session})
+            campaign.write(work / "trial.json", {"session": session, "exe": str(entry), "key": str(root / (session + ".key"))})
             (work / "init.log").touch()
-            (work / "trial.json").touch()
-            entry = root / "entry"
-            with patch("agent_sharing.host.stop", side_effect=TimeoutError):
-                with self.assertRaises(TimeoutError):
-                    campaign.run_slot(root, slot, entry, root / "config", "digest")
-            campaign.write(work / "stop.json", {"schema": 1, "operation": "stop",
-                "kind": "exomonad-lifecycle", "result": {"outcome": "succeeded", "value": {
-                    "kind": "stopped", "run_id": result["run_id"], "run_root": str(root / result["run_id"])}}})
-            with patch("agent_sharing.host.stop") as stop:
-                self.assertEqual(campaign.run_slot(root, slot, entry, root / "config", "digest"), result)
-                stop.assert_called_once_with(work, entry)
+            # The subprocess records each real CLI invocation and emits the
+            # selected owner response, including new stop attempts that refuse.
+            entry.write_text(f"#!{sys.executable}\n" +
+                "from pathlib import Path\nimport sys\n" +
+                "root = Path.cwd().parent\n" +
+                "with (root / 'stop-calls').open('a') as log: print(' '.join(sys.argv[1:]), file=log)\n" +
+                "Path(sys.argv[-1]).write_bytes((root / 'next-stop.json').read_bytes())\n")
+            entry.chmod(0o700)
+            def call():
+                return campaign.run_slot(root, slot, entry, root / "config", "digest")
+            old_verdict = (work / "result.json").read_bytes()
+            old_stop = (work / "stop.json").read_bytes()
+            self.assertTrue(call()["passed"])
+            self.assertFalse((work / "stop-calls").exists())
+            self.assertEqual((work / "attempt-stop.json").read_bytes(), old_stop)
+
+            admission_file = root / "admissions" / (slot["slot"] + ".json")
+            admission = campaign.read(admission_file)
+            campaign.write(admission_file, {**admission, "run_root": str(root / "foreign" / run)})
+            with self.assertRaisesRegex(ValueError, "cleanup owner differs"):
+                call()
+            self.assertFalse((work / "stop-calls").exists())
+            campaign.write(admission_file, admission)
+
+            epoch = owner / "host-incarnation.json"
+            epoch.unlink()
+            campaign.write(work / "next-stop.json", stop_receipt(owner, 1))
+            with self.assertRaisesRegex(RuntimeError, "did not confirm"):
+                call()
+            campaign.write(epoch, {"version": 1, "last_incarnation": 2})
+            with self.assertRaisesRegex(ValueError, "last issued shutdown"):
+                call()
+            summary = campaign.report(root)
+            row, = summary["slots"]
+            self.assertTrue(row["passed"])
+            self.assertEqual(row["attempt_stop"]["host_generation"], 1)
+            self.assertEqual(row["latest_cleanup"]["host_generation"], 2)
+            self.assertEqual(row["latest_cleanup"]["outcome"], "unknown")
+
+            shutdown(owner, 2, "root_preparation_failed")
+            campaign.write(work / "next-stop.json", stop_receipt(owner, 2))
+            self.assertTrue(call()["passed"])
+            self.assertTrue(call()["passed"])
+            self.assertEqual((work / "result.json").read_bytes(), old_verdict)
+            self.assertEqual((work / "attempt-stop.json").read_bytes(), old_stop)
+            self.assertEqual((work / "stop-calls").read_text().splitlines(),
+                             [f"stop --run-id {run} --report {work / 'stop.json'}"] * 3)
+            row, = campaign.report(root)["slots"]
+            self.assertEqual(row["latest_cleanup"], {"run_id": run, "host_generation": 2, "outcome": "confirmed",
+                                                     "termination": "root_preparation_failed"})
+            self.assertEqual(row["attempt_stop"]["host_generation"], 1)
+            # A later confirmed shutdown cannot supply missing original evidence.
+            (owner / "host-shutdown/1.json").unlink()
+            row, = campaign.report(root)["slots"]
+            self.assertEqual((row["status"], row["passed"], row["recorded_status"]), ("unverified", False, "passed"))
+            self.assertFalse(call()["passed"])
+            self.assertEqual(row["latest_cleanup"]["outcome"], "confirmed")
 
     def test_resume_settles_all_possible_hosts_before_launching(self):
         slots = campaign.schedule(31)
