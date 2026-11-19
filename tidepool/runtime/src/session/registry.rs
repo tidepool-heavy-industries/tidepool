@@ -1705,8 +1705,28 @@ mod tests {
         let original = reg.entry_identity(id).unwrap();
         let mut owned = reg.checkout_run(id).unwrap().detach();
         owned.machine().turns += 1;
-        assert!(matches!(owned.restore_suspended(vec![Hole("h1")]),
-            CheckoutSettlement::Restored(entry) if entry.same_entry(&original)));
+        // Force a competing observer to inspect availability during the
+        // acknowledgement, independent of notification delivery or scheduling.
+        let observed = std::thread::scope(|scope| {
+            let (probe, start) = std::sync::mpsc::sync_channel(0);
+            let (answer, result) = std::sync::mpsc::sync_channel(0);
+            let registry = &reg;
+            scope.spawn(move || {
+                start.recv().unwrap();
+                let available = registry.inner.slots.try_lock().is_some_and(|slots| {
+                    slots.get(&id).is_some_and(|entry| {
+                        matches!(entry.slot, Slot::Idle(_) | Slot::Suspended { .. })
+                    })
+                });
+                answer.send(available).unwrap();
+            });
+            owned.restore_suspended_with(vec![Hole("h1")], |entry| {
+                assert!(entry.same_entry(&original));
+                probe.send(()).unwrap();
+                assert!(!result.recv().unwrap(), "machine became usable before acknowledgement");
+            })
+        });
+        assert!(matches!(observed, CheckoutSettlement::Restored(entry) if entry.same_entry(&original)));
         let mut checkout = reg.checkout_resume(id, &Hole("h1")).unwrap();
         assert_eq!(checkout.machine().turns, 1);
         checkout.restore_suspended(vec![Hole("h1")]);
@@ -1716,8 +1736,10 @@ mod tests {
         reg.insert_idle(id, Box::new(FakeMachine { turns: 99 }));
         let replacement = reg.entry_identity(id).unwrap();
         assert!(!replacement.same_entry(&original));
-        assert!(matches!(stale.restore_suspended(Vec::new()),
-            CheckoutSettlement::Stale(entry) if entry.same_entry(&original)));
+        assert!(matches!(
+            stale.restore_suspended_with(Vec::new(), |_| panic!("stale checkout acknowledged")),
+            CheckoutSettlement::Stale(entry) if entry.same_entry(&original)
+        ));
         assert_eq!(reg.peek(id, |machine| machine.turns), Some(99));
     }
 
