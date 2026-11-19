@@ -39568,8 +39568,21 @@ None,
         );
         assert_ne!(alternative.descriptor.id, child.descriptor.id);
         let inventory = physical.artifacts().inventory();
+        let canonical = physical
+            .compiler_primary_input(&child.descriptor.owner)
+            .unwrap()
+            .unwrap()
+            .interface();
+        let base = physical
+            .artifacts()
+            .select_acquired_compiler_bindings(
+                &BTreeMap::from([(canonical.artifact, canonical)]),
+                std::iter::empty(),
+                &validation.inventory,
+            )
+            .unwrap();
         let alternate_view = inventory
-            .admit_shared(&inventory.empty_view(), vec![Arc::clone(&alternative)])
+            .admit_shared(&base, vec![Arc::clone(&alternative)])
             .unwrap();
         let first = physical
             .for_source_owners(&BTreeSet::from([parent.descriptor.owner.clone()]))
@@ -39599,23 +39612,37 @@ None,
 
         let directory = tempfile::tempdir().unwrap();
         let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
-        let mut preview = |support: &crate::artifact_inventory::CompilerSourceSupport| {
+        let compiler = |support: &crate::artifact_inventory::CompilerSourceSupport| {
             let context = ExactDeclarationContext::new(&[], &[], vec![])
                 .unwrap()
                 .extend_issued_compiler_support(support)
                 .unwrap();
             ExactCompileContext::new(Arc::new(context))
+        };
+        let mut preview = |compiler: &ExactCompileContext| {
+            compiler
                 .prepare_activation_preview(directory.path(), producer, Value::Null, None)?
                 .materialize(&mut resources)
         };
-        let admitted = preview(&first).unwrap();
+        let admitted = preview(&compiler(&first)).unwrap();
         let wire: Value =
             ciborium::de::from_reader(std::fs::File::open(admitted.manifest).unwrap()).unwrap();
         assert_eq!(
             wire.as_array().unwrap()[11].as_array().unwrap().as_slice(),
             std::slice::from_ref(expected_resolution)
         );
-        let ambiguous = preview(&all).unwrap();
+        let competing = compiler(&all);
+        let refusal = competing
+            .prepare_compilation_with_private_input(directory.path(), producer, None, None)
+            .err()
+            .expect("ordinary native compilation must see both physical candidates");
+        assert!(
+            matches!(&refusal, crate::CompileError::ArtifactInventory(error)
+            if matches!(&error.failure, crate::artifact_inventory::ArtifactInventoryFailure::NativeOwnerAmbiguity { owner }
+            if owner == &child.descriptor.owner)),
+            "unexpected ordinary compilation refusal: {refusal:?}"
+        );
+        let ambiguous = preview(&competing).unwrap();
         let wire: Value =
             ciborium::de::from_reader(std::fs::File::open(&ambiguous.manifest).unwrap()).unwrap();
         let fields = wire.as_array().unwrap();

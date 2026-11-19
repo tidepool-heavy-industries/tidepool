@@ -5182,20 +5182,6 @@ fn assert_preview_preserves_parent_source_dependency() {
 
     let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256();
     let inventory = ArtifactInventory::default();
-    let support = |products: &[CertifiedRecoveryProduct]| {
-        let entries = recovered_witness_fixtures(products)
-            .into_iter()
-            .map(|witness| Arc::new(ArtifactEntry::original(producer, witness.product).unwrap()))
-            .collect::<Vec<_>>();
-        let view = inventory
-            .admit_shared(&inventory.empty_view(), entries.clone())
-            .unwrap();
-        fixture_compiler_support(
-            CompilerInputProjection::from_issued_entries(&entries).unwrap(),
-            view,
-            &mut PackageInterfaceValidation::default(),
-        )
-    };
     let directory = tempfile::tempdir().unwrap();
     let slots = crate::certified_products::tests::HomePackageSlots::new(directory.path());
     let child = |version| {
@@ -5225,6 +5211,23 @@ fn assert_preview_preserves_parent_source_dependency() {
     );
     let parent_owner = identity(&parent.owner().unit, &parent.owner().module);
     let child_owner = identity(&first.owner().unit, &first.owner().module);
+    // Both independent Original issuers depend on this same selected TYPE binding.
+    let canonical = Arc::new(ArtifactEntry::canonical(first.module_interface().clone()));
+    let base = inventory
+        .admit_shared(&inventory.empty_view(), vec![canonical])
+        .unwrap();
+    let support = |products: &[CertifiedRecoveryProduct]| {
+        let entries = products
+            .iter()
+            .map(|product| Arc::new(ArtifactEntry::original(producer, product.clone()).unwrap()))
+            .collect::<Vec<_>>();
+        let view = inventory.admit_shared(&base, entries.clone()).unwrap();
+        fixture_compiler_support(
+            CompilerInputProjection::from_issued_entries(&entries).unwrap(),
+            view,
+            &mut PackageInterfaceValidation::default(),
+        )
+    };
     let fixed = support(&[first.clone(), parent.clone()])
         .for_source_owners(&BTreeSet::from([parent_owner]))
         .unwrap();
