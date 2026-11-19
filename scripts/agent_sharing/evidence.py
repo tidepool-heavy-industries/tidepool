@@ -1,0 +1,233 @@
+"""Offline verification of one admitted production agent-sharing run."""
+import hashlib
+from importlib import import_module
+import json
+from pathlib import Path
+import re
+from uuid import UUID
+
+from .campaign import SCENARIOS
+
+PROGRAMS = {"host": "exomonad", "frontend": "tidepool-extract",
+            "worker": "tidepool-extract-worker", "view_helper": "exomonad-view-helper"}
+CLEANUP_FLAGS = ("host_service_stopped", "host_lease_released", "compiler_retired", "tmux_removed")
+INVALID = (ValueError, KeyError, TypeError, IndexError, AttributeError)
+
+
+class StaleEvidence(ValueError):
+    """An identified artifact belongs to a different admission."""
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def match(actual, expected, name):
+    if actual != expected:
+        raise StaleEvidence(f"{name} differs from the admitted identity")
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate JSON field {key!r}")
+        result[key] = value
+    return result
+
+
+def parse(path, data):
+    value = json.loads(data, object_pairs_hook=unique_object)
+    require(isinstance(value, dict), f"{path.name} must contain an object")
+    return value
+
+
+def read(path):
+    return parse(path, path.read_bytes())
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def absolute(value, field):
+    require(isinstance(value, str) and Path(value).is_absolute() and ".." not in Path(value).parts,
+            f"{field} must be an absolute path")
+    return Path(value)
+
+
+def owned(run_root, path):
+    require(path.resolve().is_relative_to(run_root.resolve()), f"{path.name} escapes the run root")
+    return path
+
+
+def schema(record):
+    require(type(record["schema"]) is int and record["schema"] == 1, "unsupported evidence schema")
+
+
+def validate_admission(record):
+    schema(record)
+    require(record["scenario"] in SCENARIOS, "unknown scenario")
+    require(str(UUID(record["run_id"])) == record["run_id"], "invalid run identity")
+    for field in ("source", "workspace"):
+        require(re.fullmatch("[0-9a-f]{40}", record[field]), f"invalid {field} revision")
+    require(set(record["programs"]) == PROGRAMS.keys(), "expected four admitted programs")
+    for value in [record["sha256"], record["workspace_bundle_sha256"], *record["programs"].values()]:
+        require(re.fullmatch("[0-9a-f]{64}", value), "invalid admission digest")
+    for field in ("descriptor", "run_root", "workspace_path"):
+        absolute(record[field], field)
+
+
+def lifecycle(root, operation, admitted):
+    record = read(root / (operation + ".json"))
+    schema(record)
+    require(record["kind"] == "exomonad-lifecycle" and record["operation"] == operation,
+            f"expected {operation} lifecycle receipt")
+    result = record["result"]
+    if result["outcome"] == "failed" and operation == "stop":
+        return result
+    require(result["outcome"] == "succeeded", f"{operation} did not succeed")
+    value = result["value"]
+    require(value["kind"] == {"init": "started", "stop": "stopped"}[operation],
+            f"expected completed {operation}")
+    match(value["run_id"], admitted["run_id"], f"{operation} run")
+    match(value["run_root"], admitted["run_root"], f"{operation} run root")
+    return value
+
+
+def runtime_evidence(root, admitted):
+    expected = admitted["programs"]
+    descriptor = Path(admitted["descriptor"])
+    contents = descriptor.read_bytes()
+    match(hashlib.sha256(contents).hexdigest(), admitted["sha256"], "package descriptor")
+    package = parse(descriptor, contents)
+    trial = read(root / "trial.json")
+    for field, source in (("scenario", "scenario"), ("base", "source"), ("pin", "workspace"),
+                          ("runtime_descriptor_sha256", "sha256"),
+                          ("workspace_bundle_sha256", "workspace_bundle_sha256")):
+        match(trial[field], admitted[source], f"trial {field}")
+
+    start = lifecycle(root, "init", admitted)
+    match(start["workspace"], admitted["workspace_path"], "started workspace")
+    match(start["status"]["run_id"], admitted["run_id"], "started status run")
+    match(start["status"]["workspace"], admitted["workspace_path"], "started status workspace")
+    run_root = Path(admitted["run_root"])
+    runtime_path = owned(run_root, run_root / "runtime-inputs.json")
+    match(start["runtime_inputs"], str(runtime_path), "started runtime inputs")
+    runtime = read(runtime_path)
+    match(runtime["run_root"], str(run_root), "retained runtime root")
+    for record, kind, bundle_path in ((package, "exomonad-local-runtime", "share/exomonad/workspace.bundle"),
+                                      (runtime, "exomonad-run-runtime", "runtime/workspace.bundle")):
+        schema(record)
+        require(record["kind"] == kind and record["profile"] == "production", f"expected production {kind}")
+        match({name: row["sha256"] for name, row in record["programs"].items()}, expected, f"{kind} programs")
+        match(record["inventory"][bundle_path]["sha256"], admitted["workspace_bundle_sha256"], f"{kind} bundle")
+    for name, binary in PROGRAMS.items():
+        path = owned(run_root, run_root / "bin" / binary)
+        match(runtime["programs"][name]["path"], str(path), f"run-owned {name} path")
+        match(digest(path), expected[name], f"run-owned {name} bytes")
+    match(digest(owned(run_root, run_root / "runtime/workspace.bundle")),
+          admitted["workspace_bundle_sha256"], "run-owned workspace bundle bytes")
+
+
+def stop_evidence(root, admitted):
+    stop = lifecycle(root, "stop", admitted)
+    run_root = Path(admitted["run_root"])
+    if stop.get("outcome") == "failed":
+        cleanup = stop["cleanup"]
+        if cleanup["outcome"] == "failed" and cleanup.get("compiler_owner"):
+            owned(run_root, absolute(cleanup["compiler_owner"], "failed cleanup compiler owner"))
+            return "failed"
+        return "unknown"
+    cleanup = stop["cleanup"]
+    owned(run_root, absolute(cleanup["compiler_owner"], "stopped compiler owner"))
+    flags = [cleanup[key] for key in CLEANUP_FLAGS]
+    require(all(type(flag) is bool for flag in flags), "invalid stop cleanup flags")
+    if not all(flags):
+        return "failed"
+    path = cleanup.get("host_shutdown_receipt")
+    if path is not None:
+        path = owned(run_root, absolute(path, "host shutdown receipt"))
+        receipt = read(path)
+        schema(receipt)
+        match(receipt["run"], admitted["run_id"], "host shutdown run")
+        generation = receipt["host_generation"]
+        require(type(generation) is int and generation > 0, "invalid host generation")
+        match(path, run_root / "host-shutdown" / f"{generation}.json", "shutdown receipt generation")
+        require(receipt["termination"] in ("intentional_drain", "natural_completion"), "unknown host termination")
+        outcome = receipt["cleanup"]
+        components = [outcome["applications"], outcome["settlement"]]
+        require(isinstance(outcome["forest"], list), "invalid host forest cleanup")
+        for row in outcome["forest"]:
+            if row["outcome"] == "run_resources":
+                components.append(row["cleanup"])
+            elif row["outcome"] == "settled":
+                components.extend(row[key] for key in ("hook", "realm", "children"))
+            elif row["outcome"] in ("failed", "timed_out"):
+                return "failed"
+            else:
+                raise ValueError("unknown host forest cleanup outcome")
+        for component in components:
+            require(component["outcome"] in ("confirmed", "unconfirmed", "unsupported"),
+                    "unknown cleanup component outcome")
+        if any(component["outcome"] != "confirmed" for component in components):
+            return "unknown"
+    return "confirmed"
+
+
+def verify_trial(root: Path, admission: Path) -> dict:
+    root, admission = root.resolve(), admission.resolve()
+    result = {"passed": False, "status": "invalid", "scenario": None, "run_id": None,
+              "semantic": "unknown", "cleanup": "unknown", "autonomous": None}
+    try:
+        require(not admission.is_relative_to(root), "expected an independently held admission outside the trial")
+        admitted = read(admission)
+        validate_admission(admitted)
+        result.update(scenario=admitted["scenario"], run_id=admitted["run_id"])
+        try:
+            result["cleanup"] = stop_evidence(root, admitted)
+            cleanup_error = None
+        except FileNotFoundError as error:
+            cleanup_error = ("cleanup_unknown", str(error))
+        except StaleEvidence as error:
+            cleanup_error = ("stale", str(error))
+        except (OSError, *INVALID) as error:
+            cleanup_error = ("invalid", str(error))
+
+        runtime_evidence(root, admitted)
+        driver = import_module(f"agent_sharing.scenarios.{admitted['scenario']}.driver")
+        try:
+            result["observed"] = driver.verify(root, admitted["run_id"])
+            require(isinstance(result["observed"], dict), "expected a scenario observation")
+            result["semantic"] = "passed"
+        except AssertionError as error:
+            result.update(semantic="failed", status="wrong_result", reason=str(error) or "scenario assertion failed")
+
+        execution = read(root / "execution.json")
+        schema(execution)
+        for field in ("scenario", "run_id"):
+            match(execution[field], admitted[field], f"execution {field}")
+        require(type(execution["autonomous"]) is bool and isinstance(execution["interventions"], list),
+                "invalid intervention record")
+        require(execution["autonomous"] == (not execution["interventions"]), "contradictory intervention record")
+        result["autonomous"] = execution["autonomous"]
+        if cleanup_error:
+            status, message = cleanup_error
+            result["cleanup_reason"] = message
+            if status != "cleanup_unknown" or result["semantic"] == "passed":
+                result.update(status=status, reason=message)
+        elif result["semantic"] == "passed":
+            if result["cleanup"] != "confirmed":
+                result["status"] = "cleanup_" + result["cleanup"]
+            elif not result["autonomous"]:
+                result["status"] = "intervened"
+            else:
+                result.update(passed=True, status="passed")
+    except StaleEvidence as error:
+        result.update(status="stale", reason=str(error))
+    except (FileNotFoundError, PermissionError, ModuleNotFoundError) as error:
+        result.update(status="unavailable", reason=str(error))
+    except (OSError, *INVALID) as error:
+        result.update(status="invalid", reason=str(error))
+    return result
