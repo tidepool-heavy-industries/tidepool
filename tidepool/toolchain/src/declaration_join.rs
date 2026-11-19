@@ -463,11 +463,19 @@ impl SelectedFacadeReference {
                     crate::artifact_inventory::JoinedInterfaceRole::LexicalJoin
                 )
             )
-            || !context.lexical_graph().contains(&self.lexical)
         {
-            return Err(contract(
-                "selected facade differs from its retained binding or lexical owner",
-            ));
+            return Err(contract(format!(
+                "selected facade differs from its retained interface binding or role: {}:{}",
+                self.owner().unit,
+                self.owner().module
+            )));
+        }
+        if !context.lexical_graph().contains(&self.lexical) {
+            return Err(contract(format!(
+                "selected facade differs from its retained lexical owner: {}:{}",
+                self.owner().unit,
+                self.owner().module
+            )));
         }
         Ok(())
     }

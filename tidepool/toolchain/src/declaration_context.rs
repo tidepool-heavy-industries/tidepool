@@ -6043,6 +6043,7 @@ impl WorldPrimaryInputs {
     pub(crate) fn with_declaration_projection(
         &self,
         publication: &crate::declaration_join::PublicationComposition,
+        observation_facades: &[crate::declaration_join::PublicationComposition],
     ) -> Result<WorldPrimaryProgramSupport, CompileError> {
         let joined = publication.join();
         let projection_context = publication.context();
@@ -6057,7 +6058,16 @@ impl WorldPrimaryInputs {
                 "declaration projection differs from its accepted facade",
             ));
         }
-        self.advance_program_support(projection_context, incoming)
+        if observation_facades.is_empty() {
+            return self.advance_program_support(projection_context, incoming);
+        }
+        // The declaration owns its durable lexical graph. Its active World also
+        // carries the exact source imports of the observation that checked it.
+        let active_context = projection_context
+            .as_ref()
+            .clone()
+            .admit_publications(observation_facades)?;
+        self.advance_program_support(&Arc::new(active_context), incoming)
     }
 
     fn with_program_value_interface(
@@ -16226,6 +16236,13 @@ impl ExactDeclarationContext {
             facts.source_scope = scope;
         });
         self.finish()
+    }
+
+    pub(crate) fn admit_publications(
+        self,
+        publications: &[crate::declaration_join::PublicationComposition],
+    ) -> Result<Self, CompileError> {
+        publications.iter().try_fold(self, Self::admit_publication)
     }
 
     #[cfg(test)]

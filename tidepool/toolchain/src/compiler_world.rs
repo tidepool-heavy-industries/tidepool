@@ -1627,6 +1627,14 @@ impl fmt::Debug for CompilerWorldRestoration {
 }
 
 impl CompilerWorldRestoration {
+    fn advance_declaration_primary(
+        &self,
+        publication: &crate::declaration_join::PublicationComposition,
+    ) -> Result<crate::declaration_context::WorldPrimaryProgramSupport, CompileError> {
+        self.primary_inputs
+            .with_declaration_projection(publication, self.inputs.lexical.declaration_projections())
+    }
+
     /// Rebuild only from this product's current immutable facts. The receiving
     /// compiler still decides whether a complete acquisition is needed.
     fn prepare_cold(&self) -> Result<Arc<Self>, CompileError> {
@@ -2463,8 +2471,7 @@ impl crate::checked_cell::CellProgram {
         }
         let declaration = predecessor
             .restoration
-            .primary_inputs
-            .with_declaration_projection(publication)?;
+            .advance_declaration_primary(publication)?;
         let advance = declaration.with_native_completion_from(issued.compiler_context())?;
         tracing::debug!(target: "exomonad_harness::timing",
             promotion_qualifier_invocations = advance.promotion_qualifier_invocations,
@@ -2653,10 +2660,7 @@ impl CompilerWorld {
         import_lines: Vec<String>,
     ) -> Result<CompilerWorldDeclarationPublication, CompileError> {
         let joined = publication.join();
-        let advance = self
-            .restoration
-            .primary_inputs
-            .with_declaration_projection(publication)?;
+        let advance = self.restoration.advance_declaration_primary(publication)?;
         let lexical = CompilerWorldLexicalSurface::from_import_lines(
             import_lines,
             Some(WorldDeclarationSelection::Joined(joined.clone())),
@@ -5175,10 +5179,10 @@ impl WorldInputResources {
         base: &ExactDeclarationContext,
         producer: [u8; 32],
     ) -> Result<crate::declaration_context::WorldPrimaryInputs, CompileError> {
-        let mut context = base.clone().admit_producer(producer)?;
-        for projection in self.lexical.declaration_projections() {
-            context = context.admit_publication(projection)?;
-        }
+        let context = base
+            .clone()
+            .admit_producer(producer)?
+            .admit_publications(self.lexical.declaration_projections())?;
         crate::host_work::record_host_work(
             crate::host_work::HostWorkCounter::ColdWorldCompilerBasisCapture,
             1,
