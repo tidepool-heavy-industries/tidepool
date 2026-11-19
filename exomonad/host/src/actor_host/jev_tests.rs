@@ -169,12 +169,15 @@ impl JevBackend for SectionScoreJev {
 
 pub(super) use super::test_campaign::pinned_jev_workspace;
 
-async fn campaign_with<B: JevBackend + 'static>(backend: Arc<B>) -> TestCampaign {
+async fn campaign_with<B: JevBackend + 'static>(
+    backend: Arc<B>,
+    workspace: fn(&mut super::test_campaign::FixtureProject),
+) -> TestCampaign {
     TestCampaign::start_with_conversation(
         |admission| admission,
         |config| {
             config.jev = Some(backend as exomonad_actor::JevBackendHandle);
-            pinned_jev_workspace(config);
+            workspace(config);
         },
         Some(Arc::new(|_, _| {
             Box::pin(async { Err(exomonad_actor::ConversationUnavailable::Unbound) })
@@ -203,14 +206,7 @@ async fn template_bash_native_view_preserves_facts_and_unbound_hook_authority() 
     let backend = Arc::new(SectionScoreJev {
         requests: Mutex::new(Vec::new()),
     });
-    let campaign = TestCampaign::start_with_config(
-        |admission| admission,
-        |config| {
-            config.jev = Some(Arc::clone(&backend) as exomonad_actor::JevBackendHandle);
-            selected_shell_workspace(config);
-        },
-    )
-    .await;
+    let campaign = campaign_with(Arc::clone(&backend), selected_shell_workspace).await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let policy = Arc::clone(&campaign.root_installation.policy);
     let invoked_policy = Arc::clone(&policy);
@@ -296,14 +292,7 @@ async fn template_bash_shows_any_length_output_raw_without_focus() {
     let backend = Arc::new(SectionScoreJev {
         requests: Mutex::new(Vec::new()),
     });
-    let campaign = TestCampaign::start_with_config(
-        |admission| admission,
-        |config| {
-            config.jev = Some(Arc::clone(&backend) as exomonad_actor::JevBackendHandle);
-            selected_shell_workspace(config);
-        },
-    )
-    .await;
+    let campaign = campaign_with(Arc::clone(&backend), selected_shell_workspace).await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let policy = Arc::clone(&campaign.root_installation.policy);
     let invoked_policy = Arc::clone(&policy);
@@ -361,14 +350,7 @@ async fn template_bash_over_budget_native_view_bounds_work_and_preserves_endpoin
     let backend = Arc::new(SectionScoreJev {
         requests: Mutex::new(Vec::new()),
     });
-    let campaign = TestCampaign::start_with_config(
-        |admission| admission,
-        |config| {
-            config.jev = Some(Arc::clone(&backend) as exomonad_actor::JevBackendHandle);
-            selected_shell_workspace(config);
-        },
-    )
-    .await;
+    let campaign = campaign_with(Arc::clone(&backend), selected_shell_workspace).await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let policy = Arc::clone(&campaign.root_installation.policy);
     let invoked_policy = Arc::clone(&policy);
@@ -451,14 +433,7 @@ async fn template_bash_focus_with_large_budget_shows_everything() {
     let backend = Arc::new(SectionScoreJev {
         requests: Mutex::new(Vec::new()),
     });
-    let campaign = TestCampaign::start_with_config(
-        |admission| admission,
-        |config| {
-            config.jev = Some(Arc::clone(&backend) as exomonad_actor::JevBackendHandle);
-            selected_shell_workspace(config);
-        },
-    )
-    .await;
+    let campaign = campaign_with(Arc::clone(&backend), selected_shell_workspace).await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let policy = Arc::clone(&campaign.root_installation.policy);
     let invoked_policy = Arc::clone(&policy);
@@ -519,14 +494,7 @@ async fn template_bash_accepts_undersized_max_output_bytes() {
     let backend = Arc::new(SectionScoreJev {
         requests: Mutex::new(Vec::new()),
     });
-    let campaign = TestCampaign::start_with_config(
-        |admission| admission,
-        |config| {
-            config.jev = Some(Arc::clone(&backend) as exomonad_actor::JevBackendHandle);
-            selected_shell_workspace(config);
-        },
-    )
-    .await;
+    let campaign = campaign_with(Arc::clone(&backend), selected_shell_workspace).await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let policy = Arc::clone(&campaign.root_installation.policy);
     let invoked_policy = Arc::clone(&policy);
@@ -590,7 +558,7 @@ async fn jev_choice_round_trips_through_the_host_backend() {
         })
         .to_string()),
     });
-    let campaign = campaign_with(Arc::clone(&backend)).await;
+    let campaign = campaign_with(Arc::clone(&backend), pinned_jev_workspace).await;
     campaign
         .run_scenario(|campaign| {
             Box::pin(async move {
@@ -615,7 +583,7 @@ async fn score_then_choice_packets_with_alternatives_install_on_one_machine() {
         requests: Mutex::new(Vec::new()),
         calls: std::sync::atomic::AtomicUsize::new(0),
     });
-    let campaign = campaign_with(Arc::clone(&backend)).await;
+    let campaign = campaign_with(Arc::clone(&backend), pinned_jev_workspace).await;
     campaign.run_scenario(|campaign| Box::pin(async move {
 
     let score = dispatch_haskell_script(
@@ -660,7 +628,7 @@ async fn jev_call_failure_is_a_typed_left() {
         requests: Mutex::new(Vec::new()),
         answer: Err(JevCallFailure::JevUnconfigured),
     });
-    let campaign = campaign_with(backend).await;
+    let campaign = campaign_with(backend, pinned_jev_workspace).await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let (question_cell, _) = CELL
         .rsplit_once("\n_ <-")
@@ -691,7 +659,7 @@ async fn retained_packet_bindings_reach_a_later_statement() {
         })
         .to_string()),
     });
-    let campaign = campaign_with(Arc::clone(&backend)).await;
+    let campaign = campaign_with(Arc::clone(&backend), pinned_jev_workspace).await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let result = dispatch_haskell_script(
         campaign.root_installation.policy.as_ref(),
@@ -722,7 +690,7 @@ async fn a_per_row_battery_sends_one_request_with_one_question_per_row() {
         requests: Mutex::new(Vec::new()),
         answer: Err(JevCallFailure::JevUnconfigured),
     });
-    let campaign = campaign_with(Arc::clone(&backend)).await;
+    let campaign = campaign_with(Arc::clone(&backend), pinned_jev_workspace).await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let result = dispatch_haskell_script(
         campaign.root_installation.policy.as_ref(),
@@ -1428,7 +1396,7 @@ async fn trivial_bash_call_abstains_before_jev_but_destructive_text_still_asks()
         requests: Mutex::new(Vec::new()),
         likelihood: 0.0,
     });
-    let campaign = campaign_with(Arc::clone(&backend)).await;
+    let campaign = campaign_with(Arc::clone(&backend), pinned_jev_workspace).await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let policy = campaign.root_installation.policy.clone();
 
@@ -1529,7 +1497,7 @@ async fn watchdog_judges_the_tool_before_message_text_and_skips_host_refusals() 
         requests: Mutex::new(Vec::new()),
         likelihood: 0.9,
     });
-    let campaign = campaign_with(Arc::clone(&backend)).await;
+    let campaign = campaign_with(Arc::clone(&backend), pinned_jev_workspace).await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let policy = campaign.root_installation.policy.clone();
     let judged = dispatch_haskell_script(
@@ -1785,7 +1753,7 @@ async fn a_watchdogs_own_jev_ask_survives_a_result_past_the_observation_budget()
         requests: Mutex::new(Vec::new()),
         likelihood: 0.0,
     });
-    let campaign = campaign_with(Arc::clone(&backend)).await;
+    let campaign = campaign_with(Arc::clone(&backend), pinned_jev_workspace).await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let policy = campaign.root_installation.policy.clone();
     let invoked_policy = Arc::clone(&policy);
