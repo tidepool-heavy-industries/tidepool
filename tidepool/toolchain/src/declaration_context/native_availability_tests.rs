@@ -3251,12 +3251,12 @@ fn renderer_keeps_parent_group_without_issuing_its_owner_a_compiler_role() {
     );
     let parent_owner = identity(&parent.owner().unit, &parent.owner().module);
     let historical_owner = identity(&historical.owner().unit, &historical.owner().module);
-    let mut issued = support(&[historical.clone(), parent.clone()])
+    let parent_source = support(&[historical.clone(), parent.clone()])
         .source_support(&BTreeSet::from([parent_owner.clone()]))
         .unwrap();
     let competing_owner = identity(&historical.owner().unit, "CompetingRenderer");
-    for version in [41, 42] {
-        let body = fixture_finalized_product(
+    let [first, second] = [41, 42].map(|version| {
+        fixture_finalized_product(
             crate::certified_products::tests::original_groups_fixture_in_unit_with_sites(
                 &competing_owner.unit,
                 &competing_owner.module,
@@ -3268,12 +3268,55 @@ fn renderer_keeps_parent_group_without_issuing_its_owner_a_compiler_role() {
                 &[version],
             ),
             producer,
-        );
-        let alternative = support(&[body])
-            .for_source_owners(&BTreeSet::new())
+        )
+    });
+    assert_eq!(first.module_interface(), second.module_interface());
+    assert_ne!(first.owner().product_sha256, second.owner().product_sha256);
+    let canonical = Arc::new(ArtifactEntry::canonical(first.module_interface().clone()));
+    let canonical_projection =
+        CompilerInputProjection::from_issued_entries(std::slice::from_ref(&canonical)).unwrap();
+    let base = inventory
+        .admit_shared(&inventory.empty_view(), vec![canonical])
+        .unwrap();
+    let mut validation = PackageInterfaceValidation::default();
+    let mut custody = base.clone();
+    let mut offers = Vec::new();
+    let mut permissions = RequestNativeAvailability::default();
+    for product in [first, second] {
+        let entry = Arc::new(ArtifactEntry::original(producer, product).unwrap());
+        let view = inventory.admit_shared(&base, vec![entry.clone()]).unwrap();
+        let requirement = crate::artifact_inventory::NativeOriginalRequirement::from_selected_view(
+            entry.descriptor.id,
+            &view,
+        )
+        .unwrap()
+        .unwrap();
+        let projection =
+            CompilerInputProjection::from_issued_entries(std::slice::from_ref(&entry)).unwrap();
+        let offer = fixture_compiler_support(projection, view.clone(), &mut validation)
+            .issue_native_offer(&competing_owner, Some(requirement), &mut validation)
             .unwrap();
-        issued = issued.merge(&alternative).unwrap();
+        assert!(offer.is_full());
+        let branch = fixture_support_with_issued_offers(
+            canonical_projection.clone(),
+            view.clone(),
+            [offer.clone()],
+            &mut validation,
+        )
+        .unwrap();
+        permissions = permissions
+            .merge(branch.native_availability())
+            .unwrap()
+            .into_rows();
+        offers.push(offer);
+        custody = custody.retain_custody(&view).unwrap();
     }
+    let unrelated =
+        recover_fixture_compiler_support(canonical_projection, custody, offers, &mut validation)
+            .unwrap()
+            .retain_normalized_availability(&permissions)
+            .unwrap();
+    let issued = unrelated.merge(&parent_source).unwrap();
     assert!(issued
         .compiler_roles()
         .get(&parent_owner)
@@ -3285,8 +3328,10 @@ fn renderer_keeps_parent_group_without_issuing_its_owner_a_compiler_role() {
         .unwrap()
         .extend_issued_compiler_support(&issued)
         .unwrap();
-    let cold = context.capture_world_primary_inputs(producer).unwrap();
-    let candidates = &cold.inputs.native_selection.candidates;
+    let cold = ProtectedScaffoldRequirements::default()
+        .compiler_inputs(&context, None)
+        .unwrap();
+    let candidates = &cold.native_selection.candidates;
     assert_eq!(candidates.0[&competing_owner].len(), 2);
     assert_eq!(candidates.require_unique(&historical_owner).unwrap(), None);
 
@@ -3314,12 +3359,18 @@ fn renderer_keeps_parent_group_without_issuing_its_owner_a_compiler_role() {
             "a versioned dependency cannot add an interface or direct native row"
         );
     }
-    let [entry] = fields[12].as_array().unwrap().as_slice() else {
-        panic!("only the selected parent's historical dependency was issued");
-    };
-    let row = entry.as_array().unwrap();
-    assert_eq!(row[0], text(&historical_owner.unit));
-    assert_eq!(row[1], text(&historical_owner.module));
+    let mut historical_rows = fields[12]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.as_array().unwrap())
+        .filter(|row| {
+            row[0] == text(&historical_owner.unit) && row[1] == text(&historical_owner.module)
+        });
+    let row = historical_rows
+        .next()
+        .expect("the selected parent's historical group");
+    assert!(historical_rows.next().is_none());
     assert_eq!(row[2], text(hex(&historical.owner().module_version.0)));
     assert_eq!(row[3], text(hex(&historical.owner().skinny_iface_sha256)));
     assert_eq!(row[4], text(hex(&historical.owner().product_sha256)));
