@@ -84,7 +84,7 @@ fn run_history() {
         public_source,
     };
     let mut include = effects.include_paths().to_vec();
-    include.push(source_root);
+    include.push(source_root.clone());
     let recipe = InputRecipe::capture(
         effects.preamble().to_owned(),
         effects.row().to_owned(),
@@ -217,13 +217,24 @@ fn run_history() {
         .replace("h = 41", "h = 99")
         .replace("alternateLeaf = 73", "alternateLeaf = 74");
     assert_ne!(current_source, original_source);
-    std::fs::write(&source, current_source).unwrap();
-    let recipe = InputRecipe::capture(
-        effects.preamble().to_owned(),
+    let current_root = root.path().join("current-source");
+    std::fs::create_dir(&current_root).unwrap();
+    std::fs::copy(
+        source_root.join("HistoricalOriginalG.hs"),
+        current_root.join("HistoricalOriginalG.hs"),
+    )
+    .unwrap();
+    std::fs::write(current_root.join("HistoricalOriginalH.hs"), current_source).unwrap();
+    let mut current_include = effects.include_paths().to_vec();
+    current_include.push(current_root);
+    let current_preamble =
+        insert_preamble_imports(effects.preamble(), "qualified HistoricalOriginalG");
+    let current_recipe = InputRecipe::capture(
+        current_preamble.clone(),
         effects.row().to_owned(),
-        include.clone(),
+        current_include.clone(),
     );
-    let current = compile_current_original(&recipe, &root.path().join("finite-current"));
+    let current = compile_current_original(&current_recipe, &root.path().join("finite-current"));
     let selected = current
         .published_source_original_selection(
             current
@@ -277,16 +288,21 @@ fn run_history() {
         current_child.binding(),
         current_implementation.binding(),
     );
-    let current_impl_sha256 = current_impl_owner.product_sha256;
+    let current_parent = current_child.binding();
+    let current_leaf = current_implementation.binding();
     let observe_original_history = |program: &tidepool_toolchain::checked_cell::CellProgram| {
         let mut selected_old = false;
         let mut selected_old_child = false;
         let mut selected_old_implementation = false;
-        let mut selected_current = false;
+
         for item in program.items() {
-            let products = item.native_products().unwrap();
+            let Some(products) = item.native_products() else {
+                continue;
+            };
             let selected = products.native_source_products().unwrap();
             for row in selected.groups() {
+                assert_ne!(row.binding(), current_parent);
+                assert_ne!(row.binding(), current_leaf);
                 if row.binding() == reader_binding {
                     selected_old = true;
                     assert!(row.imports().iter().any(|import| {
@@ -304,27 +320,6 @@ fn run_history() {
                 if row.binding() == old_impl_binding {
                     selected_old_implementation = true;
                 }
-                if row.group().owner().module == "HistoricalOriginalG"
-                    && row.binding() != old_binding
-                {
-                    let current_import = row.imports().iter().find_map(|import| {
-                        let SelectedNativeImport::Source { binding, .. } = import else {
-                            return None;
-                        };
-                        selected.groups().find(|child| {
-                            child.binding() == *binding
-                                && child.group().owner().module == "HistoricalOriginalH"
-                        })
-                    });
-                    if let Some(implementation) = current_import {
-                        assert_eq!(
-                            implementation.group().owner().product_sha256,
-                            current_impl_sha256,
-                        );
-                        assert_ne!(implementation.binding(), old_impl_binding);
-                        selected_current = true;
-                    }
-                }
             }
         }
         assert!(
@@ -335,20 +330,69 @@ fn run_history() {
             selected_old_child && selected_old_implementation,
             "the actual World stage must retain both exact historical dependency rows"
         );
-        assert!(
-            selected_current,
-            "the actual World stage must select the current child independently"
-        );
     };
+    let prior = resident.public_visibility_snapshot_in(public).unwrap();
+    let before = resident
+        .state
+        .lib()
+        .current_exact_context_in(public)
+        .unwrap();
+    let refused = source_action(&mut resident, |resident, _| {
+        resident.stage_published_source_originals_in(public, selected.clone())
+    });
+    assert!(
+        matches!(refused, Err(ResidentError::Session(crate::session::SessionError::Compile(
+        tidepool_toolchain::CompileError::ArtifactInventory(error)
+    ))) if matches!(error.failure, tidepool_toolchain::artifact_inventory::ArtifactInventoryFailure::OwnerConflict { ref owner }
+        if owner.unit == "main" && owner.module == "HistoricalOriginalG"))
+    );
+    assert_eq!(
+        resident.public_visibility_snapshot_in(public).unwrap(),
+        prior
+    );
+    assert_eq!(
+        resident
+            .state
+            .lib()
+            .current_exact_context_in(public)
+            .unwrap()
+            .semantic_sha256(),
+        before.semantic_sha256()
+    );
+    drop(before);
+    let cold_owner =
+        capture_for_recovery(&mut resident, "root/historical-original/history-capture");
+    let historical = execute_historical_cell(
+        &mut resident,
+        &recipe,
+        &publication,
+        include_str!("../fixtures/historical-original-world-observe.hs"),
+        Some(("historicalResult", 41)),
+        &observe_original_history,
+    )
+    .unwrap();
+    assert_accepted_join(&historical);
+    drop(historical);
+
+    let current_scope = resident.mint_notebook_scope_with_lease(None).unwrap();
+    resident.public_source = current_scope.clone();
+    resident.set_run_context(resident.public_context()).unwrap();
+    let current_public = current_scope.scope();
+    let current_owner = public_owner("root/historical-original/current");
+    assert!(matches!(
+        resident
+            .initialize_durable_public_scope(current_owner.clone(), current_public)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
     let staged = source_action(&mut resident, |resident, _| {
-        resident.stage_published_source_originals_in(public, selected)
+        resident.stage_published_source_originals_in(current_public, selected)
     })
-    .expect("stage the exact current G/H source of the completed turn");
-    let public_source = resident.public_source.clone();
+    .expect("the same selection enters an independent current World");
     let world = crate::session::world_cell_test_support::prepare_source_world_for(
         &mut resident.resident,
-        &recipe,
-        &public_source,
+        &current_recipe,
+        &current_scope,
         staged,
     );
     assert!(matches!(
@@ -357,33 +401,12 @@ fn run_history() {
             .unwrap(),
         PublicManifestCommit::Durable
     ));
-    let cold_owner = RecoveryPublicOwner::new(
-        &tidepool_repr::ActorPath::parse("root/historical-original/capture").unwrap(),
-        1,
-    )
-    .unwrap();
-    let captured = resident.mint_detached_scope(public).unwrap();
-    let captured_lease = resident
-        .state
-        .prepared_lexical_scope_lease(captured)
-        .unwrap();
-    assert!(matches!(
-        resident
-            .initialize_durable_public_scope(cold_owner.clone(), captured)
-            .unwrap(),
-        PublicManifestCommit::Durable
-    ));
-
-    let _ = execute_historical_cell(
-        &mut resident,
-        &recipe,
-        &publication,
-        include_str!("../fixtures/historical-original-world-observe.hs"),
-        Some(("historicalResult", 41099)),
-        &observe_original_history,
-    );
-
-    execute_alternate_branch(&mut resident, &recipe, &publication);
+    let cold_current =
+        capture_for_recovery(&mut resident, "root/historical-original/current-capture");
+    execute_current_branches(&mut resident, &current_recipe, &current_owner);
+    drop(current_scope);
+    drop(current_recipe);
+    drop(recipe);
 
     let evidence = diagnostic_root.join("historical-original-producer-evidence");
     std::fs::create_dir(&evidence).unwrap();
@@ -452,7 +475,6 @@ fn run_history() {
     drop(resident);
     drop(images);
     drop(publication);
-    drop(captured_lease);
     drop(recovery);
 
     for output in &disposable_outputs {
@@ -498,7 +520,6 @@ fn run_history() {
         resident: runtime,
         public_source,
     };
-    let publication = cold_owner.clone();
     let recipe = InputRecipe::capture(
         effects.preamble().to_owned(),
         effects.row().to_owned(),
@@ -508,24 +529,48 @@ fn run_history() {
     let recovered_join = execute_historical_cell(
         &mut resident,
         &recipe,
-        &publication,
+        &cold_owner,
         include_str!("../fixtures/historical-original-world-observe.hs"),
-        Some(("historicalResult", 41099)),
+        Some(("historicalResult", 41)),
         &observe_original_history,
     )
-    .expect("cold recovery republishes the accepted declaration join");
+    .expect("the explicit successor declaration republishes the recovered reader");
     assert_accepted_join(&recovered_join);
     drop(recovered_join);
-    execute_alternate_branch(&mut resident, &recipe, &publication);
+    let current_public = resident.state.recover_public_scope(&cold_current).unwrap();
+    resident.public_source = resident
+        .state
+        .adopt_initial_notebook_scope(current_public)
+        .unwrap();
+    resident.set_run_context(resident.public_context()).unwrap();
+    let recipe = InputRecipe::capture(current_preamble, effects.row().to_owned(), current_include);
+    resident.bootstrap_world(&recipe);
+    execute_current_branches(&mut resident, &recipe, &cold_current);
+}
+
+fn public_owner(path: &str) -> RecoveryPublicOwner {
+    RecoveryPublicOwner::new(&tidepool_repr::ActorPath::parse(path).unwrap(), 1).unwrap()
+}
+
+fn capture_for_recovery(resident: &mut TestSession, path: &str) -> RecoveryPublicOwner {
+    let owner = public_owner(path);
+    let public = resident.public_scope();
+    let captured = resident.mint_detached_scope(public).unwrap();
+    assert!(matches!(
+        resident
+            .initialize_durable_public_scope(owner.clone(), captured)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+    owner
 }
 
 fn compile_current_original(recipe: &InputRecipe, directory: &std::path::Path) -> CompiledTurn {
     std::fs::create_dir(directory).unwrap();
-    let preamble = insert_preamble_imports(&recipe.preamble, "qualified HistoricalOriginalG");
     let templates = [turn::TurnTemplate {
         kind: crate::session::TemplateSelector::Expr,
         source: crate::session::assemble_expression_module(
-            &preamble,
+            &recipe.preamble,
             "__result",
             &recipe.row,
             "{{TURN}}",
@@ -559,42 +604,47 @@ fn compile_current_original(recipe: &InputRecipe, directory: &std::path::Path) -
     )
 }
 
-fn execute_alternate_branch(
+fn execute_current_branches(
     resident: &mut TestSession,
     recipe: &InputRecipe,
     publication: &RecoveryPublicOwner,
 ) {
-    execute_historical_cell(
-        resident,
-        recipe,
-        publication,
-        "alternateResult <- pure HistoricalOriginalG.alternate",
-        Some(("alternateResult", 74)),
-        |program| {
-            let [item] = program.items() else {
-                panic!("the alternate consumer must be a single checked bind");
-            };
-            let products = item.native_products().unwrap();
-            let selected = products.native_source_products().unwrap();
-            let named = |module: &str, occurrence: &str| {
-                selected.groups().find(|row| {
-                    row.group().group().binders().iter().any(|name| {
-                        name.unit == "main"
-                            && name.module == module
-                            && name.occurrence == occurrence
+    let branches = [
+        ("g", "h", "currentResult", 99),
+        ("alternate", "alternateLeaf", "alternateResult", 74),
+    ];
+    for (index, (entry, implementation, result, expected)) in branches.into_iter().enumerate() {
+        let (other_entry, other_implementation, _, _) = branches[1 - index];
+        execute_historical_cell(
+            resident,
+            recipe,
+            publication,
+            &format!("{result} <- pure HistoricalOriginalG.{entry}"),
+            Some((result, expected)),
+            |program| {
+                let [item] = program.items() else {
+                    panic!("each current consumer is one checked bind");
+                };
+                let products = item.native_products().unwrap();
+                let selected = products.native_source_products().unwrap();
+                let named = |module: &str, occurrence: &str| {
+                    selected.groups().find(|row| {
+                        row.group().group().binders().iter().any(|name| {
+                            name.unit == "main"
+                                && name.module == module
+                                && name.occurrence == occurrence
+                        })
                     })
-                })
-            };
-            let alternate = named("HistoricalOriginalG", "alternate")
-                .expect("actual target selects the alternate entry");
-            let leaf = named("HistoricalOriginalH", "alternateLeaf")
-                .expect("actual target reaches the alternate implementation");
-            assert!(alternate.imports().iter().any(|import| matches!(import,
-                SelectedNativeImport::Source { binding, .. } if *binding == leaf.binding())));
-            assert!(named("HistoricalOriginalG", "g").is_none());
-            assert!(named("HistoricalOriginalH", "h").is_none());
-        },
-    );
+                };
+                let direct = named("HistoricalOriginalG", entry).expect("selected current entry");
+                let leaf = named("HistoricalOriginalH", implementation)
+                    .expect("selected current implementation");
+                assert!(direct.imports().iter().any(|import| matches!(import, SelectedNativeImport::Source { binding, .. } if *binding == leaf.binding())));
+                assert!(named("HistoricalOriginalG", other_entry).is_none());
+                assert!(named("HistoricalOriginalH", other_implementation).is_none());
+            },
+        );
+    }
 }
 
 fn execute_historical_cell(

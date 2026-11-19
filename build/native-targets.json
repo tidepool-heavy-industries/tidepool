@@ -3555,7 +3555,7 @@
         "//tidepool/runtime:runtime_historical_original_recovery_test": {
           "family": "owned",
           "tests": [
-            "session::turn::scaling_tests::historical_original_executes_old_child_beside_current_same_interface_source"
+            "session::turn::scaling_tests::historical_and_current_originals_execute_on_their_issued_worlds_after_recovery"
           ]
         },
         "//tidepool/runtime:runtime_host_binding_tests": {

@@ -3467,7 +3467,7 @@ fn following_declaration_publishes_current_source_selected_originals() {
 }
 
 #[test]
-fn historical_original_executes_old_child_beside_current_same_interface_source() {
+fn historical_and_current_originals_execute_on_their_issued_worlds_after_recovery() {
     crate::session::resident::run_historical_original_recovery_fixture();
 }
 

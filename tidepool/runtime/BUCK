@@ -1424,7 +1424,7 @@ tidepool_rust_test_cases(
         "TIDEPOOL_PRELUDE_DIR": "$(location //bridge/haskell:facade_embedded_sources)/lib",
     },
     haskell_worker = True,
-    exact_tests = ['session::turn::scaling_tests::historical_original_executes_old_child_beside_current_same_interface_source'],
+    exact_tests = ['session::turn::scaling_tests::historical_and_current_originals_execute_on_their_issued_worlds_after_recovery'],
     expected_count = 1,
     jobs = 1,
     timeout = 600,

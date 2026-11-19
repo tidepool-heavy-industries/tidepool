@@ -272,7 +272,7 @@ ALIASES = {'//bridge/testing:tidepool_testing_unit_tests_binary': {'testing_fixt
                                                     'runtime_checked_cache_test': ['session::turn::tests::empty_checked_context_reuses_immutable_support_and_invalidates_changed_source'],
                                                     'runtime_checked_original_test': ['session::turn::tests::admitted_cell_certifies_original_local_declaration_before_its_bind_and_expression'],
                                                     'runtime_compiler_end_history_test': ['session::resident::activation_input_tests::compiler_end_history::physical_cell_response_without_end_ack_refuses_publication'],
-                                                    'runtime_historical_original_recovery_test': ['session::turn::scaling_tests::historical_original_executes_old_child_beside_current_same_interface_source'],
+                                                    'runtime_historical_original_recovery_test': ['session::turn::scaling_tests::historical_and_current_originals_execute_on_their_issued_worlds_after_recovery'],
                                                     'runtime_host_binding_tests': ['session::resident::activation_input_tests::activation_input_reservation_refuses_visible_names_without_recompiling',
                                                                                    'session::resident::activation_input_tests::activation_input_committed_binding_owns_interface_and_scope_releases_root_once',
                                                                                    'session::resident::activation_input_tests::activation_input_mount_fences_owner_epoch_visibility_and_consumed_reservations'],
