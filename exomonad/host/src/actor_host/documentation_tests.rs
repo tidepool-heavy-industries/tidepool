@@ -4326,7 +4326,7 @@ async fn selected_nominal_capture_excludes_ambient_sibling_from_native_notebook(
         assert_eq!(setup["status"], "committed", "{setup}");
         campaign.await_native_activation(target.actor.identity(), "membrane request activation", Duration::from_secs(120)).await;
         let selected = dispatch_haskell_script(target.policy.as_ref(),
-            "let selectedNominalWitness = Just sessionInput :: Maybe SelectedNominal").await;
+            "data MembraneLocal = MembraneLocal SelectedNominal\nlet selectedNominalWitness = Just sessionInput :: Maybe SelectedNominal").await;
         assert_eq!(selected["status"], "committed", "{selected}");
         let hidden = dispatch_haskell_script(target.policy.as_ref(),
             "let ambientNominalWitness = Nothing :: Maybe AmbientNominal").await;
@@ -4350,7 +4350,8 @@ async fn selected_nominal_capture_excludes_ambient_sibling_from_native_notebook(
         super::test_campaign::require_ghc_compile_rejection(
             &prior, &["Not in scope: type constructor or class", "SelectedNominal"],
         ).unwrap_or_else(|error| panic!("{error}: {prior}"));
-        let later = dispatch_haskell_script(target.policy.as_ref(), "case sessionInput of (opaque, observe) -> respond (observe opaque)").await;
+        let later = dispatch_haskell_script(target.policy.as_ref(),
+            "let retainedLocalType = Nothing :: Maybe MembraneLocal\ncase sessionInput of (opaque, observe) -> respond (observe opaque)").await;
         assert_eq!(later["status"], "replied", "{later}");
         let later = displayed(campaign, root.as_ref(), "Right laterValue <- await (result laterResponse)\n_ <- display laterValue").await;
         assert_eq!(explicit_display_texts(&later), vec!["14"], "{later}");
