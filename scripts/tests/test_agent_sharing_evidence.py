@@ -84,6 +84,8 @@ class OfflineTrial(unittest.TestCase):
 
         lifecycle("init", "started", workspace=self.workspace, runtime_inputs=str(self.runtime / "runtime-inputs.json"),
                   status={"run_id": self.run, "workspace": self.workspace, "host_generation": 1})
+        self.epoch = self.runtime / "host-incarnation.json"
+        put(self.epoch, {"version": 1, "last_incarnation": 1})
         self.shutdown = self.runtime / "host-shutdown/1.json"
         done = {"outcome": "confirmed"}
         put(self.shutdown, {"schema": 1, "run": self.run, "host_generation": 1, "termination": "intentional_drain",
@@ -240,6 +242,43 @@ class OfflineTrial(unittest.TestCase):
         self.verify("cleanup_failed", "passed", "failed")
         path.unlink()
         self.verify("cleanup_unknown", "passed", "unknown")
+
+    def test_shutdown_requires_the_last_issued_host_epoch(self):
+        path = self.evidence / "stop.json"
+        stop = get(path)
+        cleanup = stop["result"]["value"]["cleanup"]
+        cleanup["host_shutdown_receipt"] = None
+        put(path, stop)
+        self.verify("cleanup_unknown", "passed", "unknown")
+        self.epoch.unlink()
+        self.verify("cleanup_unknown", "passed", "unknown")
+        put(self.epoch, {"version": 1, "last_incarnation": 2})
+        cleanup["host_shutdown_receipt"] = str(self.shutdown)
+        put(path, stop)
+        self.assertIn("last issued", self.verify("stale", "passed", "unknown")["reason"])
+        latest = self.shutdown.with_name("2.json")
+        cleanup["host_shutdown_receipt"] = str(latest)
+        put(path, stop)
+        self.verify("cleanup_unknown", "passed", "unknown")
+        put(latest, get(self.shutdown))
+        self.assertIn("host shutdown generation", self.verify("stale", "passed", "unknown")["reason"])
+        put(latest, {**get(self.shutdown), "host_generation": 2})
+        self.verify("passed", "passed")
+
+    def test_pre_host_stop_may_confirm_cleanup_without_a_live_semantic_result(self):
+        self.epoch.unlink()
+        self.shutdown.unlink()
+        trial, init, stop = (get(self.evidence / name) for name in ("trial.json", "init.json", "stop.json"))
+        self.evidence = self.home / "before-host"
+        self.evidence.mkdir()
+        put(self.evidence / "trial.json", trial)
+        init["result"] = {"outcome": "failed", "primary": {"kind": "boot_refusal", "stage": "start",
+                          "message": "host never launched"}, "cleanup": {"outcome": "not_requested"},
+                          "completed_action": None, "status_publication_error": None, "observation_error": None}
+        put(self.evidence / "init.json", init)
+        stop["result"]["value"]["cleanup"]["host_shutdown_receipt"] = None
+        put(self.evidence / "stop.json", stop)
+        self.verify("unavailable", "unknown", "confirmed")
 
     def test_stale_stop_and_duplicate_fields(self):
         path = self.evidence / "stop.json"

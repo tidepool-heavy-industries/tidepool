@@ -20,6 +20,10 @@ class StaleEvidence(ValueError):
     """An identified artifact belongs to a different admission."""
 
 
+class UnavailableEvidence(ValueError):
+    """An operation ended before the required evidence could be issued."""
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -87,7 +91,7 @@ def lifecycle(root, operation, admitted):
     require(record["kind"] == "exomonad-lifecycle" and record["operation"] == operation,
             f"expected {operation} lifecycle receipt")
     result = record["result"]
-    if result["outcome"] == "failed" and operation == "stop":
+    if result["outcome"] == "failed":
         return result
     require(result["outcome"] == "succeeded", f"{operation} did not succeed")
     value = result["value"]
@@ -111,6 +115,8 @@ def runtime_evidence(root, admitted):
         match(trial[field], admitted[source], f"trial {field}")
 
     start = lifecycle(root, "init", admitted)
+    if start.get("outcome") == "failed":
+        raise UnavailableEvidence("startup did not issue a completed host admission")
     match(start["workspace"], admitted["workspace_path"], "started workspace")
     match(start["status"]["run_id"], admitted["run_id"], "started status run")
     match(start["status"]["workspace"], admitted["workspace_path"], "started status workspace")
@@ -149,39 +155,55 @@ def stop_evidence(root, admitted):
     if not all(flags):
         return "failed"
     path = cleanup.get("host_shutdown_receipt")
-    if path is not None:
-        path = owned(run_root, absolute(path, "host shutdown receipt"))
-        receipt = read(path)
-        schema(receipt)
-        match(receipt["run"], admitted["run_id"], "host shutdown run")
-        generation = receipt["host_generation"]
-        require(type(generation) is int and generation > 0, "invalid host generation")
-        match(path, run_root / "host-shutdown" / f"{generation}.json", "shutdown receipt generation")
-        require(receipt["termination"] in ("intentional_drain", "natural_completion"), "unknown host termination")
-        outcome = receipt["cleanup"]
-        components = [outcome["applications"], outcome["settlement"]]
-        require(isinstance(outcome["forest"], list), "invalid host forest cleanup")
-        for row in outcome["forest"]:
-            if row["outcome"] == "run_resources":
-                components.append(row["cleanup"])
-            elif row["outcome"] == "settled":
-                components.extend(row[key] for key in ("hook", "realm", "children"))
-            elif row["outcome"] in ("failed", "timed_out"):
-                return "failed"
-            else:
-                raise ValueError("unknown host forest cleanup outcome")
-        for component in components:
-            require(component["outcome"] in ("confirmed", "unconfirmed", "unsupported"),
-                    "unknown cleanup component outcome")
-        if any(component["outcome"] != "confirmed" for component in components):
+    # An absent run directory cannot witness an unissued epoch.
+    run_root.stat()
+    try:
+        epoch = read(owned(run_root, run_root / "host-incarnation.json"))
+    except FileNotFoundError:
+        if path is not None:
             return "unknown"
+        start = lifecycle(root, "init", admitted)
+        if start.get("outcome") == "failed" and start["completed_action"] is None:
+            return "confirmed"
+        return "unknown"
+    require(set(epoch) == {"version", "last_incarnation"} and type(epoch["version"]) is int and epoch["version"] == 1,
+            "invalid host incarnation record")
+    generation = epoch["last_incarnation"]
+    require(type(generation) is int and 0 < generation < 2**64, "invalid last issued host generation")
+    if path is None:
+        return "unknown"
+    path = owned(run_root, absolute(path, "host shutdown receipt"))
+    match(path, run_root / "host-shutdown" / f"{generation}.json", "last issued shutdown receipt")
+    receipt = read(path)
+    schema(receipt)
+    match(receipt["run"], admitted["run_id"], "host shutdown run")
+    require(type(receipt["host_generation"]) is int, "invalid host shutdown generation")
+    match(receipt["host_generation"], generation, "host shutdown generation")
+    require(receipt["termination"] in ("intentional_drain", "natural_completion"), "unknown host termination")
+    outcome = receipt["cleanup"]
+    components = [outcome["applications"], outcome["settlement"]]
+    require(isinstance(outcome["forest"], list), "invalid host forest cleanup")
+    for row in outcome["forest"]:
+        if row["outcome"] == "run_resources":
+            components.append(row["cleanup"])
+        elif row["outcome"] == "settled":
+            components.extend(row[key] for key in ("hook", "realm", "children"))
+        elif row["outcome"] in ("failed", "timed_out"):
+            return "failed"
+        else:
+            raise ValueError("unknown host forest cleanup outcome")
+    for component in components:
+        require(component["outcome"] in ("confirmed", "unconfirmed", "unsupported"),
+                "unknown cleanup component outcome")
+    if any(component["outcome"] != "confirmed" for component in components):
+        return "unknown"
     return "confirmed"
 
 
 def problem(error):
     if isinstance(error, StaleEvidence):
         return "stale", str(error)
-    if isinstance(error, (FileNotFoundError, PermissionError, ModuleNotFoundError)):
+    if isinstance(error, (UnavailableEvidence, FileNotFoundError, PermissionError, ModuleNotFoundError)):
         return "unavailable", str(error)
     return "invalid", str(error)
 
