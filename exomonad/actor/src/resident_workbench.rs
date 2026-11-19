@@ -27175,11 +27175,27 @@ let private = Arc::new(private);
         ).await;
     }
 
-    #[tokio::test]
-    async fn compiled_quoted_tools_preserve_ephemeral_replacement_and_refuse_fresh_imports() {
-        with_test_compiler_owner(|preparation_client|
-            compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(preparation_client.clone(), Some(crate::ActorPersistencePolicy::Ephemeral), None),
-        ).await;
+    #[test]
+    fn compiled_quoted_tools_preserve_ephemeral_replacement_and_refuse_fresh_imports() {
+        // The unoptimized nested generation and installation futures overflow libtest's
+        // default thread. Poll them on the same stack budget as the hosted fixtures.
+        std::thread::Builder::new()
+            .name("quoted-generation".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(with_test_compiler_owner(|client| {
+                        compiled_quoted_tools_preserve_installations_and_refuse_fresh_source_imports_with_compiler_owner(
+                            client, Some(crate::ActorPersistencePolicy::Ephemeral), None,
+                        )
+                    }))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
