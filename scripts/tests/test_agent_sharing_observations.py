@@ -127,6 +127,7 @@ class ObservationsTests(unittest.TestCase):
         self.assertEqual(result["compile_rejections"], 2)
         self.assertEqual(result["rejected_operations"], [first, second])
         self.assertEqual(result["expected_compile_rejections"], 1)
+        self.assertEqual(result["matched_expected_operations"], [first])
         self.assertEqual(result["unmet_expected_operations"], [missing])
         self.assertEqual(result["scope"]["original_tool_operations"], 5)
 

@@ -213,7 +213,7 @@ def observe(root: Path, run_id: str) -> dict:
     """Measure the named run using a trial's retained lifecycle receipt and read-only store."""
     result = dict(input_tokens=None, output_tokens=None, provider_failures=None,
                   compile_rejections=None, rejected_operations=[], provider_outcomes={}, noncompleted_provider_requests=[],
-                  expected_compile_rejections=None, unmet_expected_operations=[],
+                  expected_compile_rejections=None, matched_expected_operations=[], unmet_expected_operations=[],
                   scope={"run_id": run_id, "source": "run-bound Harness provider requests and tool claims",
                          "incomplete": []})
     incomplete = set()
@@ -255,7 +255,8 @@ def observe(root: Path, run_id: str) -> dict:
         wanted = {operation_key(op, run_id) for op in expected["operations"]}
         actual = {operation_key(op, run_id) for op in result["rejected_operations"]}
         if result["compile_rejections"] is not None:
-            result["expected_compile_rejections"] = len(actual & wanted)
+            result["matched_expected_operations"] = [operation_wire(key, run_id) for key in sorted(actual & wanted)]
+            result["expected_compile_rejections"] = len(result["matched_expected_operations"])
             result["unmet_expected_operations"] = [operation_wire(key, run_id) for key in sorted(wanted - actual)]
     except FileNotFoundError:
         pass
