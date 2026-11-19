@@ -5039,16 +5039,25 @@ fn assert_preview_preserves_parent_source_dependency() {
         )
     };
     let child = |version| {
-        dependent_product(
-            "PreviewDependency",
-            version,
-            vec![(9, vec![]), (9001, vec![])],
+        fixture_finalized_product(
+            crate::certified_products::tests::original_groups_fixture_in_unit_with_sites(
+                "fixture",
+                "PreviewDependency",
+                vec![(9, vec![]), (9001, vec![])],
+                version,
+                &BTreeMap::new(),
+                b"PreviewDependency".to_vec(),
+                &BTreeMap::new(),
+                &[version],
+            ),
+            producer,
         )
     };
     let first = child(31);
     let second = child(32);
     assert_eq!(first.module_interface(), second.module_interface());
     assert_ne!(first.owner().module_version, second.owner().module_version);
+    assert_ne!(first.owner().product_sha256, second.owner().product_sha256);
     let parent = dependent_product(
         "PreviewParent",
         1,
