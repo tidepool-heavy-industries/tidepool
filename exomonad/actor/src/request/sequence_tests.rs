@@ -81,6 +81,7 @@ struct Operation {
 
 #[derive(Clone, Debug)]
 struct History {
+    separate_owners: bool,
     target_keys: Vec<u8>,
     operations: Vec<Operation>,
 }
@@ -226,28 +227,102 @@ fn guided(target_keys: Vec<u8>, mode: u8, failed: bool, allow_failure: bool) -> 
         exact(0, Action::ForgetWatch { key: 1 }),
     ]);
     History {
+        separate_owners: false,
         target_keys,
+        operations,
+    }
+}
+
+fn shared_target(interrupt_at: usize, retire: bool) -> History {
+    let mut operations = Vec::new();
+    for key in 0..2 {
+        operations.extend([
+            exact(key, Action::Queue),
+            exact(key, Action::Present),
+            exact(
+                key,
+                Action::Watch {
+                    dependencies: 1 << key,
+                    any: false,
+                    allow_failure: true,
+                },
+            ),
+        ]);
+    }
+    for action in [
+        Action::Cancel,
+        Action::Release,
+        Action::ForgetWatch { key: 1 },
+    ] {
+        operations.push(Operation {
+            request: 1,
+            identity: Identity::Foreign,
+            action,
+        });
+    }
+    let interrupt = exact(
+        0,
+        if retire {
+            Action::StopOwner
+        } else {
+            Action::Cancel
+        },
+    );
+    let mut completion = vec![
+        exact(1, Action::BeginReply),
+        exact(1, Action::FinishReply { failed: false }),
+    ];
+    completion.insert(interrupt_at, interrupt);
+    operations.extend(completion);
+    operations.push(Operation {
+        request: 1,
+        identity: Identity::Foreign,
+        action: Action::Release,
+    });
+    operations.extend([
+        exact(0, Action::BeginAck),
+        exact(0, Action::FinishAck),
+        exact(1, Action::Release),
+        exact(
+            1,
+            Action::ObserveWatch {
+                key: 1,
+                as_owner: true,
+            },
+        ),
+        exact(0, Action::Release),
+        exact(0, Action::ForgetWatch { key: 0 }),
+        exact(1, Action::ForgetWatch { key: 1 }),
+    ]);
+    History {
+        separate_owners: true,
+        target_keys: vec![0, 0],
         operations,
     }
 }
 
 fn histories() -> impl Strategy<Value = History> {
     let general = proptest::collection::vec(0u8..3, 1..4).prop_flat_map(|target_keys| {
-        proptest::collection::vec(operation(target_keys.len()), 1..41).prop_map(move |operations| {
-            History {
+        (
+            any::<bool>(),
+            proptest::collection::vec(operation(target_keys.len()), 1..41),
+        )
+            .prop_map(move |(separate_owners, operations)| History {
+                separate_owners,
                 target_keys: target_keys.clone(),
                 operations,
-            }
-        })
+            })
     });
     let guided = (
         proptest::collection::vec(0u8..3, 2..4),
         0u8..4,
         any::<bool>(),
         any::<bool>(),
+        any::<bool>(),
     )
-        .prop_flat_map(|(topology, mode, failed, allow_failure)| {
-            let core = guided(topology, mode, failed, allow_failure);
+        .prop_flat_map(|(topology, mode, failed, allow_failure, separate_owners)| {
+            let mut core = guided(topology, mode, failed, allow_failure);
+            core.separate_owners = separate_owners;
             // Always generate the complete valid workflow, then let standard
             // boolean shrinking remove individual commands from its core.
             (
@@ -256,6 +331,7 @@ fn histories() -> impl Strategy<Value = History> {
             )
                 .prop_map(move |(included, suffix)| {
                     let mut history = History {
+                        separate_owners: core.separate_owners,
                         target_keys: core.target_keys.clone(),
                         operations: core
                             .operations
@@ -402,6 +478,7 @@ fn run_history(history: &History, coverage: &mut Coverage) -> Result<(), TestCas
 enum RootMutation {
     ReadyWithoutTypedRoot,
     ForgetCapturedRoot,
+    CancelPeerAtSharedTarget,
 }
 
 fn run_history_with_mutation(
@@ -411,7 +488,15 @@ fn run_history_with_mutation(
 ) -> Result<(), TestCaseError> {
     test_support::fresh_history();
     let registry = RequestRegistry::default();
-    let owner = ActorRef::first(ActorId(1));
+    let owners: Vec<_> = (0..history.target_keys.len())
+        .map(|key| {
+            ActorRef::first(ActorId(if history.separate_owners && key % 2 == 1 {
+                5
+            } else {
+                1
+            }))
+        })
+        .collect();
     let targets: Vec<_> = history
         .target_keys
         .iter()
@@ -419,8 +504,11 @@ fn run_history_with_mutation(
         .collect();
     let ids: Vec<_> = targets
         .iter()
-        .map(|target| registry.reserve_native(owner, *target))
+        .zip(&owners)
+        .map(|(target, owner)| registry.reserve_native(*owner, *target))
         .collect();
+    let peer_value = |key: usize| history.separate_owners && key % 2 == 1;
+    let expected_value = |key| if peer_value(key) { 73 } else { 41 };
     let mut requests = vec![RequestModel::default(); targets.len()];
     let mut reply_claims: Vec<Option<RequestReplyClaim>> =
         (0..targets.len()).map(|_| None).collect();
@@ -438,7 +526,16 @@ fn run_history_with_mutation(
         } = *operation;
         let id = ids[key];
         let target = targets[key];
-        let caller_owner = identity.actor(owner);
+        let owner = owners[key];
+        let caller_owner = if history.separate_owners && identity == Identity::Foreign {
+            owners
+                .iter()
+                .copied()
+                .find(|candidate| *candidate != owner)
+                .unwrap_or_else(|| identity.actor(owner))
+        } else {
+            identity.actor(owner)
+        };
         let caller_target = identity.actor(target);
         let before = (requests.clone(), watches.clone());
         coverage.stale_incarnation_attempts += usize::from(identity == Identity::Restarted);
@@ -523,6 +620,10 @@ fn run_history_with_mutation(
                     reply_claims[key].take().map_or_else(Vec::new, |claim| {
                         registry.fail_reply_settlement(claim, "failed transfer")
                     })
+                } else if peer_value(key) {
+                    reply_claims[key].take().map_or_else(Vec::new, |claim| {
+                        test_support::complete_peer_reply(&registry, claim)
+                    })
                 } else {
                     test_support::complete_optional_reply(
                         &registry,
@@ -547,6 +648,19 @@ fn run_history_with_mutation(
                     id,
                     CancellationReason::RequesterCancelled,
                 );
+                if matches!(mutation, Some(RootMutation::CancelPeerAtSharedTarget))
+                    && expected == Ok(CancelRequestOutcome::Requested)
+                {
+                    for (peer, peer_target) in targets.iter().enumerate() {
+                        if owners[peer] != owner && peer_target == &target {
+                            let _ = registry.cancel_request(
+                                owners[peer],
+                                ids[peer],
+                                CancellationReason::RequesterCancelled,
+                            );
+                        }
+                    }
+                }
                 let should_notify =
                     expected == Ok(CancelRequestOutcome::Requested) && model.delivered;
                 if let Ok((_, notice)) = &actual {
@@ -822,9 +936,9 @@ fn run_history_with_mutation(
                 notices = registry.actor_stopped(caller_target, &terminal);
             }
             Action::StopOwner => {
-                if identity == Identity::Exact {
-                    for request in &mut requests {
-                        if !request.released {
+                {
+                    for (key, request) in requests.iter_mut().enumerate() {
+                        if owners[key] == caller_owner && !request.released {
                             request.first_outcome(Err(ResponseFailure::RequesterStopped));
                         }
                     }
@@ -869,18 +983,18 @@ fn run_history_with_mutation(
                         }
                     }
                 }
-                RootMutation::ForgetCapturedRoot => {}
+                RootMutation::ForgetCapturedRoot | RootMutation::CancelPeerAtSharedTarget => {}
             }
         }
 
-        for (request, model) in ids.iter().zip(&requests) {
+        for (index, (request, model)) in ids.iter().zip(&requests).enumerate() {
             if !model.released && model.outcome == Some(Ok(())) {
                 let root = registry
-                    .observe_response_result(owner, *request)
+                    .observe_response_result(owners[index], *request)
                     .map_err(|error| {
                         TestCaseError::fail(format!("successful request has no root: {error:?}"))
                     })?;
-                prop_assert_eq!(test_support::force(&root), 41);
+                prop_assert_eq!(test_support::force(&root), expected_value(index));
                 coverage.native_response_forces += 1;
             }
         }
@@ -974,9 +1088,12 @@ fn run_history_with_mutation(
                                     "captured watch lost result root: {error:?}"
                                 ))
                             })?;
-                        prop_assert_eq!(test_support::force(&root), 41);
                         coverage.native_watch_forces += 1;
                         let index = if node == 0 { 0 } else { (node + 1) / 2 };
+                        prop_assert_eq!(
+                            test_support::force(&root),
+                            expected_value(watch.dependencies[index])
+                        );
                         coverage.native_forces_after_forget +=
                             usize::from(requests[watch.dependencies[index]].released);
                     }
@@ -1040,13 +1157,12 @@ fn run_history_with_mutation(
             };
             if let Some(transition) = transition {
                 request.notice_claimed = true;
-                expected_settlements.push((ids[key], transition));
+                expected_settlements.push((ids[key], transition, owners[key]));
             }
         }
         let settlements = registry.take_settlement_notifications();
         let mut actual_settlements = Vec::new();
         for notice in settlements {
-            prop_assert_eq!(notice.owner, owner);
             prop_assert_eq!(notice.sequence, notice.watermark);
             prop_assert_eq!(
                 notice.reply_preview.as_deref(),
@@ -1060,7 +1176,7 @@ fn run_history_with_mutation(
                 .entry(notice.owner)
                 .or_default()
                 .push(notice.sequence.0);
-            actual_settlements.push((notice.request, notice.transition));
+            actual_settlements.push((notice.request, notice.transition, notice.owner));
         }
         actual_settlements.sort_by_key(|notice| notice.0);
         expected_settlements.sort_by_key(|notice| notice.0);
@@ -1097,6 +1213,7 @@ fn run_history_with_mutation(
                     && watch.dependencies.contains(&key)
                     && watch.result == WatchResult::Pending
             });
+            let owner = owners[key];
             for observer in [
                 owner,
                 Identity::Foreign.actor(owner),
@@ -1105,16 +1222,16 @@ fn run_history_with_mutation(
                 prop_assert_eq!(
                     registry.observe_response(observer, ids[key]),
                     request.response(watched),
-                    "step {} key {}",
-                    step,
-                    key
+                    "response/reply observation for request {} after step {}",
+                    key,
+                    step
                 );
                 prop_assert_eq!(
                     registry.observe_reply(observer, ids[key]),
                     request.reply(),
-                    "step {} key {}",
-                    step,
-                    key
+                    "response/reply observation for request {} after step {}",
+                    key,
+                    step
                 );
             }
             let retained_work = !request.released && !request.target_finished;
@@ -1278,6 +1395,17 @@ fn generated_request_lifecycle_matches_observable_model() {
             }
         }
     }
+    for interrupt_at in 0..=2 {
+        for retire in [false, true] {
+            run_history(&shared_target(interrupt_at, retire), &mut cohort).unwrap();
+        }
+    }
+    let mut both_values = guided(vec![0, 0], 2, false, false);
+    both_values.separate_owners = true;
+    both_values
+        .operations
+        .retain(|op| !matches!(op.action, Action::Abandon));
+    run_history(&both_values, &mut cohort).unwrap();
     // These lower bounds come from the explicit cohort, never a random seed.
     assert!(cohort.shared_target_work > 0 && cohort.retirement_fanout > 0);
     assert!(cohort.multi_dependency_watches > 0 && cohort.owner_terminal_observations > 0);
@@ -1298,27 +1426,38 @@ fn generated_request_lifecycle_matches_observable_model() {
 #[test]
 fn generated_histories_shrink_missing_ready_and_forgotten_root_mutants() {
     use proptest::test_runner::TestError;
-    let core = guided(vec![0, 1], 0, false, false);
-    let histories = proptest::collection::vec(proptest::bool::weighted(1.0), core.operations.len())
-        .prop_map(move |included| History {
-            target_keys: core.target_keys.clone(),
-            operations: core
-                .operations
-                .iter()
-                .zip(included)
-                .filter_map(|(operation, include)| include.then_some(*operation))
-                .collect(),
-        });
-    for (mutation, missing) in [
+    let shrinkable = |core: History| {
+        proptest::collection::vec(proptest::bool::weighted(1.0), core.operations.len()).prop_map(
+            move |included| History {
+                separate_owners: core.separate_owners,
+                target_keys: core.target_keys.clone(),
+                operations: core
+                    .operations
+                    .iter()
+                    .zip(included)
+                    .filter_map(|(operation, include)| include.then_some(*operation))
+                    .collect(),
+            },
+        )
+    };
+    for (mutation, missing, core) in [
         (
             RootMutation::ReadyWithoutTypedRoot,
             "successful request has no root",
+            guided(vec![0, 1], 0, false, false),
         ),
         (
             RootMutation::ForgetCapturedRoot,
             "captured watch lost result root",
+            guided(vec![0, 1], 0, false, false),
+        ),
+        (
+            RootMutation::CancelPeerAtSharedTarget,
+            "response/reply observation for request 1",
+            shared_target(0, false),
         ),
     ] {
+        let histories = shrinkable(core);
         let mut runner = TestRunner::new(Config {
             cases: 16,
             max_shrink_iters: 512,

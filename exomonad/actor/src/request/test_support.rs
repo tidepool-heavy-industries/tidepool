@@ -330,7 +330,7 @@ impl Fixture {
         )
     }
 
-    fn publish(&mut self, request: RequestId) -> RuntimeResultPublication {
+    fn publish(&mut self, request: RequestId, binding: &str) -> RuntimeResultPublication {
         let (submission, _, site) = self.submission(request);
         let payload = self
             .resident
@@ -363,14 +363,10 @@ impl Fixture {
             .unwrap(),
         );
         let scope = self.context.placement.lexical_scope;
-        let expected = self
-            .resident
-            .current_binding_in(scope, "resultRegistryScalar")
-            .unwrap()
-            .0;
+        let expected = self.resident.current_binding_in(scope, binding).unwrap().0;
         let reply = self
             .resident
-            .retain_binding_custody_in(scope, "resultRegistryScalar", expected)
+            .retain_binding_custody_in(scope, binding, expected)
             .unwrap()
             .unwrap();
         let (publication, _) = suspended(
@@ -777,6 +773,17 @@ pub(crate) fn complete_reply(
     registry.finish_reply(claim, snapshot, preview)
 }
 
+pub(super) fn complete_peer_reply(
+    registry: &RequestRegistry,
+    claim: RequestReplyClaim,
+) -> Vec<WatchNotification> {
+    let publication = fixture()
+        .lock()
+        .publish(claim.request(), "resultRegistryPeerScalar");
+    let snapshot = OwnedResultSnapshot::incorporated(publication, claim.destination()).unwrap();
+    registry.finish_reply(claim, snapshot, Some("reply".into()))
+}
+
 /// Histories may attempt completion without an accepted reply. The driver can
 /// commit only an affine token actually returned by the production registry.
 pub(crate) fn complete_optional_reply(
@@ -790,7 +797,7 @@ pub(crate) fn complete_optional_reply(
 }
 
 pub(crate) fn publication(request: RequestId) -> RuntimeResultPublication {
-    fixture().lock().publish(request)
+    fixture().lock().publish(request, "resultRegistryScalar")
 }
 
 pub(crate) fn snapshot(claim: &RequestReplyClaim) -> Arc<OwnedResultSnapshot> {

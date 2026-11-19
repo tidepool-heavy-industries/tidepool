@@ -2,5 +2,7 @@ let resultRegistryReceiver :: AgentProtocol () -> Eff '[Core.ActorLocal AgentPro
     resultRegistryReceiver (RunRequest action) = action
     resultRegistryScalar :: Int
     resultRegistryScalar = 41
+    resultRegistryPeerScalar :: Int
+    resultRegistryPeerScalar = 73
     resultRegistryVerifier :: Replies.ResponseResult Int -> Eff '[] Int
     resultRegistryVerifier response = pure (Replies.responseValue response)
