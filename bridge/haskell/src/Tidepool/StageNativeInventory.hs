@@ -206,7 +206,8 @@ requiredAdmittedOriginalPackageDemand inventory retained seeds = do
             Just (NativeHomeBinding key) -> Right (key:roots,uses)
             Just NativeWorldBinding{} -> Right (roots,identity:uses)
             Nothing
-              | symbolUnit identity `Set.member` inventoryHomeUnits inventory ->
+              | symbolUnit identity `Set.member` inventoryHomeUnits inventory
+                  || ModuleOwnerKey (symbolUnit identity) (symbolModule identity) `Set.member` inventoryNativeModules inventory ->
                   Left (NativeInventoryMissingHomeBinding identity)
               -- Direct package references already belong to the target projection.
               | otherwise -> Right state
