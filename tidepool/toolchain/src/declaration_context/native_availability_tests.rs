@@ -5019,8 +5019,136 @@ fn native_availability_failed_merge_preserves_qualified_owner() {
     assert!(incoming.same_acquisition(&incoming_before));
 }
 
+fn assert_preview_preserves_parent_source_dependency() {
+    use crate::certified_products::{CertificationError, CertifiedSourceSelection};
+
+    let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256();
+    let inventory = ArtifactInventory::default();
+    let support = |products: &[CertifiedRecoveryProduct]| {
+        let entries = recovered_witness_fixtures(products)
+            .into_iter()
+            .map(|witness| Arc::new(ArtifactEntry::original(producer, witness.product).unwrap()))
+            .collect::<Vec<_>>();
+        let view = inventory
+            .admit_shared(&inventory.empty_view(), entries.clone())
+            .unwrap();
+        fixture_compiler_support(
+            CompilerInputProjection::from_issued_entries(&entries).unwrap(),
+            view,
+            &mut PackageInterfaceValidation::default(),
+        )
+    };
+    let child = |version| {
+        dependent_product(
+            "PreviewDependency",
+            version,
+            vec![(9, vec![]), (9001, vec![])],
+        )
+    };
+    let first = child(31);
+    let second = child(32);
+    assert_eq!(first.module_interface(), second.module_interface());
+    assert_ne!(first.owner().module_version, second.owner().module_version);
+    let parent = dependent_product(
+        "PreviewParent",
+        1,
+        vec![(7, vec![source_import(&first, 9)])],
+    );
+    let parent_owner = identity(&parent.owner().unit, &parent.owner().module);
+    let child_owner = identity(&first.owner().unit, &first.owner().module);
+    let fixed = support(&[first.clone(), parent.clone()])
+        .for_source_owners(&BTreeSet::from([parent_owner]))
+        .unwrap();
+    let alternative = support(std::slice::from_ref(&second))
+        .for_source_owners(&BTreeSet::new())
+        .unwrap();
+    let both = fixed.merge(&alternative).unwrap();
+    let context = ExactDeclarationContext::new(&[], &[], vec![])
+        .unwrap()
+        .extend_issued_compiler_support(&both)
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+    let request = ExactCompileContext::new(Arc::new(context))
+        .prepare_activation_preview(directory.path(), PRODUCER, Value::Null, None)
+        .unwrap()
+        .materialize(&mut resources)
+        .unwrap();
+    let cold = &request.compiler_inputs().native_selection;
+    let historical_ids = [&first, &second].map(|product| {
+        ArtifactEntry::original(producer, product.clone())
+            .unwrap()
+            .descriptor
+            .id
+    });
+    assert_eq!(
+        cold.candidates.0[&child_owner]
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(historical_ids)
+    );
+    for id in historical_ids {
+        assert!(cold.availability.0[&id].permits(9001));
+    }
+    let manifest: Value =
+        ciborium::de::from_reader(std::fs::File::open(&request.manifest).unwrap()).unwrap();
+    let rows = manifest.as_array().unwrap()[6]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row.as_array().unwrap())
+        .filter(|row| row[0] == text(&child_owner.unit) && row[1] == text(&child_owner.module))
+        .collect::<Vec<_>>();
+    let [row] = rows.as_slice() else {
+        panic!("expected exactly the parent-selected historical child")
+    };
+    assert_eq!(row[2], text(hex(&first.owner().module_version.0)));
+    assert_eq!(row[4], text(hex(&first.owner().product_sha256)));
+    assert_eq!(row[6], Value::Array(vec![]));
+    assert_eq!(
+        row[8],
+        Value::Array(vec![
+            text("issued-groups"),
+            Value::Array(vec![Value::Integer(9.into())])
+        ])
+    );
+    assert_eq!(row[9], text("private-native"));
+
+    // Reuse the parent's actual import as a fresh target use. Only that
+    // parent can use the historical group through its recorded dependency.
+    let imports = crate::certified_products::original_native_group_imports(&parent, 7).unwrap();
+    let [edge @ ReceiptImportOwner::Source {
+        module_version: Some(version),
+        original_ordinal: 9,
+        ..
+    }] = imports
+    else {
+        panic!("fixture parent must have one versioned Source import");
+    };
+    assert_eq!(version, &first.owner().module_version);
+    let receipt = request.receipt_admission();
+    let facts = ProductInputFacts::from_exact(
+        receipt.physical,
+        receipt.inputs,
+        receipt.program,
+        receipt.groups,
+    );
+    let selection = CertifiedSourceSelection::from_product_compiler_inputs(
+        &facts.compiler,
+        &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
+    )
+    .unwrap();
+    assert!(matches!(
+        selection.target_source_entry(edge),
+        Err(CertificationError::SourceOutsideCompilerSelection { owner, requested_version, original_ordinal: None })
+            if owner == child_owner && &requested_version == version
+    ));
+}
+
 #[test]
 fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
+    assert_preview_preserves_parent_source_dependency();
     let preview_transport = |context: &ExactDeclarationContext| {
         let context = Arc::new(context.clone());
         let compiler = context.fixture_compiler_inputs().unwrap();
