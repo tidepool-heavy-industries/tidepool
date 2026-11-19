@@ -46,8 +46,10 @@ issued selections retain their original source, context, public owner and
 implementation. Retained selection is not fresh source authority: compile,
 installation and resource-registration consumers preserve the original dependency
 through callback transfer and recheck its owner. The actual capture issuer gives
-each actor one bootstrap world, with external prerequisites for typed children;
-first visible publication binds old bootstrap aliases once. A generic
+each actor one bootstrap world. A typed child retains the selected ancestor
+generation and the capturing actor's live scope, including when that actor has
+yet to publish its own notebook. First visible publication binds old bootstrap
+aliases once. A generic
 descriptor or missing generation cannot issue independent authority.
 The native status control reserves its name at authored endpoint admission.
 Reload uses the ordinary Haskell effect route from an exact admitted synchronous

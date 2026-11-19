@@ -4607,7 +4607,7 @@ where
                                 world.prerequisite().clone()
                             }
                             generation_admission::SourceDependency::Generation(parent) => {
-                                Some(parent.clone())
+                                Some(parent.clone().into())
                             }
                             generation_admission::SourceDependency::Unqualified => None,
                         },
@@ -27497,7 +27497,7 @@ let private = Arc::new(private);
         assert!(
             matches!(&state.0.lock().availability, InstalledToolsAvailability::PublicationInProgress(attempt) if attempt.target.same_prepared(&target))
         );
-        let parent_fence = parent.runtime_admission().fence().unwrap();
+        let parent_fence = parent.runtime_lease().source_admission().fence().unwrap();
         assert_eq!(parent_fence.pending_claims(), 1);
         receipt.retire("publication checkout control retired the actual owner");
         let settlement = match publication.await {
@@ -27876,7 +27876,7 @@ let private = Arc::new(private);
             observed
                 .recv_timeout(std::time::Duration::from_secs(30))
                 .unwrap();
-            let fence = parent.runtime_admission().fence().unwrap();
+            let fence = parent.runtime_lease().source_admission().fence().unwrap();
             assert_eq!(fence.pending_claims(), 1);
             drop(terminal);
             release.send(()).unwrap();
@@ -28106,7 +28106,7 @@ let private = Arc::new(private);
                 None,
             );
             context.source_dependency = generation_admission::SourceDependency::World(
-                generation_admission::BootstrapWorld::new(Some(parent)),
+                generation_admission::BootstrapWorld::new(Some(parent.into())),
             );
         }
         let native_descriptor = native_owner_control.then(|| {
@@ -31362,12 +31362,12 @@ let execution = Arc::new(execution);
                 tidepool_runtime::session::NotebookGenerationId::INITIAL,
                 crate::CheckpointSourceLayer::default(),
                 &scope,
-                (kind == 2).then(|| parent.clone()),
+                (kind == 2).then(|| parent.clone().into()),
             );
             let dependency = match kind {
                 0 => SourceDependency::Generation(target.clone()),
                 1 => SourceDependency::World(BootstrapWorld::new(None)),
-                _ => SourceDependency::World(BootstrapWorld::new(Some(parent))),
+                _ => SourceDependency::World(BootstrapWorld::new(Some(parent.into()))),
             };
             session
                 .set_run_context(tidepool_runtime::session::SessionRunContext {
@@ -31441,12 +31441,12 @@ let execution = Arc::new(execution);
                 tidepool_runtime::session::NotebookGenerationId::INITIAL,
                 crate::CheckpointSourceLayer::default(),
                 &scope,
-                (kind == 2).then(|| parent.clone()),
+                (kind == 2).then(|| parent.clone().into()),
             );
             let dependency = match kind {
                 0 => SourceDependency::Generation(target.clone()),
                 1 => SourceDependency::World(BootstrapWorld::new(None)),
-                _ => SourceDependency::World(BootstrapWorld::new(Some(parent))),
+                _ => SourceDependency::World(BootstrapWorld::new(Some(parent.into()))),
             };
             session
                 .set_run_context(tidepool_runtime::session::SessionRunContext {
@@ -31619,12 +31619,12 @@ let execution = Arc::new(execution);
                 tidepool_runtime::session::NotebookGenerationId::INITIAL,
                 crate::CheckpointSourceLayer::default(),
                 &public_scope,
-                (kind == 2).then(|| parent.clone()),
+                (kind == 2).then(|| parent.clone().into()),
             );
             let dependency = match kind {
                 0 => SourceDependency::Generation(generation.clone()),
                 1 => SourceDependency::World(BootstrapWorld::new(None)),
-                _ => SourceDependency::World(BootstrapWorld::new(Some(parent.clone()))),
+                _ => SourceDependency::World(BootstrapWorld::new(Some(parent.clone().into()))),
             };
             dependency
                 .adopt_final_scope(&mut session, public_scope.scope())

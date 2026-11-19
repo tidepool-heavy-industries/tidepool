@@ -16,7 +16,7 @@ pub(crate) struct BootstrapWorld(Arc<BootstrapWorldOwner>);
 
 #[derive(Debug)]
 struct BootstrapWorldOwner {
-    prerequisite: Option<GenerationDependency>,
+    prerequisite: Option<SourcePrerequisite>,
     scope: std::sync::OnceLock<Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>>,
     state: parking_lot::Mutex<WorldState>,
 }
@@ -47,7 +47,7 @@ enum WorldPhase {
 
 impl BootstrapWorld {
     /// Issued once by the actual actor capture owner, before publication.
-    pub(crate) fn new(prerequisite: Option<GenerationDependency>) -> Self {
+    pub(crate) fn new(prerequisite: Option<SourcePrerequisite>) -> Self {
         Self(Arc::new(BootstrapWorldOwner {
             prerequisite,
             scope: std::sync::OnceLock::new(),
@@ -60,7 +60,7 @@ impl BootstrapWorld {
             }),
         }))
     }
-    pub(super) fn prerequisite(&self) -> &Option<GenerationDependency> {
+    pub(super) fn prerequisite(&self) -> &Option<SourcePrerequisite> {
         &self.0.prerequisite
     }
 
@@ -246,7 +246,7 @@ impl SourceClaim {
                 if let Some(scope) = claim.world.0.scope.get() {
                     scope.retain_unconfirmed_source_custody();
                 } else if let Some(parent) = &claim.world.0.prerequisite {
-                    parent.0.scope.retain_unconfirmed_source_custody();
+                    parent.scope.retain_unconfirmed_source_custody();
                 }
                 let mut state = claim.world.0.state.lock();
                 state.claims -= 1;
@@ -595,17 +595,36 @@ impl SourceDependency {
         Ok(claim)
     }
 
-    /// Typed descendants may inherit only a selected world, never erase an
-    /// unbound parent's prerequisite by creating their own first generation.
-    pub(crate) fn selected_dependency(
+    /// Claim the capturing actor's source for startup and retain its gate for
+    /// the child. A record actor can have a live scope before it has ever
+    /// published a notebook generation of its own.
+    pub(crate) fn claim_child_prerequisite(
         &self,
-    ) -> Result<GenerationDependency, GenerationAdmissionError> {
+    ) -> Result<(SourceClaim, SourcePrerequisite), GenerationAdmissionError> {
         match self {
-            Self::Generation(dependency) => Ok(dependency.clone()),
-            Self::World(world) => match &world.0.state.lock().phase {
-                WorldPhase::Bound(dependency) => Ok(dependency.clone()),
-                _ => Err(GenerationAdmissionError::BootstrapUnavailable),
-            },
+            Self::Generation(generation) => Ok((self.claim()?, generation.clone().into())),
+            Self::World(world) => {
+                // Scope adoption is one-way. Require the actor's own scope before
+                // claiming so an ancestor-only bootstrap claim cannot authorize it.
+                let scope = world.0.scope.get();
+                let claim = self.claim()?;
+                let scope = scope.ok_or(GenerationAdmissionError::BootstrapUnavailable)?;
+                let prerequisite = match &world.0.state.lock().phase {
+                    WorldPhase::Bound(generation) => generation.clone().into(),
+                    WorldPhase::Bootstrap => {
+                        let parent = world
+                            .prerequisite()
+                            .as_ref()
+                            .ok_or(GenerationAdmissionError::BootstrapUnavailable)?;
+                        SourcePrerequisite {
+                            generation: parent.generation.clone(),
+                            scope: scope.clone(),
+                        }
+                    }
+                    _ => return Err(GenerationAdmissionError::BootstrapUnavailable),
+                };
+                Ok((claim, prerequisite))
+            }
             Self::Unqualified => Err(GenerationAdmissionError::Unqualified),
         }
     }
@@ -617,11 +636,12 @@ impl SourceDependency {
             Self::Generation(dependency) => dependency.depends_on(generation),
             Self::World(world) => world.0.scope.get().map_or_else(
                 || {
-                    world
-                        .0
-                        .prerequisite
-                        .as_ref()
-                        .is_some_and(|parent| parent.depends_on(generation))
+                    world.0.prerequisite.as_ref().is_some_and(|parent| {
+                        parent
+                            .scope
+                            .source_admission()
+                            .depends_on(generation.runtime_admission())
+                    })
                 },
                 |scope| {
                     scope
@@ -653,7 +673,7 @@ impl SourceDependency {
                             scope.with_open_source_admission(admit)
                         } else {
                             match &world.0.prerequisite {
-                                Some(parent) => parent.with_open_admission(admit),
+                                Some(parent) => parent.scope.with_open_source_admission(admit),
                                 None => Ok(admit()),
                             }
                         }
@@ -675,13 +695,38 @@ impl SourceDependency {
 #[derive(Clone)]
 pub(crate) struct GenerationDependency(Arc<GenerationAdmissionOwner>);
 
+/// Source custody for an authored child. The runtime scope includes each
+/// enclosing actor's gate; the published generation retains its source layer.
+#[derive(Clone, Debug)]
+pub(crate) struct SourcePrerequisite {
+    generation: GenerationDependency,
+    scope: Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
+}
+
+impl From<GenerationDependency> for SourcePrerequisite {
+    fn from(generation: GenerationDependency) -> Self {
+        Self {
+            scope: generation.runtime_lease().clone(),
+            generation,
+        }
+    }
+}
+
+impl SourcePrerequisite {
+    pub(super) fn runtime_lease(
+        &self,
+    ) -> &Arc<tidepool_runtime::session::RuntimeLexicalScopeLease> {
+        &self.scope
+    }
+}
+
 struct GenerationAdmissionOwner {
     actor: crate::ActorRef,
     generation: NotebookGenerationId,
     _source: crate::CheckpointSourceLayer,
     admission: tidepool_runtime::session::RuntimeSourceAdmission,
     scope: Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
-    prerequisite: Option<GenerationDependency>,
+    prerequisite: Option<SourcePrerequisite>,
 }
 
 pub use tidepool_runtime::session::SourceAdmissionError as GenerationAdmissionError;
@@ -707,7 +752,7 @@ impl GenerationDependency {
         generation: NotebookGenerationId,
         source: crate::CheckpointSourceLayer,
         scope: &Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
-        prerequisite: Option<GenerationDependency>,
+        prerequisite: Option<SourcePrerequisite>,
     ) -> Self {
         Self(Arc::new(GenerationAdmissionOwner {
             actor,
@@ -733,7 +778,7 @@ impl GenerationDependency {
     pub(crate) fn depends_on(&self, other: &Self) -> bool {
         self.0.admission.depends_on(&other.0.admission)
     }
-    pub(crate) fn prerequisite(&self) -> &Option<GenerationDependency> {
+    pub(crate) fn prerequisite(&self) -> &Option<SourcePrerequisite> {
         &self.0.prerequisite
     }
     pub(crate) fn runtime_admission(&self) -> &tidepool_runtime::session::RuntimeSourceAdmission {
@@ -975,7 +1020,7 @@ mod tests {
     fn generation(
         history: &mut History,
         id: NotebookGenerationId,
-        prerequisite: Option<GenerationDependency>,
+        prerequisite: Option<SourcePrerequisite>,
     ) -> GenerationDependency {
         let scope = history
             .session
@@ -1177,7 +1222,7 @@ mod tests {
                     None,
                 );
                 history.scopes.push(scope);
-                parent
+                SourcePrerequisite::from(parent)
             });
             let dependency = generation(
                 &mut history,
@@ -2171,7 +2216,7 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .clone();
-                let parent_fence = parent.runtime_admission().fence().unwrap();
+                let parent_fence = parent.runtime_lease().source_admission().fence().unwrap();
                 assert_eq!(parent_fence.pending_claims(), 1);
                 if visible {
                     assert!(owner
@@ -2252,7 +2297,7 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .clone();
-                let parent_fence = parent.runtime_admission().fence().unwrap();
+                let parent_fence = parent.runtime_lease().source_admission().fence().unwrap();
                 assert_eq!(parent_fence.pending_claims(), 1);
                 if visible {
                     assert!(owner
@@ -2298,7 +2343,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .clone();
-            let parent_fence = parent.runtime_admission().fence().unwrap();
+            let parent_fence = parent.runtime_lease().source_admission().fence().unwrap();
             let (entered, observed) = std::sync::mpsc::sync_channel(0);
             let (release, released) = std::sync::mpsc::channel();
             owner.settlement_probe = Some(Arc::new(super::super::PublicationSettlementProbe {
@@ -2342,7 +2387,7 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .clone();
-                let parent_fence = parent.runtime_admission().fence().unwrap();
+                let parent_fence = parent.runtime_lease().source_admission().fence().unwrap();
                 let primary = crate::ResidentActorWorkbenchError::InvocationCancelled(
                     crate::WorkbenchCancellationCause::Unknown,
                 );
@@ -2399,7 +2444,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .clone();
-        let parent_fence = parent.runtime_admission().fence().unwrap();
+        let parent_fence = parent.runtime_lease().source_admission().fence().unwrap();
         let super::super::ActorPublicationState::Armed(authority) = &mut owner.settlement else {
             unreachable!()
         };
@@ -2651,7 +2696,7 @@ mod tests {
                 .as_ref()
                 .unwrap();
             let mut owner = fixture.reserve(tidepool_runtime::session::PublicationDecision::new());
-            let parent_fence = parent.fence().unwrap();
+            let parent_fence = parent.generation.fence().unwrap();
             assert!(parent_fence.pending_claims() > 0);
             assert!(owner
                 .visibility()
@@ -2920,7 +2965,12 @@ mod tests {
         assert!(alias.claim().is_err());
         publication.visible(&first);
         publication.confirmed();
-        assert!(alias.selected_dependency().unwrap().same_owner(&first));
+        assert!(alias
+            .claim_child_prerequisite()
+            .unwrap()
+            .1
+            .generation
+            .same_owner(&first));
         let next = generation(
             &mut session,
             first.generation().next().unwrap(),
@@ -2985,7 +3035,7 @@ mod tests {
     fn typed_bootstrap_alias_tracks_child_while_parent_stays_open() {
         let mut session = History::new();
         let parent = generation(&mut session, NotebookGenerationId::INITIAL, None);
-        let world = BootstrapWorld::new(Some(parent.clone()));
+        let world = BootstrapWorld::new(Some(parent.clone().into()));
         let alias = SourceDependency::World(world.clone());
         let child = generation(
             &mut session,
@@ -3000,7 +3050,7 @@ mod tests {
         // A separate control owner is used below because dropping an affine
         // fence intentionally does not reopen the owner above.
         let parent = generation(&mut session, NotebookGenerationId::INITIAL, None);
-        let world = BootstrapWorld::new(Some(parent.clone()));
+        let world = BootstrapWorld::new(Some(parent.clone().into()));
         let alias = SourceDependency::World(world.clone());
         let child = generation(
             &mut session,
@@ -3028,7 +3078,7 @@ mod tests {
     fn typed_initial_publication_retains_external_claim_through_visibility() {
         let mut session = History::new();
         let parent = generation(&mut session, NotebookGenerationId::INITIAL, None);
-        let world = BootstrapWorld::new(Some(parent.clone()));
+        let world = BootstrapWorld::new(Some(parent.clone().into()));
         let child = generation(
             &mut session,
             NotebookGenerationId::INITIAL,
@@ -3042,7 +3092,7 @@ mod tests {
         publication.confirmed();
         assert_eq!(fence.pending_claims(), 0);
         assert!(SourceDependency::World(world).claim().is_err());
-        let late_world = BootstrapWorld::new(Some(parent));
+        let late_world = BootstrapWorld::new(Some(parent.into()));
         assert!(late_world.begin_publication(&child).is_err());
     }
 
@@ -3126,7 +3176,7 @@ mod tests {
         let child = generation(
             &mut session,
             NotebookGenerationId::INITIAL,
-            Some(parent.clone()),
+            Some(parent.clone().into()),
         );
         let next = generation(
             &mut session,
@@ -3146,7 +3196,7 @@ mod tests {
         let imported = generation(
             &mut session,
             NotebookGenerationId::INITIAL,
-            Some(child.clone()),
+            Some(child.clone().into()),
         );
         assert!(Arc::ptr_eq(
             &imported.runtime_lease().prerequisites()[0],
@@ -3158,8 +3208,58 @@ mod tests {
         assert!(SourceDependency::Generation(next).claim().is_err());
         drop(SourceDependency::Generation(independent).claim().unwrap());
         assert!(SourceDependency::World(BootstrapWorld::new(None))
-            .selected_dependency()
+            .claim_child_prerequisite()
             .is_err());
+    }
+
+    #[test]
+    fn typed_descendants_retain_an_unpublished_record_actors_source_scope() {
+        let mut history = History::new();
+        let root = generation(&mut history, NotebookGenerationId::INITIAL, None);
+        let record = BootstrapWorld::new(Some(root.clone().into()));
+        let source = SourceDependency::World(record.clone());
+        assert!(matches!(
+            source.claim_child_prerequisite(),
+            Err(GenerationAdmissionError::BootstrapUnavailable)
+        ));
+        let placement = history.session.mint_isolated_scope();
+        let record_scope = history
+            .session
+            .adopt_initial_notebook_scope_with_source(placement, Some(root.runtime_lease().clone()))
+            .unwrap();
+        record.adopt_scope(record_scope.clone()).unwrap();
+        let (claim, prerequisite) = source.claim_child_prerequisite().unwrap();
+        let nested = generation(
+            &mut history,
+            NotebookGenerationId::INITIAL,
+            Some(prerequisite),
+        );
+        drop(claim);
+        let replacement = generation(
+            &mut history,
+            nested.generation().next().unwrap(),
+            nested.prerequisite().clone(),
+        );
+        for generation in [&nested, &replacement] {
+            assert!(Arc::ptr_eq(
+                &generation.runtime_lease().prerequisites()[0],
+                &record_scope
+            ));
+            assert!(generation.depends_on(&root));
+            drop(generation.runtime_lease().admit_source().unwrap());
+        }
+        let _fence = record_scope.source_admission().fence().unwrap();
+        for generation in [&nested, &replacement] {
+            assert!(matches!(
+                generation.runtime_lease().admit_source(),
+                Err(GenerationAdmissionError::Closed { scope, .. }) if scope == record_scope.scope()
+            ));
+        }
+        assert!(matches!(
+            source.claim_child_prerequisite(),
+            Err(GenerationAdmissionError::Closed { scope, .. }) if scope == record_scope.scope()
+        ));
+        drop(root.runtime_lease().admit_source().unwrap());
     }
 
     struct PopulationBehavior {
@@ -3408,8 +3508,11 @@ mod tests {
         assert_eq!(expected.context().actor, context.actor);
         assert!(Arc::ptr_eq(&state.current_generation().unwrap(), &expected));
         let external = expected.dependency().prerequisite().as_ref().unwrap();
-        assert_eq!(external.actor(), crate::ActorRef::first(crate::ActorId(99)));
-        assert!(prepared
+        assert_eq!(
+            external.generation.actor(),
+            crate::ActorRef::first(crate::ActorId(99))
+        );
+        let inherited = prepared
             .candidate
             .installation
             .source_dependency()
@@ -3417,8 +3520,9 @@ mod tests {
             .unwrap()
             .prerequisite()
             .as_ref()
-            .unwrap()
-            .same_owner(external));
+            .unwrap();
+        assert!(inherited.generation.same_owner(&external.generation));
+        assert!(Arc::ptr_eq(&inherited.scope, &external.scope));
         let (directory, directory_task) = crate::LocalActorDirectory::start().await.unwrap();
         let (start_entered, starting) = tokio::sync::oneshot::channel();
         let (start_release, continue_start) = tokio::sync::oneshot::channel();

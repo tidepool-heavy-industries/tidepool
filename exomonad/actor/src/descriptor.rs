@@ -515,7 +515,7 @@ impl ActorDescriptor {
 
     pub(crate) fn admit_dependent_world(
         self,
-        parent: crate::resident_workbench::generation_admission::GenerationDependency,
+        parent: crate::resident_workbench::generation_admission::SourcePrerequisite,
     ) -> Self {
         self.with_source_dependency(
             crate::resident_workbench::generation_admission::SourceDependency::World(

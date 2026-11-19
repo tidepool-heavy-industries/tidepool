@@ -329,7 +329,9 @@ impl ResidentActorStart {
         H: DispatchEffect<O> + Send,
         O: OutputSink + Sync,
     {
-        let _source_claim = actor_context.source_dependency().claim()?;
+        let (_source_claim, prerequisite) = actor_context
+            .source_dependency()
+            .claim_child_prerequisite()?;
         let ActorStartRequest {
             model_permissions,
             label,
@@ -380,7 +382,7 @@ impl ResidentActorStart {
             },
         )
         .with_capabilities(capabilities)
-        .admit_dependent_world(actor_context.source_dependency().selected_dependency()?)
+        .admit_dependent_world(prerequisite)
         .with_creator(parent_actor)
         .with_supervisor_parent(parent_actor)
         .with_source_imports(crate::ActorSourceImports::from_exact_facades(&facades));
