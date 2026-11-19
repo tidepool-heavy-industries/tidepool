@@ -4739,7 +4739,9 @@ mod tests {
             "consuming shutdown does not recancel confirmed run cleanup"
         );
         assert_eq!(
-            observed.cleanup_probes.load(std::sync::atomic::Ordering::SeqCst),
+            observed
+                .cleanup_probes
+                .load(std::sync::atomic::Ordering::SeqCst),
             probes_after_retry,
             "consuming shutdown reuses confirmed cleanup evidence"
         );

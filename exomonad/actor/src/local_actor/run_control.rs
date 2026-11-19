@@ -2096,7 +2096,9 @@ impl Actor for RunControl {
                 if matches!(
                     state.resource_retirement,
                     ResourceRetirement::Available
-                        | ResourceRetirement::Settled(crate::CleanupComponentOutcome::Unconfirmed(_))
+                        | ResourceRetirement::Settled(crate::CleanupComponentOutcome::Unconfirmed(
+                            _
+                        ))
                 ) {
                     state.resource_retirement = ResourceRetirement::Requested;
                 }

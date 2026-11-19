@@ -474,18 +474,65 @@ async fn run_owned_command_and_probe_survive_actor_retirement_until_run_cleanup(
         jobs.status(owner, &job).await.unwrap(),
         CommandStatus::CommandFinished(_)
     ));
+    backend.result.lock().cleanup = CommandCleanup::CommandRetained;
+    let unknown = "external cleanup pending";
+    *backend.cleanup_answer.lock() = CommandCleanup::CommandCleanupUnknown(unknown.into());
+    assert_eq!(
+        fixture.directory.shutdown_run_resources().await,
+        crate::CleanupComponentOutcome::Unconfirmed(unknown.into())
+    );
+    let first_cancels = backend.cancellations.load(Ordering::Relaxed);
+    let first_probes = backend.cleanup_probes.load(Ordering::Relaxed);
+    let confirmed_cancels = probe_backend.cancellations.load(Ordering::Relaxed);
+    let confirmed_probes = probe_backend.cleanup_probes.load(Ordering::Relaxed);
+    assert!(first_cancels > 0 && first_probes > 0 && confirmed_cancels > 0);
+    backend
+        .cancel_entered
+        .acquire_many(u32::try_from(first_cancels).unwrap())
+        .await
+        .unwrap()
+        .forget();
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *backend.cancel_gate.lock() = Some(gate.clone());
+    let (one, two) = {
+        let retry = fixture.directory.shutdown_run_resources();
+        tokio::pin!(retry);
+        tokio::select! {
+            outcome = &mut retry => panic!("run retry skipped the pending cancellation: {outcome:?}"),
+            entered = backend.cancel_entered.acquire() => entered.unwrap().forget(),
+        }
+        let concurrent = fixture.directory.shutdown_run_resources();
+        tokio::pin!(concurrent);
+        assert!(futures_util::poll!(&mut concurrent).is_pending());
+        // The directory processes the second waiter before the backend can settle.
+        fixture.directory.independent_roots().await.unwrap();
+        *backend.cleanup_answer.lock() = CommandCleanup::CommandClean;
+        gate.add_permits(2);
+        tokio::join!(retry, concurrent)
+    };
+    assert_eq!(one, crate::CleanupComponentOutcome::Confirmed);
+    assert_eq!(two, crate::CleanupComponentOutcome::Confirmed);
     assert_eq!(
         fixture.directory.shutdown_run_resources().await,
         crate::CleanupComponentOutcome::Confirmed
     );
-    assert!(backend.cancellations.load(Ordering::Relaxed) > 0);
-    assert!(probe_backend.cancellations.load(Ordering::Relaxed) > 0);
-    let cancellations = backend.cancellations.load(Ordering::Relaxed);
     assert_eq!(
-        fixture.directory.shutdown_run_resources().await,
-        crate::CleanupComponentOutcome::Confirmed
+        backend.cancellations.load(Ordering::Relaxed),
+        first_cancels + 1
     );
-    assert_eq!(backend.cancellations.load(Ordering::Relaxed), cancellations);
+    assert_eq!(
+        backend.cleanup_probes.load(Ordering::Relaxed),
+        first_probes + 1
+    );
+    assert_eq!(
+        probe_backend.cancellations.load(Ordering::Relaxed),
+        confirmed_cancels
+    );
+    assert_eq!(
+        probe_backend.cleanup_probes.load(Ordering::Relaxed),
+        confirmed_probes
+    );
     fixture.finish().await;
 }
 
