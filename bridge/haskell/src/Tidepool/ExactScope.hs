@@ -29,7 +29,7 @@ module Tidepool.ExactScope
   , extendExactExecutionSources, extendExactExecutionSourcesWithinBudget
   , scopeExecutionNativeOwners
   , scopeAvailableOriginalProducts, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution
-  , originalGroupFromProjected, originalGroupFromCandidate
+  , originalGroupFromProjected
   , WorldInputFacts, CapturedWorldSources, WorldSourceRoot
   , WorldBinding, WorldBindingRow, worldInputsBindingScope, worldInputsBindings
   , WorldTypeClosureEntry, readWorldTypeInputs, mergeWorldTypeInputs
@@ -1352,12 +1352,6 @@ originalGroupFromProjected group = ExactOriginalGroup
   (fromIntegral (projectedOriginalOrdinal group)) (projectedBinders group)
   [(globalIdentity global, globalRequiredGeneration global == Nothing)
    | global <- projectedGlobals (projectedBody group)]
-
-originalGroupFromCandidate :: CandidateGroup -> ExactOriginalGroup
-originalGroupFromCandidate group = ExactOriginalGroup
-  (candidateGroupOrdinal group) (candidateGroupBinders group)
-  [(candidateGlobalIdentity global, candidateGlobalGeneration global == Nothing)
-   | global <- candidateGroupGlobals group]
 
 -- Attach provenance after native originals have been promoted. Recipes can
 -- supplement execution only for the exact native inventory already present;

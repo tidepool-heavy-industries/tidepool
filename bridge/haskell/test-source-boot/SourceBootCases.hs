@@ -273,7 +273,7 @@ import Tidepool.ExactScope
   , ExactInterfaceEvidence(..), SourceSelectedOriginals(..)
   , extendSourceSelectedOriginals, validateCanonicalInterfaceProof, validateCandidateCanonicalInterfaceProof, canonicalSourceImports
   , validateCandidateNativeCensus, CandidateNativeCensusFailure(..)
-  , originalGroupFromCandidate, originalGroupFromProjected, normalizeInterfaceEvidence
+  , originalGroupFromProjected, normalizeInterfaceEvidence
   , extendExactExecutionSources, extendExactExecutionSourcesWithinBudget, scopeExecutionNativeOwners
   )
 import Tidepool.CheckedPrefixImports (hydrateCompletedValueAliases, completedValueAliasIds)
@@ -863,14 +863,6 @@ exactScopeBinders = withScratch $ \work -> do
       readGroups groups = do
         BS.writeFile path (toStrictByteString (encodeTerm (term groups)))
         readExactScope path
-      accepted groups = do
-        -- Identity/group conversion is a typed stage, not wire authority.
-        let converted = [originalGroupFromCandidate (CandidateGroup ordinal values [])
-              | (ordinal,values) <- zip [0..] groups]
-        unless (map originalBinders converted == groups
-            && map originalOrdinal converted == take (length groups) [0..]
-            && all (null . originalGlobals) converted) $
-          fail "exact original group conversion changed binder identities or group order"
       refused groups = do
         result <- readGroups groups
         case result of
@@ -888,14 +880,9 @@ exactScopeBinders = withScratch $ \work -> do
       large = [binder "value" (T.pack ("binder" ++ show index)) Nothing | index <- [1..6037 :: Int]]
   unless (and [(left == right) == (compare left right == EQ) | left <- allFields, right <- allFields]) $
     fail "SymbolIdentity Eq and Ord disagree"
-  accepted [[]]
-  accepted [[answer]]
-  accepted [take 2 sameSpelling, drop 2 sameSpelling]
-  accepted [large]
   refused [[answer, answer]]
   refused [take 2 sameSpelling, drop 2 sameSpelling ++ [answer]]
   refused [large, [binder "value" "binder1" Nothing]]
-  putStrLn "exact scope binders: 8 checks passed (typed identity/group conversion; request-supplied outlines refused as non-ordinals)"
 
 checkedValueTypeClosure :: FilePath -> IO ()
 checkedValueTypeClosure effects = withScratch $ \work -> do
