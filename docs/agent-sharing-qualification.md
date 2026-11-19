@@ -39,7 +39,7 @@ The [campaign runner](../scripts/qualify-agent-sharing.py) schedules the four es
 
 ```sh
 swarm-build python3 scripts/qualify-agent-sharing.py build --package "$package_receipt"
-python3 scripts/qualify-agent-sharing.py run \
+swarm-build python3 scripts/qualify-agent-sharing.py run \
   --campaign "$campaign" --package "$package_receipt" --config "$private_config" --seed "$seed"
 python3 scripts/qualify-agent-sharing.py verify --admission "$admission" --evidence "$trial_dir"
 python3 scripts/qualify-agent-sharing.py report --campaign "$campaign"
@@ -50,3 +50,7 @@ python3 scripts/qualify-agent-sharing.py report --campaign "$campaign"
 A component result identifies the source commit, exact family and selector, observed test count, exit status and retained log. For a deliberate mutation, retain the passing control and the failing assertion on the changed source. The observed failure should identify the distinction that the mutation removed.
 
 A packaged live run also records the package identity, workspace revision, run ID, actor and request identities and terminal cleanup. Check the shared worker's identity on both issued requests and find the point at which both are still pending. In the other live scenarios, the diamond joins two sibling results, the relay transforms a leaf's reply, the callable crosses actors after a response is forgotten, and the fresh child authors a declaration using a parent's nominal type. Report the observed counts per topology, including unfinished trials, operator assistance and cleanup failures.
+
+Each of six shuffled blocks contains all five scenarios. The runner admits up to two hosts concurrently and retains a slot when it fails. A resumed campaign settles previously attempted hosts before starting a new slot. The workflow has a 30-minute deadline and a separate bounded shutdown.
+
+These tasks give the model specific Haskell operations. A passing slot ties those committed operations to the issued actors and requests, their observable results and confirmed cleanup. The autonomy check reconciles prescribed prompts and form submissions with the stopped operator journal. An agent may use a compiler diagnostic to correct its own cell and still pass. A separately issued operator input or control is reported as assistance. The per-topology token totals carry observed request counts so partial billing evidence stays visible.
