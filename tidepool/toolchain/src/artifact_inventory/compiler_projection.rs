@@ -3998,10 +3998,11 @@ impl CompilerSourceSupport {
         }
         for (_, row) in selected.iter() {
             let role = row.assembly_role();
-            if role
-                .original()
-                .is_some_and(|original| !offers.iter().any(|offer| offer.original() == original))
-            {
+            if role.original().is_some_and(|original| {
+                !availability
+                    .issued_row(original)
+                    .is_some_and(|row| row.has_own_offer())
+            }) {
                 return Err(failure(
                     "source selection lost its issued native availability",
                 ));

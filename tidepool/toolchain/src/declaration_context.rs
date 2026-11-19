@@ -1577,8 +1577,14 @@ impl OriginalCompilerInputs {
                 (authored.contains(owner) && role.original().is_some()).then(|| owner.clone())
             })
             .collect::<BTreeSet<_>>();
-        let fallback = authored
-            .difference(&selected)
+        // A dependency contribution can carry a hidden implementation without
+        // authorizing it as the root Original of a new request.
+        let fallback = context_support
+            .native_availability()
+            .rows()
+            .filter(|row| row.has_own_offer())
+            .map(|row| &row.original.descriptor.owner)
+            .filter(|owner| authored.contains(*owner) && !selected.contains(*owner))
             .cloned()
             .collect::<BTreeSet<_>>();
         let carried = if fallback.is_empty() {
@@ -2121,6 +2127,11 @@ impl NativeTransportAvailability {
             && self.contributions.iter().any(|contribution| {
                 contribution.offer().same_issuance(offer) && contribution.contains_group(binding)
             })
+    }
+
+    pub(crate) fn has_own_offer(&self) -> bool {
+        self.offers()
+            .any(|offer| offer.original() == self.original_artifact_id())
     }
 
     pub(crate) fn offers(
