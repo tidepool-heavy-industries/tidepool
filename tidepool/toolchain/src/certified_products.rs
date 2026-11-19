@@ -39310,6 +39310,19 @@ None,
         assert!(parent_imports.iter().enumerate().all(|(index, import)| matches!(import,
             SelectedNativeImport::Source { binding, .. } if binding.binding.artifact() == child_entry.descriptor.id && binding.original_ordinal == if mixed_globals && index == 0 { 11 } else { 7 })));
 
+        if !mixed_globals {
+            assert_original_binding_preview(
+                PRODUCER,
+                physical
+                    .captured_stage()
+                    .compiler_inputs()
+                    .compiler_source_support(),
+                &parent_entry,
+                &child_entry,
+                &resolutions[0],
+                &mut validation,
+            );
+        }
         let graph = executable.capture_graph_selection();
         let membership =
             AvailableOriginalSources::authenticate(&[parent.clone(), child], &operation).unwrap();
@@ -39334,6 +39347,97 @@ None,
             "context-free Original metadata still cannot reconstruct the selected child"
         );
         fixture
+    }
+
+    fn assert_original_binding_preview(
+        producer: &[u8],
+        physical: &crate::artifact_inventory::CompilerSourceSupport,
+        parent: &Arc<crate::artifact_inventory::ArtifactEntry>,
+        child: &Arc<crate::artifact_inventory::ArtifactEntry>,
+        expected_resolution: &Value,
+        validation: &mut PackageInterfaceValidation,
+    ) {
+        use crate::artifact_inventory::{
+            ArtifactEntry, ArtifactInventoryFailure, ArtifactPayload, CompilerInputProjection,
+        };
+        use crate::declaration_context::{
+            issue_fixture_compiler_support, ExactCompileContext, ExactDeclarationContext,
+        };
+        let ArtifactPayload::Original(original) = &child.payload else {
+            unreachable!()
+        };
+        assert!(original.module_interface().can_prepare_original_from_core());
+        let alternative = fixture_finalized_product(
+            original_groups_fixture_with_interface(
+                &original.owner().module,
+                vec![(7, vec![])],
+                3,
+                &BTreeMap::new(),
+                original.interface_bytes().to_vec(),
+            ),
+            child.descriptor.producer_sha256,
+        );
+        assert_eq!(alternative.module_interface(), original.module_interface());
+        let alternative = Arc::new(
+            ArtifactEntry::original(child.descriptor.producer_sha256, alternative).unwrap(),
+        );
+        assert_ne!(alternative.descriptor.id, child.descriptor.id);
+        let inventory = physical.artifacts().inventory();
+        let alternate_view = inventory
+            .admit_shared(&inventory.empty_view(), vec![Arc::clone(&alternative)])
+            .unwrap();
+        let first = physical
+            .for_source_owners(&BTreeSet::from([parent.descriptor.owner.clone()]))
+            .unwrap();
+        let second = issue_fixture_compiler_support(
+            CompilerInputProjection::from_issued_entries(std::slice::from_ref(&alternative))
+                .unwrap(),
+            alternate_view,
+            validation,
+        )
+        .unwrap()
+        .for_source_owners(&BTreeSet::new())
+        .unwrap();
+        let all = first.merge(&second).unwrap();
+        assert!(all
+            .compiler_roles()
+            .get(&child.descriptor.owner)
+            .unwrap()
+            .original()
+            .is_none());
+        for entry in [child, &alternative] {
+            assert!(all
+                .native_availability()
+                .rows()
+                .any(|row| row.original_artifact_id() == entry.descriptor.id));
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
+        let mut preview = |support: &crate::artifact_inventory::CompilerSourceSupport| {
+            let context = ExactDeclarationContext::new(&[], &[], vec![])
+                .unwrap()
+                .extend_issued_compiler_support(support)
+                .unwrap();
+            ExactCompileContext::new(Arc::new(context))
+                .prepare_activation_preview(directory.path(), producer, Value::Null, None)?
+                .materialize(&mut resources)
+        };
+        let admitted = preview(&first).unwrap();
+        let wire: Value =
+            ciborium::de::from_reader(std::fs::File::open(admitted.manifest).unwrap()).unwrap();
+        assert_eq!(
+            wire.as_array().unwrap()[11].as_array().unwrap().as_slice(),
+            std::slice::from_ref(expected_resolution)
+        );
+        let error = preview(&all).err().expect(
+            "a parent's exact Original binding cannot select the child's nominal renderer body",
+        );
+        assert!(
+            matches!(&error, crate::CompileError::ArtifactInventory(error)
+            if matches!(&error.failure, ArtifactInventoryFailure::NativeOwnerAmbiguity { owner } if owner == &child.descriptor.owner)),
+            "actual preview refusal: {error:?}"
+        );
     }
 
     #[test]
