@@ -62,10 +62,11 @@ import Tidepool.CompilerProducts
   , OriginalProductWorklist, observeOriginalProjectionWithRecovery, PreparedProductContext
   , prepareOriginalProductsWithCacheAndReuse, prepareOriginalProductsWithWorklist
   , prepareCompilerProjectionContext, requireOriginalExecutableGlobals, admitCurrentOriginalProducts, retainPreparedPackageTargets
-  , preparedCurrentOriginalInventory, preparedProductInventory, currentOriginalBinders
-  , currentNativeInventory, currentReconciledOriginalProducts
+  , preparedCurrentOriginalInventory, currentOriginalBinders
+  , currentNativeInventory
   , currentOriginalGroupMetadata, lookupStageGroupMetadata )
-import Tidepool.StageNativeInventory (TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings, requiredAdmittedOriginalPackageDemand)
+import Tidepool.StageNativeInventory (TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings, requiredAdmittedOriginalPackageDemand
+  , OriginalDemandSeed(..), originalExternalPackageGlobals, emptyOriginalExternalDemand)
 import Tidepool.DiagJson (Diag, InputRejection(..), SourceRejection(..))
 import Tidepool.ExactHydration (ExactIfaceArtifact(..), ExactInterfaceOperations, OriginalInterfaceArtifacts)
 import Tidepool.ImportAdmission (compilationScope)
@@ -78,7 +79,6 @@ import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), prepareComponentProjectionWithReachability
   , PreparedCandidate, PreparedPackageProjection, projectSelectedCandidateWithHostBindings, candidateGlobals
   , finalizePreparedCandidate
-  , preparedModuleProductOutcomes
   , preparedRootIdentity, PreparedPackageTarget, projectPreparedPackageProjection
   , packageProjectionGlobals, packageProjectionDemandSeeds, attachPreparedPackageDemand
   , packageTargetProgram, packageTargetConstructors, packageTargetGroups, projectedPackageModule, projectedPackageInterfaceSha256, projectedPackageEncoding
@@ -93,10 +93,6 @@ import Tidepool.CertifiedProducts (resolvePackageGlobal)
 import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..))
 import Tidepool.WorkerServer (NativeDemandExchange)
 import Tidepool.DependencyPlan
-import Tidepool.OriginalProductRoots
-  ( OriginalDemandSeed(..), originalExternalPackageGlobals
-  , emptyOriginalExternalDemand
-  , reconcileOriginalProducts )
 import Tidepool.PreparedStg (PreparedModule, pmModule, pmYieldSites, pmIdentityResolver
   , preparedComponentVersion, preparedComponentModules, capturePreparedPackageInterfaces, packagePreparationEnvironment)
 import Tidepool.FatIface (fatOriginalOwner)
@@ -848,14 +844,13 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
            ++ [binder | candidate <- candidates, group <- candidateGroups candidate
             , binder <- candidateGroupBinders group])]
     (originalModules,productContext,originalBindings,admittedOriginalBinders,
-      originalGroupMetadata,originalPackageGlobals,homeProductGroups,reconciledInputs) <- case intent of
+      originalGroupMetadata,originalPackageGlobals) <- case intent of
       PortableExecutable -> do
         unless (isNothing exactScope && null candidates && Map.null retainedGenerations
             && null hostBindings) $
           fail "portable output cannot consume retained native or host-binding inputs"
-        reconciled <- either fail pure (reconcileOriginalProducts Nothing [])
         pure (modules,Nothing,Map.empty,Set.empty,Map.empty
-          ,const (Right emptyOriginalExternalDemand),Map.empty,reconciled)
+          ,const (Right emptyOriginalExternalDemand))
       NativeOriginals -> do
         (originalModules,rawProductContext) <- timePhase timing "prepared_original_demand" $
           prepareCompilationOriginals completion prior (contextFor firstTarget) externalOriginalBinders
@@ -863,12 +858,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
           (withWorldStageInputs prior rawProductContext)
         inventory <- maybe (fail "current original admission did not issue its inventory") pure
           (preparedCurrentOriginalInventory productContext)
-        let products = preparedProductInventory productContext
-            homeProductGroups = Map.fromList
-              [ (owner, Map.fromList
-                  [(projectedOriginalOrdinal group, group) | group <- groups])
-              | (owner, Right groups) <- preparedModuleProductOutcomes products ]
-            outputRoots = ExecutableOutputRoots (projectionEntry (contextFor firstTarget))
+        let outputRoots = ExecutableOutputRoots (projectionEntry (contextFor firstTarget))
               (map (projectionEntry . contextFor) (tail targets)) (projectionAuxiliaryRoots firstContext)
             admittedOriginalBinders = Set.union externalOriginalBinders (currentOriginalBinders inventory)
             originalPackageGlobals = requiredAdmittedOriginalPackageDemand
@@ -876,8 +866,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
         scope <- either throwIO pure (targetProjectionScope (currentNativeInventory inventory) outputRoots)
         let originalBindings = targetOriginalBindings scope
         pure (originalModules,Just productContext,originalBindings,admittedOriginalBinders,
-          currentOriginalGroupMetadata inventory,originalPackageGlobals,homeProductGroups,
-          currentReconciledOriginalProducts inventory)
+          currentOriginalGroupMetadata inventory,originalPackageGlobals)
     let withOriginals context = context {projectionCurrentOriginals = originalBindings}
     finalProjections <- newIORef Map.empty
     finalDependencySelections <- newIORef Map.empty
@@ -908,7 +897,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
                   homeComponents = filter isHome (closureComponentSelections recovered)
                   packageComponents = filter (not . isHome) (closureComponentSelections recovered)
               NativeProjection <$> project (projectPreparedPackageProjection hscEnv hostBindings (T.pack target)
-                context homeProductGroups candidates reconciledInputs
+                context
                 (closureHomeModules recovered ++ concatMap preparedComponentModules homeComponents)
                 packageComponents (closureReachability recovered))
           let globals = case pending of

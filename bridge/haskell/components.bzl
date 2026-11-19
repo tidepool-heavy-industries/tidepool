@@ -4208,7 +4208,6 @@ def declare_haskell_components():
         "SiteComponentHistoryChecks.hs": "test-prepared-stg/SiteComponentHistoryChecks.hs",
         "ModuleProductRoundtripTest.hs": "test-prepared-stg/ModuleProductRoundtripTest.hs",
         "Tidepool/Test/GenuineCandidate.hs": "test-support/Tidepool/Test/GenuineCandidate.hs",
-        "Tidepool/Test/CandidateCodec.hs": "test-support/Tidepool/Test/CandidateCodec.hs",
         "Tidepool/Test/FixturePacket.hs": "test-support/Tidepool/Test/FixturePacket.hs"
     },
         deps = [

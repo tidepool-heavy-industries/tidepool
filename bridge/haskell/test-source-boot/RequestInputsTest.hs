@@ -204,11 +204,12 @@ import Tidepool.CompilerProducts (productVersionFromDigests, prepareCompilerProj
   , admitCurrentOriginalProducts, preparedCurrentOriginalInventory, currentNativeInventory, currentOriginalGroupMetadata
   , lookupStageGroupMetadata, selectStageGroupMetadata
   , stagedOriginalOutputFiles, publishStagedOriginalProducts, CertifiedOriginalProducts, certifiedOriginalProducts, certifiedSourceOriginals
-  , stagedOriginalExternalDemand, stagedOriginalReference, stagedOriginalBinders, preparedProductInventory)
-import Tidepool.OriginalProductRoots (PriorOriginalExternalDemand(..))
+  , stagedOriginalReference, stagedOriginalBinders, validateStagedPriorHomeGroups, preparedProductInventory)
 import Tidepool.ExecutionProjection (ProjectionContext(..), ProjectionError(..), preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
 import Tidepool.ExecutionEncode (moduleProductInput)
-import Tidepool.StageNativeInventory (NativeInventoryError(..))
+import Tidepool.StageNativeInventory
+  ( NativeInventoryError(..), OriginalDemandSeed(..), emptyOriginalExternalDemand
+  , originalExternalPackageGlobals, originalExternalPriorHomeGroups, requiredAdmittedOriginalPackageDemand )
 import qualified Tidepool.StageNativeInventory.Internal as NativeInventory
 import Tidepool.ConstructorIdentity (issuedConstructorIdentity)
 import Tidepool.EffectSchema qualified as Effect
@@ -3181,17 +3182,18 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   (withWorldStageInputs (Just inputs) raw)
                 pending <- stageWorldProducts interfaces directory inputs admitted
                 let prior = Just (pendingWorldNative pending)
+                inventory <- maybe (fail "World Original leaf demand lost its admitted inventory") pure
+                  (preparedCurrentOriginalInventory admitted)
+                let demand = requiredAdmittedOriginalPackageDemand (currentNativeInventory inventory) Set.empty
                 forM_ selected $ \(_,identity) -> do
-                  demand <- either fail pure (stagedOriginalExternalDemand prior identity)
-                  unless (case demand of
-                      Just actual -> priorOriginalPackageGlobals actual == Set.singleton identity
-                        && Map.null (priorOriginalHomeGroups actual)
-                      Nothing -> False)
+                  actual <- either (fail . show) pure (demand [ExternalOriginalReference identity])
+                  unless (originalExternalPackageGlobals actual == [identity]
+                      && Map.null (originalExternalPriorHomeGroups actual))
                     (fail "prior staged Original availability lost its external leaf demand")
                   unless (stagedOriginalReference prior identity == Map.lookup identity references)
                     (fail "prior staged Original demand changed its authenticated reference")
                   let missing = identity {symbolOccurrence="absentOriginalControl"}
-                  unless (stagedOriginalExternalDemand prior missing == Right Nothing
+                  unless (demand [ExternalOriginalReference missing] == Left (NativeInventoryMissingHomeBinding missing)
                       && stagedOriginalReference prior missing == Nothing)
                     (fail "prior staged Original demand fabricated another binder's authority")
             pure ()) compiler facts reference rootB template Nothing "nominal" 121
@@ -5386,6 +5388,27 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                       (Just (compilerOriginalProjections laterRecovery)) laterExecutor
                                       priorInputs laterEnv (compilationScope <$> preparedExactCompilation later)
                                       replayInterfaces laterProjection priorBinders modules
+                                (_,successorRaw) <- replay (Just successorInputs) (pprModules later)
+                                let successorDirectory = metadataDirectory </> "successor-package-demand"
+                                createDirectory successorDirectory
+                                successorInterfaces <- newPreparedWorldInterfaceArtifacts successorInputs successorDirectory
+                                successorProducts <- admitCurrentOriginalProducts successorInterfaces successorDirectory later
+                                  (withWorldStageInputs (Just successorInputs) successorRaw)
+                                successorInventory <- maybe (fail "successor lost its admitted package inventory") pure
+                                  (preparedCurrentOriginalInventory successorProducts)
+                                let demand = requiredAdmittedOriginalPackageDemand (currentNativeInventory successorInventory) Set.empty
+                                predecessorBinder <- case [binder
+                                    | (actualOwner,Right groups) <- preparedModuleProductOutcomes (preparedProductInventory rawProducts)
+                                    , (T.pack (unitString (moduleUnit actualOwner)),T.pack (moduleNameString (moduleName actualOwner))) == (unit,name)
+                                    , group <- groups, fromIntegral (projectedOriginalOrdinal group) == ordinal
+                                    , binder <- projectedBinders group] of
+                                  binder:_ -> pure binder
+                                  [] -> fail "prior package control lost its recorded producer group"
+                                reachedPrior <- either (fail . show) pure (demand [ExternalOriginalReference predecessorBinder])
+                                let groups = originalExternalPriorHomeGroups reachedPrior
+                                unless (Map.member coordinate groups && demand [] == Right emptyOriginalExternalDemand) $
+                                  fail "successor package demand lost its exact predecessor coordinate or selected an unused group"
+                                either fail pure (validateStagedPriorHomeGroups (Just staged) groups)
                                 unless (not (null priorModules) && not (Set.null (emitted rawProducts `Set.intersection` priorBinders)))
                                   (fail "prior projection control has no genuinely emitted certified binders")
                                 (_,withoutPrior) <- replay Nothing priorModules

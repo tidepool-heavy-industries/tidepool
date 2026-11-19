@@ -1,7 +1,9 @@
 {-# LANGUAGE PatternSynonyms #-}
 module SourceBootCases where
 
-import Tidepool.StageNativeInventory (NativeInventoryError(..), TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings, requiredAdmittedOriginalPackageDemand)
+import Tidepool.StageNativeInventory (NativeInventoryError(..), TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings, requiredAdmittedOriginalPackageDemand
+  , OriginalDemandSeed(..), emptyOriginalExternalDemand, originalExternalHomeGroups, originalExternalHomeImports
+  , originalExternalPackageGlobals, originalExternalPriorHomeGroups)
 import Tidepool.GhcPipeline (PhasePreparationWork(..), pprPhasePreparationWork, pprNativeInputBasis)
 import Tidepool.RequestCompletion (finishCompletion)
 import Tidepool.CompilerRequest
@@ -149,7 +151,7 @@ import Tidepool.CompilerProducts
   , preparedCurrentOriginalInventory, currentOriginalBinders, currentNativeInventory
   , preparedProductInventory
   , writeCertifiedProductsKeepingWithOriginals, certifiedOriginalProducts
-  , validateStagedNativeInputs, stagedOriginalBinders, writeCertifiedSegmentProducts, publishStagedOriginalProducts, stagedOriginalExternalDemand, validateStagedPriorHomeGroups
+  , validateStagedNativeInputs, stagedOriginalBinders, writeCertifiedSegmentProducts, publishStagedOriginalProducts, validateStagedPriorHomeGroups
   , exactProgramProductVersionFromDigest )
 import Tidepool.CertifiedProducts (encodeCertifiedProducts, resolvePackageGlobal, captureSelectedPackageWitnesses)
 import Tidepool.FinalizedModuleArtifacts
@@ -242,10 +244,7 @@ import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), Candi
   , readModuleCandidates, readModuleCandidatesWithGraphs, candidateExecutionSources, candidateOriginalIdentity
   , candidateNativeCensusPath, candidateNativeCensusSha256
   , candidateCoreDescriptor, captureCandidateManifest, readCapturedModuleCandidatesWithGraphs)
-import Tidepool.OriginalProductRoots
-  ( OriginalDemandSeed(..), requiredOriginalExternalGlobalsWithPrior, requiredOriginalExternalDemandForSeeds
-  , PriorOriginalExternalDemand(..), originalExternalHomeGroups, originalExternalPriorHomeGroups, originalExternalPackageGlobals
-  , reconcileOriginalProducts, unrecoveredExactProducts )
+import Tidepool.OriginalProductRoots (reconcileOriginalProducts, unrecoveredExactProducts)
 import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..), encodePackageImports, emptyPackageImports, readPackageImports, revalidatePackageImports
   , packageImportRoot, validatePackageImportRoot, withPackageRootObservations
   , packageImportRootWithin, validatePackageImportRootWithin)
@@ -4204,28 +4203,15 @@ originalProjectionProductsWithRequest compiler work request = do
     fail "native package publication changed original package codec bytes"
   let segmentDirectory = captureDirectory </> "segment-originals"
   sharedCertificate <- writeCertifiedSegmentProducts [work] currentInterfaces segmentDirectory paired issuedContext
-  let priorPackages = stagedOriginalExternalDemand (Just sharedCertificate)
-  priorDemand <- either fail (maybe (fail "actual native binder was not in its issued context") pure)
-    (priorPackages known)
-  let packages = priorOriginalPackageGlobals priorDemand
-  unless (not (Map.null (priorOriginalHomeGroups priorDemand))) $
-    fail "prior native package demand lost its reached exact HOME witnesses"
-  reachedPrior <- either fail pure (requiredOriginalExternalDemandForSeeds [] [] [] Set.empty priorPackages [ExternalOriginalReference known])
-  unless (originalExternalPriorHomeGroups reachedPrior == priorOriginalHomeGroups priorDemand
-      && originalExternalPackageGlobals reachedPrior == Set.toAscList packages) $
-    fail "final demand lost or widened its reached prior HOME witnesses"
-  unusedPrior <- either fail pure (requiredOriginalExternalDemandForSeeds [] [] [] Set.empty priorPackages [])
-  unless (Map.null (originalExternalPriorHomeGroups unusedPrior)
-      && null (originalExternalPackageGlobals unusedPrior)) $
-    fail "empty final demand scanned or selected prior HOME availability"
   packageful <- findBinder ownerModule "packageful"
   packagefree <- findBinder ownerModule "packagefree"
-  let laterDemand symbol = either fail pure
-        (requiredOriginalExternalDemandForSeeds [] [] [] Set.empty priorPackages [ExternalOriginalReference symbol])
+  let currentDemand = requiredAdmittedOriginalPackageDemand (currentNativeInventory issued)
       rejectPrior label groups = case validateStagedPriorHomeGroups (Just sharedCertificate) groups of
         Left _ -> pure ()
         Right () -> fail ("prior HOME accepted " ++ label)
-  let currentDemand = requiredAdmittedOriginalPackageDemand (currentNativeInventory issued)
+  unless (currentDemand Set.empty [] == Right emptyOriginalExternalDemand
+      && currentDemand (Set.singleton packageful) [ExternalOriginalReference packageful] == Right emptyOriginalExternalDemand) $
+    fail "an unused or retained binder acquired native package dependencies"
   localDemand <- either (fail . show) pure (currentDemand (Set.singleton packageful)
     [CurrentOriginalDefinition packageful])
   unless (not (Set.null (originalExternalHomeGroups localDemand))
@@ -4239,23 +4225,26 @@ originalProjectionProductsWithRequest compiler work request = do
   unless (currentDemand Set.empty [ExternalOriginalReference unissued]
       == Left (NativeInventoryMissingHomeBinding unissued)) $
     fail "missing HOME import was classified as a package"
-  laterPackageful <- laterDemand packageful
-  laterPackagefree <- laterDemand packagefree
-  forM_ [(packageful,laterPackageful),(packagefree,laterPackagefree)] $ \(symbol,certifiedDemand) -> do
-    reached <- either (fail . show) pure (currentDemand Set.empty [ExternalOriginalReference symbol])
-    let certifiedGroups = Set.fromList [(T.unpack unit,T.unpack name,ordinal)
-          | (unit,name,_,ordinal) <- Map.keys (originalExternalPriorHomeGroups certifiedDemand)]
-    unless (originalExternalHomeGroups reached == certifiedGroups
-        && originalExternalPackageGlobals reached == originalExternalPackageGlobals certifiedDemand) $
-      fail "package demand disagrees with the published group's certified closure"
-  let packagefulGroups = originalExternalPriorHomeGroups laterPackageful
-      packagefreeGroups = originalExternalPriorHomeGroups laterPackagefree
-  unless (not (Map.null packagefulGroups) && any (not . null) (Map.elems packagefulGroups)
-      && not (null (originalExternalPackageGlobals laterPackageful))) $
-    fail "later prior-body fixture did not expose its real package obligations"
-  unless (not (Map.null packagefreeGroups) && all null (Map.elems packagefreeGroups)
-      && null (originalExternalPackageGlobals laterPackagefree)) $
-    fail "package-free prior-body fixture did not retain its empty HOME obligation"
+  ordinaryFacts <- readCertificateCodecFacts work (captureDirectory </> "certified-products.cbor")
+  let certifiedSlots = Map.fromList
+        [ ((unit,name,fromIntegral ordinal),
+            [identity | reference <- refs, CodecPackageOwner _ _ _ identity <- [codecCertificateOwners ordinaryFacts !! reference]])
+        | (unit,name,groups) <- codecCertificateModuleReferences ordinaryFacts, (ordinal,refs) <- groups ]
+      selectedSlots symbol = do
+        reached <- either (fail . show) pure (currentDemand Set.empty [ExternalOriginalReference symbol])
+        let keys = originalExternalHomeGroups reached
+            certified = Map.restrictKeys certifiedSlots keys
+            actual = Map.fromList [((T.unpack unit,T.unpack name,ordinal),identities)
+              | (unit,name,ordinal,identities) <- originalExternalHomeImports reached]
+        unless (not (Set.null keys) && Map.keysSet certified == keys
+            && Map.filter (not . null) certified == actual
+            && Set.toAscList (Set.fromList (concat (Map.elems certified))) == originalExternalPackageGlobals reached) $
+          fail "admitted HOME package occurrences differ from the published original certificate"
+        pure (Map.mapKeys (\(unit,name,ordinal) -> (T.pack unit,T.pack name,Nothing,ordinal)) certified)
+  packagefulGroups <- selectedSlots packageful
+  packagefreeGroups <- selectedSlots packagefree
+  unless (any (not . null) (Map.elems packagefulGroups) && all null (Map.elems packagefreeGroups)) $
+    fail "independent packageful and package-free HOME groups lost their distinct package obligations"
   unless (packageful `notElem` map globalIdentity currentGlobals
       && packagefree `notElem` map globalIdentity currentGlobals) $
     fail "later prior-body controls were already demanded by the initial target"
@@ -4274,19 +4263,6 @@ originalProjectionProductsWithRequest compiler work request = do
   unless (reversedPackagefulGroups /= packagefulGroups) $
     fail "later prior-body fixture lacks distinguishable direct package import order"
   rejectPrior "reordered direct package imports" reversedPackagefulGroups
-  let direct = [global | global <- currentGlobals,globalIdentity global == known]
-  unless (not (null direct) && requiredOriginalExternalGlobalsWithPrior [] [] [] Set.empty priorPackages direct
-      == Right (Set.toAscList packages)) $
-    fail "direct prior native root lost its certified package closure"
-  case priorPackages (known {symbolOccurrence="unissuedPriorNativeBinder"}) of
-    Left _ -> pure ()
-    Right _ -> fail "known prior native owner accepted an unissued binder"
-  unless (priorPackages (known {symbolUnit="unrelated-unit"}) == Right Nothing) $
-    fail "unrelated owner was classified as a certified native binder"
-  let retained = map (\global -> global {globalRequiredGeneration=Just 99}) direct
-  unless (requiredOriginalExternalGlobalsWithPrior [] [] [] Set.empty
-      (const (Left "retained value crossed its runtime boundary")) retained == Right []) $
-    fail "retained value package demand recovered an implementation"
   sharedBytes <- BS.readFile (segmentDirectory </> "module-products.cbor")
   unless (sharedBytes == emittedInventory) $
     fail "segment original issuance changed the certified native inventory"
@@ -4295,7 +4271,6 @@ originalProjectionProductsWithRequest compiler work request = do
     if exists then listDirectory receiptDirectory else pure []
   prematureCertificate <- doesFileExist (segmentDirectory </> "certified-products.cbor")
   when prematureCertificate (fail "staged segment published its original certificate before completion")
-  ordinaryFacts <- readCertificateCodecFacts work (captureDirectory </> "certified-products.cbor")
   receiptsAfterItems <- doesDirectoryExist receiptDirectory >>= \exists ->
     if exists then listDirectory receiptDirectory else pure []
   unless (receiptsAfterItems == receiptsBefore) $
@@ -5278,16 +5253,20 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
             validateStagedNativeInputs candidatePrior
               (pprNativeInputBasis exactPrepared)
             let shared = Set.findMin crossedOverlap
-            sourceDemand <- either fail (maybe (fail "source prior lost shared native owner") pure)
-              (stagedOriginalExternalDemand (Just sourcePrior) shared)
-            candidateDemand <- either fail (maybe (fail "candidate prior lost shared native owner") pure)
-              (stagedOriginalExternalDemand (Just candidatePrior) shared)
-            let sourceOwners = Map.keysSet (priorOriginalHomeGroups sourceDemand)
-                candidateOwners = Map.keysSet (priorOriginalHomeGroups candidateDemand)
-            unless (any (\(_,_,version,_) -> version == Nothing) (Set.toList sourceOwners)
-                && any (\(_,_,version,_) -> isJust version) (Set.toList candidateOwners)
-                && sourceOwners /= candidateOwners) $
-              fail "native overlap refusal control did not change the actual issued source owner"
+            sourceInventory <- maybe (fail "source lost its actual HOME inventory") pure
+              (preparedCurrentOriginalInventory sourceAdmitted)
+            candidateInventory <- maybe (fail "candidate lost its actual HOME inventory") pure
+              (preparedCurrentOriginalInventory issuedProducts)
+            let demand inventory = either (fail . show) pure (requiredAdmittedOriginalPackageDemand
+                  (currentNativeInventory inventory) Set.empty [ExternalOriginalReference shared])
+                candidateGroupsDefiningShared = Set.fromList
+                  [(candidateUnit input,candidateModule input,candidateGroupOrdinal group)
+                  | input <- pprAcceptedCandidates reused, group <- candidateGroups input, shared `elem` candidateGroupBinders group]
+            sourceDemand <- demand sourceInventory
+            candidateDemand <- demand candidateInventory
+            unless (not (Set.null (candidateGroupsDefiningShared `Set.intersection` originalExternalHomeGroups sourceDemand))
+                && Set.null (candidateGroupsDefiningShared `Set.intersection` originalExternalHomeGroups candidateDemand)) $
+              fail "candidate and source did not put the shared binder in distinct native products"
             refused <- try (validateStagedNativeInputs sourcePrior (pprNativeInputBasis reused))
               :: IO (Either NativeInventoryError ())
             unless (case refused of Left (PriorNativeInputConflict _) -> True; _ -> False) $

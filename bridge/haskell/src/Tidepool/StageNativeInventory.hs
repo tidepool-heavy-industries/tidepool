@@ -3,8 +3,8 @@ module Tidepool.StageNativeInventory
   , StageNativeInventory, AdmittedHomeGroup, TargetProjectionScope, TargetNativeSelection, TargetOutputRoots(..)
   , targetProjectionScope, targetOriginalBindings, inventoryOriginalBinders
   , admittedDirectPackageIdentities, requiredAdmittedOriginalPackageDemand
-  , OriginalDemandSeed(..), OriginalExternalDemand, projectedOriginalExternalDemand
-  , originalExternalHomeGroups, originalExternalPackageGlobals, originalExternalPriorHomeGroups
+  , OriginalDemandSeed(..), OriginalExternalDemand, emptyOriginalExternalDemand
+  , originalExternalHomeGroups, originalExternalHomeImports, originalExternalPackageGlobals, originalExternalPriorHomeGroups
   , originalExternalHistoricalHomeImports
   , AdmittedSourceCandidate
   , basisOriginalBindings, basisOriginalBinders, basisWorldOriginalReferences
@@ -160,27 +160,27 @@ data OriginalDemandSeed
   deriving (Eq, Show)
 
 data OriginalExternalDemand = OriginalExternalDemand
-  (Set.Set (String,String,Word)) [SymbolIdentity] (Map.Map NativeGroupCoordinate [SymbolIdentity])
-  (Map.Map NativeGroupKey [SymbolIdentity]) deriving (Eq, Show)
+  (Set.Set (String,String,Word)) [(T.Text,T.Text,Word,[SymbolIdentity])] [SymbolIdentity]
+  (Map.Map NativeGroupCoordinate [SymbolIdentity]) (Map.Map NativeGroupKey [SymbolIdentity]) deriving (Eq, Show)
 
--- A projected outline contains current and prior observations. Historical
--- package slots require the physical stage inventory and its versioned edges.
-projectedOriginalExternalDemand :: Set.Set (String,String,Word) -> [SymbolIdentity]
-  -> Map.Map NativeGroupCoordinate [SymbolIdentity] -> OriginalExternalDemand
-projectedOriginalExternalDemand groups packages prior =
-  OriginalExternalDemand groups packages prior Map.empty
+emptyOriginalExternalDemand :: OriginalExternalDemand
+emptyOriginalExternalDemand = OriginalExternalDemand Set.empty [] [] Map.empty Map.empty
 
+-- Only newly emitted groups contribute producer-sealed constructor and site metadata.
 originalExternalHomeGroups :: OriginalExternalDemand -> Set.Set (String,String,Word)
-originalExternalHomeGroups (OriginalExternalDemand groups _ _ _) = groups
+originalExternalHomeGroups (OriginalExternalDemand groups _ _ _ _) = groups
+
+originalExternalHomeImports :: OriginalExternalDemand -> [(T.Text,T.Text,Word,[SymbolIdentity])]
+originalExternalHomeImports (OriginalExternalDemand _ imports _ _ _) = imports
 
 originalExternalPackageGlobals :: OriginalExternalDemand -> [SymbolIdentity]
-originalExternalPackageGlobals (OriginalExternalDemand _ packages _ _) = packages
+originalExternalPackageGlobals (OriginalExternalDemand _ _ packages _ _) = packages
 
 originalExternalPriorHomeGroups :: OriginalExternalDemand -> Map.Map NativeGroupCoordinate [SymbolIdentity]
-originalExternalPriorHomeGroups (OriginalExternalDemand _ _ prior _) = prior
+originalExternalPriorHomeGroups (OriginalExternalDemand _ _ _ prior _) = prior
 
 originalExternalHistoricalHomeImports :: OriginalExternalDemand -> Map.Map NativeGroupKey [SymbolIdentity]
-originalExternalHistoricalHomeImports (OriginalExternalDemand _ _ _ historical) = historical
+originalExternalHistoricalHomeImports (OriginalExternalDemand _ _ _ _ historical) = historical
 
 -- Only target seeds resolve through the current namespace. A Source import
 -- in an admitted group already names its exact child, including its version.
@@ -190,13 +190,17 @@ requiredAdmittedOriginalPackageDemand inventory retained seeds = do
   (roots,worldUses) <- foldM seed ([],[]) seeds
   reached <- visit Map.empty roots
   let nativeGroups = Map.toAscList reached
-      ordinary = Set.fromList
-        [(T.unpack unit,T.unpack name,ordinal)
-        | (key,group) <- nativeGroups, let (unit,name,_,ordinal) = coordinate key
+      current = Set.fromList
+        [(T.unpack unit,T.unpack name,ordinal) | (key,group) <- nativeGroups
+        , EmittedHomeGroupBacking{} <- [admittedGroupBacking group], let (unit,name,_,ordinal) = coordinate key]
+      ordinary = [(unit,name,ordinal,imports) | (key,group) <- nativeGroups
         , case admittedGroupBacking group of
             PriorHomeGroupBacking{} -> False
             HistoricalHomeGroupBacking{} -> False
-            _ -> True]
+            _ -> True
+        , let (unit,name,_,ordinal) = coordinate key
+              imports = admittedDirectPackageIdentities group
+        , not (null imports)]
       prior = Map.fromList
         [(coordinate key,admittedDirectPackageIdentities group)
         | (key,group) <- nativeGroups, PriorHomeGroupBacking{} <- [admittedGroupBacking group]]
@@ -210,7 +214,7 @@ requiredAdmittedOriginalPackageDemand inventory retained seeds = do
             WorldOriginalInput{} -> True
             ExternalPackageInput{} -> True
             _ -> False])
-  pure (OriginalExternalDemand ordinary (Set.toAscList leaves) prior historical)
+  pure (OriginalExternalDemand current ordinary (Set.toAscList leaves) prior historical)
   where
     seed state@(roots,uses) demand = case demand of
       CurrentOriginalDefinition identity -> case selected identity of

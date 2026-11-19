@@ -9,7 +9,7 @@ module Tidepool.CertifiedProducts
   , encodeCertifiedOriginalProductsWithPrior
   , ItemPackageSelection, selectItemPackage, encodeCertifiedItemProductsWithInputs
   , issuePackageLinkIndex, historicalHomeGroups
-  , validatePriorNativeInputs, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalExternalDemand, certifiedOriginalReference, validatePriorHomeGroups
+  , validatePriorNativeInputs, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalReference, validatePriorHomeGroups
   , resolvePackageGlobal, captureSelectedPackageWitnesses, homeInterfaceUsageOwners, readyNativeProductSourceSha256
   , PackageOccurrence, PackageLinks, PackageLinkIndex
   , emptyPackageLinks, emptyPackageLinkIndex, encodePackageLinks
@@ -85,7 +85,7 @@ import Tidepool.CborEncode (encodeAsks)
 import Tidepool.NativeOriginalCensus qualified as Native
 import Tidepool.OriginalProductRoots
   ( ReconciledOriginalProducts, reconcileOriginalProducts, unrecoveredExactProducts
-  , PriorHomeGroup, PriorOriginalExternalDemand(..) )
+  , PriorHomeGroup )
 import Tidepool.ModuleCandidates
   ( CandidateGlobal(..), CandidateGroup(..), ModuleCandidate(..) )
 import Tidepool.PackageWitness
@@ -686,34 +686,6 @@ certifiedBinderInputClosure context roots = do
       (Map.lookup identity (targetBinderOwners context))
     certifiedGroupWitnesses context coordinate
   retainedInputClosure context (concat witnesses)
-
--- Read the already-certified group topology without reconstructing an outline
--- or discarding the source owner's version. Unknown native binders fail closed;
--- unrelated owners can still be handled by the current package selection.
-certifiedOriginalExternalDemand :: TargetCertificationContext -> SymbolIdentity
-  -> Either String (Maybe PriorOriginalExternalDemand)
-certifiedOriginalExternalDemand context identity = case Map.lookup identity (targetBinderOwners context) of
-  Nothing
-    | Map.member identity (targetOriginalReferences context) ->
-        Right (Just (PriorOriginalExternalDemand (Set.singleton identity) Map.empty))
-    | (symbolUnit identity,symbolModule identity) `Set.member` targetNativeOwners context ->
-        Left "prior native package demand lacks its certified binder"
-    | otherwise -> Right Nothing
-  Just coordinate -> Just <$> visit Set.empty Set.empty Map.empty [coordinate]
-  where
-    visit _ packages groups [] = Right (PriorOriginalExternalDemand packages groups)
-    visit seen packages groups (coordinate:pending)
-      | coordinate `Set.member` seen = visit seen packages groups pending
-      | otherwise = do
-          witnesses <- certifiedGroupWitnesses context coordinate
-          let next = [(childUnit,childName,childVersion,childOrdinal)
-                | NativeInputRow _ _ _ _ (SourceOwner childUnit childName childVersion childOrdinal) <- witnesses]
-              leaves = Set.fromList [symbol
-                | NativeInputRow symbol _ _ _ owner <- witnesses
-                , case owner of PackageOwner _ _ _ -> True; OriginalBindingOwner _ -> True; _ -> False]
-              direct = directPackageIdentities witnesses
-          visit (Set.insert coordinate seen) (Set.union packages leaves)
-            (Map.insert coordinate direct groups) (next ++ pending)
 
 -- Reached prior HOME coordinates stay bound to the immediate predecessor's
 -- exact witnesses, including the order of each group's direct package globals.

@@ -525,7 +525,6 @@ test-suite prepared-stg-pipeline-test
     SiteComponentHistoryChecks
     ModuleProductRoundtripTest
     Tidepool.Test.GenuineCandidate
-    Tidepool.Test.CandidateCodec
     Tidepool.Test.FixturePacket
   build-depends: tidepool-execution-schema,
     base         >= 4.20 && < 5,

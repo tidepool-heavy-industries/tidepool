@@ -412,11 +412,10 @@ import Tidepool.PackageWitness
   , validateCompilerPackageBootConfiguration
   , emitCompilerPackageBootAcknowledgement )
 import Tidepool.ModuleCandidates
-  ( ModuleCandidate(..), CandidateImport(..), CandidateQualifier(..), CandidateGroup(..)
+  ( ModuleCandidate(..), CandidateImport(..), CandidateQualifier(..), CandidateGroup(..), CandidateGlobal(..)
   , CapturedCandidateManifest, captureCandidateManifest
   , readCapturedModuleCandidatesWithGraphs, readModuleCandidatesWithGraphs
   , candidateExecutionSources, candidateOriginalIdentity )
-import Tidepool.OriginalProductRoots (candidateOriginalGlobalDemand)
 import Tidepool.DependencyPlan
 import Tidepool.WorkerServer (NativeDemandExchange, requireNativeDemandOwner)
 
@@ -6137,8 +6136,7 @@ observationFacts (HydratedObservation _ _ admitted) = evaluate $
             (mkModuleName (Text.unpack (symbolModule identity)))
         | group <- candidateGroups (admittedCandidateOriginal admitted)
         , global <- candidateGroupGlobals group
-        , let (identity, required) = candidateOriginalGlobalDemand global
-        , required ]) (admittedCandidateRoots admitted) False NoQuasiQuotes
+        , isNothing (candidateGlobalGeneration global), let identity = candidateGlobalIdentity global ]) (admittedCandidateRoots admitted) False NoQuasiQuotes
 
 -- | One request-local aggregation of immutable finalized-owner facts.
 --

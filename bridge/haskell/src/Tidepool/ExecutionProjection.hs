@@ -78,15 +78,13 @@ import Data.Sequence qualified as Seq
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Tidepool.PreparedBuiltins
   ( DeferredFunction(..), deferredFunction, wiredInErrorKind, nullaryWorkerConstructor )
-import Tidepool.ModuleCandidates
-  ( ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..) )
-import Tidepool.ExactScope (WorldOriginalReference, ExactProduct(..), ExactOriginalGroup(..))
+import Tidepool.ExactScope (WorldOriginalReference)
 import Tidepool.StageNativeInventory
   ( StageNativeInputBasis, HomeModuleProjectionScope, NativeInventoryError(..), basisOriginalBindings
-  , homeModuleProjectionScope, homeProjectionKeepsGroup )
-import Tidepool.OriginalProductRoots
-  ( OriginalDemandSeed(..), PriorHomeGroup, OriginalExternalDemand, originalExternalHomeGroups, originalExternalPriorHomeGroups, originalExternalHistoricalHomeImports
-  , ReconciledOriginalProducts, unrecoveredExactProducts )
+  , homeModuleProjectionScope, homeProjectionKeepsGroup
+  , OriginalDemandSeed(..), OriginalExternalDemand, originalExternalHomeGroups, originalExternalHomeImports
+  , originalExternalPriorHomeGroups, originalExternalHistoricalHomeImports )
+import Tidepool.OriginalProductRoots (PriorHomeGroup)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set (Set)
@@ -200,8 +198,6 @@ data ProjectionError
   | NativeInventoryProjectionError NativeInventoryError
   | InvalidPreparedIdentity Text
   | InvalidPreparedRepresentation Text
-  | MissingSelectedHomeModuleProduct ModuleOwnerKey
-  | MissingSelectedHomeGroupProduct ModuleOwnerKey GroupOrdinal
   | InvalidPreparedLayout Text
   | MissingPreparedEntry SymbolIdentity
   | MissingPreparedTop SymbolIdentity
@@ -1184,12 +1180,10 @@ attachPreparedPackageDemand (PreparedPackageProjection candidate _ attach) deman
   attach finalized demand originals
 
 projectPreparedPackageProjection :: HscEnv -> [HostBindingRepresentation] -> Text
-  -> ProjectionContext -> Map Module (Map Word32 ProjectedGroup) -> [ModuleCandidate]
-  -> ReconciledOriginalProducts
+  -> ProjectionContext
   -> [PreparedModule] -> [PreparedComponents] -> PreparedReachability
   -> Either ProjectionError PreparedPackageProjection
-projectPreparedPackageProjection env hostBindings targetName context homeProducts cached exactInputs
-    home components reach = do
+projectPreparedPackageProjection env hostBindings targetName context home components reach = do
   let packageModules = concatMap preparedComponentModules components
       modules = home ++ packageModules
       identities = buildTopIdentityMap modules
@@ -1225,104 +1219,13 @@ projectPreparedPackageProjection env hostBindings targetName context homeProduct
     checkedContext selected checkedIdentities
   let localHomeBindings = Set.fromList
         [identity | identity <- candidateBindingIdentities candidate, isHomeUnit (symbolOwner identity)]
-      attach (program, constructors) externalDemand originalImports = do
-        let reachedHome = originalExternalHomeGroups externalDemand
-            currentHome = Set.intersection reachedHome (Set.fromList
-              [(unitString (moduleUnit owner), moduleNameString (moduleName owner), fromIntegral ordinal)
-              | (owner, groups) <- Map.toAscList homeProducts, ordinal <- Map.keys groups])
-            priorHomeImports = originalExternalPriorHomeGroups externalDemand
-        let isReachedHome unit name ordinal =
-              Set.member (Text.unpack unit, Text.unpack name, ordinal) reachedHome
-        preparedHomeImports <- concat <$> forM home (\prepared -> do
-          let selected = Set.fromList
-                [ ordinal
-                | (ordinal, one) <- preparedBindingGroups prepared
-                , let unit = Text.pack (unitString (moduleUnit (pmModule prepared)))
-                      name = Text.pack (moduleNameString (moduleName (pmModule prepared)))
-                , isReachedHome unit name (fromIntegral ordinal) ]
-          -- Recovered HOME availability can include imported native owners.
-          -- Only reached current groups consume an issued HOME product.
-          if Set.null selected then pure [] else do
-            let owner = ModuleOwnerKey
-                  (Text.pack (unitString (moduleUnit (pmModule prepared))))
-                  (Text.pack (moduleNameString (moduleName (pmModule prepared))))
-            groups <- maybe
-              (Left (MissingSelectedHomeModuleProduct owner))
-              Right (Map.lookup (pmModule prepared) homeProducts)
-            rows <- forM (Set.toAscList selected) (\ordinal -> do
-              group <- maybe
-                (Left (MissingSelectedHomeGroupProduct owner (groupOrdinal ordinal)))
-                Right (Map.lookup ordinal groups)
-              let key = (ownerUnit owner, ownerModule owner, fromIntegral ordinal)
-              let (unit,name,ordinalKey) = key
-                  identities =
-                    [ globalIdentity global
-                    | global <- projectedGlobals (projectedBody group)
-                    , isPackageImport global ]
-                  demanded = isReachedHome unit name ordinalKey
-              pure (unit, name, ordinalKey, identities, demanded))
-            pure (map (\(unit,name,ordinal,identities,_) -> (unit,name,ordinal,identities))
-              (filter (\(_,_,_,identities,demanded) ->
-                demanded && not (null identities)) rows)))
-        let productHomeImports =
-              [ (unit,name,fromIntegral ordinal,identities)
-              | (owner, groups) <- Map.toAscList homeProducts
-              , (ordinal, group) <- Map.toAscList groups
-              , let unit = Text.pack (unitString (moduleUnit owner))
-                    name = Text.pack (moduleNameString (moduleName owner))
-                    identities =
-                      [ globalIdentity global
-                      | global <- projectedGlobals (projectedBody group)
-                      , isPackageImport global ]
-                    demanded = isReachedHome unit name (fromIntegral ordinal)
-              , demanded
-              , not (null identities) ]
-            cachedHomeImports =
-              [ ( Text.pack (candidateUnit candidate)
-                , Text.pack (candidateModule candidate)
-                , fromIntegral (candidateGroupOrdinal group)
-                , identities )
-              | candidate <- cached
-              , group <- candidateGroups candidate
-              , let identities =
-                      [ candidateGlobalIdentity global
-                      | global <- candidateGroupGlobals group
-                      , candidateGlobalGeneration global == Nothing
-                      , isPackageImportIdentity (candidateGlobalIdentity global) ]
-                    demanded = isReachedHome
-                      (Text.pack (candidateUnit candidate))
-                      (Text.pack (candidateModule candidate))
-                      (fromIntegral (candidateGroupOrdinal group))
-              , demanded
-              , not (null identities) ]
-            inputHomeImports =
-              [ (Text.pack (originalUnit product), Text.pack (originalModule product), originalOrdinal group, identities)
-              | product <- unrecoveredExactProducts exactInputs
-              , group <- originalGroups product
-              , isReachedHome (Text.pack (originalUnit product)) (Text.pack (originalModule product)) (originalOrdinal group)
-              , let identities = [identity | (identity, required) <- originalGlobals group
-                                          , required, isPackageImportIdentity identity]
-              , not (null identities) ]
-        homeImports <- do
-          byOwner <- foldM insertHomeImport Map.empty
-            (preparedHomeImports ++ productHomeImports ++ cachedHomeImports ++ inputHomeImports)
-          pure [ (unit,name,ordinal,identities)
-               | ((unit,name,ordinal),identities) <- Map.toAscList byOwner ]
-        let targetImports =
-              [ globalIdentity global
-              | global <- programGlobals program
-              , isPackageImport global ]
-        pure (PreparedPackageTarget targetName program constructors products targetImports homeImports currentHome priorHomeImports (originalExternalHistoricalHomeImports externalDemand) originalImports
-          localHomeBindings)
+      attach (program, constructors) demand originalImports =
+        let targetImports = [globalIdentity global | global <- programGlobals program, isPackageImport global]
+        in pure (PreparedPackageTarget targetName program constructors products targetImports
+          (originalExternalHomeImports demand) (originalExternalHomeGroups demand)
+          (originalExternalPriorHomeGroups demand) (originalExternalHistoricalHomeImports demand)
+          originalImports localHomeBindings)
   pure (PreparedPackageProjection candidate localHomeBindings attach)
-  where
-    insertHomeImport known row@(unit,name,ordinal,identities) =
-      case Map.lookup (unit,name,ordinal) known of
-        Nothing -> Right (Map.insert (unit,name,ordinal) identities known)
-        Just prior | prior == identities -> Right known
-        Just prior -> Left (InvalidPreparedRepresentation
-          (Text.pack ("HOME package imports disagree for " ++ show (unit,name,ordinal)
-            ++ ": " ++ show prior ++ " /= " ++ show identities)))
 
 -- The exact compiler Names travel with their stable full-owner identities.
 -- Filtering groups before assigning private spellings would change collisions.
