@@ -1406,11 +1406,9 @@ sealWorldValueDescriptor handles (TList fields) = do
     _ -> fail "value fixture omitted its explicit DATA acquisition"
 sealWorldValueDescriptor _ _ = fail "value fixture descriptor is not an array"
 
-semanticWorldBindingControls :: IORef [Handle] -> FilePath -> FilePath -> BS.ByteString -> IO ()
-semanticWorldBindingControls = semanticWorldInputControls Nothing
-
-semanticWorldInputControls :: Maybe [String] -> IORef [Handle] -> FilePath -> FilePath -> BS.ByteString -> IO ()
-semanticWorldInputControls published handles work scopePath contextParcel = do
+semanticWorldInputControls :: Maybe [String] -> Maybe BS.ByteString
+  -> IORef [Handle] -> FilePath -> FilePath -> BS.ByteString -> IO ()
+semanticWorldInputControls published interfaceOnlyParcel handles work scopePath contextParcel = do
   scope <- readExactScope scopePath >>= either fail pure
   producer <- rawHex (scopeProducerSha256 scope)
   let encode = toStrictByteString . encodeTerm
@@ -1823,9 +1821,18 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
       requireCorrupt (Just reason) ("world-request-facade-" ++ label)
         (packet 6 (restorationWithLexical 6 context primary emptyBinding root)
           primary pairs base [] acquisition emptyBinding)
-  bindings <- forM selectedOwners $ \key -> do
-    binding <- worldFixturePrimaryBinding blockPairs primary key
-    pure (key,binding)
+  (facadeContext,facadePrimary,facadeRows,facadeAcquisition,facadeBlocks) <- case interfaceOnlyParcel of
+    Nothing -> pure (context,primary,base,acquisition,blockPairs)
+    Just bytes -> do
+      (commitment,root,rows,durableParts,pairs,_) <- parcel bytes
+      inputs <- sealed durableParts
+      pure (commitment,root,rows,inputs,pairs ++ emptyBlocks)
+  bindings <- forM facadeRows $ \case
+    TList [TList [TString unit,TString name,_,_,_,_,_,_],_] -> do
+      let key = (T.unpack unit,T.unpack name)
+      binding <- worldFixturePrimaryBinding facadeBlocks facadePrimary key
+      pure (key,binding)
+    _ -> fail "installed-facade control needs an issued primary row"
   let sourceOnly = [(key,artifact,selection) | (key,(False,artifact,selection)) <- bindings]
       originals = [(key,artifact,selection) | (key,(True,artifact,selection)) <- bindings]
       wrongBinding = "installed declaration facade differs from its selected interface-only binding"
@@ -1833,11 +1840,11 @@ semanticWorldInputControls published handles work scopePath contextParcel = do
       surface lines' rows = encode (TList [TString "TPCWLEX4",TList (map text lines'),TNull,TNull,TList [],TList rows])
       refuseInstalled (label,body,reason) = do
         root <- worldFixtureCID body
-        pairs <- reachable [primary,emptyBinding,root] ((root,body):blockPairs)
+        pairs <- reachable [facadePrimary,emptyBinding,root] ((root,body):facadeBlocks)
         requireCorrupt (Just reason) ("world-installed-facade-" ++ label)
-          (packet 6 (restorationWithLexical 6 context primary emptyBinding root)
-            primary pairs base [] acquisition emptyBinding)
-  when (isNothing published && null sourceOnly)
+          (packet 6 (restorationWithLexical 6 facadeContext facadePrimary emptyBinding root)
+            facadePrimary pairs facadeRows [] facadeAcquisition emptyBinding)
+  when (isJust interfaceOnlyParcel && null sourceOnly)
     (fail "installed selection mutation needs a genuine interface-only source binding")
   forM_ (take 1 sourceOnly) $ \((unit,name),interface,selection) -> do
     let goodRow = installed unit name interface selection
@@ -2464,7 +2471,7 @@ ownedScopeInputReuse = withTiming $ withScratch $ \work ->
     original <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
       Nothing (work </> "CanonicalSource.hs") [work] Nothing
     fixture <- capturePreparedFixture work original
-    filePath <- writeGenuineMetadataScope work ["CanonicalDependency"] fixture
+    (filePath,interfaceOnlyParcel) <- writeGenuineMetadataScopeWithContext ["CanonicalDependency"] [] work fixture
     fileOwner <- newExactInputOwner
     _ <- readExactScopeWithOwner fileOwner filePath >>= either fail pure
     (_,fileAgain) <- captureDiagnostics (readExactScopeWithOwner fileOwner filePath >>= either fail pure)
@@ -2475,7 +2482,7 @@ ownedScopeInputReuse = withTiming $ withScratch $ \work ->
     (fileScope,contextParcel) <- writeGenuineExecutionScopeWithContext
       ["CanonicalSource","CanonicalDependency"] ["CanonicalSource"] work fixture
     firstPath <- ownedFixtureScope handles fileScope
-    semanticWorldBindingControls handles work firstPath contextParcel
+    semanticWorldInputControls Nothing (Just interfaceOnlyParcel) handles work firstPath contextParcel
     let publishedWork = work </> "published-world"
         publishedSources = publishedWork </> "sources"
     createDirectoryIfMissing True publishedSources
@@ -2488,7 +2495,7 @@ ownedScopeInputReuse = withTiming $ withScratch $ \work ->
         , fixtureIncludeRoots = [publishedSources] })
       "PublishedConsumer" "__prepared" ["PublishedSeed","PublishedSibling"]
     publishedOwned <- ownedFixtureScope handles publishedScope
-    semanticWorldInputControls (Just ["PublishedSeed","PublishedSibling"]) handles publishedWork publishedOwned publishedParcel
+    semanticWorldInputControls (Just ["PublishedSeed","PublishedSibling"]) Nothing handles publishedWork publishedOwned publishedParcel
     missingOwnedPartsRefuse firstPath
     capturedProofScope <- readExactScope firstPath >>= either fail pure
     missingCapturedProofPartsRefuse capturedProofScope
