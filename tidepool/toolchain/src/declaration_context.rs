@@ -2954,6 +2954,45 @@ impl RequestNativeAvailability {
         roles: AdmittedCompilerRoles<'_>,
         artifacts: &ArtifactView,
     ) -> Result<Self, CompileError> {
+        self.for_scoped_compiler_roles(roles, artifacts, &BTreeMap::new())
+    }
+
+    pub(crate) fn for_facade_implementations(
+        &self,
+        roles: AdmittedCompilerRoles<'_>,
+        artifacts: &ArtifactView,
+        public_sources: &BTreeSet<ExactModuleIdentity>,
+    ) -> Result<Self, CompileError> {
+        let mut private = BTreeMap::new();
+        for row in self.rows() {
+            let owner = &row.original.descriptor.owner;
+            if public_sources.contains(owner)
+                || !matches!(&row.original.payload,
+                ArtifactPayload::Original(product) if matches!(product.module_interface().origin(),
+                    crate::certified_products::CanonicalOrigin::NativeAuthoredDeclaration { .. }))
+            {
+                continue;
+            }
+            let original = row.original_artifact_id();
+            let roots = match roles.native_decision(owner) {
+                crate::artifact_inventory::InputNativeDecision::IssuedChoices(groups) => groups
+                    .values()
+                    .copied()
+                    .filter(|group| group.binding.artifact() == original)
+                    .collect(),
+                crate::artifact_inventory::InputNativeDecision::UnissuedPolicy => BTreeSet::new(),
+            };
+            private.insert(original, roots);
+        }
+        self.for_scoped_compiler_roles(roles, artifacts, &private)
+    }
+
+    fn for_scoped_compiler_roles(
+        &self,
+        roles: AdmittedCompilerRoles<'_>,
+        artifacts: &ArtifactView,
+        private: &BTreeMap<ArtifactId, BTreeSet<crate::artifact_inventory::NativeGroupBinding>>,
+    ) -> Result<Self, CompileError> {
         if self.0.is_empty() {
             return Ok(self.clone());
         }
@@ -2967,10 +3006,11 @@ impl RequestNativeAvailability {
                 .then_some(*id)
             })
             .collect::<BTreeSet<_>>();
-        self.for_compiler_roots(
+        self.for_private_compiler_roots(
             roles,
             artifacts,
             &direct,
+            private,
             NativeDemandBudget(None),
             &mut DemandNativeInputsWork::default(),
         )
@@ -2985,6 +3025,19 @@ impl RequestNativeAvailability {
         budget: NativeDemandBudget<'_>,
         work: &mut DemandNativeInputsWork,
     ) -> Result<Self, CompileError> {
+        self.for_private_compiler_roots(roles, artifacts, direct, &BTreeMap::new(), budget, work)
+    }
+
+    #[track_caller]
+    fn for_private_compiler_roots(
+        &self,
+        roles: AdmittedCompilerRoles<'_>,
+        artifacts: &ArtifactView,
+        direct: &BTreeSet<ArtifactId>,
+        private: &BTreeMap<ArtifactId, BTreeSet<crate::artifact_inventory::NativeGroupBinding>>,
+        budget: NativeDemandBudget<'_>,
+        work: &mut DemandNativeInputsWork,
+    ) -> Result<Self, CompileError> {
         use crate::artifact_inventory::{NativeGroupBinding, NativeOfferContribution};
         type ContributionRoots = (Arc<NativeOfferContribution>, BTreeSet<NativeGroupBinding>);
         let mut roots_by_contribution = BTreeMap::<[u8; 32], Vec<ContributionRoots>>::new();
@@ -2996,7 +3049,14 @@ impl RequestNativeAvailability {
             })?;
             for contribution in row.contributions.iter() {
                 budget.checkpoint()?;
-                let mut groups = contribution.original_groups(*id).peekable();
+                let mut groups = contribution
+                    .original_groups(*id)
+                    .filter(|group| {
+                        private
+                            .get(id)
+                            .is_none_or(|allowed| allowed.contains(group))
+                    })
+                    .peekable();
                 if groups.peek().is_none() {
                     continue;
                 }
@@ -3099,13 +3159,13 @@ impl RequestNativeAvailability {
             {
                 selected.mode = NativeTransportMode::IssuedGroups;
             }
-            if !direct.contains(&id) {
+            if !direct.contains(&id) || private.contains_key(&id) {
                 let mut contributions: Vec<
                     Arc<crate::artifact_inventory::NativeOfferContribution>,
                 > = Vec::new();
                 // A prior child grant can authenticate the selected parent's
                 // group without becoming a new root of this projection.
-                for dependency in &dependencies[&id] {
+                for dependency in dependencies.get(&id).into_iter().flatten() {
                     budget.checkpoint()?;
                     let mut roots = BTreeSet::new();
                     for group in dependency.original_groups(id) {
@@ -16191,9 +16251,33 @@ impl ExactDeclarationContext {
         join: &Arc<AcceptedJoin>,
         surface: &crate::declaration_join::AdmittedDeclarationSurface,
     ) -> Result<Self, CompileError> {
+        let mut selected = surface.source_originals().clone();
+        let mut private_entries = BTreeMap::<_, BTreeSet<_>>::new();
+        let roles = join.compiler_source_support().compiler_roles();
+        for export in join
+            .exports()
+            .iter()
+            .flat_map(|export| std::iter::once(&export.head).chain(&export.children))
+            .chain(
+                join.instances()
+                    .classes
+                    .iter()
+                    .map(|instance| &instance.dfun),
+            )
+            .filter(|export| export.namespace != crate::declaration_join::ExportNamespace::Type)
+        {
+            let owner = identity(&export.unit, &export.module);
+            if !surface.source_originals().contains(&owner) && roles.original_acquisition(&owner).is_some_and(|entry| {
+                matches!(&entry.payload, ArtifactPayload::Original(product)
+                    if matches!(product.module_interface().origin(), crate::certified_products::CanonicalOrigin::NativeAuthoredDeclaration {..}))
+            }) {
+                selected.insert(owner.clone());
+                private_entries.entry(owner).or_default().insert(export.native_symbol());
+            }
+        }
         let updated = self
             .compiler_source_support()
-            .for_source_owners(surface.source_originals())?;
+            .for_source_owners(&selected)?;
         self = self.rebuild(|facts| facts.compiler_support = updated);
         let facade = ExactLexicalNode {
             owner: identity(&join.reserved().unit, &join.reserved().module),
@@ -16205,12 +16289,12 @@ impl ExactDeclarationContext {
                 .iter()
                 .chain(std::iter::once(&facade)),
         )?;
-        self.extend_selected(
-            &[],
-            std::slice::from_ref(join),
-            lexical,
-            surface.source_originals(),
-        )
+        self = self.extend_selected(&[], std::slice::from_ref(join), lexical, &selected)?;
+        let narrowed = self
+            .compiler_source_support()
+            .restrict_native_entries(&private_entries, surface.source_originals())?;
+        self.rebuild(|facts| facts.compiler_support = narrowed)
+            .finish()
     }
 
     /// Compose only a publication's already issued source and compiler roles.

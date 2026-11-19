@@ -6651,6 +6651,68 @@ impl CompilerSourceSupport {
         .close()
     }
 
+    /// Project only previously issued root choices. Each surviving binding keeps
+    /// the acquisition which authenticates its executable dependency edges.
+    pub(crate) fn restrict_native_entries(
+        &self,
+        entries: &BTreeMap<
+            ExactModuleIdentity,
+            BTreeSet<tidepool_repr::execution_schema::SymbolIdentity>,
+        >,
+        public_sources: &BTreeSet<ExactModuleIdentity>,
+    ) -> Result<Self, CompileError> {
+        let mut selected = self.selected.as_ref().clone();
+        for (owner, names) in entries {
+            let row = self
+                .selected
+                .get(owner)
+                .ok_or_else(|| failure("missing facade implementation row"))?;
+            let (_, original) = row
+                .original()
+                .ok_or_else(|| failure("missing facade implementation Original"))?;
+            let ArtifactPayload::Original(product) = &original.payload else {
+                return Err(failure("facade implementation is not an Original"));
+            };
+            let InputNativeDecision::IssuedChoices(groups) = row.native_decision() else {
+                continue;
+            };
+            let witness = product.original_native();
+            if !witness.matches_original(product) {
+                return Err(failure(
+                    "facade implementation differs from its Original native witness",
+                ));
+            }
+            let narrowed = groups
+                .iter()
+                .filter(|(ordinal, _)| {
+                    witness.group(**ordinal).is_some_and(|issued| {
+                        issued
+                            .group()
+                            .binders()
+                            .iter()
+                            .any(|binder| names.contains(binder))
+                    })
+                })
+                .map(|(ordinal, binding)| (*ordinal, *binding))
+                .collect();
+            let projected = row.clone().with_native_choice(narrowed, |group| {
+                row.selected_native_support(group)
+                    .expect("existing issued native choice")
+                    .clone()
+            });
+            selected.rows.insert(owner.clone(), projected);
+            selected.changed_owners.insert(owner.clone());
+        }
+        let mut draft = self.reopen();
+        draft.native_availability = self.native_availability.for_facade_implementations(
+            selected.admitted_roles(),
+            &self.artifacts,
+            public_sources,
+        )?;
+        draft.selected = Arc::new(selected);
+        draft.close()
+    }
+
     pub(crate) fn certify_original_closure(
         &self,
         originals: &crate::certified_products::SelectedOriginalClosure,

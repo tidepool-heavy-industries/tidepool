@@ -85,6 +85,24 @@ pub struct ExportIdentity {
     pub record_parent: Option<String>,
 }
 
+impl ExportIdentity {
+    pub(crate) fn native_symbol(&self) -> tidepool_repr::execution_schema::SymbolIdentity {
+        tidepool_repr::execution_schema::SymbolIdentity {
+            unit: self.unit.clone(),
+            module: self.module.clone(),
+            // Prepared external Ids use the value namespace. GHC's record
+            // selector keeps its field Name, including its exact record parent.
+            namespace: match self.namespace {
+                ExportNamespace::Field => ExportNamespace::Value.wire(),
+                namespace => namespace.wire(),
+            }
+            .into(),
+            occurrence: self.occurrence.clone(),
+            record_parent: self.record_parent.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DeclarationKind {
@@ -4483,6 +4501,43 @@ mod authored_tests {
         _durable: tempfile::TempDir,
     }
 
+    fn reopen_materialized_join(
+        context: &ExactDeclarationContext,
+        stored: &MaterializedDeclarationJoin,
+        directory: &Path,
+    ) -> ExactDeclarationContext {
+        let mut joins = stored.anchors.clone();
+        joins.push(stored.join.clone());
+        use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
+        let store = MemoryBlockstore::new();
+        let mut writer = crate::exact_context::Materializer::new(&store);
+        let receipt = writer
+            .materialize_context(None, &context.snapshot())
+            .unwrap();
+        for (cid, bytes) in writer.finish().unwrap().into_blocks() {
+            store.put_keyed(&cid, &bytes).unwrap();
+        }
+        let receipt = crate::exact_context::hydrate_context(&store, receipt.root()).unwrap();
+        let snapshot = receipt.snapshot();
+        let graph = snapshot.graph_selection().unwrap();
+        let inventory = crate::declaration_context::RecoveredArtifactInventory::capture_bound(
+            directory,
+            &stored.products,
+            &stored.module_interfaces,
+            &joins,
+            &stored.value_interfaces,
+            &context.artifact_view().descriptors(),
+            &graph.bindings,
+            &snapshot.binding_dependencies().unwrap(),
+        )
+        .unwrap();
+        let mut recovered = inventory
+            .context_for_expected_snapshot(receipt.root(), &receipt)
+            .unwrap();
+        recovered.bind_snapshot_baseline(&receipt).unwrap();
+        recovered
+    }
+
     fn owned_join_recovery_fixture() -> OwnedJoinRecoveryFixture {
         let source_root = tempfile::tempdir().unwrap();
         let module = SessionModule::lib(Generation(1));
@@ -4649,7 +4704,6 @@ mod authored_tests {
             .clone()
             .extend(&[], &[Arc::new(accepted.clone())], lexical.clone())
             .unwrap();
-        let descriptors = joined_context.artifact_view().descriptors();
         drop(worker_root);
         drop(source_root);
         let durable = tempfile::tempdir().unwrap();
@@ -4664,35 +4718,7 @@ mod authored_tests {
             crate::recovery_artifacts::verify_materialized_join(durable.path(), &stored.join)
                 .unwrap();
         assert_eq!(verified.interface_bytes, accepted.interface_bytes());
-        let mut joins = stored.anchors.clone();
-        joins.push(stored.join.clone());
-        use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
-        let store = MemoryBlockstore::new();
-        let mut writer = crate::exact_context::Materializer::new(&store);
-        let receipt = writer
-            .materialize_context(None, &joined_context.snapshot())
-            .unwrap();
-        for (cid, bytes) in writer.finish().unwrap().into_blocks() {
-            store.put_keyed(&cid, &bytes).unwrap();
-        }
-        let receipt = crate::exact_context::hydrate_context(&store, receipt.root()).unwrap();
-        let snapshot = receipt.snapshot();
-        let graph = snapshot.graph_selection().unwrap();
-        let inventory = crate::declaration_context::RecoveredArtifactInventory::capture_bound(
-            durable.path(),
-            &stored.products,
-            &stored.module_interfaces,
-            &joins,
-            &stored.value_interfaces,
-            &descriptors,
-            &graph.bindings,
-            &snapshot.binding_dependencies().unwrap(),
-        )
-        .unwrap();
-        let mut recovered = inventory
-            .context_for_expected_snapshot(receipt.root(), &receipt)
-            .unwrap();
-        recovered.bind_snapshot_baseline(&receipt).unwrap();
+        let recovered = reopen_materialized_join(&joined_context, &stored, durable.path());
         assert_eq!(
             recovered.semantic_sha256(),
             joined_context.semantic_sha256()
@@ -5085,24 +5111,17 @@ mod authored_tests {
         }
         let next_worker = Arc::new(tempfile::tempdir().unwrap());
         let next_join_inputs = next_context
-            .declaration_join_inputs(next_worker.clone())
+            .publication_join_inputs(next_worker.clone(), &source_surface)
             .unwrap();
-        let next_artifacts = next_join_inputs.artifacts().to_vec();
         let snapshot = |owner: &ExactModuleIdentity| {
-            let artifact = next_artifacts
-                .iter()
-                .find(|artifact| {
-                    artifact.interface.unit == owner.unit
-                        && artifact.interface.module == owner.module
-                })
-                .unwrap();
+            let interface = next_join_inputs.interface(owner).unwrap();
             ModuleSnapshot {
                 module: owner.module.clone(),
-                path: artifact.interface.path.clone(),
-                sha256: artifact.interface.sha256.clone(),
+                path: interface.path.clone(),
+                sha256: interface.sha256.clone(),
             }
         };
-        let next_input = DeclarationJoinInput {
+        let next_input = DeclarationJoinSpec {
             expected_public_version: "next-paired-version".into(),
             public_module: Some(snapshot(&joined_owner)),
             private_base: Some(snapshot(&joined_owner)),
@@ -5118,15 +5137,14 @@ mod authored_tests {
                 module: SessionModule::lib(Generation(4)).module_name(),
                 path: next_worker.path().join("joined-next.hi"),
             },
-            artifacts: next_artifacts,
             family_closure: fresh_certificate.family_closure().to_vec(),
             expected_exports: fresh_certificate.lexical_exports().to_vec(),
             expected_instances: selected_instances,
         };
-        let CertifiedDeclarationJoin::Accepted(next_join) =
+        let CertifiedPublicationJoin::Accepted(publication) =
             crate::artifacts::test_support::with_settlement(|settlement| {
-                certify_declaration_join(
-                    join_spec(&next_input),
+                certify_publication_join(
+                    next_input,
                     next_join_inputs,
                     &[fresh_root.path().to_path_buf()],
                     fresh_root.path(),
@@ -5137,26 +5155,21 @@ mod authored_tests {
         else {
             panic!("expected second accepted join after source-hidden authored certification")
         };
+        let next_join = publication.join();
         assert_eq!(next_join.context().joined_interfaces().len(), 1);
         drop(fresh_root);
         drop(next_worker);
         let second_durable = tempfile::tempdir().unwrap();
-        next_join.materialize(second_durable.path()).unwrap();
-        let next_join = Arc::new(next_join);
-        let facade = ExactLexicalNode {
-            owner: ExactModuleIdentity {
-                unit: next_join.reserved().unit.clone(),
-                module: next_join.reserved().module.clone(),
-            },
-            imports: Vec::new(),
-        };
+        let stored = next_join.materialize(second_durable.path()).unwrap();
+        let reopened =
+            reopen_materialized_join(publication.context(), &stored, second_durable.path());
         let downstream = include_str!("../tests/fixtures/owned-declaration/ExactConsumer.hs");
         let source_free = tempfile::tempdir().unwrap();
         let include = [source_free.path().to_path_buf()];
-        let compile = |context| {
+        let compile = |context, source: &str| {
             crate::artifacts::test_support::compile_invocation_in_context(
                 &crate::artifacts::CompileInvocation {
-                    source: downstream,
+                    source,
                     targets: &["downstream"],
                     include: &include,
                     fallback_module_name: "ExactConsumer",
@@ -5165,44 +5178,200 @@ mod authored_tests {
                 |_, _, _| {},
             )
         };
-        let join = std::slice::from_ref(&next_join);
-        let downstream_context = next_join
-            .context()
-            .clone()
-            .extend(&[], join, vec![facade.clone()])
-            .unwrap();
-        let compiled = compile(downstream_context).unwrap();
+        let live = compile(publication.context().as_ref().clone(), downstream).unwrap();
+        let compiled = compile(reopened.clone(), downstream).unwrap();
+        for result in [&live, &compiled] {
+            let selected = result
+                .native_source_products("downstream")
+                .unwrap()
+                .unwrap();
+            for (owner, binder, artifact) in [
+                (&original_owner, "answer", original_root),
+                (
+                    &fresh_owner,
+                    "freshAnswer",
+                    next_context
+                        .authored_native_root(fresh_module.gen.0)
+                        .unwrap(),
+                ),
+            ] {
+                assert!(
+                    selected
+                        .groups()
+                        .any(|row| row.binding().binding.artifact() == artifact
+                            && row
+                                .group()
+                                .group()
+                                .binders()
+                                .iter()
+                                .any(|symbol| symbol.unit == owner.unit
+                                    && symbol.module == owner.module
+                                    && symbol.occurrence == binder)),
+                    "downstream must select {owner:?}.{binder} from its issued Original"
+                );
+            }
+        }
         let selected = compiled
             .native_source_products("downstream")
             .unwrap()
             .unwrap();
-        for (owner, binder, artifact) in [
-            (&original_owner, "answer", original_root),
-            (
-                &fresh_owner,
-                "freshAnswer",
-                next_context
-                    .authored_native_root(fresh_module.gen.0)
-                    .unwrap(),
-            ),
-        ] {
+        for hidden in [&original_owner, &fresh_owner] {
+            let source = format!(
+                "module ExactConsumer where\nimport {} ()\ndownstream = (1 :: Int)\n",
+                hidden.module
+            );
             assert!(
-                selected
-                    .groups()
-                    .any(|row| row.binding().binding.artifact() == artifact
-                        && row
-                            .group()
-                            .group()
-                            .binders()
-                            .iter()
-                            .any(|symbol| symbol.unit == owner.unit
-                                && symbol.module == owner.module
-                                && symbol.occurrence == binder)),
-                "downstream must select {owner:?}.{binder} from its issued Original"
+                matches!(
+                    compile(publication.context().as_ref().clone(), &source),
+                    Err(CompileError::InputRejected(_))
+                ),
+                "private implementation {} was imported as Haskell source",
+                hidden.module
             );
         }
-        let facade_only = ExactDeclarationContext::new(&[], join, vec![facade]).unwrap();
-        let refused = compile(facade_only)
+        let facade = publication.selected_facade_reference().unwrap();
+        let project = |generation, exports: Vec<DeclarationExport>| {
+            let subset_owner = SessionModule::lib(Generation(generation)).module_name();
+            let scratch = Arc::new(tempfile::tempdir().unwrap());
+            let inputs = reopened
+                .publication_join_inputs(scratch.clone(), publication.source_surface())
+                .unwrap();
+            let interface = inputs.interface(facade.owner()).unwrap();
+            let spec = DeclarationJoinSpec {
+                expected_public_version: "narrowed published answer".into(),
+                public_module: None,
+                private_base: None,
+                private_tip: Some(ModuleSnapshot {
+                    module: interface.module.clone(),
+                    path: interface.path.clone(),
+                    sha256: interface.sha256.clone(),
+                }),
+                writes: Vec::new(),
+                reserved: ReservedJoin {
+                    unit: original_owner.unit.clone(),
+                    module: subset_owner.clone(),
+                    path: scratch.path().join("narrowed.hi"),
+                },
+                family_closure: next_join.family_closure().to_vec(),
+                expected_exports: exports,
+                expected_instances: next_join.instances().clone(),
+            };
+            let CertifiedPublicationJoin::Accepted(narrow) =
+                crate::artifacts::test_support::with_settlement(|settlement| {
+                    certify_publication_join(spec, inputs, &[], scratch.path(), settlement)
+                })
+                .unwrap()
+            else {
+                panic!("the published answer projection must be accepted")
+            };
+            (subset_owner, narrow)
+        };
+        let subset_export = |name: &str| {
+            next_join
+                .input()
+                .expected_exports
+                .iter()
+                .find(|export| export.head.occurrence == name)
+                .unwrap()
+                .clone()
+        };
+        let (subset_owner, narrow) = project(5, vec![subset_export("answer")]);
+        let request_public = |name: &str| {
+            format!(
+                "module ExactConsumer where\nimport {}\ndownstream = {name}\n",
+                facade.owner().module
+            )
+        };
+        for expression in ["Box", "unBox", "spareAnswer (17 :: Int)"] {
+            compile(reopened.clone(), &request_public(expression)).unwrap_or_else(|error| {
+                panic!("published implementation of {expression}: {error:?}")
+            });
+        }
+        let issued_ordinal = |name: &str| {
+            let actual = compile(reopened.clone(), &request_public(name)).unwrap();
+            let receipt = actual
+                .native_source_products("downstream")
+                .unwrap()
+                .unwrap();
+            let binding = receipt
+                .groups()
+                .find(|row| {
+                    row.binding().binding.artifact() == original_root
+                        && row.group().group().binders().iter().any(|symbol| {
+                            symbol.module == original_owner.module && symbol.occurrence == name
+                        })
+                })
+                .unwrap()
+                .binding();
+            binding.original_ordinal
+        };
+        let answer = issued_ordinal("answer");
+        let spare = issued_ordinal("spareAnswer");
+        assert_ne!(answer, spare);
+        let grants = |context: &ExactDeclarationContext, ordinal| {
+            matches!(
+                context.compiler_roles().native_decision(&original_owner),
+                crate::artifact_inventory::InputNativeDecision::IssuedChoices(groups) if groups.contains_key(&ordinal)
+            )
+        };
+        let narrowed_storage = tempfile::tempdir().unwrap();
+        let stored_narrow = narrow.join().materialize(narrowed_storage.path()).unwrap();
+        let recovered_narrow =
+            reopen_materialized_join(narrow.context(), &stored_narrow, narrowed_storage.path());
+        let permits = |context: &ExactDeclarationContext, ordinal| {
+            context
+                .compiler_source_support()
+                .native_availability()
+                .issued_row(original_root)
+                .is_some_and(|row| row.permits(ordinal))
+        };
+        for recipient in [narrow.context().as_ref(), &recovered_narrow] {
+            assert!(grants(recipient, answer) && permits(recipient, answer));
+            assert!(!grants(recipient, spare) && !permits(recipient, spare));
+        }
+        let mut abstract_type = subset_export("Box");
+        abstract_type.children.clear();
+        let (_, abstract_only) = project(6, vec![abstract_type]);
+        for ordinal in [answer, spare] {
+            assert!(!grants(abstract_only.context(), ordinal));
+            assert!(!permits(abstract_only.context(), ordinal));
+        }
+        assert!(narrow
+            .context()
+            .authored_native_root(fresh_module.gen.0)
+            .is_ok());
+        assert!(narrow
+            .context()
+            .compiler_roles()
+            .get(&fresh_owner)
+            .unwrap()
+            .original()
+            .is_none());
+        let request = |binder: &str| {
+            format!("module ExactConsumer where\nimport {subset_owner}\ndownstream = {binder}\n")
+        };
+        let allowed = compile(narrow.context().as_ref().clone(), &request("answer")).unwrap();
+        let groups = allowed
+            .native_source_products("downstream")
+            .unwrap()
+            .unwrap();
+        assert!(groups
+            .groups()
+            .any(|row| row.binding().binding.artifact() == original_root));
+        assert!(groups
+            .groups()
+            .all(|row| row.group().owner().module != fresh_owner.module));
+        assert!(matches!(
+            compile(narrow.context().as_ref().clone(), &request("freshAnswer")),
+            Err(CompileError::Diagnostics(diagnostics)) if diagnostics.iter().any(|d| d.message.contains("freshAnswer") && d.message.contains("not in scope"))
+        ));
+        let facade_only = ExactDeclarationContext::new(
+            &[],
+            std::slice::from_ref(next_join),
+            vec![facade.lexical.clone()],
+        )
+        .unwrap();
+        let refused = compile(facade_only, downstream)
             .err()
             .expect("a lexical facade alone cannot issue native group choices");
         assert!(

@@ -1,6 +1,6 @@
 {-# LANGUAGE TypeFamilies, NoPolyKinds #-}
-module Tidepool.Session.Lib.G1 (Box(..), Choice(..), answer) where
-data Box = Box Int
+module Tidepool.Session.Lib.G1 (Box(..), Choice(..), answer, spareAnswer) where
+data Box = Box { unBox :: Int }
 class Choice a where
   type Chosen a
   choose :: a -> Int
@@ -12,3 +12,6 @@ type instance Standalone Char = Int
 {-# NOINLINE answer #-}
 answer :: Int
 answer = choose (0 :: Int)
+{-# NOINLINE spareAnswer #-}
+spareAnswer :: Int -> Int
+spareAnswer value = value + 75
