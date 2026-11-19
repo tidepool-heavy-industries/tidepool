@@ -326,7 +326,8 @@ async fn interrupt_during_preview_with_compiler_owner(
                 bootstrap: bootstrap.take(),
                 installation: PreparedInteractiveInstallation {
                     source: boot_source.clone(),
-                    source_originals: Vec::new(),
+                    source_originals:
+                        crate::resident_workbench::BootstrapSourcePublications::Publish(Vec::new()),
                     installation: LocalResidentInstallation {
                         prepared_tools: None,
                         prepared_prompts: None,

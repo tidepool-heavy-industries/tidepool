@@ -18,6 +18,27 @@ pub struct RuntimePublishedSource {
     pub(super) origin: Option<Arc<super::RuntimeOriginalSource>>,
 }
 
+/// A public Original paired by its closed native installation with the runtime
+/// source that installed it. Forwarding a publication does not issue a reinstall.
+#[derive(Clone, Debug)]
+pub struct InstalledSourcePublication {
+    pub(super) selection: Arc<PublishedSourceOriginalSelection>,
+    pub(super) origin: Arc<super::RuntimeOriginalSource>,
+}
+
+impl InstalledSourcePublication {
+    pub fn selection(&self) -> &Arc<PublishedSourceOriginalSelection> {
+        &self.selection
+    }
+
+    pub fn publication(&self) -> RuntimePublishedSource {
+        RuntimePublishedSource {
+            selection: self.selection.clone(),
+            origin: Some(self.origin.clone()),
+        }
+    }
+}
+
 impl From<Arc<PublishedSourceOriginalSelection>> for RuntimePublishedSource {
     fn from(selection: Arc<PublishedSourceOriginalSelection>) -> Self {
         Self {

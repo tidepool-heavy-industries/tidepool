@@ -3039,7 +3039,7 @@ impl ChildExitObservations {
 struct PreparedInteractiveInstallation {
     installation: LocalResidentInstallation,
     source: crate::CheckpointSourceLayer,
-    source_originals: Vec<tidepool_runtime::session::RuntimePublishedSource>,
+    source_originals: crate::resident_workbench::BootstrapSourcePublications,
 }
 
 struct PreparedInteractivePublication {
@@ -8134,10 +8134,13 @@ where
             Some(prepared) => context.clone().with_issued_source(&prepared.source)?,
             None => context.clone(),
         };
-        let source_originals = prepared_installation
-            .as_mut()
-            .map(|prepared| std::mem::take(&mut prepared.source_originals))
-            .unwrap_or_default();
+        let (source_originals, prepared_installation) = match prepared_installation {
+            Some(prepared) => (prepared.source_originals, Some(prepared.installation)),
+            None => (
+                crate::resident_workbench::BootstrapSourcePublications::Publish(Vec::new()),
+                None,
+            ),
+        };
         // The selected source and its World publish before the activation's
         // private execution captures that public basis.
         self.publish_application_surface(
@@ -8148,7 +8151,6 @@ where
             source_originals,
         )
         .await?;
-        let prepared_installation = prepared_installation.map(|prepared| prepared.installation);
         if presentation.cancellation.is_some() {
             drop(hole);
             drop(input);
@@ -8772,7 +8774,7 @@ where
         context: &ActorSessionContext,
         owner: Arc<WorkbenchPublicOwner>,
         bootstrap: Option<tidepool_runtime::session::DurablePublicBootstrap>,
-        source_originals: Vec<tidepool_runtime::session::RuntimePublishedSource>,
+        source_originals: crate::resident_workbench::BootstrapSourcePublications,
     ) -> Result<(), ResidentActorWorkbenchError> {
         self.check_application_readiness(kernel, context).await?;
         if !self
@@ -8956,6 +8958,8 @@ where
             source_originals,
             ..
         } = compiled_tools?;
+        let mut source_originals =
+            crate::resident_workbench::BootstrapSourcePublications::Publish(source_originals);
         let compiled_tools = Arc::new(tools);
         self.explicit_installer.take();
         #[cfg(test)]
@@ -8988,6 +8992,13 @@ where
                     .map_err(|error| {
                         ResidentActorWorkbenchError::ActorProtocol(error.to_string())
                     })?;
+                if let Some(installed) = prepared_tools
+                    .tools()
+                    .and_then(|tools| tools.installed_source.clone())
+                {
+                    source_originals =
+                        crate::resident_workbench::BootstrapSourcePublications::Restore(installed);
+                }
                 Some(head.references.prompts.clone())
             }
             InitialActorConfiguration::Unselected => {
@@ -9454,8 +9465,14 @@ where
                 installation,
             })
         } else {
-            self.publish_application_surface(kernel, context, public_owner, bootstrap, Vec::new())
-                .await?;
+            self.publish_application_surface(
+                kernel,
+                context,
+                public_owner,
+                bootstrap,
+                crate::resident_workbench::BootstrapSourcePublications::Publish(Vec::new()),
+            )
+            .await?;
             None
         };
         Ok(InitializationPhase::Program(Box::new(PreparedProgram {

@@ -435,7 +435,7 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
     let admitted = resident
         .capture_published_source_bootstrap_world(
             scope,
-            vec![publication, rival],
+            vec![publication.publication(), rival.publication()],
             Some(bootstrap),
             &recipe.reference,
             source.original_source(),
@@ -602,28 +602,39 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         selection.public_root(),
     );
     let unrelated = reopened.mint_notebook_scope_with_lease(None).unwrap();
-    let crossed = source_action_with_original(
+    let foreign = install(
         &mut reopened,
-        unrelated.original_source().clone(),
-        |resident, _| resident.restore_installed_source_publication(scope, &receipt),
+        unrelated.original_source(),
+        selection.public_root(),
     );
-    assert!(matches!(
-        crossed,
-        Err(ResidentError::Session(SessionError::SourceAdmission(
-            SourceAdmissionError::ForeignTransaction
-        )))
-    ));
-    assert!(selected(&reopened)[0].origin.is_none());
     let before = reopened.public_visibility_snapshot_in(scope);
-    source_action_with_original(
-        &mut reopened,
-        recovered_issuer.original_source().clone(),
-        |resident, _| {
-            resident
-                .restore_installed_source_publication(scope, &receipt)
-                .unwrap();
-        },
-    );
+    let bootstrap = reopened
+        .begin_durable_public_bootstrap(owner.clone(), scope)
+        .unwrap();
+    assert!(matches!(
+        reopened.publish_recovered_source_bootstrap(bootstrap, foreign),
+        Err(SessionError::SourceAdmission(
+            SourceAdmissionError::ForeignTransaction
+        ))
+    ));
+    assert_eq!(reopened.public_visibility_snapshot_in(scope), before);
+    assert!(selected(&reopened)[0].origin.is_none());
+
+    let abandoned = reopened
+        .begin_durable_public_bootstrap(owner.clone(), scope)
+        .unwrap();
+    drop((abandoned, receipt.clone()));
+    assert!(selected(&reopened)[0].origin.is_none());
+
+    let bootstrap = reopened
+        .begin_durable_public_bootstrap(owner.clone(), scope)
+        .unwrap();
+    assert!(matches!(
+        reopened
+            .publish_recovered_source_bootstrap(bootstrap, receipt)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
     assert_eq!(reopened.public_visibility_snapshot_in(scope), before);
     let restored = selected(&reopened);
     assert_eq!(restored.len(), 1);
@@ -631,6 +642,36 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         restored[0].origin.as_ref().unwrap(),
         recovered_issuer.original_source()
     ));
+    reopened
+        .set_run_context(SessionRunContext {
+            lexical_scope: scope,
+            ..SessionRunContext::ROOT
+        })
+        .unwrap();
+    bootstrap_world_for(&mut reopened, &recipe, &recovered_issuer);
+    let execution = begin_execution(&mut reopened, &recovered_issuer, &owner);
+    let (_, _, prefix) = execute_fixture_cell_for(
+        &mut reopened,
+        &recovered_issuer,
+        &recipe,
+        &execution,
+        "import qualified PublishedAwait\nrecoveredPick <- pure (PublishedAwait.waitFor 17)",
+    );
+    let item = prefix.cell_program().items().last().unwrap();
+    let products = item
+        .native_products()
+        .unwrap()
+        .native_source_products()
+        .unwrap();
+    let linked = products.linked_native_target().unwrap();
+    assert!(
+        linked.acquired().any(|acquired| matches!(
+            products.physical_group_for(linked, &acquired),
+            Ok(tidepool_toolchain::artifacts::PhysicalNativeGroup::Historical(group))
+                if group.sites().next().is_some() && group.supplied_by(&original)
+        )),
+        "recovered execution must install a protected group from its actual publication"
+    );
 }
 
 fn initial_family_publication(start: FamilyPublicationStart) {

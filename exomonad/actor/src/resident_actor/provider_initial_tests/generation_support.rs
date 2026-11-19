@@ -269,7 +269,9 @@ impl GenerationSupport {
                 context,
                 public_owner,
                 bootstrap,
-                prepared.source_originals,
+                crate::resident_workbench::BootstrapSourcePublications::Publish(
+                    prepared.source_originals,
+                ),
                 actor.terminal().clone(),
             )
             .await

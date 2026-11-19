@@ -2849,17 +2849,17 @@ impl PreparedSourceStartupEntry {
         source: &super::PreparedSourceEntry,
         revision: &str,
         root: &tidepool_toolchain::declaration_join::ExactModuleIdentity,
-    ) -> Result<super::RuntimePublishedSource, ResidentError> {
+    ) -> Result<super::InstalledSourcePublication, ResidentError> {
         if !matches!(&self.entry.compile_identity, StartupCompileIdentity::Issued(issued)
             if Arc::ptr_eq(issued, source.ordinary_original_compile_input()))
         {
             return Err(ResidentError::UnsealedStartupEntry);
         }
-        Ok(super::RuntimePublishedSource {
+        Ok(super::InstalledSourcePublication {
             selection: source
                 .published_source_original_selection(revision, root)
                 .map_err(SessionError::Compile)?,
-            origin: Some(self.original_source.clone()),
+            origin: self.original_source.clone(),
         })
     }
 
@@ -4949,52 +4949,6 @@ where
         self.display_owners = owners;
     }
 
-    /// Restore native source custody after the selected frozen installer has
-    /// actually been installed. A recovered compiler graph alone has no
-    /// runtime source issuer; installation never changes the public namespace.
-    pub fn restore_installed_source_publication(
-        &mut self,
-        scope: ScopeId,
-        installed: &super::RuntimePublishedSource,
-    ) -> Result<(), ResidentError> {
-        let transaction =
-            self.state
-                .source_transaction
-                .as_ref()
-                .ok_or(SessionError::SourceAdmission(
-                    super::SourceAdmissionError::MissingTransaction,
-                ))?;
-        let origin = transaction
-            .admitted_original_source()
-            .map_err(SessionError::SourceAdmission)?;
-        if !installed
-            .origin
-            .as_ref()
-            .is_some_and(|held| Arc::ptr_eq(held, &origin))
-        {
-            return Err(SessionError::SourceAdmission(
-                super::SourceAdmissionError::ForeignTransaction,
-            )
-            .into());
-        }
-        let tip = self
-            .state
-            .lib_mut()
-            .tips
-            .get_mut(&scope)
-            .ok_or(SessionError::StaleStagedDeclaration)?;
-        for recorded in &tip.published_sources {
-            if recorded.is_recovered_birth_of(&installed.selection) {
-                tip.native_sources
-                    .retain_publication(&super::RuntimePublishedSource {
-                        selection: recorded.clone(),
-                        origin: Some(origin.clone()),
-                    });
-            }
-        }
-        Ok(())
-    }
-
     pub fn stage_published_source_originals_in(
         &mut self,
         scope: ScopeId,
@@ -5359,6 +5313,16 @@ where
     ) -> Result<super::DurablePublicBootstrap, SessionError> {
         self.settle_dropped_custody();
         self.state.begin_durable_public_bootstrap(owner, scope)
+    }
+
+    pub fn publish_recovered_source_bootstrap(
+        &mut self,
+        bootstrap: super::DurablePublicBootstrap,
+        installed: super::InstalledSourcePublication,
+    ) -> Result<super::PublicManifestCommit, SessionError> {
+        self.settle_dropped_custody();
+        self.state
+            .publish_recovered_source_bootstrap(bootstrap, installed)
     }
 
     pub fn publish_durable_public_bootstrap(

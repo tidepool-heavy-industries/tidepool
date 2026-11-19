@@ -4050,6 +4050,46 @@ impl PersistentSession {
         Ok(current)
     }
 
+    /// Rebind a restored public Original only on successful bootstrap of its
+    /// own durable notebook. A selected installer can have a different public
+    /// root after a reload, in which case its private source remains private.
+    pub(super) fn publish_recovered_source_bootstrap(
+        &mut self,
+        bootstrap: DurablePublicBootstrap,
+        installed: super::InstalledSourcePublication,
+    ) -> Result<PublicManifestCommit, SessionError> {
+        let scope = self.validate_durable_public_bootstrap(&bootstrap)?.scope;
+        let target = self.source_lease_in(scope)?;
+        if !Arc::ptr_eq(target.original_source(), &installed.origin) {
+            return Err(super::SourceAdmissionError::ForeignTransaction.into());
+        }
+        let tip = self
+            .lib()
+            .tips
+            .get(&scope)
+            .ok_or(SessionError::WrongPublicManifestTicket)?;
+        let mut native_sources = tip.native_sources.clone();
+        for recorded in &tip.published_sources {
+            if recorded.is_recovered_birth_of(&installed.selection) {
+                native_sources.retain_publication(&super::RuntimePublishedSource {
+                    selection: recorded.clone(),
+                    origin: Some(installed.origin.clone()),
+                });
+            }
+        }
+        target.with_open_source_admission(|| {
+            let commit = self.publish_durable_public_bootstrap(bootstrap)?;
+            if matches!(commit, PublicManifestCommit::Durable) {
+                self.lib_mut()
+                    .tips
+                    .get_mut(&scope)
+                    .expect("committed public bootstrap")
+                    .native_sources = native_sources;
+            }
+            Ok(commit)
+        })?
+    }
+
     /// Publish native bootstrap's actual binding/source view under its original
     /// public owner. Declaration publication remains the declaration owner.
     pub fn publish_durable_public_bootstrap(

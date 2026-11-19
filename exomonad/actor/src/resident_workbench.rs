@@ -1201,7 +1201,7 @@ pub(crate) struct ResidentWorkbenchTools {
     /// actor's published declaration and value surface.
     _installation_scope: Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
     /// Exact source selection retained with a prepared candidate or installation.
-    _source_original: Option<tidepool_runtime::session::RuntimePublishedSource>,
+    pub(crate) installed_source: Option<tidepool_runtime::session::InstalledSourcePublication>,
     code: InstalledToolCode,
     pub(crate) after_tool: Option<crate::tool_contract::AfterToolEntry>,
     pub(crate) initial_context: Option<crate::tool_contract::InitialContextEntry>,
@@ -1225,6 +1225,11 @@ enum ToolInstallationPurpose {
     CandidateTools,
     SpawnApplication,
     RequestReplyTools,
+}
+
+pub(crate) enum BootstrapSourcePublications {
+    Publish(Vec<tidepool_runtime::session::RuntimePublishedSource>),
+    Restore(tidepool_runtime::session::InstalledSourcePublication),
 }
 
 pub(crate) struct PreparedToolInstallation {
@@ -4594,7 +4599,12 @@ where
             let source = expected
                 .as_ref()
                 .and_then(|_| observed.lease.tools.as_ref())
-                .and_then(|tools| tools._source_original.clone());
+                .and_then(|tools| {
+                    tools
+                        .installed_source
+                        .as_ref()
+                        .map(|installed| installed.publication())
+                });
             let preparing = self
                 .access
                 .with_continuation_machine(context, move |session, context, _, _| {
@@ -10609,9 +10619,10 @@ where
                     InstalledToolCode::SourcePrepared(_) => None,
                 };
                 let selections = match &code {
-                    InstalledToolCode::SourcePrepared(_) => {
-                        public_original.iter().cloned().collect::<Vec<_>>()
-                    }
+                    InstalledToolCode::SourcePrepared(_) => public_original
+                        .iter()
+                        .map(|installed| installed.publication())
+                        .collect::<Vec<_>>(),
                     InstalledToolCode::ExplicitLive(installer) => {
                         installer.published_source_original_selections().to_vec()
                     }
@@ -10771,11 +10782,6 @@ where
                         }
                     };
                     require_tool_installation_completion(session, &settled)?;
-                    if matches!(purpose, ToolInstallationPurpose::RecoveredTools) {
-                        if let Some(source) = &source_original {
-                            session.restore_installed_source_publication(public_scope, source)?;
-                        }
-                    }
                     if let Some(prepared) = code.prepared() {
                         tracing::info!(target: "exomonad_actor::workbench_phase", actor = %context.actor, session = %context.placement.session, phase = "toolset_installed", installation_scope = ?(context.placement.session, installation_scope.scope()), source_revision = %prepared.source_revision, acquisition = ?prepared.acquisition, "actor phase");
                     } else {
@@ -10787,7 +10793,7 @@ where
                             endpoints: admitted.endpoints,
                             dispatch: Arc::new(dispatch),
                             _installation_scope: installation_scope,
-                            _source_original: source_original,
+                            installed_source: source_original,
                             code,
                             after_tool: admitted.after_tool,
                             initial_context: admitted.initial_context,
@@ -13486,7 +13492,7 @@ where
         context: crate::ActorSessionContext,
         owner: Arc<crate::resident_actor::WorkbenchPublicOwner>,
         bootstrap: Option<tidepool_runtime::session::DurablePublicBootstrap>,
-        source_originals: Vec<tidepool_runtime::session::RuntimePublishedSource>,
+        sources: BootstrapSourcePublications,
         retirement: crate::RetainedActorExit,
     ) -> Result<tidepool_runtime::session::PublicManifestCommit, ResidentActorWorkbenchError> {
         if !owner.matches_context(&context) {
@@ -13494,6 +13500,24 @@ where
                 "bootstrap publication requires its original public owner".into(),
             ));
         }
+        let source_originals = match sources {
+            BootstrapSourcePublications::Publish(originals) => originals,
+            BootstrapSourcePublications::Restore(installed) => {
+                let bootstrap = bootstrap.ok_or_else(|| {
+                    ResidentActorWorkbenchError::ActorProtocol(
+                        "restored installation requires its durable public bootstrap".into(),
+                    )
+                })?;
+                return self
+                    .access
+                    .with_machine(context, move |session, _, _| {
+                        Ok(session
+                            .publish_recovered_source_bootstrap(bootstrap, installed)
+                            .map_err(ResidentError::Session)?)
+                    })
+                    .await;
+            }
+        };
         if source_originals.is_empty() {
             let Some(bootstrap) = bootstrap else {
                 return Ok(tidepool_runtime::session::PublicManifestCommit::Ephemeral);
@@ -28954,7 +28978,7 @@ let private = Arc::new(private);
                                 .tools
                                 .as_ref()
                                 .unwrap()
-                                ._source_original
+                                .installed_source
                                 .as_ref()
                                 .unwrap();
                             let selected = prepared_view
@@ -29159,7 +29183,7 @@ let private = Arc::new(private);
                                 .tools
                                 .as_ref()
                                 .unwrap()
-                                ._source_original
+                                .installed_source
                                 .as_ref()
                                 .unwrap()
                                 .clone()
@@ -29582,7 +29606,7 @@ let private = Arc::new(private);
                 );
                 let candidate_scope = candidate._installation_scope.scope();
                 assert!(
-                    candidate._source_original.is_some(),
+                    candidate.installed_source.is_some(),
                     "the candidate retains its exact issued source selection privately"
                 );
                 assert!(Arc::ptr_eq(
@@ -37113,7 +37137,7 @@ let execution = Arc::new(execution);
                         context.clone(),
                         owner.clone(),
                         bootstrap,
-                        Vec::new(),
+                        BootstrapSourcePublications::Publish(Vec::new()),
                         crate::RetainedActorExit::default(),
                     )
                     .await
