@@ -141,7 +141,20 @@ impl Fixture {
         else {
             panic!("receiver fixture must supply native bindings")
         };
-        assert_eq!(bound.len(), 3);
+        assert_eq!(
+            bound
+                .iter()
+                .map(|binder| binder.name.as_str())
+                .collect::<std::collections::BTreeSet<_>>(),
+            [
+                "resultRegistryPeerScalar",
+                "resultRegistryReceiver",
+                "resultRegistryScalar",
+                "resultRegistryVerifier"
+            ]
+            .into_iter()
+            .collect()
+        );
         let producer = match compile(source, 2) {
             TurnResult::Bind { compiled, .. } | TurnResult::Expr { compiled, .. } => compiled,
             TurnResult::Decl(_) => panic!("request fixture must execute"),
