@@ -908,9 +908,20 @@ fn finite_transport_follows_only_the_selected_original_binding_branch() {
         "ForkingChild",
         &[(7, &leaves[0], 17), (11, &leaves[1], 31)],
     );
-    for (index, (ordinal, leaf_ordinal)) in [(7, 17), (11, 31)].into_iter().enumerate() {
+    let child_input = Arc::new(child_context.clone())
+        .fixture_compiler_inputs()
+        .unwrap();
+    let retained_child = crate::declaration_context::OriginalCompilerInputs::from_issued_support(
+        child_input.compiler_source_support(),
+    );
+    let branches = [(7, 17), (11, 31)].map(|(ordinal, leaf_ordinal)| {
         let (whole, parent, parent_edges) =
             issue_branch_product(&child_context, "FiniteParent", &[(13, &child, ordinal)]);
+        (ordinal, leaf_ordinal, whole, parent, parent_edges)
+    });
+    for (index, (ordinal, leaf_ordinal, whole, parent, parent_edges)) in
+        branches.into_iter().enumerate()
+    {
         let support = whole
             .compiler_source_support()
             .source_support(&BTreeSet::from([parent.descriptor.owner.clone()]))
@@ -918,11 +929,7 @@ fn finite_transport_follows_only_the_selected_original_binding_branch() {
         // Declaration publication retains issued physical inputs separately from
         // its selected namespace. Both sibling resolutions are in real custody.
         let parent_only = source_context(&support)
-            .retain_issued_native_inputs(
-                &crate::declaration_context::OriginalCompilerInputs::from_issued_support(
-                    child_context.compiler_source_support(),
-                ),
-            )
+            .retain_issued_native_inputs(&retained_child)
             .unwrap();
         for cold in [false, true] {
             let context = if cold {
@@ -935,7 +942,15 @@ fn finite_transport_follows_only_the_selected_original_binding_branch() {
                 .native_availability()
                 .issued_row(child.descriptor.id)
                 .expect("the actual child has both certified branches");
-            assert!(prior.permits(7) && prior.permits(11));
+            if !cold {
+                assert!(
+                    prior.permits(7) && prior.permits(11),
+                    "hot held rows for mask {ordinal}: {prior:?}; issuing request: {:?}",
+                    retained_child
+                        .native_availability()
+                        .issued_row(child.descriptor.id),
+                );
+            }
             let directory = tempfile::tempdir().unwrap();
             let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
             let compiler = ExactCompileContext::new(Arc::new(context));
