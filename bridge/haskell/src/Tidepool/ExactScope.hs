@@ -28,7 +28,7 @@ module Tidepool.ExactScope
   , revalidateExactScopesAtWithOutputs
   , extendExactExecutionSources, extendExactExecutionSourcesWithinBudget
   , scopeExecutionNativeOwners
-  , scopeAvailableOriginalProducts, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, originalCarrier, scopeNativeOriginalResolution
+  , scopeAvailableOriginalProducts, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution
   , originalGroupFromProjected, originalGroupFromCandidate
   , WorldInputFacts, CapturedWorldSources, WorldSourceRoot
   , WorldBinding, WorldBindingRow, worldInputsBindingScope, worldInputsBindings
@@ -653,6 +653,16 @@ scopeAvailableNativeGroupObservations scope = mapM available (scopeProducts scop
 scopeHistoricalNativeGroups :: ExactScope -> [(Native.HomeOwner, [NativeGroupObservation])]
 scopeHistoricalNativeGroups = ownedScopeHistoricalGroups
 
+-- Direct groups in a mixed scope can depend on an admitted predecessor or
+-- candidate whose physical carrier is first available at stage inventory.
+scopeHistoricalSourceRequirements :: ExactScope -> Either String [(Native.HomeOwner,Word,SymbolIdentity)]
+scopeHistoricalSourceRequirements scope
+  | null (scopeHistoricalNativeGroups scope) = Right []
+  | otherwise = concat <$> traverse requirements (Map.elems direct)
+  where
+    AdmittedScopeInputs _ _ _ direct _ = scopeInputs scope
+    requirements admitted = availableCensusGroups admitted >>= uncurry Native.nativeCensusSourceRequirements
+
 originalCarrier :: ExactProduct -> Native.HomeOwner
 originalCarrier product = (originalUnit product,originalModule product,originalVersion product,
   originalIfaceSha256 product,originalProductSha256 product)
@@ -793,11 +803,15 @@ admitNativeDependencies direct history offered = do
                 (target,targetOrdinal) binder
               pure (children,[((carrier,ordinal,index),row)])
             Native.NativeSourceImport u m v targetOrdinal binder
-              | fromHistory || Set.member (u,m,v) historicalVersions -> do
+              | not (null historical) -> do
                 target <- maybe (Left "native source dependency lacks its sealed destination carrier") Right
                   (Map.lookup (u,m,v) sources)
-                children <- requireTarget "native source dependency lacks its sealed destination group or binder"
-                  (target,targetOrdinal) binder
+                forM_ (Map.lookup (u,m,v) carriers) $ \actual -> unless (actual == target)
+                  (Left "native source dependency differs from its sealed destination carrier")
+                children <- if fromHistory || Set.member (u,m,v) historicalVersions
+                  then requireTarget "native source dependency lacks its sealed destination group or binder"
+                    (target,targetOrdinal) binder
+                  else pure []
                 pure (children,[])
             _ -> pure ([],[])
         pure ((carrier,ordinal),concatMap fst edges,concatMap snd edges)

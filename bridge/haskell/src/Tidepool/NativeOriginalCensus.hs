@@ -5,7 +5,7 @@
 module Tidepool.NativeOriginalCensus
   ( OriginalNativeCensus, HomeOwner
   , readOriginalNativeCensus, readOriginalNativeCensusWith, decodeOriginalNativeCensusBody
-  , nativeCensusOwner, nativeCensusSourceOwners
+  , nativeCensusOwner, nativeCensusSourceOwners, nativeCensusSourceRequirements
   , ExactOriginalGroup(..), nativeCensusExactGroups, selectNativeCensusGroups, nativeCensusSelectionMatches
   , NativeGroupObservation, NativeGlobalObservation, NativeImportObservation(..)
   , nativeCensusGroupObservations, selectNativeCensusGroupObservations
@@ -47,6 +47,21 @@ data OriginalNativeCensus = OriginalNativeCensus
 -- coordinates alone cannot prove that a receiving carrier has the same bytes.
 nativeCensusSourceOwners :: OriginalNativeCensus -> [(String,String,String,String,String)]
 nativeCensusSourceOwners = censusSourceOwners
+
+-- The authenticated import and its physical carrier are issued by the same
+-- census. An ordinal or module version alone cannot stand in for both seals.
+nativeCensusSourceRequirements :: OriginalNativeCensus -> [NativeGroupObservation]
+  -> Either String [(HomeOwner,Word,SymbolIdentity)]
+nativeCensusSourceRequirements census groups = traverse source
+  [(unit,name,version,ordinal,binder) | group <- groups, global <- nativeGroupGlobals group
+    , NativeSourceImport unit name version ordinal binder <- [nativeGlobalImport global]]
+  where
+    sources = Map.fromList [((unit,name,version),owner)
+      | owner@(unit,name,version,_,_) <- nativeCensusSourceOwners census]
+    source (unit,name,version,ordinal,binder) = do
+      owner <- maybe (Left "native source import lost its recorded backing") Right
+        (Map.lookup (unit,name,version) sources)
+      pure (owner,ordinal,binder)
 
 -- The authenticated census owns both projections once. Requests select existing
 -- group facts by ordinal; they cannot supply replacement binder/global outlines.

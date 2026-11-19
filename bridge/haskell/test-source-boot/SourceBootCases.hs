@@ -265,7 +265,7 @@ import Tidepool.ImportAdmission
 import Tidepool.ExactScope
   ( ExactScope, scopeManifestPath, scopeRequestSha256, scopeProducerSha256
   , scopeLexical, scopeSourceSelectedOwners, scopeProducts, scopeRecipeOriginals, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes
-  , scopeInterfaces, scopeInterfaceEvidence, scopeAvailableOriginalProducts, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, originalCarrier, scopeNativeOriginalResolution, scopeOriginalBytes, extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..)
+  , scopeInterfaces, scopeInterfaceEvidence, scopeAvailableOriginalProducts, scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeOriginalBytes, extendExactScopeInputs, extendExactScopeGeneration, ExactScopePurpose(..), ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..)
   , scopeValueInterfaces, scopeIncludePaths, readExactScope, revalidateExactScope, scopeInterfaceBytes, readScopedInterfaceClosure, validateExactScopeEnvironment
   , ExactScopeRequestFailure(..)
   , CanonicalOrigin(..), canonicalOrigin, isSourceOriginal
@@ -3917,6 +3917,11 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
       resolved <- either fail pure
         (scopeNativeOriginalResolution selected (originalCarrier parent) (Native.nativeGroupOrdinal group) index global)
       let typeOwners = [(exactUnit iface,exactModule iface) | (iface,_,_) <- scopeInterfaces selected]
+      sources <- either fail pure (scopeHistoricalSourceRequirements selected)
+      let rawChildImports = [(originalCarrier child,Native.nativeGroupOrdinal entry,binder)
+            | entry <- childGroups, Native.nativeGroupOrdinal entry == 11, binder <- Native.nativeGroupBinders entry]
+      unless (not (null rawChildImports) && sources == rawChildImports) $
+        fail "historical projection lost the parent-issued physical Source dependency"
       unless (resolved == target && scopeHistoricalNativeGroups selected == [(originalCarrier child,childGroups)]
           && direct == filter ((/= name) . originalModule . fst) noRootObservations
           && scopeProducts selected == otherProducts (scopeProducts noRoots)

@@ -76,7 +76,7 @@ import Tidepool.ExecutionProjection
   ( PreparedPackageTarget, packageTargetName, packageTargetProgram, packageTargetImports
   , packageTargetOriginalImports, packageTargetPriorHomeImports, packageTargetHistoricalHomeImports, packageTargetLocalHomeBindings )
 import Tidepool.ExactScope
-  ( ExactScope , scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, originalCarrier, scopeNativeOriginalResolution, scopeProducts, scopeInterfaces, ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
+  ( ExactScope , scopeAvailableNativeGroupObservations, scopeHistoricalNativeGroups, scopeHistoricalSourceRequirements, originalCarrier, scopeNativeOriginalResolution, scopeProducts, scopeInterfaces, ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , WorldOriginalReference, worldOriginalReferenceOwner, worldOriginalReferenceBindings
   , CanonicalInterfaceProof, canonicalCertificateSha256, canonicalSourceSha256, originalGroupFromProjected
   , canonicalInterfaceInput, canonicalProofOriginalBody )
@@ -546,26 +546,18 @@ certifyCandidateGlobalWitness resolvePackage packageRef global = case candidateN
         Right witness
     _ -> pure (Right witness)
 
-validateCandidateSourceBacking :: TargetCertificationContext -> AdmittedSourceCandidate -> Either String ()
-validateCandidateSourceBacking context admission =
-  forM_ (Native.nativeCensusGroupObservations census) $ \group ->
-    forM_ (Native.nativeGroupGlobals group) $ \global -> case Native.nativeGlobalImport global of
-      Native.NativeSourceImport unit name version ordinal binder -> do
-        let coordinate = (T.pack unit,T.pack name,Just (T.pack version),ordinal)
-        validateSourceWitnessOwner context binder coordinate
-        record <- maybe (Left "candidate source witness lacks native backing") Right
-          (Map.lookup coordinate (certifiedNativeGroups (targetNativeStore context)))
-        (_,_,_,iface,native) <- case filter (\(u,m,v,_,_) -> (u,m,v) == (unit,name,version))
-            (Native.nativeCensusSourceOwners census) of
-          [source] -> Right source
-          _ -> Left "candidate source witness lost its recorded physical owner"
-        let backing = certifiedNativeGroupBacking record
-        unless (fmap NativeKey.sha256HexText (borrowedActualVersion backing) == Just (T.pack version)
-            && NativeKey.sha256HexText (borrowedInterfaceSeal backing) == T.pack iface
-            && NativeKey.sha256HexText (borrowedNativeSeal backing) == T.pack native)
-          (Left "candidate source witness differs from its admitted physical backing")
-      _ -> Right ()
-  where census = admittedCandidateNativeCensus admission
+validateSourceBacking :: TargetCertificationContext -> [(Native.HomeOwner,Word,SymbolIdentity)] -> Either String ()
+validateSourceBacking context requirements =
+  forM_ requirements $ \((unit,name,version,iface,native),ordinal,binder) -> do
+    let coordinate = (T.pack unit,T.pack name,Just (T.pack version),ordinal)
+    validateSourceWitnessOwner context binder coordinate
+    record <- maybe (Left "source witness lacks native backing") Right
+      (Map.lookup coordinate (certifiedNativeGroups (targetNativeStore context)))
+    let backing = certifiedNativeGroupBacking record
+    unless (fmap NativeKey.sha256HexText (borrowedActualVersion backing) == Just (T.pack version)
+        && NativeKey.sha256HexText (borrowedInterfaceSeal backing) == T.pack iface
+        && NativeKey.sha256HexText (borrowedNativeSeal backing) == T.pack native)
+      (Left "source witness differs from its admitted physical backing")
 
 nativeObservedWitness :: Native.NativeGlobalObservation -> WitnessOwner -> GlobalWitness
 nativeObservedWitness global owner = NativeInputRow (Native.nativeGlobalIdentity global) (Native.nativeGlobalRep global)
@@ -1440,7 +1432,11 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                 completeGroups <- mergeCertifiedNativeGroups currentGroups
                   (maybe Map.empty (certifiedNativeGroups . targetNativeStore) prior)
                 let context = makeContext completeGroups finalizedSeals
-                mapM_ (validateCandidateSourceBacking context) admissions
+                forM_ admissions $ \admission ->
+                  let census = admittedCandidateNativeCensus admission in
+                  Native.nativeCensusSourceRequirements census (Native.nativeCensusGroupObservations census)
+                    >>= validateSourceBacking context
+                forM_ exact $ \scope -> scopeHistoricalSourceRequirements scope >>= validateSourceBacking context
                 let retainedNames = Set.fromList (map packageTargetName validationTargets)
                     requiredNames = Set.unions
                       [Map.keysSet (packageLinkIndexTargetRoots packageLinks)

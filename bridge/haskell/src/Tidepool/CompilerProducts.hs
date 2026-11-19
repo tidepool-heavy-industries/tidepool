@@ -98,7 +98,7 @@ import Tidepool.ImportAdmission
 import Tidepool.ExactScope
   ( WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
-  , originalCarrier, scopeAvailableNativeGroupObservations
+  , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations
   , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts
   , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureCanonicalMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), canonicalCertificateBytes, canonicalCertificatePath)
 import Tidepool.ExecutionEncode
@@ -902,23 +902,18 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
     selected <- foldM (\known (identity,reference) -> insertStanding known (identity,NativeInventory.NativeWorldBinding reference))
       bindings originalReferences
     groups <- foldM (admitGroup selected) Map.empty (historicalSeeds ++ priorSeeds ++ currentSeeds)
-    forM_ candidates $ \admission -> do
+    candidateSources <- backingResult $ fmap concat $ forM candidates $ \admission ->
       let census = NativeInventory.admittedCandidateNativeCensus admission
-          sources = Native.nativeCensusSourceOwners census
-      forM_ (Native.nativeCensusGroupObservations census) $ \group ->
-        forM_ (Native.nativeGroupGlobals group) $ \global -> case Native.nativeGlobalImport global of
-          Native.NativeSourceImport unit name version ordinal binder -> do
-            key <- nativeKey (T.pack unit,T.pack name,Just (T.pack version),ordinal)
-            (_,_,_,iface,native) <- case filter (\(u,m,v,_,_) -> (u,m,v) == (unit,name,version)) sources of
-              [source] -> Right source
-              _ -> Left (NativeInventoryBackingFailure "candidate source import lost its recorded backing")
-            expected <- borrowedIdentity key (T.pack version) (T.pack iface) (T.pack native)
-            destination <- maybe (Left (NativeInventoryMissingGroup key)) Right (Map.lookup key groups)
-            unless (binder `elem` NativeInventory.admittedGroupBinders destination)
-              (Left (NativeInventoryMissingHomeBinding binder))
-            actual <- backingIdentity key (NativeInventory.admittedGroupBacking destination)
-            unless (actual == Right expected) (Left (NativeInventoryGroupConflict key))
-          _ -> Right ()
+      in Native.nativeCensusSourceRequirements census (Native.nativeCensusGroupObservations census)
+    exactSources <- backingResult $ concat <$> traverse (scopeHistoricalSourceRequirements . snd) scopes
+    forM_ (candidateSources ++ exactSources) $ \((unit,name,version,iface,native),ordinal,binder) -> do
+      key <- nativeKey (T.pack unit,T.pack name,Just (T.pack version),ordinal)
+      expected <- borrowedIdentity key (T.pack version) (T.pack iface) (T.pack native)
+      destination <- maybe (Left (NativeInventoryMissingGroup key)) Right (Map.lookup key groups)
+      unless (binder `elem` NativeInventory.admittedGroupBinders destination)
+        (Left (NativeInventoryMissingHomeBinding binder))
+      actual <- backingIdentity key (NativeInventory.admittedGroupBacking destination)
+      unless (actual == Right expected) (Left (NativeInventoryGroupConflict key))
     forM_ (Map.elems groups) $ \group -> forM_ (NativeInventory.admittedGroupInputs group) $ \row ->
       case Execution.recordedInputOwner row of
         NativeInventory.HomeGroupInput key -> case Map.lookup key groups of
