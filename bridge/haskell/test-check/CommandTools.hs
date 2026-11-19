@@ -18,6 +18,7 @@ import Tidepool.Aeson.Value (ToJSON (..))
 import qualified Tidepool.Command as Cmd
 import qualified Tidepool.Command.Tools as Tools
 import qualified Tidepool.Duration as Duration
+import Tidepool.Inspection (Display(displayWith))
 import qualified Tidepool.Effects.Core as Core
 import Tidepool.Effects.Core (Commands (..))
 import Tidepool.Agent.Watch.Internal (Watches (..), AwaitPlan (..), AwaitNode (..), AwaitDependency (..), AwaitDecision (..), RawWatchObservation (..), ForgetWatchOutcome (..), AwaitError (..))
@@ -213,7 +214,21 @@ lookupTests =
 
 observationTests :: [TestTree]
 observationTests =
-  [ testCase "dimensional observation preserves zero and each unit on the wire" $
+  [ testCase "observed statuses are visible while the issued job stays opaque" $ do
+      let ((job, running, finished), _) = runCommands $ do
+            job <- Cmd.start (Cmd.bashCommand "true")
+            running <- Cmd.observe (Cmd.Observation (Cmd.For (Duration.milliseconds 0)) 256) job
+            finished <- Cmd.observe (Cmd.Observation Cmd.UntilFinished 256) job
+            pure (job, running, finished)
+      check "issued job was disclosed" (displayWith 256 job == ("<opaque>", False))
+      check "running status" (displayWith 256 running == ("terminal: no · running", False))
+      check "finished status" (displayWith 256 finished == ("terminal: yes · CommandExited 0 · cleanup: clean", False))
+      let failure = Cmd.CommandFinished (Cmd.CommandResult (Cmd.CommandSignalled 9) (Cmd.CommandCleanupUnknown "offline"))
+          (summary, _) = displayWith 256 failure
+          (prefix, clipped) = displayWith 12 failure
+      check "outcome and cleanup remain distinct" ("killed by signal 9" `T.isInfixOf` summary && "offline" `T.isInfixOf` summary)
+      check "status obeys display allowance" (clipped && T.length prefix <= 12)
+  , testCase "dimensional observation preserves zero and each unit on the wire" $
       mapM_ (\(duration, milliseconds) ->
         let (_, events) = observe (Cmd.For duration)
         in check "dimensional wait changed on the wire"

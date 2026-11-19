@@ -344,10 +344,7 @@ presentObservation completionNotice request Observation {observationWait = wait,
   let current = observationStatus observed
       heading = case current of
         CommandFinished result -> resultHeading result
-        CommandQueued -> "terminal: no · queued (process not started)"
-        CommandStarting -> "terminal: no · starting"
-        CommandRunning -> "terminal: no · running"
-        CommandStopping -> "terminal: no · stopping; cancellation not yet confirmed"
+        _ -> statusSummary current
       next = case current of
         CommandFinished _ -> ""
         _
@@ -544,6 +541,21 @@ cancel (Job key) = send (CommandCancelWith key) >>= checked
 completion :: Job -> R.EventSource CommandResult
 completion = R.command
 
+-- The returned status describes the process; its Job is a separate capability.
+instance Display CommandStatus where
+  displayTree = TextLeaf . statusSummary
+
+statusSummary :: CommandStatus -> Text
+statusSummary CommandQueued = "terminal: no · queued (process not started)"
+statusSummary CommandStarting = "terminal: no · starting"
+statusSummary CommandRunning = "terminal: no · running"
+statusSummary CommandStopping = "terminal: no · stopping; cancellation not yet confirmed"
+statusSummary (CommandFinished result) =
+  "terminal: yes · " <> outcomeText (commandOutcome result) <> " · cleanup: "
+    <> case commandCleanup result of
+      CommandClean -> "clean"
+      other -> T.pack (show other)
+
 instance WorkbenchDisplay RunResult where
   workbenchDisplay = displayWith 65536
   workbenchDisplayWithout keys = displayWithout keys 65536
@@ -644,11 +656,9 @@ displayOutput budget captured =
 
 resultHeading :: CommandResult -> Text
 resultHeading result =
-  "terminal: yes · "
-    <> outcomeText (commandOutcome result)
-    <> case commandCleanup result of
-      CommandClean -> " · cleanup: clean\nnext: inspect outcome and output; expand the display or use Cmd.readCommand for omitted diagnostics"
-      other -> " · cleanup: " <> T.pack (show other) <> "\nnext: inspect cleanup and retained job before releasing resources"
+  statusSummary (CommandFinished result) <> case commandCleanup result of
+    CommandClean -> "\nnext: inspect outcome and output; expand the display or use Cmd.readCommand for omitted diagnostics"
+    _ -> "\nnext: inspect cleanup and retained job before releasing resources"
 
 -- | Model-facing rendering of a command outcome. 'CommandOutOfMemory' and
 -- 'CommandSignalled' get their own text so a caller reads a rerun hint and an

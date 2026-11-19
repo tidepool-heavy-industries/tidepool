@@ -18,7 +18,7 @@ import Tidepool.Aeson.Schema
 import Tidepool.Effects.Core (FsRead(..), FsWrite(..), FsSnapshot(..), FsWriteReceipt(..), FsPublication(..))
 import Tidepool.Records (FsError(..))
 import Tidepool.Inspection (Display(displayTree, displayWith))
-import Tidepool.Inspection.Tree (renderTree)
+import Tidepool.Inspection.Tree (displayStateKeys, displayStateText, displayStateUnavailable, expandDisplayState, newDisplayState, renderTree)
 import qualified Tidepool.File as File
 import qualified Persona.FileTools as Tools
 import qualified Persona.Patch as Patch
@@ -206,6 +206,24 @@ personaFileTests = testGroup "persona file tools"
           assertBool "no omitted suffix" (not after)
         _ -> error "expected full and range reads"
       assertBool "later changed file cannot impersonate old range" (case changed of Left (Tools.ReadVersionMismatch _ _) -> True; _ -> False)
+  , testCase "read result and range errors expose bounded notebook detail" $ do
+      let ((excerpt, invalid), _) = execute (initial (Just "α\r\nβ\n")) $ do
+            excerpt <- Tools.readFileTool (Tools.ReadInput "/file" Nothing (Just (Tools.LineRange 2 2)))
+            invalid <- Tools.readFileTool (Tools.ReadInput "/file" Nothing (Just (Tools.LineRange 0 1)))
+            pure (excerpt, invalid)
+          (whole, clipped) = displayWith 2048 excerpt
+          page = newDisplayState 32 (displayTree excerpt)
+      assertBool "retained source, selected content, range and omission flags" (not clipped &&
+        all (`T.isInfixOf` whole) ["Right", "ReadReceipt", "/file", digest "α\r\nβ\n", "β", "LineRange",
+          "firstLine = 2", "lastLine = 2", "omittedBefore = True", "omittedAfter = False"])
+      assertBool "range refusal identifies its cause" ("InvalidRange" `T.isInfixOf` fst (displayWith 512 invalid))
+      assertBool "bounded preview" (T.length (displayStateText page) <= 32 && not (displayStateUnavailable page))
+      case displayStateKeys page of
+        (key, _) : _ -> case expandDisplayState 256 key page of
+          Just detail -> assertBool "expansion retains available detail" (not (T.null (displayStateText detail))
+            && T.length (displayStateText detail) <= 256 && not (displayStateUnavailable detail))
+          Nothing -> error "issued expansion key did not resolve"
+        [] -> error "bounded read receipt lost its continuation"
   , testCase "invalid ranges and missing reads stay explicit" $ do
       let ((invalid, missing), _) = execute (initial (Just "cat")) $ do
             invalid <- Tools.readFileTool (Tools.ReadInput "/file" Nothing (Just (Tools.LineRange 0 1)))

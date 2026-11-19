@@ -16,6 +16,7 @@ import Tidepool.Aeson
 import Tidepool.Aeson.Schema (JsonSchema)
 import Tidepool.FilePath (FilePath)
 import Tidepool.Effects.Authored (FsRead, FsWrite)
+import Tidepool.Inspection (Display(..), genericDisplayTree)
 import Tidepool.Records (FsError)
 import qualified Tidepool.File as File
 import qualified Tidepool.Text.Navigation as Navigation
@@ -23,6 +24,7 @@ import qualified Persona.Patch as Patch
 
 data LineRange = LineRange { firstLine :: Int, lastLine :: Int } deriving (Eq, Show, Generic)
 instance FromJSON LineRange
+instance Display LineRange where displayTree = genericDisplayTree
 instance ToJSON LineRange
 instance JsonSchema LineRange
 
@@ -37,6 +39,7 @@ data ReadReceipt = ReadReceipt
   { file :: File.FileReference, content :: Text, selectedRange :: Maybe LineRange
   , omittedBefore :: Bool, omittedAfter :: Bool }
   deriving (Eq, Show, Generic)
+instance Display ReadReceipt where displayTree = genericDisplayTree
 instance ToJSON ReadReceipt
 instance JsonSchema ReadReceipt
 
@@ -61,6 +64,7 @@ data FileToolError
   | InvalidRange Text
   | PatchRejected Patch.PatchError
   deriving (Eq, Show, Generic)
+instance Display FileToolError where displayTree = genericDisplayTree
 instance ToJSON FileToolError
 instance JsonSchema FileToolError
 
