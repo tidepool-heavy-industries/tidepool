@@ -1,5 +1,5 @@
-{-# LANGUAGE TypeFamilies, NoPolyKinds #-}
-module Tidepool.Session.Lib.G1 (Box(..), Choice(..), answer, spareAnswer) where
+{-# LANGUAGE TypeFamilies, NoPolyKinds, PatternSynonyms #-}
+module Tidepool.Session.Lib.G1 (Box(..), Choice(..), answer, spareAnswer, pattern ValueBox) where
 data Box = Box { unBox :: Int }
 class Choice a where
   type Chosen a
@@ -15,3 +15,6 @@ answer = choose (0 :: Int)
 {-# NOINLINE spareAnswer #-}
 spareAnswer :: Int -> Int
 spareAnswer value = value + 75
+pattern ValueBox :: Int -> Box
+pattern ValueBox value <- Box value where
+  ValueBox value = Box (spareAnswer value)

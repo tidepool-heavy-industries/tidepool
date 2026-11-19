@@ -85,24 +85,6 @@ pub struct ExportIdentity {
     pub record_parent: Option<String>,
 }
 
-impl ExportIdentity {
-    pub(crate) fn native_symbol(&self) -> tidepool_repr::execution_schema::SymbolIdentity {
-        tidepool_repr::execution_schema::SymbolIdentity {
-            unit: self.unit.clone(),
-            module: self.module.clone(),
-            // Prepared external Ids use the value namespace. GHC's record
-            // selector keeps its field Name, including its exact record parent.
-            namespace: match self.namespace {
-                ExportNamespace::Field => ExportNamespace::Value.wire(),
-                namespace => namespace.wire(),
-            }
-            .into(),
-            occurrence: self.occurrence.clone(),
-            record_parent: self.record_parent.clone(),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DeclarationKind {
@@ -5422,6 +5404,7 @@ mod authored_tests {
         };
         let answer = issued_ordinal("answer");
         let spare = issued_ordinal("spareAnswer");
+        let field = issued_ordinal("unBox");
         assert_ne!(answer, spare);
         let grants = |context: &ExactDeclarationContext, ordinal| {
             matches!(
@@ -5447,7 +5430,7 @@ mod authored_tests {
         let mut abstract_type = subset_export("Box");
         abstract_type.children.clear();
         let (_, abstract_only) = project(6, vec![abstract_type]);
-        for ordinal in [answer, spare] {
+        for ordinal in [answer, spare, field] {
             assert!(!grants(abstract_only.context(), ordinal));
             assert!(!permits(abstract_only.context(), ordinal));
         }
@@ -5465,7 +5448,7 @@ mod authored_tests {
         let request = |binder: &str| {
             format!("module ExactConsumer where\nimport {subset_owner}\ndownstream = {binder}\n")
         };
-        let allowed = compile(narrow.context().as_ref().clone(), &request("answer")).unwrap();
+        let allowed = compile(recovered_narrow, &request("answer")).unwrap();
         let groups = allowed
             .native_source_products("downstream")
             .unwrap()
@@ -5480,6 +5463,31 @@ mod authored_tests {
             compile(narrow.context().as_ref().clone(), &request("freshAnswer")),
             Err(CompileError::Diagnostics(diagnostics)) if diagnostics.iter().any(|d| d.message.contains("freshAnswer") && d.message.contains("not in scope"))
         ));
+        let (pattern_module, pattern_only) = project(7, vec![subset_export("ValueBox")]);
+        assert!(
+            !grants(pattern_only.context(), spare),
+            "an implementation dependency is not a separately exported entry"
+        );
+        for expression in ["ValueBox", "\\box -> case box of ValueBox n -> (n :: Int)"] {
+            let source = format!(
+                "module ExactConsumer where\nimport {pattern_module}\ndownstream = {expression}\n"
+            );
+            let compiled = compile(pattern_only.context().as_ref().clone(), &source)
+                .unwrap_or_else(|error| panic!("certified pattern facade {expression}: {error:?}"));
+            if expression == "ValueBox" {
+                let issued = compiled
+                    .native_source_products("downstream")
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    issued
+                        .groups()
+                        .any(|row| row.binding().binding.artifact() == original_root
+                            && row.binding().original_ordinal == spare),
+                    "using the certified builder must reach its private NOINLINE dependency"
+                );
+            }
+        }
         let facade_only = ExactDeclarationContext::new(
             &[],
             std::slice::from_ref(next_join),

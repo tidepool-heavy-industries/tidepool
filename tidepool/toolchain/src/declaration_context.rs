@@ -16256,25 +16256,26 @@ impl ExactDeclarationContext {
         let mut selected = surface.source_originals().clone();
         let mut private_entries = BTreeMap::<_, BTreeSet<_>>::new();
         let roles = join.compiler_source_support().compiler_roles();
-        for export in join
-            .exports()
-            .iter()
-            .flat_map(|export| std::iter::once(&export.head).chain(&export.children))
-            .chain(
-                join.instances()
-                    .classes
-                    .iter()
-                    .map(|instance| &instance.dfun),
-            )
-            .filter(|export| export.namespace != crate::declaration_join::ExportNamespace::Type)
-        {
-            let owner = identity(&export.unit, &export.module);
-            if !surface.source_originals().contains(&owner) && roles.original_acquisition(&owner).is_some_and(|entry| {
-                matches!(&entry.payload, ArtifactPayload::Original(product)
-                    if matches!(product.module_interface().origin(), crate::certified_products::CanonicalOrigin::NativeAuthoredDeclaration {..}))
-            }) {
+        for symbol in join.implementation_roots() {
+            let owner = identity(&symbol.unit, &symbol.module);
+            if surface.source_originals().contains(&owner) {
+                continue;
+            }
+            let Some(entry) = roles.original_acquisition(&owner) else {
+                continue;
+            };
+            let ArtifactPayload::Original(product) = &entry.payload else {
+                continue;
+            };
+            if matches!(
+                product.module_interface().origin(),
+                crate::certified_products::CanonicalOrigin::NativeAuthoredDeclaration { .. }
+            ) {
                 selected.insert(owner.clone());
-                private_entries.entry(owner).or_default().insert(export.native_symbol());
+                private_entries
+                    .entry(owner)
+                    .or_default()
+                    .insert(symbol.clone());
             }
         }
         let updated = self
