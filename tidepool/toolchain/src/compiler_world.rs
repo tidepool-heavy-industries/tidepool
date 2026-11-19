@@ -3,7 +3,7 @@
 use std::any::Any;
 
 pub(crate) mod native_demand;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1304,6 +1304,7 @@ impl WorldObservationScaffold {
 #[derive(Clone, Debug)]
 pub struct CompilerWorldLexicalSurface {
     import_lines: Arc<[String]>,
+    installed: Arc<[crate::declaration_join::SelectedFacadeReference]>,
     declaration: Option<WorldDeclarationSelection>,
     observation: Option<Arc<WorldObservationScaffold>>,
     metadata_bytes: u64,
@@ -1355,6 +1356,14 @@ impl CompilerWorldLexicalSurface {
         import_lines: Vec<String>,
         declaration: Option<WorldDeclarationSelection>,
     ) -> Result<Self, CompileError> {
+        Self::from_scope_imports(import_lines, declaration, Arc::default())
+    }
+
+    pub fn from_scope_imports(
+        import_lines: Vec<String>,
+        declaration: Option<WorldDeclarationSelection>,
+        installed: Arc<[crate::declaration_join::SelectedFacadeReference]>,
+    ) -> Result<Self, CompileError> {
         let mut bytes = import_lines.iter().try_fold(128u64, |bytes, line| {
             if !line.strip_prefix("import").is_some_and(|rest| {
                 rest.starts_with(char::is_whitespace) && !rest.trim().is_empty()
@@ -1369,6 +1378,33 @@ impl CompilerWorldLexicalSurface {
                 .checked_add(line.len() as u64 + 32)
                 .ok_or_else(source_size_failure)
         })?;
+        if installed
+            .windows(2)
+            .any(|rows| rows[0].owner() >= rows[1].owner())
+        {
+            return Err(source_failure(
+                "installed declaration facades are unordered or repeated",
+            ));
+        }
+        if !installed.is_empty() {
+            let imports = import_lines
+                .iter()
+                .filter_map(|line| line.strip_prefix("import "))
+                .collect::<BTreeSet<_>>();
+            for facade in installed.iter() {
+                let owner = facade.owner();
+                if !imports.contains(owner.module.as_str()) {
+                    return Err(source_failure(
+                        "installed declaration facade lacks its scoped source import",
+                    ));
+                }
+                bytes = bytes
+                    .checked_add(owner.unit.len() as u64)
+                    .and_then(|n| n.checked_add(owner.module.len() as u64))
+                    .and_then(|n| n.checked_add(128))
+                    .ok_or_else(source_size_failure)?;
+            }
+        }
         let exports = match &declaration {
             Some(WorldDeclarationSelection::Joined(join)) => join.exports(),
             Some(WorldDeclarationSelection::Recovered(tip)) => tip.exports(),
@@ -1380,11 +1416,25 @@ impl CompilerWorldLexicalSurface {
             return Err(binding_capture_refusal(bytes, allowance));
         }
         Ok(Self {
+            installed,
             import_lines: import_lines.into(),
             declaration,
             observation: None,
             metadata_bytes: bytes,
         })
+    }
+
+    fn declaration_successor(
+        &self,
+        import_lines: Vec<String>,
+        join: Arc<crate::declaration_join::AcceptedJoin>,
+    ) -> Result<Self, CompileError> {
+        Self::from_scope_imports(
+            import_lines,
+            Some(WorldDeclarationSelection::Joined(join)),
+            self.installed.clone(),
+        )?
+        .with_observation(self.observation.clone())
     }
 
     pub fn with_observation(
@@ -1492,19 +1542,22 @@ impl CompilerWorldLexicalSurface {
             .transpose()?
             .unwrap_or(ciborium::value::Value::Null);
         let projections = self.declaration_projections();
+        let version = if !self.installed.is_empty() {
+            "TPCWLEX4"
+        } else if !projections.is_empty() {
+            "TPCWLEX3"
+        } else {
+            "TPCWLEX2"
+        };
         let mut fields = vec![
-            world_text(if projections.is_empty() {
-                "TPCWLEX2"
-            } else {
-                "TPCWLEX3"
-            }),
+            world_text(version),
             world_array(self.import_lines.iter().map(world_text).collect()),
             declaration,
             self.observation
                 .as_ref()
                 .map_or(ciborium::value::Value::Null, |scaffold| scaffold.value()),
         ];
-        if !projections.is_empty() {
+        if !projections.is_empty() || !self.installed.is_empty() {
             let mut facades = Vec::with_capacity(projections.len());
             for projection in projections {
                 projection
@@ -1515,6 +1568,20 @@ impl CompilerWorldLexicalSurface {
                 ))?);
             }
             fields.push(world_array(facades));
+        }
+        if !self.installed.is_empty() {
+            let mut installed = Vec::with_capacity(self.installed.len());
+            for facade in self.installed.iter() {
+                facade.validate_in(primary)?;
+                let binding = facade.binding();
+                installed.push(world_array(vec![
+                    world_text(&facade.owner().unit),
+                    world_text(&facade.owner().module),
+                    world_blob(binding.artifact.0),
+                    world_blob(binding.selection.0),
+                ]));
+            }
+            fields.push(world_array(installed));
         }
         let lexical = world_array(fields);
         let root = materializer
@@ -2477,11 +2544,11 @@ impl crate::checked_cell::CellProgram {
             promotion_qualifier_invocations = advance.promotion_qualifier_invocations,
             changed_primary_owners = advance.changed_owners.len(),
             "World declaration support admitted");
-        let lexical = CompilerWorldLexicalSurface::from_import_lines(
-            import_lines,
-            Some(WorldDeclarationSelection::Joined(joined.clone())),
-        )?
-        .with_observation(predecessor.restoration.inputs.lexical.observation.clone())?;
+        let lexical = predecessor
+            .restoration
+            .inputs
+            .lexical
+            .declaration_successor(import_lines, joined.clone())?;
         let mut changes = BTreeMap::new();
         let mut added = Vec::new();
         for (name, binding) in visible_changes {
@@ -2661,11 +2728,11 @@ impl CompilerWorld {
     ) -> Result<CompilerWorldDeclarationPublication, CompileError> {
         let joined = publication.join();
         let advance = self.restoration.advance_declaration_primary(publication)?;
-        let lexical = CompilerWorldLexicalSurface::from_import_lines(
-            import_lines,
-            Some(WorldDeclarationSelection::Joined(joined.clone())),
-        )?
-        .with_observation(self.restoration.inputs.lexical.observation.clone())?;
+        let lexical = self
+            .restoration
+            .inputs
+            .lexical
+            .declaration_successor(import_lines, joined.clone())?;
         Ok(CompilerWorldDeclarationPublication {
             base: self.clone(),
             advance,

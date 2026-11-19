@@ -2037,9 +2037,13 @@ impl PersistentSession {
                 }
                 None
             };
-        Ok(CompilerWorldLexicalSurface::from_import_lines(
+        Ok(CompilerWorldLexicalSurface::from_scope_imports(
             self.lib().workbench_imports_in(scope).source_lines(),
             declaration,
+            self.lib()
+                .initial_facades_in(scope)
+                .map(|selected| selected.shared_references())
+                .unwrap_or_default(),
         )?)
     }
 

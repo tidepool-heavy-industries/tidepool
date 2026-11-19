@@ -519,6 +519,10 @@ pub struct SelectedFacadeReference {
 }
 
 impl SelectedFacadeReference {
+    pub(crate) fn binding(&self) -> crate::artifact_inventory::ArtifactBinding {
+        self.binding
+    }
+
     pub fn owner(&self) -> &ExactModuleIdentity {
         &self.lexical.owner
     }

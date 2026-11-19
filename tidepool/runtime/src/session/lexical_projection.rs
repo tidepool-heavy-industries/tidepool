@@ -45,7 +45,7 @@ impl CertifiedDeclarationProjection {
 /// retains their payload custody; these exact references select only imports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InitialDeclarationFacades {
-    references: Vec<tidepool_toolchain::declaration_join::SelectedFacadeReference>,
+    references: Arc<[tidepool_toolchain::declaration_join::SelectedFacadeReference]>,
 }
 
 impl InitialDeclarationFacades {
@@ -64,7 +64,9 @@ impl InitialDeclarationFacades {
             return Err(SessionError::InitialNotebookFacadesChanged);
         }
         references.dedup();
-        Ok(Self { references })
+        Ok(Self {
+            references: references.into(),
+        })
     }
 
     pub(super) fn recover(
@@ -80,13 +82,21 @@ impl InitialDeclarationFacades {
         for reference in &references {
             reference.validate_in(context.ok_or(SessionError::InitialNotebookFacadesChanged)?)?;
         }
-        Ok(Self { references })
+        Ok(Self {
+            references: references.into(),
+        })
     }
 
     pub(super) fn references(
         &self,
     ) -> &[tidepool_toolchain::declaration_join::SelectedFacadeReference] {
         &self.references
+    }
+
+    pub(super) fn shared_references(
+        &self,
+    ) -> Arc<[tidepool_toolchain::declaration_join::SelectedFacadeReference]> {
+        self.references.clone()
     }
 
     pub(super) fn imports(&self) -> super::SourceImports {
