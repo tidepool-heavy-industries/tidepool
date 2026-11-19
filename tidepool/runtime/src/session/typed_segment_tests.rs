@@ -1010,6 +1010,8 @@ enum HistoryOperation {
     Capture,
     Shadow,
     ObserveCapture,
+    RetainCallable,
+    ApplyCallable(i8),
 }
 
 #[derive(Default, Debug, serde::Serialize)]
@@ -1022,6 +1024,7 @@ struct HistoryCoverage {
     captures: usize,
     shadows: usize,
     captured_uses: usize,
+    callable_applications: usize,
 }
 
 struct RenderedHistory {
@@ -1039,6 +1042,7 @@ fn render_history(seed: i8, operations: &[HistoryOperation], no_mr: bool) -> Ren
     // binder identities, artifact roots, source selection or capture machinery.
     let mut value = i64::from(seed);
     let mut captured = value;
+    let mut captured_callable = None;
     let mut current = "historyValue0".to_owned();
     let initial = format!("let {current} = ({value} :: Int)\n");
     let language = if no_mr {
@@ -1103,6 +1107,20 @@ fn render_history(seed: i8, operations: &[HistoryOperation], no_mr: bool) -> Ren
                 oracle.push_str(&line);
                 continue;
             }
+            HistoryOperation::RetainCallable => {
+                captured_callable = Some(value);
+                expected.push(73);
+                mutated_expected.push(73);
+                format!("historyCallable <- do {{ segmentRecord 73; pure ({current}, \\n -> {current} + n) }}\n")
+            }
+            HistoryOperation::ApplyCallable(argument) => {
+                let retained = captured_callable.expect("a callable must have been retained");
+                let argument = i64::from(*argument);
+                expected.extend([retained, retained + argument]);
+                mutated_expected.extend([value, value + argument]);
+                coverage.callable_applications += 1;
+                format!("segmentRecord (fst historyCallable)\nsegmentRecord (snd historyCallable ({argument} :: Int))\n")
+            }
             HistoryOperation::Shadow => {
                 value += 1;
                 coverage.shadows += 1;
@@ -1162,7 +1180,7 @@ fn history_config() -> proptest::test_runner::Config {
     config
 }
 
-fn mandatory_capture_operations(seed: i8, flag: bool) -> [HistoryOperation; 11] {
+fn mandatory_capture_operations(seed: i8, flag: bool, argument: i8) -> [HistoryOperation; 13] {
     [
         HistoryOperation::ReadInt(seed),
         HistoryOperation::Observe,
@@ -1170,11 +1188,13 @@ fn mandatory_capture_operations(seed: i8, flag: bool) -> [HistoryOperation; 11] 
         HistoryOperation::Tuple(seed, flag),
         HistoryOperation::UnusedBottom,
         HistoryOperation::Capture,
+        HistoryOperation::RetainCallable,
         HistoryOperation::ObserveCapture,
         HistoryOperation::UnusedBottom,
         HistoryOperation::Shadow,
         HistoryOperation::Observe,
         HistoryOperation::ObserveCapture,
+        HistoryOperation::ApplyCallable(argument),
     ]
 }
 
@@ -1231,9 +1251,13 @@ fn exercise_capture_history(history: &RenderedHistory) {
     );
     assert_eq!(session.observed(), expected.clone());
     session
-        .execute("generated_recovery", "segmentRecord historyCaptured", 0)
+        .execute(
+            "generated_recovery",
+            "segmentRecord historyCaptured\nsegmentRecord (fst historyCallable)\nsegmentRecord (snd historyCallable 17)",
+            0,
+        )
         .unwrap();
-    expected.push(history.captured);
+    expected.extend([history.captured, history.captured, history.captured + 17]);
     assert_eq!(session.observed(), expected);
 }
 
@@ -1241,10 +1265,10 @@ fn exercise_capture_history(history: &RenderedHistory) {
 fn deterministic_capture_history_matches_ghc_cold_warm_and_recovery() {
     // This fixed input preserves the mandatory capture/shadow and
     // rejection/recovery sequence without a random prefix.
-    let operations = mandatory_capture_operations(0, false);
+    let operations = mandatory_capture_operations(0, false, 2);
     let history = render_history(0, &operations, false);
     report_history_input(0, &[], false, false, &operations, &history);
-    assert_eq!(history.expected, [1, 0, 1, 0]);
+    assert_eq!(history.expected, [1, 73, 0, 1, 0, 0, 2]);
     assert_eq!(history.captured, 0);
     assert_ne!(history.mutated_expected, history.expected);
     assert_eq!(
@@ -1266,10 +1290,11 @@ proptest::proptest! {
         seed in -3_i8..4,
         prefix in proptest::collection::vec(history_operation_strategy(), 0..4),
         flag in proptest::bool::ANY,
+        argument in -5_i8..6,
         no_mr in proptest::bool::ANY,
     ) {
         let mut operations = prefix.clone();
-        operations.extend(mandatory_capture_operations(seed, flag));
+        operations.extend(mandatory_capture_operations(seed, flag, argument));
         let history = render_history(seed, &operations, no_mr);
         report_history_input(seed, &prefix, flag, no_mr, &operations, &history);
         let language = if no_mr { "NoMonomorphismRestriction" } else { "MonomorphismRestriction" };
@@ -1279,7 +1304,8 @@ proptest::proptest! {
         proptest::prop_assert!(history.coverage.pure_binds > 0 && history.coverage.later_constraints > 0
             && history.coverage.tuples > 0 && history.coverage.observations > 0
             && history.coverage.unused_bottoms > 0 && history.coverage.captures > 0
-            && history.coverage.shadows > 0 && history.coverage.captured_uses > 0);
+            && history.coverage.shadows > 0 && history.coverage.captured_uses > 0
+            && history.coverage.callable_applications > 0);
         exercise_capture_history(&history);
         eprintln!("typed-segment-history {}", serde_json::json!({
             "operations": operations.len(), "coverage": history.coverage,

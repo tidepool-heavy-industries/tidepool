@@ -1179,9 +1179,9 @@ async fn extracted_effectful_closure_starts_work_in_receiver_after_response_rele
     let extracted = dispatch_haskell_script(
         observer.policy.as_ref(),
         concat!(
-            "observed <- pollResponse worker\n",
-            "let originalReply = case observed of { ResponseReady answer -> responseValue answer; ",
-            "_ -> error \"effectful response was not ready\" }\n",
+            "originalReply <- do { observed <- pollResponse worker; case observed of { ",
+            "ResponseReady answer -> pure (responseValue answer); ",
+            "_ -> error \"effectful response was not ready\" } }\n",
             "retainedReply <- pure originalReply"
         ),
     )
@@ -1219,10 +1219,23 @@ async fn extracted_effectful_closure_starts_work_in_receiver_after_response_rele
         ),
     )
     .await;
-    assert_eq!(started["status"], "committed", "{started}");
+    require_committed(&started);
+    let starts = started["items"].as_array().unwrap().iter()
+        .filter_map(|item| item["operations"].as_array())
+        .flatten()
+        .filter(|operation| operation["effect"] == "command start")
+        .collect::<Vec<_>>();
+    let [start] = starts.as_slice() else { panic!("expected one command start: {started}"); };
+    assert_eq!(start["disposition"], "committed", "{started}");
     let backend = TestCommands::completed("receiver checkout");
     let request = backend_request(campaign).await;
     assert_eq!(request.owner, observer.actor.identity());
+    let checkout = |actor| resident_command_roots(
+        &campaign.authority, &campaign.worktrees, campaign._repository.path(), actor,
+    ).unwrap().directory;
+    let receiver_checkout = checkout(request.owner);
+    assert_ne!(receiver_checkout, checkout(producer.actor.identity()));
+    assert_ne!(receiver_checkout, campaign._repository.path());
     request.supply(Ok(backend.clone()));
     let completed = dispatch_haskell_script(observer.policy.as_ref(), "Cmd.await createdJob").await;
     assert_eq!(completed["status"], "committed", "{completed}");
