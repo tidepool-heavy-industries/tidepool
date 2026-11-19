@@ -3,7 +3,9 @@ module Tidepool.StageNativeInventory
   , StageNativeInventory, AdmittedHomeGroup, TargetProjectionScope, TargetNativeSelection, TargetOutputRoots(..)
   , targetProjectionScope, targetOriginalBindings, inventoryOriginalBinders
   , admittedDirectPackageIdentities, requiredAdmittedOriginalPackageDemand
-  , OriginalDemandSeed(..), OriginalExternalDemand(..)
+  , OriginalDemandSeed(..), OriginalExternalDemand, projectedOriginalExternalDemand
+  , originalExternalHomeGroups, originalExternalPackageGlobals, originalExternalPriorHomeGroups
+  , originalExternalHistoricalHomeImports
   , AdmittedSourceCandidate
   , basisOriginalBindings, basisOriginalBinders, basisWorldOriginalReferences
   , basisRecoverableCanonicalSource, homeModuleProjectionScope
@@ -158,11 +160,27 @@ data OriginalDemandSeed
   deriving (Eq, Show)
 
 data OriginalExternalDemand = OriginalExternalDemand
-  { originalExternalHomeGroups :: Set.Set (String,String,Word)
-  , originalExternalPackageGlobals :: [SymbolIdentity]
-  , originalExternalPriorHomeGroups :: Map.Map NativeGroupCoordinate [SymbolIdentity]
-  , originalExternalHistoricalHomeImports :: Map.Map NativeGroupKey [SymbolIdentity]
-  } deriving (Eq, Show)
+  (Set.Set (String,String,Word)) [SymbolIdentity] (Map.Map NativeGroupCoordinate [SymbolIdentity])
+  (Map.Map NativeGroupKey [SymbolIdentity]) deriving (Eq, Show)
+
+-- A projected outline contains current and prior observations. Historical
+-- package slots require the physical stage inventory and its versioned edges.
+projectedOriginalExternalDemand :: Set.Set (String,String,Word) -> [SymbolIdentity]
+  -> Map.Map NativeGroupCoordinate [SymbolIdentity] -> OriginalExternalDemand
+projectedOriginalExternalDemand groups packages prior =
+  OriginalExternalDemand groups packages prior Map.empty
+
+originalExternalHomeGroups :: OriginalExternalDemand -> Set.Set (String,String,Word)
+originalExternalHomeGroups (OriginalExternalDemand groups _ _ _) = groups
+
+originalExternalPackageGlobals :: OriginalExternalDemand -> [SymbolIdentity]
+originalExternalPackageGlobals (OriginalExternalDemand _ packages _ _) = packages
+
+originalExternalPriorHomeGroups :: OriginalExternalDemand -> Map.Map NativeGroupCoordinate [SymbolIdentity]
+originalExternalPriorHomeGroups (OriginalExternalDemand _ _ prior _) = prior
+
+originalExternalHistoricalHomeImports :: OriginalExternalDemand -> Map.Map NativeGroupKey [SymbolIdentity]
+originalExternalHistoricalHomeImports (OriginalExternalDemand _ _ _ historical) = historical
 
 -- Only target seeds resolve through the current namespace. A Source import
 -- in an admitted group already names its exact child, including its version.

@@ -4,7 +4,9 @@ module Tidepool.OriginalProductRoots
   ( requiredOriginalPackageGlobals, requiredOriginalPackageGlobalsWithExact
   , requiredOriginalPackageGlobalsWithRetained, requiredOriginalExternalDemandWithPrior
   , OriginalDemandSeed(..), requiredOriginalExternalDemandForSeeds
-  , requiredOriginalExternalGlobalsWithPrior, OriginalExternalDemand(..)
+  , requiredOriginalExternalGlobalsWithPrior, OriginalExternalDemand
+  , originalExternalHomeGroups, originalExternalPackageGlobals, originalExternalPriorHomeGroups
+  , originalExternalHistoricalHomeImports
   , emptyOriginalExternalDemand
   , PriorHomeGroup, PriorOriginalExternalDemand(..)
   , ReconciledOriginalProducts, reconcileOriginalProducts, unrecoveredExactProducts
@@ -20,7 +22,10 @@ import Tidepool.ExecutionSchema
   , GlobalDecl(..) )
 import Tidepool.ModuleCandidates
   ( ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..) )
-import Tidepool.StageNativeInventory (OriginalDemandSeed(..), OriginalExternalDemand(..))
+import Tidepool.StageNativeInventory
+  ( OriginalDemandSeed(..), OriginalExternalDemand, projectedOriginalExternalDemand
+  , originalExternalHomeGroups, originalExternalPackageGlobals, originalExternalPriorHomeGroups
+  , originalExternalHistoricalHomeImports )
 import Tidepool.ExactScope
   ( ExactScope, ExactProduct(..), ExactOriginalGroup(..)
   , scopeAvailableOriginalProducts )
@@ -126,7 +131,7 @@ mergePriorHomeGroups = Map.foldlWithKey' add . Right
         _ -> Right (Map.insert coordinate identities known)
 
 emptyOriginalExternalDemand :: OriginalExternalDemand
-emptyOriginalExternalDemand = OriginalExternalDemand Set.empty [] Map.empty Map.empty
+emptyOriginalExternalDemand = projectedOriginalExternalDemand Set.empty [] Map.empty
 
 -- The read-only prior query stays with its certified owner. It is evaluated
 -- only for reached symbols, never flattened into this current-group index.
@@ -156,7 +161,7 @@ requiredOriginalExternalDemandForSeeds fresh cached exact retained prior =
     Right indexed -> \seeds -> do
       (roots,packages,priorGroups,localGroups) <- foldM (seed indexed) ([],Set.empty,Map.empty,Set.empty) seeds
       (reached, globals, reachedPrior) <- walk indexed localGroups packages priorGroups roots
-      Right (OriginalExternalDemand reached (Set.toAscList globals) reachedPrior Map.empty)
+      Right (projectedOriginalExternalDemand reached (Set.toAscList globals) reachedPrior)
   where
     groups =
       [ ((unit, name, fromIntegral (projectedOriginalOrdinal group)),

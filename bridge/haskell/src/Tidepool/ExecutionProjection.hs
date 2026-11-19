@@ -1146,7 +1146,7 @@ data PreparedPackageTarget = PreparedPackageTarget
   , packageTargetHomeImports :: [(Text, Text, Word, [SymbolIdentity])]
   , targetCurrentHomeGroups :: Set (String, String, Word)
   , packageTargetPriorHomeImports :: Map PriorHomeGroup [SymbolIdentity]
-  , packageTargetHistoricalHomeImports :: Map NativeGroupKey [SymbolIdentity]
+  , targetHistoricalHomeImports :: Map NativeGroupKey [SymbolIdentity]
   -- These are this target's reached uses, including uses with no package leaves.
   -- The stage-wide acquisition is not an executable root for every target.
   , packageTargetOriginalImports :: Map (WorldOriginalReference, SymbolIdentity) [SymbolIdentity]
@@ -1155,6 +1155,9 @@ data PreparedPackageTarget = PreparedPackageTarget
 
 packageTargetCurrentHomeGroups :: PreparedPackageTarget -> Set (String, String, Word)
 packageTargetCurrentHomeGroups = targetCurrentHomeGroups
+
+packageTargetHistoricalHomeImports :: PreparedPackageTarget -> Map NativeGroupKey [SymbolIdentity]
+packageTargetHistoricalHomeImports = targetHistoricalHomeImports
 
 -- A recovery round retains one final-shaped projection and its attachment
 -- basis. Entry contracts remain deferred until that round's demand is closed.
