@@ -1,7 +1,11 @@
-module HistoricalOriginalG (g) where
+module HistoricalOriginalG (g, alternate) where
 
-import HistoricalOriginalH (h)
+import HistoricalOriginalH (h, alternateLeaf)
 
 {-# NOINLINE g #-}
 g :: Int
 g = h
+
+{-# NOINLINE alternate #-}
+alternate :: Int
+alternate = alternateLeaf

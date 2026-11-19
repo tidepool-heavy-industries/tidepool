@@ -362,6 +362,8 @@ fn run_history() {
         &observe_original_history,
     );
 
+    execute_alternate_branch(&mut resident, &recipe, &publication);
+
     let evidence = diagnostic_root.join("historical-original-producer-evidence");
     std::fs::create_dir(&evidence).unwrap();
     let mut disposable_outputs = Vec::new();
@@ -493,6 +495,45 @@ fn run_history() {
     .expect("cold recovery republishes the accepted declaration join");
     assert_accepted_join(&recovered_join);
     drop(recovered_join);
+    execute_alternate_branch(&mut resident, &recipe, &publication);
+}
+
+fn execute_alternate_branch(
+    resident: &mut TestSession,
+    recipe: &InputRecipe,
+    publication: &RecoveryPublicOwner,
+) {
+    execute_historical_cell(
+        resident,
+        recipe,
+        publication,
+        "alternateResult <- pure HistoricalOriginalG.alternate",
+        Some(("alternateResult", 73)),
+        |program| {
+            let [item] = program.items() else {
+                panic!("the alternate consumer must be a single checked bind");
+            };
+            let products = item.native_products().unwrap();
+            let selected = products.native_source_products().unwrap();
+            let named = |module: &str, occurrence: &str| {
+                selected.groups().find(|row| {
+                    row.group().group().binders().iter().any(|name| {
+                        name.unit == "main"
+                            && name.module == module
+                            && name.occurrence == occurrence
+                    })
+                })
+            };
+            let alternate = named("HistoricalOriginalG", "alternate")
+                .expect("actual target selects the alternate entry");
+            let leaf = named("HistoricalOriginalH", "alternateLeaf")
+                .expect("actual target reaches the alternate implementation");
+            assert!(alternate.imports().iter().any(|import| matches!(import,
+                SelectedNativeImport::Source { binding, .. } if *binding == leaf.binding())));
+            assert!(named("HistoricalOriginalG", "g").is_none());
+            assert!(named("HistoricalOriginalH", "h").is_none());
+        },
+    );
 }
 
 fn execute_historical_cell(
