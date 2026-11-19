@@ -2935,6 +2935,12 @@ async fn route_reply_case(cancel: bool) {
     native_setup(
         campaign,
         lead.policy.as_ref(),
+        "let sharedReasoning = (\"checked\" :: Text)",
+    )
+    .await;
+    native_setup(
+        campaign,
+        lead.policy.as_ref(),
         &tidepool_testing::fixture_source(".exomonad/workspace/checks/route-reply-worker.hs"),
     )
     .await;
@@ -2950,7 +2956,7 @@ async fn route_reply_case(cancel: bool) {
     }
     let replied = dispatch_haskell_script(
         worker.policy.as_ref(),
-        "respond (Candidate (GitOid \"exact-candidate\") [\"checked\"] [\"open gate\"])",
+        "respond (Candidate (GitOid \"exact-candidate\") [sharedReasoning] [\"open gate\"])",
     )
     .await;
     assert_eq!(replied["status"], "replied", "{replied}");
