@@ -2946,10 +2946,7 @@ async fn route_reply_case(cancel: bool) {
             "_ <- cancelRequest lead >>= display . show",
         )
         .await;
-        assert!(
-            result.to_string().contains("CancellationRequested"),
-            "{result}"
-        );
+        assert_eq!(explicit_display_texts(&result), ["CancellationRequested"], "{result}");
     }
     let replied = dispatch_haskell_script(
         worker.policy.as_ref(),
@@ -2957,61 +2954,53 @@ async fn route_reply_case(cancel: bool) {
     )
     .await;
     assert_eq!(replied["status"], "replied", "{replied}");
-    // Observe the requester on success: the lead never needs a relay turn.
-    let outcome = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let result = if cancel {
-                displayed(
-                    campaign,
-                    lead.policy.as_ref(),
-                    "_ <- pollRoute forwarding >>= display . show",
-                )
-                .await
-            } else {
-                displayed(
-                    campaign,
-                    root.as_ref(),
-                    "answer <- pollResponse lead\n_ <- display $ inspectFull answer",
-                )
-                .await
-            };
-            let output = result.to_string();
-            if output.contains("exact-candidate") || output.contains("RouteFailed") {
-                break result;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
     if cancel {
-        assert!(
-            outcome.to_string().contains("CancellationRequested"),
-            "{outcome}"
-        );
+        let owner = lead.actor.identity();
+        let transition = campaign.next_deployment(
+            "lead route failure after requester cancellation",
+            Duration::from_secs(120),
+            |event| match event {
+                LocalResidentDeployment::ModelNotice(ref delivery) => match delivery.notice() {
+                    exomonad_actor::ModelNotice::Watch(notification)
+                        if notification.owner == owner =>
+                    {
+                        Ok(notification.transition.clone())
+                    }
+                    _ => Err(event),
+                },
+                other => Err(other),
+            },
+        ).await;
+        let exomonad_actor::WatchTransition::RouteFailed { detail } = transition else {
+            panic!("expected the lead route to fail after cancellation: {transition:?}");
+        };
+        assert!(detail.contains("CancellationRequested"), "{detail}");
         let pending = displayed(
             campaign, lead.policy.as_ref(),
             "import Tidepool.Agent.Reply (pollReply)\n_ <- pollReply sessionReply >>= display . show",
         )
         .await;
-        assert!(
-            pending.to_string().contains("ReplyCancellationRequested"),
+        assert_eq!(
+            explicit_display_texts(&pending),
+            ["ReplyCancellationRequested CancelledByRequester"],
             "{pending}"
         );
     } else {
-        let response = outcome;
+        // Observe the requester before issuing any further work to the lead.
+        let response = displayed(
+            campaign,
+            root.as_ref(),
+            "answer <- await (result lead)\n_ <- display (answer == Right (Candidate (GitOid \"exact-candidate\") [\"checked\"] [\"open gate\"]))",
+        )
+        .await;
+        assert_eq!(explicit_display_texts(&response), ["True"], "{response}");
         let route = displayed(
             campaign,
             lead.policy.as_ref(),
             "_ <- pollRoute forwarding >>= display . show",
         )
         .await;
-        assert!(route.to_string().contains("RouteCompleted"), "{route}");
-        assert!(
-            response.to_string().contains("exact-candidate"),
-            "{response}"
-        );
-        assert!(response.to_string().contains("open gate"), "{response}");
+        assert_eq!(explicit_display_texts(&route), ["RouteCompleted"], "{route}");
     }
 })).await;
 }
