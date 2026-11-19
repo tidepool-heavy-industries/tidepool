@@ -369,15 +369,22 @@ impl Drop for Process {
 
 async fn observed(root: &Path, phase: &str, suffix: &str, process: &mut Process) -> Value {
     let started = std::time::Instant::now();
+    let status = (suffix != "assembled.json").then(|| run_root(root).join("status.json"));
     let result = tokio::time::timeout(DEADLINE, async {
         loop {
-            process.assert_live();
             if let Ok(error) = std::fs::read_to_string(evidence(root, phase, "failure.json")) {
                 panic!("provider observed original failure: {error}");
             }
             if let Ok(bytes) = std::fs::read(evidence(root, phase, suffix)) {
                 return serde_json::from_slice(&bytes).unwrap();
             }
+            if let Some(status) = &status {
+                let status = decode_run_status(&std::fs::read(status).unwrap()).unwrap();
+                if let RunPhase::Failed { error } = status.phase {
+                    panic!("{phase} host failed before {suffix}: {error}");
+                }
+            }
+            process.assert_live();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
