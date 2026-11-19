@@ -7,7 +7,7 @@ import Tidepool.Actors.Exomonad
 
 Right seed <- checkpoint currentModel "capture the effectful request for its observer"
 Right observerAgent <- spawnSubagent (ForkCtx seed) (ForkWorktree currentCheckout)
-  ((defaultSpawnOptions currentModel (A.defaultWorkbenchSpec @'[Replies, Commands, BoundWorktree]))
+  ((defaultSpawnOptions currentModel (A.defaultWorkbenchSpec @'[Replies, Watches, Commands, BoundWorktree]))
     { spawnLabel = Just "observer", spawnLifetime = ActorOwned })
 Right observer <- request @Text observerAgent ("observe and invoke the inherited command closure" :: Text)
   (defaultRequestOptions { requestLabel = Just "observer" })

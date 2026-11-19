@@ -9,5 +9,5 @@ Right workerAgent <- spawnSubagent (FreshCtx "Return an effectful command closur
   (ForkWorktree currentCheckout)
   ((defaultSpawnOptions currentModel (A.defaultWorkbenchSpec @'[Replies, Commands, BoundWorktree]))
     { spawnLabel = Just "producer", spawnLifetime = ActorOwned })
-Right worker <- request @(() -> Eff '[Replies, Commands, BoundWorktree] Cmd.Job) workerAgent ()
+Right worker <- request @(() -> Eff '[Replies, Watches, Commands, BoundWorktree] Cmd.Job) workerAgent ()
   (defaultRequestOptions { requestLabel = Just "producer" })

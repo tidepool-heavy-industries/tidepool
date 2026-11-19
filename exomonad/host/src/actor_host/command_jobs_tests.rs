@@ -1168,7 +1168,7 @@ async fn extracted_effectful_closure_starts_work_in_receiver_after_response_rele
 
     let replied = dispatch_haskell_script(
         producer.policy.as_ref(),
-        "respond ((\\() -> Cmd.start (Cmd.argv [\"pwd\"])) :: () -> Eff '[Replies, Commands, BoundWorktree] Cmd.Job)",
+        "respond ((\\() -> Cmd.start (Cmd.argv [\"pwd\"])) :: () -> Eff '[Replies, Watches, Commands, BoundWorktree] Cmd.Job)",
     )
     .await;
     assert_eq!(replied["status"], "replied", "{replied}");
