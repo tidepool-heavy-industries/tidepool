@@ -486,7 +486,12 @@ impl TestCampaign {
             },
         };
         let observation = CampaignShutdown {
-            forest: self.shutdown_observations.iter().flatten().cloned().collect(),
+            forest: self
+                .shutdown_observations
+                .iter()
+                .flatten()
+                .cloned()
+                .collect(),
             hosted: match &self.executor {
                 CampaignExecutor::Settled(observation) => observation.clone(),
                 _ => unreachable!("executor completion was observed"),
