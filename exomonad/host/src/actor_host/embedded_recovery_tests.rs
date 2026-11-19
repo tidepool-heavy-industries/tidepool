@@ -109,6 +109,10 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
             let sources: &[(&str, &str)] = if self.phase == "coherent-original" {
                 &[
                     (
+                        "stage-b",
+                        include_str!("fixtures/coherent_recovery_stage_b.hs"),
+                    ),
+                    (
                         "publish-b",
                         include_str!("fixtures/coherent_recovery_publish_b.hs"),
                     ),
@@ -147,7 +151,11 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                 let (call, source) = sources[count - 1];
                 vec![super::test_campaign::scripted_tool_call(
                     call,
-                    "haskell",
+                    if call == "publish-b" {
+                        "haskell_sync"
+                    } else {
+                        "haskell"
+                    },
                     harness::item::ToolInput::Function(json!({"source":source})),
                 )]
             } else {
@@ -1179,7 +1187,7 @@ async fn coherent_recovery_history(fault: InstallerFault) {
     cell_settled(root, "coherent-original", &mut original).await;
     settled_frontier(root, &identity_a).await;
     let request_b: harness::transport::ResponsesRequest = serde_json::from_slice(
-        &std::fs::read(root.join("coherent-original.request-3.json")).unwrap(),
+        &std::fs::read(root.join("coherent-original.request-4.json")).unwrap(),
     )
     .unwrap();
     assert!(request_b

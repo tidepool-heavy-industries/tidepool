@@ -183,6 +183,7 @@
     "exomonad/host/src/actor_host/fixtures/coherent_recovery_initializer.hs",
     "exomonad/host/src/actor_host/fixtures/coherent_recovery_observe_b.hs",
     "exomonad/host/src/actor_host/fixtures/coherent_recovery_publish_b.hs",
+    "exomonad/host/src/actor_host/fixtures/coherent_recovery_stage_b.hs",
     "exomonad/host/src/actor_host/fixtures/coherent_reload_after_rejection.hs",
     "exomonad/host/src/actor_host/fixtures/coherent_reload_also_check_after_rejection.hs",
     "exomonad/host/src/actor_host/fixtures/coherent_reload_also_check_broken.hs",

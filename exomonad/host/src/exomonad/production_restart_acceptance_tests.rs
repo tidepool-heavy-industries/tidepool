@@ -42,6 +42,9 @@ fn fixture_code(name: &str) -> String {
         "observe" => tidepool_testing::fixture_source(
             "exomonad/host/src/exomonad/fixtures/restart_observe_b.hs",
         ),
+        "stage" => tidepool_testing::fixture_source(
+            "exomonad/host/src/actor_host/fixtures/coherent_recovery_stage_b.hs",
+        ),
         "publish" => tidepool_testing::fixture_source(
             "exomonad/host/src/actor_host/fixtures/coherent_recovery_publish_b.hs",
         ),
@@ -151,9 +154,10 @@ impl ResponsesTransport for Provider {
         }
         let code = match (self.phase.as_str(), index) {
             ("fresh", 0) => Some(fixture_code("effect")),
-            ("fresh", 1) => Some(fixture_code("publish")),
-            ("fresh", 2) => Some(fixture_code("noop")),
-            ("fresh", 3) => Some(fixture_code("bind")),
+            ("fresh", 1) => Some(fixture_code("stage")),
+            ("fresh", 2) => Some(fixture_code("publish")),
+            ("fresh", 3) => Some(fixture_code("noop")),
+            ("fresh", 4) => Some(fixture_code("bind")),
             ("crash", 0) => Some(fixture_code("crash")),
             ("uncertain", 0) => Some(fixture_code("pending")),
             ("recovered", 0) => Some(fixture_code("observe")),
@@ -876,8 +880,9 @@ async fn outer_host_stop_and_crash_restore_accepted_source_and_selected_account_
         .input(&first, "Establish accepted B and retained declarations.")
         .await;
     // A successor request is issued after the preceding native output settles.
-    // Bound each of the four distinct notebook calls through that observation.
-    for index in 1..=4 {
+    // Bound each notebook call through that observation.
+    const FRESH_CALLS: usize = 5;
+    for index in 1..=FRESH_CALLS {
         observed(
             fixture.root(),
             "fresh",
@@ -891,7 +896,12 @@ async fn outer_host_stop_and_crash_restore_accepted_source_and_selected_account_
         .reopen_active()
         .unwrap();
     let accepted_request: ResponsesRequest = serde_json::from_slice(
-        &std::fs::read(evidence(fixture.root(), "fresh", "request-4.json")).unwrap(),
+        &std::fs::read(evidence(
+            fixture.root(),
+            "fresh",
+            &format!("request-{FRESH_CALLS}.json"),
+        ))
+        .unwrap(),
     )
     .unwrap();
     assert!(accepted_request.instructions.contains("accepted prompt B"));
