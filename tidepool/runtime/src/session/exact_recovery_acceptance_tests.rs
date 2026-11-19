@@ -991,6 +991,12 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
         assert!(heads.iter().all(|head| head.occurrence != name
             || head.module != SessionModule::lib(original).module_name()));
     }
+    let original_module = SessionModule::lib(original).module_name();
+    let replacement_module = &heads
+        .iter()
+        .find(|head| head.occurrence == "HiddenResult")
+        .unwrap()
+        .module;
     let imports = view.turn_imports(&SourceImports::new());
     let include = view.include_paths(effects.include_paths());
     let include = include.iter().map(PathBuf::as_path).collect::<Vec<_>>();
@@ -998,6 +1004,7 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
     let queries = [
         InspectionQuery::TypeOf("recoveredAnswer (41 :: Int)".into()),
         InspectionQuery::TypeOf("answer (41 :: Int)".into()),
+        InspectionQuery::TypeOf("length (show (makeResult (41 :: Int)))".into()),
         InspectionQuery::TypeOf("PublicResult :: HiddenResult".into()),
         InspectionQuery::TypeOf("makeResult (41 :: Int) :: HiddenResult".into()),
     ];
@@ -1021,8 +1028,27 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
     .unwrap();
     assert!(matches!(&inspected[0], InspectionResult::Type { display, .. } if display == "Int"));
     assert!(matches!(&inspected[1], InspectionResult::Type { display, .. } if display == "Int"));
-    assert!(matches!(&inspected[2], InspectionResult::Type { .. }));
-    assert!(matches!(&inspected[3], InspectionResult::Rejected { .. }));
+    assert!(
+        matches!(&inspected[2], InspectionResult::Type { display, .. } if display == "Int"),
+        "{inspected:?}"
+    );
+    assert!(
+        matches!(&inspected[3], InspectionResult::Type { display, .. } if display == "HiddenResult" || display == &format!("{replacement_module}.HiddenResult")),
+        "{inspected:?}"
+    );
+    let InspectionResult::Rejected { diagnostic } = &inspected[4] else {
+        panic!("the original result cannot inhabit the replacement type: {inspected:?}");
+    };
+    assert!(
+        diagnostic.contains("Couldn't match expected type `HiddenResult'")
+            && diagnostic.contains(&format!(
+                "with actual type `{original_module}.HiddenResult'"
+            ))
+            && diagnostic.contains(&format!(
+                "`HiddenResult' is defined in `{replacement_module}'"
+            )),
+        "{diagnostic}"
+    );
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, EmptyOutput, consumer);
     let recipe = super::world_cell_test_support::InputRecipe::capture(
@@ -1068,9 +1094,25 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
             ),
         );
         assert!(declarations.is_empty());
-        assert!(resident
-            .current_binding_in(private, "recoveredCellAnswer")
-            .is_some());
+        let name = "recoveredCellAnswer";
+        let (id, ..) = resident.current_binding_in(private, name).unwrap();
+        let previous = resident.run_context();
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: private,
+                ..previous
+            })
+            .unwrap();
+        let custody = resident
+            .retain_binding_custody_in(private, name, id)
+            .unwrap()
+            .unwrap();
+        resident.set_run_context(previous).unwrap();
+        assert_eq!(
+            resident.render_retained_preview(&custody, 64).as_deref(),
+            Some("42")
+        );
+        drop(custody);
         assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 2);
         let after = resident.public_visibility_snapshot_in(scope).unwrap();
         let incarnation = after
