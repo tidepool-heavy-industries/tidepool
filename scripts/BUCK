@@ -241,6 +241,31 @@ sh_test(
     visibility = ["PUBLIC"],
 )
 
+# Semantic qualification runs its CLI from an independent working directory.
+filegroup(
+    name = "agent_sharing_sources",
+    srcs = {"scripts/" + source: source for source in
+            ["qualify-agent-sharing.py", "unittest-main.py"] +
+            glob(["agent_sharing/**/*.py", "agent_sharing/**/*.hs", "agent_sharing/**/*.txt", "tests/test_agent_sharing*.py"])},
+)
+
+sh_test(
+    name = "agent_sharing_tests",
+    test = "run-unittests.sh",
+    args = [
+        "scripts.tests.test_agent_sharing_campaign",
+        "scripts.tests.test_agent_sharing_evidence",
+        "scripts.tests.test_agent_sharing_observations",
+    ],
+    env = {
+        "TIDEPOOL_TEST_PYTHON": "$(exe toolchains//:python)",
+        "TIDEPOOL_SCRIPT_TEST_ROOT": "$(location :agent_sharing_sources)",
+        "PATH": read_root_config("nix", "action_path"),
+    },
+    resources = [":agent_sharing_sources", "toolchains//:python", "toolchains//:test_tools_closure"],
+    visibility = ["PUBLIC"],
+)
+
 sh_test(
     name = "native_runner_tests",
     test = "run-unittests.sh",

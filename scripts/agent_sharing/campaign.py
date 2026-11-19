@@ -1,0 +1,226 @@
+"""Schedule fixed live trial slots and account for each attempt exactly once."""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+
+SCENARIOS = ("diamond", "nested", "callable", "declaration", "shared_worker")
+BLOCKS = 6
+DEADLINE = 30 * 60
+CLI = Path(__file__).resolve().parents[1] / "qualify-agent-sharing.py"
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def write(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        json.dump(value, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+    os.replace(stream.name, path)
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def schedule(seed):
+    rng = random.Random(seed)
+    slots = []
+    for block in range(1, BLOCKS + 1):
+        cases = list(SCENARIOS)
+        rng.shuffle(cases)
+        for i, scenario in enumerate(cases, 1):
+            slots.append({"slot": f"{block:02d}-{i}-{scenario}", "block": block, "scenario": scenario})
+    return slots
+
+
+def drive(scenario, root):
+    module = importlib.import_module(f"agent_sharing.scenarios.{scenario}.driver")
+    module.run(root)
+
+
+def drive_before(scenario, root, remaining):
+    if remaining <= 0:
+        raise TimeoutError("workflow deadline reached at admission")
+    with (root / "driver.log").open("xb") as stream:
+        with subprocess.Popen(
+            [sys.executable, "-B", str(CLI), "drive", scenario, str(root)],
+            stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
+        ) as process:
+            try:
+                return process.wait(timeout=remaining)
+            except BaseException:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+                raise
+
+
+def run_slot(campaign, slot, entry, config):
+    from .evidence import verify_trial
+    from .host import start, stop
+    from .observations import observe
+
+    key, scenario = slot["slot"], slot["scenario"]
+    root = campaign / "trials" / key
+    result_path = root / "result.json"
+    admission_path = campaign / "admissions" / f"{key}.json"
+    if result_path.exists():
+        return read(result_path)
+    resumed = root.exists()
+    root.mkdir(mode=0o700, exist_ok=True)
+    start_time = time.time()
+    if not resumed:
+        write(root / "attempt.json", {**slot, "started": start_time})
+    attempt = read(root / "attempt.json") if (root / "attempt.json").exists() else {}
+    result = {**slot, "passed": False, "status": "interrupted" if resumed else "launch_failed",
+              "cleanup": "unknown", "started": attempt.get("started", start_time)}
+    admission = None
+    try:
+        if resumed:
+            if admission_path.exists():
+                admission = read(admission_path)
+        else:
+            admission = start(root, scenario, entry, config, package=campaign / "package.json")
+            write(admission_path, admission)
+            write(root / "execution.json", {"schema": 1, "run_id": admission["run_id"],
+                  "scenario": scenario, "autonomous": True, "interventions": []})
+            result["status"] = "driver_error"
+            rc = drive_before(scenario, root, DEADLINE - (time.time() - start_time))
+            result["driver_exit"] = rc
+            result["status"] = "pending_verification" if rc == 0 else "driver_error"
+    except (TimeoutError, subprocess.TimeoutExpired):
+        result["status"] = "timeout"
+    except Exception:
+        (root / "attempt-error.log").write_text(traceback.format_exc())
+    finally:
+        try:
+            if not (root / "stop.json").is_file():
+                stop(root, entry)
+        except Exception:
+            (root / "stop-error.log").write_text(traceback.format_exc())
+    if admission:
+        result["run_id"] = admission["run_id"]
+        try:
+            verified = verify_trial(root, admission_path)
+            result["verification"] = verified
+            result["cleanup"] = verified["cleanup"]
+            if result["status"] == "pending_verification" or (
+                result["status"] == "driver_error" and verified["status"] in ("wrong_result", "intervened")
+            ):
+                result["status"] = verified["status"]
+                result["passed"] = verified["passed"]
+        except Exception:
+            (root / "verify-error.log").write_text(traceback.format_exc())
+            if result["status"] == "pending_verification":
+                result["status"] = "invalid"
+        try:
+            result["observations"] = observe(root, admission["run_id"])
+        except Exception:
+            (root / "observation-error.log").write_text(traceback.format_exc())
+            result["observations"] = {"scope": "unavailable"}
+    if result["cleanup"] != "confirmed":
+        # A failed scenario may have exited before its semantics could be assessed.
+        # Admission capacity still depends on the actual shutdown of this host.
+        try:
+            stopped = read(root / "stop.json")["result"]["value"]
+            started = read(root / "init.json")["result"]["value"]
+            if (stopped["kind"] == "stopped" and stopped["run_id"] == started["run_id"]
+                and stopped["run_root"] == started["run_root"]
+                and all(stopped["cleanup"][key] is True for key in
+                        ("host_service_stopped", "host_lease_released", "compiler_retired", "tmux_removed"))):
+                result["capacity_released"] = True
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
+    result["elapsed_seconds"] = round(time.time() - result["started"], 3)
+    write(result_path, result)
+    print(f"{key} {result['status']} ({result['elapsed_seconds']}s)", file=sys.stderr, flush=True)
+    return result
+
+
+def frozen_inputs(package_path, config, seed):
+    package = read(package_path)
+    repo = CLI.parents[1]
+    source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True)
+    if dirty or package["source"] != source:
+        raise ValueError("campaign requires the clean source revision selected by the build receipt")
+    descriptor = Path(package["descriptor"])
+    entry = Path(package["entrypoint"]).resolve(strict=True)
+    active = entry.parents[1] / "share/exomonad/runtime-inputs.json"
+    if digest(descriptor) != package["sha256"] or digest(active) != package["sha256"]:
+        raise ValueError("production descriptor differs from the supplied build receipt")
+    return {"schema": 1, "source": source, "descriptor_sha256": package["sha256"],
+            "config_sha256": digest(config), "entrypoint": str(entry),
+            "deadline_seconds": DEADLINE, "seed": seed, "slots": schedule(seed)}
+
+
+def run_campaign(campaign, package_path, config, seed):
+    campaign.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (campaign / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        selection = frozen_inputs(package_path, config, seed)
+        manifest = campaign / "campaign.json"
+        if manifest.exists():
+            if read(manifest) != selection:
+                raise ValueError("existing campaign has different frozen inputs")
+        else:
+            for subdir in ("trials", "admissions"):
+                (campaign / subdir).mkdir(exist_ok=True)
+            package = read(package_path)
+            descriptor = campaign / "package-descriptor.json"
+            shutil.copyfile(package["descriptor"], descriptor)
+            write(campaign / "package.json", {**package, "descriptor": str(descriptor)})
+            write(manifest, selection)
+        entry = Path(selection["entrypoint"])
+
+        def execute(slot):
+            result = run_slot(campaign, slot, entry, config)
+            if ((campaign / "trials" / slot["slot"] / "init.json").exists()
+                and result["cleanup"] != "confirmed" and not result.get("capacity_released")):
+                raise RuntimeError(f"{slot['slot']} has unconfirmed host shutdown. See its stop receipt.")
+
+        # Finish each block before its successor. Keep at most two admitted slots,
+        # including cleanup. Only schedule the next pair once both have stopped.
+        for block in range(1, BLOCKS + 1):
+            rows = [slot for slot in selection["slots"] if slot["block"] == block]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for i in range(0, len(rows), 2):
+                    list(pool.map(execute, rows[i:i + 2]))
+
+
+def report(campaign):
+    manifest = read(campaign / "campaign.json")
+    slots = []
+    totals = {case: Counter() for case in SCENARIOS}
+    for slot in manifest["slots"]:
+        root = campaign / "trials" / slot["slot"]
+        path = root / "result.json"
+        result = read(path) if path.exists() else {
+            **slot, "status": "unfinished" if root.exists() else "not_started", "passed": False}
+        slots.append(result)
+        counts = totals[slot["scenario"]]
+        counts["planned"] += 1
+        counts["verified_autonomous_passes"] += int(result["passed"])
+        counts[result["status"]] += 1
+        if "started" in result:
+            counts["attempted"] += 1
+            counts["unconfirmed_cleanup"] += int(result["cleanup"] != "confirmed")
+    return {"source": manifest["source"], "by_scenario": totals, "slots": slots}
