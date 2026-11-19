@@ -7445,6 +7445,12 @@ mod tests {
                         ledger,
                         "CheckedTiny",
                         warm,
+                        [
+                            "source_frontend",
+                            "finalized_core",
+                            "prepared_body",
+                            "raw_projection",
+                        ],
                     ))
                     .unwrap();
             };

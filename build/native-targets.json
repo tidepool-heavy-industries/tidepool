@@ -3535,7 +3535,7 @@
           ]
         },
         "//tidepool/runtime:runtime_checked_cache_test": {
-          "family": "owned",
+          "family": "world_component",
           "tests": [
             "session::turn::tests::empty_checked_context_reuses_immutable_support_and_invalidates_changed_source"
           ]
@@ -3906,6 +3906,7 @@
               "exact": [],
               "exclude_exact": [
                 "session::turn::scaling_tests::checked_cell_retained_policy_reuses_finalized_dependencies",
+                "session::turn::tests::empty_checked_context_reuses_immutable_support_and_invalidates_changed_source",
                 "session::turn::tests::runtime_classification_refuses_unknown_or_mismatched_deployment_before_worker_body",
                 "session::turn::tests::classify_block_empty_items_short_circuits_without_spawning",
                 "session::turn::tests::run_turn_does_not_retry_template_after_configured_endpoint_failure",
@@ -4042,7 +4043,8 @@
             "isolation": "delegated",
             "members": {
               "exact": [
-                "session::turn::scaling_tests::checked_cell_retained_policy_reuses_finalized_dependencies"
+                "session::turn::scaling_tests::checked_cell_retained_policy_reuses_finalized_dependencies",
+                "session::turn::tests::empty_checked_context_reuses_immutable_support_and_invalidates_changed_source"
               ],
               "exclude_exact": [],
               "exclude_modules": [],

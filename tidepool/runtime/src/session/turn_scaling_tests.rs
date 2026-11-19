@@ -4449,6 +4449,7 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
                 ledger,
                 "SessionBodyDemandSupport",
                 false,
+                ["source_frontend", "finalized_core"],
             ))
             .unwrap();
     };
@@ -4472,7 +4473,12 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
             "the checked stage must demand the genuine retained seed"
         );
         assert_eq!(
-            &assert_dependency_work(ledger, "SessionBodyDemandSupport", true),
+            &assert_dependency_work(
+                ledger,
+                "SessionBodyDemandSupport",
+                true,
+                ["source_frontend", "finalized_core"]
+            ),
             cold_version.get().unwrap()
         );
     };
@@ -4496,15 +4502,19 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
         .is_some());
 }
 
-pub(super) fn assert_dependency_work(ledger: &str, module: &str, warm: bool) -> String {
+pub(super) fn assert_dependency_work<const N: usize>(
+    ledger: &str,
+    module: &str,
+    warm: bool,
+    stages: [&str; N],
+) -> [String; N] {
     let rows = ledger
         .lines()
         .filter_map(|line| line.strip_prefix("tidepool-reuse "))
         .map(|row| serde_json::from_str::<serde_json::Value>(row).unwrap())
         .filter(|row| row["unit"] == "main" && row["module"] == module)
         .collect::<Vec<_>>();
-    let mut version = None;
-    for stage in ["source_frontend", "finalized_core"] {
+    stages.map(|stage| {
         let completed = rows
             .iter()
             .filter(|row| {
@@ -4517,16 +4527,19 @@ pub(super) fn assert_dependency_work(ledger: &str, module: &str, warm: bool) -> 
         assert_eq!(row["decision"], if warm { "hit" } else { "work" }, "{row}");
         assert_eq!(
             row["reason"],
-            if warm { "matched" } else { "absent" },
+            if warm {
+                "matched"
+            } else if stage == "raw_projection" {
+                "recovery"
+            } else {
+                "absent"
+            },
             "{row}"
         );
         let observed = row["version"].as_str().unwrap();
         assert!(!observed.is_empty());
-        if let Some(previous) = version.replace(observed) {
-            assert_eq!(previous, observed);
-        }
-    }
-    version.unwrap().to_owned()
+        observed.to_owned()
+    })
 }
 
 /// Real retained values and a callable cross the checked-cell compiler boundary.

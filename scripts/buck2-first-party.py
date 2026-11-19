@@ -1152,7 +1152,10 @@ def unit_families(package, target):
         active_inputs = rooted_runtime_inputs(base)
         active_inputs.env.update({"TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES": "0", "TIDEPOOL_TEST_TRACE_PROFILE": "full"})
         world_components = "session::turn::scaling_tests::typed_segment_tests::world_component_controls"
-        retained_policy = "session::turn::scaling_tests::checked_cell_retained_policy_reuses_finalized_dependencies"
+        dependency_work = [
+            "session::turn::scaling_tests::checked_cell_retained_policy_reuses_finalized_dependencies",
+            "session::turn::tests::empty_checked_context_reuses_immutable_support_and_invalidates_changed_source",
+        ]
         world_component_inputs = rooted_runtime_inputs(base)
         world_component_inputs.env["TIDEPOOL_TEST_TRACE_PROFILE"] = "full"
         direct_measurements = "session::turn::scaling_tests::direct_measurements"
@@ -1164,9 +1167,9 @@ def unit_families(package, target):
             "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": pure, "exact": compiler_free}),
             "direct": TestFamily(CompilerOwnership.PORTABLE, base, {"exact": [metadata]}),
             "cold_workers": TestFamily(CompilerOwnership.OWNED_ROOTED, cold_worker_inputs(base), {"exact": [hidden_join]}, delegated=True),
-            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": ["session", "retained_core_receive_tests", "tests"], "exclude_exact": [retained_policy, *compiler_free, metadata, hidden_join], "exclude_modules": ["session::render", "session::binding_table", observer, fresh, active_only, world_components, direct_measurements, durable_measurements, packet_replay]}, delegated=True),
+            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": ["session", "retained_core_receive_tests", "tests"], "exclude_exact": [*dependency_work, *compiler_free, metadata, hidden_join], "exclude_modules": ["session::render", "session::binding_table", observer, fresh, active_only, world_components, direct_measurements, durable_measurements, packet_replay]}, delegated=True),
             "active_only": TestFamily(CompilerOwnership.OWNED_ROOTED, active_inputs, {"modules": [active_only]}, delegated=True),
-            "world_component": TestFamily(CompilerOwnership.OWNED_ROOTED, world_component_inputs, {"modules": [world_components], "exact": [retained_policy]}, delegated=True),
+            "world_component": TestFamily(CompilerOwnership.OWNED_ROOTED, world_component_inputs, {"modules": [world_components], "exact": dependency_work}, delegated=True),
             "direct_measurements": TestFamily(CompilerOwnership.PORTABLE, base, {"modules": [direct_measurements]}, FamilyDisposition.MANUAL),
             "durable_measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, durable_inputs, {"modules": [durable_measurements]}, FamilyDisposition.MANUAL, True),
             "packet_replay": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": [packet_replay]}, FamilyDisposition.MANUAL),
