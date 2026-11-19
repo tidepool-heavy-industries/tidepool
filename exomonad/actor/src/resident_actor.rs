@@ -4526,33 +4526,30 @@ impl<H, O> ResidentKernelBehavior<H, O> {
                 });
             }
         }
-        let admitted_source = if current_builtin {
-            // Builtins inspect current state;
-            // they acquire no compilation authority from this admission.
-            installed_tools
-                .as_ref()
-                .map_or_else(crate::CheckpointSourceLayer::default, |lease| {
-                    lease.source().clone()
-                })
+        let (admitted_source, compilation_authority) = if current_builtin {
+            // Builtins inspect current state; they acquire no compilation authority.
+            (
+                installed_tools
+                    .as_ref()
+                    .map_or_else(crate::CheckpointSourceLayer::default, |lease| {
+                        lease.source().clone()
+                    }),
+                None,
+            )
         } else {
-            installed_tools.as_ref().ok_or_else(|| KernelInvocationFailure::Rejected {
+            let snapshot = issued.as_ref().ok_or_else(|| KernelInvocationFailure::Rejected {
                 receipts: Vec::new(),
                 actor: context.actor,
                 detail: "cannot admit exact source layer: the source installation is unavailable; repair it with reload".into(),
                 diagnostic: None,
-            })?.source().clone()
-        };
-        let compilation_authority = if current_builtin {
-            None
-        } else {
-            let (selected, authority) = WorkbenchCompilationAuthority::admit(
+            })?;
+            let (selected, authority) = WorkbenchCompilationAuthority::admit_request(
                 context,
-                admitted_source.clone(),
-                installed_tools.cloned(),
+                snapshot,
                 self.environment.source_layers.as_ref(),
             )?;
             context = selected;
-            Some(authority)
+            (authority.source().clone(), Some(authority))
         };
         let public_owner = if let Some(generation) = &issued_generation {
             generation.public_owner().clone()

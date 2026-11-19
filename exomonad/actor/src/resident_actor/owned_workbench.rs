@@ -36,6 +36,23 @@ impl WorkbenchCompilationAuthority {
             .1
     }
 
+    pub(crate) fn admit_request(
+        context: ActorSessionContext,
+        request: &crate::resident_workbench::ActorRequestSnapshot,
+        layers: Option<&crate::ActorSourceLayerResolver>,
+    ) -> Result<(ActorSessionContext, Arc<Self>), KernelInvocationFailure> {
+        let installed = request.installation();
+        let (mut context, authority) = Self::admit(
+            context,
+            installed.source().clone(),
+            Some(installed.clone()),
+            layers,
+        )?;
+        context.bootstrap_source =
+            crate::resident_workbench::generation_admission::BootstrapSourceSelection::from_snapshot(request);
+        Ok((context, authority))
+    }
+
     pub(crate) fn admit(
         context: ActorSessionContext,
         source: crate::CheckpointSourceLayer,
@@ -3280,6 +3297,96 @@ mod authority_tests {
         assert!(weak.upgrade().is_some());
         drop(authority);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn operator_child_retains_the_installed_bootstrap_capsule_and_scope() {
+        use crate::resident_workbench::generation_admission::GenerationAdmissionError;
+        let mut machine = tidepool_runtime::session::ResidentSession::unbootstrapped(
+            frunk::HNil,
+            tidepool_mcp::CapturedOutput::new(),
+            1024,
+            None,
+        );
+        let actor = crate::ActorRef::first(crate::ActorId(8));
+        let placement = crate::ActorPlacement {
+            session: tidepool_repr::SessionId(1),
+            resource_scope: tidepool_codegen::suspension::RealmId::fresh(),
+            lexical_scope: machine.mint_isolated_scope(),
+        };
+        let operator = crate::ActorDescriptor::new("operator", placement)
+            .admit_independent_world()
+            .session_context(actor);
+        operator
+            .source_dependency()
+            .adopt_final_scope(&mut machine, placement.lexical_scope)
+            .unwrap();
+        let original_scope = operator.source_dependency().source_lease().unwrap();
+        let issuer = crate::SourceLayerIssuer::default();
+        let owner = Arc::new(SourceOwner {
+            identities: vec!["operator".into()],
+            roots: Vec::new(),
+        });
+        let retained = Arc::downgrade(&owner);
+        let capsule = issuer.issue(owner);
+        let layers: crate::ActorSourceLayerResolver = Arc::new(SourceService(issuer));
+        let installation = crate::InstalledToolLease::new(actor, capsule.clone(), None)
+            .with_source_dependency(operator.source_dependency());
+        let other = crate::ActorDescriptor::new("different bootstrap", placement)
+            .admit_independent_world()
+            .session_context(actor);
+        other
+            .source_dependency()
+            .adopt_final_scope(&mut machine, placement.lexical_scope)
+            .unwrap();
+        use crate::resident_workbench::ActorRequestSnapshot;
+        assert!(matches!(
+            operator.claim_child_source(),
+            Err(GenerationAdmissionError::BootstrapUnavailable)
+        ));
+        for (context, snapshot) in [
+            (other, ActorRequestSnapshot::Bootstrap(installation.clone())),
+            (
+                operator.clone(),
+                ActorRequestSnapshot::SourceCallback(installation.clone()),
+            ),
+        ] {
+            let (selected, _) =
+                WorkbenchCompilationAuthority::admit_request(context, &snapshot, Some(&layers))
+                    .unwrap();
+            assert!(matches!(
+                selected.claim_child_source(),
+                Err(GenerationAdmissionError::BootstrapUnavailable)
+            ));
+        }
+        let (selected, authority) = WorkbenchCompilationAuthority::admit_request(
+            operator,
+            &ActorRequestSnapshot::Bootstrap(installation),
+            Some(&layers),
+        )
+        .unwrap();
+        drop(capsule);
+        let (claim, prerequisite) = selected.claim_child_source().unwrap();
+        let child_placement = crate::ActorPlacement {
+            lexical_scope: machine.mint_isolated_scope(),
+            ..placement
+        };
+        let child = crate::ActorDescriptor::new("record", child_placement)
+            .admit_dependent_world(prerequisite)
+            .session_context(crate::ActorRef::first(crate::ActorId(9)));
+        child
+            .source_dependency()
+            .adopt_final_scope(&mut machine, child_placement.lexical_scope)
+            .unwrap();
+        drop((claim, selected, authority));
+        assert!(retained.upgrade().is_some());
+        let (_, nested) = child.claim_child_source().unwrap();
+        let fence = original_scope.source_admission().fence().unwrap();
+        assert!(
+            matches!(nested.runtime_lease().admit_source(), Err(GenerationAdmissionError::Closed { scope, .. }) if scope == placement.lexical_scope)
+        );
+        drop((fence, nested, child));
+        assert!(retained.upgrade().is_none());
     }
 
     #[test]

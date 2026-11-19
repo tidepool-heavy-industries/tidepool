@@ -650,6 +650,7 @@ impl SourceDependency {
     /// published a notebook generation of its own.
     pub(crate) fn claim_child_prerequisite(
         &self,
+        installation: Option<&BootstrapSourceSelection>,
     ) -> Result<(SourceClaim, SourcePrerequisite), GenerationAdmissionError> {
         match self {
             Self::Generation(generation) => Ok((self.claim()?, generation.clone().into())),
@@ -662,12 +663,18 @@ impl SourceDependency {
                 let prerequisite = match &world.0.state.lock().phase {
                     WorldPhase::Bound(generation) => generation.clone().into(),
                     WorldPhase::Bootstrap => {
-                        let parent = world
-                            .prerequisite()
-                            .as_ref()
-                            .ok_or(GenerationAdmissionError::BootstrapUnavailable)?;
+                        let origin = match world.prerequisite() {
+                            Some(parent) => parent.origin.clone(),
+                            None => SourceOrigin::Bootstrap {
+                                _source: installation
+                                    .filter(|selected| &selected.world == world)
+                                    .ok_or(GenerationAdmissionError::BootstrapUnavailable)?
+                                    .source
+                                    .clone(),
+                            },
+                        };
                         SourcePrerequisite {
-                            generation: parent.generation.clone(),
+                            origin,
                             scope: scope.clone(),
                         }
                     }
@@ -725,24 +732,70 @@ impl SourceDependency {
 #[derive(Clone)]
 pub(crate) struct GenerationDependency(Arc<GenerationAdmissionOwner>);
 
+/// Frozen workbench source paired with the bootstrap World that installed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BootstrapSourceSelection {
+    world: BootstrapWorld,
+    source: crate::CheckpointSourceLayer,
+}
+
+impl BootstrapSourceSelection {
+    pub(crate) fn from_snapshot(snapshot: &super::ActorRequestSnapshot) -> Option<Self> {
+        let super::ActorRequestSnapshot::Bootstrap(installation) = snapshot else {
+            return None;
+        };
+        match installation.source_dependency() {
+            SourceDependency::World(world)
+                if world.prerequisite().is_none() && installation.source().is_owned() =>
+            {
+                Some(Self {
+                    world: world.clone(),
+                    source: installation.source().clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Source custody for an authored child. The runtime scope includes each
-/// enclosing actor's gate; the published generation retains its source layer.
+/// enclosing actor's gate. The origin retains the issuing installation's layer.
 #[derive(Clone, Debug)]
 pub(crate) struct SourcePrerequisite {
-    generation: GenerationDependency,
+    origin: SourceOrigin,
     scope: Arc<tidepool_runtime::session::RuntimeLexicalScopeLease>,
+}
+
+#[derive(Debug, Clone)]
+enum SourceOrigin {
+    Published {
+        _generation: GenerationDependency,
+    },
+    Bootstrap {
+        _source: crate::CheckpointSourceLayer,
+    },
 }
 
 impl From<GenerationDependency> for SourcePrerequisite {
     fn from(generation: GenerationDependency) -> Self {
         Self {
             scope: generation.runtime_lease().clone(),
-            generation,
+            origin: SourceOrigin::Published {
+                _generation: generation,
+            },
         }
     }
 }
 
 impl SourcePrerequisite {
+    #[cfg(test)]
+    fn published_generation(&self) -> &GenerationDependency {
+        match &self.origin {
+            SourceOrigin::Published { _generation } => _generation,
+            SourceOrigin::Bootstrap { .. } => panic!("expected published generation"),
+        }
+    }
+
     pub(crate) fn runtime_lease(
         &self,
     ) -> &Arc<tidepool_runtime::session::RuntimeLexicalScopeLease> {
@@ -2726,7 +2779,7 @@ mod tests {
                 .as_ref()
                 .unwrap();
             let mut owner = fixture.reserve(tidepool_runtime::session::PublicationDecision::new());
-            let parent_fence = parent.generation.fence().unwrap();
+            let parent_fence = parent.published_generation().fence().unwrap();
             assert!(parent_fence.pending_claims() > 0);
             assert!(owner
                 .visibility()
@@ -3075,10 +3128,10 @@ mod tests {
         publication.visible(&first);
         publication.confirmed();
         assert!(alias
-            .claim_child_prerequisite()
+            .claim_child_prerequisite(None)
             .unwrap()
             .1
-            .generation
+            .published_generation()
             .same_owner(&first));
         let next = generation(
             &mut session,
@@ -3317,7 +3370,7 @@ mod tests {
         assert!(SourceDependency::Generation(next).claim().is_err());
         drop(SourceDependency::Generation(independent).claim().unwrap());
         assert!(SourceDependency::World(BootstrapWorld::new(None))
-            .claim_child_prerequisite()
+            .claim_child_prerequisite(None)
             .is_err());
     }
 
@@ -3328,7 +3381,7 @@ mod tests {
         let record = BootstrapWorld::new(Some(root.clone().into()));
         let source = SourceDependency::World(record.clone());
         assert!(matches!(
-            source.claim_child_prerequisite(),
+            source.claim_child_prerequisite(None),
             Err(GenerationAdmissionError::BootstrapUnavailable)
         ));
         let placement = history.session.mint_isolated_scope();
@@ -3337,7 +3390,7 @@ mod tests {
             .adopt_initial_notebook_scope_with_source(placement, Some(root.runtime_lease().clone()))
             .unwrap();
         record.adopt_scope(record_scope.clone()).unwrap();
-        let (claim, prerequisite) = source.claim_child_prerequisite().unwrap();
+        let (claim, prerequisite) = source.claim_child_prerequisite(None).unwrap();
         let nested = generation(
             &mut history,
             NotebookGenerationId::INITIAL,
@@ -3365,7 +3418,7 @@ mod tests {
             ));
         }
         assert!(matches!(
-            source.claim_child_prerequisite(),
+            source.claim_child_prerequisite(None),
             Err(GenerationAdmissionError::Closed { scope, .. }) if scope == record_scope.scope()
         ));
         drop(root.runtime_lease().admit_source().unwrap());
@@ -3380,7 +3433,7 @@ mod tests {
         assert_eq!(history.session.retire_scope(placement).scopes_retired, 1);
         for generation in [nested, replacement] {
             assert!(matches!(
-                SourceDependency::Generation(generation).claim_child_prerequisite(),
+                SourceDependency::Generation(generation).claim_child_prerequisite(None),
                 Err(GenerationAdmissionError::StaleSourceLease)
             ));
         }
@@ -3634,7 +3687,7 @@ mod tests {
         assert!(Arc::ptr_eq(&state.current_generation().unwrap(), &expected));
         let external = expected.dependency().prerequisite().as_ref().unwrap();
         assert_eq!(
-            external.generation.actor(),
+            external.published_generation().actor(),
             crate::ActorRef::first(crate::ActorId(99))
         );
         let inherited = prepared
@@ -3646,7 +3699,9 @@ mod tests {
             .prerequisite()
             .as_ref()
             .unwrap();
-        assert!(inherited.generation.same_owner(&external.generation));
+        assert!(inherited
+            .published_generation()
+            .same_owner(external.published_generation()));
         assert!(Arc::ptr_eq(&inherited.scope, &external.scope));
         let (directory, directory_task) = crate::LocalActorDirectory::start().await.unwrap();
         let (start_entered, starting) = tokio::sync::oneshot::channel();

@@ -984,6 +984,8 @@ pub enum ActorCompileViewError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActorSessionContext {
     pub(crate) source_dependency: crate::resident_workbench::generation_admission::SourceDependency,
+    pub(crate) bootstrap_source:
+        Option<crate::resident_workbench::generation_admission::BootstrapSourceSelection>,
     pub actor: ActorRef,
     pub placement: ActorPlacement,
     pub effect_policy: EffectRunPolicy,
@@ -1005,12 +1007,26 @@ impl ActorSessionContext {
     ) -> &crate::resident_workbench::generation_admission::SourceDependency {
         &self.source_dependency
     }
+    pub(crate) fn claim_child_source(
+        &self,
+    ) -> Result<
+        (
+            crate::resident_workbench::generation_admission::SourceClaim,
+            crate::resident_workbench::generation_admission::SourcePrerequisite,
+        ),
+        crate::resident_workbench::generation_admission::GenerationAdmissionError,
+    > {
+        self.source_dependency
+            .claim_child_prerequisite(self.bootstrap_source.as_ref())
+    }
+
     /// Select the immutable revision paths captured for an issued workbench
     /// request. Actor authority and lexical placement remain unchanged.
     pub(crate) fn with_issued_source(
         mut self,
         source: &CheckpointSourceLayer,
     ) -> Result<Self, ActorCompileViewError> {
+        self.bootstrap_source = None;
         if !source.is_owned() && !self.source_layer.is_empty() {
             return Err(ActorCompileViewError::UnownedSourceLayer);
         }

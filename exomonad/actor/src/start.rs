@@ -329,9 +329,7 @@ impl ResidentActorStart {
         H: DispatchEffect<O> + Send,
         O: OutputSink + Sync,
     {
-        let (_source_claim, prerequisite) = actor_context
-            .source_dependency()
-            .claim_child_prerequisite()?;
+        let (_source_claim, prerequisite) = actor_context.claim_child_source()?;
         let ActorStartRequest {
             model_permissions,
             label,

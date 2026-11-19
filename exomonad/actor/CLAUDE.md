@@ -46,9 +46,10 @@ issued selections retain their original source, context, public owner and
 implementation. Retained selection is not fresh source authority: compile,
 installation and resource-registration consumers preserve the original dependency
 through callback transfer and recheck its owner. The actual capture issuer gives
-each actor one bootstrap world. A typed child retains the selected ancestor
-generation and the capturing actor's live scope, including when that actor has
-yet to publish its own notebook. First visible publication binds old bootstrap
+each actor one bootstrap world. A typed child retains the capturing actor's
+live scope and its selected source. An independent operator's admitted
+installation supplies its frozen source before its first notebook publication.
+A descendant of a published notebook retains that generation. First visible publication binds old bootstrap
 aliases once. A generic
 descriptor or missing generation cannot issue independent authority.
 The native status control reserves its name at authored endpoint admission.

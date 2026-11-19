@@ -481,6 +481,7 @@ impl ActorDescriptor {
     pub fn session_context(&self, actor: ActorRef) -> ActorSessionContext {
         ActorSessionContext {
             source_dependency: self.source_dependency.clone(),
+            bootstrap_source: None,
             actor,
             placement: self.placement,
             effect_policy: self.effect_policy,
