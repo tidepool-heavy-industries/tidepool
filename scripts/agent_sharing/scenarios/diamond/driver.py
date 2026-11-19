@@ -107,16 +107,18 @@ def effect_id(effect):
     return (effect["execution"], int(effect["inputUnitIndex"]), int(effect["effectOrdinal"]))
 
 
-def witnesses(calls, expression, effect):
-    found = []
+def _edges(calls, expression, effect):
     for source, operation, body, _ in calls:
         for part in body["items"]:
             if not matching_statement(source, part, expression):
                 continue
             for edge in part.get("operations", []):
                 if edge["effect"] == effect and edge["disposition"] == "committed":
-                    found.append((operation, effect_id(edge["id"])))
-    return found
+                    yield operation, edge
+
+
+def witnesses(calls, expression, effect):
+    return [(operation, effect_id(edge["id"])) for operation, edge in _edges(calls, expression, effect)]
 
 
 def awaited_binding(calls, statement, names):
@@ -132,15 +134,53 @@ def awaited_binding(calls, statement, names):
     return operation, effects[0]
 
 
+def published_display(edge, row, origin):
+    """Join a committed native display publication to its available stored page."""
+    try:
+        native = edge["display"]
+        published = edge["displayPublication"]
+        publication = published["publication"]
+        reference, emission = row["reference"], row["emission"]
+        page, page_id = emission["page"], emission["id"]
+        sequence = int(reference["sequence"])
+        ordinal = int(page_id["pageOrdinal"])
+        identity = [int(origin["nativeActor"]), int(origin["incarnation"]), int(page_id["displaySlot"])]
+        owned = {"run": origin["run"], "sequence": sequence}
+        require(sequence > 0 and ordinal > 0 and min(identity) > 0, "invalid display identifiers")
+        require(reference["origin"] == emission["origin"] == origin, "display Store origin mismatch")
+        require(published["status"] == "published" and native["output"] == published["output"] == owned,
+                "native display publication and Store reference differ")
+        require(native["identity"] == publication["display"] == identity
+                and publication["pageOrdinal"] == ordinal, "native display and Store page identity differ")
+        require(native["unavailable"] is False and page["unavailable"] is False
+                and isinstance(page["text"], str) and page["text"] == native["text"],
+                "native display and available Store text differ")
+        return page["text"]
+    except (KeyError, TypeError, OverflowError) as error:
+        raise ValueError("malformed native display or Store page") from error
+
+
 def displays(calls, expression, output, actor):
-    ids = {key for _, key in witnesses(calls, expression, "display")}
+    edges = {}
+    for _, edge in _edges(calls, expression, "display"):
+        key = effect_id(edge["id"])
+        require(key not in edges, "duplicate native display effect")
+        edges[key] = edge
     selected = []
+    seen = set()
     for row in output:
         emission = row["emission"]
         require(emission["origin"] == actor["outputOrigin"], "display from different actor")
-        if emission["execution"].get("kind") == "notebook" and effect_id(emission["execution"]) in ids:
-            selected.append((emission["page"]["text"], effect_id(emission["execution"])))
-    require(selected, f"no matched display for {expression}")
+        if emission["execution"].get("kind") != "notebook":
+            continue
+        key = effect_id(emission["execution"])
+        if key not in edges:
+            continue
+        require(key not in seen, "duplicate stored display for one native effect")
+        seen.add(key)
+        text = published_display(edges[key], row, actor["outputOrigin"])
+        selected.append((text, key))
+    require(selected and seen == set(edges), f"missing stored display for {expression}")
     return selected
 
 
