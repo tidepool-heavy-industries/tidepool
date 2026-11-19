@@ -348,10 +348,16 @@ impl std::ops::Deref for CandidateProduct {
 }
 
 #[derive(Debug)]
+pub(crate) struct CandidateNativeCensus {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) package_interfaces: crate::certified_products::PackageInterfaceCustody,
+}
+
+#[derive(Debug)]
 pub(crate) struct CandidateBundle {
     pub owner: CachedHomeOwner,
     pub product: CandidateProduct,
-    pub(crate) owned_native_census: Vec<u8>,
+    pub(crate) native_census: CandidateNativeCensus,
     pub source: PathBuf,
     pub source_sha256: String,
     pub iface_path: PathBuf,
@@ -365,14 +371,6 @@ pub(crate) struct CandidateBundle {
     pub original_execution: Option<OriginalCandidateExecution>,
     pub original_module_interface: crate::certified_products::CertifiedModuleInterface,
     pub(crate) execution_admitted: bool,
-}
-
-impl CandidateBundle {
-    fn native_census_bytes(&self) -> &[u8] {
-        match &self.product.bytes {
-            CandidateProductBytes::Owned(_) => &self.owned_native_census,
-        }
-    }
 }
 
 /// Certified candidate facts used by admission and retained native availability.
@@ -2726,14 +2724,17 @@ fn prepare_records<R: Into<CandidateRecord>>(
         let (certificate_path, certificate_sha256, core_path, core_sha256) =
             (scratch.join(&reference.certificate_path), reference.certificate_sha256,
              scratch.join(&core.path), core.sha256);
-        let owned_native_census = match &mut record.record {
-            CandidateRecord::Encoded(record) => std::mem::take(&mut record.data.original_certification),
+        let native_census = match &mut record.record {
+            CandidateRecord::Encoded(record) => CandidateNativeCensus {
+                bytes: std::mem::take(&mut record.data.original_certification),
+                package_interfaces: record.package_interfaces.take()?,
+            },
         };
         let census_path = scratch.join(format!("candidate-{}.census", hex(&owner.module_version.0)));
-        tidepool_atomic_write::write_best_effort(&census_path, &owned_native_census).ok()?;
-        let census_sha256 = Sha256::digest(&owned_native_census).into();
+        tidepool_atomic_write::write_best_effort(&census_path, &native_census.bytes).ok()?;
+        let census_sha256 = Sha256::digest(&native_census.bytes).into();
         let bundle = CandidateBundle {
-            owned_native_census,
+            native_census,
             owner: owner.clone(),
             product: record.record.product(product),
             source: record.source.clone(),
@@ -2912,7 +2913,7 @@ fn candidate_owned_acquisition(
         let mut payloads = canonical.compiler_type_transport(u64::MAX)?;
         payloads.push((
             Kind::Census,
-            OwnedInputPayload::from_bytes(Arc::from(bundle.native_census_bytes()))?,
+            OwnedInputPayload::from_bytes(Arc::from(bundle.native_census.bytes.as_slice()))?,
         ));
         payloads.push((
             Kind::Native,
@@ -3597,7 +3598,10 @@ pub(crate) mod tests {
         let make_bundle = |owner: CachedHomeOwner, proof: bool| CandidateBundle {
             owner,
             product: CandidateProduct::decode(record.products.clone()).unwrap(),
-            owned_native_census: record.original_certification.clone(),
+            native_census: CandidateNativeCensus {
+                bytes: record.original_certification.clone(),
+                package_interfaces: record.package_interfaces.as_ref().unwrap().clone(),
+            },
             source: record.source.clone(),
             source_sha256: record.source_sha256.clone(),
             iface_path: root.path().join("fixture.hi"),

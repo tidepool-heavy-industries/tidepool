@@ -9205,19 +9205,36 @@ mod module_product_tests {
         std::fs::write(&source, "module PackageConsumer where\nimport Data.Char (toUpper)\n{-# NOINLINE convert #-}\nconvert :: Char -> Char\nconvert c = toUpper c\n").unwrap();
         let include = [root.path().to_path_buf()];
         let compile = |suffix| {
-            let wrapper = format!("module Wrapper where\nimport PackageConsumer\nvalue = convert 'a'\n-- {suffix}\n");
-            crate::artifacts::test_support::compile_targets(&wrapper, &["value"], &include, |_, _, _| {})
+            let wrapper = format!(
+                "module Wrapper where\nimport PackageConsumer\nvalue = convert 'a'\n-- {suffix}\n"
+            );
+            crate::artifacts::test_support::compile_targets(
+                &wrapper,
+                &["value"],
+                &include,
+                |_, _, _| {},
+            )
         };
         let first = compile(1).unwrap();
-        assert!(first.certified_groups.iter().any(|group|
-            group.owner().module == "PackageConsumer" && group.origin() == ProductOrigin::Fresh));
-        let product = first.recovery_products.iter().find(|product|
-            product.owner().module == "PackageConsumer").unwrap();
+        assert!(first
+            .certified_groups
+            .iter()
+            .any(|group| group.owner().module == "PackageConsumer"
+                && group.origin() == ProductOrigin::Fresh));
+        let product = first
+            .recovery_products
+            .iter()
+            .find(|product| product.owner().module == "PackageConsumer")
+            .unwrap();
         let selected = certified_products::inherited_package_witnesses_with_validation(
             std::slice::from_ref(product),
             &mut crate::recovery_artifacts::PackageInterfaceValidation::default(),
-        ).unwrap();
-        assert!(!selected.is_empty(), "producer must actually select package interfaces");
+        )
+        .unwrap();
+        assert!(
+            !selected.is_empty(),
+            "producer must actually select package interfaces"
+        );
         for witness in selected.values() {
             // Diagnostic mode can retain the issuing transaction's scratch.
             if witness.selected_path.exists() {
@@ -9225,9 +9242,13 @@ mod module_product_tests {
             }
         }
         drop(first);
-        let next = compile(2).expect("reopen cached HOME with its retained package interface tokens");
-        assert!(next.certified_groups.iter().any(|group|
-            group.owner().module == "PackageConsumer" && group.origin() == ProductOrigin::Cached));
+        let next =
+            compile(2).expect("reopen cached HOME with its retained package interface tokens");
+        assert!(next
+            .certified_groups
+            .iter()
+            .any(|group| group.owner().module == "PackageConsumer"
+                && group.origin() == ProductOrigin::Cached));
     }
 
     #[test]

@@ -5077,6 +5077,33 @@ fn verify_package_interface(
         .map_err(package_validation_error)
 }
 
+fn cached_package_imports(
+    bundle: &crate::module_candidates::CandidateBundle,
+    validation: &mut PackageInterfaceValidation,
+) -> CertResult<crate::recovery_artifacts::ValidatedPackageImports> {
+    let canonical = &bundle.original_module_interface;
+    if canonical.package_imports_bytes() != bundle.package_imports_bytes {
+        return Err(CertificationError::Mismatch(
+            "cached candidate package companion",
+        ));
+    }
+    let obligations = crate::recovery_artifacts::decode_package_import_obligations(
+        &bundle.package_imports_bytes,
+        &bundle.owner.unit,
+        &bundle.owner.module,
+        &bundle.owner.skinny_iface_sha256,
+        &bundle.package_imports_path,
+        validation,
+    )
+    .map_err(package_validation_error)?;
+    crate::recovery_artifacts::validate_package_imports_with_custody(
+        obligations,
+        canonical.package_interfaces(),
+        validation,
+    )
+    .map_err(package_validation_error)
+}
+
 pub(crate) fn package_validation_error(
     error: crate::recovery_artifacts::RecoveryArtifactError,
 ) -> CertificationError {
@@ -13959,15 +13986,7 @@ fn validate_exact_cached_closure_with_validation(
                 "cached candidate original source owner",
             ));
         };
-        let package_roots =
-            crate::recovery_artifacts::validate_package_import_evidence_with_validation(
-                &bundle.package_imports_bytes,
-                &key.0,
-                &key.1,
-                &bundle.owner.skinny_iface_sha256,
-                &bundle.package_imports_path,
-                package_validation,
-            )
+        let package_roots = cached_package_imports(bundle, package_validation)
             .map_err(|_| CertificationError::Mismatch("cached candidate package witness"))?;
         let mut ordinary_imports = Vec::new();
         for edge in &original.imports {
@@ -14487,9 +14506,10 @@ pub(crate) fn certify_products_with_validation(
                 let bundle = candidates
                     .and_then(|set| set.by_owner.get(&key))
                     .ok_or(CertificationError::Mismatch("selected candidate"))?;
-                let original = verify_home_witness_with_validation(
-                    &bundle.owned_native_census,
+                let original = verify_home_witness_with_custody(
+                    &bundle.native_census.bytes,
                     &bundle.owner,
+                    &bundle.native_census.package_interfaces,
                     validation,
                 )?;
                 if original.groups.len() != accepted.groups.len()
@@ -14542,15 +14562,7 @@ pub(crate) fn certify_products_with_validation(
                 {
                     return Err(CertificationError::StaleEvidence);
                 }
-                crate::recovery_artifacts::validate_package_imports_with_validation(
-                    &sidecar,
-                    &key.0,
-                    &key.1,
-                    &accepted.skinny_iface_sha256,
-                    &bundle.package_imports_path,
-                    validation,
-                )
-                .map_err(package_validation_error)?;
+                cached_package_imports(bundle, validation)?;
                 if ready_source_sha(final_evidence, &key.0, &key.1)? != accepted.source_sha256 {
                     return Err(CertificationError::Mismatch("candidate current source"));
                 }
@@ -33271,7 +33283,10 @@ pub(crate) mod tests {
             crate::module_candidates::CandidateBundle {
                 owner,
                 product: crate::module_candidates::CandidateProduct::decode(product_bytes).unwrap(),
-                owned_native_census: recovery.certification_bytes().to_vec(),
+                native_census: crate::module_candidates::CandidateNativeCensus {
+                    bytes: recovery.certification_bytes().to_vec(),
+                    package_interfaces: recovery.original_native().package_interfaces().clone(),
+                },
                 source,
                 source_sha256: hex(&accepted.source_sha256),
                 iface_path: interface_path,
