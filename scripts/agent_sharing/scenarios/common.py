@@ -12,6 +12,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, build_opener, ProxyHandler
 import uuid
 
+from ..autonomy import record_driver_input
+
 
 def wait_until(label, predicate, seconds=780):
     deadline = time.monotonic() + seconds
@@ -169,6 +171,8 @@ class Client:
         body = {"type": "host", "operation_id": str(uuid.uuid4()),
                 "command": {"action": action, "target": actor["identity"], **fields}}
         self.snapshot.store(f"intent-{label}.json", body, exclusive=True)
+        if action == "input":
+            record_driver_input(self.snapshot.root, label, body)
         ack = self.api("commands", body)
         self.snapshot.store(f"ack-{label}.json", ack, exclusive=True)
         return ack
