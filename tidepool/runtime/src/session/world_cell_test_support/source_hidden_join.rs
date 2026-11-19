@@ -577,67 +577,6 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
     eprintln!("resident World execution: hidden nominal bind and expression complete; retained answer is 42");
 }
 
-fn observation_scaffold(
-    recipe: &InputRecipe,
-    modules: Vec<String>,
-) -> tidepool_toolchain::compiler_world::WorldObservationScaffold {
-    use tidepool_toolchain::compiler_world::{WorldObservationProfile, WorldObservationScaffold};
-
-    let fragment = format!(
-        "{}\n__tidepool_inspection_row :: Eff {} ()\n__tidepool_inspection_row = let inert = inert in inert\n",
-        recipe.preamble, recipe.row
-    );
-    WorldObservationScaffold::new(
-        WorldObservationProfile::Workbench,
-        fragment.into(),
-        modules,
-        None,
-        None,
-        Vec::new(),
-    )
-    .unwrap()
-}
-
-fn install_request_facade(
-    resident: &mut TestSession,
-    recipe: &InputRecipe,
-    child: &Arc<crate::session::RuntimeLexicalScopeLease>,
-    selected: Option<&crate::session::CertifiedDeclarationProjection>,
-) -> SourceImports {
-    let modules = selected
-        .iter()
-        .map(|projection| projection.module_name().to_owned())
-        .collect::<Vec<_>>();
-    let projections = selected
-        .iter()
-        .map(|projection| projection.composition().clone())
-        .collect();
-    let scaffold = observation_scaffold(recipe, modules.clone())
-        .with_declaration_projections(projections)
-        .unwrap();
-    let original = child.original_source();
-    let admitted = resident
-        .capture_inspection_world_in(child.scope(), &recipe.reference, original)
-        .unwrap()
-        .with_observation_scaffold(Arc::new(scaffold));
-    let settled = original
-        .with_source_compiler_transaction(
-            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
-            crate::CompilerTransactionCancellation::new(),
-            None,
-            |_| {},
-            |owner, _| {
-                crate::session::run_admitted_compiler_world(owner, admitted, || {
-                    Ok(Some(recipe.sources.clone()))
-                })
-            },
-        )
-        .unwrap();
-    let completed = crate::session::finish_admitted_compiler_world(settled).unwrap();
-    assert!(resident.install_compiler_world_if_current(&completed, &recipe.reference, original));
-    SourceImports::from_specs(modules)
-}
-
 #[test]
 fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
     tidepool_testing::eval_harness::require_extract();
@@ -727,7 +666,8 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
             "{rows:?}"
         );
     };
-    let request_imports = install_request_facade(&mut resident, &recipe, &child, Some(projection));
+    let request_imports =
+        observe_declaration_facade_for(&mut resident, &recipe, &child, Some(projection));
     check_expression(
         &mut resident,
         &child,
@@ -853,7 +793,7 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
             .is_err(),
         "publication retained the request's exact lexical selection"
     );
-    let empty = install_request_facade(&mut resident, &recipe, &child, None);
+    let empty = observe_declaration_facade_for(&mut resident, &recipe, &child, None);
     check_expression(
         &mut resident,
         &child,

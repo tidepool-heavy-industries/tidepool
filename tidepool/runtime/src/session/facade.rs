@@ -733,8 +733,8 @@ mod tests {
 
         let reopened_context = reopened.lib().current_exact_context_in(restored).unwrap();
         use crate::session::resident::world_cell_test_support::{
-            bootstrap_public_world_for, execute_fixture_cell_for, source_action_with_original,
-            FixtureOutput, InputRecipe,
+            bootstrap_public_world_for, execute_fixture_cell_for, observe_declaration_facade_for,
+            source_action_with_original, FixtureOutput, InputRecipe,
         };
         use crate::session::{
             CertifiedDeclarationPublication, ExecutionPublication, PublicManifestCommit,
@@ -803,6 +803,19 @@ mod tests {
                 .declaration_tip,
             local
         );
+        resident.retire_scope(execution.private_scope());
+        observe_declaration_facade_for(&mut resident, &recipe, &lease, Some(narrowed));
+        let overlapping = Arc::new(
+            source_action_with_original(
+                &mut resident,
+                lease.original_source().clone(),
+                |resident, _| resident.begin_durable_private_execution(&captured_owner, restored),
+            )
+            .unwrap(),
+        );
+        execute_fixture_cell_for(&mut resident, &lease, &recipe, &overlapping,
+            "if fromInstalled (Kept 41) == 42 then pure () else error \"wrong installed facade result\"");
+        resident.retire_scope(overlapping.private_scope());
         drop(resident);
         let (mut after_local, recovered_local) = reopen_captured();
         assert_eq!(after_local.lib().scope_tip(recovered_local), local);

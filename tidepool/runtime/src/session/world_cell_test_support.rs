@@ -417,6 +417,71 @@ where
     bootstrap_world_for(resident, recipe, source)
 }
 
+fn observation_scaffold(
+    recipe: &InputRecipe,
+    modules: Vec<String>,
+) -> tidepool_toolchain::compiler_world::WorldObservationScaffold {
+    use tidepool_toolchain::compiler_world::{WorldObservationProfile, WorldObservationScaffold};
+
+    let fragment = format!(
+        "{}\n__tidepool_inspection_row :: Eff {} ()\n__tidepool_inspection_row = let inert = inert in inert\n",
+        recipe.preamble, recipe.row
+    );
+    WorldObservationScaffold::new(
+        WorldObservationProfile::Workbench,
+        fragment.into(),
+        modules,
+        None,
+        None,
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+pub(in crate::session) fn observe_declaration_facade_for<H, O>(
+    resident: &mut ResidentSession<H, O>,
+    recipe: &InputRecipe,
+    child: &Arc<crate::session::RuntimeLexicalScopeLease>,
+    selected: Option<&crate::session::CertifiedDeclarationProjection>,
+) -> SourceImports
+where
+    H: crate::DispatchEffect<O> + Send,
+    O: OutputSink + Sync,
+{
+    let modules = selected
+        .iter()
+        .map(|projection| projection.module_name().to_owned())
+        .collect::<Vec<_>>();
+    let projections = selected
+        .iter()
+        .map(|projection| projection.composition().clone())
+        .collect();
+    let scaffold = observation_scaffold(recipe, modules.clone())
+        .with_declaration_projections(projections)
+        .unwrap();
+    let original = child.original_source();
+    let admitted = resident
+        .capture_inspection_world_in(child.scope(), &recipe.reference, original)
+        .unwrap()
+        .with_observation_scaffold(Arc::new(scaffold));
+    let settled = original
+        .with_source_compiler_transaction(
+            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+            crate::CompilerTransactionCancellation::new(),
+            None,
+            |_| {},
+            |owner, _| {
+                crate::session::run_admitted_compiler_world(owner, admitted, || {
+                    Ok(Some(recipe.sources.clone()))
+                })
+            },
+        )
+        .unwrap();
+    let completed = crate::session::finish_admitted_compiler_world(settled).unwrap();
+    assert!(resident.install_compiler_world_if_current(&completed, &recipe.reference, original));
+    SourceImports::from_specs(modules)
+}
+
 pub(in crate::session) fn fixture_cell_recipe(
     recipe: &InputRecipe,
     source: &str,
