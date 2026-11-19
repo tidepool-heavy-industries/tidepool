@@ -15,6 +15,8 @@ makeLocal :: Int -> LocalPayload 'True
 makeLocal = LocalBox
 historical :: Int
 historical = 40
-let historical = 41
-let local = (makeLocal (historical + priorNumber (PriorNominal 0 :: PriorPayload Int)) :: LocalBox)
-(localValue local, {{DECLARATION_MODULE}}.historical, local == LocalBox historical, P.show local)
+historical <- pure (41 :: Int)
+local <- pure (makeLocal (historical + priorNumber (PriorNominal 0 :: PriorPayload Int)) :: LocalBox)
+if localValue local == 41 && {{DECLARATION_MODULE}}.historical == 40 && local == LocalBox historical && P.show local == "LocalBox {localNumber = 41}"
+  then pure ()
+  else error "unexpected local declaration or materialized winner"

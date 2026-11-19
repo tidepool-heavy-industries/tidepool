@@ -7831,7 +7831,7 @@ mod tests {
         let expression = checked.checked_item(4).unwrap();
         assert_eq!(
             expression.expression_lift().unwrap(),
-            Some(tidepool_toolchain::checked_cell::CheckedExpressionLift::Pure)
+            Some(tidepool_toolchain::checked_cell::CheckedExpressionLift::Effectful)
         );
         let prepared_declaration = admission.prepared_declaration(&declaration).unwrap();
         let composition = prepared_declaration.projection.composition();
