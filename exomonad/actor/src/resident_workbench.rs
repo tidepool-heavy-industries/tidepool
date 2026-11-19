@@ -27041,12 +27041,31 @@ let private = Arc::new(private);
     }
 
     async fn assert_restore_preparation_stops_with_its_run(
+        context: &crate::ActorSessionContext,
         config: ActorWorkbenchSource,
         captured: crate::CheckpointSourceLayer,
         installation: PersistedActorInstallation,
     ) {
         let (run, task) = crate::LocalActorDirectory::start().await.unwrap();
         let source = config.bind_preparation(run.preparation_client());
+        let observer = crate::RetainedActorExit::new();
+        let actor_scope = crate::capabilities::WorkbenchServices::new()
+            .with_compiler_owner(CompilerCloseOwner::ActorLifecycle(observer.clone()));
+        let refused = actor_scope
+            .scope(source.restore_source_toolset(
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                captured.clone(),
+                &installation,
+                &[],
+                &[],
+                Arc::new(tidepool_runtime::session::ImageRegistry::new()),
+            ))
+            .await;
+        assert!(matches!(refused, Err(ResidentActorWorkbenchError::PreparationAdmission(error))
+            if matches!(&*error, ResidentActorWorkbenchError::SourceAdmission(
+                tidepool_runtime::session::SourceAdmissionError::Unqualified))));
+        assert!(observer.compiler_close_observations().is_empty());
+        let source = source.with_source_dependency(context.source_dependency());
         let (entered, started) = tokio::sync::oneshot::channel();
         let (cancelled, cancellation_seen) = tokio::sync::oneshot::channel();
         let (release, finish) = std::sync::mpsc::channel();
@@ -27069,8 +27088,7 @@ let private = Arc::new(private);
             let captured = captured.clone();
             let installation = installation.clone();
             async move {
-                let mut observer = crate::CompilerPreparationOwner::new();
-                observer
+                actor_scope
                     .scope(source.restore_source_toolset(
                         tidepool_toolchain::artifacts::CompileWorkload::Foreground,
                         captured,
@@ -27115,10 +27133,11 @@ let private = Arc::new(private);
             .unwrap()
             .unwrap();
         assert!(
-            outcome.action.is_err(),
+            outcome.is_err(),
             "retired run cannot issue a restored result"
         );
-        assert!(outcome.cleanup.observation().is_confirmed());
+        assert!(matches!(observer.compiler_close_observations().as_slice(),
+            [crate::termination::CompilerWorkClose::Settled(close)] if close.resources_retired()));
         assert_eq!(
             run.settle_run_preparations(std::time::Duration::from_secs(2))
                 .await,
@@ -28497,6 +28516,7 @@ let private = Arc::new(private);
                 let installation =
                     PersistedActorInstallation::capture(&lease, &source_reference).unwrap();
                 assert_restore_preparation_stops_with_its_run(
+                    &context,
                     source.config().clone(),
                     generation_source.clone(),
                     installation,
