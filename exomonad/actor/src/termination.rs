@@ -941,14 +941,16 @@ impl CompilerPreparationClient {
         self
     }
 
-    pub(crate) fn compiler_scope(
+    pub(crate) fn admit_shared_work(
         &self,
-        owner: crate::capabilities::CompilerOwnerScope,
-    ) -> crate::capabilities::CompilerOwnerScope {
-        match &self.source_dependency {
+    ) -> Result<CompilerWorkTicket, crate::ResidentActorWorkbenchError> {
+        let owner =
+            crate::capabilities::CompilerOwnerScope::current()?.shared_preparation(self.producer());
+        let owner = match &self.source_dependency {
             Some(dependency) => owner.with_source_dependency(dependency),
             None => owner,
-        }
+        };
+        owner.admit_work()
     }
 
     pub(crate) fn preparation(&self) -> Arc<crate::agent_spec::preparation::ToolsetPreparation> {

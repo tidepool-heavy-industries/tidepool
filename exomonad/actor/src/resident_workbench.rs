@@ -10296,6 +10296,8 @@ where
         let ready = self
             .access
             .source
+            .clone()
+            .with_source_dependency(context.source_dependency())
             .restore_source_toolset(
                 tidepool_toolchain::artifacts::CompileWorkload::Foreground,
                 source,
