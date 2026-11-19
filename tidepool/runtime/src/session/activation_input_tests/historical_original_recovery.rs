@@ -46,12 +46,14 @@ fn run_history() {
         .unwrap();
     root.disable_cleanup(true);
     let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
+    let source_root = root.path().join("authored-source");
+    std::fs::create_dir(&source_root).unwrap();
     std::fs::write(
-        root.path().join("HistoricalOriginalG.hs"),
+        source_root.join("HistoricalOriginalG.hs"),
         include_str!("../fixtures/historical-original-g.hs"),
     )
     .unwrap();
-    let source = root.path().join("HistoricalOriginalH.hs");
+    let source = source_root.join("HistoricalOriginalH.hs");
     let original_source = include_str!("../fixtures/historical-original-h.hs");
     std::fs::write(&source, original_source).unwrap();
     let effects = TestEffectSurface::minimal(&[]).unwrap();
@@ -82,7 +84,7 @@ fn run_history() {
         public_source,
     };
     let mut include = effects.include_paths().to_vec();
-    include.push(root.path().to_path_buf());
+    include.push(source_root);
     let recipe = InputRecipe::capture(
         effects.preamble().to_owned(),
         effects.row().to_owned(),
