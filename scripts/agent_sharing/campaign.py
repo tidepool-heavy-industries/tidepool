@@ -341,11 +341,17 @@ def original_settlement(root, admission, recorded=None, verified_generation=None
 
 
 def reported_attempt(root, admission, result):
+    from .evidence import EVIDENCE_ERRORS, check_authored_workspace
     proof = original_settlement(root, admission, result.get("attempt_stop"),
                                 (result.get("verification") or {}).get("host_generation"))
     result = {**result, "attempt_stop": proof}
-    if result["passed"] and proof["outcome"] != "confirmed":
-        result.update(recorded_status=result["status"], status="unverified", passed=False)
+    if result["passed"]:
+        try:
+            check_authored_workspace(read(root / "trial.json"), admission)
+        except EVIDENCE_ERRORS as error:
+            result["workspace_error"] = str(error)
+        if proof["outcome"] != "confirmed" or "workspace_error" in result:
+            result.update(recorded_status=result["status"], status="unverified", passed=False)
     return result
 
 

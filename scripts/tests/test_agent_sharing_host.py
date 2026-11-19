@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -32,6 +33,29 @@ def shutdown(run_root, generation, termination):
 
 
 class HostDeadlineTests(unittest.TestCase):
+    def test_selected_commit_supplies_seed_and_scenario_despite_checkout_drift(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            seed = repo / host.SEED
+            trial = repo / "scripts/agent_sharing/scenarios/nested/Trial.hs"
+            files = [seed / "AgentSpec.hs", seed / "config.toml", seed / "prompts/base.md",
+                     seed / "Persona/FileTools.hs", trial]
+            for path in files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"selected {path.name}\n")
+            subprocess.run(["git", "init", "--quiet"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "commit", "--quiet", "-m", "original inputs"], cwd=repo, check=True)
+            source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            for path in files:
+                path.write_text("changed checkout")
+            with patch.object(host, "REPO", repo):
+                inputs = host._authored_inputs(source, "nested", None)
+            self.assertEqual(inputs[Path("Persona/FileTools.hs")], b"selected FileTools.hs\n")
+            self.assertEqual(inputs[Path("Persona/Trial.hs")], b"selected Trial.hs\n")
+            self.assertEqual(inputs[Path("config.toml")], b"selected config.toml\n")
+
     def test_changed_provider_config_is_refused_before_workspace_creation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -61,10 +85,8 @@ class HostDeadlineTests(unittest.TestCase):
         workspace = root / "workspace"
         selection = dict(workspace="selected", source="origin", sha256="descriptor",
                          workspace_bundle_sha256="bundle")
-        seed = root / "seed"
-        (seed / "Persona").mkdir(parents=True)
-        (seed / "prompts").mkdir()
-        (seed / "AgentSpec.hs").touch()
+        config = root / "config"
+        config.touch()
         original_run = host._run
 
         def launch(exe, args, cwd, log, deadline):
@@ -78,14 +100,14 @@ class HostDeadlineTests(unittest.TestCase):
                 dict(run_id=run_id, workspace=str(workspace), session=session)))
             original_run(exe, args, cwd, log, deadline)
 
-        with (patch.object(host, "SEED", seed),
+        with (patch.object(host, "_authored_inputs", return_value={Path("config.toml"): b""}),
               patch.object(host, "_package", return_value=selection),
               patch.object(host, "_project_config", return_value=""),
               patch.object(host, "_git", return_value="selected"),
               patch.object(host, "_run", side_effect=launch)):
             with self.assertRaises(TimeoutError):
                 host.start(root, "declaration", entry, root / "config", package=root / "pkg",
-                           config_sha256="0" * 64, deadline=time.monotonic() + 1)
+                           config_sha256=hashlib.sha256(b"").hexdigest(), deadline=time.monotonic() + 1)
         self.assertEqual((root / "init.log").read_text().strip(), "entered")
         trial = host._read(root / "trial.json")
         key = Path(trial["key"])

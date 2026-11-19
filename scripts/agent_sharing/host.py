@@ -1,15 +1,16 @@
 """Stage a Persona workspace and use its selected production package for lifecycle operations."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import secrets
-import shutil
 import signal
 import socket
 import subprocess
+import tarfile
 import time
 import tomllib
 import uuid
@@ -18,7 +19,7 @@ from .evidence import EVIDENCE_ERRORS, preserve_attempt_stop, stop_evidence
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-SEED = REPO / "exomonad/examples/persona/.exomonad"
+SEED = Path("exomonad/examples/persona/.exomonad")
 SCENARIOS = {"diamond", "nested", "callable", "declaration", "shared_worker"}
 PROGRAMS = {"host", "frontend", "worker", "view_helper"}
 
@@ -115,11 +116,37 @@ def _package(entry, package, deadline=None):
     }
 
 
-def _project_config(template, scenario, key, port, config_sha256):
+def _provider_config(template, config_sha256):
     data = template.read_bytes()
     if hashlib.sha256(data).hexdigest() != config_sha256:
         raise ValueError("provider configuration differs from the frozen input")
-    private = tomllib.loads(data.decode("utf-8"))
+    return tomllib.loads(data.decode("utf-8"))
+
+
+def _authored_inputs(source, scenario, deadline):
+    """Read the seed and trial from the selected commit, even in another checkout."""
+    paths = [SEED / name for name in ("config.toml", "AgentSpec.hs", "Persona", "prompts")]
+    trial_path = Path("scripts/agent_sharing/scenarios") / scenario / "Trial.hs"
+    if scenario != "declaration":
+        paths.append(trial_path)
+    data = _command(["git", "archive", "--format=tar", source, "--", *paths],
+                    REPO, subprocess.PIPE, None, deadline)
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        for member in archive:
+            if member.isdir():
+                continue
+            if not member.isfile():
+                raise ValueError(f"unsupported authored input {member.name}")
+            path = Path(member.name)
+            target = Path("Persona/Trial.hs") if path == trial_path else path.relative_to(SEED)
+            if target in files:
+                raise ValueError(f"duplicate authored input {target}")
+            files[target] = archive.extractfile(member).read()
+    return files
+
+
+def _project_config(private, scenario, key, port, seed):
     inference = private["inference"]
     profile = inference["profiles"][inference["profile"]]
     model = inference["models"][profile["default"]]
@@ -130,7 +157,6 @@ def _project_config(template, scenario, key, port, config_sha256):
     credential = Path(provider["credential_file"])
     if not credential.is_absolute() or not credential.is_file() or not os.access(credential, os.R_OK):
         raise ValueError("provider credential-file reference unavailable")
-    seed = tomllib.loads((SEED / "config.toml").read_text())
     hs = seed["haskell"]
     modules = list(hs["modules"])
     if scenario != "declaration":
@@ -201,16 +227,18 @@ def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    project = _project_config(config, scenario, key, port, config_sha256)
+    private = _provider_config(config, config_sha256)
+    files = _authored_inputs(selection["source"], scenario, deadline)
+    defaults = tomllib.loads(files.pop(Path("config.toml")).decode("utf-8"))
+    project = _project_config(private, scenario, key, port, defaults)
     _run(entry, ["new", workspace], root, root / "new.log", deadline)
     authored = workspace / ".exomonad"
     if _git(authored / "workspace", "rev-parse", "HEAD", deadline=deadline) != selection["workspace"]:
         raise ValueError("scaffold installed another workspace pin")
-    for directory in ("Persona", "prompts"):
-        shutil.copytree(SEED / directory, authored / directory, dirs_exist_ok=True)
-    shutil.copyfile(SEED / "AgentSpec.hs", authored / "AgentSpec.hs")
-    if scenario != "declaration":
-        shutil.copyfile(HERE / "scenarios" / scenario / "Trial.hs", authored / "Persona/Trial.hs")
+    for path, contents in files.items():
+        target = authored / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(contents)
     (authored / "config.toml").write_text(project)
     _git(workspace, "add", ".exomonad", deadline=deadline)
     _git(workspace, "-c", "user.name=Persona Qualification", "-c", "user.email=trial@localhost",
@@ -242,7 +270,7 @@ def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path
         raise ValueError("run-owned programs differ from admitted package")
     _remaining(deadline)
     return dict(schema=1, scenario=scenario, run_id=run_id, run_root=str(run_root),
-                workspace_path=str(workspace), **selection)
+                workspace_path=str(workspace), authored_workspace=trial["workspace"], **selection)
 
 
 def _cleanup_owner(workspace, session, deadline):

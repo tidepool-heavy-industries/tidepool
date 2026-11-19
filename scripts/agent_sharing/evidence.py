@@ -116,6 +116,15 @@ def started_generation(start, admitted):
     return generation
 
 
+def check_authored_workspace(trial, admitted):
+    revision = admitted.get("authored_workspace")
+    if revision is None:
+        raise UnavailableEvidence("admission did not retain the staged workspace revision")
+    require(isinstance(revision, str) and re.fullmatch("[0-9a-f]{40}", revision),
+            "invalid staged workspace revision")
+    match(trial["workspace"], revision, "staged workspace revision")
+
+
 def runtime_evidence(root, admitted):
     expected = admitted["programs"]
     descriptor = Path(admitted["descriptor"])
@@ -123,6 +132,7 @@ def runtime_evidence(root, admitted):
     match(hashlib.sha256(contents).hexdigest(), admitted["sha256"], "package descriptor")
     package = parse(descriptor, contents)
     trial = read(root / "trial.json")
+    check_authored_workspace(trial, admitted)
     for field, source in (("scenario", "scenario"), ("base", "source"), ("pin", "workspace"),
                           ("runtime_descriptor_sha256", "sha256"),
                           ("workspace_bundle_sha256", "workspace_bundle_sha256")):

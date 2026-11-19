@@ -21,7 +21,8 @@ class CampaignTests(unittest.TestCase):
         admissions.mkdir(exist_ok=True)
         campaign.write(admissions / (slot["slot"] + ".json"), {
             "scenario": slot["scenario"], "run_id": run_id, "run_root": str(root / "tidepool/exomonad/runs" / run_id),
-            "workspace_path": str(work / "workspace")})
+            "workspace_path": str(work / "workspace"), "authored_workspace": "a" * 40})
+        campaign.write(work / "trial.json", {"workspace": "a" * 40})
         return run_id
 
     def pass_result(self, root, slot):
@@ -43,6 +44,19 @@ class CampaignTests(unittest.TestCase):
                       "autonomous": True, "cleanup": "confirmed"}}
         campaign.write(root / "trials" / slot["slot"] / "result.json", result)
         return result
+
+    def test_report_rechecks_the_staged_revision_for_a_recorded_pass(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            slot = campaign.schedule(31)[0]
+            result = self.pass_result(root, slot)
+            work = root / "trials" / slot["slot"]
+            admission = campaign.read(root / "admissions" / (slot["slot"] + ".json"))
+            self.assertTrue(campaign.reported_attempt(work, admission, result)["passed"])
+            campaign.write(work / "trial.json", {"workspace": "f" * 40})
+            checked = campaign.reported_attempt(work, admission, result)
+            self.assertEqual((checked["passed"], checked["status"]), (False, "unverified"))
+            self.assertIn("staged workspace", checked["workspace_error"])
 
     def test_cross_slot_or_unverified_pass_is_refused_before_scheduling(self):
         for corruption, reason in (("copied", "scheduled slot"), ("stale", "external admission"),
@@ -91,7 +105,8 @@ class CampaignTests(unittest.TestCase):
             marker.parent.mkdir(parents=True)
             marker.write_text(run)
             campaign.write(owner / "launch.json", {"run_id": run, "workspace": str(workspace), "session": session})
-            campaign.write(work / "trial.json", {"session": session, "exe": str(entry), "key": str(root / (session + ".key"))})
+            campaign.write(work / "trial.json", {**campaign.read(work / "trial.json"), "session": session,
+                "exe": str(entry), "key": str(root / (session + ".key"))})
             (work / "init.log").touch()
             # The subprocess records each real CLI invocation and emits the
             # selected owner response, including new stop attempts that refuse.

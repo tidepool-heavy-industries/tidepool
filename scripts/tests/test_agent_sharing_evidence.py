@@ -68,11 +68,12 @@ class OfflineTrial(unittest.TestCase):
             "programs": programs, "inventory": {"runtime/workspace.bundle": bundle_row}})
         manifest = put(self.admission, {
             "schema": 1, "scenario": "declaration", "run_id": self.run, "source": "a"*40,
-            "workspace": "b"*40, "workspace_path": self.workspace, "descriptor": str(package),
+            "workspace": "b"*40, "authored_workspace": "c"*40, "workspace_path": self.workspace, "descriptor": str(package),
             "sha256": sha(package.read_bytes()), "run_root": str(self.runtime),
             "workspace_bundle_sha256": bundle_row["sha256"], "programs": {k: v["sha256"] for k, v in programs.items()}})
         put(self.evidence / "trial.json", {
             "scenario": "declaration", "base": manifest["source"], "pin": manifest["workspace"],
+            "workspace": manifest["authored_workspace"],
             "runtime_descriptor_sha256": manifest["sha256"], "workspace_bundle_sha256": bundle_row["sha256"]})
         put(self.evidence / "execution.json", {"schema": 1, "scenario": "declaration", "run_id": self.run,
                                                "autonomous": True, "interventions": []})
@@ -251,6 +252,16 @@ class OfflineTrial(unittest.TestCase):
         replacement.write_bytes(b"test program worker")
         path.symlink_to(replacement)
         self.assertIn("escapes", self.verify("invalid", "unknown")["reason"])
+
+    def test_staged_workspace_must_match_the_independent_admission(self):
+        self.verify("passed", "passed")
+        trial = self.evidence / "trial.json"
+        put(trial, {**get(trial), "workspace": "d" * 40})
+        self.assertIn("staged workspace", self.verify("stale", "unknown")["reason"])
+        older = get(self.admission)
+        del older["authored_workspace"]
+        put(self.admission, older)
+        self.assertIn("did not retain", self.verify("unavailable", "unknown")["reason"])
 
     def test_unconfirmed_failed_and_missing_stop_keep_observed_result(self):
         data = get(self.shutdown)

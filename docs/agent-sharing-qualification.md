@@ -48,6 +48,8 @@ python3 scripts/qualify-agent-sharing.py report --campaign "$campaign"
 
 ## Read the campaign evidence
 
+The host adapter stages the Persona seed and scenario from the Git commit named by the production package receipt. The independent admission records the staged project commit and its bundled workspace pin. A completed trial needs the same staged project commit in its trial receipt to count as verified.
+
 A component result identifies the source commit, exact family and selector, observed test count, exit status and retained log. For a deliberate mutation, retain the passing control and the failing assertion on the changed source. The observed failure should identify the distinction that the mutation removed.
 
 A packaged live run also records the package identity, workspace revision, run ID, actor and request identities and terminal cleanup. Check the shared worker's identity on both issued requests and find the point at which both are still pending. In the other live scenarios, the diamond joins two sibling results, the relay transforms a leaf's reply, the callable crosses actors after a response is forgotten, and the fresh child authors a declaration using a parent's nominal type. Report the observed counts per topology, including unfinished trials, operator assistance and cleanup failures.
