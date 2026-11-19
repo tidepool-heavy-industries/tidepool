@@ -214,7 +214,7 @@ struct ValueInterfaceInput(String, String, PathBuf, String);
 enum CodecRequest {
     Candidate(CandidateCase),
     ScopeEmpty,
-    ScopeOriginalResolutions,
+    ScopeOriginalResolutions(crate::certified_products::tests::OriginalResolutionFixture),
     WorldBlocks,
     WorldContextBlocks(NativeBytes),
     WorldPrimaryMaps(Vec<Vec<(String, String, NativeBytes)>>),
@@ -269,8 +269,8 @@ fn packet_request(bytes: &[u8]) -> CodecRequest {
             CodecRequest::ScopeEmpty
         }
         CodecOperation::ScopeOriginalResolutions => {
-            let _: [String; 0] = decode_arguments(&arguments, 0);
-            CodecRequest::ScopeOriginalResolutions
+            let (fixture,) = decode_arguments(&arguments, 1);
+            CodecRequest::ScopeOriginalResolutions(fixture)
         }
         CodecOperation::WorldBlocks => {
             let _: [String; 0] = decode_arguments(&arguments, 0);
@@ -347,9 +347,10 @@ fn source_boot_codec_packet_producer() {
             super::retain_fixture_manifest(&manifest, &retained);
             retained
         }
-        CodecRequest::ScopeOriginalResolutions => {
+        CodecRequest::ScopeOriginalResolutions(fixture) => {
             let manifest = crate::certified_products::tests::issued_original_binding_census_fixture(
                 &root.join("scope"),
+                fixture,
                 &mut resources,
             );
             let retained = root.join("scope/exact-declaration-scope.cbor");

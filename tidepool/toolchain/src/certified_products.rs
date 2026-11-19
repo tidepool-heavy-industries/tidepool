@@ -39104,21 +39104,32 @@ None,
         ));
     }
 
+    #[derive(Clone, Copy, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub(crate) enum OriginalResolutionFixture {
+        Standard,
+        FirstHistory,
+        SecondHistory,
+    }
+
     #[test]
     fn issued_original_binding_overlay_preserves_exact_child_graph() {
         let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
-        issued_original_binding_history(None, &mut resources);
+        issued_original_binding_history(None, OriginalResolutionFixture::Standard, &mut resources);
     }
 
     pub(crate) fn issued_original_binding_census_fixture(
         root: &Path,
+        fixture: OriginalResolutionFixture,
         resources: &mut tidepool_extract_cmd::CompilerInputResources,
     ) -> PathBuf {
-        issued_original_binding_history(Some(root), resources).expect("durable census fixture")
+        issued_original_binding_history(Some(root), fixture, resources)
+            .expect("durable census fixture")
     }
 
     fn issued_original_binding_history(
         fixture_root: Option<&Path>,
+        fixture: OriginalResolutionFixture,
         resources: &mut tidepool_extract_cmd::CompilerInputResources,
     ) -> Option<PathBuf> {
         use crate::artifact_inventory::{
@@ -39133,17 +39144,25 @@ None,
             crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(PRODUCER)
                 .sha256();
         let mixed_globals = fixture_root.is_some();
+        let (parent_name, prefix_ordinal, seed) = match fixture {
+            OriginalResolutionFixture::Standard => ("OverlayParent", 11, 1),
+            OriginalResolutionFixture::FirstHistory => ("FirstOverlayParent", 7, 3),
+            OriginalResolutionFixture::SecondHistory => ("SecondOverlayParent", 7, 4),
+        };
         let child = fixture_finalized_product(
-            original_groups_fixture_with_interface(
+            original_groups_fixture_in_unit_with_sites(
+                "fixture",
                 "OverlayChild",
                 if mixed_globals {
                     vec![(7, vec![]), (11, vec![])]
                 } else {
                     vec![(7, vec![])]
                 },
-                1,
+                seed,
                 &BTreeMap::new(),
                 b"OverlayChild interface".to_vec(),
+                &BTreeMap::new(),
+                &[seed],
             ),
             producer,
         );
@@ -39230,12 +39249,19 @@ None,
         // Compiler-shaped metadata is not executable authority. The physical
         // cohort below must earn the exact child edge from the resolved input.
         let mut pending_imports = Vec::new();
-        let prefix_binder = mixed_globals
-            .then(|| child.original_native().group(11).unwrap().group().binders()[0].clone());
+        let prefix_binder = mixed_globals.then(|| {
+            child
+                .original_native()
+                .group(prefix_ordinal)
+                .unwrap()
+                .group()
+                .binders()[0]
+                .clone()
+        });
         if let Some(prefix) = &prefix_binder {
             pending_imports.push(PendingImportOwner::Source {
                 owner: child.owner().clone(),
-                original_ordinal: 11,
+                original_ordinal: prefix_ordinal,
                 binder: prefix.clone(),
             });
         }
@@ -39245,11 +39271,11 @@ None,
             binder: binder.clone(),
         });
         let draft = original_groups_fixture_with_interface(
-            "OverlayParent",
+            parent_name,
             vec![(13, pending_imports)],
             2,
             &BTreeMap::new(),
-            b"OverlayParent interface".to_vec(),
+            format!("{parent_name} interface").into_bytes(),
         );
         let mut raw = parse_module_products(
             draft.product_bytes(),
@@ -39264,7 +39290,7 @@ None,
             source_metadata
                 .record(
                     child.owner(),
-                    11,
+                    prefix_ordinal,
                     prefix_binder.as_ref().unwrap(),
                     &operation,
                 )
@@ -39273,7 +39299,7 @@ None,
                 unit: child.owner().unit.clone(),
                 module: child.owner().module.clone(),
                 module_version: Some(child.owner().module_version.clone()),
-                original_ordinal: 11,
+                original_ordinal: prefix_ordinal,
                 binder: prefix_binder.as_ref().unwrap().clone(),
             });
         }
@@ -39308,9 +39334,11 @@ None,
         );
         let parent_entry = Arc::new(ArtifactEntry::original(producer, parent.clone()).unwrap());
         if !mixed_globals {
-            assert!(native_requirements_from_witness(&witness)
-                .artifact_edges
-                .is_empty());
+            assert!(
+                native_requirements_from_witness(&witness)
+                    .artifact_edges
+                    .is_empty()
+            );
         }
         assert!(
             source
@@ -39428,7 +39456,11 @@ None,
             .unwrap();
         assert_eq!(
             rows.len(),
-            if mixed_globals { 3 } else { 2 },
+            if mixed_globals && prefix_ordinal != 7 {
+                3
+            } else {
+                2
+            },
             "the actual cohort must issue both parent and exact child rows"
         );
         let parent_binding = rows
@@ -39465,7 +39497,7 @@ None,
             .imports();
         assert_eq!(parent_imports.len(), if mixed_globals { 2 } else { 1 });
         assert!(parent_imports.iter().enumerate().all(|(index, import)| matches!(import,
-            SelectedNativeImport::Source { binding, .. } if binding.binding.artifact() == child_entry.descriptor.id && binding.original_ordinal == if mixed_globals && index == 0 { 11 } else { 7 })));
+            SelectedNativeImport::Source { binding, .. } if binding.binding.artifact() == child_entry.descriptor.id && binding.original_ordinal == if mixed_globals && index == 0 { prefix_ordinal } else { 7 })));
 
         if !mixed_globals {
             assert_original_binding_preview(
@@ -39486,7 +39518,7 @@ None,
         let overlay = membership
             .overlay(ProductInputGroups::Exact(&issued), &operation)
             .unwrap();
-        assert!(overlay.contains_module("fixture", "OverlayParent"));
+        assert!(overlay.contains_module("fixture", parent_name));
         assert!(overlay.contains_module("fixture", "OverlayChild"));
         assert_eq!(executable.capture_graph_selection(), graph);
         assert!(

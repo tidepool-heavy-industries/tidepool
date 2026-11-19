@@ -29,7 +29,7 @@ import SourceBootFixtureSupport
 
 import CandidateGraphDescriptorTest (candidateGraphDescriptorChecks)
 import CodecFixtureSupport
-import Tidepool.Test.CandidateCodec (writeInspectionPurposeCodecFixture, writeOriginalResolutionScopeCodecFixture)
+import Tidepool.Test.CandidateCodec (OriginalResolutionFixture(..), writeInspectionPurposeCodecFixture, writeOriginalResolutionScopeCodecFixture)
 import Tidepool.Test.GenuineCandidate
   ( writeGenuineCandidateManifestFor, writeGenuineMetadataScope, writeGenuineEmptyMetadataScope
   , writeGenuineCandidateNativeScope, writeGenuineCandidateLexicalScope, writeGenuineAuthoredDeclarationScope
@@ -3756,7 +3756,7 @@ nativeOriginalBindingCensusDecoding = do
 
 nativeOriginalResolutionScopeAdmission :: IO ()
 nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
-  path <- writeOriginalResolutionScopeCodecFixture work
+  path <- writeOriginalResolutionScopeCodecFixture work StandardResolution
   (scope,fixture) <- readScopeCodecFixture path
   original <- BS.readFile path
   unless (toStrictByteString (encodeTerm (scopeCodecTerm fixture)) == original) $
@@ -3934,6 +3934,63 @@ nativeOriginalResolutionScopeAdmission = withScratch $ \work -> do
   refused "historical-orphan" "exceed the reached" (historical childDescriptor [7,11] unavailableParent)
   let wrongBody = take 4 childDescriptor ++ [changedDigest (childDescriptor !! 4)] ++ drop 5 childDescriptor
   refused "historical-wrong-body" "census differs from its exact carrier" (historical wrongBody [7,11] fixture)
+
+  historicalOriginalResolutionAlternatives work
+
+-- Both prior versions stay reachable via independently issued Source imports.
+-- The Original artifact distinguishes their otherwise identical binder and ordinal.
+historicalOriginalResolutionAlternatives :: FilePath -> IO ()
+historicalOriginalResolutionAlternatives work = do
+  let items field fixture = case scopeCodecField field fixture of
+        TList rows -> pure rows
+        _ -> fail "issued history fixture lost its owner table"
+      childRow (TList (_:TString "OverlayChild":_)) = True
+      childRow _ = False
+      history which = do
+        path <- writeOriginalResolutionScopeCodecFixture work which
+        (scope,fixture) <- readScopeCodecFixture path
+        interfaces <- items ScopeCodecInterfaces fixture
+        products <- items ScopeCodecNativeProducts fixture
+        resolutions <- items ScopeCodecOriginalResolutions fixture
+        case (filter childRow products,resolutions) of
+          ([TList [u,m,v,iface,native,_,_,census,_,_]],[TList row])
+            | [_,_,_,_,_,_,_,_,TList [artifact,_],_,version,TInt 7] <- row
+            , version == v -> do
+              child <- case filter ((== "OverlayChild") . originalModule) (scopeProducts scope) of
+                [product] -> pure (originalCarrier product)
+                _ -> fail "issued history lacks its child Original"
+              let group = TList [u,m,v,iface,native,census,TList [TInt 7],artifact]
+              pure (fixture,filter (not . childRow) interfaces,filter (not . childRow) products,row,group,child)
+          _ -> fail "issued history lacks its unique Original binding"
+  (fixture,ifaceA,parentsA,rowA,groupsA,childA) <- history FirstHistory
+  (_,ifaceB,parentsB,rowB,groupsB,childB) <- history SecondHistory
+  let (_,_,versionA,ifaceSealA,nativeA) = childA
+      (_,_,versionB,ifaceSealB,nativeB) = childB
+      joined rows = replaceScopeCodecField ScopeCodecOriginalResolutions (TList (map TList rows))
+        $ replaceScopeCodecField ScopeCodecHistoricalGroups (TList [groupsA,groupsB])
+        $ replaceScopeCodecField ScopeCodecNativeProducts (TList (parentsA ++ parentsB))
+        $ replaceScopeCodecField ScopeCodecInterfaces (TList (ifaceA ++ ifaceB)) fixture
+      admit label rows = do
+        let path = work </> label
+        BS.writeFile path (toStrictByteString (encodeTerm (scopeCodecTerm (joined rows))))
+        readExactScope path
+  unless (ifaceSealA == ifaceSealB && versionA /= versionB && nativeA /= nativeB
+      && rowA !! 9 == rowB !! 9 && rowA !! 8 /= rowB !! 8) $
+    fail "historical inputs must have one binder and interface, with two physical bodies and Original bindings"
+  scope <- admit "valid-historical-originals.cbor" [rowA,rowB] >>= either fail pure
+  sources <- either fail pure (scopeHistoricalSourceRequirements scope)
+  let admitted = [(owner,Native.nativeGroupOrdinal group,binder)
+        | (owner,groups) <- scopeHistoricalNativeGroups scope, group <- groups
+        , binder <- Native.nativeGroupBinders group]
+  unless (length admitted == 2 && Set.fromList sources == Set.fromList admitted
+      && Set.fromList [(owner,ordinal) | (owner,ordinal,_) <- admitted] == Set.fromList [(childA,7),(childB,7)]) $
+    fail "each direct parent must independently reach its own historical physical child group"
+  case splitAt 10 rowA of
+    (unchanged,[_version,ordinal]) ->
+      admit "inconsistent-historical-destination.cbor" [unchanged ++ [TString (T.pack versionB),ordinal],rowB] >>= \case
+        Left reason | "differs from its historical Original artifact" `isInfixOf` reason -> pure ()
+        other -> fail ("changed Original destination must fail artifact correspondence: " ++ show (fmap (const ()) other))
+    _ -> fail "issued Original resolution changed its wire shape"
 
 originalProjectionProducts :: IO ()
 originalProjectionProducts = withScratch $ \work ->
