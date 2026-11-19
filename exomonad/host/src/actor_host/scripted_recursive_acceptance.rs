@@ -1097,7 +1097,7 @@ impl WorkerForms {
         source: &str,
         label: &str,
     ) -> String {
-        let operation = operation(host, &round, call);
+        let operation = round.operation(call);
         round.call(call, source);
         host.while_operation_succeeds(
             &operation,
@@ -1195,9 +1195,8 @@ async fn production_shared_worker_isolates_simultaneous_request_owners_and_repla
         assert_eq!(refused, "True");
 
         forms.submit(&first_gate, "release first").await;
-        let worker = script.round(&worker_path).await;
-        replied(&worker, "shared-first-reply");
-        worker.finish();
+        let first_receipt = script.round(&worker_path).await;
+        replied(&first_receipt, "shared-first-reply");
         let (root, released) = script.display(root, root_actor, "shared-first-forget",
             include_str!("fixtures/shared_worker_forget.hs")).await;
         assert_eq!(released, "True");
@@ -1205,7 +1204,26 @@ async fn production_shared_worker_isolates_simultaneous_request_owners_and_repla
             "stillLive <- forgetResponse forwarded\ndisplay (stillLive == ResponseForgetPending)").await;
         assert_eq!(survivor, "True");
 
-        let worker = script.round(&worker_path).await;
+        // A queued activation can be incorporated into the same provider
+        // request as the previous tool result. Release only an older round.
+        let installation = host.context.observer.installation(worker_actor).await;
+        let included = match installation.runtime_observation.snapshot().activation_kind {
+            exomonad_actor::ActorActivationKind::RequestActivated { request, activation_sequence }
+                if request == forwarded => {
+                    let conversation = host.context.binding(worker_actor).unwrap().conversation().unwrap();
+                    matches!(
+                        conversation.input_observation_by_operation(&format!("session:{}:{activation_sequence}", request.0)).unwrap(),
+                        Some(harness::embedding::InputObservation::Included(_))
+                    )
+                }
+            _ => false,
+        };
+        let worker = if included {
+            first_receipt
+        } else {
+            first_receipt.finish();
+            script.round(&worker_path).await
+        };
         let (worker, second) = script.display(worker, worker_actor, "shared-survivor-input",
             "Reply.RequestActive survivingReply survivingInput <- Reply.currentRequest @Int @Int\ndisplay (Reply.requestIdNumber (Reply.replyRequestId survivingReply))").await;
         assert_eq!(second, forwarded.0.to_string());
