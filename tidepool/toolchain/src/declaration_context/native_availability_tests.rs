@@ -13503,6 +13503,111 @@ pub(super) fn native_context(product: &CertifiedRecoveryProduct) -> Arc<ExactDec
 }
 
 #[test]
+fn dependency_permission_follows_the_selected_group_issuer_across_restored_offers() {
+    let child = product("AcquiredChild", 81);
+    let parent = dependent_product(
+        "AcquiredParent",
+        82,
+        vec![(3, vec![source_import(&child, 7)])],
+    );
+    let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256();
+    let issue = || {
+        let inventory = ArtifactInventory::default();
+        let entries = recovered_witness_fixtures(&[parent.clone(), child.clone()])
+            .into_iter()
+            .map(|witness| Arc::new(ArtifactEntry::original(producer, witness.product).unwrap()))
+            .collect::<Vec<_>>();
+        let view = inventory
+            .admit_shared(&inventory.empty_view(), entries.clone())
+            .unwrap();
+        let mut validation = PackageInterfaceValidation::default();
+        let [parent_support, child_support] = [0, 1].map(|index| {
+            let projection =
+                CompilerInputProjection::from_issued_entries(std::slice::from_ref(&entries[index]))
+                    .unwrap();
+            fixture_compiler_support(projection, view.clone(), &mut validation)
+        });
+        (parent_support, child_support)
+    };
+    let (parent_a, child_a) = issue();
+    let (parent_b, _) = issue();
+    let own_row = |support: &crate::artifact_inventory::CompilerSourceSupport| {
+        let id = support.native_offers()[0].original();
+        Arc::clone(support.native_availability().issued_row(id).unwrap())
+    };
+    let first = own_row(&parent_a);
+    let second = own_row(&parent_b);
+    let permitted = own_row(&child_a);
+    let parent_id = first.original_artifact_id();
+    let child_id = permitted.original_artifact_id();
+    let group = first.contributions[0]
+        .original_groups(child_id)
+        .next()
+        .unwrap();
+    assert_eq!(group.original_ordinal, 7);
+    assert_eq!(
+        first.contributions[0].identity().unwrap(),
+        second.contributions[0].identity().unwrap()
+    );
+    let selected = |row: &NativeTransportAvailability| {
+        Arc::clone(row.contributions[0].issued_group(group).unwrap())
+    };
+    assert!(selected(&permitted).same_selected_issuance(&selected(&first)));
+    assert!(!selected(&permitted).same_selected_issuance(&selected(&second)));
+    assert!(!permitted.contributions[0]
+        .offer()
+        .same_issuance(first.contributions[0].offer()));
+
+    let grants = [
+        vec![&first],
+        vec![&second],
+        vec![&first, &second],
+        vec![&second, &first],
+    ]
+    .map(|parents| {
+        let rows = RequestNativeAvailability::from_issued_rows(
+            parents.into_iter().chain([&permitted]).cloned(),
+        )
+        .unwrap();
+        let narrowed = rows
+            .for_compiler_roles(parent_a.compiler_roles(), parent_a.artifacts())
+            .unwrap();
+        assert!(narrowed.issued_row(parent_id).unwrap().permits(3));
+        let child = narrowed.issued_row(child_id).unwrap();
+        child
+            .contributions
+            .iter()
+            .map(|contribution| {
+                assert_eq!(
+                    contribution.original_groups(child_id).collect::<Vec<_>>(),
+                    [group]
+                );
+                (
+                    contribution
+                        .offer()
+                        .same_issuance(first.contributions[0].offer()),
+                    contribution
+                        .issued_group(group)
+                        .unwrap()
+                        .same_selected_issuance(&selected(&first)),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    let matching_parent = vec![(true, true)];
+    assert_eq!(
+        grants,
+        [
+            matching_parent.clone(),
+            vec![],
+            matching_parent.clone(),
+            matching_parent
+        ],
+        "only the matching parent can supply the exact child group, alone or in either merge order"
+    );
+}
+
+#[test]
 fn source_support_preserves_distinct_root_dependency_subsets() {
     use crate::artifact_inventory::NativeOriginalRequirement;
     let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
