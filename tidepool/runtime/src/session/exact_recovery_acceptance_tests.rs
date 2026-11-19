@@ -2,7 +2,6 @@ use super::*;
 use crate::session::*;
 use std::sync::Arc;
 use tidepool_codegen::scope::ScopeId;
-use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
 use tidepool_repr::ActorPath;
 use tidepool_testing::effect_surface::TestEffectSurface;
 
