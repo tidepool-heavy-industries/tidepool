@@ -13531,20 +13531,30 @@ pub(super) fn native_context(product: &CertifiedRecoveryProduct) -> Arc<ExactDec
 
 #[test]
 fn dependency_permission_follows_the_selected_group_issuer_across_restored_offers() {
-    let child = product("AcquiredChild", 81);
     let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256();
+    let draft = |module: &str, groups, version| {
+        crate::certified_products::tests::original_groups_fixture_in_unit_with_sites(
+            "main",
+            module,
+            groups,
+            version,
+            &BTreeMap::new(),
+            module.as_bytes().to_vec(),
+            &BTreeMap::new(),
+            &[],
+        )
+    };
+    let child = fixture_finalized_product(
+        draft("AcquiredChild", vec![(7, vec![]), (9001, vec![])], 81),
+        producer,
+    );
     let parent_module =
         tidepool_repr::SessionModule::lib(tidepool_repr::Generation(1)).module_name();
     let parent = crate::certified_products::fixture_native_declaration_product(
-        crate::certified_products::tests::original_groups_fixture_in_unit_with_sites(
-            "main",
+        draft(
             &parent_module,
             vec![(3, vec![source_import(&child, 7)])],
             82,
-            &BTreeMap::new(),
-            parent_module.as_bytes().to_vec(),
-            &BTreeMap::new(),
-            &[],
         ),
         producer,
         1,
