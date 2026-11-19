@@ -92,8 +92,14 @@ def _package(entry, package, deadline=None):
         if hashes[name] != program["sha256"] or hashes[name] != _digest(Path(program["path"]), deadline):
             raise ValueError(f"production {name} differs from admission")
     assets = descriptor.parent
-    pin = _read(assets / "workspace-gitlink.json")["revision"]
+    gitlink = assets / "workspace-gitlink.json"
+    pin = _read(gitlink)["revision"]
     bundle = assets / "workspace.bundle"
+    bundle_hash = _digest(bundle, deadline)
+    inventory = runtime["inventory"]
+    if (bundle_hash != inventory["share/exomonad/workspace.bundle"]["sha256"]
+            or _digest(gitlink, deadline) != inventory["share/exomonad/workspace-gitlink.json"]["sha256"]):
+        raise ValueError("bundled workspace bytes differ from the selected production package")
     heads = _git(REPO, "bundle", "list-heads", str(bundle), deadline=deadline).splitlines()
     source = selected["source"]
     if (not re.fullmatch(r"[0-9a-f]{40}", source) or pin != selected["workspace"]
@@ -104,7 +110,7 @@ def _package(entry, package, deadline=None):
     return {
         "source": source, "workspace": pin, "descriptor": str(trusted),
         "sha256": selected["sha256"], "programs": hashes,
-        "workspace_bundle_sha256": _digest(bundle, deadline),
+        "workspace_bundle_sha256": bundle_hash,
     }
 
 
