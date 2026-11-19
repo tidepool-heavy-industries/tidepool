@@ -3450,18 +3450,8 @@ impl NativeOwnerCandidates {
     }
 
     fn select_all(&self) -> Result<AdvertisedNativeOriginals, CompileError> {
-        self.select_finite(|_| false)
-    }
-
-    fn select_finite(
-        &self,
-        can_prepare_core: impl Fn(&ExactModuleIdentity) -> bool,
-    ) -> Result<AdvertisedNativeOriginals, CompileError> {
         let mut selected = imbl::OrdMap::new();
-        for (owner, bodies) in self.0.iter() {
-            if bodies.len() > 1 && can_prepare_core(owner) {
-                continue;
-            }
+        for owner in self.0.keys() {
             if let Some(id) = self.require_unique(owner)? {
                 selected.insert(owner.clone(), id);
             }
@@ -3535,6 +3525,8 @@ enum NativeRootDemand<'a> {
 struct SelectedNativeInputs {
     availability: RequestNativeAvailability,
     advertised: AdvertisedNativeOriginals,
+    /// Exact recorded dependency groups that supply no direct compiler binding.
+    historical: RequestNativeAvailability,
 }
 
 /// The exact rows one demand owner narrowed from its own acquired cold
@@ -4998,6 +4990,7 @@ impl RequestCompilerInputs {
             native_selection: SelectedNativeInputs {
                 availability,
                 advertised: AdvertisedNativeOriginals(Arc::new(advertised.into_iter().collect())),
+                historical: RequestNativeAvailability::default(),
             },
             permission_delta,
             work,
@@ -5018,20 +5011,21 @@ impl NativeInputSelection {
     /// Availability is independent of executable demand, including Full with no roots.
     fn original_census_resolutions(
         &self,
-        physical: &RequestNativeAvailability,
+        physical: &SelectedNativeInputs,
         metadata: &CompilerArtifactMetadata,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<Value, CompileError> {
         use crate::certified_products::{PendingImportOwner, ReceiptImportOwner};
         let budget = NativeDemandBudget(Some(operation));
         let mut resolutions = BTreeMap::new();
-        for entry in metadata.entries.values() {
-            let ArtifactPayload::Original(product) = &entry.payload else {
-                continue;
-            };
+        let direct = metadata.entries.values().filter_map(|entry| {
+            matches!(&entry.payload, ArtifactPayload::Original(_)).then_some(&entry.descriptor.id)
+        });
+        for id in direct.chain(physical.historical.0.keys()) {
             let availability = physical
+                .availability
                 .0
-                .get(&entry.descriptor.id)
+                .get(id)
                 .ok_or_else(|| failure("transported census original lacks its availability"))?;
             // Normalized availability already owns complete Full coverage or
             // exact IssuedGroups membership. Borrow those rows without reselecting.
@@ -5039,7 +5033,7 @@ impl NativeInputSelection {
                 for binding in contribution.original_groups(availability.original_artifact_id()) {
                     budget.checkpoint()?;
                     let issued = contribution.issued_group(binding)?;
-                    if issued.owner() != product.owner()
+                    if issued.owner() != availability.original_owner()
                         || issued.group().original_ordinal() != binding.original_ordinal
                     {
                         return Err(failure("census row differs from its physical original"));
@@ -5556,11 +5550,7 @@ impl NativeCompilerTransport {
         let candidates = &compiler.native_selection.candidates;
         let availability = &compiler.native_selection.availability;
         let (selected_native, metadata) = match purpose {
-            FiniteCompilerPurpose::ActivationPreview
-                if candidates.0.values().any(|bodies| bodies.len() > 1) =>
-            {
-                Self::rooted_preview_inputs(&inputs)?
-            }
+            FiniteCompilerPurpose::ActivationPreview => Self::rooted_preview_inputs(&inputs)?,
             _ => {
                 let advertised = match purpose {
                     FiniteCompilerPurpose::Inspection => AdvertisedNativeOriginals::default(),
@@ -5571,6 +5561,7 @@ impl NativeCompilerTransport {
                     SelectedNativeInputs {
                         availability: availability.clone(),
                         advertised,
+                        historical: RequestNativeAvailability::default(),
                     },
                     metadata,
                 )
@@ -5588,11 +5579,14 @@ impl NativeCompilerTransport {
     ) -> Result<(SelectedNativeInputs, Arc<CompilerArtifactMetadata>), CompileError> {
         let compiler = inputs.compiler();
         let candidates = &compiler.native_selection.candidates;
+        let rematerialize = candidates.0.values().any(|bodies| bodies.len() > 1);
+        let mut advertised = imbl::OrdMap::new();
         let mut roots = BTreeSet::new();
         for owner in candidates.0.keys() {
             let entry = &compiler.metadata.entries[owner];
             let role = inputs.context().compiler_roles().get(owner);
-            let can_prepare = role.is_some_and(|role| role.original().is_none())
+            let can_prepare = rematerialize
+                && role.is_some_and(|role| role.original().is_none())
                 && compiler.compiler_source_support().same_interface_binding(
                     inputs.context().compiler_source_support(),
                     owner,
@@ -5603,6 +5597,7 @@ impl NativeCompilerTransport {
             if !can_prepare {
                 if let Some(id) = candidates.require_unique(owner)? {
                     roots.insert(id);
+                    advertised.insert(owner.clone(), id);
                 }
             }
         }
@@ -5615,37 +5610,18 @@ impl NativeCompilerTransport {
             NativeDemandBudget(Some(&operation)),
             &mut Default::default(),
         )?;
-        let mut advertised = imbl::OrdMap::new();
-        for row in availability.rows() {
-            let owner = &row.original.descriptor.owner;
-            let id = row.original_artifact_id();
-            if !candidates.0.get(owner).is_some_and(|ids| ids.contains(&id))
-                || advertised
-                    .insert(owner.clone(), id)
-                    .is_some_and(|previous| previous != id)
-            {
-                return Err(admission_failure(
-                    ArtifactInventoryFailure::NativeOwnerAmbiguity {
-                        owner: owner.clone(),
-                    },
-                ));
-            }
+        let mut historical = RequestNativeAvailability::default();
+        for (id, row) in availability.0.iter().filter(|(id, _)| !roots.contains(id)) {
+            Arc::make_mut(&mut historical.0).insert(*id, Arc::clone(row));
+            historical.1.insert(*id, availability.1[id].clone());
         }
-        let metadata = Self::metadata_for(
-            compiler,
-            &AdvertisedNativeOriginals(Arc::new(advertised.clone())),
-        );
-        // A fixed parent edge grants the named group to that parent. A fresh
-        // renderer use must still have an independently unambiguous direct body.
-        for (owner, bodies) in candidates.0.iter() {
-            if bodies.len() > 1 {
-                advertised.remove(owner);
-            }
-        }
+        let advertised = AdvertisedNativeOriginals(Arc::new(advertised));
+        let metadata = Self::metadata_for(compiler, &advertised);
         Ok((
             SelectedNativeInputs {
                 availability,
-                advertised: AdvertisedNativeOriginals(Arc::new(advertised)),
+                advertised,
+                historical,
             },
             metadata,
         ))
@@ -11313,6 +11289,13 @@ impl<'a> ProductCompilerInputs<'a> {
         &self,
     ) -> Result<AdvertisedNativeOriginals, CompileError> {
         self.native_selection.select_all()
+    }
+
+    pub(crate) fn historical_native_groups(&self) -> RequestNativeAvailability {
+        match self.native_selection {
+            ProductNativeInputs::Candidates(_) => RequestNativeAvailability::default(),
+            ProductNativeInputs::Selected(inputs) => inputs.historical.clone(),
+        }
     }
 }
 
@@ -18924,10 +18907,92 @@ impl ExactDeclarationContext {
     }
 }
 
+/// A recorded edge consumes an exact group without installing its module as
+/// a current Original. Only the sealed owner census is needed by the worker.
+struct HistoricalCensusInputs {
+    rows: Value,
+    parts: BTreeMap<ExactModuleIdentity, Vec<original_inputs::OriginalInputPart>>,
+}
+
+impl HistoricalCensusInputs {
+    fn prepare(
+        historical: &RequestNativeAvailability,
+        root: &Path,
+        _delivery: &RequestInputTransport,
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> Result<Self, CompileError> {
+        let budget = NativeDemandBudget(Some(operation));
+        let mut parts = BTreeMap::<_, Vec<_>>::new();
+        let mut rows = Vec::new();
+        for availability in historical.rows() {
+            budget.checkpoint()?;
+            let entry = &availability.original;
+            let ArtifactPayload::Original(product) = &entry.payload else {
+                return Err(failure("historical group lacks its original owner census"));
+            };
+            let ordinals = availability.issued_ordinals();
+            if availability.mode != NativeTransportMode::IssuedGroups || ordinals.is_empty() {
+                return Err(failure("historical census requires issued group ordinals"));
+            }
+            budget.reserve::<Value>(ordinals.len())?;
+            let digest = entry
+                .descriptor
+                .certification_sha256
+                .ok_or_else(|| failure("historical group lost its census seal"))?;
+            let sha = hex(&digest);
+            let path = root.join(format!("{sha}.historical.owners"));
+            let bytes = product.original_byte_anchors()[3];
+            #[cfg(test)]
+            if matches!(_delivery, RequestInputTransport::DurableFiles) {
+                recovery_artifacts::materialize_copy_with_validation(
+                    &path,
+                    bytes,
+                    &digest,
+                    MaterializationMode::Scratch,
+                    &mut PackageInterfaceValidation::default(),
+                )
+                .map_err(materialization_failure)?;
+            }
+            let owner = product.owner();
+            rows.push(Value::Array(vec![
+                text(&owner.unit),
+                text(&owner.module),
+                text(hex(&owner.module_version.0)),
+                text(hex(&owner.skinny_iface_sha256)),
+                text(hex(&owner.product_sha256)),
+                Value::Array(vec![path_value(&path)?, text(&sha)]),
+                Value::Array(
+                    ordinals
+                        .into_iter()
+                        .map(|n| Value::Integer(n.into()))
+                        .collect(),
+                ),
+            ]));
+            parts
+                .entry(entry.descriptor.owner.clone())
+                .or_default()
+                .push(original_inputs::OriginalInputPart {
+                    kind: original_inputs::OriginalInputKind::Census,
+                    path,
+                    sha256: sha,
+                    bytes: bytes.len() as u64,
+                    transport: crate::owned_input_arena::OwnedInputPayload::from_verified_bytes(
+                        Arc::clone(bytes),
+                        digest,
+                    )?,
+                });
+        }
+        Ok(Self {
+            rows: Value::Array(rows),
+            parts,
+        })
+    }
+}
+
 impl PreparedNativeCompilerTransport {
     fn into_plan(self) -> Result<ExactCompilationPlan, CompileError> {
         let PreparedNativeCompilerTransport {
-            root: _,
+            root,
             producer,
             authorization,
             inputs,
@@ -19148,6 +19213,15 @@ impl PreparedNativeCompilerTransport {
             })
             .transpose()?
             .unwrap_or_default();
+        let HistoricalCensusInputs {
+            rows: historical_census,
+            mut parts,
+        } = HistoricalCensusInputs::prepare(
+            &selected_native.historical,
+            &root,
+            &delivery,
+            &operation,
+        )?;
         let acquisition = match delivery {
             #[cfg(test)]
             RequestInputTransport::DurableFiles => {
@@ -19156,34 +19230,33 @@ impl PreparedNativeCompilerTransport {
             RequestInputTransport::OwnedArena => {
                 let image_producer = producer.hex();
                 let mut arenas = original_inputs::OriginalInputArenaTable::default();
-                let images = metadata
-                    .entries
-                    .values()
-                    .map(|entry| {
-                        let row = selected_rows[&entry.descriptor.id];
-                        let mut parts = row.original_input_parts(entry)?;
-                        if let ArtifactPayload::Original(product) = &entry.payload {
-                            if let Some(graph) = product
-                                .execution_source()
-                                .filter(|graph| admitted_graphs.contains(&hex(&graph.digest())))
-                            {
-                                parts.push(original_inputs::OriginalInputPart {
-                                    kind: original_inputs::OriginalInputKind::Graph,
-                                    transport: graph_paths[&graph.digest()].transport.clone(),
-                                    path: graph_paths[&graph.digest()].path.clone(),
-                                    sha256: hex(&graph.digest()),
-                                    bytes: graph.bytes().len() as u64,
-                                });
-                            }
+                for entry in metadata.entries.values() {
+                    let row = selected_rows[&entry.descriptor.id];
+                    let owner_parts = parts.entry(entry.descriptor.owner.clone()).or_default();
+                    owner_parts.extend(row.original_input_parts(entry)?);
+                    if let ArtifactPayload::Original(product) = &entry.payload {
+                        if let Some(graph) = product
+                            .execution_source()
+                            .filter(|graph| admitted_graphs.contains(&hex(&graph.digest())))
+                        {
+                            owner_parts.push(original_inputs::OriginalInputPart {
+                                kind: original_inputs::OriginalInputKind::Graph,
+                                transport: graph_paths[&graph.digest()].transport.clone(),
+                                path: graph_paths[&graph.digest()].path.clone(),
+                                sha256: hex(&graph.digest()),
+                                bytes: graph.bytes().len() as u64,
+                            });
                         }
-                        // Inherited rows own the unchanged materialized aliases. A new
-                        // admission can strengthen provenance for equal bytes, so the
-                        // receiving image observes the current selected payload owner.
+                    }
+                }
+                let images = parts
+                    .into_iter()
+                    .map(|(owner, owner_parts)| {
                         original_inputs::encode_image(
                             &image_producer,
-                            &entry.descriptor.owner.unit,
-                            &entry.descriptor.owner.module,
-                            parts,
+                            &owner.unit,
+                            &owner.module,
+                            owner_parts,
                             None,
                             &mut arenas,
                         )
@@ -19195,7 +19268,7 @@ impl PreparedNativeCompilerTransport {
         };
         let published = context.published_scope_value()?;
         let original_resolutions = compiler.native_selection.original_census_resolutions(
-            &selected_native.availability,
+            &selected_native,
             metadata,
             &operation,
         )?;
@@ -19215,6 +19288,7 @@ impl PreparedNativeCompilerTransport {
             published,
             acquisition,
             original_resolutions,
+            historical_census,
             operation,
             facts: ExactRequestFacts {
                 inputs,

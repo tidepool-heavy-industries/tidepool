@@ -201,9 +201,9 @@ fn scope(request: &ExactCompilationRequest) -> Vec<Value> {
     let Value::Array(fields) = value else {
         panic!("scope array");
     };
-    assert_eq!(fields.len(), 12);
+    assert_eq!(fields.len(), 13);
     assert_eq!(fields[0], text("TPEXACTSCOPE"));
-    assert_eq!(fields[1], text("17"));
+    assert_eq!(fields[1], text("18"));
     fields
 }
 
@@ -223,7 +223,11 @@ fn census_transport_charges_projection_and_preflights_encoding() {
         request
             .compiler_inputs()
             .native_selection
-            .original_census_resolutions(&request.transport_metadata, &operation)
+            .original_census_resolutions(
+                &request.selected_native,
+                &request.transport_metadata,
+                &operation
+            )
             .unwrap(),
         Value::Array(vec![])
     );
@@ -238,7 +242,11 @@ fn census_transport_charges_projection_and_preflights_encoding() {
     assert!(request
         .compiler_inputs()
         .native_selection
-        .original_census_resolutions(&request.transport_metadata, &exhausted)
+        .original_census_resolutions(
+            &request.selected_native,
+            &request.transport_metadata,
+            &exhausted
+        )
         .is_err());
     let fields = scope(&request);
     let encode = |resolution, operation: &InventoryOperation| {
@@ -249,6 +257,7 @@ fn census_transport_charges_projection_and_preflights_encoding() {
             Value::Array(vec![]),
             Value::Array(vec![text("fresh-files")]),
             resolution,
+            Value::Array(vec![]),
             operation,
         )
     };
@@ -5102,27 +5111,27 @@ fn assert_preview_preserves_parent_source_dependency() {
     }
     let manifest: Value =
         ciborium::de::from_reader(std::fs::File::open(&request.manifest).unwrap()).unwrap();
-    let rows = manifest.as_array().unwrap()[6]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row.as_array().unwrap())
-        .filter(|row| row[0] == text(&child_owner.unit) && row[1] == text(&child_owner.module))
-        .collect::<Vec<_>>();
-    let [row] = rows.as_slice() else {
+    let fields = manifest.as_array().unwrap();
+    let for_child = |index: usize| {
+        fields[index]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row.as_array().unwrap())
+            .filter(|row| row[0] == text(&child_owner.unit) && row[1] == text(&child_owner.module))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        for_child(6).is_empty(),
+        "historical backing is not a direct compiler Original"
+    );
+    let historical = for_child(12);
+    let [row] = historical.as_slice() else {
         panic!("expected exactly the parent-selected historical child")
     };
     assert_eq!(row[2], text(hex(&first.owner().module_version.0)));
     assert_eq!(row[4], text(hex(&first.owner().product_sha256)));
-    assert_eq!(row[6], Value::Array(vec![]));
-    assert_eq!(
-        row[8],
-        Value::Array(vec![
-            text("issued-groups"),
-            Value::Array(vec![Value::Integer(9.into())])
-        ])
-    );
-    assert_eq!(row[9], text("private-native"));
+    assert_eq!(row[6], Value::Array(vec![Value::Integer(9.into())]));
 
     // Reuse the parent's actual import as a fresh target use. Only that
     // parent can use the historical group through its recorded dependency.
