@@ -713,7 +713,7 @@ impl From<GenerationDependency> for SourcePrerequisite {
 }
 
 impl SourcePrerequisite {
-    pub(super) fn runtime_lease(
+    pub(crate) fn runtime_lease(
         &self,
     ) -> &Arc<tidepool_runtime::session::RuntimeLexicalScopeLease> {
         &self.scope

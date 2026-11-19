@@ -461,16 +461,14 @@ impl RunControlClient {
         );
         drop(SourceDependency::Generation(target).claim().unwrap());
         drop(
-            SourceDependency::Generation(
-                expected
-                    .dependency()
-                    .prerequisite()
-                    .as_ref()
-                    .unwrap()
-                    .clone(),
-            )
-            .claim()
-            .unwrap(),
+            expected
+                .dependency()
+                .prerequisite()
+                .as_ref()
+                .unwrap()
+                .runtime_lease()
+                .admit_source()
+                .unwrap(),
         );
         assert_eq!(
             decision.phase(),
@@ -1002,11 +1000,7 @@ impl RunControlClient {
                 );
             }
             let external = expected.dependency().prerequisite().as_ref().unwrap();
-            drop(
-                SourceDependency::Generation(external.clone())
-                    .claim()
-                    .unwrap(),
-            );
+            drop(external.runtime_lease().admit_source().unwrap());
             assert_eq!(
                 tidepool_extract_cmd::extract_spawn_count(),
                 compiler_calls,
