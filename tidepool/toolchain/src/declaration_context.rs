@@ -5100,9 +5100,9 @@ impl NativeInputSelection {
         });
         for id in direct.chain(physical.historical.0.keys()) {
             let availability = physical
-                .availability
-                .0
-                .get(id)
+                .historical
+                .issued_row(*id)
+                .or_else(|| physical.availability.issued_row(*id))
                 .ok_or_else(|| failure("transported census original lacks its availability"))?;
             // Normalized availability already owns complete Full coverage or
             // exact IssuedGroups membership. Borrow those rows without reselecting.
@@ -5632,40 +5632,61 @@ impl NativeCompilerTransport {
     ) -> Result<Self, CompileError> {
         let compiler = inputs.compiler();
         let candidates = &compiler.native_selection.candidates;
-        let availability = &compiler.native_selection.availability;
-        let (selected_native, metadata) = match purpose {
-            FiniteCompilerPurpose::ActivationPreview => Self::rooted_preview_inputs(&inputs)?,
-            _ => {
-                let advertised = match purpose {
-                    FiniteCompilerPurpose::Inspection => AdvertisedNativeOriginals::default(),
-                    _ => candidates.select_all()?,
-                };
-                let metadata = Self::metadata_for(compiler, &advertised);
-                (
-                    SelectedNativeInputs {
-                        availability: availability.clone(),
-                        advertised,
-                        historical: RequestNativeAvailability::default(),
-                    },
-                    metadata,
-                )
-            }
+        let advertised = match purpose {
+            FiniteCompilerPurpose::Inspection => AdvertisedNativeOriginals::default(),
+            FiniteCompilerPurpose::Compilation => candidates.select_all()?,
+            FiniteCompilerPurpose::ActivationPreview => Self::preview_originals(&inputs)?,
         };
+        let metadata = Self::metadata_for(compiler, &advertised);
+        let roots = metadata
+            .entries
+            .values()
+            .filter_map(|entry| {
+                matches!(entry.payload, ArtifactPayload::Original(_)).then_some(entry.descriptor.id)
+            })
+            .collect::<BTreeSet<_>>();
+        let held = &compiler.native_selection.availability;
+        let preview = matches!(purpose, FiniteCompilerPurpose::ActivationPreview);
+        let mut historical = RequestNativeAvailability::default();
+        let mut availability = held.clone();
+        if preview || (!roots.is_empty() && held.0.keys().any(|id| !roots.contains(id))) {
+            let operation =
+                tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+            let reachable = held.for_compiler_roots(
+                compiler.compiler_source_support().compiler_roles(),
+                compiler.artifacts(),
+                &roots,
+                NativeDemandBudget(Some(&operation)),
+                &mut Default::default(),
+            )?;
+            for (id, row) in reachable.0.iter().filter(|(id, _)| !roots.contains(id)) {
+                Arc::make_mut(&mut historical.0).insert(*id, Arc::clone(row));
+                historical.1.insert(*id, reachable.1[id].clone());
+            }
+            // A preview selects its native support from its rendered roots. Ordinary
+            // consumers retain their separately issued capabilities for later use.
+            if preview {
+                availability = reachable;
+            }
+        }
         Ok(Self {
             inputs,
-            selected_native,
+            selected_native: SelectedNativeInputs {
+                availability,
+                advertised,
+                historical,
+            },
             metadata,
         })
     }
 
-    fn rooted_preview_inputs(
+    fn preview_originals(
         inputs: &ExactRequestInputs,
-    ) -> Result<(SelectedNativeInputs, Arc<CompilerArtifactMetadata>), CompileError> {
+    ) -> Result<AdvertisedNativeOriginals, CompileError> {
         let compiler = inputs.compiler();
         let candidates = &compiler.native_selection.candidates;
         let rematerialize = candidates.0.values().any(|bodies| bodies.len() > 1);
         let mut advertised = imbl::OrdMap::new();
-        let mut roots = BTreeSet::new();
         for owner in candidates.0.keys() {
             let entry = &compiler.metadata.entries[owner];
             let role = inputs.context().compiler_roles().get(owner);
@@ -5680,35 +5701,11 @@ impl NativeCompilerTransport {
                     if interface.can_prepare_original_from_core());
             if !can_prepare {
                 if let Some(id) = candidates.require_unique(owner)? {
-                    roots.insert(id);
                     advertised.insert(owner.clone(), id);
                 }
             }
         }
-        let operation =
-            tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
-        let availability = compiler.native_selection.availability.for_compiler_roots(
-            compiler.compiler_source_support().compiler_roles(),
-            compiler.artifacts(),
-            &roots,
-            NativeDemandBudget(Some(&operation)),
-            &mut Default::default(),
-        )?;
-        let mut historical = RequestNativeAvailability::default();
-        for (id, row) in availability.0.iter().filter(|(id, _)| !roots.contains(id)) {
-            Arc::make_mut(&mut historical.0).insert(*id, Arc::clone(row));
-            historical.1.insert(*id, availability.1[id].clone());
-        }
-        let advertised = AdvertisedNativeOriginals(Arc::new(advertised));
-        let metadata = Self::metadata_for(compiler, &advertised);
-        Ok((
-            SelectedNativeInputs {
-                availability,
-                advertised,
-                historical,
-            },
-            metadata,
-        ))
+        Ok(AdvertisedNativeOriginals(Arc::new(advertised)))
     }
 
     #[cfg(test)]
