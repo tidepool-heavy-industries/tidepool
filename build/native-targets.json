@@ -3864,21 +3864,21 @@
             "service_slice": "tidepool-completion-build.slice"
           },
           "fresh_process": {
-            "compiler": "rooted",
+            "compiler": "owned-rooted",
             "disposition": "ordinary",
             "env": {
-              "TIDEPOOL_KEEP_TEST_LOGS": "1"
+              "TIDEPOOL_KEEP_TEST_LOGS": "1",
+              "TIDEPOOL_TEST_COMPILER_ROTATE_AFTER": "1",
+              "TIDEPOOL_TEST_TRACE_PROFILE": "full"
             },
-            "isolation": "process",
+            "isolation": "delegated",
             "members": {
-              "exact": [],
-              "exclude_exact": [],
-              "exclude_modules": [
-                "session::resident::exact_recovery_acceptance_tests::process_helpers"
+              "exact": [
+                "session::resident::exact_recovery_acceptance_tests::exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadows_and_raw_retraction_refusal"
               ],
-              "modules": [
-                "session::resident::exact_recovery_acceptance_tests"
-              ]
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": []
             },
             "resource_env": [
               "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
@@ -3893,7 +3893,8 @@
               "TIDEPOOL_PRELUDE_DIR",
               "TIDEPOOL_TEST_SYSTEMCTL",
               "TIDEPOOL_TEST_SYSTEMD_RUN"
-            ]
+            ],
+            "service_slice": "tidepool-completion-build.slice"
           },
           "owned": {
             "compiler": "owned-rooted",
@@ -3910,14 +3911,19 @@
                 "session::turn::tests::runtime_classification_refuses_unknown_or_mismatched_deployment_before_worker_body",
                 "session::turn::tests::classify_block_empty_items_short_circuits_without_spawning",
                 "session::turn::tests::run_turn_does_not_retry_template_after_configured_endpoint_failure",
+                "session::resident::exact_recovery_acceptance_tests::recovered_owner_validation_checks_the_current_domain_without_minting_scopes",
+                "session::resident::exact_recovery_acceptance_tests::recovered_owner_validation_retains_and_revalidates_the_actual_run_authority",
+                "session::resident::exact_recovery_acceptance_tests::owned_domain_attachment_refuses_foreign_run_and_artifact_directory",
+                "session::resident::exact_recovery_acceptance_tests::initial_public_owner_survives_restart_before_first_cell",
                 "session::inspection::tests::qualified_info_and_browse_share_one_checked_target",
-                "session::resident::world_cell_test_support::source_hidden_join::paired_join_compiles_source_hidden_checked_bind_in_fresh_worker"
+                "session::resident::world_cell_test_support::source_hidden_join::paired_join_compiles_source_hidden_checked_bind_in_fresh_worker",
+                "session::resident::exact_recovery_acceptance_tests::exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadows_and_raw_retraction_refusal"
               ],
               "exclude_modules": [
                 "session::render",
                 "session::binding_table",
                 "session::turn::scaling_tests::cell_request_observer_tests",
-                "session::resident::exact_recovery_acceptance_tests",
+                "session::resident::exact_recovery_acceptance_tests::process_helpers",
                 "session::resident::activation_input_tests::world_disposal_history",
                 "session::turn::scaling_tests::typed_segment_tests::world_component_controls",
                 "session::turn::scaling_tests::direct_measurements",
@@ -3977,12 +3983,14 @@
             ]
           },
           "process_helpers": {
-            "compiler": "rooted",
+            "compiler": "owned-rooted",
             "disposition": "support_process",
             "env": {
-              "TIDEPOOL_KEEP_TEST_LOGS": "1"
+              "TIDEPOOL_KEEP_TEST_LOGS": "1",
+              "TIDEPOOL_TEST_COMPILER_ROTATE_AFTER": "1",
+              "TIDEPOOL_TEST_TRACE_PROFILE": "full"
             },
-            "isolation": "process",
+            "isolation": "delegated",
             "members": {
               "exact": [],
               "exclude_exact": [],
@@ -4004,7 +4012,8 @@
               "TIDEPOOL_PRELUDE_DIR",
               "TIDEPOOL_TEST_SYSTEMCTL",
               "TIDEPOOL_TEST_SYSTEMD_RUN"
-            ]
+            ],
+            "service_slice": "tidepool-completion-build.slice"
           },
           "pure": {
             "compiler": "none",
@@ -4015,7 +4024,11 @@
               "exact": [
                 "session::turn::tests::runtime_classification_refuses_unknown_or_mismatched_deployment_before_worker_body",
                 "session::turn::tests::classify_block_empty_items_short_circuits_without_spawning",
-                "session::turn::tests::run_turn_does_not_retry_template_after_configured_endpoint_failure"
+                "session::turn::tests::run_turn_does_not_retry_template_after_configured_endpoint_failure",
+                "session::resident::exact_recovery_acceptance_tests::recovered_owner_validation_checks_the_current_domain_without_minting_scopes",
+                "session::resident::exact_recovery_acceptance_tests::recovered_owner_validation_retains_and_revalidates_the_actual_run_authority",
+                "session::resident::exact_recovery_acceptance_tests::owned_domain_attachment_refuses_foreign_run_and_artifact_directory",
+                "session::resident::exact_recovery_acceptance_tests::initial_public_owner_survives_restart_before_first_cell"
               ],
               "exclude_exact": [],
               "exclude_modules": [],

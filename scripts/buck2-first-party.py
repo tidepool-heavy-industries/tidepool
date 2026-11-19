@@ -1148,6 +1148,13 @@ def unit_families(package, target):
         hidden_join = "session::resident::world_cell_test_support::source_hidden_join::paired_join_compiles_source_hidden_checked_bind_in_fresh_worker"
         fresh = "session::resident::exact_recovery_acceptance_tests"
         child = fresh + "::process_helpers"
+        fresh_parent = fresh + "::exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadows_and_raw_retraction_refusal"
+        compiler_free.extend(fresh + "::" + case for case in (
+            "recovered_owner_validation_checks_the_current_domain_without_minting_scopes",
+            "recovered_owner_validation_retains_and_revalidates_the_actual_run_authority",
+            "owned_domain_attachment_refuses_foreign_run_and_artifact_directory",
+            "initial_public_owner_survives_restart_before_first_cell",
+        ))
         active_only = "session::resident::activation_input_tests::world_disposal_history"
         active_inputs = rooted_runtime_inputs(base)
         active_inputs.env.update({"TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES": "0", "TIDEPOOL_TEST_TRACE_PROFILE": "full"})
@@ -1167,14 +1174,14 @@ def unit_families(package, target):
             "pure": TestFamily(CompilerOwnership.NONE, pure_inputs(), {"modules": pure, "exact": compiler_free}),
             "direct": TestFamily(CompilerOwnership.PORTABLE, base, {"exact": [metadata]}),
             "cold_workers": TestFamily(CompilerOwnership.OWNED_ROOTED, cold_worker_inputs(base), {"exact": [hidden_join]}, delegated=True),
-            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": ["session", "retained_core_receive_tests", "tests"], "exclude_exact": [*dependency_work, *compiler_free, metadata, hidden_join], "exclude_modules": ["session::render", "session::binding_table", observer, fresh, active_only, world_components, direct_measurements, durable_measurements, packet_replay]}, delegated=True),
+            "owned": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": ["session", "retained_core_receive_tests", "tests"], "exclude_exact": [*dependency_work, *compiler_free, metadata, hidden_join, fresh_parent], "exclude_modules": ["session::render", "session::binding_table", observer, child, active_only, world_components, direct_measurements, durable_measurements, packet_replay]}, delegated=True),
             "active_only": TestFamily(CompilerOwnership.OWNED_ROOTED, active_inputs, {"modules": [active_only]}, delegated=True),
             "world_component": TestFamily(CompilerOwnership.OWNED_ROOTED, world_component_inputs, {"modules": [world_components], "exact": dependency_work}, delegated=True),
             "direct_measurements": TestFamily(CompilerOwnership.PORTABLE, base, {"modules": [direct_measurements]}, FamilyDisposition.MANUAL),
             "durable_measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, durable_inputs, {"modules": [durable_measurements]}, FamilyDisposition.MANUAL, True),
             "packet_replay": TestFamily(CompilerOwnership.OWNED_ROOTED, rooted_runtime_inputs(base), {"modules": [packet_replay]}, FamilyDisposition.MANUAL),
-            "fresh_process": TestFamily(CompilerOwnership.ROOTED, rooted_runtime_inputs(base), {"modules": [fresh], "exclude_modules": [child]}),
-            "process_helpers": TestFamily(CompilerOwnership.ROOTED, rooted_runtime_inputs(base), {"modules": [child]}, FamilyDisposition.SUPPORT),
+            "fresh_process": TestFamily(CompilerOwnership.OWNED_ROOTED, cold_worker_inputs(base), {"exact": [fresh_parent]}, delegated=True),
+            "process_helpers": TestFamily(CompilerOwnership.OWNED_ROOTED, cold_worker_inputs(base), {"modules": [child]}, FamilyDisposition.SUPPORT, True),
         }
     if package == "exomonad-actor":
         pure = ["after_tool", "call_timing", "capabilities", "descriptor", "identity", "lineage", "mailbox", "model_permissions", "notification", "prompt_catalog", "role", "status_tool", "tool_contract", "typed_request", "wait", "workbench_display", "resident_actor::commands::render::tests"]

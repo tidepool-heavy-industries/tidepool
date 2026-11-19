@@ -436,7 +436,8 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         self.assertIn("session::render", families["pure"]["members"]["modules"])
         self.assertIn("session::binding_table", families["pure"]["members"]["modules"])
         self.assertIn("retained_core_receive_tests", families["owned"]["members"]["modules"])
-        self.assertEqual(families["fresh_process"]["compiler"], "rooted")
+        self.assertEqual(families["fresh_process"]["compiler"], "owned-rooted")
+        self.assertEqual(families["fresh_process"]["env"]["TIDEPOOL_TEST_COMPILER_ROTATE_AFTER"], "1")
         self.assertEqual(families["process_helpers"]["disposition"], "support_process")
         spec = importlib.util.spec_from_file_location(
             'recovery_family_contract', GENERATOR.parent.parent / 'build/rust/execution-contract.py')
@@ -449,10 +450,14 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
             self.assertEqual(owners, ['owned'])
             self.assertEqual(families[owners[0]]['compiler'], 'owned-rooted')
         fresh = 'session::resident::exact_recovery_acceptance_tests::'
-        self.assertTrue(contract.family_matches(families['fresh_process'], fresh +
-            'exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadows_and_raw_retraction_refusal'))
-        self.assertTrue(contract.family_matches(families['process_helpers'], fresh +
-            'process_helpers::exact_recovery_fresh_process_child'))
+        for case, expected in {
+            'exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadows_and_raw_retraction_refusal': 'fresh_process',
+            'process_helpers::exact_recovery_fresh_process_child': 'process_helpers',
+            'materialization_retraction_attaches_authored_owner_before_publication': 'owned',
+            'initial_public_owner_survives_restart_before_first_cell': 'pure',
+        }.items():
+            owners = [key for key, family in families.items() if contract.family_matches(family, fresh + case)]
+            self.assertEqual(owners, [expected], case)
 
     def test_runtime_trace_observers_have_pure_resources_and_unique_ownership(self):
         result = self.generate()
