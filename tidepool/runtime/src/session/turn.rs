@@ -8155,8 +8155,12 @@ mod tests {
             .collect::<std::collections::BTreeMap<_, _>>();
         assert_eq!(private_winners.len(), 2);
         let intent = resident.freeze_private_execution(&execution).unwrap();
-        let crate::session::ExecutionPublication::Declarations(base) = resident
-            .restage_ephemeral_execution_publication(intent)
+        let crate::session::ExecutionPublication::Declarations(base) =
+            crate::session::world_cell_test_support::source_action_with_original(
+                &mut resident,
+                original_source.clone(),
+                |resident, _| resident.restage_ephemeral_execution_publication(intent),
+            )
             .unwrap()
         else {
             panic!("original declaration and value winners require paired publication")
