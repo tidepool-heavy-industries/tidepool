@@ -382,7 +382,12 @@ fn recovered_public_owner_rejects_foreign_admission_and_incarnation_without_effe
         "equal numeric scope IDs do not transfer the runtime owner"
     );
     let snapshot = second.public_visibility_snapshot_in(recovered).unwrap();
-    assert_eq!(snapshot, published);
+    assert_eq!(snapshot.scope, published.scope);
+    assert_eq!(snapshot.epoch, published.epoch);
+    assert_eq!(snapshot.declaration_tip, published.declaration_tip);
+    assert!(published.machine_incarnation.is_some());
+    assert!(!published.source_instances.is_empty());
+    assert_eq!(snapshot.machine_incarnation, None);
     assert!(snapshot.bindings.is_empty());
     assert!(snapshot.source_instances.is_empty());
     assert!(matches!(
@@ -393,7 +398,9 @@ fn recovered_public_owner_rejects_foreign_admission_and_incarnation_without_effe
     ));
     assert!(matches!(
         second.restage_execution_publication(owner(1), intent),
-        Err(SessionError::StaleStagedDeclaration)
+        Err(SessionError::TransitionRefused(
+            crate::session::SessionTransitionReason::OwnerChanged
+        ))
     ));
     assert!(second.recover_public_scope(&owner(1)).is_err());
     assert_eq!(
@@ -433,6 +440,14 @@ fn materialization_retraction_attaches_authored_owner_before_publication() {
         .clone();
     complete_recovery_cell(&mut world, &admission, "let existing = (7 :: Int)");
     complete_recovery_cell(&mut world, &admission, "let answer = (42 :: Int)");
+    let previous = world.resident.run_context();
+    world
+        .resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: private,
+            ..previous
+        })
+        .unwrap();
     for (name, preview) in [("existing", "7"), ("answer", "42")] {
         let (id, ..) = world.resident.current_binding_in(private, name).unwrap();
         let custody = world
@@ -445,6 +460,7 @@ fn materialization_retraction_attaches_authored_owner_before_publication() {
             Some(preview.into())
         );
     }
+    world.resident.set_run_context(previous).unwrap();
     let session = &mut world.resident.state;
     let selection = session
         .bindings()
@@ -457,10 +473,13 @@ fn materialization_retraction_attaches_authored_owner_before_publication() {
         selection.current()
     );
     let before = session.public_visibility_snapshot_in(private).unwrap();
-    tidepool_testing::with_settlement(|settlement| {
-        session.retract_in(private, "absent", settlement)
-    })
+    super::world_cell_test_support::source_action_with_original(
+        &mut world.resident,
+        world.source.original_source().clone(),
+        |resident, settlement| resident.state.retract_in(private, "absent", settlement),
+    )
     .unwrap();
+    let session = &world.resident.state;
     assert_eq!(
         session.public_visibility_snapshot_in(private).unwrap(),
         before
@@ -524,10 +543,6 @@ fn capture_earned_context(
 fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadows_and_raw_retraction_refusal(
 ) {
     tidepool_testing::eval_harness::require_extract();
-    assert!(
-        std::env::var_os("TIDEPOOL_EXTRACT_DAEMON_SOCKET").is_none(),
-        "this acceptance gate requires fresh compiler processes"
-    );
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let (durable_root, _durable_guard) = match std::env::var_os("TIDEPOOL_TEST_ARTIFACT_ROOT") {
         Some(parent) => {
@@ -553,6 +568,44 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
         Some(owner(1)),
     );
     let public = world.source.scope();
+    // A raw declaration retraction does not issue completed World progress.
+    let unsupported = begin_recovery_execution(&mut world);
+    let (_, _, completed) = complete_recovery_cell(
+        &mut world,
+        &unsupported,
+        "data TemporaryHead = TemporaryHead",
+    );
+    let before_public = world
+        .resident
+        .public_visibility_snapshot_in(public)
+        .unwrap();
+    let before_prefix = completed.snapshot();
+    super::world_cell_test_support::source_action_with_original(
+        &mut world.resident,
+        world.source.original_source().clone(),
+        |resident, report| {
+            resident.state.retract_many_in(
+                unsupported.private_scope(),
+                &["TemporaryHead".into()],
+                report,
+            )
+        },
+    )
+    .unwrap();
+    let before_store = recovery.state();
+    let before_freeze = tidepool_extract_cmd::extract_spawn_count();
+    assert!(matches!(
+        world.resident.freeze_private_execution(&unsupported),
+        Err(SessionError::WorldCellPublicationBaseStale)
+    ));
+    assert_eq!(
+        world.resident.public_visibility_snapshot_in(public),
+        Some(before_public)
+    );
+    assert_eq!(recovery.state(), before_store);
+    assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before_freeze);
+    assert!(Arc::ptr_eq(&before_prefix, &completed.snapshot()));
+    world.resident.retire_scope(unsupported.private_scope());
     let admission = begin_recovery_execution(&mut world);
     let (original, original_declarations, _) = complete_recovery_cell(
         &mut world,
@@ -648,40 +701,6 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
         "data HiddenResult = PublicResult deriving Show",
     );
     publish_recovery_world(&mut world, &admission, owner(1));
-    // A raw declaration retraction does not issue completed World progress.
-    let unsupported = begin_recovery_execution(&mut world);
-    let (_, _, completed) = complete_recovery_cell(&mut world, &unsupported, "pure ()");
-    let before_public = world
-        .resident
-        .public_visibility_snapshot_in(public)
-        .unwrap();
-    let before_prefix = completed.snapshot();
-    super::world_cell_test_support::source_action_with_original(
-        &mut world.resident,
-        world.source.original_source().clone(),
-        |resident, report| {
-            resident.state.retract_many_in(
-                unsupported.private_scope(),
-                &["HiddenResult".into(), "answer".into()],
-                report,
-            )
-        },
-    )
-    .unwrap();
-    let before_store = recovery.state();
-    let before_freeze = tidepool_extract_cmd::extract_spawn_count();
-    assert!(matches!(
-        world.resident.freeze_private_execution(&unsupported),
-        Err(SessionError::WorldCellPublicationBaseStale)
-    ));
-    assert_eq!(
-        world.resident.public_visibility_snapshot_in(public),
-        Some(before_public)
-    );
-    assert_eq!(recovery.state(), before_store);
-    assert_eq!(tidepool_extract_cmd::extract_spawn_count(), before_freeze);
-    assert!(Arc::ptr_eq(&before_prefix, &completed.snapshot()));
-    world.resident.retire_scope(unsupported.private_scope());
     let producer = &mut world.resident.state;
     let expected = producer.public_visibility_snapshot_in(public).unwrap();
     let child_owner = RecoveryPublicOwner::new(
@@ -761,8 +780,8 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
         !removed_source.exists(),
         "producer authored sources must be absent before recovery"
     );
-    // Only fixture expectations cross the process boundary; the new process
-    // acquires the run lock and authenticates the retained compiler artifacts.
+    // The child reopens retained artifacts with its own run lock. The family
+    // rotates the shared compiler service's worker after every physical job.
     let spec = RecoveryChildSpec {
         store_path: recovery.store.path().to_owned(),
         original: original.0,
@@ -772,22 +791,18 @@ fn exact_publication_recovery_in_fresh_worker_preserves_originals_checked_shadow
         result_file: durable_root.join("fresh-worker-result.json"),
     };
     drop(recovery);
+    let (_, child_test) = concat!(
+        module_path!(),
+        "::process_helpers::exact_recovery_fresh_process_child"
+    )
+    .split_once("::")
+    .expect("libtest lists modules relative to the crate root");
     let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            concat!(
-                module_path!(),
-                "::process_helpers::exact_recovery_fresh_process_child"
-            ),
-            "--ignored",
-            "--nocapture",
-        ])
+        .args(["--exact", child_test, "--ignored", "--nocapture"])
         .env(
             "TIDEPOOL_EXACT_RECOVERY_CHILD",
             serde_json::to_string(&spec).unwrap(),
         )
-        .env("TIDEPOOL_EXTRACT_NO_DAEMON", "1")
-        .env_remove("TIDEPOOL_EXTRACT_DAEMON_SOCKET")
         .stdin(std::process::Stdio::null())
         .status()
         .unwrap();
@@ -860,7 +875,6 @@ mod process_helpers {
 
 fn execute_recovery_child(spec: RecoveryChildSpec) {
     tidepool_testing::eval_harness::require_extract();
-    assert!(std::env::var_os("TIDEPOOL_EXTRACT_DAEMON_SOCKET").is_none());
     let effects = TestEffectSurface::minimal(&[]).unwrap();
     let durable = spec.store_path.parent().unwrap();
     let recovery = RecoveryFixture::reopen(run_owner(durable));
@@ -926,7 +940,7 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
     assert_eq!(snapshot.declaration_tip, Generation(spec.declaration_tip));
     assert_eq!(snapshot.epoch, spec.epoch + 1);
     assert!(snapshot.bindings.is_empty());
-    let mut recovered_scopes = vec![(public, "root/recovered")];
+    let mut recovered_scopes = vec![(public, owner(2))];
     for (path, incarnation) in [
         ("root/exact-recovery/child", 3),
         ("root/exact-recovery/second-child", 4),
@@ -941,7 +955,7 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
         );
         assert_eq!(child_snapshot.epoch, 1);
         assert!(child_snapshot.bindings.is_empty());
-        recovered_scopes.push((child_scope, path));
+        recovered_scopes.push((child_scope, child_owner));
     }
     assert_same_content(&recovery, &before);
     let view = consumer.compile_view_in(public).unwrap();
@@ -1010,47 +1024,15 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
     assert!(matches!(&inspected[1], InspectionResult::Type { display, .. } if display == "Int"));
     assert!(matches!(&inspected[2], InspectionResult::Type { .. }));
     assert!(matches!(&inspected[3], InspectionResult::Rejected { .. }));
-    let templates = vec![TurnTemplate {
-        kind: TemplateSelector::Expr,
-        source: assemble_expression_module(
-            &insert_preamble_imports(effects.preamble(), &imports),
-            "__result",
-            effects.row(),
-            "{{TURN}}",
-            ExpressionLift::Pure,
-        ),
-    }];
-    let TurnResult::Expr { compiled, .. } = tidepool_testing::with_settlement(|settlement| {
-        run_turn(
-            TurnRequest {
-                exact_context: Some(Arc::new(
-                    tidepool_toolchain::declaration_join::ExactCompileContext::new(context),
-                )),
-                session_id: Some(view.session()),
-                turn_text: "[recoveredAnswer (41 :: Int), answer (41 :: Int)]",
-                templates: &templates,
-                include: &include,
-                session_root: view.session_root(),
-                inject_modules: &injected,
-                gen: view.next_value_generation().0,
-                verdict: None,
-                retained_imports: &[],
-            },
-            settlement,
-        )
-    })
-    .unwrap() else {
-        panic!("recovered transitive call must compile as an expression");
-    };
-    assert_same_content(&recovery, &before);
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, EmptyOutput, consumer);
-    let recovered_child_scopes = recovered_scopes
-        .iter()
-        .skip(1)
-        .map(|(scope, _)| *scope)
-        .collect::<Vec<_>>();
-    for (scope, path) in recovered_scopes {
+    let recipe = super::world_cell_test_support::InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    let mut machine_incarnation = None;
+    for (scope, public_owner) in recovered_scopes {
         let selected = resident.compile_view_in(scope).unwrap();
         assert_eq!(selected.turn_imports(&SourceImports::new()), imports);
         assert_eq!(
@@ -1058,114 +1040,56 @@ fn execute_recovery_child(spec: RecoveryChildSpec) {
                 .exact_declaration_context()
                 .unwrap()
                 .semantic_sha256(),
-            view.exact_declaration_context().unwrap().semantic_sha256()
+            context.semantic_sha256()
         );
-        resident
-            .set_actor_execution(
-                SessionRunContext {
-                    lexical_scope: scope,
-                    ..SessionRunContext::ROOT
-                },
-                EffectRunPolicy::HandleOrSuspend,
-                LivePayloadPolicy::HASKELL_EFFECT_VALUE,
+        let source = resident.state.prepared_lexical_scope_lease(scope).unwrap();
+        super::world_cell_test_support::bootstrap_world_for(&mut resident, &recipe, &source);
+        let mut public_before = resident.public_visibility_snapshot_in(scope).unwrap();
+        assert_eq!(public_before.machine_incarnation, machine_incarnation);
+        let handles_before = resident.value_handle_count();
+        let execution = Arc::new(
+            super::world_cell_test_support::source_action_with_original(
+                &mut resident,
+                source.original_source().clone(),
+                |resident, _| resident.begin_durable_private_execution(&public_owner, scope),
             )
-            .unwrap();
-        // All three scopes select the same exact immutable declaration root.
-        // Reuse its compiled pure probe; mutable resident execution stays fresh.
-        let ResidentOutcome::Completed { result, .. } =
-            tidepool_testing::with_settlement(|settlement| {
-                resident.run_with_sites(
-                    "recovered_original_dependency",
-                    compiled.code(),
-                    settlement,
-                )
-            })
-            .unwrap()
-        else {
-            panic!("real recovered original dependency must execute in each selected scope");
-        };
-        assert_eq!(result.to_json(), serde_json::json!([42, 141]));
-        assert_same_content(&recovery, &before);
-        println!(
-            "fresh recovery native execution: pid={} owner={path} scope={scope:?} result=[42,141]",
-            std::process::id()
+            .unwrap(),
         );
-    }
-    // Notebook cells also require the actual source owner's World over the
-    // recovered selection exercised by the immutable native probe above.
-    let recipe = super::world_cell_test_support::InputRecipe::capture(
-        effects.preamble().to_owned(),
-        effects.row().to_owned(),
-        effects.include_paths().to_vec(),
-    );
-    let mut recovered_sources = Vec::new();
-    for (scope, path, incarnation) in [
-        (public, "root/recovered", 2),
-        (recovered_child_scopes[0], "root/exact-recovery/child", 3),
-        (
-            recovered_child_scopes[1],
-            "root/exact-recovery/second-child",
-            4,
-        ),
-    ] {
-        let expected = resident.public_visibility_snapshot_in(scope).unwrap();
-        let public_owner =
-            RecoveryPublicOwner::new(&ActorPath::parse(path).unwrap(), incarnation).unwrap();
-        recovered_sources.push(assert_durable_recovery_admission(
+        assert_eq!(execution.admitted_public().unwrap(), &public_before);
+        let private = execution.private_scope();
+        let (_, declarations, prefix) = super::world_cell_test_support::execute_fixture_cell_for(
             &mut resident,
+            &source,
             &recipe,
-            scope,
-            &public_owner,
-            &expected,
-        ));
+            &execution,
+            concat!(
+                "let recoveredCellAnswer = recoveredAnswer (41 :: Int)\n",
+                "if recoveredCellAnswer == 42 && answer (41 :: Int) == 141 ",
+                "then pure () else error \"recovered original or shadow returned the wrong answer\"",
+            ),
+        );
+        assert!(declarations.is_empty());
+        assert!(resident
+            .current_binding_in(private, "recoveredCellAnswer")
+            .is_some());
+        assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 2);
+        let after = resident.public_visibility_snapshot_in(scope).unwrap();
+        let incarnation = after
+            .machine_incarnation
+            .expect("native execution installs a machine");
+        assert_eq!(*machine_incarnation.get_or_insert(incarnation), incarnation);
+        public_before.machine_incarnation = machine_incarnation;
+        assert_eq!(after, public_before);
+        drop(prefix);
+        drop(execution);
+        resident.retire_scope(private);
+        assert_eq!(resident.value_handle_count(), handles_before);
+        assert_eq!(
+            resident.public_visibility_snapshot_in(scope),
+            Some(public_before)
+        );
+        assert_same_content(&recovery, &before);
     }
-    let source = recovered_sources[0].clone();
-    let public_before = resident.public_visibility_snapshot_in(public).unwrap();
-    let handles_before = resident.value_handle_count();
-    let execution = Arc::new(
-        super::world_cell_test_support::source_action_with_original(
-            &mut resident,
-            source.original_source().clone(),
-            |resident, _| resident.begin_private_execution(public),
-        )
-        .unwrap(),
-    );
-    let private = execution.private_scope();
-    let (_, declarations, prefix) = super::world_cell_test_support::execute_fixture_cell_for(
-        &mut resident,
-        &source,
-        &recipe,
-        &execution,
-        "let recoveredCellAnswer = recoveredAnswer (41 :: Int)",
-    );
-    assert!(declarations.is_empty());
-    let (id, ..) = resident
-        .current_binding_in(private, "recoveredCellAnswer")
-        .unwrap();
-    let custody = resident
-        .retain_binding_custody_in(private, "recoveredCellAnswer", id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        resident.render_retained_preview(&custody, 64),
-        Some("42".into())
-    );
-    drop(custody);
-    assert_eq!(prefix.snapshot().compiler_prefix().next_item(), 1);
-    assert_eq!(
-        resident.public_visibility_snapshot_in(public),
-        Some(public_before.clone())
-    );
-    assert_same_content(&recovery, &before);
-    drop(prefix);
-    drop(execution);
-    resident.retire_scope(private);
-    assert_eq!(resident.value_handle_count(), handles_before);
-    assert_eq!(
-        resident.public_visibility_snapshot_in(public),
-        Some(public_before)
-    );
-    assert_same_content(&recovery, &before);
     std::fs::write(
         &spec.result_file,
         serde_json::to_vec(&std::process::id()).unwrap(),
@@ -1330,7 +1254,9 @@ fn successor_transfer_fences_old_admissions_after_commit_or_commit_error() {
             ));
             assert!(matches!(
                 session.restage_execution_publication(owner(2), old_intent),
-                Err(SessionError::StaleStagedDeclaration)
+                Err(SessionError::TransitionRefused(
+                    crate::session::SessionTransitionReason::OwnerChanged
+                ))
             ));
             assert!(session.recover_public_scope(&owner(1)).is_err());
             assert_eq!(
