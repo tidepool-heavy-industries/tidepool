@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agent_sharing import campaign
+from agent_sharing import campaign, evidence
 from scripts.tests.test_agent_sharing_host import shutdown, stop_receipt
 
 
@@ -31,7 +31,8 @@ class CampaignTests(unittest.TestCase):
         owner.mkdir(parents=True)
         campaign.write(work / "init.json", {"schema": 1, "operation": "init", "kind": "exomonad-lifecycle",
             "result": {"outcome": "succeeded", "value": {"kind": "started", "run_id": run_id, "run_root": str(owner),
-                "status": {"run_id": run_id, "host_generation": 1}}}})
+                "workspace": str(work / "workspace"),
+                "status": {"run_id": run_id, "workspace": str(work / "workspace"), "host_generation": 1}}}})
         campaign.write(owner / "host-incarnation.json", {"version": 1, "last_incarnation": 1})
         shutdown(owner, 1, "intentional_drain")
         campaign.write(work / "stop.json", stop_receipt(owner, 1))
@@ -117,6 +118,17 @@ class CampaignTests(unittest.TestCase):
             campaign.write(admission_file, admission)
 
             epoch = owner / "host-incarnation.json"
+            # A restart may issue between observing the epoch and reading its
+            # supposedly final receipt.
+            read = evidence.read
+            def restarted_while_reading(path):
+                receipt = read(path)
+                if path == owner / "host-shutdown/1.json":
+                    campaign.write(epoch, {"version": 1, "last_incarnation": 2})
+                return receipt
+            with patch.object(evidence, "read", side_effect=restarted_while_reading):
+                with self.assertRaisesRegex(ValueError, "generation during stop observation"):
+                    evidence.stop_evidence(work, admission)
             epoch.unlink()
             campaign.write(work / "next-stop.json", stop_receipt(owner, 1))
             with self.assertRaisesRegex(RuntimeError, "did not confirm"):

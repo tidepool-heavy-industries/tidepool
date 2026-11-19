@@ -108,6 +108,8 @@ def lifecycle_value(record, operation, admitted):
 
 
 def started_generation(start, admitted):
+    match(start["workspace"], admitted["workspace_path"], "started workspace")
+    match(start["status"]["workspace"], admitted["workspace_path"], "started status workspace")
     match(start["status"]["run_id"], admitted["run_id"], "started status run")
     generation = start["status"]["host_generation"]
     require(type(generation) is int and 0 < generation < 2**64, "invalid original host generation")
@@ -129,8 +131,6 @@ def runtime_evidence(root, admitted):
     start = lifecycle(root, "init", admitted)
     if start.get("outcome") == "failed":
         raise UnavailableEvidence("startup did not issue a completed host admission")
-    match(start["workspace"], admitted["workspace_path"], "started workspace")
-    match(start["status"]["workspace"], admitted["workspace_path"], "started status workspace")
     run_root = Path(admitted["run_root"])
     runtime_path = owned(run_root, run_root / "runtime-inputs.json")
     match(start["runtime_inputs"], str(runtime_path), "started runtime inputs")
@@ -230,9 +230,13 @@ def _stop_at_latest_generation(root, admitted, generation):
         if path is None:
             start = lifecycle(root, "init", admitted)
             if start.get("outcome") == "failed" and start["completed_action"] is None:
+                match(latest_generation(run_root), None, "host generation during stop observation")
                 return "confirmed", None
         return "unknown", None
-    return issued_shutdown(admitted, generation, path)
+    status, termination = issued_shutdown(admitted, generation, path)
+    if status == "confirmed":
+        match(latest_generation(run_root), generation, "host generation during stop observation")
+    return status, termination
 
 
 def preserve_attempt_stop(root):
