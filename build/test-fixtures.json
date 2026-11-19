@@ -258,6 +258,8 @@
     "exomonad/host/src/actor_host/fixtures/m3_recursive_setup.hs",
     "exomonad/host/src/actor_host/fixtures/model_context.hs",
     "exomonad/host/src/actor_host/fixtures/narrow_parent_forwarding.hs",
+    "exomonad/host/src/actor_host/fixtures/nominal_request_accessor.hs",
+    "exomonad/host/src/actor_host/fixtures/nominal_request_generations.hs",
     "exomonad/host/src/actor_host/fixtures/notebook_jev_agent_spec.hs",
     "exomonad/host/src/actor_host/fixtures/ordinary_demand_probe.hs",
     "exomonad/host/src/actor_host/fixtures/ordinary_history_binding.hs",

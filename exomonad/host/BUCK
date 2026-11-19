@@ -891,6 +891,8 @@ rust_filegroup(
         "src/actor_host/fixtures/m3_recursive_root.hs": "exomonad/host/src/actor_host/fixtures/m3_recursive_root.hs",
         "src/actor_host/fixtures/m3_recursive_setup.hs": "exomonad/host/src/actor_host/fixtures/m3_recursive_setup.hs",
         "src/actor_host/fixtures/narrow_parent_forwarding.hs": "exomonad/host/src/actor_host/fixtures/narrow_parent_forwarding.hs",
+        "src/actor_host/fixtures/nominal_request_accessor.hs": "exomonad/host/src/actor_host/fixtures/nominal_request_accessor.hs",
+        "src/actor_host/fixtures/nominal_request_generations.hs": "exomonad/host/src/actor_host/fixtures/nominal_request_generations.hs",
         "src/actor_host/fixtures/ordinary_demand_probe.hs": "exomonad/host/src/actor_host/fixtures/ordinary_demand_probe.hs",
         "src/actor_host/fixtures/ordinary_history_binding.hs": "exomonad/host/src/actor_host/fixtures/ordinary_history_binding.hs",
         "src/actor_host/fixtures/ordinary_history_declaration.hs": "exomonad/host/src/actor_host/fixtures/ordinary_history_declaration.hs",
@@ -4509,6 +4511,8 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/m3_recursive_root.hs": "src/actor_host/fixtures/m3_recursive_root.hs",
         "exomonad/host/src/actor_host/fixtures/m3_recursive_setup.hs": "src/actor_host/fixtures/m3_recursive_setup.hs",
         "exomonad/host/src/actor_host/fixtures/narrow_parent_forwarding.hs": "src/actor_host/fixtures/narrow_parent_forwarding.hs",
+        "exomonad/host/src/actor_host/fixtures/nominal_request_accessor.hs": "src/actor_host/fixtures/nominal_request_accessor.hs",
+        "exomonad/host/src/actor_host/fixtures/nominal_request_generations.hs": "src/actor_host/fixtures/nominal_request_generations.hs",
         "exomonad/host/src/actor_host/fixtures/ordinary_demand_probe.hs": "src/actor_host/fixtures/ordinary_demand_probe.hs",
         "exomonad/host/src/actor_host/fixtures/ordinary_history_binding.hs": "src/actor_host/fixtures/ordinary_history_binding.hs",
         "exomonad/host/src/actor_host/fixtures/ordinary_history_declaration.hs": "src/actor_host/fixtures/ordinary_history_declaration.hs",
@@ -5776,6 +5780,20 @@ export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f6e6172726f775f706172656e745f666f7277617264696e672e6873",
     src = "src/actor_host/fixtures/narrow_parent_forwarding.hs",
     out = "narrow_parent_forwarding.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f6e6f6d696e616c5f726571756573745f6163636573736f722e6873",
+    src = "src/actor_host/fixtures/nominal_request_accessor.hs",
+    out = "nominal_request_accessor.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f6e6f6d696e616c5f726571756573745f67656e65726174696f6e732e6873",
+    src = "src/actor_host/fixtures/nominal_request_generations.hs",
+    out = "nominal_request_generations.hs",
     visibility = ["PUBLIC"],
 )
 
