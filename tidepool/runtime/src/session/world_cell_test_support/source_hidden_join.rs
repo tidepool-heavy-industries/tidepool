@@ -28,12 +28,15 @@ fn compile_single(
     source: &Arc<crate::session::RuntimeLexicalScopeLease>,
     recipe: &InputRecipe,
     execution: &Arc<crate::session::PrivateExecutionAdmission>,
+    imports: &SourceImports,
     text: &str,
 ) -> (
     turn::CellCheck,
     Arc<crate::session::RuntimeCheckedItemAdmission>,
 ) {
-    let admission = plan_fixture_cell_for(resident, recipe, text, execution.clone()).unwrap();
+    let specification = fixture_cell_recipe(recipe, text, imports);
+    let admission =
+        plan_fixture_specification_for(resident, specification, execution.clone()).unwrap();
     let original = source.original_source().clone();
     let settled = original
         .with_source_compiler_transaction(
@@ -71,6 +74,43 @@ fn begin_execution(
         })
         .unwrap(),
     )
+}
+
+fn check_expression(
+    resident: &mut TestSession,
+    source: &Arc<crate::session::RuntimeLexicalScopeLease>,
+    recipe: &InputRecipe,
+    imports: &SourceImports,
+    expression: &str,
+) -> Result<(), CompileError> {
+    let attempt = begin_execution(resident, source);
+    let specification = fixture_cell_recipe(recipe, expression, imports);
+    let checked = match plan_fixture_specification_for(resident, specification, attempt.clone()) {
+        Err(WorldInspectionError::Runtime(crate::RuntimeError::Compile(error)))
+        | Err(WorldInspectionError::Runtime(crate::RuntimeError::Session(
+            crate::session::SessionError::Compile(error),
+        ))) => Err(error),
+        Err(other) => panic!("unexpected World plan refusal: {other:?}"),
+        Ok(admission) => tidepool_testing::with_settlement(|settlement| {
+            turn::compile_cell_program_admitted(admission, settlement)
+        })
+        .map(|_| ())
+        .map_err(|failure| {
+            assert!(
+                failure
+                    .compiler_close
+                    .as_ref()
+                    .is_some_and(|close| close.resources_retired()),
+                "{failure:?}"
+            );
+            match failure.cause {
+                turn::CellCheckCause::Compiler(error) => error,
+                other => panic!("unexpected checked-cell failure: {other:?}"),
+            }
+        }),
+    };
+    resident.retire_scope(attempt.private_scope());
+    checked
 }
 
 fn inspect_published_nominal_types(
@@ -266,16 +306,9 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
     let published_digest = context.semantic_sha256();
     inspect_published_nominal_types(&view, &recipe);
 
-    use tidepool_toolchain::compiler_world::{
-        WorldObservationOutcome, WorldObservationProfile, WorldObservationQuestion,
-        WorldObservationScaffold,
-    };
+    use tidepool_toolchain::compiler_world::{WorldObservationOutcome, WorldObservationQuestion};
     use tidepool_toolchain::inspection::ScopedReply;
-    let scaffold = Arc::new(WorldObservationScaffold::new(
-        WorldObservationProfile::Workbench,
-        format!("{}\n__tidepool_inspection_row :: Eff {} ()\n__tidepool_inspection_row = let inert = inert in inert\n", recipe.preamble, recipe.row).into(),
-        vec![], None, None, vec![],
-    ).unwrap());
+    let scaffold = Arc::new(observation_scaffold(&recipe, Vec::new()));
     for (expression, expected) in [
         ("PublicResult :: HiddenResult", "HiddenResult"),
         ("answer (41 :: Int)", "Int"),
@@ -330,35 +363,13 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
     let hidden_import =
         format!("import qualified {hidden_module} as Probe\nProbe.answer (41 :: Int)");
     let mut check = |expression: &str| {
-        let attempt = begin_execution(&mut resident, &source);
-        let specification = fixture_cell_recipe(&recipe, expression, &SourceImports::new());
-        let checked =
-            match plan_fixture_specification_for(&mut resident, specification, attempt.clone()) {
-                Err(WorldInspectionError::Runtime(crate::RuntimeError::Compile(error)))
-                | Err(WorldInspectionError::Runtime(crate::RuntimeError::Session(
-                    crate::session::SessionError::Compile(error),
-                ))) => Err(error),
-                Err(other) => panic!("unexpected World plan refusal: {other:?}"),
-                Ok(admission) => tidepool_testing::with_settlement(|settlement| {
-                    turn::compile_cell_program_admitted(admission, settlement)
-                })
-                .map(|_| ())
-                .map_err(|failure| {
-                    assert!(
-                        failure
-                            .compiler_close
-                            .as_ref()
-                            .is_some_and(|close| close.resources_retired()),
-                        "{failure:?}"
-                    );
-                    match failure.cause {
-                        turn::CellCheckCause::Compiler(error) => error,
-                        other => panic!("unexpected checked-cell failure: {other:?}"),
-                    }
-                }),
-            };
-        resident.retire_scope(attempt.private_scope());
-        checked
+        check_expression(
+            &mut resident,
+            &source,
+            &recipe,
+            &SourceImports::new(),
+            expression,
+        )
     };
     check("import qualified Prelude as Probe\nProbe.id (41 :: Int)")
         .expect("an ordinary authored import compiles in the same World");
@@ -400,6 +411,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         &source,
         &recipe,
         &binding,
+        &SourceImports::new(),
         "let result = makeResult (41 :: Int)",
     );
     let item = checked.checked_item(0).unwrap();
@@ -500,6 +512,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         &source,
         &recipe,
         &expression,
+        &SourceImports::new(),
         "makeResult (42 :: Int)",
     );
     assert!(checked.checked_item(0).unwrap().signatures().is_empty());
@@ -538,6 +551,7 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
         &source,
         &recipe,
         &answer,
+        &SourceImports::new(),
         &include_str!("../fixtures/guarded-integer-capture.hs")
             .replace("__EXPRESSION__", "answer (41 :: Int)")
             .replace("__EXPECTED__", "42"),
@@ -561,4 +575,304 @@ fn paired_join_compiles_source_hidden_checked_bind_in_fresh_worker() {
     assert_eq!(context.semantic_sha256(), published_digest);
     assert!(view.is_current_for(&resident.compile_view_in(public).unwrap()));
     eprintln!("resident World execution: hidden nominal bind and expression complete; retained answer is 42");
+}
+
+fn observation_scaffold(
+    recipe: &InputRecipe,
+    modules: Vec<String>,
+) -> tidepool_toolchain::compiler_world::WorldObservationScaffold {
+    use tidepool_toolchain::compiler_world::{WorldObservationProfile, WorldObservationScaffold};
+
+    let fragment = format!(
+        "{}\n__tidepool_inspection_row :: Eff {} ()\n__tidepool_inspection_row = let inert = inert in inert\n",
+        recipe.preamble, recipe.row
+    );
+    WorldObservationScaffold::new(
+        WorldObservationProfile::Workbench,
+        fragment.into(),
+        modules,
+        None,
+        None,
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+fn install_request_facade(
+    resident: &mut TestSession,
+    recipe: &InputRecipe,
+    child: &Arc<crate::session::RuntimeLexicalScopeLease>,
+    selected: Option<&crate::session::CertifiedDeclarationProjection>,
+) -> SourceImports {
+    let modules = selected
+        .iter()
+        .map(|projection| projection.module_name().to_owned())
+        .collect::<Vec<_>>();
+    let projections = selected
+        .iter()
+        .map(|projection| projection.composition().clone())
+        .collect();
+    let scaffold = observation_scaffold(recipe, modules.clone())
+        .with_declaration_projections(projections)
+        .unwrap();
+    let original = child.original_source();
+    let admitted = resident
+        .capture_inspection_world_in(child.scope(), &recipe.reference, original)
+        .unwrap()
+        .with_observation_scaffold(Arc::new(scaffold));
+    let settled = original
+        .with_source_compiler_transaction(
+            tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+            crate::CompilerTransactionCancellation::new(),
+            None,
+            |_| {},
+            |owner, _| {
+                crate::session::run_admitted_compiler_world(owner, admitted, || {
+                    Ok(Some(recipe.sources.clone()))
+                })
+            },
+        )
+        .unwrap();
+    let completed = crate::session::finish_admitted_compiler_world(settled).unwrap();
+    assert!(resident.install_compiler_world_if_current(&completed, &recipe.reference, original));
+    SourceImports::from_specs(modules)
+}
+
+#[test]
+fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
+    tidepool_testing::eval_harness::require_extract();
+    let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
+    let recipe = InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let mut lib = SessionLib::open(SessionId(995), root.path(), ModuleEnv::standalone_default())
+        .unwrap()
+        .with_validation_include(recipe.include.clone());
+    let recovery = crate::session::recovery_test_fixture::RecoveryFixture::create(root.path());
+    tidepool_testing::with_settlement(|report| recovery.attach_root(&mut lib, report)).unwrap();
+    let mut resident =
+        ResidentSession::unbootstrapped(frunk::HNil, QuietOutput, 1024 * 1024, Some(lib));
+    let parent = resident.mint_notebook_scope_with_lease(None).unwrap();
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: parent.scope(),
+            ..SessionRunContext::ROOT
+        })
+        .unwrap();
+    bootstrap_public_world_for(&mut resident, &recipe, &parent, None);
+    let parent_execution = begin_execution(&mut resident, &parent);
+    execute_fixture_cell_for(
+        &mut resident,
+        &parent,
+        &recipe,
+        &parent_execution,
+        "data SelectedNominal = SelectedNominal\ndata SiblingNominal = SiblingNominal",
+    );
+    let parent_private = parent_execution.private_scope();
+    let selected = source_action_with_original(
+        &mut resident,
+        parent.original_source().clone(),
+        |resident, report| {
+            let exports = resident
+                .exact_exports_in(parent_private, &["SelectedNominal"])
+                .unwrap();
+            let view = resident.compile_view_in(parent_private).unwrap();
+            resident
+                .materialize_facade(&exports, &view, report)
+                .unwrap()
+        },
+    );
+    let projection = selected.projection().unwrap();
+    let request_reference = projection
+        .composition()
+        .selected_facade_reference()
+        .unwrap();
+    request_reference.validate_in(projection.context()).unwrap();
+    assert_eq!(projection.receipt().exports().len(), 1);
+    assert_eq!(
+        projection.receipt().exports()[0].head.occurrence,
+        "SelectedNominal"
+    );
+
+    let child = resident.mint_notebook_scope_with_lease(None).unwrap();
+    let public = child.scope();
+    let owner = RecoveryPublicOwner::new(
+        &tidepool_repr::ActorPath::parse("root/request-facade").unwrap(),
+        1,
+    )
+    .unwrap();
+    assert!(matches!(
+        resident
+            .initialize_durable_public_scope(owner.clone(), public)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+    let public_context = SessionRunContext {
+        lexical_scope: public,
+        ..SessionRunContext::ROOT
+    };
+    resident.set_run_context(public_context).unwrap();
+    let assert_missing = |error: CompileError, name: &str| {
+        let CompileError::Diagnostics(rows) = error else {
+            panic!("expected a missing type diagnostic for {name}: {error:?}")
+        };
+        assert!(
+            rows.iter().any(|row| row
+                .message
+                .contains("Not in scope: type constructor or class")
+                && row.message.contains(name)),
+            "{rows:?}"
+        );
+    };
+    let request_imports = install_request_facade(&mut resident, &recipe, &child, Some(projection));
+    check_expression(
+        &mut resident,
+        &child,
+        &recipe,
+        &request_imports,
+        "Nothing :: Maybe SelectedNominal",
+    )
+    .unwrap();
+    assert_missing(
+        check_expression(
+            &mut resident,
+            &child,
+            &recipe,
+            &request_imports,
+            "Nothing :: Maybe SiblingNominal",
+        )
+        .unwrap_err(),
+        "SiblingNominal",
+    );
+
+    let execution = Arc::new(
+        source_action_with_original(
+            &mut resident,
+            child.original_source().clone(),
+            |resident, _| resident.begin_durable_private_execution(&owner, public),
+        )
+        .unwrap(),
+    );
+    let (checked, reservation) = compile_single(
+        &mut resident,
+        &child,
+        &recipe,
+        &execution,
+        &request_imports,
+        "data MembraneLocal = MembraneLocal SelectedNominal",
+    );
+    let item = checked.checked_item(0).unwrap();
+    assert!(
+        item.planned_declaration().is_some(),
+        "the request-typed declaration is certified before adoption"
+    );
+    let generation = source_action_with_original(
+        &mut resident,
+        child.original_source().clone(),
+        |resident, _| resident.adopt_checked_declaration(reservation),
+    )
+    .expect("adopt the certified declaration under its request's exact lexical facade")
+    .generation;
+    assert_eq!(
+        item.planned_declaration().unwrap().product().owner().module,
+        SessionModule::lib(generation).module_name()
+    );
+    let guarded = include_str!("../fixtures/guarded-integer-capture.hs")
+        .replace("__EXPRESSION__", "case MembraneLocal SelectedNominal of { MembraneLocal SelectedNominal -> (42 :: Int) }")
+        .replace("__EXPECTED__", "42");
+    let (_, reservation) = compile_single(
+        &mut resident,
+        &child,
+        &recipe,
+        &execution,
+        &request_imports,
+        &guarded,
+    );
+    let turn::TurnResult::Bind {
+        bound, compiled, ..
+    } = turn::consume_cell_program_item(reservation.clone()).unwrap()
+    else {
+        panic!("expected a checked expression")
+    };
+    assert!(bound.is_empty());
+    assert!(matches!(
+        source_action_with_original(
+            &mut resident,
+            child.original_source().clone(),
+            |resident, report| {
+                resident.run_with_sites("expression_discard", compiled.code(), report)
+            }
+        )
+        .unwrap(),
+        ResidentOutcome::Completed { .. }
+    ));
+    assert_eq!(
+        reservation
+            .prefix()
+            .snapshot()
+            .compiler_prefix()
+            .next_item(),
+        1
+    );
+    resident.set_run_context(public_context).unwrap();
+
+    let frozen = resident.freeze_private_execution(&execution).unwrap();
+    let certified = source_action_with_original(
+        &mut resident,
+        child.original_source().clone(),
+        |resident, report| {
+            resident
+                .state
+                .restage_declaration_publication(owner, frozen)
+                .unwrap()
+                .certify(report)
+        },
+    )
+    .unwrap();
+    let CertifiedDeclarationPublication::Accepted(accepted) = certified else {
+        panic!("the fresh declaration must publish")
+    };
+    let published_generation = accepted.reserved_generation();
+    assert!(matches!(
+        resident
+            .state
+            .attempt_public_manifest(accepted.stage().unwrap(), &PublicationDecision::new())
+            .map(crate::session::settled_manifest_attempt)
+            .unwrap(),
+        PublicManifestCommit::Durable
+    ));
+    resident.retire_scope(execution.private_scope());
+    assert_eq!(resident.state.lib().scope_tip(public), published_generation);
+    let durable = resident.compile_view_in(public).unwrap();
+    assert!(
+        request_reference
+            .validate_in(durable.exact_declaration_context().unwrap())
+            .is_err(),
+        "publication retained the request's exact lexical selection"
+    );
+    let empty = install_request_facade(&mut resident, &recipe, &child, None);
+    check_expression(
+        &mut resident,
+        &child,
+        &recipe,
+        &empty,
+        "Nothing :: Maybe MembraneLocal",
+    )
+    .unwrap();
+    for name in ["SelectedNominal", "SiblingNominal"] {
+        assert_missing(
+            check_expression(
+                &mut resident,
+                &child,
+                &recipe,
+                &empty,
+                &format!("Nothing :: Maybe {name}"),
+            )
+            .unwrap_err(),
+            name,
+        );
+    }
 }
