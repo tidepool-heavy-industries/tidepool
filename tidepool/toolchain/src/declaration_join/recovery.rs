@@ -227,68 +227,18 @@ pub fn certify_recovered_declaration_tip_in_context(
         .expect("certified lexical owner checked")
         .imports
         .clone();
-    let mut reachable = BTreeSet::new();
-    let mut pending = roots.clone();
-    while let Some(owner) = pending.pop() {
-        if reachable.insert(owner.clone()) {
-            let node = context
-                .lexical_graph()
-                .iter()
-                .find(|node| node.owner == owner)
-                .ok_or_else(|| contract("recovered lexical surface is not closed"))?;
-            pending.extend(node.imports.iter().cloned());
-        }
-    }
-    let mut source_surface = AdmittedDeclarationSurface {
-        roots,
-        lexical: context
-            .lexical_graph()
-            .iter()
-            .filter(|node| reachable.contains(&node.owner))
-            .cloned()
-            .collect(),
-        source_originals: context
-            .compiler_source_support()
-            .projection()
-            .snapshot_roles()
-            .iter()
-            .filter_map(|(owner, role)| {
-                (role.original().is_some() && context.source_scope().admits(owner))
-                    .then(|| owner.clone())
-            })
-            .collect(),
-        source_bindings: Default::default(),
-    };
-    let lexical = source_surface.lexical_graph().to_vec();
-    for node in &lexical {
-        let selected = context
-            .compiler_source_support()
-            .world_primary_type_row(&node.owner)
-            .ok_or_else(|| contract("recovered surface lacks its selected interface binding"))?;
-        if matches!(
-            &selected.entry.payload,
-            crate::artifact_inventory::ArtifactPayload::Interface(
-                _,
-                crate::artifact_inventory::JoinedInterfaceRole::LexicalJoin
-            )
-        ) {
-            if selected.original_binding.is_some() {
-                return Err(contract("recovered facade carries an Original binding"));
-            }
-            source_surface.source_bindings.insert(
-                node.owner.clone(),
-                DeclarationSurfaceBinding::Facade {
-                    interface: *selected.interface_binding,
-                },
-            );
-        }
-    }
-    let originals = source_surface.source_originals.clone();
-    source_surface.retain_source_bindings(
-        context.compiler_source_support(),
-        &lexical,
-        &originals,
-    )?;
+    let originals = context
+        .compiler_source_support()
+        .projection()
+        .snapshot_roles()
+        .iter()
+        .filter_map(|(owner, role)| {
+            (role.original().is_some() && context.source_scope().admits(owner))
+                .then(|| owner.clone())
+        })
+        .collect();
+    let source_surface =
+        AdmittedDeclarationSurface::from_context_roots(&context, roots, originals)?;
     Ok(RecoveredDeclarationTip {
         origin,
         context,

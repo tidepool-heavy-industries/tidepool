@@ -766,6 +766,22 @@ mod tests {
             after_local.lib().workbench_imports_in(recovered_local),
             expected_imports
         );
+        let local_tip = after_local
+            .lib()
+            .current_recovered_declaration_in(recovered_local)
+            .unwrap();
+        assert!(local_tip
+            .source_surface()
+            .roots()
+            .contains(reference.owner()));
+        assert!(
+            local_tip
+                .source_surface()
+                .roots()
+                .iter()
+                .all(|root| root.module != inherited.module_name()),
+            "the full facade is a dependency of the installed root, not an installed root"
+        );
         let recovered_lease = after_local
             .adopt_initial_notebook_scope(recovered_local)
             .unwrap();

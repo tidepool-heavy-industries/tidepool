@@ -110,6 +110,7 @@ pub(super) struct CapturedDeclarationBasis {
 enum CapturedDeclarationBasisKind {
     Initial {
         context: Option<Arc<ExactDeclarationContext>>,
+        surface: AdmittedDeclarationSurface,
     },
     Declared {
         tip: super::paired_publication::DeclarationTip,
@@ -122,30 +123,52 @@ impl CapturedDeclarationBasis {
         lib: &SessionLib,
         scope: tidepool_codegen::scope::ScopeId,
     ) -> Result<Self, SessionError> {
-        let context = lib.current_exact_context_in(scope);
-        let kind = match super::paired_publication::tip(lib, lib.scope_tip(scope))? {
-            Some(tip) => CapturedDeclarationBasisKind::Declared {
-                tip,
-                context: context.ok_or(SessionError::StaleStagedDeclaration)?,
-            },
-            None => CapturedDeclarationBasisKind::Initial { context },
-        };
-        Ok(Self { kind })
+        Self::capture(lib, scope, lib.scope_tip(scope))
     }
 
     pub(super) fn capture_public(
         lib: &SessionLib,
         snapshot: &super::PublicVisibilitySnapshot,
     ) -> Result<Self, SessionError> {
-        let context = lib.current_exact_context_in(snapshot.scope);
-        let kind = match super::paired_publication::tip(lib, snapshot.declaration_tip)? {
+        Self::capture(lib, snapshot.scope, snapshot.declaration_tip)
+    }
+
+    fn capture(
+        lib: &SessionLib,
+        scope: tidepool_codegen::scope::ScopeId,
+        generation: Generation,
+    ) -> Result<Self, SessionError> {
+        let context = lib.current_exact_context_in(scope);
+        let kind = match super::paired_publication::tip(lib, generation)? {
             Some(tip) => CapturedDeclarationBasisKind::Declared {
                 tip,
                 context: context.ok_or(SessionError::StaleStagedDeclaration)?,
             },
-            None => CapturedDeclarationBasisKind::Initial { context },
+            None => {
+                let selected = lib
+                    .initial_facades_in(scope)
+                    .map_or(&[][..], |facades| facades.references());
+                let surface = if selected.is_empty() {
+                    AdmittedDeclarationSurface::default()
+                } else {
+                    AdmittedDeclarationSurface::from_selected_facades(
+                        context
+                            .as_ref()
+                            .ok_or(SessionError::InitialNotebookFacadesChanged)?,
+                        selected,
+                    )?
+                };
+                CapturedDeclarationBasisKind::Initial { context, surface }
+            }
         };
         Ok(Self { kind })
+    }
+
+    pub(super) fn surface(&self) -> &AdmittedDeclarationSurface {
+        match &self.kind {
+            CapturedDeclarationBasisKind::Initial { surface, .. } => surface,
+            CapturedDeclarationBasisKind::Declared { tip, .. } => &tip.surface,
+        }
     }
 
     pub(super) fn declaration(&self) -> Option<&super::paired_publication::DeclarationTip> {
@@ -157,7 +180,7 @@ impl CapturedDeclarationBasis {
 
     pub(super) fn context(&self) -> Option<&Arc<ExactDeclarationContext>> {
         match &self.kind {
-            CapturedDeclarationBasisKind::Initial { context } => context.as_ref(),
+            CapturedDeclarationBasisKind::Initial { context, .. } => context.as_ref(),
             CapturedDeclarationBasisKind::Declared { context, .. } => Some(context),
         }
     }
@@ -170,9 +193,9 @@ impl CapturedDeclarationBasis {
         settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
     ) -> Result<DeclarationBasis, SessionError> {
         let (parent, surface, exports, instances, families) = match &self.kind {
-            CapturedDeclarationBasisKind::Initial { context } => (
+            CapturedDeclarationBasisKind::Initial { context, surface } => (
                 Generation(0),
-                AdmittedDeclarationSurface::default(),
+                surface.clone(),
                 Vec::new(),
                 InstanceInventory::default(),
                 inspect_family_closure(context.as_ref(), includes, settlement)?,

@@ -340,6 +340,80 @@ impl AdmittedDeclarationSurface {
         &self.lexical
     }
 
+    /// Reestablish only the notebook's installed facade roots and their exact
+    /// dependencies. Each root must still name the issuing interface binding.
+    pub fn from_selected_facades(
+        context: &ExactDeclarationContext,
+        selected: &[SelectedFacadeReference],
+    ) -> Result<Self, CompileError> {
+        for facade in selected {
+            facade.validate_in(context)?;
+        }
+        Self::from_context_roots(
+            context,
+            selected
+                .iter()
+                .map(|facade| facade.owner().clone())
+                .collect(),
+            BTreeSet::new(),
+        )
+    }
+
+    fn from_context_roots(
+        context: &ExactDeclarationContext,
+        roots: Vec<ExactModuleIdentity>,
+        mut source_originals: BTreeSet<ExactModuleIdentity>,
+    ) -> Result<Self, CompileError> {
+        let rows = context.lexical_graph();
+        let support = context.compiler_source_support();
+        let mut lexical = std::collections::BTreeMap::new();
+        let mut source_bindings = std::collections::BTreeMap::new();
+        let mut pending = roots.clone();
+        while let Some(owner) = pending.pop() {
+            if lexical.contains_key(&owner) {
+                continue;
+            }
+            let index = rows
+                .binary_search_by(|node| node.owner.cmp(&owner))
+                .map_err(|_| contract("retained lexical surface is not closed"))?;
+            let node = &rows[index];
+            let selected = support
+                .world_primary_type_row(&owner)
+                .ok_or_else(|| contract("retained surface lacks its selected interface binding"))?;
+            if matches!(
+                &selected.entry.payload,
+                crate::artifact_inventory::ArtifactPayload::Interface(
+                    _,
+                    crate::artifact_inventory::JoinedInterfaceRole::LexicalJoin
+                )
+            ) {
+                if selected.original_binding.is_some() {
+                    return Err(contract("retained facade carries an Original binding"));
+                }
+                source_bindings.insert(
+                    owner.clone(),
+                    DeclarationSurfaceBinding::Facade {
+                        interface: *selected.interface_binding,
+                    },
+                );
+            } else if selected.original_binding.is_some() && context.source_scope().admits(&owner) {
+                source_originals.insert(owner.clone());
+            }
+            pending.extend(node.imports.iter().cloned());
+            lexical.insert(owner, node.clone());
+        }
+        let lexical = lexical.into_values().collect::<Vec<_>>();
+        let mut surface = Self {
+            roots,
+            source_bindings,
+            ..Self::default()
+        };
+        surface.retain_source_bindings(support, &lexical, &source_originals)?;
+        surface.lexical = lexical;
+        surface.source_originals = source_originals;
+        Ok(surface)
+    }
+
     pub(crate) fn retain_source_bindings(
         &mut self,
         support: &crate::artifact_inventory::CompilerSourceSupport,

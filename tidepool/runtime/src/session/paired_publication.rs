@@ -1012,10 +1012,7 @@ impl PersistentSession {
             self.lib(),
             &public.semantic.expected_public,
         )?;
-        let mut surface = basis
-            .declaration()
-            .map(|tip| tip.surface.clone())
-            .unwrap_or_default();
+        let mut surface = basis.surface().clone();
         for write in intent.writes() {
             surface = write.evidence.extend_source_surface(&surface)?;
         }
