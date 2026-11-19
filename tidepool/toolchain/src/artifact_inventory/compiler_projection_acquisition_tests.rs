@@ -238,15 +238,17 @@ fn authored_promotion_preserves_actual_offered_acquisition() {
             "the TYPE projection has no prior Original acquisition to mask the control"
         );
         for retained in [offered, 1 - offered] {
-            // Custody and normalized availability have their own actual owner.
-            // They do not choose the acquisition selected by this carried offer.
-            let source = types
-                .retain_custody(supports[retained].artifacts())
-                .unwrap()
-                .retain_normalized_availability(supports[retained].native_availability())
-                .unwrap()
-                .retain_offers([offers[offered].clone()])
+            // Byte custody may come from either compiler run. Availability
+            // carries its issuer's live offer, even with identical bound facts.
+            let custody = types.retain_custody(supports[retained].artifacts()).unwrap();
+            let source = custody
+                .retain_normalized_availability(supports[offered].native_availability())
                 .unwrap();
+            let source_offers: Vec<_> = source.native_offers().iter()
+                .filter(|offer| offer.original() == original)
+                .collect();
+            assert_eq!(source_offers.len(), 1);
+            assert!(source_offers[0].same_issuance(offers[offered]));
             let row = source
                 .native_availability()
                 .issued_row(original)
@@ -254,11 +256,11 @@ fn authored_promotion_preserves_actual_offered_acquisition() {
             let available = row.target_original(row.original_owner()).unwrap();
             assert!(Arc::ptr_eq(
                 &observation(available),
-                &observations[retained]
+                &observations[offered]
             ));
-            let custody = source.artifacts().lease.payloads.get(&original).unwrap();
+            let payload = source.artifacts().lease.payloads.get(&original).unwrap();
             assert!(
-                Arc::ptr_eq(&observation(custody), &observations[retained]),
+                Arc::ptr_eq(&observation(payload), &observations[retained]),
                 "the mismatched control must actually retain the other acquisition"
             );
             assert!(source
@@ -315,8 +317,10 @@ fn authored_promotion_preserves_actual_offered_acquisition() {
                 "repeating the same actual offer preserves its acquisition"
             );
             for order in [[offered, 1 - offered], [1 - offered, offered]] {
-                let ambiguous = source
-                    .retain_offers(order.map(|index| offers[index].clone()))
+                let ambiguous = custody
+                    .retain_normalized_availability(supports[order[0]].native_availability())
+                    .unwrap()
+                    .retain_offers([offers[order[1]].clone()])
                     .unwrap();
                 let before = ambiguous.artifacts().capture_graph_selection();
                 assert!(
