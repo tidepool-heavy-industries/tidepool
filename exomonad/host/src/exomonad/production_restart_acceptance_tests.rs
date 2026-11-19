@@ -205,6 +205,16 @@ mod process_helpers {
     #[test]
     #[ignore = "subprocess entry; parent owns its inputs, lifetime and observations"]
     fn outer_host_process() {
+        std::thread::Builder::new()
+            .name("outer-host".into())
+            .stack_size(crate::actor_host::HOST_TEST_STACK_BYTES)
+            .spawn(run_outer_host)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn run_outer_host() {
         let root =
             PathBuf::from(std::env::var_os(ROOT).expect("parent supplies exact fixture root"));
         let phase = std::env::var(PHASE).expect("parent supplies exact fixture phase");

@@ -1857,7 +1857,7 @@ impl HostedTestRuntime {
             // scenario passes at the default stack. A 4 MiB `RUST_MIN_STACK`
             // run passes for fast-dev, so 8 MiB leaves one doubling of margin
             // without inflating production threads.
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(super::HOST_TEST_STACK_BYTES)
             .spawn(move || {
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()

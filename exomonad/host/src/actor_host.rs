@@ -10,6 +10,11 @@ mod embedded_agent_spec_tests;
 #[cfg(test)]
 mod hosted_test_context;
 
+// Unoptimized host futures overflow libtest's default 2 MiB thread. This
+// matches the process entry stack used by hosted acceptance in both profiles.
+#[cfg(test)]
+pub(crate) const HOST_TEST_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 #[cfg(test)]
 pub(crate) use crate::transport_test_support::ResidentToolEndpointTestExt;
 
