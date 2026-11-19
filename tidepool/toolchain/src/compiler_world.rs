@@ -1307,6 +1307,8 @@ pub struct CompilerWorldLexicalSurface {
     installed: Arc<[crate::declaration_join::SelectedFacadeReference]>,
     declaration: Option<WorldDeclarationSelection>,
     observation: Option<Arc<WorldObservationScaffold>>,
+    /// Observation grants whose source owner is not already installed in this scope.
+    request_publications: Arc<[crate::declaration_join::PublicationComposition]>,
     metadata_bytes: u64,
 }
 
@@ -1420,6 +1422,7 @@ impl CompilerWorldLexicalSurface {
             import_lines: import_lines.into(),
             declaration,
             observation: None,
+            request_publications: Arc::default(),
             metadata_bytes: bytes,
         })
     }
@@ -1455,6 +1458,29 @@ impl CompilerWorldLexicalSurface {
         if bytes > allowance {
             return Err(binding_capture_refusal(bytes, allowance));
         }
+        self.request_publications = match &observation {
+            None => Arc::default(),
+            Some(scaffold) if self.installed.is_empty() => scaffold.declaration_projections.clone(),
+            Some(scaffold) => {
+                let mut publications = Vec::new();
+                for projection in scaffold.declaration_projections.iter() {
+                    let reference = projection.selected_facade_reference()?;
+                    match self
+                        .installed
+                        .binary_search_by(|root| root.owner().cmp(reference.owner()))
+                    {
+                        Ok(i) if self.installed[i] == reference => {}
+                        Ok(_) => {
+                            return Err(source_failure(
+                                "observation differs from the installed declaration facade",
+                            ))
+                        }
+                        Err(_) => publications.push(projection.clone()),
+                    }
+                }
+                publications.into()
+            }
+        };
         self.observation = observation;
         self.metadata_bytes = bytes;
         Ok(self)
@@ -1699,7 +1725,7 @@ impl CompilerWorldRestoration {
         publication: &crate::declaration_join::PublicationComposition,
     ) -> Result<crate::declaration_context::WorldPrimaryProgramSupport, CompileError> {
         self.primary_inputs
-            .with_declaration_projection(publication, self.inputs.lexical.declaration_projections())
+            .with_declaration_projection(publication, &self.inputs.lexical.request_publications)
     }
 
     /// Rebuild only from this product's current immutable facts. The receiving
@@ -2230,8 +2256,8 @@ impl CompilerWorld {
             .with_observation(observation)?;
         let prior = &self.restoration;
         if !same_declaration_projections(
-            prior.inputs.lexical.declaration_projections(),
-            lexical.declaration_projections(),
+            &prior.inputs.lexical.request_publications,
+            &lexical.request_publications,
         ) {
             // A new request replaces its private selection. Rebuild from the scope
             // owner's current primary while preserving completion custody for live values.
@@ -5249,7 +5275,7 @@ impl WorldInputResources {
         let context = base
             .clone()
             .admit_producer(producer)?
-            .admit_publications(self.lexical.declaration_projections())?;
+            .admit_publications(&self.lexical.request_publications)?;
         crate::host_work::record_host_work(
             crate::host_work::HostWorkCounter::ColdWorldCompilerBasisCapture,
             1,
