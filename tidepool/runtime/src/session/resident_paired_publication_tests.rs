@@ -15,8 +15,9 @@ use crate::session::paired_publication::{
     DeclarationPublicationRejection, ExecutionPublication, FrozenWorldExecution,
 };
 use crate::session::{
-    recovery, turn, Generation, ModuleEnv, PublicManifestCommit, PublicationDecision,
-    PreparedSourceEntry, PublicationPhase, RecoveryPublicOwner, RuntimeOriginalSource, SessionId, SessionLib, SourceAdmissionError,
+    recovery, turn, Generation, ModuleEnv, PreparedSourceEntry, PublicManifestCommit,
+    PublicationDecision, PublicationPhase, RecoveryPublicOwner, RuntimeOriginalSource, SessionId,
+    SessionLib, SourceAdmissionError,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use tidepool_toolchain::declaration_join::{ExactDeclarationContext, ExportNamespace};
@@ -238,26 +239,68 @@ enum FamilyPublicationStart {
     Bootstrapped,
 }
 
-fn initial_family_source(
-    root: &std::path::Path,
-) -> (
+type SourceFixture = (
     InputRecipe,
     Arc<tidepool_toolchain::artifacts::PublishedSourceOriginalSelection>,
     turn::CompiledTurn,
-) {
+);
+
+fn initial_family_source(root: &std::path::Path) -> SourceFixture {
+    let sources = [(
+        "InitialFamilySupport",
+        include_str!("fixtures/initial-family-support.hs"),
+    )];
+    published_source_fixture(
+        root,
+        &sources,
+        "pure InitialFamilySupport.initialValue",
+        &[],
+    )
+}
+
+fn competing_source_publications(root: &std::path::Path) -> SourceFixture {
+    let sources = [
+        (
+            "PublishedAwait",
+            include_str!("fixtures/published-source-await.hs"),
+        ),
+        (
+            "PublishedRival",
+            include_str!("fixtures/published-source-rival.hs"),
+        ),
+    ];
+    let actors = PathBuf::from(
+        std::env::var_os("TIDEPOOL_HASKELL_ACTORS_DIR")
+            .expect("the owned runtime family supplies the actor Haskell sources"),
+    );
+    published_source_fixture(
+        root,
+        &sources,
+        "pure (PublishedAwait.waitFor 1, PublishedRival.rival 2)",
+        &[actors],
+    )
+}
+
+fn published_source_fixture(
+    root: &std::path::Path,
+    modules: &[(&str, &str)],
+    expression: &str,
+    extra_includes: &[PathBuf],
+) -> SourceFixture {
     use crate::session::{assemble_expression_module, ExpressionLift, TemplateSelector};
     use tidepool_toolchain::declaration_join::ExactModuleIdentity;
 
     tidepool_testing::eval_harness::require_extract();
     let sources = root.join("sources");
     std::fs::create_dir(&sources).unwrap();
-    std::fs::write(
-        sources.join("InitialFamilySupport.hs"),
-        include_str!("fixtures/initial-family-support.hs"),
-    )
-    .unwrap();
     let effects = tidepool_testing::effect_surface::TestEffectSurface::minimal(&[]).unwrap();
     let mut includes = effects.include_paths().to_vec();
+    includes.extend_from_slice(extra_includes);
+    let mut preamble = effects.preamble().to_owned();
+    for (name, body) in modules {
+        std::fs::write(sources.join(format!("{name}.hs")), body).unwrap();
+        preamble = turn::insert_preamble_imports(&preamble, &format!("qualified {name}"));
+    }
     includes.push(sources);
     let recipe = InputRecipe::capture(
         effects.preamble().to_owned(),
@@ -269,7 +312,7 @@ fn initial_family_source(
     let templates = [turn::TurnTemplate {
         kind: TemplateSelector::Expr,
         source: assemble_expression_module(
-            &turn::insert_preamble_imports(&recipe.preamble, "qualified InitialFamilySupport"),
+            &preamble,
             "__result",
             &recipe.row,
             "{{TURN}}",
@@ -286,7 +329,7 @@ fn initial_family_source(
             turn::TurnRequest {
                 exact_context: None,
                 session_id: None,
-                turn_text: "pure InitialFamilySupport.initialValue",
+                turn_text: expression,
                 templates: &templates,
                 include: &include,
                 session_root: &producer_root,
@@ -309,7 +352,7 @@ fn initial_family_source(
                 .original_input_identity(),
             &ExactModuleIdentity {
                 unit: "main".into(),
-                module: "InitialFamilySupport".into(),
+                module: modules[0].0.into(),
             },
         )
         .unwrap();
@@ -319,7 +362,7 @@ fn initial_family_source(
 #[test]
 fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
     let root = tempfile::tempdir().unwrap();
-    let (recipe, selection, compiled) = initial_family_source(root.path());
+    let (recipe, selection, compiled) = competing_source_publications(root.path());
     let open = |id| {
         SessionLib::open(
             SessionId(id),
@@ -359,23 +402,40 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         .unwrap();
     let entry =
         PreparedSourceEntry::prepare(Arc::new(compiled), Arc::new(ImageRegistry::new())).unwrap();
-    let install = |resident: &mut PublicationSession, issuer: &Arc<RuntimeOriginalSource>| {
-        source_action_with_original(resident, issuer.clone(), |resident, _| {
-            let startup = resident.prepare_source_startup_entry(&entry).unwrap();
-            startup
-                .published_source_original(&entry, selection.revision(), selection.public_root())
-                .unwrap()
-        })
-    };
+    let install =
+        |resident: &mut PublicationSession,
+         issuer: &Arc<RuntimeOriginalSource>,
+         root: &tidepool_toolchain::declaration_join::ExactModuleIdentity| {
+            source_action_with_original(resident, issuer.clone(), |resident, _| {
+                let startup = resident.prepare_source_startup_entry(&entry).unwrap();
+                startup
+                    .published_source_original(&entry, selection.revision(), root)
+                    .unwrap()
+            })
+        };
     // The notebook that receives this publication has a different source issuer.
     let issuer = resident.mint_notebook_scope_with_lease(None).unwrap();
-    let publication = install(&mut resident, issuer.original_source());
+    let publication = install(
+        &mut resident,
+        issuer.original_source(),
+        selection.public_root(),
+    );
+    let rival_issuer = resident.mint_notebook_scope_with_lease(None).unwrap();
+    let rival = install(
+        &mut resident,
+        rival_issuer.original_source(),
+        &tidepool_toolchain::declaration_join::ExactModuleIdentity {
+            unit: "main".into(),
+            module: "PublishedRival".into(),
+        },
+    );
+    let rival_selection = rival.selection().clone();
     let accepted_selection = publication.selection().clone();
     let before = resident.public_visibility_snapshot_in(scope).unwrap();
     let admitted = resident
         .capture_published_source_bootstrap_world(
             scope,
-            vec![publication],
+            vec![publication, rival],
             Some(bootstrap),
             &recipe.reference,
             source.original_source(),
@@ -420,15 +480,71 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         .state
         .validate_durable_public_admission(&owner, scope)
         .unwrap();
-    let inherited = resident.mint_scope(scope).unwrap();
-    let live = &resident.state.lib().tips[&inherited].native_sources;
-    assert!(live.selected_publications(&[]).is_empty());
-    let forwarded = live.selected_publications(std::slice::from_ref(&accepted_selection));
+    let execution = begin_execution(&mut resident, &source, &owner);
+    let (_, _, prefix) = execute_fixture_cell_for(
+        &mut resident,
+        &source,
+        &recipe,
+        &execution,
+        "import qualified PublishedAwait\npicked <- pure (PublishedAwait.waitFor 13)",
+    );
+    let item = prefix.cell_program().items().last().unwrap();
+    let selected = item.native().unwrap().selected_source_originals();
+    assert_eq!(
+        selected.len(),
+        1,
+        "one issued target selects one of two published roots"
+    );
+    assert!(selected[0].same_publication_birth(&accepted_selection));
+    let history = &resident.state.lib().tips[&execution.private_scope()].native_sources;
+    let forwarded = history.selected_publications(selected);
     assert_eq!(forwarded.len(), 1);
     assert!(Arc::ptr_eq(
         forwarded[0].origin.as_ref().unwrap(),
         issuer.original_source()
     ));
+    let products = item
+        .native_products()
+        .unwrap()
+        .native_source_products()
+        .unwrap();
+    let linked = products.linked_native_target().unwrap();
+    let mut shared = false;
+    for acquired in linked.acquired() {
+        if !matches!(acquired.grant(), tidepool_toolchain::linked_native::NativeCodeGrant::Home { product, .. }
+            if product.owner().module == "PublishedAwait")
+        {
+            continue;
+        }
+        if let tidepool_toolchain::artifacts::PhysicalNativeGroup::Historical(group) =
+            products.physical_group_for(linked, acquired).unwrap()
+        {
+            if group.sites().next().is_none() {
+                continue;
+            }
+            assert!(
+                group.supplied_by(&accepted_selection) && group.supplied_by(&rival_selection),
+                "both acquired births contain the same protected-source carrier"
+            );
+            assert!(Arc::ptr_eq(
+                history
+                    .select(&group, &forwarded)
+                    .original()
+                    .unwrap()
+                    .unwrap(),
+                issuer.original_source()
+            ));
+            assert!(history.select(&group, &[]).original().unwrap().is_none());
+            shared = true;
+        }
+    }
+    assert!(
+        shared,
+        "fresh checked target must select a historical shared HOME occurrence"
+    );
+    drop(prefix);
+    drop(execution);
+    resident.settle_dropped_custody();
     let retained = recovery.state();
     drop(resident);
     drop(source);
@@ -448,9 +564,15 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         .same_recorded_facts(&expected));
     assert_eq!(
         persistent.lib().published_source_selections_in(scope).len(),
-        1
+        2
     );
-    let original = persistent.lib().published_source_selections_in(scope)[0].clone();
+    let original = persistent
+        .lib()
+        .published_source_selections_in(scope)
+        .iter()
+        .find(|recorded| recorded.public_root() == selection.public_root())
+        .unwrap()
+        .clone();
     let mut reopened =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
     let recovered_issuer = reopened.retain_lexical_scope(scope).unwrap();
@@ -460,7 +582,11 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
             .selected_publications(std::slice::from_ref(&original))
     };
     assert!(selected(&reopened)[0].origin.is_none());
-    let receipt = install(&mut reopened, recovered_issuer.original_source());
+    let receipt = install(
+        &mut reopened,
+        recovered_issuer.original_source(),
+        selection.public_root(),
+    );
     let unrelated = reopened.mint_notebook_scope_with_lease(None).unwrap();
     let crossed = source_action_with_original(
         &mut reopened,
