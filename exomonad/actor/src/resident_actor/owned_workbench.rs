@@ -3339,36 +3339,42 @@ mod authority_tests {
             .source_dependency()
             .adopt_final_scope(&mut machine, placement.lexical_scope)
             .unwrap();
-        use crate::resident_workbench::ActorRequestSnapshot;
+        use crate::resident_workbench::{
+            ActorRequestSnapshot, BootstrapExpectation, InstalledToolsState,
+        };
+        let tools = InstalledToolsState::default();
+        tools
+            .install_bootstrap(BootstrapExpectation::Empty, installation)
+            .unwrap();
+        let snapshot = tools.snapshot_for_call().unwrap();
+        let callback = ActorRequestSnapshot::SourceCallback(
+            crate::InstalledToolLease::source_callback_custody(
+                actor,
+                capsule.clone(),
+                operator.source_dependency().clone(),
+            ),
+        );
         assert!(matches!(
             operator.claim_child_source(),
             Err(GenerationAdmissionError::BootstrapUnavailable)
         ));
-        for (context, snapshot) in [
-            (other, ActorRequestSnapshot::Bootstrap(installation.clone())),
-            (
-                operator.clone(),
-                ActorRequestSnapshot::SourceCallback(installation.clone()),
-            ),
-        ] {
+        for (context, issued) in [(other, snapshot.clone()), (operator.clone(), callback)] {
             let (selected, _) =
-                WorkbenchCompilationAuthority::admit_request(context, &snapshot, Some(&layers))
+                WorkbenchCompilationAuthority::admit_request(context, &issued, Some(&layers))
                     .unwrap();
             assert!(matches!(
                 selected.claim_child_source(),
                 Err(GenerationAdmissionError::BootstrapUnavailable)
             ));
         }
-        let (selected, authority) = WorkbenchCompilationAuthority::admit_request(
-            operator,
-            &ActorRequestSnapshot::Bootstrap(installation),
-            Some(&layers),
-        )
-        .unwrap();
-        drop(capsule);
+        let (selected, authority) =
+            WorkbenchCompilationAuthority::admit_request(operator, &snapshot, Some(&layers))
+                .unwrap();
+        drop((capsule, tools, snapshot));
         let (claim, prerequisite) = selected.claim_child_source().unwrap();
         let child_placement = crate::ActorPlacement {
             lexical_scope: machine.mint_isolated_scope(),
+            resource_scope: tidepool_codegen::suspension::RealmId::fresh(),
             ..placement
         };
         let child = crate::ActorDescriptor::new("record", child_placement)
