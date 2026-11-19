@@ -38,6 +38,41 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def clean_source():
+    repo = CLI.parents[1]
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=repo):
+        raise ValueError("qualification requires a clean source checkout")
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+
+def build_receipt(receipt):
+    source = clean_source()
+    path = subprocess.check_output([
+        "bash", "scripts/buck2-run.sh", "build", "--local-only", "-c", "remote.enabled=false",
+        "-c", "tidepool.profile=production", "--show-full-simple-output", "//build/package:local_runtime",
+    ], cwd=CLI.parents[1], text=True).strip()
+    runtime = Path(path).resolve(strict=True)
+    descriptor = runtime / "share/exomonad/runtime-inputs.json"
+    data = read(descriptor)
+    if data["profile"] != "production" or Path(data["root"]) != runtime or source != clean_source():
+        raise ValueError("build did not retain a production package on the selected revision")
+    workspace = subprocess.check_output(["git", "rev-parse", "HEAD:.exomonad/workspace"],
+                                        cwd=CLI.parents[1], text=True).strip()
+    if read(runtime / "share/exomonad/workspace-gitlink.json")["revision"] != workspace:
+        raise ValueError("built workspace differs from the source gitlink")
+    programs = {key: digest(Path(record["path"])) for key, record in data["programs"].items()}
+    if programs != {key: record["sha256"] for key, record in data["programs"].items()}:
+        raise ValueError("built program digest differs from its descriptor")
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    retained = receipt.with_name(f"runtime-{digest(descriptor)}.json")
+    shutil.copyfile(descriptor, retained)
+    new_receipt = {"source": source, "workspace": workspace, "descriptor": str(retained),
+                   "sha256": digest(retained), "programs": programs, "entrypoint": str(runtime / "bin/exomonad")}
+    if receipt.exists() and read(receipt) != new_receipt:
+        raise ValueError("choose a new receipt path for a different build")
+    write(receipt, new_receipt)
+
+
 def schedule(seed):
     rng = random.Random(seed)
     slots = []
@@ -105,7 +140,10 @@ def run_slot(campaign, slot, entry, config):
             result["status"] = "driver_error"
             rc = drive_before(scenario, root, DEADLINE - (time.time() - start_time))
             result["driver_exit"] = rc
-            result["status"] = "pending_verification" if rc == 0 else "driver_error"
+            if rc == 124:
+                result["status"] = "timeout"
+            elif rc == 0:
+                result["status"] = "pending_verification"
     except (TimeoutError, subprocess.TimeoutExpired):
         result["status"] = "timeout"
     except Exception:
@@ -116,7 +154,15 @@ def run_slot(campaign, slot, entry, config):
                 stop(root, entry)
         except Exception:
             (root / "stop-error.log").write_text(traceback.format_exc())
+    finished = time.time()
+    if not resumed and finished - start_time > DEADLINE:
+        result["status"] = "timeout"
     if admission:
+        from .autonomy import capture
+        try:
+            capture(root, admission["run_id"])
+        except Exception:
+            (root / "autonomy-error.log").write_text(traceback.format_exc())
         result["run_id"] = admission["run_id"]
         try:
             verified = verify_trial(root, admission_path)
@@ -149,7 +195,7 @@ def run_slot(campaign, slot, entry, config):
                 result["capacity_released"] = True
         except (OSError, KeyError, TypeError, ValueError):
             pass
-    result["elapsed_seconds"] = round(time.time() - result["started"], 3)
+    result["elapsed_seconds"] = round(finished - result["started"], 3)
     write(result_path, result)
     print(f"{key} {result['status']} ({result['elapsed_seconds']}s)", file=sys.stderr, flush=True)
     return result
@@ -157,10 +203,8 @@ def run_slot(campaign, slot, entry, config):
 
 def frozen_inputs(package_path, config, seed):
     package = read(package_path)
-    repo = CLI.parents[1]
-    source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-    dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True)
-    if dirty or package["source"] != source:
+    source = clean_source()
+    if package["source"] != source:
         raise ValueError("campaign requires the clean source revision selected by the build receipt")
     descriptor = Path(package["descriptor"])
     entry = Path(package["entrypoint"]).resolve(strict=True)
@@ -215,6 +259,9 @@ def report(campaign):
         path = root / "result.json"
         result = read(path) if path.exists() else {
             **slot, "status": "unfinished" if root.exists() else "not_started", "passed": False}
+        if not path.exists() and (root / "attempt.json").is_file():
+            result["started"] = read(root / "attempt.json")["started"]
+            result["cleanup"] = "unknown"
         slots.append(result)
         counts = totals[slot["scenario"]]
         counts["planned"] += 1

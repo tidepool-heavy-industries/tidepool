@@ -245,7 +245,7 @@ sh_test(
 filegroup(
     name = "agent_sharing_sources",
     srcs = {"scripts/" + source: source for source in
-            ["qualify-agent-sharing.py", "unittest-main.py"] +
+            ["qualify-agent-sharing.py", "unittest-main.py", "deepseek-usage-report.py"] +
             glob(["agent_sharing/**/*.py", "agent_sharing/**/*.hs", "agent_sharing/**/*.txt", "tests/test_agent_sharing*.py"])},
 )
 

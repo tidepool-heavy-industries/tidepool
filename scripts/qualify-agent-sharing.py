@@ -3,14 +3,17 @@
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 
-from agent_sharing.campaign import SCENARIOS, drive, report, run_campaign
+from agent_sharing.campaign import SCENARIOS, build_receipt, drive, report, run_campaign
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    build = commands.add_parser("build", help="build the production package and retain its exact source receipt")
+    build.add_argument("--package", required=True, type=Path)
     run = commands.add_parser("run", help="run or resume the recorded 30-slot pilot")
     run.add_argument("--campaign", type=Path, required=True)
     run.add_argument("--package", type=Path, required=True, help="independent production build receipt")
@@ -25,13 +28,20 @@ def main():
     worker.add_argument("scenario", choices=SCENARIOS)
     worker.add_argument("evidence", type=Path)
     args = parser.parse_args()
+    if args.command == "build":
+        build_receipt(args.package.resolve())
+        return 0
     if args.command == "verify":
         from agent_sharing.evidence import verify_trial
         result = verify_trial(args.evidence.resolve(), args.admission.resolve())
         print(json.dumps(result, indent=2))
         return 0 if result["passed"] else 1
     if args.command == "drive":
-        drive(args.scenario, args.evidence.resolve())
+        try:
+            drive(args.scenario, args.evidence.resolve())
+        except TimeoutError as error:
+            print(str(error), file=sys.stderr)
+            return 124
         return 0
     if args.command == "run":
         run_campaign(args.campaign.resolve(), args.package.resolve(), args.config.resolve(), args.seed)
