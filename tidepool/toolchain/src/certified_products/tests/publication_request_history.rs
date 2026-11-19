@@ -876,7 +876,13 @@ fn finite_transport_follows_only_the_selected_original_binding_branch() {
     let producer = CanonicalProducerIdentity::from_producer_bytes(BRANCH_PRODUCER).sha256();
     let leaves = [("LeftLeaf", 17), ("RightLeaf", 31)].map(|(module, ordinal)| {
         let product = fixture_finalized_product(
-            original_groups_fixture(module, vec![(ordinal, vec![])], 1, &BTreeMap::new()),
+            original_groups_fixture_with_interface(
+                module,
+                vec![(ordinal, vec![])],
+                1,
+                &BTreeMap::new(),
+                module.as_bytes().to_vec(),
+            ),
             producer,
         );
         Arc::new(ArtifactEntry::original(producer, product).unwrap())
@@ -1103,7 +1109,13 @@ fn issue_branch_product(
         .unwrap();
     let mut selection =
         CertifiedSourceSelection::from_product_compiler_inputs(&inputs, &operation).unwrap();
-    let draft = original_groups_fixture(module, groups, 2, &BTreeMap::new());
+    let draft = original_groups_fixture_with_interface(
+        module,
+        groups,
+        2,
+        &BTreeMap::new(),
+        module.as_bytes().to_vec(),
+    );
     let (product, _) =
         original_fixture_with_receipts(producer, draft, receipts, &HomeSourceMetadata::default());
     selection
