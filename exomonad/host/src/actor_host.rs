@@ -2045,8 +2045,25 @@ async fn run_owned(
         .and_then(|hooks| hooks.web_transport.take())
         .map(tidepool_handlers::WebHandler::with_transport)
         .unwrap_or(web);
-    let prepared =
-        exomonad_actor::CompilerPreparationOwner::new().prepare_resident_root(|settlement| {
+    let worktree_admission = fork_workspace_admission(
+        worktrees.clone(),
+        worktree_authority.clone(),
+        bindings.clone(),
+        runtime_namespace(&run_root),
+    );
+    let preparation_owner = exomonad_actor::CompilerPreparationOwner::new();
+    let preparation_cleanup = preparation_owner.cleanup();
+    let handoff = async {
+        let (
+            root,
+            CompiledRootMetadata {
+                source,
+                program,
+                child_session_factory,
+                image_registry,
+                recovery_store,
+            },
+        ) = preparation_owner.prepare_resident_root(|settlement| {
             compile_root(
                 &config,
                 &config.run_directory,
@@ -2060,23 +2077,59 @@ async fn run_owned(
                 Some(startup_observation),
                 settlement,
             )
-        });
-    let (
-        root,
-        CompiledRootMetadata {
+        })?;
+        let prior_actor_records = actor_recovery.records().await?;
+        let accepted_source = active_source_identity(&run_root, config.workspace_inputs.is_some())?;
+        let bootstrap_identity = root
+            .compile_input_identity()
+            .ok_or_else(|| {
+                runtime_error(
+                    "durable root bootstrap requires replay-eligible compiler input continuity",
+                )
+            })?
+            .to_owned();
+        let (forest, deployments, root_admission) = ResidentForest::from_prepared_root(
             source,
-            program,
-            child_session_factory,
-            image_registry,
+            root,
+            Some(worktree_admission.clone()),
+            host_incarnation.incarnation(),
+        )
+        .await?;
+        let forest = forest
+            .with_recovery_journal(actor_recovery.clone())
+            .with_child_session_factory(child_session_factory)
+            .with_handler_effect_support(
+                exomonad_tool::InstalledEffectSupport::installed_effect_support,
+            )
+            .with_image_registry(image_registry);
+        // Production hosts retain the launching machine. Dedicated acceptance
+        // campaigns select the existing capability with the owner-produced root.
+        #[cfg(test)]
+        let forest = if test_hooks.as_ref().is_some_and(|hooks| {
+            hooks.child_machines == hosted_test_context::HostedChildMachines::Dedicated
+        }) {
+            forest.with_child_bootstrap_program(Arc::clone(&program))
+        } else {
+            forest
+        };
+        let _ = &program;
+        Ok::<_, Box<dyn std::error::Error>>((
+            (forest, deployments, root_admission),
+            (prior_actor_records, accepted_source, bootstrap_identity),
             recovery_store,
-        },
-    ) = match prepared {
-        Ok(root) => root,
+        ))
+    }
+    .await;
+    let (
+        (forest, deployments, root_admission),
+        (prior_actor_records, accepted_source, bootstrap_identity),
+        recovery_store,
+    ) = match handoff {
+        Ok(handoff) => handoff,
         Err(cause) => {
             // The forest and its actors have not been admitted. The browser
             // server and compiler preparation already have independent owners.
-            let preparation = cause
-                .cleanup()
+            let preparation = preparation_cleanup
                 .wait_for_settlement(APPLICATION_SHUTDOWN_TIMEOUT)
                 .await;
             let applications = match embedded_service.shutdown().await {
@@ -2096,56 +2149,14 @@ async fn run_owned(
                     applications,
                     settlement,
                 },
-                cause: Box::new(cause),
+                cause,
             });
         }
     };
-    let prior_actor_records = actor_recovery.records().await?;
-    let accepted_source = active_source_identity(&run_root, config.workspace_inputs.is_some())?;
-    let bootstrap_identity = root
-        .compile_input_identity()
-        .ok_or_else(|| {
-            runtime_error(
-                "durable root bootstrap requires replay-eligible compiler input continuity",
-            )
-        })?
-        .to_owned();
-    let worktree_admission = fork_workspace_admission(
-        worktrees.clone(),
-        worktree_authority.clone(),
-        bindings.clone(),
-        runtime_namespace(&run_root),
-    );
-    let (forest, deployments, root_admission) = ResidentForest::from_prepared_root(
-        source,
-        root,
-        Some(worktree_admission.clone()),
-        host_incarnation.incarnation(),
-    )
-    .await
-    .map_err(crate::exomonad::HostCommandError::other)?;
-    let forest = forest
-        .with_recovery_journal(actor_recovery.clone())
-        .with_child_session_factory(child_session_factory)
-        .with_handler_effect_support(
-            exomonad_tool::InstalledEffectSupport::installed_effect_support,
-        )
-        .with_image_registry(image_registry);
     forest
         .register_recovery_boot(recovery_boot)
         .await
         .map_err(|error| runtime_error(error.to_string()))?;
-    // Production hosts retain the launching machine. Dedicated acceptance
-    // campaigns select the existing capability with the owner-produced root.
-    #[cfg(test)]
-    let forest = if test_hooks.as_ref().is_some_and(|hooks| {
-        hooks.child_machines == hosted_test_context::HostedChildMachines::Dedicated
-    }) {
-        forest.with_child_bootstrap_program(Arc::clone(&program))
-    } else {
-        forest
-    };
-    let _ = &program;
     let interpreted_source_layers = source_layers
         .clone()
         .map(|layers| layers as exomonad_actor::ActorSourceLayerResolver);
