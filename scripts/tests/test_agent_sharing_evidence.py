@@ -99,9 +99,8 @@ class OfflineTrial(unittest.TestCase):
                 "outputOrigin": {"nativeActor": number, "run": self.run, "incarnation": "1"}, "lifecycle": "waiting"}
 
     def capture_calls(self, phase, actor, calls, assignment=None):
-        chat, pages = [], []
-        if assignment:
-            chat.append({"item": {"role": "user", "content": assignment}})
+        chat = [assignment] if assignment else []
+        pages = []
         for source, effects in calls:
             call, request, execution = (str(uuid4()) for _ in range(3))
             origin = actor["identity"]
@@ -149,7 +148,9 @@ class OfflineTrial(unittest.TestCase):
             (driver.observe, [(1, "awaitWatch", None), (2, "display", "42")])])
         self.capture_calls("observed", child, [
             (driver.child_cell, [(3, "display", "42")]), (driver.reply, [(1, "reply", None)])],
-            assignment="Request 7\nsessionInput :: FreshParentInput")
+            assignment={"inputOperation": {"target": child["identity"], "operationId": "session:7:1", "envelopeId": "9"},
+                        "item": {"role": "user", "content":
+                                 "Request 7\n\nAssignment (available as `sessionInput :: FreshParentInput`):\n\nFreshParentInput 41"}})
         self.capture_calls("cleanup", parent, [(driver.retire, [(1, "stopAgent", None), (2, "display", "StoppedNow")])])
         self.input_provenance(parent)
 
@@ -204,6 +205,15 @@ class OfflineTrial(unittest.TestCase):
         actors = get(path)
         put(path, actors + actors[1:])
         self.assertIn("duplicate", self.verify("invalid", "unknown")["reason"])
+
+    def test_reply_after_a_later_input_cannot_settle_the_typed_assignment(self):
+        chat = self.evidence / "observed-chat_root_worker.json"
+        rows = get(chat)
+        rows.insert(-2, {"item": {"role": "user", "content": "Return the same value."},
+                         "inputOperation": {"operationId": str(uuid4()), "envelopeId": "10",
+                                            "target": rows[0]["inputOperation"]["target"]}})
+        put(chat, rows)
+        self.assertIn("missing committed reply", self.verify("invalid", "unknown")["reason"])
 
     def test_external_manifest_and_retained_bytes(self):
         inside = self.evidence / "admission.json"
