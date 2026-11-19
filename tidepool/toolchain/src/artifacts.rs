@@ -9235,6 +9235,38 @@ mod module_product_tests {
             !selected.is_empty(),
             "producer must actually select package interfaces"
         );
+        // Source imports Data.Char, whose underlying native binder is defined
+        // in a different package module. Each receipt must use its own tokens.
+        let canonical = product.module_interface();
+        let validate_imports = |custody| {
+            let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+            let imports = crate::recovery_artifacts::decode_package_import_obligations(
+                canonical.package_imports_bytes(),
+                canonical.unit(),
+                canonical.module(),
+                &canonical.interface_sha256(),
+                &source.with_extension("hi.packages"),
+                &mut validation,
+            )?;
+            crate::recovery_artifacts::validate_package_imports_with_custody(
+                imports,
+                custody,
+                &mut validation,
+            )
+        };
+        let imports = validate_imports(canonical.package_interfaces()).unwrap();
+        let (source_owner, (source_path, _)) = imports
+            .roots()
+            .iter()
+            .find(|(owner, _)| owner.1 == "Data.Char")
+            .expect("compiler must issue the imported facade");
+        assert!(!selected.contains_key(source_owner));
+        assert!(matches!(
+            validate_imports(product.original_native().package_interfaces()),
+            Err(crate::recovery_artifacts::RecoveryArtifactError::InvalidPackageImports(path))
+                if &path == source_path
+        ));
+
         for witness in selected.values() {
             // Diagnostic mode can retain the issuing transaction's scratch.
             if witness.selected_path.exists() {
