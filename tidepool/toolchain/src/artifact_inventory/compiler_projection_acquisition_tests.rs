@@ -240,11 +240,15 @@ fn authored_promotion_preserves_actual_offered_acquisition() {
         for retained in [offered, 1 - offered] {
             // Byte custody may come from either compiler run. Availability
             // carries its issuer's live offer, even with identical bound facts.
-            let custody = types.retain_custody(supports[retained].artifacts()).unwrap();
+            let custody = types
+                .retain_custody(supports[retained].artifacts())
+                .unwrap();
             let source = custody
                 .retain_normalized_availability(supports[offered].native_availability())
                 .unwrap();
-            let source_offers: Vec<_> = source.native_offers().iter()
+            let source_offers: Vec<_> = source
+                .native_offers()
+                .iter()
                 .filter(|offer| offer.original() == original)
                 .collect();
             assert_eq!(source_offers.len(), 1);
@@ -254,10 +258,7 @@ fn authored_promotion_preserves_actual_offered_acquisition() {
                 .issued_row(original)
                 .expect("the real retained availability row survives TYPE narrowing");
             let available = row.target_original(row.original_owner()).unwrap();
-            assert!(Arc::ptr_eq(
-                &observation(available),
-                &observations[offered]
-            ));
+            assert!(Arc::ptr_eq(&observation(available), &observations[offered]));
             let payload = source.artifacts().lease.payloads.get(&original).unwrap();
             assert!(
                 Arc::ptr_eq(&observation(payload), &observations[retained]),
