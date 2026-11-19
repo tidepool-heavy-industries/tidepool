@@ -306,6 +306,11 @@ resource bindings, process isolation and disposition into its Buck target and
 `build/native-targets.json`. Selection aliases narrow a family; they cannot
 supply a different compiler or resource setup.
 
+For a measured history that exceeds its family's per-process watchdog, declare
+an exact `case_timeouts` entry in that family. Discovery checks the name against
+the real binary. Other members keep the family timeout. An explicit
+`--case-timeout NAME=SECONDS` overrides the declared budget for a selected case.
+
 Shared actor, host and runtime binaries may be built or listed directly. Mixed
 binaries require a named family for execution; generic execution refuses before
 Buck with the owning family commands. For example:

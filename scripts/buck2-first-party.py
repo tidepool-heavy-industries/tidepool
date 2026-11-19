@@ -944,6 +944,7 @@ class TestFamily:
     disposition: FamilyDisposition = FamilyDisposition.ORDINARY
     delegated: bool = False
     timeout: int = 600
+    case_timeouts: dict[str, int] = field(default_factory=dict)
 
     def requirement(self):
         caller_paths = {key for key, value in self.inputs.resource_env.items() if value is None}
@@ -961,6 +962,8 @@ class TestFamily:
         }
         if self.delegated:
             result["service_slice"] = "tidepool-completion-build.slice"
+        if self.case_timeouts:
+            result["case_timeouts"] = self.case_timeouts
         return result
 
 
@@ -1128,7 +1131,11 @@ def unit_families(package, target):
         return {
             "pure": TestFamily(CompilerOwnership.NONE, host_pure_inputs(), {"modules": pure, "exclude_modules": ["actor_host::embedded_policy::operation_settlement_tests::installed_owner_tests"]}),
             "launch_inputs": TestFamily(CompilerOwnership.NONE, launch_inputs, {"exact": launch_inputs_cases}),
-            "hosted": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(), {"modules": [*hosted_modules, *owned_exomonad], "exclude_exact": launch_inputs_cases, "exclude_modules": [*measurements, *live, "actor_host::embedded_recovery_tests::process_helpers", *browser]}, delegated=True),
+            "hosted": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(), {"modules": [*hosted_modules, *owned_exomonad], "exclude_exact": launch_inputs_cases, "exclude_modules": [*measurements, *live, "actor_host::embedded_recovery_tests::process_helpers", *browser]}, delegated=True,
+                case_timeouts={
+                    # Sixteen sequential notebook calls and two HTTP form gates took 629s.
+                    "actor_host::scripted_recursive_acceptance::production_shared_worker_isolates_simultaneous_request_owners_and_replay": 1200,
+                }),
             "cli": TestFamily(CompilerOwnership.ROOTED, host_inputs(), {"modules": ["exomonad"], "exclude_modules": [*owned_exomonad, "exomonad::production_restart_acceptance_tests::process_helpers", "exomonad::host_shutdown::tests::process_helpers", "exomonad::tests::measurements"]}, delegated=True),
             "browser": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(browser=True), {"modules": browser}, delegated=True, timeout=900),
             "measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, measurement_inputs, {"modules": measurements, "exclude_modules": ["actor_host::scripted_three_actor_performance::roster_tests"]}, FamilyDisposition.MANUAL, True, 1800),

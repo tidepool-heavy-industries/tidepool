@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import re
+import sys
 
 COMPILERS = frozenset(('none', 'portable', 'rooted', 'owned-rooted'))
 ISOLATIONS = frozenset(('process', 'delegated'))
@@ -74,7 +75,7 @@ def validate_contract(data):
     for name, family in families.items():
         if not isinstance(name, str) or not _FAMILY_NAME.fullmatch(name):
             raise ValueError('execution family names must be safe command identifiers')
-        if not isinstance(family, dict) or set(family) - (_REQUIREMENT_KEYS | {'members', 'disposition'}):
+        if not isinstance(family, dict) or set(family) - (_REQUIREMENT_KEYS | {'members', 'disposition', 'case_timeouts'}):
             raise ValueError(f'{name}: execution family has unknown fields')
         disposition = family.get('disposition')
         if not isinstance(disposition, str) or disposition not in DISPOSITIONS:
@@ -109,7 +110,19 @@ def validate_contract(data):
                 if not (excluded in exact or any(excluded.startswith(module + '::') for module in modules)
                         or (normalized_members.get('root_module') and '::' not in excluded)):
                     raise ValueError(f'{name}: exclusion case cannot intersect positive membership: {excluded}')
-        result['families'][name] = {**requirement, 'disposition': disposition, 'members': normalized_members}
+        normalized = {**requirement, 'disposition': disposition, 'members': normalized_members}
+        if 'case_timeouts' in family:
+            timeouts = family['case_timeouts']
+            if not isinstance(timeouts, dict):
+                raise ValueError(f'{name}: case_timeouts must map exact names to seconds')
+            for test in _names(list(timeouts), f'{name} case_timeouts'):
+                seconds = timeouts[test]
+                if type(seconds) not in (int, float) or not 0 < seconds <= sys.float_info.max:
+                    raise ValueError(f'{name}: case timeout for {test!r} must be positive and finite')
+                if not family_matches(normalized, test):
+                    raise ValueError(f'{name}: case timeout outside family membership: {test!r}')
+            normalized['case_timeouts'] = dict(timeouts)
+        result['families'][name] = normalized
     return result
 
 
@@ -171,6 +184,9 @@ def validate_discovery(contract, names):
         raise ValueError('duplicate discovered libtest names')
     discovered = set(names)
     for family_name, family in contract['families'].items():
+        stale_timeouts = sorted(family.get('case_timeouts', {}).keys() - discovered)
+        if stale_timeouts:
+            raise ValueError(f'{family_name}: stale case_timeouts: {stale_timeouts!r}')
         members = family['members']
         for prefix in members.get('modules', []):
             if not any(_module_matches(prefix, name) for name in names):

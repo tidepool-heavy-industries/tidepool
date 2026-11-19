@@ -2128,6 +2128,7 @@ def main(argv=None):
                 return 1
         print('Libtest family discovery: ' + json.dumps(discovery, sort_keys=True), flush=True)
         failures = 0
+        case_timeouts = family.get('case_timeouts', {}) | options.case_timeouts
 
         def run(name):
             if INTERRUPT_SIGNAL is not None:
@@ -2146,7 +2147,7 @@ def main(argv=None):
             try:
                 outcome = run_one(
                     options.binary, name, name in ignored_names,
-                    options.case_timeouts.get(name, options.timeout), record,
+                    case_timeouts.get(name, options.timeout), record,
                     requirement, artifact_root, options.resource_env,
                     options.retain_artifacts, options.foreground_jobs, options.preparation_jobs,
                     options.trace_profile, options.compiler_workers,

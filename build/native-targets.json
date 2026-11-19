@@ -1337,6 +1337,9 @@
             "service_slice": "tidepool-completion-build.slice"
           },
           "hosted": {
+            "case_timeouts": {
+              "actor_host::scripted_recursive_acceptance::production_shared_worker_isolates_simultaneous_request_owners_and_replay": 1200
+            },
             "compiler": "owned-rooted",
             "disposition": "ordinary",
             "env": {

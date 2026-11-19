@@ -3788,6 +3788,50 @@ class IsolatedLibtestTests(unittest.TestCase):
                 self.run_main([str(self.binary), *arguments])
             execute.assert_not_called()
 
+    def test_declared_case_timeout_follows_exact_member_through_selection(self):
+        contract = self.contract_arguments(default=self.requirement(
+            case_timeouts={'suite::works': 1200}))
+        for test, overrides, expected in [
+                ('suite::works', [], 1200),
+                ('suite::also_works', [], 600),
+                ('suite::works', ['--case-timeout', 'suite::works=90'], 90)]:
+            launched = []
+
+            def run(argv, timeout, environment=None):
+                discovered = self.discover(argv)
+                if discovered is not None:
+                    return discovered
+                launched.append((argv[2], timeout))
+                return completed_process(argv, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
+
+            with self.subTest(test=test, overrides=overrides):
+                result, _, errors = self.invoke([
+                    '--exact', test, '--expected-count', '1', '--timeout', '600',
+                    *overrides, *contract], run)
+                self.assertEqual(result, 0, errors)
+                self.assertEqual(launched, [(test, expected)])
+
+    def test_declared_case_timeout_requires_a_discovered_member_and_positive_seconds(self):
+        for test, seconds, refusal in [
+                ('suite::gone', 1200, 'stale case_timeouts'),
+                ('suite::also_works', 1200, 'outside family membership'),
+                ('suite::works', False, 'positive and finite'),
+                ('suite::works', 0, 'positive and finite'),
+                ('suite::works', float('inf'), 'positive and finite')]:
+            families = {
+                'ordinary': {**self.requirement(), 'case_timeouts': {test: seconds},
+                             'members': {'modules': ['suite'], 'exclude_exact': ['suite::also_works']}},
+                'other': {**self.requirement(), 'members': {'exact': ['suite::also_works']}},
+            }
+            with self.subTest(test=test, seconds=seconds), patch.object(runner, 'run_one') as execute:
+                result, _, errors = self.invoke([
+                    '--exact', 'suite::works', '--expected-count', '1',
+                    *self.contract_arguments(families=families, family='ordinary')],
+                    lambda argv, *args, **kwargs: self.discover(argv))
+                self.assertEqual(result, 1)
+                self.assertIn(refusal, errors)
+                execute.assert_not_called()
+
     def test_case_timeout_requires_selected_exact_name_before_execution(self):
         launched = []
 
