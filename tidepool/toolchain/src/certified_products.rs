@@ -17673,6 +17673,134 @@ pub(crate) mod tests {
         (checked, reordered_count)
     }
 
+    pub(crate) struct HomePackageSlots {
+        pub(crate) packages: BTreeMap<(String, String), PackageInterfaceWitness>,
+        pub(crate) imports: Vec<PendingImportOwner>,
+        occurrences: Vec<PackageOccurrenceRow>,
+    }
+
+    impl HomePackageSlots {
+        pub(crate) fn new(directory: &Path) -> Self {
+            let mut packages = BTreeMap::new();
+            let mut imports = Vec::new();
+            let mut occurrences = Vec::new();
+            for (index, module) in ["FirstPackage", "SecondPackage"].into_iter().enumerate() {
+                let bytes = module.as_bytes();
+                let path = directory.join(format!("{module}.hi"));
+                std::fs::write(&path, bytes).unwrap();
+                let seal = sha(bytes);
+                packages.insert(
+                    ("package".into(), module.into()),
+                    PackageInterfaceWitness {
+                        selected_path: path,
+                        sha256: seal,
+                    },
+                );
+                imports.push(PendingImportOwner::Package {
+                    unit: "package".into(),
+                    module: module.into(),
+                    binder: SymbolIdentity {
+                        unit: "package".into(),
+                        ..testing::identity(module, "entry")
+                    },
+                    interface_digest: seal,
+                });
+                occurrences.push(PackageOccurrenceRow {
+                    id: index as u32,
+                    envelope_sha256: [index as u8 + 1; 32],
+                    unit: "package".into(),
+                    module: module.into(),
+                    defining_interface_sha256: seal,
+                    defining_version_sha256: [7; 32],
+                    imports: Vec::new(),
+                });
+            }
+            Self {
+                packages,
+                imports,
+                occurrences,
+            }
+        }
+
+        pub(crate) fn assert_preview_imports(
+            self,
+            selection: &CertifiedSourceSelection,
+            expected: &CachedHomeOwner,
+            other: &CachedHomeOwner,
+            ordinal: u32,
+            excluded: u32,
+            operation: &Arc<InventoryOperation>,
+        ) {
+            let mut manifest = PackageLinks::empty_for_target("preview");
+            manifest.occurrences = self.occurrences.into();
+            let key = PackageHomeRootKey {
+                target: "preview".into(),
+                unit: expected.unit.clone(),
+                module: expected.module.clone(),
+                version: Some(expected.module_version.clone()),
+                original_ordinal: ordinal,
+            };
+            let links = vec![
+                PackageLink::Local { occurrence: 0 },
+                PackageLink::Local { occurrence: 1 },
+            ];
+            let issue = |key, links| {
+                let mut manifest = manifest.clone();
+                Arc::make_mut(&mut manifest.home_roots).insert(key, links);
+                let receipt = CertifiedReceipt {
+                    package_products: Vec::new(),
+                    package_links: manifest,
+                    modules: Vec::new(),
+                    targets: BTreeMap::new(),
+                    packages: self.packages.clone(),
+                    finalization: fixture_finalization(None, &[]),
+                    source_recipe: WorkerExecutionSource::Ordinary,
+                };
+                ValidatedHomeContracts::issue(
+                    &receipt,
+                    selection,
+                    &IssuedGroupCandidates::empty(),
+                    operation,
+                )
+            };
+            let contracts = issue(key.clone(), links.clone()).unwrap();
+            let [(_, HomeMembership::InputOriginal { binding, issued })] =
+                contracts.memberships.as_ref()
+            else {
+                panic!("historical HOME requires an issued physical group");
+            };
+            assert_eq!(issued.product().owner(), expected);
+            assert_eq!(binding.original_ordinal, ordinal);
+            let mut reversed = links.clone();
+            reversed.reverse();
+            assert!(matches!(
+                issue(key.clone(), reversed),
+                Err(CertificationError::Mismatch("HOME ordered package import"))
+            ));
+            for forbidden in [
+                PackageHomeRootKey {
+                    version: Some(other.module_version.clone()),
+                    ..key.clone()
+                },
+                PackageHomeRootKey {
+                    original_ordinal: excluded,
+                    ..key.clone()
+                },
+                PackageHomeRootKey {
+                    version: None,
+                    ..key
+                },
+            ] {
+                assert!(matches!(
+                    issue(forbidden, links.clone()),
+                    Err(CertificationError::Mismatch(
+                        "prior HOME lacks its exact program issuer"
+                    ))
+                ));
+            }
+        }
+    }
+
     #[test]
     fn input_home_contracts_bind_selected_issuer_and_ordered_package_slots() {
         use crate::artifact_inventory::{
@@ -17682,40 +17810,11 @@ pub(crate) mod tests {
             CapturedCompilerStage, ExactCompileContext, ExactDeclarationContext,
         };
         let directory = tempfile::tempdir().unwrap();
-        let mut packages = BTreeMap::new();
-        let mut imports = Vec::new();
-        let mut occurrences = Vec::new();
-        for (index, module) in ["FirstPackage", "SecondPackage"].into_iter().enumerate() {
-            let bytes = module.as_bytes();
-            let path = directory.path().join(format!("{module}.hi"));
-            std::fs::write(&path, bytes).unwrap();
-            let seal = sha(bytes);
-            packages.insert(
-                ("package".into(), module.into()),
-                PackageInterfaceWitness {
-                    selected_path: path,
-                    sha256: seal,
-                },
-            );
-            imports.push(PendingImportOwner::Package {
-                unit: "package".into(),
-                module: module.into(),
-                binder: SymbolIdentity {
-                    unit: "package".into(),
-                    ..testing::identity(module, "entry")
-                },
-                interface_digest: seal,
-            });
-            occurrences.push(PackageOccurrenceRow {
-                id: index as u32,
-                envelope_sha256: [index as u8 + 1; 32],
-                unit: "package".into(),
-                module: module.into(),
-                defining_interface_sha256: seal,
-                defining_version_sha256: [7; 32],
-                imports: Vec::new(),
-            });
-        }
+        let HomePackageSlots {
+            packages,
+            imports,
+            occurrences,
+        } = HomePackageSlots::new(directory.path());
         let producer_bytes = b"input-home-contract-owner";
         let producer = crate::artifact_inventory::CanonicalProducerIdentity::from_producer_bytes(
             producer_bytes,

@@ -5164,14 +5164,16 @@ fn assert_preview_preserves_parent_source_dependency() {
             &mut PackageInterfaceValidation::default(),
         )
     };
+    let directory = tempfile::tempdir().unwrap();
+    let slots = crate::certified_products::tests::HomePackageSlots::new(directory.path());
     let child = |version| {
         fixture_finalized_product(
             crate::certified_products::tests::original_groups_fixture_in_unit_with_sites(
                 "fixture",
                 "PreviewDependency",
-                vec![(9, vec![]), (9001, vec![])],
+                vec![(9, slots.imports.clone()), (9001, slots.imports.clone())],
                 version,
-                &BTreeMap::new(),
+                &slots.packages,
                 b"PreviewDependency".to_vec(),
                 &BTreeMap::new(),
                 &[version],
@@ -5202,7 +5204,6 @@ fn assert_preview_preserves_parent_source_dependency() {
         .unwrap()
         .extend_issued_compiler_support(&both)
         .unwrap();
-    let directory = tempfile::tempdir().unwrap();
     let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
     let request = ExactCompileContext::new(Arc::new(context))
         .prepare_activation_preview(directory.path(), PRODUCER, Value::Null, None)
@@ -5269,11 +5270,20 @@ fn assert_preview_preserves_parent_source_dependency() {
         receipt.program,
         receipt.groups,
     );
-    let selection = CertifiedSourceSelection::from_product_compiler_inputs(
-        &facts.compiler,
-        &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-    )
-    .unwrap();
+    let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
+        Default::default(),
+    ));
+    let selection =
+        CertifiedSourceSelection::from_product_compiler_inputs(&facts.compiler, &operation)
+            .unwrap();
+    slots.assert_preview_imports(
+        &selection,
+        first.owner(),
+        second.owner(),
+        9,
+        9001,
+        &operation,
+    );
     assert!(matches!(
         selection.target_source_entry(edge),
         Err(CertificationError::SourceOutsideCompilerSelection { owner, requested_version, original_ordinal: None })
