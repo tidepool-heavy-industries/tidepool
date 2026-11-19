@@ -270,7 +270,8 @@ def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path
         raise ValueError("run-owned programs differ from admitted package")
     _remaining(deadline)
     return dict(schema=1, scenario=scenario, run_id=run_id, run_root=str(run_root),
-                workspace_path=str(workspace), authored_workspace=trial["workspace"], **selection)
+                workspace_path=str(workspace), authored_workspace=trial["workspace"],
+                config_sha256=config_sha256, **selection)
 
 
 def _cleanup_owner(workspace, session, deadline):

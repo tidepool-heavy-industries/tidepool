@@ -110,7 +110,14 @@ def drive_before(scenario, root, remaining):
                 raise
 
 
-def slot_evidence(campaign, slot):
+def check_selection(admission, selection, slot):
+    for field, selected in (("source", "source"), ("sha256", "descriptor_sha256"),
+                            ("workspace", "workspace"), ("config_sha256", "config_sha256")):
+        if field not in admission or selected not in selection or admission[field] != selection[selected]:
+            raise ValueError(f"{slot}: admission {field} differs from frozen campaign selection")
+
+
+def slot_evidence(campaign, slot, selection):
     key, scenario = slot["slot"], slot["scenario"]
     root = campaign / "trials" / key
     path = campaign / "admissions" / f"{key}.json"
@@ -119,6 +126,7 @@ def slot_evidence(campaign, slot):
     if path.exists():
         if not isinstance(admission, dict):
             raise ValueError(f"{key}: invalid external admission")
+        check_selection(admission, selection, key)
         run_id = admission.get("run_id")
         if (not isinstance(run_id, str) or str(UUID(run_id)) != run_id or admission.get("scenario") != scenario
                 or admission.get("workspace_path") != str((root / "workspace").resolve())
@@ -148,11 +156,14 @@ def slot_evidence(campaign, slot):
     return run_id, result
 
 
-def campaign_evidence(campaign, slots):
+def campaign_evidence(campaign, selection):
+    slots = selection["slots"]
+    if slots != schedule(selection["seed"]):
+        raise ValueError("campaign slots differ from its seeded schedule")
     owners = {}
     results = {}
     for slot in slots:
-        run_id, result = slot_evidence(campaign, slot)
+        run_id, result = slot_evidence(campaign, slot, selection)
         key = slot["slot"]
         if run_id is not None:
             if run_id in owners:
@@ -162,7 +173,7 @@ def campaign_evidence(campaign, slots):
     return results
 
 
-def run_slot(campaign, slot, entry, config, config_sha256):
+def run_slot(campaign, slot, entry, config, selection):
     from .evidence import preserve_attempt_stop, verify_trial
     from .host import start, stop
     from .observations import observe
@@ -172,7 +183,7 @@ def run_slot(campaign, slot, entry, config, config_sha256):
     result_path = root / "result.json"
     admission_path = campaign / "admissions" / f"{key}.json"
     if result_path.exists():
-        run_id, previous = slot_evidence(campaign, slot)
+        run_id, previous = slot_evidence(campaign, slot, selection)
         admitted = read(admission_path) if run_id else None
         stop(root, entry, admitted=admitted)
         if admitted:
@@ -196,8 +207,9 @@ def run_slot(campaign, slot, entry, config, config_sha256):
                 admission = read(admission_path)
         else:
             admission = start(root, scenario, entry, config, package=campaign / "package.json",
-                              deadline=deadline, config_sha256=config_sha256)
+                              deadline=deadline, config_sha256=selection["config_sha256"])
             write(admission_path, admission)
+            check_selection(admission, selection, key)
             write(root / "execution.json", {"schema": 1, "run_id": admission["run_id"],
                   "scenario": scenario, "autonomous": True, "interventions": []})
             result["status"] = "driver_error"
@@ -270,7 +282,7 @@ def frozen_inputs(package_path, config, seed):
     active = entry.parents[1] / "share/exomonad/runtime-inputs.json"
     if digest(descriptor) != package["sha256"] or digest(active) != package["sha256"]:
         raise ValueError("production descriptor differs from the supplied build receipt")
-    return {"schema": 1, "source": source, "descriptor_sha256": package["sha256"],
+    return {"schema": 1, "source": source, "workspace": package["workspace"], "descriptor_sha256": package["sha256"],
             "config_sha256": digest(config), "entrypoint": str(entry),
             "deadline_seconds": DEADLINE, "seed": seed, "slots": schedule(seed)}
 
@@ -292,13 +304,13 @@ def run_campaign(campaign, package_path, config, seed):
             shutil.copyfile(package["descriptor"], descriptor)
             write(campaign / "package.json", {**package, "descriptor": str(descriptor)})
             write(manifest, selection)
-        campaign_evidence(campaign, selection["slots"])
+        campaign_evidence(campaign, selection)
         entry = Path(selection["entrypoint"])
 
         def execute(slot):
             if clean_source() != selection["source"]:
                 raise ValueError("source revision changed since campaign admission")
-            result = run_slot(campaign, slot, entry, config, selection["config_sha256"])
+            result = run_slot(campaign, slot, entry, config, selection)
             if not result.get("capacity_released"):
                 raise RuntimeError(f"{slot['slot']} has unconfirmed host shutdown. See its stop receipt.")
 
@@ -358,7 +370,7 @@ def reported_attempt(root, admission, result):
 def report(campaign):
     from .evidence import settlement_report
     manifest = read(campaign / "campaign.json")
-    stored = campaign_evidence(campaign, manifest["slots"])
+    stored = campaign_evidence(campaign, manifest)
     slots = []
     totals = {case: Counter() for case in SCENARIOS}
     for slot in manifest["slots"]:

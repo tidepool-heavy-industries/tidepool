@@ -13,13 +13,21 @@ from scripts.tests.test_agent_sharing_host import shutdown, stop_receipt
 
 
 class CampaignTests(unittest.TestCase):
+    def selection(self):
+        return {"source": "1" * 40, "workspace": "2" * 40, "descriptor_sha256": "3" * 64,
+                "config_sha256": "4" * 64, "seed": 31, "slots": campaign.schedule(31),
+                "entrypoint": "/exomonad"}
+
     def admit(self, root, slot, run_id=None):
         run_id = run_id or str(uuid4())
         work = root / "trials" / slot["slot"]
         work.mkdir(parents=True, exist_ok=True)
         admissions = root / "admissions"
         admissions.mkdir(exist_ok=True)
+        selected = self.selection()
         campaign.write(admissions / (slot["slot"] + ".json"), {
+            "source": selected["source"], "workspace": selected["workspace"], "sha256": selected["descriptor_sha256"],
+            "config_sha256": selected["config_sha256"],
             "scenario": slot["scenario"], "run_id": run_id, "run_root": str(root / "tidepool/exomonad/runs" / run_id),
             "workspace_path": str(work / "workspace"), "authored_workspace": "a" * 40})
         campaign.write(work / "trial.json", {"workspace": "a" * 40})
@@ -66,7 +74,7 @@ class CampaignTests(unittest.TestCase):
                 root = Path(temp)
                 slots = campaign.schedule(31)
                 first, second = slots[:2]
-                manifest = {"source": "rev", "slots": slots, "entrypoint": "/exomonad"}
+                manifest = self.selection()
                 campaign.write(root / "campaign.json", manifest)
                 result = self.pass_result(root, first)
                 if corruption == "duplicate_unfinished":
@@ -88,12 +96,36 @@ class CampaignTests(unittest.TestCase):
                         campaign.run_campaign(root, root / "pkg", root / "config", 31)
                 execute.assert_not_called()
 
+    def test_report_and_resume_bind_each_admission_to_the_frozen_workload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            selection = self.selection()
+            slot = selection["slots"][0]
+            self.pass_result(root, slot)
+            manifest = root / "campaign.json"
+            campaign.write(manifest, selection)
+            self.assertTrue(campaign.report(root)["slots"][0]["passed"])
+            for field in ("source", "workspace", "descriptor_sha256", "config_sha256", "slots"):
+                with self.subTest(field=field):
+                    other = selection["slots"][:-1] if field == "slots" else "f" * len(selection[field])
+                    changed = {**selection, field: other}
+                    campaign.write(manifest, changed)
+                    reason = "seeded schedule" if field == "slots" else "frozen campaign selection"
+                    with self.assertRaisesRegex(ValueError, reason):
+                        campaign.report(root)
+                    with (patch.object(campaign, "frozen_inputs", return_value=changed),
+                          patch.object(campaign, "run_slot") as execute,
+                          self.assertRaisesRegex(ValueError, reason)):
+                        campaign.run_campaign(root, root / "pkg", root / "config", selection["seed"])
+                    execute.assert_not_called()
+
     def test_resume_settles_the_last_epoch_without_revising_the_completed_attempt(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, XDG_STATE_HOME=temporary,
                                                                    XDG_RUNTIME_DIR=temporary):
             root = Path(temporary)
             slot = campaign.schedule(31)[0]
-            campaign.write(root / "campaign.json", {"source": "rev", "slots": [slot]})
+            manifest = self.selection()
+            campaign.write(root / "campaign.json", manifest)
             original = self.pass_result(root, slot)
             work = root / "trials" / slot["slot"]
             run = original["run_id"]
@@ -117,7 +149,7 @@ class CampaignTests(unittest.TestCase):
                 "Path(sys.argv[-1]).write_bytes((root / 'next-stop.json').read_bytes())\n")
             entry.chmod(0o700)
             def call():
-                return campaign.run_slot(root, slot, entry, root / "config", "digest")
+                return campaign.run_slot(root, slot, entry, root / "config", manifest)
             old_verdict = (work / "result.json").read_bytes()
             old_stop = (work / "stop.json").read_bytes()
             self.assertTrue(call()["passed"])
@@ -152,7 +184,7 @@ class CampaignTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "last issued shutdown"):
                 call()
             summary = campaign.report(root)
-            row, = summary["slots"]
+            row = summary["slots"][0]
             self.assertTrue(row["passed"])
             self.assertEqual(row["attempt_stop"]["host_generation"], 1)
             self.assertEqual(row["latest_cleanup"]["host_generation"], 2)
@@ -166,13 +198,13 @@ class CampaignTests(unittest.TestCase):
             self.assertEqual((work / "attempt-stop.json").read_bytes(), old_stop)
             self.assertEqual((work / "stop-calls").read_text().splitlines(),
                              [f"stop --run-id {run} --report {work / 'stop.json'}"] * 3)
-            row, = campaign.report(root)["slots"]
+            row = campaign.report(root)["slots"][0]
             self.assertEqual(row["latest_cleanup"], {"run_id": run, "host_generation": 2, "outcome": "confirmed",
                                                      "termination": "root_preparation_failed"})
             self.assertEqual(row["attempt_stop"]["host_generation"], 1)
             # A later confirmed shutdown cannot supply missing original evidence.
             (owner / "host-shutdown/1.json").unlink()
-            row, = campaign.report(root)["slots"]
+            row = campaign.report(root)["slots"][0]
             self.assertEqual((row["status"], row["passed"], row["recorded_status"]), ("unverified", False, "passed"))
             self.assertFalse(call()["passed"])
             self.assertEqual(row["latest_cleanup"]["outcome"], "confirmed")
@@ -184,17 +216,17 @@ class CampaignTests(unittest.TestCase):
             (root / "trials").mkdir()
             for slot in (slots[1], slots[4]):
                 (root / "trials" / slot["slot"]).mkdir()
-            manifest = {"source": "rev", "slots": slots, "entrypoint": "/exomonad", "config_sha256": "hash"}
+            manifest = self.selection()
             campaign.write(root / "campaign.json", manifest)
             calls = []
 
-            def uncertain(campaign_root, slot, entry, config, config_sha256):
+            def uncertain(campaign_root, slot, entry, config, selection):
                 calls.append(slot["slot"])
-                self.assertEqual(config_sha256, "hash")
+                self.assertEqual(selection, manifest)
                 return {"capacity_released": len(calls) == 1}
 
             with (patch.object(campaign, "frozen_inputs", return_value=manifest),
-                  patch.object(campaign, "clean_source", return_value="rev"),
+                  patch.object(campaign, "clean_source", return_value=manifest["source"]),
                   patch.object(campaign, "run_slot", side_effect=uncertain)):
                 with self.assertRaisesRegex(RuntimeError, "unconfirmed host shutdown"):
                     campaign.run_campaign(root, root / "pkg", root / "config", 31)
@@ -210,7 +242,7 @@ class CampaignTests(unittest.TestCase):
                                   campaign.SCENARIOS)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            campaign.write(root / "campaign.json", {"slots": slots, "source": "rev"})
+            campaign.write(root / "campaign.json", self.selection())
             for slot, status in zip(slots, ("passed", "timeout", "launch_failed")):
                 path = root / "trials" / slot["slot"]
                 path.mkdir(parents=True)
