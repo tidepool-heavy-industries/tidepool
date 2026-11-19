@@ -4944,7 +4944,7 @@ mod authored_tests {
     #[ignore = "requires the matched Haskell worker and frontend"]
     fn owned_join_retains_original_products_and_recovers_after_all_request_scratch_is_deleted() {
         let fixture = owned_join_recovery_fixture();
-        assert_interface_only_recovery(&fixture);
+        let recovered_join = assert_interface_only_recovery(&fixture);
         let OwnedJoinRecoveryFixture {
             recovered,
             certificate,
@@ -4954,9 +4954,16 @@ mod authored_tests {
             original_root,
             _durable,
         } = fixture;
+        let original_owner = ExactModuleIdentity {
+            unit: certificate.product().owner().unit.clone(),
+            module: certificate.product().owner().module.clone(),
+        };
         let recovered_identity = recovered.semantic_sha256();
         let selected_instances = certificate.instances().clone();
+        let recovered = Arc::new(recovered);
         let extended = recovered
+            .as_ref()
+            .clone()
             .extend(&[certificate], &[Arc::new(accepted)], lexical)
             .unwrap();
         assert_eq!(extended.semantic_sha256(), recovered_identity);
@@ -4969,7 +4976,16 @@ mod authored_tests {
             .source_admission()
             .is_none());
         assert!(extended.authored_native_root(2).is_err());
-        let extended = Arc::new(extended);
+        let owners = BTreeSet::from([original_owner.clone()]);
+        let support = extended.compiler_source_support();
+        let narrowed = support.source_support(&owners).unwrap();
+        let promoted = narrowed.promote_issued_authored_originals(support, &owners);
+        assert!(
+            matches!(promoted, Err(crate::CompileError::ArtifactInventory(error)) if error.failure == crate::artifact_inventory::ArtifactInventoryFailure::BindingAmbiguity { artifact: original_root }),
+            "independent recovered and live acquisitions cannot jointly promote the Original"
+        );
+        // The reopened notebook has only its recovered acquisitions.
+        drop(extended);
         let fresh_root = tempfile::tempdir().unwrap();
         let fresh_module = SessionModule::lib(Generation(3));
         let fresh_source = include_str!("../tests/fixtures/owned-declaration/G3.hs");
@@ -4983,7 +4999,7 @@ mod authored_tests {
                 fresh_source,
                 &[fresh_root.path().to_path_buf()],
                 fresh_root.path(),
-                extended.clone(),
+                recovered.clone(),
             )
             .unwrap(),
         );
@@ -5008,21 +5024,14 @@ mod authored_tests {
         assert!(fresh_certificate
             .original_home_imports()
             .any(|(owner, imports)| owner == &fresh_owner && imports == [joined_owner.clone()]));
-        let next_context = ExactDeclarationContext::new(
-            &[fresh_certificate.clone()],
-            &[],
-            vec![
-                ExactLexicalNode {
-                    owner: joined_owner.clone(),
-                    imports: Vec::new(),
-                },
-                ExactLexicalNode {
-                    owner: fresh_owner.clone(),
-                    imports: vec![joined_owner.clone()],
-                },
-            ],
-        )
-        .unwrap();
+        let source_surface = fresh_certificate
+            .extend_source_surface(recovered_join.source_surface())
+            .unwrap();
+        let next_context = recovered
+            .as_ref()
+            .clone()
+            .admit_authored_publication(std::slice::from_ref(&fresh_certificate), &source_surface)
+            .unwrap();
         assert_eq!(next_context.joined_interfaces().len(), 1);
         assert_eq!(next_context.authored_native_root(1).unwrap(), original_root);
         assert_ne!(next_context.authored_native_root(3).unwrap(), original_root);
@@ -5065,7 +5074,7 @@ mod authored_tests {
         .unwrap();
         assert_eq!(recovered_fresh.authored_generation(), Some(3));
         assert_eq!(recovered_fresh.root(), &fresh_owner);
-        for original in extended.recovery_products() {
+        for original in recovered.recovery_products() {
             let retained = next_context
                 .recovery_products()
                 .into_iter()
@@ -5134,42 +5143,77 @@ mod authored_tests {
         let second_durable = tempfile::tempdir().unwrap();
         next_join.materialize(second_durable.path()).unwrap();
         let next_join = Arc::new(next_join);
-        let downstream_context = Arc::new(
-            ExactDeclarationContext::new(
-                &[],
-                &[next_join.clone()],
-                vec![ExactLexicalNode {
-                    owner: ExactModuleIdentity {
-                        unit: fresh_owner.unit.clone(),
-                        module: SessionModule::lib(Generation(4)).module_name(),
-                    },
-                    imports: Vec::new(),
-                }],
-            )
-            .unwrap(),
-        );
+        let facade = ExactLexicalNode {
+            owner: ExactModuleIdentity {
+                unit: next_join.reserved().unit.clone(),
+                module: next_join.reserved().module.clone(),
+            },
+            imports: Vec::new(),
+        };
         let downstream = include_str!("../tests/fixtures/owned-declaration/ExactConsumer.hs");
         let source_free = tempfile::tempdir().unwrap();
         let include = [source_free.path().to_path_buf()];
-        let compiled = crate::artifacts::test_support::compile_invocation_in_context(
-            &crate::artifacts::CompileInvocation {
-                source: downstream,
-                targets: &["downstream"],
-                include: &include,
-                fallback_module_name: "ExactConsumer",
-            },
-            downstream_context,
-            |_, _, _| {},
-        )
-        .unwrap();
-        assert!(compiled.targets.contains_key("downstream"));
+        let compile = |context| {
+            crate::artifacts::test_support::compile_invocation_in_context(
+                &crate::artifacts::CompileInvocation {
+                    source: downstream,
+                    targets: &["downstream"],
+                    include: &include,
+                    fallback_module_name: "ExactConsumer",
+                },
+                Arc::new(context),
+                |_, _, _| {},
+            )
+        };
+        let join = std::slice::from_ref(&next_join);
+        let downstream_context = next_join
+            .context()
+            .clone()
+            .extend(&[], join, vec![facade.clone()])
+            .unwrap();
+        let compiled = compile(downstream_context).unwrap();
+        let selected = compiled
+            .native_source_products("downstream")
+            .unwrap()
+            .unwrap();
+        for (owner, binder, artifact) in [
+            (&original_owner, "answer", original_root),
+            (
+                &fresh_owner,
+                "freshAnswer",
+                next_context
+                    .authored_native_root(fresh_module.gen.0)
+                    .unwrap(),
+            ),
+        ] {
+            assert!(
+                selected
+                    .groups()
+                    .any(|row| row.binding().binding.artifact() == artifact
+                        && row
+                            .group()
+                            .group()
+                            .binders()
+                            .iter()
+                            .any(|symbol| symbol.unit == owner.unit
+                                && symbol.module == owner.module
+                                && symbol.occurrence == binder)),
+                "downstream must select {owner:?}.{binder} from its issued Original"
+            );
+        }
+        let facade_only = ExactDeclarationContext::new(&[], join, vec![facade]).unwrap();
+        let refused = compile(facade_only)
+            .err()
+            .expect("a lexical facade alone cannot issue native group choices");
+        assert!(
+            matches!(&refused, CompileError::ArtifactInventory(error)
+            if matches!(&error.native_refusal, Some(crate::artifact_inventory::NativeAdmissionRefusal::RootChoiceExplicitEmpty {owner, original_ordinal})
+                if selected.groups().any(|row| row.group().owner().unit == owner.unit
+                    && row.group().owner().module == owner.module
+                    && row.binding().original_ordinal == *original_ordinal))),
+            "{refused:?}"
+        );
         for original in next_join.recovery_products() {
-            for group in compiled.certified_groups.iter().filter(|group| {
-                group.owner().unit == original.owner().unit
-                    && group.owner().module == original.owner().module
-            }) {
-                assert_eq!(group.owner(), original.owner());
-            }
             assert!(compiled
                 .recovery_products
                 .iter()
@@ -5202,13 +5246,13 @@ mod authored_tests {
         ordinary_evidence.selection_complete = false;
         assert!(!ordinary_evidence.valid(downstream));
         let next_worker = Arc::new(tempfile::tempdir().unwrap());
-        let exact = extended.materialize(next_worker.path()).unwrap();
-        extended.validate_artifacts(&exact.artifacts).unwrap();
+        let exact = recovered.materialize(next_worker.path()).unwrap();
+        recovered.validate_artifacts(&exact.artifacts).unwrap();
         let mut corrupted = exact.artifacts.clone();
         corrupted.pop();
-        assert!(extended.validate_artifacts(&corrupted).is_err());
+        assert!(recovered.validate_artifacts(&corrupted).is_err());
         let artifact = &exact.artifacts[0];
         std::fs::write(&artifact.interface.path, b"changed").unwrap();
-        assert!(extended.validate_artifacts(&exact.artifacts).is_err());
+        assert!(recovered.validate_artifacts(&exact.artifacts).is_err());
     }
 }

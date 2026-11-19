@@ -9,5 +9,6 @@ instance Choice Int where
   choose _ = 42
 type family Standalone a
 type instance Standalone Char = Int
+{-# NOINLINE answer #-}
 answer :: Int
 answer = choose (0 :: Int)

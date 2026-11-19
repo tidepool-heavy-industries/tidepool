@@ -4,6 +4,7 @@ module Tidepool.Session.Lib.G3
 
 import Tidepool.Session.Lib.G2
 
+{-# NOINLINE freshAnswer #-}
 freshAnswer :: Int
 freshAnswer = if (True :: Chosen Int)
   then answer + choose (0 :: Int)
