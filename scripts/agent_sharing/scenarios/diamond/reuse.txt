@@ -1,4 +1,4 @@
-Reuse the same existing merger actor and the same published returned values. Run exactly these two separate haskell cells in order. No new actors. If any step fails, report the error. Finish after the displayed results.
+Reuse the same existing merger actor and the same published returned values. Run exactly these two separate haskell cells in order. No new actors. If GHC rejects a cell before publication with zero committed effects, correct the syntax and retry that cell. After a partial settlement, use the published bindings and continue from the first unfinished step. Never reissue a completed request. Report any unresolved failure. Finish after the displayed results.
 
 Right reverseReq <- request @Trial.MergeResult mergeActor (Trial.MergeInput rightValue leftValue) defaultRequestOptions
 display (show reverseReq)

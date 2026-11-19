@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from ..common import Client, Snapshot, wait_until
+from ..stages import committed_stage, committed_statements
 
 
 def require(condition, message):
@@ -30,56 +31,18 @@ def run(root: Path):
     client = Client(root)
     snapshot = Snapshot(root, client.root()["identity"]["run"])
 
-    def settled(last):
-        actor = client.root()
-        pages = client.outputs(actor)
-        return (
-            not actor.get("activeRound") and pages
-            and pages[-1]["emission"]["page"]["text"] == last
-        )
-
-    retried = False
-
-    def root_finished():
-        nonlocal retried
-        actor = client.root()
-        if actor.get("activeRound"):
-            return False
-        pages = client.outputs(actor)
-        if pages and re.fullmatch(r"-?\d+", pages[-1]["emission"]["page"]["text"]):
-            return True
-        # A first-cell parse error can end the model turn before it creates a child.
-        # Reissue only when no authored unit or effect was published anywhere.
-        if not retried and not pages and len(client.actors()) == 1:
-            completed = [
-                json.loads(item["output"])
-                for row in client.chat(actor) if (item := row.get("item") or {})
-                and item.get("type") == "function_call_output"
-            ]
-            if completed and all(
-                (failure := result.get("failure", {})).get("class") == "user-haskell"
-                and failure.get("phase") == "compile"
-                and failure.get("publication", {}).get("status") == "notPublished"
-                and not any(failure["operationOutcomes"].values()) for result in completed
-            ):
-                snapshot.capture(client, "before-retry-")
-                retried = True
-                client.command("nested-retry", actor, "input", text=(
-                    "Your initial cell failed before publication. Use separate tool calls for "
-                    "each import/declaration group and each subsequent block.\n" + instructions()
-                ))
-        return False
-
-    client.command("nested", client.root(), "input", text=instructions())
+    command_id = client.command("nested", client.root(), "input", text=instructions())["command_id"]
     try:
-        wait_until("root consumed relay", root_finished, seconds=1650)
+        wait_until("root consumed relay", lambda: committed_stage(
+            client, command_id, "display (Trial.consume outcome)", "display"), seconds=1650)
         snapshot.capture(client, "result-")
-        client.command(
+        cleanup = client.command(
             "cleanup", client.root(), "input",
             text="Retire the settled relay. Execute this Haskell and finish after the display.\n"
                  "stoppedMiddle <- stopAgent middleActor\ndisplay (show stoppedMiddle)",
         )
-        wait_until("root retired relay", lambda: settled("StoppedNow"), seconds=300)
+        wait_until("root retired relay", lambda: committed_stage(
+            client, cleanup["command_id"], "display (show stoppedMiddle)", "display"), seconds=300)
         snapshot.capture(client, "cleanup-")
     except Exception:
         snapshot.capture(client, "failure-")
@@ -143,8 +106,9 @@ def evidence(snapshot, phase, actor):
             continue
         require(body["status"] in ("committed", "replied"), "unexpected workbench outcome")
         for unit in body["items"]:
-            span = unit["span"]
-            lines = source.splitlines()[span["startLine"] - 1:span["endLine"]]
+            lines = committed_statements(source, unit)
+            if lines:
+                matched.append(("source", lines, op, []))
             for edge in unit.get("operations", []):
                 if edge["disposition"] != "committed":
                     continue
@@ -154,8 +118,6 @@ def evidence(snapshot, phase, actor):
                 key = effect_id(edge["id"])
                 matched.append((edge["effect"], [line.strip() for line in lines],
                                 {"operation": op, "effect": edge["id"]}, pages.get(key, [])))
-        # The value-transform and grant declarations can occupy effect-free units.
-        matched.append(("source", [line.strip() for line in source.splitlines()], None, []))
     return matched, assignments, rejected
 
 
@@ -191,16 +153,13 @@ def verify(root: Path, run_id: str) -> dict:
     leaf_events, leaf_assignments, leaf_rejections = evidence(snapshot, "result", leaf)
     require([sum(e[0] == "startActor" for e in events) for events in
              (parent_events, relay_events, leaf_events)] == [1, 1, 0], "incorrect spawn ownership")
-    for events, argument, options in (
-        (parent_events, "childGuidance", "childOptions"), (relay_events, "leafGuidance", "leafOptions")
-    ):
-        require(any(kind == "startActor" and any(
-            f"spawnSubagent (FreshCtx {argument}) SameDir {options}" in line for line in lines)
-            for kind, lines, _, _ in events), "missing native fresh child spawn")
-    require(any(kind == "source" and any(
-        line.startswith("let childOptions") and "SpawnAgent DeepSeek" in line and
-        "allowSpawnAgent currentModel" in line for line in lines)
-        for kind, lines, _, _ in parent_events), "missing relay spawn grant")
+    observed(parent_events, "startActor",
+             "Right middleActor <- spawnSubagent (FreshCtx childGuidance) SameDir childOptions")
+    observed(relay_events, "startActor",
+             "Right leafActor <- spawnSubagent (FreshCtx leafGuidance) SameDir leafOptions")
+    grant, = (line for line in (Path(__file__).parent / "root.txt").read_text().splitlines()
+              if line.startswith("let childOptions = "))
+    observed(parent_events, "source", grant)
 
     def link(events, assignments, target, typ, handle, request_source, await_source):
         assignment, = assignments

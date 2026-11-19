@@ -6,11 +6,11 @@ import Tidepool.Actors.Exomonad
 import Tidepool.Inspection (display)
 let opts = defaultSpawnOptions currentModel (Spec.helperSpec @Spec.HelperEffects)
 
-Right leftActor <- spawnSubagent (FreshCtx "Use your haskell tool. Import qualified Persona.Trial as Trial. Then in the notebook run respond (Trial.analyse (sessionInput :: Trial.BranchInput)). Do not compute in prose.") SameDir (opts {spawnLabel = Just "left"})
+Right leftActor <- spawnSubagent (FreshCtx "Use your haskell tool. Import qualified Persona.Trial as Trial. Then in the notebook run respond (Trial.analyse (sessionInput :: Trial.BranchInput)). Correct an unpublished zero-effect compiler rejection and retry the rejected cell; never resend an accepted reply. Do not compute in prose.") SameDir (opts {spawnLabel = Just "left"})
 
-Right rightActor <- spawnSubagent (FreshCtx "Use your haskell tool. Import qualified Persona.Trial as Trial. Then in the notebook run respond (Trial.analyse (sessionInput :: Trial.BranchInput)). Do not compute in prose.") SameDir (opts {spawnLabel = Just "right"})
+Right rightActor <- spawnSubagent (FreshCtx "Use your haskell tool. Import qualified Persona.Trial as Trial. Then in the notebook run respond (Trial.analyse (sessionInput :: Trial.BranchInput)). Correct an unpublished zero-effect compiler rejection and retry the rejected cell; never resend an accepted reply. Do not compute in prose.") SameDir (opts {spawnLabel = Just "right"})
 
-Right mergeActor <- spawnSubagent (FreshCtx "Use your haskell tool. Import qualified Persona.Trial as Trial. Then in the notebook run respond (Trial.merge (sessionInput :: Trial.MergeInput)). Do not compute in prose.") SameDir (opts {spawnLabel = Just "merge"})
+Right mergeActor <- spawnSubagent (FreshCtx "Use your haskell tool. Import qualified Persona.Trial as Trial. Then in the notebook run respond (Trial.merge (sessionInput :: Trial.MergeInput)). Correct an unpublished zero-effect compiler rejection and retry the rejected cell; never resend an accepted reply. Do not compute in prose.") SameDir (opts {spawnLabel = Just "merge"})
 
 Right leftReq <- request @Trial.BranchResult leftActor (Trial.LeftShard 7 3 5) defaultRequestOptions
 display (show leftReq)

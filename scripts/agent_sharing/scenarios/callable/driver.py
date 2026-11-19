@@ -5,7 +5,15 @@ import subprocess
 from pathlib import Path
 
 from ..common import Client, Snapshot, wait_until
+from ..stages import command_rows, committed_stage, matching_statement
 from . import prompts
+
+
+PENDING = 'case initial of { ResponsePending _ -> display ("CALLABLE_PENDING" :: Text) >> pure (); ResponseStarting _ -> display ("CALLABLE_STARTING" :: Text) >> pure (); _ -> error "expected pending" }'
+READY = 'case observed of { ResponseReady _ -> display ("CALLABLE_READY" :: Text) >> pure (); _ -> error "not ready" }'
+SAVE = 'let saved = case observed of { ResponseReady answer -> responseValue answer; _ -> error "expected ready callable" }'
+FORGOTTEN = 'case forgotten of { ResponseForgotten -> display ("CALLABLE_FORGOTTEN" :: Text) >> pure (); _ -> error "expected ResponseForgotten" }'
+DIRECTORY = 'let actualDirectory = case Cmd.stdout completed of { Right path -> CallableText.strip path; Left _ -> error "receiver command output unavailable" }'
 
 
 def require(condition, detail):
@@ -27,56 +35,81 @@ def run(root: Path):
             evidence.capture(client, f"failed-{label}-")
             raise
 
-    def pages(actor):
-        return [row["emission"]["page"]["text"] for row in client.outputs(actor)]
-
-    def settled(value):
-        actor = client.root()
-        return not actor.get("activeRound") and pages(actor)[-1:] == [value]
-
     def send(label, instructions):
-        client.command(label, client.root(), "input", text=instructions + "\n" + prompts.recovery)
+        ack = client.command(label, client.root(), "input", text=instructions + "\n" + prompts.recovery)
+        return ack["command_id"]
+
+    def stage(label, command_id, expression, effect):
+        def observed():
+            operation = committed_stage(client, command_id, expression, effect)
+            if operation:
+                return operation
+            rows = command_rows(client, command_id)
+            if rows:
+                last = rows[-1].get("item") or {}
+                if last.get("role") == "assistant" and last.get("status") == "completed":
+                    # Refetch once because a round can settle between the two observations.
+                    operation = committed_stage(client, command_id, expression, effect)
+                    if not operation:
+                        raise ValueError(f"{label} finished without its required notebook operation")
+                    return operation
+            return None
+        return wait(label, observed)
 
     def capture(label):
         evidence.capture(client, label + "-")
         return evidence.read(label + "-actors.json")
 
-    send("producer", prompts.producer_prompt)
+    producer_command = send("producer", prompts.producer_prompt)
+    stage("producer", producer_command, "display (show worker)", "display")
     gate = workspace / ".exomonad/.callable-producer-cwd"
-    wait("producer", lambda: gate.is_file() and not client.root().get("activeRound"))
+    wait("producer-working-directory", gate.is_file)
     require(gate.read_text().strip() == str(workspace), "producer started in wrong directory")
     actors = capture("producer")
     owner, = [actor for actor in actors if actor["parent"] is None]
     producer, = [actor for actor in actors if actor["parent"] == owner["identity"]]
     evidence.store("producer-identity.json", producer["identity"])
-    send("observer", prompts.observer_prompt)
+    observer_command = send("observer", prompts.observer_prompt)
 
     def observer_pending():
-        return next((a for a in client.actors()
-                     if a["parent"] == owner["identity"] and a["identity"] != producer["identity"]
-                     and "CALLABLE_PENDING" in pages(a)), None)
+        for actor in client.actors():
+            if actor["parent"] != owner["identity"] or actor["identity"] == producer["identity"]:
+                continue
+            rows = client.chat(actor)
+            output = client.outputs(actor)
+            history = Transcript(actor, rows, output)
+            if not history.effects("pollResponse"):
+                continue
+            if "CALLABLE_PENDING" in history.pages.values():
+                # The fork owns these effects. Its native poll can settle while
+                # the distinct producer is held at the gate.
+                history.witness(PENDING, "display", displayed="CALLABLE_PENDING")
+                history.witness("initial <- pollResponse worker", "pollResponse")
+                return actor
+            if history.effects("reply"):
+                raise AssertionError("observer replied before reporting its pending request")
+        return None
 
     observer = wait("pending", observer_pending)
     evidence.store("observer-identity.json", observer["identity"])
     capture("pending")
     with (workspace / ".exomonad/.callable-release").open("x") as release:
         release.write("poll observed\n")
-    wait("extracted", lambda: settled("EXTRACTED"))
+    stage("extracted", observer_command, "display extractedAck", "display")
     capture("extracted")
-    send("forget", prompts.forget_prompt)
-    wait("forgotten", lambda: settled("CALLABLE_FORGOTTEN"))
+    forget_command = send("forget", prompts.forget_prompt)
+    stage("forgotten", forget_command, "forgotten <- forgetResponse worker", "forgetResponse")
     capture("forgotten")
     out = subprocess.check_output(
         ["git", "worktree", "list", "--porcelain", "-z"], cwd=workspace
     )
     paths = [v.removeprefix(b"worktree ").decode() for v in out.split(b"\0") if v.startswith(b"worktree ")]
-    destination, = [p for p in paths if p != str(workspace)]
     evidence.store("worktrees-before-invoke.json", paths)
-    send("invoke", prompts.invoke_prompt)
-    wait("invoked", lambda: settled(destination))
+    invoke_command = send("invoke", prompts.invoke_prompt)
+    stage("invoked", invoke_command, "display receiverDirectory", "display")
     capture("invoked")
-    send("cleanup", prompts.cleanup_prompt)
-    wait("cleanup", lambda: settled("[StoppedNow,StoppedNow]"))
+    cleanup_command = send("cleanup", prompts.cleanup_prompt)
+    stage("cleanup", cleanup_command, "display (show stops)", "display")
     capture("cleanup")
 
 
@@ -85,9 +118,13 @@ def operation_id(edge):
 
 
 class Transcript:
-    def __init__(self, snapshot, phase, actor):
+    @classmethod
+    def from_snapshot(cls, snapshot, phase, actor):
         key = actor["identity"]["actor"].replace("/", "_")
-        self.rows = snapshot.read(f"{phase}-chat{key}.json")
+        return cls(actor, snapshot.read(f"{phase}-chat{key}.json"), snapshot.read(f"{phase}-output{key}.json"))
+
+    def __init__(self, actor, rows, outputs):
+        self.rows = rows
         self.calls = []
         starts = {}
         for row in self.rows:
@@ -123,7 +160,7 @@ class Transcript:
             self.calls.append((source, op, body))
 
         self.pages = {}
-        for row in snapshot.read(f"{phase}-output{key}.json"):
+        for row in outputs:
             emission = row["emission"]
             require(emission["origin"] == actor["outputOrigin"], "wrong actor output origin")
             if emission["execution"].get("kind") == "notebook":
@@ -133,9 +170,7 @@ class Transcript:
         observed = []
         for source, op, body in self.calls:
             for part in body["items"]:
-                span = part["span"]
-                snippet = "\n".join(source.splitlines()[span["startLine"] - 1:span["endLine"]])
-                if fragment not in snippet:
+                if not matching_statement(source, part, fragment):
                     continue
                 if binding and binding not in body["publication"]["bindings"]:
                     continue
@@ -152,6 +187,12 @@ class Transcript:
         if observed:
             raise AssertionError(f"{fragment!r} displayed {observed!r}, expected {displayed!r}")
         raise ValueError(f"Missing {effect} for {fragment!r}, display={displayed!r}")
+
+    def bound(self, name, expression):
+        publications = [(source, unit) for source, _, body in self.calls for unit in body["items"]
+                        if name in unit.get("installedBindings", ())]
+        require(len(publications) == 1 and matching_statement(*publications[0], expression),
+                f"{name} must have one matching published definition")
 
     def effects(self, name):
         return [edge for _, _, body in self.calls for part in body["items"]
@@ -197,50 +238,49 @@ def verify(root: Path, run_id: str) -> dict:
                 [a["identity"] for a in sorted(expected, key=lambda a: a["identity"]["actor"])],
                 f"{phase} changed actor identity")
 
-    issued = Transcript(snapshot, "producer", root_actor)
-    pending = Transcript(snapshot, "pending", observer)
-    require(not Transcript(snapshot, "pending", producer).effects("reply"), "producer replied before gate release")
-    produced = Transcript(snapshot, "invoked", producer)
+    issued = Transcript.from_snapshot(snapshot, "producer", root_actor)
+    pending = Transcript.from_snapshot(snapshot, "pending", observer)
+    require(not Transcript.from_snapshot(snapshot, "pending", producer).effects("reply"), "producer replied before gate release")
+    produced = Transcript.from_snapshot(snapshot, "invoked", producer)
     assignments = produced.assignments()
     request, = assignments.keys()
     require(assignments[request] == ("()", "()"), "wrong producer assignment")
     handle = f"Request {{ request = RequestId {request}, actor = AgentRef ({producer['outputOrigin']['nativeActor']},{producer_id['incarnation']}) }}"
-    issued.witness("request @Trial.CommandAction workerAgent ()", "request", binding="worker")
+    issued.witness('Right worker <- request @Trial.CommandAction workerAgent () (defaultRequestOptions { requestLabel = Just "producer" })', "request", binding="worker")
     issued.witness("display (show worker)", "display", displayed=handle)
     # Display is visible while its cell can still be running. The later settled
     # receipt must identify the exact effects already seen before gate release.
-    settled_pending = Transcript(snapshot, "extracted", observer)
+    settled_pending = Transcript.from_snapshot(snapshot, "extracted", observer)
     settled_pending.pages = pending.pages
     settled_pending.witness("display (show worker)", "display", displayed=handle)
-    settled_pending.witness("pollResponse worker", "pollResponse", binding="initial")
-    settled_pending.witness("ResponsePending", "display", displayed="CALLABLE_PENDING")
-    producer_reply = produced.witness('Cmd.start (Cmd.argv ["pwd"])', "reply")
+    settled_pending.witness("initial <- pollResponse worker", "pollResponse", binding="initial")
+    settled_pending.witness(PENDING, "display", displayed="CALLABLE_PENDING")
+    producer_reply = produced.witness(r'respond ((\() -> Cmd.start (Cmd.argv ["pwd"])) :: Trial.CommandAction)', "reply")
 
-    extracted = Transcript(snapshot, "extracted", observer)
-    ready_poll = extracted.witness("pollResponse worker", "pollResponse", binding="observed")
-    require(any("saved" in body["publication"]["bindings"] and
-                re.search(r"ResponseReady\s+\w+\s*->\s*responseValue\s+\w+", source)
-                for source, _, body in extracted.calls), "missing saved Ready callable")
-    extracted.witness("ResponseReady", "display", displayed="CALLABLE_READY")
-    extracted.witness('respond ("EXTRACTED"', "reply")
-    Transcript(snapshot, "extracted", root_actor).witness("display extractedAck", "display", displayed="EXTRACTED")
-    require(not Transcript(snapshot, "forgotten", observer).effects("command start"), "execution before forget")
-    forgotten = Transcript(snapshot, "forgotten", root_actor)
-    forgotten_op = forgotten.witness("forgetResponse worker", "forgetResponse")
-    forgotten.witness("ResponseForgotten", "display", displayed="CALLABLE_FORGOTTEN")
+    extracted = Transcript.from_snapshot(snapshot, "extracted", observer)
+    ready_poll = extracted.witness("observed <- pollResponse worker", "pollResponse", binding="observed")
+    extracted.bound("saved", SAVE)
+    extracted.witness(READY, "display", displayed="CALLABLE_READY")
+    extracted.witness('respond ("EXTRACTED" :: Text)', "reply")
+    Transcript.from_snapshot(snapshot, "extracted", root_actor).witness("display extractedAck", "display", displayed="EXTRACTED")
+    require(not Transcript.from_snapshot(snapshot, "forgotten", observer).effects("command start"), "execution before forget")
+    forgotten = Transcript.from_snapshot(snapshot, "forgotten", root_actor)
+    forgotten_op = forgotten.witness("forgotten <- forgetResponse worker", "forgetResponse")
+    forgotten.witness(FORGOTTEN, "display", displayed="CALLABLE_FORGOTTEN")
 
-    receiver = Transcript(snapshot, "invoked", observer)
+    receiver = Transcript.from_snapshot(snapshot, "invoked", observer)
     roles = {payload: number for number, (typ, payload) in receiver.assignments().items() if typ == "Text"}
     require(set(roles) == {"EXTRACT", "INVOKE"} and len(receiver.assignments()) == 2
             and len({request, *roles.values()}) == 3, "observer assignments mismatch")
     require(set(extracted.assignments()) == {roles["EXTRACT"]} and
-            roles["INVOKE"] not in Transcript(snapshot, "forgotten", observer).assignments(),
+            roles["INVOKE"] not in Transcript.from_snapshot(snapshot, "forgotten", observer).assignments(),
             "observer invocation overlaps owner release")
     executed = receiver.witness("createdJob <- saved ()", "command start", binding="createdJob")
     require(len(receiver.effects("command start")) == 1, "receiver started more than one command")
-    receiver.witness("Cmd.await createdJob", "command job", binding="completed")
-    require(any("Cmd.stdout completed" in source and "actualDirectory" in body["publication"]["bindings"]
-                for source, _, body in receiver.calls), "receiver did not extract stdout")
+    receiver.witness("completed <- Cmd.quiet (Cmd.await createdJob)", "command job", binding="completed")
+    receiver.bound("actualDirectory", DIRECTORY)
+    receiver.bound("saved", SAVE)
+    receiver.bound("createdJob", "createdJob <- saved ()")
     receiver.witness("respond actualDirectory", "reply")
     worktrees = snapshot.read("worktrees-before-invoke.json")
     destination, = [path for path in worktrees if path != workspace_path]
@@ -248,11 +288,20 @@ def verify(root: Path, run_id: str) -> dict:
             (Path(root) / "workspace/.exomonad/.callable-producer-cwd").read_text().strip() == workspace_path,
             "producer working directory differs from admitted workspace")
     receiver.witness("display actualDirectory", "display", displayed=destination)
-    owner = Transcript(snapshot, "invoked", root_actor)
+    owner = Transcript.from_snapshot(snapshot, "invoked", root_actor)
+    owner.witness('Right seed <- checkpoint currentModel "captured outstanding worker handle"',
+                  "capture context checkpoint", binding="seed")
+    owner.witness("Right observerAgent <- spawnSubagent (ForkCtx seed) (ForkWorktree currentCheckout) observerOptions",
+                  "startActor", binding="observerAgent")
+    for label, binding in (("EXTRACT", "firstObservation"), ("INVOKE", "secondObservation")):
+        owner.witness(f'Right {binding} <- request @Text observerAgent ("{label}" :: Text) defaultRequestOptions',
+                      "request", binding=binding)
+    owner.bound("extractedAck", "Right extractedAck <- await (result firstObservation)")
+    owner.bound("receiverDirectory", "Right receiverDirectory <- await (result secondObservation)")
     owner.witness("display receiverDirectory", "display", displayed=destination)
-    stopped = Transcript(snapshot, "cleanup", root_actor)
-    stopped.witness("releaseCheckpoint seed", "release context checkpoint")
-    stopped.witness("mapM stopAgent [workerAgent,observerAgent]", "stopAgent")
+    stopped = Transcript.from_snapshot(snapshot, "cleanup", root_actor)
+    stopped.witness("Right () <- releaseCheckpoint seed", "release context checkpoint")
+    stopped.witness("stops <- mapM stopAgent [workerAgent,observerAgent]", "stopAgent")
     stopped.witness("display (show stops)", "display", displayed="[StoppedNow,StoppedNow]")
     require(len(stopped.effects("stopAgent")) == 2 and all(
         a["lifecycle"] == "retired" for a in phases["cleanup"] if a["parent"] is not None

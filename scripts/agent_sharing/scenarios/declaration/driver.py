@@ -5,6 +5,7 @@ import re
 import subprocess
 
 from ..common import Client, Snapshot, wait_until
+from ..stages import committed_stage, matching_statement
 
 child_cell = """data FreshChildNominal = FreshChildNominal FreshParentInput
 freshChildValue <- pure (FreshChildNominal sessionInput)
@@ -47,20 +48,14 @@ def _calls(rows, identity):
             yield source, op, native["body"]
 
 
-def _compact(source):
-    return " ".join(source.split())
-
-
 def _effect_id(effect):
     return effect["execution"], int(effect["inputUnitIndex"]), int(effect["effectOrdinal"])
 
 
-def _witness(calls, pages, source_fragment, effect, expected=None):
+def _witness(calls, pages, statement, effect, expected=None):
     for source, operation, body in calls:
         for item in body["items"]:
-            span = item["span"]
-            block = " ".join(source.splitlines()[span["startLine"] - 1:span["endLine"]])
-            if _compact(source_fragment) not in _compact(block):
+            if not matching_statement(source, item, statement):
                 continue
             for edge in item.get("operations", []):
                 if edge["disposition"] != "committed" or edge["effect"] != effect:
@@ -73,7 +68,7 @@ def _witness(calls, pages, source_fragment, effect, expected=None):
                     if value != expected:
                         raise AssertionError(f"declaration {effect}: observed {value!r}, expected {expected!r}")
                 return {"operation": operation, "effect": edge}
-    raise ValueError(f"missing committed {effect} for {source_fragment!r}")
+    raise ValueError(f"missing committed {effect} for {statement!r}")
 
 
 def verify(root: Path, run_id: str) -> dict:
@@ -103,12 +98,19 @@ def verify(root: Path, run_id: str) -> dict:
     child_chat = snapshot.read(f"observed-chat{child_key}.json")
     parent_calls = list(_calls(parent_chat, parent["identity"]))
     child_calls = list(_calls(child_chat, child["identity"]))
-    for calls, fragments in ((parent_calls, [*declarations.splitlines(), "FreshCtx guidance",
-                                              "ForkWorktree currentCheckout", observe.splitlines()[0]]),
-                             (child_calls, child_cell.splitlines()[:2])):
-        sources = [_compact(source) for source, _, _ in calls]
-        if any(not any(_compact(fragment) in source for source in sources) for fragment in fragments):
-            raise ValueError("missing committed type declaration, binding, fork, or await")
+    def binding(calls, statement, kind, variable=None):
+        witnesses = [
+            operation for source, operation, body in calls for item in body["items"]
+            if item["kind"] == kind and matching_statement(source, item, statement)
+            and (variable is None or variable in item.get("installedBindings", []))
+        ]
+        if not witnesses:
+            raise ValueError(f"missing native {kind} for {statement!r}")
+        return witnesses
+
+    parent_types = [binding(parent_calls, statement, "declaration") for statement in declarations.splitlines()]
+    nominal = binding(child_calls, child_cell.splitlines()[0], "declaration")
+    wrapped = binding(child_calls, child_cell.splitlines()[1], "statement", "freshChildValue")
     assignment, = assignments(child_chat)
     if "sessionInput :: FreshParentInput" not in assignment:
         raise ValueError("destination assignment has another type")
@@ -124,11 +126,15 @@ def verify(root: Path, run_id: str) -> dict:
     cleanup_pages = snapshot.read(f"cleanup-output{parent_key}.json")
     return {
         "run": run_id, "root": parent["identity"], "child": child["identity"], "request": request_id,
-        "issued": _witness(parent_calls, parent_pages, "request @FreshParentReply freshAgent (FreshParentInput 41)", "request"),
+        "parentTypes": parent_types, "childType": nominal, "childBinding": wrapped,
+        "spawn": _witness(parent_calls, parent_pages, setup.splitlines()[-2], "startActor"),
+        "await": _witness(parent_calls, parent_pages, observe.splitlines()[0], "awaitWatch"),
+        "issued": _witness(parent_calls, parent_pages, request.splitlines()[0], "request"),
         "handle": _witness(parent_calls, parent_pages, "display (show freshSelectedChild)", "display", handle),
         "childProcessing": _witness(child_calls, child_pages, child_cell.splitlines()[-1], "display", "42"),
         "childReply": _witness(child_calls, child_pages, reply, "reply"),
         "parentConsumed": _witness(parent_calls, parent_pages, observe.splitlines()[-1], "display", "42"),
+        "stopAgent": _witness(cleanup_calls, cleanup_pages, retire.splitlines()[0], "stopAgent"),
         "retired": _witness(cleanup_calls, cleanup_pages, retire.splitlines()[-1], "display", "StoppedNow"),
     }
 
@@ -141,38 +147,31 @@ def run(root: Path):
         raise ValueError("parent types must originate in the running notebook")
 
     def send(label, cell):
-        client.command(label, client.root(), "input", text=(
+        return client.command(label, client.root(), "input", text=(
             "Execute the following Haskell notebook cell. Use compiler diagnostics to repair "
             "unpublished statements and proceed from issued bindings. Preserve the typed data "
-            "flow and never replay a completed effect. Finish after this cell settles.\n" + cell))
-
-    def settled(marker):
-        actor = client.root()
-        pages = [v["emission"]["page"]["text"] for v in client.outputs(actor)]
-        return not actor.get("activeRound") and pages[-1:] == [marker]
-
-    def declarations_accepted():
-        actor = client.root()
-        if actor.get("activeRound"):
-            return False
-        sources = [_compact(source) for source, _, _ in _calls(client.chat(actor), actor["identity"])]
-        return all(any(line in source for source in sources) for line in declarations.splitlines())
+            "flow and never replay a completed effect. Finish after this cell settles.\n" + cell)
+        )["command_id"]
 
     try:
-        send("declarations", declarations)
-        wait_until("parent notebook declares both types", declarations_accepted)
-        send("spawn", setup)
-        wait_until("fresh fork creation", lambda: settled("CHILD_CREATED"))
+        command = send("declarations", declarations)
+        wait_until("parent notebook declares both types", lambda: all(
+            committed_stage(client, command, line) for line in declarations.splitlines()))
+        command = send("spawn", setup)
+        wait_until("fresh fork creation", lambda: committed_stage(
+            client, command, setup.splitlines()[-2], "startActor"))
         snapshot.capture(client, "before-request-")
         trees = subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=workspace, text=True)
         snapshot.store("worktrees.json", [line[9:] for line in trees.splitlines() if line.startswith("worktree ")])
-        send("request", request + "\n" + observe)
-        wait_until("typed answer in parent", lambda: settled("42"))
+        command = send("request", request + "\n" + observe)
+        wait_until("typed answer in parent", lambda: committed_stage(
+            client, command, observe.splitlines()[-1], "display"))
         snapshot.capture(client, "observed-")
     finally:
         actors = snapshot.capture(client, "pre-cleanup-")
         if len(actors) == 2 and not client.root().get("activeRound"):
-            send("retire", retire)
-            wait_until("fresh child retirement", lambda: settled("StoppedNow"), seconds=240)
+            command = send("retire", retire)
+            wait_until("fresh child retirement", lambda: committed_stage(
+                client, command, retire.splitlines()[-1], "display"), seconds=240)
             snapshot.capture(client, "cleanup-")
     return verify(root, client.run_id)
