@@ -39334,11 +39334,9 @@ None,
         );
         let parent_entry = Arc::new(ArtifactEntry::original(producer, parent.clone()).unwrap());
         if !mixed_globals {
-            assert!(
-                native_requirements_from_witness(&witness)
-                    .artifact_edges
-                    .is_empty()
-            );
+            assert!(native_requirements_from_witness(&witness)
+                .artifact_edges
+                .is_empty());
         }
         assert!(
             source
