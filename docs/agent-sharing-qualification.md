@@ -9,6 +9,7 @@ Use the matrix to select a witness for the boundary being changed. Each row desc
 | Retained function in a resident session | Capture data and a function, replace the function declaration, then force the retained and current values. Compare observable effects with the pinned GHC run on each cold replay. | Insert an ill-typed replacement before forcing. Check the authored type error, the surviving publication and the absence of effects from the rejected cell. |
 | Retained function across actors | A producer replies with data and an effectful function. An observer retains them, the request owner forgets the response, and the observer applies the function. | Check both the command arguments, which depend on the captured data and function body, and the actor that owns the resulting command. |
 | Two request owners, one worker | Two owners issue different request IDs to one actor. A watcher can still force the surviving reply after the other request is cancelled or its owner retires. | Cross-owner operations refuse and the distinct scalar values identify which response survived. The generated histories also exercise loss of a ready or forgotten response root. |
+| Hosted shared worker | Keep both owners' requests outstanding at the same worker. Locate its pending form through the operator API and submit that exact mount. | Check the pending, foreign-owner and stale-handle refusals, then consume the survivor, issue the same input under a new request ID and check actor cleanup. |
 | Live overlap at a shared worker | In `shared_worker`, root and relay both hold pending requests of the same type to the same worker. Match each returned value to its issued request ID. | Attempt to forget a pending response, then forget a settled response. Verify the other response remains usable. Issue the same input again and verify the fresh request ID. |
 
 ## Reproduce a component witness
@@ -29,6 +30,7 @@ swarm-build just test-native "$family" --exact "$selector" --expected-count 1
 | [Retained function across actors](../exomonad/host/src/actor_host/command_jobs_tests.rs) | `//exomonad/host:exomonad_host_hosted_tests` | `actor_host::command_jobs_tests::extracted_effectful_closure_starts_work_in_receiver_after_response_release` |
 | [Shared worker lifecycle](../exomonad/actor/src/request/sequence_tests.rs) | `//exomonad/actor:exomonad_actor_owned_tests` | `request::sequence_tests::generated_request_lifecycle_matches_observable_model` |
 | [Shared worker mutation controls](../exomonad/actor/src/request/sequence_tests.rs) | `//exomonad/actor:exomonad_actor_owned_tests` | `request::sequence_tests::generated_histories_shrink_missing_ready_and_forgotten_root_mutants` |
+| [Shared worker through the hosted operator](../exomonad/host/src/actor_host/scripted_recursive_acceptance.rs) | `//exomonad/host:exomonad_host_hosted_tests` | `actor_host::scripted_recursive_acceptance::production_shared_worker_isolates_simultaneous_request_owners_and_replay` |
 
 ## Reproduce the packaged workflows
 
