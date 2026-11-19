@@ -523,7 +523,7 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
             continue;
         }
         if let tidepool_toolchain::artifacts::PhysicalNativeGroup::Historical(group) =
-            products.physical_group_for(linked, acquired).unwrap()
+            products.physical_group_for(linked, &acquired).unwrap()
         {
             if group.sites().next().is_none() {
                 continue;
