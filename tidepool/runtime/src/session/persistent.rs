@@ -1686,7 +1686,10 @@ impl PersistentSession {
         let admitted_metadata = self.stage_install_metadata(
             None,
             parcel.constructors().iter().map(|row| &row.declaration),
-            parcel.images().iter().flat_map(|entry| entry.image.constructor_declarations()),
+            parcel
+                .images()
+                .iter()
+                .flat_map(|entry| entry.image.constructor_declarations()),
         )?;
         let imported = self.require_prepared()?.import_parcel(parcel, owner)?;
         self.session_table = admitted_metadata;
