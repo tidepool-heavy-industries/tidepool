@@ -1,5 +1,6 @@
 """Reconcile driver submissions with the stopped host's retained command journal."""
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -63,7 +64,7 @@ def _database_inputs(database, run_id):
             ON i.run_id = c.run_id AND i.operation_id = c.operation_id
          WHERE c.run_id = ? AND c.action = 'input' ORDER BY c.created_at, c.operation_id
     """
-    with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as connection:
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         inputs = []
         for op, target, body, state, envelope, path, inc, input_envelope, item_hash in connection.execute(sql, (run_id,)):
             target, command = json.loads(target), json.loads(body)
@@ -92,7 +93,7 @@ def _mutations(database, run_id):
     # Observe submissions/dismissals only; host open/resolve events are internal.
     controls = []
     forms = []
-    with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as connection:
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         for op, target, action, state in connection.execute(
                 "SELECT operation_id, target, action, state FROM embedded_commands "
                 "WHERE run_id=? AND action!='input' ORDER BY created_at, operation_id", (run_id,)):
