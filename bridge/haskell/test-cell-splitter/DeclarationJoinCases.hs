@@ -151,9 +151,9 @@ declarationJoinScenario = bracket temporary removeDirectoryRecursive $ \root -> 
         Left failure -> fail ("abstract class projection failed: " ++ show failure)
       liftIO $ do
         let scratch = root </> "fresh-default"
-            flags = ["-O0","-fforce-recomp","-i" ++ root,"-hidir",scratch,"-odir",scratch,"-c"]
+            flags = ["-O0","-fforce-recomp","-i" ++ root,"-c"]
         createDirectory scratch
-        callProcess "ghc" (flags ++ [root </> "FreshDefault.hs","-o",scratch </> "fresh.o"])
+        callProcess "ghc" (flags ++ [root </> "FreshDefault.hs","-ohi",scratch </> "fresh.hi","-o",scratch </> "fresh.o"])
         callProcess "ghc" [scratch </> "fresh.o",root </> "Common.o","-o",scratch </> "run"]
         observed <- readProcess (scratch </> "run") [] ""
         unless (observed == "(40,41)\n") (fail ("fresh dictionary lost its hidden default: " ++ observed))
