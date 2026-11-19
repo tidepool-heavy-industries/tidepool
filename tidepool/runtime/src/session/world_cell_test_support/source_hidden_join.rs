@@ -608,7 +608,7 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
         &parent,
         &recipe,
         &parent_execution,
-        "data SelectedNominal = SelectedNominal\ndata SiblingNominal = SiblingNominal",
+        "data SelectedNominal = SelectedNominal\ndata Overlapping = RequestMarker\ndata SiblingNominal = SiblingNominal",
     );
     let parent_private = parent_execution.private_scope();
     let selected = source_action_with_original(
@@ -616,7 +616,7 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
         parent.original_source().clone(),
         |resident, report| {
             let exports = resident
-                .exact_exports_in(parent_private, &["SelectedNominal"])
+                .exact_exports_in(parent_private, &["Overlapping", "SelectedNominal"])
                 .unwrap();
             let view = resident.compile_view_in(parent_private).unwrap();
             resident
@@ -630,10 +630,14 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
         .selected_facade_reference()
         .unwrap();
     request_reference.validate_in(projection.context()).unwrap();
-    assert_eq!(projection.receipt().exports().len(), 1);
     assert_eq!(
-        projection.receipt().exports()[0].head.occurrence,
-        "SelectedNominal"
+        projection
+            .receipt()
+            .exports()
+            .iter()
+            .map(|export| export.head.occurrence.as_str())
+            .collect::<Vec<_>>(),
+        ["Overlapping", "SelectedNominal"]
     );
 
     let child = resident.mint_notebook_scope_with_lease(None).unwrap();
@@ -688,6 +692,16 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
         "SiblingNominal",
     );
 
+    let local_source =
+        "data MembraneLocal = MembraneLocal SelectedNominal\ndata Overlapping = LocalMarker";
+    check_expression(
+        &mut resident,
+        &child,
+        &recipe,
+        &request_imports,
+        &format!("{local_source}\nLocalMarker :: Overlapping"),
+    )
+    .expect("the declaration governs the rest of its own cell");
     let execution = Arc::new(
         source_action_with_original(
             &mut resident,
@@ -702,7 +716,7 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
         &recipe,
         &execution,
         &request_imports,
-        "data MembraneLocal = MembraneLocal SelectedNominal",
+        local_source,
     );
     let item = checked.checked_item(0).unwrap();
     assert!(
@@ -766,7 +780,7 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
         |resident, report| {
             resident
                 .state
-                .restage_declaration_publication(owner, frozen)
+                .restage_declaration_publication(owner.clone(), frozen)
                 .unwrap()
                 .certify(report)
         },
@@ -793,6 +807,33 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
             .is_err(),
         "publication retained the request's exact lexical selection"
     );
+    let exported = resident.exact_exports_in(public, &["Overlapping"]).unwrap();
+    assert_eq!(
+        exported.declarations().unwrap()[0].head.module,
+        SessionModule::lib(generation).module_name()
+    );
+    let check_active =
+        |resident: &mut TestSession, child: &Arc<crate::session::RuntimeLexicalScopeLease>| {
+            let active = observe_declaration_facade_for(resident, &recipe, child, Some(projection));
+            check_expression(
+                resident,
+                child,
+                &recipe,
+                &active,
+                "LocalMarker :: Overlapping",
+            )
+            .expect("the same local declaration governs the next cell during the same request");
+            let request_module = projection.module_name();
+            check_expression(
+                resident,
+                child,
+                &recipe,
+                &active,
+                &format!("{request_module}.RequestMarker :: {request_module}.Overlapping"),
+            )
+            .expect("the request keeps qualified access to its selected export");
+        };
+    check_active(&mut resident, &child);
     let empty = observe_declaration_facade_for(&mut resident, &recipe, &child, None);
     check_expression(
         &mut resident,
@@ -800,6 +841,14 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
         &recipe,
         &empty,
         "Nothing :: Maybe MembraneLocal",
+    )
+    .unwrap();
+    check_expression(
+        &mut resident,
+        &child,
+        &recipe,
+        &empty,
+        "LocalMarker :: Overlapping",
     )
     .unwrap();
     for name in ["SelectedNominal", "SiblingNominal"] {
@@ -815,4 +864,24 @@ fn fresh_child_declaration_keeps_its_type_after_request_facade_withdrawal() {
             name,
         );
     }
+
+    drop(resident);
+    let store =
+        crate::session::recovery_test_fixture::RecoveryFixture::reopen(recovery.owner.clone());
+    let mut reopened =
+        SessionLib::open(SessionId(995), root.path(), ModuleEnv::standalone_default())
+            .unwrap()
+            .with_validation_include(recipe.include.clone());
+    tidepool_testing::with_settlement(|report| store.attach_root(&mut reopened, report)).unwrap();
+    let mut recovered =
+        ResidentSession::unbootstrapped(frunk::HNil, QuietOutput, 1024 * 1024, Some(reopened));
+    let public = recovered.state.recover_public_scope(&owner).unwrap();
+    let child = recovered.retain_lexical_scope(public).unwrap();
+    recovered
+        .set_run_context(SessionRunContext {
+            lexical_scope: public,
+            ..SessionRunContext::ROOT
+        })
+        .unwrap();
+    check_active(&mut recovered, &child);
 }
