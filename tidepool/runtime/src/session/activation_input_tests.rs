@@ -6239,9 +6239,10 @@ fn activation_preview_selected_original_dictionary_without_native_body_is_unavai
         .public_visibility_snapshot_in(resident.public_scope())
         .unwrap();
     let submissions = tidepool_extract_cmd::extract_spawn_count();
+    let template = turn::assemble_activation_preview_module(512);
     let selected = compile_activation_preview(
-        admission,
-        &turn::assemble_activation_preview_module(512),
+        Arc::clone(&admission),
+        &template,
         512,
         &fixture.recipe.include,
     )
@@ -6262,6 +6263,43 @@ fn activation_preview_selected_original_dictionary_without_native_body_is_unavai
     assert!(
         tidepool_extract_cmd::extract_spawn_count() > submissions,
         "the actual compiler probed and selected the original dictionary"
+    );
+    // The same missing dictionary now occurs only in an exported sibling.
+    // Its reference to the entry point constrains the original input type.
+    let mut sibling_template = template.replace(
+        "{{ACTIVATION_PREVIEW}}",
+        "(TidepoolScaffoldText.empty, False)",
+    );
+    sibling_template.push_str(
+        "\n{-# NOINLINE unusedOriginalDisplay #-}\n\
+         unusedOriginalDisplay __activationInput = const ({{ACTIVATION_PREVIEW}}) (__activationPreview __activationInput)\n",
+    );
+    let sibling =
+        compile_activation_preview(admission, &sibling_template, 512, &fixture.recipe.include);
+    let diagnostics = match sibling {
+        Err(turn::ActivationRendererFailure::Frontend(turn::TurnFailure {
+            error: crate::CompileError::WorkerFailure(diagnostics),
+            ..
+        })) => diagnostics,
+        Err(error) => panic!("expected the withdrawn target's strict root refusal: {error:?}"),
+        Ok(_) => panic!(
+            "a missing sibling dictionary cannot issue an executable or an unavailable preview"
+        ),
+    };
+    assert!(
+        diagnostics.iter().any(|entry| entry
+            .message
+            .starts_with("target root lacks a current HOME group:")
+            && entry.message.contains("symbolOccurrence = \"__prepared\"")),
+        "expected the unissued target root: {diagnostics:?}"
+    );
+    assert!(
+        diagnostics.iter().any(|entry| entry
+            .message
+            .contains("UnavailableOriginalHomeDependencies")
+            && entry.message.contains("ActivationDisplayUnavailable")
+            && entry.message.contains("$fDisplayInput_$cdisplayWith")),
+        "the sibling's missing original dictionary must withdraw the module: {diagnostics:?}"
     );
     assert_eq!(resident.persistent_roots_count(), roots);
     assert_eq!(
