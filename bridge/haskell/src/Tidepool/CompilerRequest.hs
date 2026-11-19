@@ -868,7 +868,8 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
           Right scope -> pure (targetOriginalBindings scope, Right ())
           Left failure@TargetRootWithoutCurrentGroup{} -> case
               lookup targetModule (preparedModuleProductOutcomes (preparedProductInventory productContext)) of
-            Just (Left UnavailableOriginalHomeDependencies{}) -> do
+            Just (Left UnavailableOriginalHomeDependencies{})
+              | Just _ <- exactScope >>= scopeActivationPreview -> do
               -- Module settlement is atomic. Only the actual executable can
               -- distinguish a selected unavailable dependency from a sibling's.
               current <- Set.fromList <$> project (preparedTopIdentities [preparedModule])
