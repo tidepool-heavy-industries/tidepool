@@ -191,10 +191,8 @@ def stop_action(stop, run_root):
     return "confirmed", cleanup.get("host_shutdown_receipt")
 
 
-def issued_shutdown(admitted, generation, path):
+def read_shutdown(admitted, generation, path):
     run_root = Path(admitted["run_root"])
-    if path is None:
-        return "unknown", None
     path = owned(run_root, absolute(path, "host shutdown receipt"))
     match(path, run_root / "host-shutdown" / f"{generation}.json", "last issued shutdown receipt")
     receipt = read(path)
@@ -205,10 +203,14 @@ def issued_shutdown(admitted, generation, path):
     termination = receipt["termination"]
     require(termination in ("intentional_drain", "natural_completion", "root_preparation_failed"),
             "unknown host termination")
+    return receipt
+
+
+def forest_components(receipt):
     outcome = receipt["cleanup"]
-    components = [outcome["applications"], outcome["settlement"]]
+    components = []
     require(isinstance(outcome["forest"], list), "invalid host forest cleanup")
-    if termination == "root_preparation_failed":
+    if receipt["termination"] == "root_preparation_failed":
         require(not outcome["forest"], "root preparation failed after claimed forest admission")
     for row in outcome["forest"]:
         if row["outcome"] == "run_resources":
@@ -216,19 +218,76 @@ def issued_shutdown(admitted, generation, path):
         elif row["outcome"] == "settled":
             components.extend(row[key] for key in ("hook", "realm", "children"))
         elif row["outcome"] in ("failed", "timed_out"):
-            return "failed", None
+            return None
         else:
             raise ValueError("unknown host forest cleanup outcome")
+    return components
+
+
+def issued_shutdown(admitted, generation, path):
+    if path is None:
+        return "unknown", None
+    receipt = read_shutdown(admitted, generation, path)
+    components = forest_components(receipt)
+    if components is None:
+        return "failed", None
+    components.extend(receipt["cleanup"][key] for key in ("applications", "settlement"))
     for component in components:
         require(component["outcome"] in ("confirmed", "unconfirmed", "unsupported"),
                 "unknown cleanup component outcome")
     if any(component["outcome"] != "confirmed" for component in components):
         return "unknown", None
-    return "confirmed", termination
+    return "confirmed", receipt["termination"]
 
 
 def stop_evidence(root, admitted):
     return _stop_at_latest_generation(root, admitted, latest_generation(Path(admitted["run_root"])))
+
+
+def capacity_evidence(root, admitted):
+    """Identify the exact stop that released this embedded host slot."""
+    run_root = Path(admitted["run_root"])
+    generation = latest_generation(run_root)
+    report = root / "stop.json"
+    contents = report.read_bytes()
+    stop = lifecycle_value(parse(report, contents), "stop", admitted)
+    if stop.get("outcome") == "failed":
+        primary, cleanup = stop["primary"], stop["cleanup"]
+        require(primary["kind"] == "cleanup" and primary["stage"] == "host_cleanup"
+                and cleanup["outcome"] == "failed" and cleanup["stage"] == "host_cleanup",
+                "stop failed outside host application cleanup")
+        require(generation is not None, "no issued generation for the failed stop")
+        launch = read(owned(run_root, run_root / "launch.json"))
+        match(launch["version"], 2, "launch schema")
+        match(launch["run_id"], admitted["run_id"], "launch run")
+        match(launch["workspace"], str(root / "workspace"), "launch workspace")
+        match(launch["session"], read(root / "trial.json")["session"], "launch session")
+        stages = ["host_stop", "host_release", "compiler_retirement", "tmux_removal"]
+        if launch.get("run_resources") is not None:
+            stages = ["resource_observation", *stages, "run_slice_retirement"]
+        match(cleanup["confirmed_stages"], stages, "physically released shutdown stages")
+        compiler = read(owned(run_root, run_root / "compiler-owner.json"))
+        match(compiler["version"], 1, "compiler owner schema")
+        owner = str(UUID(compiler["owner"]))
+        match(owned(run_root, absolute(cleanup["compiler_owner"], "retired compiler owner")),
+              run_root / "compiler-owners" / owner, "retired compiler owner")
+        receipt = read_shutdown(admitted, generation, cleanup["host_shutdown_receipt"])
+        forest = forest_components(receipt)
+        require(forest is not None and all(row["outcome"] == "confirmed" for row in forest)
+                and sum(row["outcome"] == "run_resources" for row in receipt["cleanup"]["forest"]) == 1,
+                "run resources are not confirmed released")
+        applications = [receipt["cleanup"][key]["outcome"] for key in ("applications", "settlement")]
+        require(all(status in ("confirmed", "unconfirmed", "unsupported") for status in applications)
+                and applications != ["confirmed", "confirmed"], "shutdown contradicts failed host cleanup")
+        settlement = "failed"
+    else:
+        settlement, _ = _stop_at_latest_generation(root, admitted, generation)
+        if settlement != "confirmed":
+            raise UnavailableEvidence("owner did not confirm trial cleanup")
+    match(report.read_bytes(), contents, "stop report during capacity observation")
+    match(latest_generation(run_root), generation, "host generation during capacity observation")
+    return {"outcome": "released", "run_id": admitted["run_id"], "host_generation": generation,
+            "settlement": settlement, "stop_sha256": hashlib.sha256(contents).hexdigest()}
 
 
 def _stop_at_latest_generation(root, admitted, generation):

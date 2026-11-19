@@ -33,6 +33,74 @@ def shutdown(run_root, generation, termination):
 
 
 class HostDeadlineTests(unittest.TestCase):
+    def test_failed_application_can_release_only_its_own_stopped_generation(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ,
+                XDG_STATE_HOME=temporary, XDG_RUNTIME_DIR=temporary):
+            root = Path(temporary)
+            run_id, compiler = str(uuid.uuid4()), str(uuid.uuid4())
+            owner = root / "tidepool/exomonad/runs" / run_id
+            owner.mkdir(parents=True)
+            session = "sharing-" + "0" * 32
+            workspace = root / "workspace"
+            marker = workspace / ".exomonad/sessions" / session / "run-id"
+            marker.parent.mkdir(parents=True)
+            marker.write_text(run_id)
+            launch = dict(version=2, run_id=run_id, workspace=str(workspace), session=session)
+            campaign.write(owner / "launch.json", launch)
+            campaign.write(owner / "host-incarnation.json", {"version": 1, "last_incarnation": 1})
+            campaign.write(owner / "compiler-owner.json", {"version": 1, "owner": compiler})
+            shutdown(owner, 1, "intentional_drain")
+            path = owner / "host-shutdown/1.json"
+            issued = campaign.read(path)
+            issued["cleanup"] = {"forest": [{"outcome": "run_resources", "cleanup": {"outcome": "confirmed"}}],
+                                 "applications": {"outcome": "unconfirmed"}, "settlement": {"outcome": "unconfirmed"}}
+            campaign.write(path, issued)
+            entry = root / "host"
+            entry.touch()
+            key = host._key_path(session)
+            key.touch()
+            (root / "init.log").touch()
+            campaign.write(root / "trial.json", {"session": session, "exe": str(entry), "key": str(key)})
+            stages = ["host_stop", "host_release", "compiler_retirement", "tmux_removal"]
+            cleanup = {"outcome": "failed", "stage": "host_cleanup", "confirmed_stages": stages,
+                       "compiler_owner": str(owner / "compiler-owners" / compiler), "host_shutdown_receipt": str(path)}
+            report = {"schema": 1, "kind": "exomonad-lifecycle", "operation": "stop", "result": {
+                "outcome": "failed", "primary": {"kind": "cleanup", "stage": "host_cleanup"}, "cleanup": cleanup}}
+            admitted = dict(run_id=run_id, run_root=str(owner), workspace_path=str(workspace))
+
+            def stopped(exe, args, cwd, log, deadline):
+                campaign.write(args[-1], report)
+                raise subprocess.CalledProcessError(1, args)
+
+            with patch.object(host, "_run", side_effect=stopped) as command:
+                proof = host.stop(root, entry, admitted=admitted)
+                self.assertEqual(proof["outcome"], "released")
+                self.assertEqual(proof["settlement"], "failed")
+                self.assertEqual(host.stop(root, entry, admitted=admitted), proof)
+                self.assertEqual(command.call_count, 1)
+            self.assertFalse(key.exists())
+            self.assertEqual(evidence.stop_evidence(root, admitted)[0], "failed")
+            for field, wrong, reason in (("confirmed_stages", stages[:-1], "shutdown stages"),
+                                        ("compiler_owner", str(owner / "compiler-owners" / str(uuid.uuid4())), "retired compiler"),
+                                        ("host_shutdown_receipt", str(path.with_name("2.json")), "last issued")):
+                with self.subTest(field=field):
+                    modified = {**report, "result": {**report["result"], "cleanup": {**cleanup, field: wrong}}}
+                    campaign.write(root / "stop.json", modified)
+                    with self.assertRaisesRegex(ValueError, reason):
+                        evidence.capacity_evidence(root, admitted)
+            campaign.write(root / "stop.json", report)
+            campaign.write(owner / "launch.json", {**launch, "run_resources": {"slice": "run.slice"}})
+            with self.assertRaisesRegex(ValueError, "shutdown stages"):
+                evidence.capacity_evidence(root, admitted)
+            campaign.write(owner / "launch.json", launch)
+            issued["cleanup"]["forest"][0]["cleanup"]["outcome"] = "unconfirmed"
+            campaign.write(path, issued)
+            with self.assertRaisesRegex(ValueError, "run resources"):
+                evidence.capacity_evidence(root, admitted)
+            campaign.write(owner / "host-incarnation.json", {"version": 1, "last_incarnation": 2})
+            with self.assertRaisesRegex(ValueError, "last issued"):
+                evidence.capacity_evidence(root, admitted)
+
     def test_selected_commit_supplies_seed_and_scenario_despite_checkout_drift(self):
         with tempfile.TemporaryDirectory() as temporary:
             repo = Path(temporary)

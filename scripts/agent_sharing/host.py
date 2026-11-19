@@ -13,7 +13,7 @@ import time
 import tomllib
 import uuid
 
-from .evidence import EVIDENCE_ERRORS, preserve_attempt_stop, stop_evidence
+from .evidence import EVIDENCE_ERRORS, UnavailableEvidence, capacity_evidence, preserve_attempt_stop
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -317,7 +317,7 @@ def _cleanup_owner(workspace, session, deadline):
     return matches[0]
 
 
-def stop(root: Path, entry: Path, *, admitted: dict | None = None, deadline: float | None = None) -> None:
+def stop(root: Path, entry: Path, *, admitted: dict | None = None, deadline: float | None = None) -> dict | None:
     # Cleanup has an independent envelope even after the admission budget expires.
     if deadline is None:
         deadline = time.monotonic() + 180
@@ -349,18 +349,30 @@ def stop(root: Path, entry: Path, *, admitted: dict | None = None, deadline: flo
     log = root / "stop.log"
     if report.exists():
         try:
-            confirmed = stop_evidence(root, owner)[0] == "confirmed"
+            proof = capacity_evidence(root, owner)
         except EVIDENCE_ERRORS:
-            confirmed = False
-        if confirmed:
+            pass
+        else:
             key.unlink(missing_ok=True)
-            return
+            return proof
     if report.exists() or log.exists():
         attempt = uuid.uuid4().hex
         for previous in (report, log):
             if previous.exists():
                 previous.rename(root / f"stop-{attempt}{previous.suffix}")
-    _run(entry, ["stop", "--run-id", owner["run_id"], "--report", report], workspace, log, deadline)
-    if stop_evidence(root, owner)[0] != "confirmed":
-        raise RuntimeError("owner did not confirm trial cleanup")
+    try:
+        _run(entry, ["stop", "--run-id", owner["run_id"], "--report", report], workspace, log, deadline)
+    except subprocess.CalledProcessError:
+        if not report.is_file():
+            raise
+        # The CLI also exits nonzero after a physically settled application failure.
+        proof = capacity_evidence(root, owner)
+        if proof["settlement"] != "failed":
+            raise
+    else:
+        try:
+            proof = capacity_evidence(root, owner)
+        except UnavailableEvidence as error:
+            raise RuntimeError(str(error)) from error
     key.unlink(missing_ok=True)
+    return proof
