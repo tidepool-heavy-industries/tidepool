@@ -319,7 +319,7 @@ pub struct PackageProductOutput {
 /// and never becomes durable authority by itself. Demanded acquired code retains
 /// only its authenticated selected projection beside canonical code references.
 ///
-/// Wire (one paired value, version 4):
+/// Wire (one paired value, version 5):
 /// ```text
 /// [5, stage_id, occurrences, target_roots, home_roots, original_use_roots, package_products]
 /// occurrence = [id, envelope_sha256, unit, module,
@@ -329,7 +329,8 @@ pub struct PackageProductOutput {
 /// home_roots   = [[[target_name, unit, module, [physical_version,] original_ordinal],
 ///                  [occurrence, ..]], ..]
 /// ```
-/// Digest fields are raw 32-byte CBOR byte strings, matching `package_products`.
+/// Occurrence and product digests are 32-byte CBOR strings. A physical HOME version
+/// uses the same hex representation as a versioned Source witness.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PackageLinks {
     version: u8,
@@ -38251,7 +38252,7 @@ None,
 
     fn package_selection_value(selection: &PackageSelection) -> Value {
         value_array([
-            Value::Integer(2.into()),
+            Value::Integer(3.into()),
             Value::Bytes(selection.stage_id.to_vec()),
             Value::Bytes(selection.program_sha256.to_vec()),
             value_text(&selection.target),
@@ -40059,11 +40060,11 @@ None,
             target: "item".into(),
             unit: "home".into(),
             module: "Home".into(),
-            version: None,
+            version: Some(ModuleVersion([4; 32])),
             original_ordinal: 7,
         };
         let stage = PackageLinks {
-            version: 4,
+            version: 5,
             stage_id: [0; 32],
             occurrences: Arc::from([occurrence(0), occurrence(1)]),
             target_roots: Arc::new(BTreeMap::from([(
@@ -40095,6 +40096,21 @@ None,
             check_item_package_selection(&stage, &selection, program_binding.clone().sha256(),)
                 .is_ok()
         );
+        let wire = package_selection_value(&selection);
+        let parsed =
+            decode_package_selection(&wire, &InventoryOperation::new(Default::default())).unwrap();
+        assert_eq!(parsed, selection);
+        let mut crossed_version = parsed;
+        let (mut key, links) = crossed_version.home_roots.pop_first().unwrap();
+        key.version = Some(ModuleVersion([9; 32]));
+        crossed_version.home_roots.insert(key, links);
+        assert!(check_item_package_selection(
+            &stage,
+            &crossed_version,
+            program_binding.clone().sha256()
+        )
+        .is_err());
+
         let mut wrong_program = selection.clone();
         wrong_program.program_sha256 = [2; 32];
         assert!(check_item_package_selection(
