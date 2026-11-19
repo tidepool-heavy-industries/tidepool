@@ -7,8 +7,10 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
+import time
 import tomllib
 import uuid
 
@@ -24,16 +26,52 @@ def _read(path):
     return json.loads(path.read_bytes())
 
 
-def _digest(path):
+def _remaining(deadline):
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("sharing lifecycle deadline expired")
+    return remaining
+
+
+def _digest(path, deadline):
+    digest = hashlib.sha256()
     with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+        while block := source.read(1024 * 1024):
+            _remaining(deadline)
+            digest.update(block)
+    return digest.hexdigest()
 
 
-def _git(workspace, *args):
-    return subprocess.check_output(["git", "-C", workspace, *args], text=True).strip()
+def _command(args, cwd, stdout, stderr, deadline):
+    _remaining(deadline)
+    with subprocess.Popen(args, cwd=cwd, stdout=stdout, stderr=stderr,
+                          start_new_session=True) as process:
+        try:
+            output, _ = process.communicate(timeout=_remaining(deadline))
+        except BaseException as error:
+            # Stop the CLI and its local helper processes. Detached host/run
+            # resources still require the owner's stop receipt.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise TimeoutError("sharing lifecycle command timed out") from error
+            raise
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, args)
+        return output
 
 
-def _package(entry, package):
+def _git(workspace, *args, deadline=None):
+    return _command(["git", "-C", workspace, *args], workspace,
+                    subprocess.PIPE, None, deadline).decode().strip()
+
+
+def _package(entry, package, deadline=None):
     selected = _read(package)
     entry = entry.resolve(strict=True)
     if entry != Path(selected["entrypoint"]).resolve(strict=True):
@@ -44,29 +82,29 @@ def _package(entry, package):
     runtime = _read(descriptor)
     if (entry != directory / "bin/exomonad" or runtime["schema"] != 1
             or runtime["kind"] != "exomonad-local-runtime" or runtime["profile"] != "production"
-            or Path(runtime["root"]) != directory or _digest(descriptor) != selected["sha256"]
-            or _digest(trusted) != selected["sha256"]):
+            or Path(runtime["root"]) != directory or _digest(descriptor, deadline) != selected["sha256"]
+            or _digest(trusted, deadline) != selected["sha256"]):
         raise ValueError("production runtime differs from its admitted descriptor")
     hashes = selected["programs"]
     if set(hashes) != PROGRAMS or set(runtime["programs"]) != PROGRAMS:
         raise ValueError("incomplete production program selection")
     for name, program in runtime["programs"].items():
-        if hashes[name] != program["sha256"] or hashes[name] != _digest(Path(program["path"])):
+        if hashes[name] != program["sha256"] or hashes[name] != _digest(Path(program["path"]), deadline):
             raise ValueError(f"production {name} differs from admission")
     assets = descriptor.parent
     pin = _read(assets / "workspace-gitlink.json")["revision"]
     bundle = assets / "workspace.bundle"
-    heads = _git(REPO, "bundle", "list-heads", str(bundle)).splitlines()
+    heads = _git(REPO, "bundle", "list-heads", str(bundle), deadline=deadline).splitlines()
     source = selected["source"]
     if (not re.fullmatch(r"[0-9a-f]{40}", source) or pin != selected["workspace"]
             or not any(line.split()[0] == pin for line in heads)
-            or _git(REPO, "ls-tree", source, "--", ".exomonad/workspace").split()[:3]
+            or _git(REPO, "ls-tree", source, "--", ".exomonad/workspace", deadline=deadline).split()[:3]
             != ["160000", "commit", pin]):
         raise ValueError("production source and bundled workspace pin disagree")
     return {
         "source": source, "workspace": pin, "descriptor": str(trusted),
         "sha256": selected["sha256"], "programs": hashes,
-        "workspace_bundle_sha256": _digest(bundle),
+        "workspace_bundle_sha256": _digest(bundle, deadline),
     }
 
 
@@ -113,9 +151,10 @@ def _project_config(template, scenario, key, port):
     return "\n".join(lines) + "\n"
 
 
-def _run(entry, args, cwd, logfile):
+def _run(entry, args, cwd, logfile, deadline):
+    _remaining(deadline)
     with logfile.open("xb") as log:
-        subprocess.run([entry, *args], cwd=cwd, stdout=log, stderr=subprocess.STDOUT, check=True)
+        _command([entry, *args], cwd, log, subprocess.STDOUT, deadline)
 
 
 def _success(report, operation, kind):
@@ -134,12 +173,16 @@ def _key_path(session):
     return Path(os.environ["XDG_RUNTIME_DIR"]).resolve(strict=True) / (session + ".key")
 
 
-def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path) -> dict:
+def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path,
+          deadline: float | None = None) -> dict:
+    if deadline is None:
+        deadline = time.monotonic() + 600
+    _remaining(deadline)
     root = root.resolve(strict=True)
     entry = entry.resolve(strict=True)
     if scenario not in SCENARIOS:
         raise ValueError("unknown sharing scenario")
-    selection = _package(entry, package)
+    selection = _package(entry, package, deadline)
     workspace = root / "workspace"
     if workspace.exists() or (root / "trial.json").exists():
         raise FileExistsError("trial workspace already staged")
@@ -149,9 +192,9 @@ def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     project = _project_config(config, scenario, key, port)
-    _run(entry, ["new", workspace], root, root / "new.log")
+    _run(entry, ["new", workspace], root, root / "new.log", deadline)
     authored = workspace / ".exomonad"
-    if _git(authored / "workspace", "rev-parse", "HEAD") != selection["workspace"]:
+    if _git(authored / "workspace", "rev-parse", "HEAD", deadline=deadline) != selection["workspace"]:
         raise ValueError("scaffold installed another workspace pin")
     for directory in ("Persona", "prompts"):
         shutil.copytree(SEED / directory, authored / directory, dirs_exist_ok=True)
@@ -159,12 +202,12 @@ def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path
     if scenario != "declaration":
         shutil.copyfile(HERE / "scenarios" / scenario / "Trial.hs", authored / "Persona/Trial.hs")
     (authored / "config.toml").write_text(project)
-    _git(workspace, "add", ".exomonad")
+    _git(workspace, "add", ".exomonad", deadline=deadline)
     _git(workspace, "-c", "user.name=Persona Qualification", "-c", "user.email=trial@localhost",
-         "commit", "--quiet", "-m", "Stage Persona sharing pilot")
+         "commit", "--quiet", "-m", "Stage Persona sharing pilot", deadline=deadline)
     trial = {
         "scenario": scenario, "session": session, "base": selection["source"],
-        "pin": selection["workspace"], "workspace": _git(workspace, "rev-parse", "HEAD"),
+        "pin": selection["workspace"], "workspace": _git(workspace, "rev-parse", "HEAD", deadline=deadline),
         "exe": str(entry), "runtime_descriptor_sha256": selection["sha256"],
         "workspace_bundle_sha256": selection["workspace_bundle_sha256"],
         "port": port, "key": str(key),
@@ -174,7 +217,7 @@ def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path
     with os.fdopen(os.open(key, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "w") as secret:
         secret.write(secrets.token_urlsafe(48))
     _run(entry, ["init", "--workspace", workspace, "--no-attach", "--session", session,
-                 "--report", root / "init.json"], workspace, root / "init.log")
+                 "--report", root / "init.json"], workspace, root / "init.log", deadline)
     started = _success(root / "init.json", "init", "started")
     run_id = str(uuid.UUID(started["run_id"]))
     run_root = Path(started["run_root"]).resolve(strict=True)
@@ -187,11 +230,12 @@ def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path
             or runtime["profile"] != "production" or runtime["run_root"] != str(run_root)
             or {k: v["sha256"] for k, v in runtime["programs"].items()} != selection["programs"]):
         raise ValueError("run-owned programs differ from admitted package")
+    _remaining(deadline)
     return dict(schema=1, scenario=scenario, run_id=run_id, run_root=str(run_root),
                 workspace_path=str(workspace), **selection)
 
 
-def _cleanup_id(workspace, session):
+def _cleanup_id(workspace, session, deadline):
     marker = workspace / ".exomonad/sessions" / session / "run-id"
     state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
     runs = state / "tidepool/exomonad/runs"
@@ -204,6 +248,7 @@ def _cleanup_id(workspace, session):
         candidates = runs.glob("*/launch.json")
     matches = []
     for candidate in candidates:
+        _remaining(deadline)
         launch = _read(candidate)
         if launch.get("workspace") == str(workspace) and launch.get("session") == session:
             run_id = str(uuid.UUID(launch["run_id"]))
@@ -220,7 +265,11 @@ def _stopped(report, run_id):
     return stopped["run_id"] == run_id and all(stopped["cleanup"].get(k) is True for k in CLEANUP)
 
 
-def stop(root: Path, entry: Path) -> None:
+def stop(root: Path, entry: Path, *, deadline: float | None = None) -> None:
+    # Cleanup has an independent envelope even after the admission budget expires.
+    if deadline is None:
+        deadline = time.monotonic() + 180
+    _remaining(deadline)
     root = root.resolve(strict=True)
     if not (root / "trial.json").exists():
         if (root / "init.log").exists():
@@ -235,7 +284,7 @@ def stop(root: Path, entry: Path) -> None:
         key.unlink(missing_ok=True)
         return
     workspace = root / "workspace"
-    run_id = _cleanup_id(workspace, trial["session"])
+    run_id = _cleanup_id(workspace, trial["session"], deadline)
     report = root / "stop.json"
     log = root / "stop.log"
     if report.exists():
@@ -251,7 +300,7 @@ def stop(root: Path, entry: Path) -> None:
         for previous in (report, log):
             if previous.exists():
                 previous.rename(root / f"stop-{attempt}{previous.suffix}")
-    _run(entry, ["stop", "--run-id", run_id, "--report", report], workspace, log)
+    _run(entry, ["stop", "--run-id", run_id, "--report", report], workspace, log, deadline)
     if not _stopped(report, run_id):
         raise RuntimeError("owner did not confirm trial cleanup")
     key.unlink(missing_ok=True)

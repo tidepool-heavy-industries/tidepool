@@ -1,0 +1,71 @@
+"""Bounded lifecycle regressions using a stalled CLI and durable owner coordinates."""
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+import uuid
+
+from . import host
+
+
+class HostDeadlineTests(unittest.TestCase):
+    def test_stalled_admission_and_cleanup_preserve_retryable_owner(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.dict(os.environ, XDG_STATE_HOME=temporary, XDG_RUNTIME_DIR=temporary):
+                self.exercise_retry(root)
+
+    def exercise_retry(self, root):
+        entry = root / "entry"
+        entry.write_text("#!/bin/sh\necho entered\nsleep 60\n")
+        entry.chmod(0o700)
+        run_id = str(uuid.uuid4())
+        workspace = root / "workspace"
+        selection = dict(workspace="selected", source="origin", sha256="descriptor",
+                         workspace_bundle_sha256="bundle")
+        original_run = host._run
+
+        def launch(exe, args, cwd, log, deadline):
+            if args[0] == "new":
+                (workspace / ".exomonad").mkdir(parents=True)
+                return
+            session = args[args.index("--session") + 1]
+            coordinates = root / "tidepool/exomonad/runs" / run_id
+            coordinates.mkdir(parents=True)
+            (coordinates / "launch.json").write_text(json.dumps(
+                dict(run_id=run_id, workspace=str(workspace), session=session)))
+            original_run(exe, args, cwd, log, deadline)
+
+        with (patch.object(host, "_package", return_value=selection),
+              patch.object(host, "_project_config", return_value=""),
+              patch.object(host, "_git", return_value="selected"),
+              patch.object(host, "_run", side_effect=launch)):
+            with self.assertRaises(TimeoutError):
+                host.start(root, "declaration", entry, root / "config", package=root / "pkg",
+                           deadline=time.monotonic() + 1)
+        self.assertEqual((root / "init.log").read_text().strip(), "entered")
+        trial = host._read(root / "trial.json")
+        key = Path(trial["key"])
+        self.assertTrue(key.is_file())
+        with self.assertRaises(TimeoutError):
+            host.stop(root, entry, deadline=time.monotonic() + 0.5)
+        self.assertTrue(key.is_file())
+        self.assertEqual((root / "stop.log").read_text().strip(), "entered")
+        self.assertFalse((root / "stop.json").exists())
+
+        def finish(exe, args, cwd, log, deadline):
+            self.assertEqual(args[:3], ["stop", "--run-id", run_id])
+            value = dict(kind="stopped", run_id=run_id, cleanup=dict.fromkeys(host.CLEANUP, True))
+            args[-1].write_text(json.dumps(dict(schema=1, kind="exomonad-lifecycle",
+                operation="stop", result=dict(outcome="succeeded", value=value))))
+
+        with patch.object(host, "_run", side_effect=finish) as stop:
+            host.stop(root, entry)
+            host.stop(root, entry)
+        self.assertEqual(stop.call_count, 1)
+        self.assertFalse(key.exists())
+        self.assertEqual(len(list(root.glob("stop-*.log"))), 1)
