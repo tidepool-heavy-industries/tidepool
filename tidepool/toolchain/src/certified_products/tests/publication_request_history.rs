@@ -909,8 +909,27 @@ fn finite_transport_follows_only_the_selected_original_binding_branch() {
             .compiler_source_support()
             .source_support(&BTreeSet::from([parent.descriptor.owner.clone()]))
             .unwrap();
-        let parent_only = source_context(&support);
-        for context in [parent_only.clone(), restored(&parent_only).unwrap()] {
+        // Declaration publication retains issued physical inputs separately from
+        // its selected namespace. Both sibling resolutions are in real custody.
+        let parent_only = source_context(&support)
+            .retain_issued_native_inputs(
+                &crate::declaration_context::OriginalCompilerInputs::from_issued_support(
+                    child_context.compiler_source_support(),
+                ),
+            )
+            .unwrap();
+        for cold in [false, true] {
+            let context = if cold {
+                restored(&parent_only).unwrap()
+            } else {
+                parent_only.clone()
+            };
+            let prior = context
+                .compiler_source_support()
+                .native_availability()
+                .issued_row(child.descriptor.id)
+                .expect("the actual child has both certified branches");
+            assert!(prior.permits(7) && prior.permits(11));
             let directory = tempfile::tempdir().unwrap();
             let mut resources = tidepool_extract_cmd::CompilerInputResources::default();
             let compiler = ExactCompileContext::new(Arc::new(context));
