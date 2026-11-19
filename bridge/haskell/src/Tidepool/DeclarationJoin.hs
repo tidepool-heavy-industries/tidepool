@@ -3,7 +3,7 @@
 module Tidepool.DeclarationJoin
   ( ModuleSnapshot(..), ExportNamespace(..), DeclarationKind(..), ExportIdentity(..), DeclarationExport(..)
   , ClassInstanceEvidence(..), InstanceInventory(..), JoinDecision(..), JoinRejection(..)
-  , buildJoinedInterface, validateRetainedFamilyInstances, validateInstances
+  , buildJoinedInterface, authoredDeclarationBinders, validateRetainedFamilyInstances, validateInstances
   , DeclarationInventoryIndex, declarationInventoryIndex, interfaceInventoryIndexed
   , declarationClassPairCount
   , exportIdentity, interfaceExports, normalizeDeclarationExports, interfaceInventory
@@ -36,8 +36,11 @@ import Data.Text qualified as T
 import Data.Word (Word64)
 import GHC.Core.FamInstEnv
 import GHC.Core.InstEnv
-import GHC.Core.Class (classTyVars)
-import GHC.Core.TyCon (isClassTyCon, tyConInjectivityInfo, Injectivity(..), tyConAssoc_maybe, tyConName, tyConTyVars)
+import GHC.Core.Class (classTyVars, classOpItems)
+import GHC.Core.ConLike (ConLike(..))
+import GHC.Core.DataCon (dataConTyCon, dataConWrapId_maybe)
+import GHC.Core.PatSyn (patSynMatcher, patSynBuilder)
+import GHC.Core.TyCon (isClassTyCon, tyConInjectivityInfo, Injectivity(..), tyConAssoc_maybe, tyConName, tyConTyVars, isNewTyCon, tyConClass_maybe)
 import GHC.Core.Coercion (etaExpandCoAxBranch)
 import GHC.Core.Coercion.Axiom (coAxiomName, coAxiomTyCon, coAxiomSingleBranch)
 import GHC.Core.Unify (tcMatchTys, tcUnifyTys)
@@ -53,7 +56,8 @@ import GHC.Tc.Instance.FunDeps (checkFunDeps)
 import GHC.Tc.Utils.Monad (initIfaceCheck)
 import GHC.Types.Avail (AvailInfo(..), availName, availNames)
 import GHC.Types.Name
-import GHC.Types.TyThing (TyThing(..))
+import GHC.Types.Id (Id, idName, isClassOpId_maybe, isDataConWorkId_maybe, isDataConWrapId_maybe)
+import GHC.Types.TyThing (TyThing(..), implicitTyThings)
 import GHC.Types.Unique.Set (addOneToUniqSet, elementOfUniqSet, emptyUniqSet)
 import GHC.Unit.Module (Module, moduleName, moduleNameString, moduleUnit, stableModuleCmp, mkModule, mkModuleName)
 import GHC.Unit.Module.Env (mkModuleSet, emptyModuleSet)
@@ -73,6 +77,8 @@ import System.Posix.Files (createLink)
 import Tidepool.ExactHydration
 import Tidepool.CheckedCell (CheckedSignature, decodeCheckedSignature, encodeCheckedSignature, validateCheckedTypeWitnessBytes)
 import Tidepool.Json (jsonString)
+import Tidepool.Identity (nameSymbolIdentity)
+import Tidepool.ExecutionSchema (SymbolIdentity(..))
 import Tidepool.BoundedRead (readFileAtMost)
 import Tidepool.Timing (readTimingEnabled, timeDetailPhase, emitCount)
 import Tidepool.PackageWitness
@@ -154,6 +160,45 @@ forceDecision :: JoinDecision -> ()
 forceDecision JoinAccepted = ()
 forceDecision (JoinRejected reason diagnostic) = reason `seq` rnf diagnostic
 
+-- An authored product can support future exports of its own declarations. A
+-- reexport interface selects only the names in its narrowed Avails.
+data DeclarationBindingScope = AuthoredInterface | SelectedFacade
+
+authoredDeclarationBinders :: HscEnv -> ModIface -> IO (Either String [Id])
+authoredDeclarationBinders hsc iface =
+  declarationBinders hsc AuthoredInterface (mi_exports iface) (mi_insts iface)
+
+declarationBinders
+  :: HscEnv -> DeclarationBindingScope -> [AvailInfo] -> [IfaceClsInst] -> IO (Either String [Id])
+declarationBinders hsc scope avails instances = do
+  let names = Set.toList (Set.fromList (concatMap availNames avails ++ map ifDFun instances))
+  collect (map runtimeName names)
+  where
+    collect = fmap (fmap concat . sequence) . sequence
+    runtimeName name = do
+      thing <- lookupType hsc name
+      maybe (pure (Left "published declaration runtime export has no compiler identity")) runtimeIds thing
+    runtimeIds (AnId identifier)
+      -- Structural constructor workers and compulsory newtype casts have no top-level body.
+      | isJust (isDataConWorkId_maybe identifier) = pure (Right [])
+      | Just constructor <- isDataConWrapId_maybe identifier
+      , isNewTyCon (dataConTyCon constructor) = pure (Right [])
+      | SelectedFacade <- scope, Just clas <- isClassOpId_maybe identifier = do
+          defaults <- collect [runtimeName name | (method,Just (name,_)) <- classOpItems clas, method == identifier]
+          pure ((identifier :) <$> defaults)
+      | otherwise = pure (Right [identifier])
+    runtimeIds thing@(ATyCon tycon) = case scope of
+      SelectedFacade -> pure (Right [])
+      AuthoredInterface -> collect (map runtimeIds (implicitTyThings thing) ++
+        [runtimeName name | clas <- maybe [] pure (tyConClass_maybe tycon), (_,Just (name,_)) <- classOpItems clas])
+    runtimeIds (AConLike (PatSynCon pat)) =
+      let (matcher,_,_) = patSynMatcher pat
+      in collect (map runtimeName (matcher : [builder | Just (builder,_,_) <- [patSynBuilder pat]]))
+    runtimeIds thing@(AConLike (RealDataCon constructor)) = case scope of
+      AuthoredInterface -> collect (map runtimeIds (implicitTyThings thing))
+      SelectedFacade -> collect [runtimeIds (AnId wrapper) | Just wrapper <- [dataConWrapId_maybe constructor]]
+    runtimeIds (ACoAxiom _) = pure (Right [])
+
 -- | Construct a source-less reexport interface from already verified, hydrated
 -- immutable implementation artifacts. Original Names, dfuns and coercion axioms
 -- remain owned by those artifacts; the Join introduces no declaration bodies.
@@ -162,7 +207,7 @@ forceDecision (JoinRejected reason diagnostic) = reason `seq` rnf diagnostic
 buildJoinedInterface
   :: HscEnv -> Module -> FilePath -> [ModIface]
   -> [DeclarationExport] -> InstanceInventory -> [ExportIdentity]
-  -> IO (Either (JoinRejection, String) ModuleSnapshot)
+  -> IO (Either (JoinRejection, String) (ModuleSnapshot, [SymbolIdentity]))
 buildJoinedInterface hsc joined path originals exports selected familyClosure = do
   timing <- readTimingEnabled
   exportChoices <- measureJoin timing "exports"
@@ -219,9 +264,16 @@ buildJoinedInterface hsc joined path originals exports selected familyClosure = 
             JoinRejected {} -> pure JoinAccepted
             JoinAccepted -> measureJoin timing "retained_family_consistency" forceDecision
               (pure (validateRetainedFamilyInstances (eps_fam_inst_env eps) allFamilies))
-          case firstRejection consistency familyConsistency of
-            Just rejection -> pure (Left rejection)
-            Nothing -> do
+          binders <- declarationBinders hsc SelectedFacade avails instances
+          let symbols = do
+                ids <- binders
+                roots <- traverse (maybe (Left "selected declaration implementation has no defining owner") Right
+                  . nameSymbolIdentity (T.pack "value") . idName) ids
+                pure (Set.toAscList (Set.fromList roots))
+          case (firstRejection consistency familyConsistency, symbols) of
+            (Just rejection, _) -> pure (Left rejection)
+            (_, Left reason) -> pure (Left (Unprovable, reason))
+            (Nothing, Right roots) -> do
               let deps = noDependencies
                     { dep_orphs = orphanOwners
                     , dep_finsts = familyOwners
@@ -245,7 +297,7 @@ buildJoinedInterface hsc joined path originals exports selected familyClosure = 
                   hash <- sha256 <$> BS.readFile temporary
                   createLink temporary path
                   pure hash
-              pure (Right (ModuleSnapshot (moduleNameString (moduleName joined)) path digest))
+              pure (Right (ModuleSnapshot (moduleNameString (moduleName joined)) path digest, roots))
   where
     originalAvails = concatMap mi_exports originals
     instances = nubBy (\a b -> ifDFun a == ifDFun b)
@@ -503,7 +555,7 @@ data DeclarationJoinInput = DeclarationJoinInput
   } deriving (Eq, Show)
 data DeclarationJoinOutcome = DeclarationJoinOutcome
   { outcomeInput :: DeclarationJoinInput, outcomeArtifact :: Maybe ModuleSnapshot
-  , outcomeDecision :: JoinDecision
+  , outcomeImplementationRoots :: [SymbolIdentity], outcomeDecision :: JoinDecision
   } deriving (Eq, Show)
 
 -- The discriminator and selected decoder consume one bounded immutable body.
@@ -675,7 +727,7 @@ kindWire = \case
 validateDeclarationJoin :: ExactInterfaceOperations -> DeclarationJoinInput -> IO DeclarationJoinOutcome
 validateDeclarationJoin operations input = runExactInterfaceOperation operations $ \initial -> do
   timing <- readTimingEnabled
-  let reject reason diagnostic = pure (DeclarationJoinOutcome input Nothing (JoinRejected reason diagnostic))
+  let reject reason diagnostic = pure (DeclarationJoinOutcome input Nothing [] (JoinRejected reason diagnostic))
       artifacts = implementationArtifacts input
       exacts = map artifactInterface artifacts
       reservation = joinReservation input
@@ -716,7 +768,7 @@ validateDeclarationJoin operations input = runExactInterfaceOperation operations
                   (map snd verified) (expectedExports input) (expectedInstances input) (retainedFamilyClosure input)
                 case result of
                   Left (reason, diagnostic) -> reject reason diagnostic
-                  Right output -> do
+                  Right (output, implementationRoots) -> do
                     let exact = ExactIfaceArtifact (reservedUnit reservation) (reservedModule reservation)
                           (snapshotPath output) (snapshotSha256 output) []
                     timeDetailPhase timing "declaration_join" "seal_packages" $
@@ -725,7 +777,7 @@ validateDeclarationJoin operations input = runExactInterfaceOperation operations
                     rootsAfter <- joinPackageRoots hydrated artifacts
                     if not unchangedAfter || rootsAfter /= Right roots
                       then reject ArtifactChanged "implementation artifacts changed during validation"
-                      else pure (DeclarationJoinOutcome input (Just output) JoinAccepted)
+                      else pure (DeclarationJoinOutcome input (Just output) implementationRoots JoinAccepted)
 
 -- Advisory interface-only inspection can operate without authored package
 -- seals. The protected Rust certification front door additionally requires
@@ -766,7 +818,7 @@ artifactsUnchanged artifacts = and <$> forM artifacts (\artifact -> do
 -- rejection. Runtime alone compares the echoed paired snapshot for staleness.
 renderDeclarationJoinOutcome :: DeclarationJoinOutcome -> String
 renderDeclarationJoinOutcome outcome = object
-  [ ("version", "4"), ("expected_public_version", jsonString (expectedPublicVersion input))
+  [ ("version", "5"), ("expected_public_version", jsonString (expectedPublicVersion input))
   , ("request_sha256", jsonString (sha256 (encodeDeclarationJoin input)))
   , ("reserved", object [("unit", jsonString (reservedUnit reserved)), ("module", jsonString (reservedModule reserved))
       , ("path", jsonString (reservedPath reserved))])
@@ -774,6 +826,7 @@ renderDeclarationJoinOutcome outcome = object
   , ("exports_sha256", proof (wireList wireExport (expectedExports input)))
   , ("instances_sha256", proof (wireInventory (expectedInstances input)))
   , ("family_closure_sha256", proof (wireList wireIdentity (retainedFamilyClosure input)))
+  , ("implementation_roots", jsonArray (map implementationJson (outcomeImplementationRoots outcome)))
   , ("artifact", maybe "null" snapshotJson (outcomeArtifact outcome))
   , ("decision", case outcomeDecision outcome of
       JoinAccepted -> object [("status", jsonString "accepted")]
@@ -785,6 +838,10 @@ renderDeclarationJoinOutcome outcome = object
     reserved = joinReservation input
     proof = jsonString . sha256 . toStrictByteString
     object pairs = "{" ++ intercalate "," [jsonString key ++ ":" ++ value | (key, value) <- pairs] ++ "}"
+    implementationJson symbol = object [("unit", text (symbolUnit symbol)), ("module", text (symbolModule symbol))
+      , ("namespace", text (symbolNamespace symbol)), ("occurrence", text (symbolOccurrence symbol))
+      , ("record_parent", maybe "null" text (symbolRecordParent symbol))]
+    text = jsonString . T.unpack
     snapshotJson snapshot = object [("module", jsonString (snapshotModule snapshot))
       , ("path", jsonString (snapshotPath snapshot)), ("sha256", jsonString (snapshotSha256 snapshot))]
     reasonWire = \case

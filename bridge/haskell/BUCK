@@ -198,8 +198,8 @@ export_file(
 )
 
 export_file(
-    name = "declaration_join_v4_json_fixture",
-    src = "test-cell-splitter/fixtures/declaration-join/join-v4.json",
+    name = "declaration_join_v5_json_fixture",
+    src = "test-cell-splitter/fixtures/declaration-join/join-v5.json",
     visibility = ["PUBLIC"],
 )
 
@@ -210,8 +210,8 @@ export_file(
 )
 
 export_file(
-    name = "declaration_join_typed_v4_json_fixture",
-    src = "test-cell-splitter/fixtures/declaration-join/join-typed-v4.json",
+    name = "declaration_join_typed_v5_json_fixture",
+    src = "test-cell-splitter/fixtures/declaration-join/join-typed-v5.json",
     visibility = ["PUBLIC"],
 )
 

@@ -1,6 +1,9 @@
-{-# LANGUAGE FunctionalDependencies, MultiParamTypeClasses, TypeFamilies, TypeFamilyDependencies #-}
-module Common (C(..), oldBool, D(..), F, J, A(..), Hidden(..)) where
-class C a where c :: a -> Int
+{-# LANGUAGE PatternSynonyms, FunctionalDependencies, MultiParamTypeClasses, TypeFamilies, TypeFamilyDependencies #-}
+module Common (C(..), oldBool, D(..), F, J, A(..), Hidden(..), pattern HiddenView) where
+class C a where
+  c, otherC :: a -> Int
+  c _ = 0
+  otherC _ = 1
 instance C Bool where c _ = 19
 oldBool :: Int
 oldBool = c True
@@ -13,4 +16,6 @@ class A a where
 instance A Bool where
   type Associated Bool = Int
   data AssociatedData Bool = BoolData Int
-data Hidden = Hidden Int
+data Hidden = Hidden { hiddenField :: !Int }
+pattern HiddenView :: Int -> Hidden
+pattern HiddenView n = Hidden n

@@ -128,7 +128,7 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
             "join-v2.cbor", "join-v2.json", "inventory-v2.cbor", "inventory-v2.json",
             "join-v3.cbor", "join-v3.json", "join-typed-v3.cbor", "join-typed-v3.json",
             "inventory-v3.cbor", "inventory-v3.json",
-            "join-v4.cbor", "join-v4.json", "join-typed-v4.cbor", "join-typed-v4.json",
+            "join-v4.cbor", "join-v5.json", "join-typed-v4.cbor", "join-typed-v5.json",
         )
         includes = "\n".join(
             f'const FIXTURE_{index}: &[u8] = include_bytes!("../../../bridge/haskell/test-cell-splitter/fixtures/declaration-join/{name}");'
@@ -1592,9 +1592,9 @@ pub mod outer {
                 "//bridge/haskell:declaration_join_typed_v3_cbor_fixture": "bridge/haskell/test-cell-splitter/fixtures/declaration-join/join-typed-v3.cbor",
                 "//bridge/haskell:declaration_join_typed_v3_json_fixture": "bridge/haskell/test-cell-splitter/fixtures/declaration-join/join-typed-v3.json",
                 "//bridge/haskell:declaration_join_v4_cbor_fixture": "bridge/haskell/test-cell-splitter/fixtures/declaration-join/join-v4.cbor",
-                "//bridge/haskell:declaration_join_v4_json_fixture": "bridge/haskell/test-cell-splitter/fixtures/declaration-join/join-v4.json",
+                "//bridge/haskell:declaration_join_v5_json_fixture": "bridge/haskell/test-cell-splitter/fixtures/declaration-join/join-v5.json",
                 "//bridge/haskell:declaration_join_typed_v4_cbor_fixture": "bridge/haskell/test-cell-splitter/fixtures/declaration-join/join-typed-v4.cbor",
-                "//bridge/haskell:declaration_join_typed_v4_json_fixture": "bridge/haskell/test-cell-splitter/fixtures/declaration-join/join-typed-v4.json",
+                "//bridge/haskell:declaration_join_typed_v5_json_fixture": "bridge/haskell/test-cell-splitter/fixtures/declaration-join/join-typed-v5.json",
                 "//bridge/haskell:declaration_inventory_v3_cbor_fixture": "bridge/haskell/test-cell-splitter/fixtures/declaration-join/inventory-v3.cbor",
                 "//bridge/haskell:declaration_inventory_v3_json_fixture": "bridge/haskell/test-cell-splitter/fixtures/declaration-join/inventory-v3.json",
             },

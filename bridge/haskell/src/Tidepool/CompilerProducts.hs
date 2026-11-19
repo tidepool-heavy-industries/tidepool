@@ -56,20 +56,11 @@ import Data.Text.Encoding qualified as TE
 import Data.Word (Word32, Word64)
 import GHC.Tc.Types (tcg_mod)
 import GHC.Types.Name (Name)
-import GHC.Types.Id (isDataConWorkId_maybe, isDataConWrapId_maybe)
-import GHC.Core.DataCon (dataConTyCon)
-import GHC.Types.TyThing (TyThing(..), implicitTyThings)
-import GHC.Types.Avail (availNames)
-import GHC.Core.Class (classOpItems)
-import GHC.Core.TyCon (tyConClass_maybe, isNewTyCon)
-import GHC.Core.ConLike (ConLike(..))
-import GHC.Core.PatSyn (patSynMatcher, patSynBuilder)
 import GHC.Types.Var (Id)
 import GHC.Unit.Module.ModSummary (ms_location)
 import GHC.Driver.Session (importPaths)
-import GHC.Driver.Env (HscEnv, hsc_dflags, hsc_NC, hsc_all_home_unit_ids, hsc_HPT, lookupType)
+import GHC.Driver.Env (HscEnv, hsc_dflags, hsc_NC, hsc_all_home_unit_ids, hsc_HPT)
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt)
-import GHC.Iface.Syntax (IfaceClsInst(..))
 import GHC.Unit.Module (Module, ModuleName, moduleName, moduleNameString, moduleUnit, mkModuleName, mkModule)
 import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_iface_hash, mi_final_exts, mi_exports, mi_insts)
 import GHC.Unit.Types (unitString, unitIdString, stringToUnit, toUnitId)
@@ -119,6 +110,7 @@ import Tidepool.ExecutionProjection
   , packageTargetName, packageTargetGroups, packageTargetImports, packageTargetHomeImports, packageTargetPriorHomeImports, packageTargetOriginalImports
   , projectedPackageModule
   , projectedPackageInterfaceSha256, projectedPackageDefiningVersion, projectedPackageEncoding )
+import Tidepool.DeclarationJoin (authoredDeclarationBinders)
 import Tidepool.PlannedDeclaration
   ( PlannedDeclarationInventory, plannedOriginalOwner, plannedInterfaceFingerprint )
 import Tidepool.ExecutionSchema
@@ -1608,45 +1600,9 @@ issueDeclarationPublicationRoots prepared inventory = case declarationPublicatio
   Left reason -> pure (Left reason)
   Right home -> do
     identity <- makeStableName prepared
-    let iface = hm_iface home
-        names = Set.toAscList (Set.fromList
-          (concatMap availNames (mi_exports iface) ++ map ifDFun (mi_insts iface)))
-    runtime <- mapM runtimeName names
+    runtime <- authoredDeclarationBinders (prHscEnv (pprPipelineResult prepared)) (hm_iface home)
     pure (DeclarationPublicationRoots identity (plannedOriginalOwner inventory)
-      (plannedInterfaceFingerprint inventory) . Set.fromList . map preparedRootIdentity . concat
-      <$> sequence runtime)
-  where
-    environment = prHscEnv (pprPipelineResult prepared)
-    runtimeName name = do
-      thing <- lookupType environment name
-      maybe (pure (Left "published declaration runtime export has no compiler identity")) runtimeIds thing
-    runtimeIds (AnId identifier)
-      -- Constructor applications have structural representation; constructor
-      -- workers cannot capture values and have no recoverable interface body.
-      | isJust (isDataConWorkId_maybe identifier) = pure (Right [])
-      -- GHC's newtype workers and wrappers are DataConWrapIds with compulsory
-      -- cast unfoldings and no top-level binding (Id.Make, Newtype workers).
-      | Just constructor <- isDataConWrapId_maybe identifier
-      , isNewTyCon (dataConTyCon constructor) = pure (Right [])
-      | otherwise = pure (Right [identifier])
-    runtimeIds thing@(ATyCon tycon) = do
-      implicit <- mapM runtimeIds (implicitTyThings thing)
-      -- Default implementations are named by GHC's class inventory, but are
-      -- absent from implicitTyThings and may be used by a future instance.
-      defaults <- mapM runtimeName
-        [name | clas <- maybe [] pure (tyConClass_maybe tycon)
-          , (_,Just (name,_)) <- classOpItems clas]
-      pure (concat <$> sequence (implicit ++ defaults))
-    runtimeIds (AConLike (PatSynCon patternSynonym)) = do
-      let (matcher,_,_) = patSynMatcher patternSynonym
-          builders = case patSynBuilder patternSynonym of
-            Nothing -> []
-            Just (builder,_,_) -> [builder]
-      implementations <- mapM runtimeName (matcher:builders)
-      pure (concat <$> sequence implementations)
-    runtimeIds thing@(AConLike (RealDataCon _)) =
-      fmap (fmap concat . sequence) (mapM runtimeIds (implicitTyThings thing))
-    runtimeIds (ACoAxiom _) = pure (Right [])
+      (plannedInterfaceFingerprint inventory) . Set.fromList . map preparedRootIdentity <$> runtime)
 
 -- The selected roots were issued from this completed HPT before native
 -- certification. Publication rechecks that owner and consumes the same roots.

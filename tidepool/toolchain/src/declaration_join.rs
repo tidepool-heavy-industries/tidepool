@@ -1429,6 +1429,7 @@ pub struct DeclarationJoinOutcome {
     pub exports_sha256: String,
     pub instances_sha256: String,
     pub family_closure_sha256: String,
+    implementation_roots: Vec<tidepool_repr::execution_schema::SymbolIdentity>,
     pub artifact: Option<ModuleSnapshot>,
     pub decision: JoinDecision,
 }
@@ -1532,6 +1533,11 @@ impl AcceptedJoin {
     pub fn reserved(&self) -> &ReservedJoin {
         &self.input.reserved
     }
+    /// Native entry symbols resolved by GHC from the selected export groups and instance dfuns.
+    pub(crate) fn implementation_roots(&self) -> &[tidepool_repr::execution_schema::SymbolIdentity] {
+        &self.outcome.implementation_roots
+    }
+
     pub fn expected_public_version(&self) -> &str {
         &self.input.expected_public_version
     }
@@ -1949,7 +1955,7 @@ pub fn decode_declaration_join_outcome(
     instances.inventory(&input.expected_instances);
     let mut families = JoinEncoder(Vec::new());
     families.identities(&input.family_closure);
-    if outcome.version != 4
+    if outcome.version != 5
         || outcome.expected_public_version != input.expected_public_version
         || outcome.request_sha256 != sha256(&encode_declaration_join(input)?)
         || outcome.reserved != input.reserved
@@ -1973,6 +1979,73 @@ pub fn decode_declaration_join_outcome(
                 "declaration join receipt has invalid output identity",
             ))
         }
+    }
+    let roots = &outcome.implementation_roots;
+    let selected_owners = input
+        .expected_exports
+        .iter()
+        .flat_map(|export| std::iter::once(&export.head).chain(&export.children))
+        .filter(|entry| entry.namespace != ExportNamespace::Type)
+        .chain(
+            input
+                .expected_instances
+                .classes
+                .iter()
+                .map(|entry| &entry.dfun),
+        )
+        .map(|symbol| (symbol.unit.as_str(), symbol.module.as_str()))
+        .collect::<BTreeSet<_>>();
+    let valid_name = |value: &str| !value.is_empty() && !value.contains('\0');
+    if roots.windows(2).any(|pair| pair[0] >= pair[1])
+        || roots.iter().any(|root| {
+            root.namespace != "value"
+                || !valid_name(&root.unit)
+                || !valid_name(&root.module)
+                || !valid_name(&root.occurrence)
+                || root
+                    .record_parent
+                    .as_deref()
+                    .is_some_and(|p| !valid_name(p))
+                || !selected_owners.contains(&(root.unit.as_str(), root.module.as_str()))
+        })
+    {
+        return Err(contract(
+            "invalid selected declaration implementation roots",
+        ));
+    }
+    match &outcome.decision {
+        JoinDecision::Rejected { .. } if !roots.is_empty() => {
+            return Err(contract(
+                "rejected declaration join selected native implementations",
+            ))
+        }
+        JoinDecision::Accepted => {
+            for instance in &input.expected_instances.classes {
+                let dfun = &instance.dfun;
+                if roots
+                    .binary_search_by(|root| {
+                        (
+                            root.unit.as_str(),
+                            root.module.as_str(),
+                            root.occurrence.as_str(),
+                            &root.record_parent,
+                        )
+                            .cmp(&(
+                                dfun.unit.as_str(),
+                                dfun.module.as_str(),
+                                dfun.occurrence.as_str(),
+                                &dfun.record_parent,
+                            ))
+                    })
+                    .is_err()
+                {
+                    return Err(contract(
+                        "selected declaration instance lacks its native dfun",
+                    ));
+                }
+            }
+        }
+        _ => {}
     }
     Ok(outcome)
 }
@@ -2417,7 +2490,8 @@ mod tests {
         let mut families = JoinEncoder(Vec::new());
         families.identities(&input.family_closure);
         DeclarationJoinOutcome {
-            version: 4,
+            version: 5,
+            implementation_roots: Vec::new(),
             expected_public_version: input.expected_public_version.clone(),
             request_sha256: sha256(&encode_declaration_join(input).unwrap()),
             reserved: input.reserved.clone(),
@@ -2448,7 +2522,7 @@ mod tests {
             )
         );
         let receipt = include_bytes!(
-            "../../../bridge/haskell/test-cell-splitter/fixtures/declaration-join/join-v4.json"
+            "../../../bridge/haskell/test-cell-splitter/fixtures/declaration-join/join-v5.json"
         );
         let accepted = decode_declaration_join_outcome(&input, receipt).unwrap();
         assert_eq!(accepted.decision, JoinDecision::Accepted);
@@ -2486,8 +2560,49 @@ mod tests {
             "../../../bridge/haskell/test-cell-splitter/fixtures/declaration-join/join-typed-v4.cbor"
         ));
         let outcome = decode_declaration_join_outcome(&input, include_bytes!(
-            "../../../bridge/haskell/test-cell-splitter/fixtures/declaration-join/join-typed-v4.json"
+            "../../../bridge/haskell/test-cell-splitter/fixtures/declaration-join/join-typed-v5.json"
         )).unwrap();
+        let dfun = &outcome.implementation_roots[0];
+        assert_eq!(
+            (dfun.module.as_str(), dfun.occurrence.as_str()),
+            ("Original", "$fClassInt")
+        );
+        let wire = serde_json::to_value(&outcome).unwrap();
+        for (field, value) in [
+            ("module", serde_json::json!("Unselected")),
+            ("occurrence", serde_json::json!("")),
+            ("namespace", serde_json::json!("type")),
+            ("record_parent", serde_json::json!("")),
+        ] {
+            let mut changed = wire.clone();
+            changed["implementation_roots"][0][field] = value;
+            assert!(decode_declaration_join_outcome(
+                &input,
+                &serde_json::to_vec(&changed).unwrap()
+            )
+            .is_err());
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("implementation_roots");
+        let mut legacy = wire.clone();
+        legacy["version"] = serde_json::json!(4);
+        let mut duplicate = wire.clone();
+        duplicate["implementation_roots"] = serde_json::json!([dfun, dfun]);
+        let mut absent_dfun = wire.clone();
+        absent_dfun["implementation_roots"] = serde_json::json!([]);
+        let mut rejected = wire;
+        rejected["artifact"] = serde_json::Value::Null;
+        rejected["decision"] = serde_json::json!({"status":"rejected","reason":"export_mismatch","diagnostic":"refused"});
+        for malformed in [missing, legacy, duplicate, absent_dfun, rejected] {
+            assert!(decode_declaration_join_outcome(
+                &input,
+                &serde_json::to_vec(&malformed).unwrap()
+            )
+            .is_err());
+        }
         assert_eq!(outcome.decision, JoinDecision::Accepted);
     }
 

@@ -66,13 +66,15 @@ pub struct ProgramEnvelope {
     pub target: TargetDescriptor,
 }
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SymbolIdentity {
     pub unit: String,
     pub module: String,
     pub namespace: String,
     pub occurrence: String,
     /// GHC record-field parent; absent for ordinary names and internal binders.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub record_parent: Option<String>,
 }
 

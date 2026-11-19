@@ -48,6 +48,7 @@ import System.IO (hClose, openTempFile)
 import System.IO.Error (isDoesNotExistError, isPermissionError, isUserError)
 import System.Process (callProcess, readProcess)
 import Tidepool.DeclarationJoin
+import Tidepool.ExecutionSchema (SymbolIdentity(..))
 import Tidepool.ExactHydration
 import Tidepool.GhcPipeline (withExactInterfaceTransaction)
 
@@ -126,6 +127,18 @@ declarationJoinScenario = bracket temporary removeDirectoryRecursive $ \root -> 
           Left (Unprovable, _) -> pure ()
           other -> fail ("ambiguous associated axiom owner was admitted: " ++ show other)
       exports <- liftIO $ (++) <$> interfaceExports hydrated commonIface <*> interfaceExports hydrated oldIface
+      let selectedExports =
+            [ group { exportChildren = filter ((== "c") . exportOccurrence) (exportChildren group) }
+            | group <- exports, exportOccurrence (exportHead group) `elem` ["Hidden","HiddenView","C"] ]
+          projectionOwner = mkModule (stringToUnit "main") (mkModuleName "SelectedEntries")
+      projected <- liftIO $ buildJoinedInterface hydrated projectionOwner (root </> "SelectedEntries.hi")
+        ifaces selectedExports (InstanceInventory [] []) fullFamilies
+      liftIO $ case projected of
+        Right (_, roots) -> unless
+          (roots == sort [SymbolIdentity "main" "Common" "value" name Nothing
+            | name <- ["$bHiddenView","$mHiddenView","c","$dmc"]])
+          (fail ("selected pattern, class method and abstract type issued unexpected implementations: " ++ show roots))
+        Left failure -> fail ("selected declaration projection failed: " ++ show failure)
       let input = DeclarationJoinInput "paired-public-snapshot" Nothing Nothing Nothing []
             (ReservedJoin "main" "Joined" (root </> "Joined.hi")) exports selected
             [DeclarationArtifact a Nothing | a <- artifacts] fullFamilies
@@ -212,7 +225,7 @@ declarationJoinScenario = bracket temporary removeDirectoryRecursive $ \root -> 
       before <- liftIO (BS.readFile (root </> "Joined.hi"))
       collision <- liftIO (try (buildJoinedInterface hydrated joined (root </> "Joined.hi")
         ifaces exports selected fullFamilies))
-        :: Ghc (Either IOException (Either (JoinRejection, String) ModuleSnapshot))
+        :: Ghc (Either IOException (Either (JoinRejection, String) (ModuleSnapshot, [SymbolIdentity])))
       after <- liftIO (BS.readFile (root </> "Joined.hi"))
       liftIO $ case collision of
         Left _ | before == after -> pure ()
