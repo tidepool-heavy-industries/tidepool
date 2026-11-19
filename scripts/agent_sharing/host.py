@@ -1,7 +1,6 @@
 """Stage a Persona workspace and use its selected production package for lifecycle operations."""
 
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -10,7 +9,6 @@ import secrets
 import signal
 import socket
 import subprocess
-import tarfile
 import time
 import tomllib
 import uuid
@@ -129,20 +127,27 @@ def _authored_inputs(source, scenario, deadline):
     trial_path = Path("scripts/agent_sharing/scenarios") / scenario / "Trial.hs"
     if scenario != "declaration":
         paths.append(trial_path)
-    data = _command(["git", "archive", "--format=tar", source, "--", *paths],
-                    REPO, subprocess.PIPE, None, deadline)
+    git = ["git", "--no-replace-objects"]
+    listing = _command([*git, "ls-tree", "-rz", "--full-tree", source, "--", *paths],
+                       REPO, subprocess.PIPE, None, deadline)
     files = {}
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
-        for member in archive:
-            if member.isdir():
-                continue
-            if not member.isfile():
-                raise ValueError(f"unsupported authored input {member.name}")
-            path = Path(member.name)
-            target = Path("Persona/Trial.hs") if path == trial_path else path.relative_to(SEED)
-            if target in files:
-                raise ValueError(f"duplicate authored input {target}")
-            files[target] = archive.extractfile(member).read()
+    missing = set(paths)
+    for row in listing.split(b"\0"):
+        if not row:
+            continue
+        header, name = row.split(b"\t", 1)
+        mode, kind, oid = header.split()
+        path = Path(os.fsdecode(name))
+        if mode not in (b"100644", b"100755") or kind != b"blob":
+            raise ValueError(f"unsupported authored input {path}")
+        target = Path("Persona/Trial.hs") if path == trial_path else path.relative_to(SEED)
+        if target in files:
+            raise ValueError(f"duplicate authored input {target}")
+        files[target] = _command([*git, "cat-file", "blob", oid], REPO, subprocess.PIPE, None, deadline)
+        missing.discard(path)
+        missing.difference_update(path.parents)
+    if missing:
+        raise ValueError(f"selected source lacks authored inputs: {sorted(missing)}")
     return files
 
 

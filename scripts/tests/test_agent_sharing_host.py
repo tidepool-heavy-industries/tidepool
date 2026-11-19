@@ -50,11 +50,13 @@ class HostDeadlineTests(unittest.TestCase):
             source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
             for path in files:
                 path.write_text("changed checkout")
+            (repo / ".git/info/attributes").write_text("**/base.md export-ignore\n")
             with patch.object(host, "REPO", repo):
                 inputs = host._authored_inputs(source, "nested", None)
             self.assertEqual(inputs[Path("Persona/FileTools.hs")], b"selected FileTools.hs\n")
             self.assertEqual(inputs[Path("Persona/Trial.hs")], b"selected Trial.hs\n")
             self.assertEqual(inputs[Path("config.toml")], b"selected config.toml\n")
+            self.assertEqual(inputs[Path("prompts/base.md")], b"selected base.md\n")
 
     def test_changed_provider_config_is_refused_before_workspace_creation(self):
         with tempfile.TemporaryDirectory() as temporary:
