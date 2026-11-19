@@ -39154,7 +39154,7 @@ None,
             original_groups_fixture_in_unit_with_sites(
                 "fixture",
                 "OverlayChild",
-                if mixed_globals {
+                if mixed_globals || fixture_root.is_none() {
                     vec![(7, vec![]), (11, vec![])]
                 } else {
                     vec![(7, vec![])]
@@ -39515,7 +39515,7 @@ None,
             SelectedNativeImport::Source { binding, .. } if binding.binding.artifact() == child_entry.descriptor.id && binding.original_ordinal == if mixed_globals && index == 0 { 11 } else { 7 })));
 
         if fixture_root.is_none() {
-            assert_original_binding_preview(
+            assert_original_binding_transports(
                 PRODUCER,
                 physical
                     .captured_stage()
@@ -39553,7 +39553,7 @@ None,
         fixture
     }
 
-    fn assert_original_binding_preview(
+    fn assert_original_binding_transports(
         producer: &[u8],
         physical: &crate::artifact_inventory::CompilerSourceSupport,
         parent: &Arc<crate::artifact_inventory::ArtifactEntry>,
@@ -39572,7 +39572,7 @@ None,
         let alternative = fixture_finalized_product(
             original_groups_fixture_with_interface(
                 &original.owner().module,
-                vec![(7, vec![])],
+                vec![(7, vec![]), (11, vec![])],
                 3,
                 &BTreeMap::new(),
                 original.interface_bytes().to_vec(),
@@ -39636,18 +39636,44 @@ None,
                 .unwrap();
             ExactCompileContext::new(Arc::new(context))
         };
-        let mut preview = |compiler: &ExactCompileContext| {
-            compiler
-                .prepare_activation_preview(directory.path(), producer, Value::Null, None)?
-                .materialize(&mut resources)
+        let check_manifest = |manifest: &Path| {
+            let wire: Value =
+                ciborium::de::from_reader(std::fs::File::open(manifest).unwrap()).unwrap();
+            let fields = wire.as_array().unwrap();
+            let [direct] = fields[6].as_array().unwrap().as_slice() else {
+                panic!("only the parent should be exposed as a direct native input");
+            };
+            let direct = direct.as_array().unwrap();
+            assert_eq!(direct[0], value_text(&parent.descriptor.owner.unit));
+            assert_eq!(direct[1], value_text(&parent.descriptor.owner.module));
+            assert_eq!(direct[9], value_text("compiler-original"));
+            assert_eq!(
+                fields[11].as_array().unwrap().as_slice(),
+                std::slice::from_ref(expected_resolution),
+            );
+            let [historical] = fields[12].as_array().unwrap().as_slice() else {
+                panic!("the parent's Original must retain only its issued child");
+            };
+            let historical = historical.as_array().unwrap();
+            assert_eq!(
+                historical[2],
+                value_text(hex(&original.owner().module_version.0))
+            );
+            assert_eq!(historical[7], Value::Bytes(child.descriptor.id.0.to_vec()));
+            assert_eq!(historical[6], Value::Array(vec![Value::Integer(7.into())]));
         };
-        let admitted = preview(&compiler(&first)).unwrap();
-        let wire: Value =
-            ciborium::de::from_reader(std::fs::File::open(admitted.manifest).unwrap()).unwrap();
-        assert_eq!(
-            wire.as_array().unwrap()[11].as_array().unwrap().as_slice(),
-            std::slice::from_ref(expected_resolution)
-        );
+        assert!(original.original_native().group(11).is_some());
+        let parent_source = physical
+            .source_support(&BTreeSet::from([parent.descriptor.owner.clone()]))
+            .unwrap();
+        let parent_only = compiler(&parent_source);
+        for plan in [
+            parent_only.prepare_inspection(directory.path(), producer, None),
+            parent_only.prepare_compilation(directory.path(), producer),
+        ] {
+            check_manifest(&plan.unwrap().materialize(&mut resources).unwrap().manifest);
+        }
+
         let competing = compiler(&all);
         let refusal = competing
             .prepare_compilation_with_private_input(directory.path(), producer, None, None)
@@ -39659,24 +39685,28 @@ None,
             if owner == &child.descriptor.owner)),
             "unexpected ordinary compilation refusal: {refusal:?}"
         );
-        let ambiguous = preview(&competing).unwrap();
-        let wire: Value =
-            ciborium::de::from_reader(std::fs::File::open(&ambiguous.manifest).unwrap()).unwrap();
-        let fields = wire.as_array().unwrap();
-        assert_eq!(
-            fields[11].as_array().unwrap().as_slice(),
-            std::slice::from_ref(expected_resolution)
+        check_manifest(
+            &competing
+                .prepare_inspection(directory.path(), producer, None)
+                .unwrap()
+                .materialize(&mut resources)
+                .unwrap()
+                .manifest,
         );
-        let [historical] = fields[12].as_array().unwrap().as_slice() else {
-            panic!("the parent's Original must retain only its issued child");
+        let mut preview = |compiler: &ExactCompileContext| {
+            compiler
+                .prepare_activation_preview(directory.path(), producer, Value::Null, None)?
+                .materialize(&mut resources)
         };
-        let historical = historical.as_array().unwrap();
+        let admitted = preview(&compiler(&first)).unwrap();
+        let wire: Value =
+            ciborium::de::from_reader(std::fs::File::open(admitted.manifest).unwrap()).unwrap();
         assert_eq!(
-            historical[2],
-            value_text(hex(&original.owner().module_version.0))
+            wire.as_array().unwrap()[11].as_array().unwrap().as_slice(),
+            std::slice::from_ref(expected_resolution),
         );
-        assert_eq!(historical[6], Value::Array(vec![Value::Integer(7.into())]));
-        assert_eq!(historical[7], Value::Bytes(child.descriptor.id.0.to_vec()));
+        let ambiguous = preview(&competing).unwrap();
+        check_manifest(&ambiguous.manifest);
 
         let selection = ambiguous.fixture_physical_source_selection(&validation.inventory);
         let binder = &original
