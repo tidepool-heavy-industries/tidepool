@@ -4712,7 +4712,7 @@ mod tests {
         let campaign = TestCampaign::start().await;
         let backend = ShutdownCommands::new(true);
         let observed = backend.clone();
-        let controls_after_retry = campaign.run_scenario(|campaign| Box::pin(async move {
+        let (controls_after_retry, probes_after_retry) = campaign.run_scenario(|campaign| Box::pin(async move {
             admit_shutdown_command(campaign, backend.clone(), CommandLifetime::Run).await;
             let first = campaign.observe_shutdown().await.expect_err("run-owned cleanup initially refuses confirmation");
             assert_eq!(first.hosted, CampaignHostedJoin::Joined);
@@ -4729,18 +4729,19 @@ mod tests {
             assert!(retried.is_confirmed());
             let controls_after_retry = backend.backend.control_count();
             assert!((2..=3).contains(&controls_after_retry), "retirement retries cancellation only if cleanup is still uncertain; settlement can confirm it first");
-            controls_after_retry
+            let probes_after_retry = backend.cleanup_probes.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(probes_after_retry > probes_before_retry, "the retry must ask the backend for current cleanup evidence");
+            (controls_after_retry, probes_after_retry)
         })).await;
         assert_eq!(
             observed.backend.control_count(),
             controls_after_retry,
             "consuming shutdown does not recancel confirmed run cleanup"
         );
-        assert!(
-            observed
-                .cleanup_probes
-                .load(std::sync::atomic::Ordering::SeqCst)
-                > 0
+        assert_eq!(
+            observed.cleanup_probes.load(std::sync::atomic::Ordering::SeqCst),
+            probes_after_retry,
+            "consuming shutdown reuses confirmed cleanup evidence"
         );
     }
 }

@@ -2090,18 +2090,23 @@ impl Actor for RunControl {
                         .collect(),
                 );
             }
-            RunControlMessage::RetireRunResources { reply } => match &state.resource_retirement {
-                ResourceRetirement::Settled(outcome) => {
-                    let _ = reply.send(outcome.clone());
+            RunControlMessage::RetireRunResources { reply } => {
+                // Retry an uncertain observation. Confirmed resources have already
+                // left the owned set; concurrent requests join the same attempt.
+                if matches!(
+                    state.resource_retirement,
+                    ResourceRetirement::Available
+                        | ResourceRetirement::Settled(crate::CleanupComponentOutcome::Unconfirmed(_))
+                ) {
+                    state.resource_retirement = ResourceRetirement::Requested;
                 }
-                _ => {
+                if let ResourceRetirement::Settled(outcome) = &state.resource_retirement {
+                    let _ = reply.send(outcome.clone());
+                } else {
                     state.resource_waiters.push(reply);
-                    if matches!(state.resource_retirement, ResourceRetirement::Available) {
-                        state.resource_retirement = ResourceRetirement::Requested;
-                    }
                     state.start_resource_retirement();
                 }
-            },
+            }
             RunControlMessage::RunResourcesSettled { owner, outcomes } => {
                 let mut combined = crate::CleanupComponentOutcome::Confirmed;
                 for (id, outcome) in outcomes {
