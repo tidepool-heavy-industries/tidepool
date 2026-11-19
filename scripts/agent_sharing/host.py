@@ -214,6 +214,24 @@ def _key_path(session):
     return Path(os.environ["XDG_RUNTIME_DIR"]).resolve(strict=True) / (session + ".key")
 
 
+def _stage_project(workspace, files, deadline):
+    paths = {Path(".exomonad") / path: contents for path, contents in files.items()}
+    for path, contents in paths.items():
+        target = workspace / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(contents)
+    _git(workspace, "add", "--force", "--", *paths, deadline=deadline)
+    _git(workspace, "-c", "user.name=Persona Qualification", "-c", "user.email=trial@localhost",
+         "commit", "--quiet", "-m", "Stage Persona sharing pilot", deadline=deadline)
+    revision = _git(workspace, "rev-parse", "HEAD", deadline=deadline)
+    for path, expected in paths.items():
+        stored = _command(["git", "--no-replace-objects", "cat-file", "blob", f"{revision}:{path}"],
+                          workspace, subprocess.PIPE, None, deadline)
+        if stored != expected or (workspace / path).read_bytes() != expected:
+            raise ValueError(f"staged workspace differs from selected input {path}")
+    return revision
+
+
 def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path, config_sha256: str,
           deadline: float | None = None) -> dict:
     if deadline is None:
@@ -240,17 +258,11 @@ def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path
     authored = workspace / ".exomonad"
     if _git(authored / "workspace", "rev-parse", "HEAD", deadline=deadline) != selection["workspace"]:
         raise ValueError("scaffold installed another workspace pin")
-    for path, contents in files.items():
-        target = authored / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(contents)
-    (authored / "config.toml").write_text(project)
-    _git(workspace, "add", ".exomonad", deadline=deadline)
-    _git(workspace, "-c", "user.name=Persona Qualification", "-c", "user.email=trial@localhost",
-         "commit", "--quiet", "-m", "Stage Persona sharing pilot", deadline=deadline)
+    files[Path("config.toml")] = project.encode("utf-8")
+    revision = _stage_project(workspace, files, deadline)
     trial = {
         "scenario": scenario, "session": session, "base": selection["source"],
-        "pin": selection["workspace"], "workspace": _git(workspace, "rev-parse", "HEAD", deadline=deadline),
+        "pin": selection["workspace"], "workspace": revision,
         "exe": str(entry), "runtime_descriptor_sha256": selection["sha256"],
         "workspace_bundle_sha256": selection["workspace_bundle_sha256"],
         "port": port, "key": str(key),

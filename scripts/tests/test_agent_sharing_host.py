@@ -58,6 +58,21 @@ class HostDeadlineTests(unittest.TestCase):
             self.assertEqual(inputs[Path("config.toml")], b"selected config.toml\n")
             self.assertEqual(inputs[Path("prompts/base.md")], b"selected base.md\n")
 
+    def test_staged_commit_contains_selected_ignored_files_and_refuses_changed_contents(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            subprocess.run(["git", "init", "--quiet"], cwd=workspace, check=True)
+            (workspace / ".git/info/exclude").write_text(".exomonad/Persona/Trial.hs\n")
+            path = Path("Persona/Trial.hs")
+            contents = b"module Persona.Trial where\n"
+            revision = host._stage_project(workspace, {path: contents}, None)
+            stored = subprocess.check_output(["git", "cat-file", "blob", f"{revision}:.exomonad/{path}"],
+                                             cwd=workspace)
+            self.assertEqual(stored, contents)
+            (workspace / ".git/info/attributes").write_text("**/Trial.hs text eol=lf\n")
+            with self.assertRaisesRegex(ValueError, "staged workspace differs"):
+                host._stage_project(workspace, {path: contents + b"value = 42\r\n"}, None)
+
     def test_changed_provider_config_is_refused_before_workspace_creation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -105,6 +120,7 @@ class HostDeadlineTests(unittest.TestCase):
         with (patch.object(host, "_authored_inputs", return_value={Path("config.toml"): b""}),
               patch.object(host, "_package", return_value=selection),
               patch.object(host, "_project_config", return_value=""),
+              patch.object(host, "_stage_project", return_value="selected"),
               patch.object(host, "_git", return_value="selected"),
               patch.object(host, "_run", side_effect=launch)):
             with self.assertRaises(TimeoutError):
