@@ -1584,17 +1584,16 @@ fn retained_installer(
             "source owner snapshot changed before installer acquisition".into(),
         ));
     }
-    let fresh = if !completed
-        && matches!(storage, crate::SourceEntryStorage::FreshCompilation { .. })
-    {
-        Some(
-            prepare_frozen_production_entry(&sources, &original, &output, settlement).map_err(
-                |error| PreparationFailure::Compiler(PreparationCompilerFailure::new(&error)),
-            )?,
-        )
-    } else {
-        None
-    };
+    let fresh =
+        if !completed && matches!(storage, crate::SourceEntryStorage::FreshCompilation { .. }) {
+            Some(
+                prepare_frozen_production_entry(&sources, &original, &output, settlement).map_err(
+                    |error| PreparationFailure::Compiler(PreparationCompilerFailure::new(&error)),
+                )?,
+            )
+        } else {
+            None
+        };
     let loaded = match fresh {
         Some(loaded) => loaded,
         None => {
