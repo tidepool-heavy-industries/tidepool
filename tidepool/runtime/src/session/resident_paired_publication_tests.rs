@@ -3618,3 +3618,274 @@ fn expressions_allocate_no_bindings_across_publication_and_recovery() {
         }
     }
 }
+
+#[test]
+fn public_scoped_declarations_reuse_selected_originals_without_lexical_names() {
+    use crate::session::recovery_test_fixture::RecoveryFixture;
+    use crate::session::{
+        assemble_expression_module, insert_preamble_imports, run_inspections, run_turn,
+        ExpressionLift, InspectionQuery, InspectionRequest, InspectionResult, SourceImports,
+        TemplateSelector, TurnRequest, TurnResult, TurnTemplate,
+    };
+    use tidepool_effect::{EffectRunPolicy, LivePayloadPolicy};
+    use tidepool_testing::effect_surface::TestEffectSurface;
+    tidepool_testing::eval_harness::require_extract();
+    let effects = TestEffectSurface::minimal(&[]).unwrap();
+    let durable = tempfile::tempdir().unwrap();
+    let recovery = RecoveryFixture::create(durable.path());
+    let mut lib = SessionLib::open(
+        SessionId(4420),
+        &durable.path().join("compiler"),
+        ModuleEnv::standalone_default(),
+    )
+    .unwrap()
+    .with_validation_include(effects.include_paths().to_vec());
+    tidepool_testing::with_settlement(|report| recovery.attach_root(&mut lib, report)).unwrap();
+    let mut resident =
+        ResidentSession::unbootstrapped(frunk::HNil, QuietOutput, 1024 * 1024, Some(lib));
+    let public_lease = resident.mint_notebook_scope_with_lease(None).unwrap();
+    let public = public_lease.scope();
+    resident
+        .state
+        .initialize_durable_public_scope(super::exact_recovery_acceptance_tests::owner(1), public)
+        .unwrap();
+    let private = resident.state.mint_detached_scope(public).unwrap();
+    let source = resident
+        .adopt_initial_notebook_scope_with_source(private, Some(public_lease))
+        .unwrap();
+    let public_before = resident
+        .state
+        .public_visibility_snapshot_in(public)
+        .unwrap();
+    let original = source_action_with_original(
+        &mut resident,
+        source.original_source().clone(),
+        |resident, settlement| {
+            resident.define_scoped_in(
+                private,
+                &[include_str!("fixtures/recovery-original.hs")],
+                settlement,
+            )
+        },
+    )
+    .expect("public declaration API certifies its first original");
+    let original_owner = resident
+        .state
+        .lib()
+        .log
+        .certified_authored_at(original)
+        .unwrap()
+        .product()
+        .owner()
+        .clone();
+    let selected = resident.state.compile_view_in(private).unwrap();
+    assert!(selected
+        .exact_declaration_context()
+        .unwrap()
+        .lexical_graph()
+        .iter()
+        .all(|node| node.owner.module != original_owner.module));
+    let dependent = source_action_with_original(
+        &mut resident,
+        source.original_source().clone(),
+        |resident, settlement| {
+            resident.define_scoped_in(
+                private,
+                &[include_str!("fixtures/recovery-dependent.hs")],
+                settlement,
+            )
+        },
+    )
+    .expect("public declaration API reuses the selected original behind its lexical join");
+    let certificate = resident
+        .state
+        .lib()
+        .log
+        .certified_authored_at(dependent)
+        .unwrap();
+    assert!(certificate
+        .recovery_products()
+        .iter()
+        .any(|product| product.owner() == &original_owner));
+    let selected = resident.state.compile_view_in(private).unwrap();
+    let context = selected.exact_declaration_context().unwrap();
+    let original_root = context.authored_native_root(original.0).unwrap();
+    let dependent_root = context.authored_native_root(dependent.0).unwrap();
+    assert!(certificate
+        .artifact_view()
+        .dependencies()
+        .iter()
+        .any(|(from, to, edge)| {
+            *from == dependent_root
+                && *to == original_root
+                && matches!(
+                    edge,
+                    tidepool_toolchain::artifact_inventory::ArtifactDependency::NativeGroup { .. }
+                )
+        }));
+
+    let private_before = resident
+        .state
+        .public_visibility_snapshot_in(private)
+        .unwrap();
+    let high_water = resident.state.lib().generation();
+    let rejected = source_action_with_original(
+        &mut resident,
+        source.original_source().clone(),
+        |resident, settlement| {
+            resident.define_scoped_in(private, &["bad :: Int\nbad = True"], settlement)
+        },
+    )
+    .expect_err("ill-typed public declaration is refused during validation");
+    assert!(matches!(rejected, SessionError::ValidationFailed(_)));
+    assert_eq!(resident.state.lib().scope_tip(private), dependent);
+    assert!(resident.state.lib().generation() > high_water);
+    assert_eq!(
+        resident.state.public_visibility_snapshot_in(private),
+        Some(private_before)
+    );
+    assert!(resident
+        .state
+        .lib()
+        .current_decl_heads_in(private)
+        .iter()
+        .all(|(name, _)| name != "bad"));
+    assert_eq!(
+        resident.state.public_visibility_snapshot_in(public),
+        Some(public_before)
+    );
+
+    source_action_with_original(
+        &mut resident,
+        source.original_source().clone(),
+        |resident, settlement| {
+            resident.state.retract_many_in(
+                private,
+                &["answer".into(), "HiddenResult".into()],
+                settlement,
+            )
+        },
+    )
+    .unwrap();
+    let view = resident.state.compile_view_in(private).unwrap();
+    let context = view.exact_declaration_context().unwrap();
+    assert!(context
+        .recovery_products()
+        .iter()
+        .any(|product| product.owner() == &original_owner));
+    let imports = view.turn_imports(&SourceImports::new());
+    let include = view.include_paths(effects.include_paths());
+    let include = include.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+    let injected = view.injected_module_names();
+    let queries = [
+        InspectionQuery::TypeOf("recoveredAnswer (41 :: Int)".into()),
+        InspectionQuery::TypeOf("answer (41 :: Int)".into()),
+        InspectionQuery::TypeOf("(undefined :: HiddenResult)".into()),
+    ];
+    let inspected = tidepool_testing::with_settlement(|settlement| {
+        run_inspections(
+            InspectionRequest {
+                exact_context: view.exact_compile_context(),
+                preamble: effects.preamble(),
+                imports: &imports,
+                include: &include,
+                session_root: view.session_root(),
+                inject_modules: &injected,
+                queries: &queries,
+                effects: Some(&crate::session::HaskellTypeSource::from(effects.row())),
+            },
+            settlement,
+        )
+    })
+    .unwrap();
+    assert!(matches!(&inspected[0], InspectionResult::Type { display, .. } if display == "Int"));
+    assert!(
+        matches!(&inspected[1], InspectionResult::Rejected { diagnostic }
+            if diagnostic.contains("Variable not in scope: answer")),
+        "{:?}",
+        inspected[1],
+    );
+    assert!(
+        matches!(&inspected[2], InspectionResult::Rejected { diagnostic }
+            if diagnostic.contains("Not in scope: type constructor or class")
+                && diagnostic.contains("HiddenResult")),
+        "{:?}",
+        inspected[2],
+    );
+    let templates = vec![TurnTemplate {
+        kind: TemplateSelector::Expr,
+        source: assemble_expression_module(
+            &insert_preamble_imports(effects.preamble(), &imports),
+            "__result",
+            effects.row(),
+            "{{TURN}}",
+            ExpressionLift::Pure,
+        ),
+    }];
+    let TurnResult::Expr { compiled, .. } = tidepool_testing::with_settlement(|settlement| {
+        run_turn(
+            TurnRequest {
+                exact_context: view.exact_compile_context(),
+                session_id: Some(view.session()),
+                turn_text: "recoveredAnswer (41 :: Int)",
+                templates: &templates,
+                include: &include,
+                session_root: view.session_root(),
+                inject_modules: &injected,
+                gen: view.next_value_generation().0,
+                verdict: None,
+                retained_imports: &[],
+            },
+            settlement,
+        )
+    })
+    .unwrap() else {
+        panic!("dependent declaration must compile as a native expression");
+    };
+
+    resident
+        .set_actor_execution(
+            SessionRunContext {
+                lexical_scope: private,
+                ..SessionRunContext::ROOT
+            },
+            EffectRunPolicy::HandleOrSuspend,
+            LivePayloadPolicy::HASKELL_EFFECT_VALUE,
+        )
+        .unwrap();
+    assert!(compiled.ordinary_original_compile_input().is_none());
+    let unadmitted = source_action_with_original(
+        &mut resident,
+        source.original_source().clone(),
+        |resident, settlement| {
+            resident.run_with_sites(
+                "public_scoped_original_dependency",
+                compiled.code(),
+                settlement,
+            )
+        },
+    );
+    assert!(matches!(
+        unadmitted,
+        Err(ResidentError::Prepared(
+            PreparedRuntimeError::CertifiedTargetOwners { .. }
+        ))
+    ));
+
+    let recipe = InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    bootstrap_public_world_for(&mut resident, &recipe, &source, None);
+    let execution = begin_ephemeral_execution(&mut resident, &source);
+    execute_fixture_cell_for(
+        &mut resident,
+        &source,
+        &recipe,
+        &execution,
+        &include_str!("fixtures/guarded-integer-capture.hs")
+            .replace("__EXPRESSION__", "recoveredAnswer (41 :: Int)")
+            .replace("__EXPECTED__", "42"),
+    );
+}
