@@ -8278,6 +8278,33 @@ fn selected_authored_availability_preserves_exact_native_winner_histories() {
             .retain_offers(other.native_offers().iter().cloned())
             .unwrap();
         competing = competing.rebuild(|facts| facts.compiler_support = updated);
+        let has_own_offer = |context: &ExactDeclarationContext, artifact| {
+            context
+                .compiler_source_support()
+                .native_availability()
+                .issued_row(artifact)
+                .is_some_and(|row| row.has_own_offer())
+        };
+        assert!(has_own_offer(&competing, current_native));
+        assert!(!has_own_offer(&competing, competing_native));
+        let promoted = OriginalCompilerInputs::reuse_selected_authored(&competing)
+            .unwrap()
+            .unwrap();
+        let owner = identity("main", &module);
+        assert!(Arc::ptr_eq(
+            promoted
+                .compiler_roles()
+                .original_acquisition(&owner)
+                .unwrap(),
+            exact.compiler_roles().original_acquisition(&owner).unwrap(),
+        ));
+        let both = competing
+            .compiler_source_support()
+            .retain_normalized_availability(other.native_availability())
+            .unwrap();
+        competing = competing.rebuild(|facts| facts.compiler_support = both);
+        assert!(has_own_offer(&competing, current_native));
+        assert!(has_own_offer(&competing, competing_native));
         let error = OriginalCompilerInputs::reuse_selected_authored(&competing).unwrap_err();
         // Fallback chooses an exact carrier; merging selected Originals
         // above has its separate compiler-owner conflict.

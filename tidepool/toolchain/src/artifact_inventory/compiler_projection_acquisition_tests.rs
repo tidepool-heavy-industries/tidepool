@@ -323,6 +323,41 @@ fn authored_promotion_preserves_actual_offered_acquisition() {
                     .unwrap()
                     .retain_offers([offers[order[1]].clone()])
                     .unwrap();
+                let rooted = offers[order[0]];
+                let held = offers[order[1]];
+                let row = ambiguous
+                    .native_availability()
+                    .issued_row(original)
+                    .unwrap();
+                assert!(row.offers().any(|grant| grant.same_issuance(rooted)));
+                assert!(!row.offers().any(|grant| grant.same_issuance(held)));
+                assert!(ambiguous
+                    .native_offers()
+                    .iter()
+                    .any(|offer| offer.same_issuance(held)));
+                let automatic = ambiguous
+                    .promote_issued_authored_originals(&ambiguous, &owners)
+                    .unwrap();
+                assert!(Arc::ptr_eq(
+                    automatic
+                        .compiler_roles()
+                        .original_acquisition(owner)
+                        .unwrap(),
+                    rooted.original_acquisition(),
+                ));
+                let both = ambiguous
+                    .retain_normalized_availability(supports[order[1]].native_availability())
+                    .unwrap();
+                let row = both.native_availability().issued_row(original).unwrap();
+                for expected in [rooted, held] {
+                    assert!(row.offers().any(|grant| grant.same_issuance(expected)));
+                }
+                assert!(matches!(
+                    both.promote_issued_authored_originals(&both, &owners),
+                    Err(CompileError::ArtifactInventory(error))
+                        if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact }
+                            if artifact == original)
+                ));
                 let before = ambiguous.artifacts().capture_graph_selection();
                 assert!(
                     matches!(ambiguous.promote_issued_authored_originals(supports[offered], &owners),
