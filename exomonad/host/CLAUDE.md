@@ -40,6 +40,10 @@ The host publishes an immutable receipt for its exact issued generation before
 using the dedicated expected process exit. Systemd accepts that exit without
 crash/OOM failure coupling. Natural application completion publishes the same
 generation receipt with a distinct reason and retains process exit zero.
+A root-preparation failure before forest admission records the joined browser shutdown,
+compiler settlement and host lease release for its own epoch. The startup cause
+remains a failure. Schema 1 retains earlier termination reasons; readers without
+the new reason refuse its receipt.
 Canonical stop still validates the receipt, physical
 host lease release and compiler retirement independently. Retained actor cleanup
 keeps the final stop result failed while independent eligible owners settle.

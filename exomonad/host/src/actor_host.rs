@@ -1860,6 +1860,15 @@ async fn acknowledge_completed_run_release(
                 *retained = Some(runtime_error(detail));
             }
         }
+        HostCompletion::RootPreparationFailed { cleanup, .. } => {
+            if let Err(detail) =
+                await_host_lease_release(&mut released, APPLICATION_SHUTDOWN_TIMEOUT).await
+            {
+                cleanup.settlement = Component::Unconfirmed {
+                    detail: format!("{:?}; {detail}", cleanup.settlement),
+                };
+            }
+        }
         HostCompletion::IntentionalDrain { .. } => {}
     }
     Ok(outcome)
@@ -1996,7 +2005,7 @@ async fn run_owned(
         .await
         .map_err(|error| crate::exomonad::boot_stage_refusal("startup prerequisites", error))?;
     let run_journal_mode = JournalOpenMode::Resume;
-    let embedded_service = embedded_service::EmbeddedService::prepare_owned(
+    let mut embedded_service = embedded_service::EmbeddedService::prepare_owned(
         &run_root,
         settings,
         Arc::clone(&host_incarnation),
@@ -2011,8 +2020,6 @@ async fn run_owned(
     )
     .await
     .map_err(runtime_error)?;
-    #[cfg(test)]
-    let mut embedded_service = embedded_service;
     #[cfg(test)]
     if let Some(transport) = test_transport {
         embedded_service.set_test_transport(transport);
@@ -2038,17 +2045,8 @@ async fn run_owned(
         .and_then(|hooks| hooks.web_transport.take())
         .map(tidepool_handlers::WebHandler::with_transport)
         .unwrap_or(web);
-    let (
-        root,
-        CompiledRootMetadata {
-            source,
-            program,
-            child_session_factory,
-            image_registry,
-            recovery_store,
-        },
-    ) = exomonad_actor::CompilerPreparationOwner::new()
-        .prepare_resident_root(|settlement| {
+    let prepared =
+        exomonad_actor::CompilerPreparationOwner::new().prepare_resident_root(|settlement| {
             compile_root(
                 &config,
                 &config.run_directory,
@@ -2062,8 +2060,46 @@ async fn run_owned(
                 Some(startup_observation),
                 settlement,
             )
-        })
-        .map_err(crate::exomonad::HostCommandError::other)?;
+        });
+    let (
+        root,
+        CompiledRootMetadata {
+            source,
+            program,
+            child_session_factory,
+            image_registry,
+            recovery_store,
+        },
+    ) = match prepared {
+        Ok(root) => root,
+        Err(cause) => {
+            // The forest and its actors have not been admitted. The browser
+            // server and compiler preparation already have independent owners.
+            let preparation = cause
+                .cleanup()
+                .wait_for_settlement(APPLICATION_SHUTDOWN_TIMEOUT)
+                .await;
+            let applications = match embedded_service.shutdown().await {
+                Ok(()) => Component::Confirmed,
+                Err(detail) => Component::Unconfirmed { detail },
+            };
+            let settlement = if preparation.is_confirmed() {
+                Component::Confirmed
+            } else {
+                Component::Unconfirmed {
+                    detail: format!("root compiler preparation: {preparation:?}"),
+                }
+            };
+            return Ok(HostCompletion::RootPreparationFailed {
+                cleanup: DrainCleanup {
+                    forest: Vec::new(),
+                    applications,
+                    settlement,
+                },
+                cause: Box::new(cause),
+            });
+        }
+    };
     let prior_actor_records = actor_recovery.records().await?;
     let accepted_source = active_source_identity(&run_root, config.workspace_inputs.is_some())?;
     let bootstrap_identity = root

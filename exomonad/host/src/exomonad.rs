@@ -2742,6 +2742,34 @@ fn settle_host_completion(
     generation: u64,
 ) -> Result<(), HostCommandError> {
     match result {
+        Ok(host_shutdown::HostCompletion::RootPreparationFailed { cleanup, cause }) => {
+            let phase = RunPhase::Failed {
+                error: cause.to_string(),
+            };
+            if let Err(source) = write_host_terminal_status(options, generation, phase) {
+                return Err(HostCommandError::other(host_shutdown::PublicationFailure {
+                    stage: host_shutdown::PublicationStage::TerminalStatus,
+                    source,
+                    cleanup,
+                    retained: Some(cause),
+                }));
+            }
+            if let Err(source) = host_shutdown::publish_receipt(
+                &options.run_root,
+                &options.run_id,
+                generation,
+                host_shutdown::Termination::RootPreparationFailed,
+                cleanup.clone(),
+            ) {
+                return Err(HostCommandError::other(host_shutdown::PublicationFailure {
+                    stage: host_shutdown::PublicationStage::Receipt,
+                    source: source.into(),
+                    cleanup,
+                    retained: Some(cause),
+                }));
+            }
+            Err(HostCommandError::other(cause))
+        }
         Ok(host_shutdown::HostCompletion::Completed { cleanup }) => {
             match write_host_terminal_status(&options, generation, RunPhase::Exited) {
                 Err(source) => Err(HostCommandError::other(host_shutdown::PublicationFailure {

@@ -287,6 +287,21 @@ class OfflineTrial(unittest.TestCase):
         put(latest, {**get(self.shutdown), "host_generation": 2})
         self.verify("passed", "passed")
 
+    def test_failed_successor_preparation_confirms_only_its_cleanup(self):
+        put(self.epoch, {"version": 1, "last_incarnation": 2})
+        latest = self.shutdown.with_name("2.json")
+        stop_path = self.evidence / "stop.json"
+        stop = get(stop_path)
+        stop["result"]["value"]["cleanup"]["host_shutdown_receipt"] = str(latest)
+        put(stop_path, stop)
+        failed = {**get(self.shutdown), "host_generation": 2, "termination": "root_preparation_failed"}
+        put(latest, failed)
+        self.verify("invalid", "passed", "unknown")
+        failed["cleanup"]["forest"] = []
+        put(latest, failed)
+        result = self.verify("unavailable", "passed", "confirmed")
+        self.assertIn("before root admission", result["reason"])
+
     def test_pre_host_stop_may_confirm_cleanup_without_a_live_semantic_result(self):
         self.epoch.unlink()
         self.shutdown.unlink()

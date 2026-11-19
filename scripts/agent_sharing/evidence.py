@@ -146,14 +146,14 @@ def stop_evidence(root, admitted):
         cleanup = stop["cleanup"]
         if cleanup["outcome"] == "failed" and cleanup.get("compiler_owner"):
             owned(run_root, absolute(cleanup["compiler_owner"], "failed cleanup compiler owner"))
-            return "failed"
-        return "unknown"
+            return "failed", None
+        return "unknown", None
     cleanup = stop["cleanup"]
     owned(run_root, absolute(cleanup["compiler_owner"], "stopped compiler owner"))
     flags = [cleanup[key] for key in CLEANUP_FLAGS]
     require(all(type(flag) is bool for flag in flags), "invalid stop cleanup flags")
     if not all(flags):
-        return "failed"
+        return "failed", None
     path = cleanup.get("host_shutdown_receipt")
     # An absent run directory cannot witness an unissued epoch.
     run_root.stat()
@@ -161,17 +161,17 @@ def stop_evidence(root, admitted):
         epoch = read(owned(run_root, run_root / "host-incarnation.json"))
     except FileNotFoundError:
         if path is not None:
-            return "unknown"
+            return "unknown", None
         start = lifecycle(root, "init", admitted)
         if start.get("outcome") == "failed" and start["completed_action"] is None:
-            return "confirmed"
-        return "unknown"
+            return "confirmed", None
+        return "unknown", None
     require(set(epoch) == {"version", "last_incarnation"} and type(epoch["version"]) is int and epoch["version"] == 1,
             "invalid host incarnation record")
     generation = epoch["last_incarnation"]
     require(type(generation) is int and 0 < generation < 2**64, "invalid last issued host generation")
     if path is None:
-        return "unknown"
+        return "unknown", None
     path = owned(run_root, absolute(path, "host shutdown receipt"))
     match(path, run_root / "host-shutdown" / f"{generation}.json", "last issued shutdown receipt")
     receipt = read(path)
@@ -179,25 +179,29 @@ def stop_evidence(root, admitted):
     match(receipt["run"], admitted["run_id"], "host shutdown run")
     require(type(receipt["host_generation"]) is int, "invalid host shutdown generation")
     match(receipt["host_generation"], generation, "host shutdown generation")
-    require(receipt["termination"] in ("intentional_drain", "natural_completion"), "unknown host termination")
+    termination = receipt["termination"]
+    require(termination in ("intentional_drain", "natural_completion", "root_preparation_failed"),
+            "unknown host termination")
     outcome = receipt["cleanup"]
     components = [outcome["applications"], outcome["settlement"]]
     require(isinstance(outcome["forest"], list), "invalid host forest cleanup")
+    if termination == "root_preparation_failed":
+        require(not outcome["forest"], "root preparation failed after claimed forest admission")
     for row in outcome["forest"]:
         if row["outcome"] == "run_resources":
             components.append(row["cleanup"])
         elif row["outcome"] == "settled":
             components.extend(row[key] for key in ("hook", "realm", "children"))
         elif row["outcome"] in ("failed", "timed_out"):
-            return "failed"
+            return "failed", None
         else:
             raise ValueError("unknown host forest cleanup outcome")
     for component in components:
         require(component["outcome"] in ("confirmed", "unconfirmed", "unsupported"),
                 "unknown cleanup component outcome")
     if any(component["outcome"] != "confirmed" for component in components):
-        return "unknown"
-    return "confirmed"
+        return "unknown", None
+    return "confirmed", termination
 
 
 def problem(error):
@@ -234,7 +238,9 @@ def verify_trial(root: Path, admission: Path) -> dict:
     result.update(scenario=admitted["scenario"], run_id=admitted["run_id"])
     issues = []
     try:
-        result["cleanup"] = stop_evidence(root, admitted)
+        result["cleanup"], termination = stop_evidence(root, admitted)
+        if termination == "root_preparation_failed":
+            issues.append(("unavailable", "latest host failed before root admission"))
         if result["cleanup"] != "confirmed":
             issues.append(("cleanup_" + result["cleanup"], "host cleanup " + result["cleanup"]))
     except EVIDENCE_ERRORS as error:

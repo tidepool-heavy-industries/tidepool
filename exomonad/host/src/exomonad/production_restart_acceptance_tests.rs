@@ -480,6 +480,9 @@ impl Fixture {
         Self::with_initializer_pause(admit, false).await
     }
     async fn with_initializer_pause(admit: bool, pause: bool) -> Self {
+        Self::with_browser_address(admit, pause, "127.0.0.1:0".parse().unwrap()).await
+    }
+    async fn with_browser_address(admit: bool, pause: bool, listen: std::net::SocketAddr) -> Self {
         exomonad_node::systemd_slice::SystemdSlice::try_from(SLICE.to_owned())
             .unwrap()
             .current_membership()
@@ -536,7 +539,8 @@ impl Fixture {
         ] {
             std::fs::write(project.join(path), body).unwrap();
         }
-        let settings = crate::actor_host::test_campaign::hosted_test_settings(&files, 1);
+        let mut settings = crate::actor_host::test_campaign::hosted_test_settings(&files, 1);
+        settings.listen = listen;
         let account = include_str!("../actor_host/fixtures/saved-account-test.json").to_owned();
         for (path, text) in [
             (settings.credential_file.clone(), account.clone()),
@@ -1260,6 +1264,63 @@ async fn outer_host_before_launch_admission_is_nonrunnable_without_allocating_an
     assert!(refused.wait().await.success());
     assert!(!fixture.run.join("host-incarnation.json").exists());
     assert!(!fixture.run.join("launch.json").exists());
+}
+
+#[tokio::test]
+#[ignore = "requires the declared delegated user slice and isolated systemd service"]
+async fn failed_root_preparation_releases_browser_and_receipts_its_own_epoch() {
+    let listen = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let fixture = Fixture::with_browser_address(true, false, listen).await;
+    let _resources = ResourceService::start(fixture.root()).await;
+    let mut first = Process::start(fixture.root(), "fresh", None);
+    fixture.ready("fresh", &mut first).await;
+    first.stop().await;
+    let run_id = fixture
+        .run
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let (first_path, first_cleanup) = host_shutdown::read(&fixture.run, &run_id, 1).unwrap();
+    assert!(first_cleanup.is_confirmed());
+    let first_receipt = std::fs::read(first_path.clone()).unwrap();
+
+    // Replace the retained session directory with a file. The next root
+    // reaches compiler preparation but cannot open its recovery workspace.
+    let session = fixture.run.join("haskell-session");
+    std::fs::rename(&session, fixture.run.join("retained-session")).unwrap();
+    std::fs::write(&session, b"unavailable directory").unwrap();
+    let phase = "failed-preparation";
+    let provider = Arc::new(Provider {
+        root: fixture.root().to_owned(),
+        phase: phase.to_owned(),
+        calls: AtomicUsize::new(0),
+    });
+    let (hooks, _stop, _assembly) = HostTestHooks::external_provider(provider);
+    let error = host_with_test_hooks(
+        HostOptions {
+            run_id: run_id.clone(),
+            run_root: fixture.run.clone(),
+        },
+        hooks,
+        fixture.root().join("resources/resources.sock"),
+    )
+    .await
+    .expect_err("root preparation cannot open the retained session");
+    assert!(error.to_string().contains("compiler close:"), "{error}");
+    let (second_path, second_cleanup) = host_shutdown::read(&fixture.run, &run_id, 2).unwrap();
+    let second: Value = serde_json::from_slice(&std::fs::read(second_path).unwrap()).unwrap();
+    assert_eq!(second["termination"], "root_preparation_failed");
+    assert!(second_cleanup.is_confirmed(), "{second_cleanup:?}");
+    assert!(second_cleanup.forest.is_empty());
+    assert_eq!(std::fs::read(first_path).unwrap(), first_receipt);
+    crate::actor_host::HostIncarnationLease::verify_released(&fixture.run).unwrap();
+    let _released_browser = std::net::TcpListener::bind(listen).unwrap();
+    assert!(!evidence(fixture.root(), phase, "request-0.json").exists());
 }
 
 #[tokio::test]

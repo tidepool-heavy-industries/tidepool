@@ -93,6 +93,10 @@ impl DrainCleanup {
 /// A retained error continues to own its resources until the process exits.
 #[derive(Debug)]
 pub(crate) enum HostCompletion {
+    RootPreparationFailed {
+        cleanup: DrainCleanup,
+        cause: Box<dyn std::error::Error>,
+    },
     Completed {
         cleanup: DrainCleanup,
     },
@@ -131,6 +135,7 @@ impl HostCompletion {
     #[cfg(test)]
     pub fn into_cleanup_result(self) -> Result<(), Box<dyn std::error::Error>> {
         match self {
+            Self::RootPreparationFailed { cause, .. } => Err(cause),
             Self::Completed { cleanup } if cleanup.is_confirmed() => Ok(()),
             Self::Completed { .. } => {
                 Err(std::io::Error::other("natural host cleanup remains unconfirmed").into())
@@ -179,7 +184,8 @@ struct Receipt {
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Termination {
+pub(crate) enum Termination {
+    RootPreparationFailed,
     IntentionalDrain,
     NaturalCompletion,
 }
@@ -220,7 +226,7 @@ pub(crate) fn publish_natural(
     )
 }
 
-fn publish_receipt(
+pub(crate) fn publish_receipt(
     root: &Path,
     run: &str,
     generation: u64,
