@@ -1516,7 +1516,9 @@ impl AcceptedJoin {
         &self.input.reserved
     }
     /// Native entry symbols resolved by GHC from the selected export groups and instance dfuns.
-    pub(crate) fn implementation_roots(&self) -> &[tidepool_repr::execution_schema::SymbolIdentity] {
+    pub(crate) fn implementation_roots(
+        &self,
+    ) -> &[tidepool_repr::execution_schema::SymbolIdentity] {
         &self.outcome.implementation_roots
     }
 
