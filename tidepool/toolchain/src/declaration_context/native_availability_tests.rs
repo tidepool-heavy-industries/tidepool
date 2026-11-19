@@ -5191,7 +5191,9 @@ fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
         assert!(!preview.selected_native.advertised.0.contains_key(owner));
         for historical in &entries {
             assert!(preview
-                .selected_native
+                .inputs
+                .compiler()
+                .native_selection
                 .availability
                 .0
                 .contains_key(&historical.descriptor.id));

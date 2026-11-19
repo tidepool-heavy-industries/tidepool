@@ -5018,6 +5018,7 @@ impl NativeInputSelection {
     /// Availability is independent of executable demand, including Full with no roots.
     fn original_census_resolutions(
         &self,
+        physical: &RequestNativeAvailability,
         metadata: &CompilerArtifactMetadata,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<Value, CompileError> {
@@ -5028,8 +5029,7 @@ impl NativeInputSelection {
             let ArtifactPayload::Original(product) = &entry.payload else {
                 continue;
             };
-            let availability = self
-                .availability
+            let availability = physical
                 .0
                 .get(&entry.descriptor.id)
                 .ok_or_else(|| failure("transported census original lacks its availability"))?;
@@ -5079,9 +5079,6 @@ impl NativeInputSelection {
                             .0
                             .get(&required)
                             .is_some_and(|rows| rows.len() > 1)
-                            && metadata.entries.get(&required).is_some_and(|entry| {
-                                matches!(entry.payload, ArtifactPayload::Canonical(_))
-                            })
                         {
                             // This retained caller imports an exact historical body.
                             // Preparing new code from Core cannot satisfy that import.
@@ -5556,46 +5553,102 @@ impl NativeCompilerTransport {
         purpose: FiniteCompilerPurpose,
     ) -> Result<Self, CompileError> {
         let compiler = inputs.compiler();
-        let advertised = match purpose {
-            FiniteCompilerPurpose::Compilation => {
-                compiler.native_selection.candidates.select_all()?
+        let candidates = &compiler.native_selection.candidates;
+        let availability = &compiler.native_selection.availability;
+        let (selected_native, metadata) = match purpose {
+            FiniteCompilerPurpose::ActivationPreview
+                if candidates.0.values().any(|bodies| bodies.len() > 1) =>
+            {
+                Self::rooted_preview_inputs(&inputs)?
             }
-            FiniteCompilerPurpose::Inspection => AdvertisedNativeOriginals::default(),
-            FiniteCompilerPurpose::ActivationPreview => {
-                // Each ambiguous owner can use only the defining Core selected by
-                // the activating execution. The worker prepares reached binders
-                // and certifies their new native product against those same seals.
-                compiler
-                    .native_selection
-                    .candidates
-                    .select_finite(|owner| {
-                        let Some(entry) = compiler.metadata.entries.get(owner) else {
-                            return false;
-                        };
-                        let Some(role) = inputs.context().compiler_roles().get(owner) else {
-                            return false;
-                        };
-                        role.original().is_none()
-                            && compiler.compiler_source_support().same_interface_binding(
-                                inputs.context().compiler_source_support(),
-                                owner,
-                                entry.descriptor.id,
-                            )
-                            && matches!(&entry.payload, ArtifactPayload::Canonical(interface)
-                            if interface.can_prepare_original_from_core())
-                    })?
+            _ => {
+                let advertised = match purpose {
+                    FiniteCompilerPurpose::Inspection => AdvertisedNativeOriginals::default(),
+                    _ => candidates.select_all()?,
+                };
+                let metadata = Self::metadata_for(compiler, &advertised);
+                (
+                    SelectedNativeInputs {
+                        availability: availability.clone(),
+                        advertised,
+                    },
+                    metadata,
+                )
             }
-        };
-        let metadata = Self::metadata_for(compiler, &advertised);
-        let selected_native = SelectedNativeInputs {
-            availability: compiler.native_selection.availability.clone(),
-            advertised,
         };
         Ok(Self {
             inputs,
             selected_native,
             metadata,
         })
+    }
+
+    fn rooted_preview_inputs(
+        inputs: &ExactRequestInputs,
+    ) -> Result<(SelectedNativeInputs, Arc<CompilerArtifactMetadata>), CompileError> {
+        let compiler = inputs.compiler();
+        let candidates = &compiler.native_selection.candidates;
+        let mut roots = BTreeSet::new();
+        for owner in candidates.0.keys() {
+            let entry = &compiler.metadata.entries[owner];
+            let role = inputs.context().compiler_roles().get(owner);
+            let can_prepare = role.is_some_and(|role| role.original().is_none())
+                && compiler.compiler_source_support().same_interface_binding(
+                    inputs.context().compiler_source_support(),
+                    owner,
+                    entry.descriptor.id,
+                )
+                && matches!(&entry.payload, ArtifactPayload::Canonical(interface)
+                    if interface.can_prepare_original_from_core());
+            if !can_prepare {
+                if let Some(id) = candidates.require_unique(owner)? {
+                    roots.insert(id);
+                }
+            }
+        }
+        let operation =
+            tidepool_repr::execution_schema::InventoryOperation::new(Default::default());
+        let availability = compiler.native_selection.availability.for_compiler_roots(
+            compiler.compiler_source_support().compiler_roles(),
+            compiler.artifacts(),
+            &roots,
+            NativeDemandBudget(Some(&operation)),
+            &mut Default::default(),
+        )?;
+        let mut advertised = imbl::OrdMap::new();
+        for row in availability.rows() {
+            let owner = &row.original.descriptor.owner;
+            let id = row.original_artifact_id();
+            if !candidates.0.get(owner).is_some_and(|ids| ids.contains(&id))
+                || advertised
+                    .insert(owner.clone(), id)
+                    .is_some_and(|previous| previous != id)
+            {
+                return Err(admission_failure(
+                    ArtifactInventoryFailure::NativeOwnerAmbiguity {
+                        owner: owner.clone(),
+                    },
+                ));
+            }
+        }
+        let metadata = Self::metadata_for(
+            compiler,
+            &AdvertisedNativeOriginals(Arc::new(advertised.clone())),
+        );
+        // A fixed parent edge grants the named group to that parent. A fresh
+        // renderer use must still have an independently unambiguous direct body.
+        for (owner, bodies) in candidates.0.iter() {
+            if bodies.len() > 1 {
+                advertised.remove(owner);
+            }
+        }
+        Ok((
+            SelectedNativeInputs {
+                availability,
+                advertised: AdvertisedNativeOriginals(Arc::new(advertised)),
+            },
+            metadata,
+        ))
     }
 
     #[cfg(test)]
@@ -19034,8 +19087,7 @@ impl PreparedNativeCompilerTransport {
                             .filter(|group| independent && group.owner() == owner)
                             .map(PendingCertifiedGroup::group)
                             .collect::<Vec<_>>();
-                        let availability =
-                            compiler.native_selection.availability.0[&selected].as_ref();
+                        let availability = selected_native.availability.0[&selected].as_ref();
                         let mode = match &availability.mode {
                             NativeTransportMode::Full => Value::Array(vec![text("full-carrier")]),
                             NativeTransportMode::IssuedGroups => Value::Array(vec![
@@ -19137,9 +19189,11 @@ impl PreparedNativeCompilerTransport {
             }
         };
         let published = context.published_scope_value()?;
-        let original_resolutions = compiler
-            .native_selection
-            .original_census_resolutions(metadata, &operation)?;
+        let original_resolutions = compiler.native_selection.original_census_resolutions(
+            &selected_native.availability,
+            metadata,
+            &operation,
+        )?;
         let generated_scaffold_imports = inputs
             .protected_scaffold
             .native
