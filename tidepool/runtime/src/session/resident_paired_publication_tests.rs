@@ -672,13 +672,37 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
         .native_source_products()
         .unwrap();
     let linked = products.linked_native_target().unwrap();
+    assert!(original.is_recovered_birth_of(&accepted_selection));
+    let history = &reopened.state.lib().tips[&execution.private_scope()].native_sources;
+    let live_publication = [publication.publication()];
+    let mut checked = false;
+    for acquired in linked.acquired() {
+        let tidepool_toolchain::artifacts::PhysicalNativeGroup::Historical(group) =
+            products.physical_group_for(linked, &acquired).unwrap()
+        else {
+            continue;
+        };
+        if group.sites().next().is_some() && group.supplied_by(&original) {
+            assert!(Arc::ptr_eq(
+                history
+                    .select(&group, &restored)
+                    .original()
+                    .unwrap()
+                    .unwrap(),
+                recovered_issuer.original_source(),
+            ));
+            assert!(history
+                .select(&group, &live_publication)
+                .original()
+                .unwrap()
+                .is_none());
+            checked = true;
+            break;
+        }
+    }
     assert!(
-        linked.acquired().any(|acquired| matches!(
-            products.physical_group_for(linked, &acquired),
-            Ok(tidepool_toolchain::artifacts::PhysicalNativeGroup::Historical(group))
-                if group.sites().next().is_some() && group.supplied_by(&original)
-        )),
-        "recovered execution must install a protected group from its actual publication"
+        checked,
+        "recovered execution installs a protected group from its actual publication"
     );
 }
 
