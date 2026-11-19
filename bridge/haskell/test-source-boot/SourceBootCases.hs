@@ -4125,6 +4125,10 @@ originalProjectionProductsWithRequest compiler work request = do
   unless (requireOriginalExecutableGlobals pairedEnv incompleteBinders
       (programGlobals safeProgram) == Right ()) $
     fail "unselected unavailable home owner rejected an independent executable"
+  siblingProgram <- either (fail . show) pure (projectPrepared pairedContext [ownerModule])
+  unless (requireOriginalExecutableGlobals pairedEnv incompleteBinders
+      (programGlobals siblingProgram) == Right ()) $
+    fail "a withdrawn module's independent root acquired its sibling's unavailable HOME dependency"
   bad <- findBinder ownerModule "bad"
   badProgram <- either (fail . show) pure
     (projectPrepared (pairedContext {projectionEntry = bad}) [ownerModule])
