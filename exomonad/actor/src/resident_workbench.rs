@@ -9840,7 +9840,6 @@ where
                                     settlement.acknowledge_restoration(entry);
                                 }
                             });
-                            drop(notebook_settlements);
                             child_cleanup.settle_notebook_registry(&disposition);
                         }
                         Settlement::Retire {
