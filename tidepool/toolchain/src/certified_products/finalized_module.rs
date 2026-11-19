@@ -1460,14 +1460,38 @@ pub(super) fn fixture_interface(
         },
     )
     .unwrap();
+    let mut validation = PackageInterfaceValidation::default();
+    let roots = crate::recovery_artifacts::validate_package_imports_with_validation(
+        &package_imports,
+        unit,
+        module,
+        &receipt.interface.sha256,
+        Path::new("module.hi.packages"),
+        &mut validation,
+    )
+    .unwrap();
+    let witnesses = roots
+        .into_iter()
+        .map(|(owner, (selected_path, seal))| {
+            (
+                owner,
+                PackageInterfaceWitness {
+                    selected_path,
+                    sha256: crate::execution_source::parse_digest(&seal).unwrap(),
+                },
+            )
+        })
+        .collect();
+    let custody =
+        PackageInterfaceCustody::capture_verified_packages(&witnesses, &mut validation).unwrap();
     recover_interface(
         producer,
         certificate,
         interface,
         package_imports,
         core,
-        &fixture_empty_package_interfaces(),
-        &mut PackageInterfaceValidation::default(),
+        &custody,
+        &mut validation,
     )
     .unwrap()
 }
