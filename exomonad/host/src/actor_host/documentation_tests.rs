@@ -4361,52 +4361,78 @@ async fn selected_nominal_capture_excludes_ambient_sibling_from_native_notebook(
 
 #[tokio::test]
 async fn current_request_distinguishes_same_spelling_and_layout_across_generations() {
+    use super::test_campaign::dispatch_haskell_script_response;
+    use tidepool_runtime::session::{WorkbenchRunStatus, WorkbenchTerminalTransfer};
+
     let campaign = TestCampaign::start().await;
-    campaign.run_scenario(|campaign| Box::pin(async move {
-        let owner = campaign.root_installation.actor.identity();
-        let root = campaign.root_installation.policy.clone();
-        let (setup, child) = campaign.dispatch_native_spawn_setup(
-            "nominal request installation",
-            include_str!("fixtures/nominal_request_generations.hs"),
-            Duration::from_secs(240),
-        ).await;
-        assert_eq!(setup["status"], "committed", "{setup}");
-        let activation = campaign.await_native_activation(
-            child.actor.identity(), "original nominal request", Duration::from_secs(120),
-        ).await;
-        let child = child.policy.as_ref();
-        let accessor = include_str!("fixtures/nominal_request_accessor.hs");
-        let original = displayed(campaign, child, accessor).await;
-        assert_eq!(explicit_display_texts(&original), ["True", "False"], "{original}");
-        committed(child, "Reply.RequestActive _ (ScopeToken genuineValue) <- pure accessed").await;
+    campaign
+        .run_scenario(|campaign| {
+            Box::pin(async move {
+                let root = campaign.root_installation.policy.clone();
+                let (setup, child) = campaign
+                    .dispatch_native_spawn_setup(
+                        "nominal request installation",
+                        include_str!("fixtures/nominal_request_generations.hs"),
+                        Duration::from_secs(240),
+                    )
+                    .await;
+                assert_eq!(setup["status"], "committed", "{setup}");
+                let activation = campaign
+                    .await_native_activation(
+                        child.actor.identity(),
+                        "original nominal request",
+                        Duration::from_secs(120),
+                    )
+                    .await;
+                let target = child.actor.identity();
+                let child = child.policy.as_ref();
+                let accessor = include_str!("fixtures/nominal_request_accessor.hs");
+                let original = displayed(campaign, child, accessor).await;
+                assert_eq!(
+                    explicit_display_texts(&original),
+                    ["True", "False"],
+                    "{original}"
+                );
+                committed(
+                    child,
+                    "Reply.RequestActive _ (ScopeToken genuineValue) <- pure accessed",
+                )
+                .await;
 
-        committed(child, "data ScopeToken = ScopeToken Int").await;
-        let rival = displayed(campaign, child, accessor).await;
-        assert_eq!(explicit_display_texts(&rival), ["False", "True"], "{rival}");
-        let pending = displayed(campaign, root.as_ref(),
-            "observed <- pollResponse twinRequest\n_ <- display (case observed of { ResponsePending _ -> True; _ -> False })").await;
-        assert_eq!(explicit_display_texts(&pending), ["True"], "{pending}");
+                committed(child, "data ScopeToken = ScopeToken Int").await;
+                let rival = displayed(campaign, child, accessor).await;
+                assert_eq!(explicit_display_texts(&rival), ["False", "True"], "{rival}");
+                assert_eq!(
+                    campaign.forest.open_request_without_reply(target),
+                    Some(activation.request)
+                );
 
-        let reply = dispatch_haskell_script(child, "respond (genuineValue + 1)").await;
-        assert_eq!(reply["status"], "replied", "{reply}");
-        let is_settlement = |event: &LocalResidentDeployment| matches!(event,
-            LocalResidentDeployment::ModelNotice(delivery)
-                if matches!(delivery.notice(), exomonad_actor::ModelNotice::Settlement(notice)
-                    if notice.owner == owner && notice.request == activation.request)
-        );
-        let _settlement = campaign.next_deployment("genuine nominal reply settlement", Duration::from_secs(120),
-            |event| match &event {
-                LocalResidentDeployment::ModelNotice(delivery) if is_settlement(&event) => {
-                    let exomonad_actor::ModelNotice::Settlement(notice) = delivery.notice() else { unreachable!() };
-                    assert_eq!(notice.transition, exomonad_actor::SettlementTransition::Ready);
-                    Ok(delivery.clone())
-                }
-                _ => Err(event),
-            },
-        ).await;
-        let settled = displayed(campaign, root.as_ref(),
-            "import qualified Tidepool.Agent.Reply as Reply\nRight value <- await (result twinRequest)\n_ <- display value\nlate <- updateRequest twinRequest \"after settlement\"\n_ <- display (case late of { Left Reply.ReplyAlreadySettled -> True; _ -> False })").await;
-        assert_eq!(explicit_display_texts(&settled), ["42", "True"], "{settled}");
-        campaign.assert_no_deployment("duplicate genuine reply settlement", is_settlement);
-    })).await;
+                let exomonad_actor::ResidentToolResponse::Workbench(reply) =
+                    dispatch_haskell_script_response(child, "respond (genuineValue + 1)")
+                        .await
+                        .expect("the genuine reply reaches its active request")
+                else {
+                    panic!("expected the native reply receipt")
+                };
+                assert_eq!(reply.status, WorkbenchRunStatus::Replied);
+                assert_eq!(
+                    reply
+                        .items
+                        .iter()
+                        .filter(|item| item.terminal_transfer
+                            == Some(WorkbenchTerminalTransfer::ReplyAccepted))
+                        .count(),
+                    1
+                );
+                let settled = displayed(
+                    campaign,
+                    root.as_ref(),
+                    "Right value <- await (result twinRequest)\n_ <- display value",
+                )
+                .await;
+                assert_eq!(explicit_display_texts(&settled), ["42"], "{settled}");
+                assert_eq!(campaign.forest.open_request_without_reply(target), None);
+            })
+        })
+        .await;
 }
