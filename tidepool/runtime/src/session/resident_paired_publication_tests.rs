@@ -620,11 +620,19 @@ fn atomic_initial_source_world_recovers_its_generation_zero_selection() {
     assert_eq!(reopened.public_visibility_snapshot_in(scope), before);
     assert!(selected(&reopened)[0].origin.is_none());
 
-    let abandoned = reopened
+    let fenced = reopened
         .begin_durable_public_bootstrap(owner.clone(), scope)
         .unwrap();
-    drop((abandoned, receipt.clone()));
+    let fence = recovered_issuer.source_admission().fence().unwrap();
+    assert!(matches!(
+        reopened.publish_recovered_source_bootstrap(fenced, receipt.clone()),
+        Err(SessionError::SourceAdmission(
+            SourceAdmissionError::Closed { .. }
+        ))
+    ));
+    assert_eq!(reopened.public_visibility_snapshot_in(scope), before);
     assert!(selected(&reopened)[0].origin.is_none());
+    fence.reopen(recovered_issuer.original_source()).unwrap();
 
     let bootstrap = reopened
         .begin_durable_public_bootstrap(owner.clone(), scope)
