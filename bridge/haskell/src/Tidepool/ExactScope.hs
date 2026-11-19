@@ -2458,7 +2458,9 @@ worldObservationRequestTypes (WorldObservationScaffold _ _ _ request _) = reques
 worldObservationInputType :: WorldObservationScaffold -> Maybe CheckedSignature
 worldObservationInputType (WorldObservationScaffold _ _ _ _ input) = input
 
-data WorldDeclarationSurface = WorldDeclarationSurface ScopeInterfaceInput [DeclarationExport]
+-- Installed references authenticate the full interface binding. Its hydrated
+-- GHC exports supply their surface; a producer-offered vector must also match.
+data WorldDeclarationSurface = WorldDeclarationSurface ScopeInterfaceInput (Maybe [DeclarationExport])
 
 worldInputsLexicalSurface :: WorldInputFacts -> WorldLexicalSurface
 worldInputsLexicalSurface = ownedWorldInputsLexicalSurface
@@ -2480,7 +2482,7 @@ worldLexicalCharge (WorldLexicalSurface _ _ _ _ charge) = charge
 worldDeclarationInterface :: WorldDeclarationSurface -> ExactIfaceArtifact
 worldDeclarationInterface (WorldDeclarationSurface (ScopeInterfaceInput (artifact,_,_) _) _) = artifact
 
-worldDeclarationExports :: WorldDeclarationSurface -> [DeclarationExport]
+worldDeclarationExports :: WorldDeclarationSurface -> Maybe [DeclarationExport]
 worldDeclarationExports (WorldDeclarationSurface _ exports) = exports
 
 -- Current occurrence selection is distinct from the referenced row's owner.
@@ -2867,7 +2869,7 @@ hydrateWorldDeclarationInputs owner initialInputs initialEnv facts = do
             let hydrated = hydratedExactEnvironment ownerInputs
             actual <- interfaceExports hydrated (worldTypeEntryInterface entry)
             let exports = normalizeDeclarationExports actual
-            pure $ if exports == normalizeDeclarationExports (worldDeclarationExports offered)
+            pure $ if maybe True ((== exports) . normalizeDeclarationExports) (worldDeclarationExports offered)
               then Right (hydrated,closure,VerifiedWorldDeclarationSurface artifact exports (Map.elems entries) (hydratedExactInputs ownerInputs) : verified)
               else Left "world declaration exports differ from its selected exact interface"
 
@@ -3813,10 +3815,14 @@ readWorldLexicalSurface :: Map.Map BS.ByteString BS.ByteString -> BS.ByteString
   -> WorldPrimaryFacts -> IO WorldLexicalSurface
 readWorldLexicalSurface frontier root primary = do
   body <- maybe (worldCorrupt "compiler world lexical surface is absent") pure (Map.lookup root frontier)
-  (imports,selected,offeredProjections,observation) <- decodeWorldBytes (decodeSurface body) body
-  declaration <- traverse (admit False) selected
-  projections <- traverse (admit True) offeredProjections
-  let exports = concatMap worldDeclarationExports (maybe projections (: projections) declaration)
+  (imports,selected,offeredProjections,installed,observation) <- decodeWorldBytes (decodeSurface body) body
+  declaration <- traverse (admitOffered False) selected
+  observed <- traverse (admitOffered True) offeredProjections
+  installedRows <- traverse admitInstalled installed
+  let offered = maybe observed (: observed) declaration
+      offeredOwners = Set.fromList [key | (key,_,_) <- maybe offeredProjections (: offeredProjections) selected]
+      projections = observed ++ [row | ((key,_,_),row) <- zip installed installedRows, Set.notMember key offeredOwners]
+      exports = concat [values | value <- offered, Just values <- [worldDeclarationExports value]]
       entries = 1 + toInteger (length projections) + toInteger (length imports) + toInteger (length exports)
         + sum [toInteger (length (exportChildren value)) | value <- exports]
         + maybe 0 (\value -> 1 + toInteger (length (worldObservationImports value))) observation
@@ -3824,13 +3830,20 @@ readWorldLexicalSurface frontier root primary = do
     (worldCorrupt "compiler world lexical retention count exceeds host range")
   pure (WorldLexicalSurface imports declaration projections observation (toInteger (BS.length body),fromInteger entries))
   where
-    admit protected (owner,interface,encodedExports) = do
-      association <- maybe (worldCorrupt "world declaration facade has no primary selected role") pure
-        (Map.lookup owner (worldPrimarySelected primary))
+    admitOffered protected (owner,interface,encodedExports) = do
+      association <- lookupAssociation owner
       unless (fst (worldPrimaryInterfaceBinding association) == interface)
         (worldCorrupt "world declaration facade has another selected interface artifact")
       exports <- either worldCorrupt pure (decodeDeclarationExports encodedExports)
-      case worldPrimaryRow association of
+      admitRow protected owner association (Just exports)
+    admitInstalled (owner,artifact,selection) = do
+      association <- lookupAssociation owner
+      case worldPrimaryBinding association of
+        WorldInterfaceOnly binding | binding == (artifact,selection) -> admitRow True owner association Nothing
+        _ -> worldCorrupt "installed declaration facade differs from its selected interface-only binding"
+    lookupAssociation owner = maybe (worldCorrupt "world declaration facade has no primary selected role") pure
+      (Map.lookup owner (worldPrimarySelected primary))
+    admitRow protected owner association exports = case worldPrimaryRow association of
         row@(ScopeInterfaceInput (artifact,_,_) evidence) -> do
           when (protected && evidence /= LexicalJoinEvidence)
             (worldCorrupt "protected declaration facade lacks its selected lexical Join")
@@ -3840,11 +3853,11 @@ readWorldLexicalSurface frontier root primary = do
     decodeSurface body = do
       count <- decodeListLenCanonical
       magic <- decodeStringCanonical
-      unless ((count == 4 && magic == "TPCWLEX2") || (count == 5 && magic == "TPCWLEX3"))
+      unless ((count,magic) `elem` [(4,"TPCWLEX2"),(5,"TPCWLEX3"),(6,"TPCWLEX4")])
         (fail "unsupported compiler world lexical surface")
       imports <- importSpecs body
       unless (all completeImport imports) (fail "published compiler imports require complete import lines")
-      selected <- optional decodeDeclaration
+      selected <- optional (decodeDeclaration decodeBytesCanonical)
       observation <- optional $ do
         worldArray 4
         profile <- decodeWordCanonical >>= \case
@@ -3858,28 +3871,38 @@ readWorldLexicalSurface frontier root primary = do
           >>= pure . maybe (Nothing,Nothing) id
         pure (WorldObservationScaffold profile fragment staticImports request input)
       offeredProjections <- if count == 4 then pure [] else do
-        rows <- worldFactList (BS.length body) decodeDeclaration
-        when (null rows) (fail "empty protected declaration projection")
+        rows <- worldFactList (BS.length body) (decodeDeclaration decodeBytesCanonical)
+        when (count == 5 && null rows) (fail "empty protected declaration projection")
         worldStrictlyOrdered "unordered or repeated protected declaration owners" [owner | (owner,_,_) <- rows]
         let protected = maybe [] worldObservationImports observation
         unless (all (\((_,name),_,_) -> name `elem` protected) rows)
           (fail "declaration facade lacks its protected source import")
         pure rows
-      let canonical = toStrictByteString (E.encodeListLen (fromIntegral count) <> E.encodeString magic
+      installed <- if count < 6 then pure [] else do
+        rows <- worldFactList (BS.length body) (decodeDeclaration rawWorldDigestCanonical)
+        when (null rows) (fail "empty installed declaration projection")
+        worldStrictlyOrdered "unordered or repeated installed declaration owners" [owner | (owner,_,_) <- rows]
+        let sourceImports = Set.fromList imports
+        unless (all (\((_,name),_,_) -> Set.member ("import " ++ name) sourceImports) rows)
+          (fail "installed declaration facade lacks its published source import")
+        pure rows
+      let encodeRows rows = E.encodeListLen (fromIntegral (length rows)) <> foldMap encodeDeclaration rows
+          canonical = toStrictByteString (E.encodeListLen (fromIntegral count) <> E.encodeString magic
             <> encodeImports imports <> maybe E.encodeNull encodeDeclaration selected
             <> maybe E.encodeNull encodeObservation observation
-            <> (if count == 4 then mempty else E.encodeListLen (fromIntegral (length offeredProjections)) <> foldMap encodeDeclaration offeredProjections))
+            <> (if count == 4 then mempty else encodeRows offeredProjections)
+            <> (if count < 6 then mempty else encodeRows installed))
       unless (canonical == body) (fail "world lexical surface must be canonical CBOR")
-      pure (imports,selected,offeredProjections,observation)
-    decodeDeclaration = do
+      pure (imports,selected,offeredProjections,installed,observation)
+    decodeDeclaration lastField = do
       worldArray 4
       unit <- T.unpack <$> worldBindingText
       name <- T.unpack <$> worldBindingText
       artifact <- rawWorldDigestCanonical
-      exports <- decodeBytesCanonical
-      pure ((unit,name),artifact,exports)
-    encodeDeclaration ((unit,name),artifact,exports) = E.encodeListLen 4 <> E.encodeString (T.pack unit)
-      <> E.encodeString (T.pack name) <> E.encodeBytes artifact <> E.encodeBytes exports
+      value <- lastField
+      pure ((unit,name),artifact,value)
+    encodeDeclaration ((unit,name),artifact,value) = E.encodeListLen 4 <> E.encodeString (T.pack unit)
+      <> E.encodeString (T.pack name) <> E.encodeBytes artifact <> E.encodeBytes value
     optional :: Decoder s value -> Decoder s (Maybe value)
     optional decoder = peekTokenType >>= \case
       TypeNull -> decodeNull >> pure Nothing
