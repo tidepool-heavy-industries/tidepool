@@ -220,7 +220,11 @@ async fn ordinary_command_report_skips_unrequested_source_probe() {
 
 #[tokio::test]
 async fn structured_bash_uses_compiled_handler_and_shared_command_owner() {
-    let campaign = TestCampaign::start_with_shell().await;
+    let campaign = TestCampaign::start_with_config(
+        |admission| admission,
+        super::test_campaign::configure_shell_notebook_workspace,
+    )
+    .await;
     campaign.run_scenario(|campaign| Box::pin(async move {
     let policy = campaign.root_installation.policy.clone();
     assert!(policy.tools().iter().any(|tool| matches!(tool,
@@ -569,6 +573,13 @@ async fn structured_bash_oversized_output_retains_a_real_job() {
                 *backend.stdout.lock() = format!("BEGIN\n{}\nEND\n", "λ".repeat(32_000));
                 backend.finish.send_replace(true);
                 let policy = campaign.root_installation.policy.clone();
+                let rejected = policy.dispatch_boxed(ToolInvocation {
+                    context: None,
+                    name: exomonad_actor::HASKELL_TOOL.into(),
+                    arguments: ToolArguments::Raw("pure ()".into()),
+                }).await.expect_err("the shell-only surface must refuse notebook cells");
+                assert!(matches!(&rejected, exomonad_actor::ResidentToolError::InvalidInvocation(detail)
+                    if detail == &format!("unknown actor tool {:?}", exomonad_actor::HASKELL_TOOL)), "{rejected}");
                 let running = tokio::spawn(policy.dispatch_boxed(ToolInvocation {
                     context: None,
                     name: "bash".into(),

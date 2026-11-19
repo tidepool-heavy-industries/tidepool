@@ -1188,22 +1188,7 @@ async fn execute_resident_shell(
 async fn embedded_host_hands_out_and_executes_the_resident_command_backend() {
     let campaign = TestCampaign::start_with_config(
         |admission| admission,
-        |config| {
-            super::test_campaign::configure_command_path(config);
-            let authored = config.workspace.join(".exomonad");
-            std::fs::create_dir_all(&authored).unwrap();
-            std::fs::write(
-                authored.join("AgentSpec.hs"),
-                tidepool_testing::fixture_source(
-                    "exomonad/host/src/actor_host/fixtures/retained_shell_agent_spec.hs",
-                ),
-            )
-            .unwrap();
-            crate::exomonad::write_fixture_project_config(&authored, "test-model", |project| {
-                project.haskell.source_roots = vec![".".into()];
-                project.haskell.spec = Some("AgentSpec.agentSpec".into());
-            });
-        },
+        super::test_campaign::configure_shell_notebook_workspace,
     )
     .await;
     campaign.run_scenario(|campaign| Box::pin(async move {

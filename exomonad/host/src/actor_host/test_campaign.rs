@@ -205,16 +205,28 @@ pub(super) fn configure_command_path(config: &mut FixtureProject) {
 
 /// Select the shell record explicitly for tests of the hosted command tools.
 pub(super) fn configure_shell_workspace(config: &mut FixtureProject) {
-    configure_command_path(config);
-    let authored = config.workspace.join(".exomonad");
-    std::fs::create_dir_all(&authored).unwrap();
-    std::fs::write(
-        authored.join("AgentSpec.hs"),
+    configure_shell_spec(
+        config,
         tidepool_testing::fixture_source(
             "exomonad/host/src/actor_host/fixtures/shell_agent_spec.hs",
         ),
-    )
-    .unwrap();
+    );
+}
+
+pub(super) fn configure_shell_notebook_workspace(config: &mut FixtureProject) {
+    configure_shell_spec(
+        config,
+        tidepool_testing::fixture_source(
+            "exomonad/host/src/actor_host/fixtures/retained_shell_agent_spec.hs",
+        ),
+    );
+}
+
+fn configure_shell_spec(config: &mut FixtureProject, source: String) {
+    configure_command_path(config);
+    let authored = config.workspace.join(".exomonad");
+    std::fs::create_dir_all(&authored).unwrap();
+    std::fs::write(authored.join("AgentSpec.hs"), source).unwrap();
     crate::exomonad::write_fixture_project_config(&authored, "test-model", |project| {
         project.haskell.source_roots = vec![".".into()];
         project.haskell.spec = Some("AgentSpec.agentSpec".into());
