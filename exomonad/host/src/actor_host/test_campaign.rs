@@ -332,7 +332,7 @@ pub(super) struct TestCampaign {
     pub child_session_factory:
         exomonad_actor::ChildSessionFactory<ExomonadHandlerStack, CapturedOutput>,
     executor: CampaignExecutor,
-    shutdown_observations: Vec<exomonad_actor::ForestRootShutdown>,
+    shutdown_observations: Vec<Vec<exomonad_actor::ForestRootShutdown>>,
     settled: bool,
     deployments: tokio::sync::mpsc::Receiver<LocalResidentDeployment>,
     /// Deployments scanned by [`Self::next_deployment`] that did not match
@@ -452,8 +452,20 @@ impl TestCampaign {
     /// Retain the actual forest owner's outcomes when a scenario must inspect
     /// retirement effects before its final consuming shutdown.
     pub async fn observe_forest_shutdown(&mut self) -> Vec<exomonad_actor::ForestRootShutdown> {
+        // Confirmed shutdown retires the forest's run control. Reuse its final
+        // receipt while preserving retries for incomplete cleanup.
+        if let Some(settled) = self.shutdown_observations.last().filter(|attempt| {
+            matches!(
+                attempt.last(),
+                Some(exomonad_actor::ForestRootShutdown::RunResources(_))
+            ) && attempt
+                .iter()
+                .all(exomonad_actor::ForestRootShutdown::is_confirmed)
+        }) {
+            return settled.clone();
+        }
         let outcomes = self.forest.shutdown().await;
-        self.shutdown_observations.extend(outcomes.iter().cloned());
+        self.shutdown_observations.push(outcomes.clone());
         outcomes
     }
 
@@ -474,7 +486,7 @@ impl TestCampaign {
             },
         };
         let observation = CampaignShutdown {
-            forest: self.shutdown_observations.clone(),
+            forest: self.shutdown_observations.iter().flatten().cloned().collect(),
             hosted: match &self.executor {
                 CampaignExecutor::Settled(observation) => observation.clone(),
                 _ => unreachable!("executor completion was observed"),
