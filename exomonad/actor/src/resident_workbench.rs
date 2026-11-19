@@ -22717,6 +22717,41 @@ pub(crate) mod request_tests {
 
     #[tokio::test]
     #[ignore = "requires the dedicated rooted compiler-world service execution group"]
+    async fn ready_native_cleanup_retains_its_claim_when_replaced_before_restore() {
+        with_test_compiler_owner(|client| async move {
+            let fixture = RootedWorldInputTest::new(client, 82).await;
+            let (frontend, context, guard) = fixture.private().await;
+            let native = guard.native.clone();
+            let admission = &frontend.private_execution.as_ref().unwrap().admission;
+            let wake_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let wakes = wake_count.clone();
+            let claim = native.claim_settlement(admission, Arc::new(move || {
+                wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })).unwrap();
+            native.request_close();
+            let (successor, _, _, _root) = host_mount_fixture_with_effects(|_| {}, &[], "'[]");
+            let machines = frontend.access.machines.clone();
+            let id = context.placement.session;
+            frontend.access.with_host_machine_in_entry_settling(
+                "replace-before-restore", id, None::<Duration>, Some(native.entry.clone()),
+                Some(claim), move |session, _, claimed| {
+                    let claimed = claimed.as_mut().unwrap();
+                    let progress = session.close_notebook_private_execution(claimed.cleanup.as_mut().unwrap())?;
+                    assert_eq!(progress, tidepool_runtime::session::PrivateExecutionCleanupProgress::Ready);
+                    claimed.ready = true;
+                    machines.insert_idle(id, Box::new(successor));
+                    Ok(())
+                },
+            ).await.unwrap();
+            assert!(matches!(*native.loss.lock(), Some(NotebookNativeLoss::Stale)));
+            assert!(matches!(*native.state.lock(), NotebookNativeState::Retained(_)));
+            assert!(!native.is_confirmed());
+            assert_eq!(wake_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the dedicated rooted compiler-world service execution group"]
     async fn claimed_native_settlement_authenticates_retirement_and_acknowledges_restoration() {
         with_test_compiler_owner(|client| async move {
             let fixture = RootedWorldInputTest::new(client.clone(), 84).await;
