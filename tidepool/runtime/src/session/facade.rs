@@ -732,26 +732,78 @@ mod tests {
             .is_none());
 
         let reopened_context = reopened.lib().current_exact_context_in(restored).unwrap();
-        let restored_lease = reopened.adopt_initial_notebook_scope(restored).unwrap();
-        let local = source_action(&mut reopened, &restored_lease, |session, settlement| {
-            session.define_scoped_in(
-                restored,
-                &["fromInstalled :: Kept -> Int\nfromInstalled = keptNumber"],
-                settlement,
-            )
-        })
-        .expect("the selected installed facade supplies Kept and its method");
-        assert_ne!(local, Generation(0));
-        assert_eq!(
-            reopened
-                .lib()
-                .initial_facades_in(restored)
-                .unwrap()
-                .references(),
-            std::slice::from_ref(&reference)
+        use crate::session::resident::world_cell_test_support::{
+            bootstrap_world_for, execute_fixture_cell_for, source_action_with_original,
+            FixtureOutput, InputRecipe,
+        };
+        use crate::session::{
+            CertifiedDeclarationPublication, ExecutionPublication, PublicManifestCommit,
+            PublicationDecision, ResidentSession, SessionRunContext,
+        };
+        let lease = reopened.adopt_initial_notebook_scope(restored).unwrap();
+        let recipe = InputRecipe::capture(
+            effects.preamble().to_owned(),
+            effects.row().to_owned(),
+            effects.include_paths().to_vec(),
         );
-        drop(restored_lease);
-        drop(reopened);
+        let mut resident =
+            ResidentSession::from_persistent_for_test(frunk::HNil, FixtureOutput, reopened);
+        resident
+            .set_run_context(SessionRunContext {
+                lexical_scope: restored,
+                ..SessionRunContext::ROOT
+            })
+            .unwrap();
+        bootstrap_world_for(&mut resident, &recipe, &lease);
+        let execution = Arc::new(
+            source_action_with_original(
+                &mut resident,
+                lease.original_source().clone(),
+                |resident, _| resident.begin_private_execution(restored),
+            )
+            .unwrap(),
+        );
+        execute_fixture_cell_for(
+            &mut resident,
+            &lease,
+            &recipe,
+            &execution,
+            "fromInstalled :: Kept -> Int\nfromInstalled = keptNumber",
+        );
+        let frozen = resident.freeze_private_execution(&execution).unwrap();
+        let certified = source_action_with_original(
+            &mut resident,
+            lease.original_source().clone(),
+            |resident, report| {
+                let ExecutionPublication::Declarations(declaration) = resident
+                    .restage_execution_publication(captured_owner.clone(), frozen)
+                    .unwrap()
+                else {
+                    panic!("completed local declaration must stage a declaration publication");
+                };
+                declaration.certify(report)
+            },
+        )
+        .unwrap();
+        let CertifiedDeclarationPublication::Accepted(accepted) = certified else {
+            panic!("installed facade must survive paired declaration publication");
+        };
+        let local = accepted.reserved_generation();
+        assert!(matches!(
+            resident
+                .attempt_public_manifest(accepted.stage().unwrap(), &PublicationDecision::new())
+                .map(crate::session::settled_manifest_attempt)
+                .unwrap(),
+            PublicManifestCommit::Durable
+        ));
+        assert_eq!(
+            resident
+                .public_visibility_snapshot_in(restored)
+                .unwrap()
+                .declaration_tip,
+            local
+        );
+        drop(resident);
         let (mut after_local, recovered_local) = reopen_captured();
         assert_eq!(after_local.lib().scope_tip(recovered_local), local);
         assert_eq!(

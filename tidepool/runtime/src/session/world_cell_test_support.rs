@@ -2,7 +2,7 @@
 
 use super::*;
 #[derive(Clone)]
-struct FixtureOutput;
+pub(in crate::session) struct FixtureOutput;
 impl OutputSink for FixtureOutput {
     fn drain(&self) -> Vec<String> {
         Vec::new()
