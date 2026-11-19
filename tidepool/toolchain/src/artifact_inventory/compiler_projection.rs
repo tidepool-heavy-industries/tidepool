@@ -4240,7 +4240,9 @@ impl CompilerSourceSupport {
                         None => !context
                             .native_availability()
                             .issued_row(facts.original)
-                            .is_some_and(|row| row.has_own_offer()),
+                            .is_some_and(|row| {
+                                row.offers().any(|granted| granted.same_issuance(offer))
+                            }),
                     }
                 {
                     continue;
