@@ -16312,6 +16312,128 @@ pub(crate) mod tests {
         use super::*;
 
         #[test]
+        #[ignore = "requires retained World module inventories and their manifest"]
+        fn retained_world_module_inventory_decode_cost() {
+            use std::time::Instant;
+
+            #[derive(serde::Deserialize)]
+            struct Packet {
+                stage: PathBuf,
+                product_bytes: u64,
+                package_bytes: u64,
+                product_sha256: String,
+                package_sha256: String,
+                modules: usize,
+                groups: usize,
+                witness: (String, String),
+                witness_frame_sha256: String,
+                witness_packages_sha256: String,
+            }
+
+            fn timed<T>(f: impl FnOnce() -> T) -> (T, u128) {
+                let start = Instant::now();
+                let result = f();
+                (result, start.elapsed().as_nanos())
+            }
+
+            let manifest = std::env::var_os("TIDEPOOL_WORLD_MODULE_PACKET_MANIFEST")
+                .expect("path to retained packet manifest");
+            let packets: Vec<Packet> =
+                serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+            assert!(!packets.is_empty());
+            for packet in packets {
+                assert!(packet.modules > 0 && packet.groups > 0);
+                for sample in 0..5 {
+                    let operation = Arc::new(InventoryOperation::new(Default::default()));
+                    let (products, product_read_ns) = timed(|| {
+                        read_bounded_with_operation(
+                            &packet.stage.join("module-products.cbor"),
+                            packet.product_bytes,
+                            &operation,
+                        )
+                        .unwrap()
+                    });
+                    let (packages, package_read_ns) = timed(|| {
+                        read_bounded_with_operation(
+                            &packet.stage.join("module-package-imports.cbor"),
+                            packet.package_bytes,
+                            &operation,
+                        )
+                        .unwrap()
+                    });
+                    let (product_hash, product_hash_ns) = timed(|| sha(&products));
+                    let (package_hash, package_hash_ns) = timed(|| sha(&packages));
+                    assert_eq!(hex(&product_hash), packet.product_sha256);
+                    assert_eq!(hex(&package_hash), packet.package_sha256);
+                    assert_eq!(products.len() as u64, packet.product_bytes);
+                    assert_eq!(packages.len() as u64, packet.package_bytes);
+                    let (backing, arc_ns) = timed(|| Arc::<[u8]>::from(products));
+                    let initial_work = operation.work_usage().unwrap().0;
+                    let (parsed, decode_ns) = timed(|| {
+                        ParsedModuleProducts::decode_with_operation(
+                            ModuleInventoryBytes::Captured(Arc::clone(&backing)),
+                            &packages,
+                            Arc::clone(&operation),
+                        )
+                        .unwrap()
+                    });
+                    let decode_work = operation.work_usage().unwrap().0 - initial_work;
+                    parsed.assert_shares_stage_inventory(&backing);
+                    let imports = parsed
+                        .package_imports
+                        .as_ref()
+                        .expect("validated package sidecar");
+                    assert_eq!(parsed.products().len(), packet.modules);
+                    assert_eq!(imports.len(), packet.modules);
+                    assert_eq!(
+                        parsed
+                            .products()
+                            .iter()
+                            .map(|p| p.groups.len())
+                            .sum::<usize>(),
+                        packet.groups
+                    );
+                    let witness = parsed
+                        .products()
+                        .iter()
+                        .find(|p| (&p.unit, &p.module) == (&packet.witness.0, &packet.witness.1))
+                        .expect("retained module owner");
+                    assert_eq!(hex(&sha(witness.framing())), packet.witness_frame_sha256);
+                    let witness_packages = &imports[&packet.witness];
+                    assert!(!witness_packages.is_empty());
+                    assert_eq!(hex(&sha(witness_packages)), packet.witness_packages_sha256);
+                    let ((), drop_parsed_ns) = timed(|| drop(parsed));
+                    println!(
+                        "WORLD_MODULE_INVENTORY_COST {}",
+                        serde_json::json!({
+                            "sample": sample, "product_sha256": packet.product_sha256,
+                            "package_sha256": packet.package_sha256, "modules": packet.modules,
+                            "groups": packet.groups, "product_bytes": packet.product_bytes,
+                            "package_bytes": packet.package_bytes, "product_read_ns": product_read_ns,
+                            "package_read_ns": package_read_ns, "product_hash_ns": product_hash_ns,
+                            "package_hash_ns": package_hash_ns, "captured_backing_ns": arc_ns,
+                            "decode_ns": decode_ns, "decode_work": decode_work, "drop_parsed_ns": drop_parsed_ns,
+                        })
+                    );
+                    if sample == 0 {
+                        let mut corrupt = backing.to_vec();
+                        corrupt.push(0);
+                        assert!(matches!(
+                            ParsedModuleProducts::decode_with_operation(
+                                ModuleInventoryBytes::Captured(corrupt.into()),
+                                &packages,
+                                Arc::new(InventoryOperation::new(Default::default()))
+                            ),
+                            Err(CertificationError::Product(
+                                tidepool_repr::execution_schema::ParseError::TrailingBytes
+                            ))
+                        ));
+                    }
+                }
+            }
+        }
+
+        #[test]
         #[ignore = "requires an exact retained original declaration packet"]
         fn retained_original_package_validation_cost() {
             use std::time::Instant;
