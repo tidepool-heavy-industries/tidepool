@@ -193,10 +193,12 @@ resolveBashQuoteAuthority :: HscEnv
 resolveBashQuoteAuthority env admitted captured = do
   selected <- forM bashQuoteRecipe $ \(owner,occurrence,source) -> do
       resolved <- resolveShippedHomeModuleWithEvidence env admitted owner source
+      let refuse detail = fail ("literal Bash source authority refused: " ++ owner ++ ": " ++ detail)
       actual <- case resolved of
         Right (actual,ShippedPhysicalSource) -> pure actual
         Right (actual,ShippedCanonicalSource CanonicalSourceOrigin _) -> pure actual
-        _ -> fail ("literal Bash source authority refused: " ++ owner)
+        Right (_,origin) -> refuse ("unsupported origin " ++ show origin)
+        Left cause -> refuse (show cause)
       external <- hscEPS env
       interface <- maybe (fail "literal Bash lacks its loaded selected interface") pure
         (lookupIfaceByModule (hsc_HUG env) (eps_PIT external) actual)
