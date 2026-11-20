@@ -21,6 +21,7 @@ import Control.Monad (forM_, unless)
 import qualified Crypto.Hash.SHA256 as SHA
 import qualified Data.ByteString as BS
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 import Numeric (showHex)
 import System.Directory (createDirectory, createDirectoryIfMissing, makeAbsolute)
@@ -29,7 +30,7 @@ import System.IO.Error (isAlreadyExistsError)
 import GHC.Driver.Env (HscEnv)
 import Tidepool.DependencyEvidence
   ( DependencyEvidence, DependencySource(..), DependencyQualifier
-  , dependencySources, revalidateDependencyEvidence, renderDependencyQualifier, renderDependencyEvidence )
+  , dependencySources, revalidateDependencyEvidence, renderDependencyQualifier, encodeDependencyEvidence )
 import Tidepool.ExactScope
   ( ExactScope, scopeRequestSha256, scopeSemanticSha256
   , SourceSelectedOriginals, encodeSourceSelectedOriginals, revalidateSourceSelectedOriginals
@@ -154,7 +155,7 @@ captureExactCompilationReceipt compilation evidence = do
       receipt snapshot = toStrictByteString $ encodeArray
         [text "TPEXACTCOMPILE", text "4", text (scopeRequestSha256 scope)
         , text (scopeSemanticSha256 scope), text path, text (digest bytes)
-        , text snapshot, text (renderDependencyEvidence evidence)
+        , text snapshot, E.encodeString (TE.decodeUtf8 (encodeDependencyEvidence evidence))
         , encodeArray (map moduleRow imports)
         , encodeSourceSelectedOriginals (compilationSourceSelection compilation)
         , encodeArray [encodeArray [text qualifier,text name,E.encodeBool boot,text unit,E.encodeInt role]

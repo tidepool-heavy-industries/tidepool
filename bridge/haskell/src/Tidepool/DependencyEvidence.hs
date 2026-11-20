@@ -1,3 +1,5 @@
+{-# LANGUAGE OverloadedStrings #-}
+
 -- | Versioned compiler dependency evidence written beside prepared artifacts.
 -- The cache owner validates this document; the compiler owns producing it
 -- because only the compiler knows which source and resolution paths it used.
@@ -15,22 +17,22 @@ module Tidepool.DependencyEvidence
   , sourceEvidenceWithFingerprint
   , revalidateDependencyEvidence, revalidateDependencySources
   , validateDependencyEvidence, writeDependencyEvidence
-  , renderDependencyEvidence
+  , encodeDependencyEvidence
   , selectedFreshHomeRequirements
   ) where
 
 import qualified Crypto.Hash.SHA256 as SHA256
 import qualified Data.ByteString as BS
-import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
-import Data.List (intercalate, nub, sort, stripPrefix)
+import qualified Data.ByteString.Builder as B
+import qualified Data.ByteString.Lazy as BL
+import Data.List (nub, sort, stripPrefix)
 import Control.Monad (forM, unless)
 import Numeric (showHex)
 import System.FilePath ((</>))
 import GHC.Fingerprint.Type (Fingerprint)
 import GHC.Utils.Fingerprint (fingerprintByteString)
 
-import Tidepool.Json (jsonString)
+import Tidepool.Json (jsonStringUtf8)
 
 data DependencyEvidence = DependencyEvidence
   { dependencyCacheSafe :: Bool
@@ -161,45 +163,47 @@ validateDependencyEvidence evidence = do
 writeDependencyEvidence :: FilePath -> DependencyEvidence -> IO BS.ByteString
 writeDependencyEvidence outDir evidence = do
   validateDependencyEvidence evidence
-  let bytes = TE.encodeUtf8 (T.pack (renderDependencyEvidence evidence))
+  let bytes = encodeDependencyEvidence evidence
   BS.writeFile (outDir </> "dependencies.json") bytes
   pure bytes
 
-renderDependencyEvidence :: DependencyEvidence -> String
-renderDependencyEvidence evidence =
-  "{\"version\":4"
-    ++ ",\"cache_safe\":" ++ bool (dependencyCacheSafe evidence)
-    ++ ",\"selection_complete\":" ++ bool (dependencySelectionComplete evidence)
-    ++ ",\"sources\":[" ++ comma (map source (dependencySources evidence)) ++ "]"
-    ++ ",\"resolutions\":[" ++ comma (map resolution (dependencyResolutions evidence)) ++ "]"
-    ++ ",\"packages\":[" ++ comma (map jsonString (dependencyPackages evidence)) ++ "]"
-    ++ ",\"modules\":[" ++ comma (map moduleNode (dependencyModules evidence)) ++ "]}"
+-- The exact UTF-8 representation is signed by product certificates and embedded
+-- in exact-source receipts. Keep field order and escaping stable.
+encodeDependencyEvidence :: DependencyEvidence -> BS.ByteString
+encodeDependencyEvidence evidence = BL.toStrict $ B.toLazyByteString $
+  "{\"version\":4,\"cache_safe\":" <> bool (dependencyCacheSafe evidence)
+    <> ",\"selection_complete\":" <> bool (dependencySelectionComplete evidence)
+    <> ",\"sources\":" <> array source (dependencySources evidence)
+    <> ",\"resolutions\":" <> array resolution (dependencyResolutions evidence)
+    <> ",\"packages\":" <> array jsonStringUtf8 (dependencyPackages evidence)
+    <> ",\"modules\":" <> array moduleNode (dependencyModules evidence) <> "}"
   where
     bool True = "true"
     bool False = "false"
-    comma = intercalate ","
+    array _ [] = "[]"
+    array encode (x:xs) = "[" <> encode x <> foldMap (("," <>) . encode) xs <> "]"
+    selected = maybe "null" jsonStringUtf8
     source item =
-      "{\"path\":" ++ jsonString (dependencySourcePath item)
-        ++ ",\"sha256\":" ++ jsonString (dependencySourceSha256 item) ++ "}"
+      "{\"path\":" <> jsonStringUtf8 (dependencySourcePath item)
+        <> ",\"sha256\":" <> jsonStringUtf8 (dependencySourceSha256 item) <> "}"
     resolution item =
-      "{\"qualifier\":" ++ jsonString (renderDependencyQualifier (dependencyResolutionQualifier item))
-        ++ ",\"module\":" ++ jsonString (dependencyResolutionModule item)
-        ++ ",\"boot\":" ++ bool (dependencyResolutionBoot item)
-        ++ ",\"selected\":" ++ maybe "null" jsonString (dependencyResolutionSelected item)
-        ++ ",\"candidates\":["
-        ++ comma (map jsonString (dependencyResolutionCandidates item)) ++ "]}"
+      "{\"qualifier\":" <> jsonStringUtf8 (renderDependencyQualifier (dependencyResolutionQualifier item))
+        <> ",\"module\":" <> jsonStringUtf8 (dependencyResolutionModule item)
+        <> ",\"boot\":" <> bool (dependencyResolutionBoot item)
+        <> ",\"selected\":" <> selected (dependencyResolutionSelected item)
+        <> ",\"candidates\":" <> array jsonStringUtf8 (dependencyResolutionCandidates item) <> "}"
     moduleNode item =
-      "{\"unit\":" ++ jsonString (dependencyModuleUnit item)
-        ++ ",\"module\":" ++ jsonString (dependencyModuleName item)
-        ++ ",\"boot\":" ++ bool (dependencyModuleBoot item)
-        ++ ",\"source\":" ++ jsonString (dependencyModuleSource item)
-        ++ ",\"imports\":[" ++ comma (map importNode (dependencyModuleImports item)) ++ "]"
-        ++ ",\"product\":" ++ jsonString (productAvailability (dependencyModuleProduct item)) ++ "}"
+      "{\"unit\":" <> jsonStringUtf8 (dependencyModuleUnit item)
+        <> ",\"module\":" <> jsonStringUtf8 (dependencyModuleName item)
+        <> ",\"boot\":" <> bool (dependencyModuleBoot item)
+        <> ",\"source\":" <> jsonStringUtf8 (dependencyModuleSource item)
+        <> ",\"imports\":" <> array importNode (dependencyModuleImports item)
+        <> ",\"product\":" <> jsonStringUtf8 (productAvailability (dependencyModuleProduct item)) <> "}"
     importNode item =
-      "{\"qualifier\":" ++ jsonString (renderDependencyQualifier (dependencyImportQualifier item))
-        ++ ",\"module\":" ++ jsonString (dependencyImportName item)
-        ++ ",\"boot\":" ++ bool (dependencyImportBoot item)
-        ++ ",\"selected\":" ++ maybe "null" jsonString (dependencyImportSelected item) ++ "}"
+      "{\"qualifier\":" <> jsonStringUtf8 (renderDependencyQualifier (dependencyImportQualifier item))
+        <> ",\"module\":" <> jsonStringUtf8 (dependencyImportName item)
+        <> ",\"boot\":" <> bool (dependencyImportBoot item)
+        <> ",\"selected\":" <> selected (dependencyImportSelected item) <> "}"
     productAvailability ProductReady = "ready"
     productAvailability ProductBoot = "boot"
     productAvailability ProductInterfaceOnly = "interface_only"

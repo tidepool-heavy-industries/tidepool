@@ -2,22 +2,41 @@
 -- renderers (see "Tidepool.Binders" and "Tidepool.DiagJson"). No @aeson@
 -- dependency: the escaping need is small and fixed.
 module Tidepool.Json
-  ( jsonString
+  ( jsonString, jsonStringUtf8
   ) where
 
 import Data.Char (ord)
+import qualified Data.ByteString.Builder as B
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Numeric (showHex)
 
 -- | JSON string escaping for arbitrary text.
 jsonString :: String -> String
 jsonString s = '"' : concatMap esc s ++ "\""
+
   where
-    esc '"'  = "\\\""
-    esc '\\' = "\\\\"
-    esc '\n' = "\\n"
-    esc '\r' = "\\r"
-    esc '\t' = "\\t"
-    esc c
-      | c < '\x20' = "\\u" ++ pad4 (showHex (ord c) "")
-      | otherwise  = [c]
-    pad4 s' = replicate (4 - length s') '0' ++ s'
+    esc c | needsEscape c = escape c
+          | otherwise = [c]
+
+-- Copy ordinary text in runs. Text.pack applies the same Unicode scalar
+-- replacement as the text and UTF-8 wire encoders used by the compiler.
+jsonStringUtf8 :: String -> B.Builder
+jsonStringUtf8 value = B.char7 '"' <> contents (T.pack value) <> B.char7 '"'
+  where
+    contents text =
+      let (plain, rest) = T.break needsEscape text
+      in TE.encodeUtf8Builder plain <> case T.uncons rest of
+        Nothing -> mempty
+        Just (c, suffix) -> B.string7 (escape c) <> contents suffix
+
+needsEscape :: Char -> Bool
+needsEscape c = c == '"' || c == '\\' || c < '\x20'
+
+escape :: Char -> String
+escape '"'  = "\\\""
+escape '\\' = "\\\\"
+escape '\n' = "\\n"
+escape '\r' = "\\r"
+escape '\t' = "\\t"
+escape c = let hex = showHex (ord c) "" in "\\u" ++ replicate (4 - length hex) '0' ++ hex

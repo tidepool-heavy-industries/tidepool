@@ -247,6 +247,7 @@ data CompilerTimingOwner = CompileCycle | WorldProjection | WorldPreparation
   | WorldStage | WorldCompletion | WorldReceipt | DeclarationOperation | ExactInterfaceOperation deriving (Eq, Ord, Show)
 data CompilerTimingPhase = PhasePreparation | PassiveObservation | PipelineCompletion | CompletionEvidence
   | CompletionAdmission | Projection | CaptureSignatures | ProductCertification
+  | StageOriginalProducts | CertifySegmentItem | PublishStageProducts
   | OutputMaterialization | OutputEncoding | OutputWrite | OutputHash | ReceiptProduction
   | NativeCallbackWait | DeclarationSetup | DeclarationBody | ScopeRelease
   deriving (Eq, Ord, Show)

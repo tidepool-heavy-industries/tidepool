@@ -113,7 +113,7 @@ import Tidepool.Binders (analyzeCellWithFlags, cellPlanPrologue, prologueImports
   , preparedTypedSegmentTemplate, preparedTypedSegmentLineOffset, preparedTypedSegmentImports)
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyModule(..)
-  , DependencyImport(..), DependencyQualifier(..), ProductAvailability(..), renderDependencyEvidence )
+  , DependencyImport(..), DependencyQualifier(..), ProductAvailability(..), encodeDependencyEvidence )
 import Tidepool.ExactHydration (emptyHydratedInterfaceClosure, ExactIfaceArtifact(..), hydrateExactScope
   , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
   , generatedTypedSegmentRecipeWithImportRendering, hydratedExactInterfaces, hydratedInterfaceProduct
@@ -602,7 +602,7 @@ artifactByteOwnership = do
       (bodyOwner,_,_) = BSI.toForeignPtr same
   unless (sourceOwner == bodyOwner) (fail "artifact byte capture copied its strict body")
 
--- Compare the replacement relation with the existing wire representation on
+-- Compare structural equality with the UTF-8 wire relation on scalar-text
 -- pairs. Single-field changes keep unrelated fields equal, so a forgotten
 -- field cannot hide behind another difference between arbitrary records.
 sourceEvidenceEquality :: IO ()
@@ -693,8 +693,8 @@ sourceEvidenceEquality = do
           (caseName,left,right) = pairs !! (choice `mod` length pairs)
           leftEvidence = selectedOriginalEvidence left
           rightEvidence = selectedOriginalEvidence right
-          renderedEqual = renderDependencyEvidence leftEvidence == renderDependencyEvidence rightEvidence
-          oldEqual = selectedOriginalRows left == selectedOriginalRows right && renderedEqual
+          wireEqual = encodeDependencyEvidence leftEvidence == encodeDependencyEvidence rightEvidence
+          selectedWireEqual = selectedOriginalRows left == selectedOriginalRows right && wireEqual
           observedTokens = if caseName == "empty" then [] else
             if caseName == "independent" then tokens else take 16 tokens
           coverage property' = foldr (\(name,_,_) -> cover 0.2 (caseName == name) name) property' pairs
@@ -709,11 +709,15 @@ sourceEvidenceEquality = do
         foldr (\index -> cover 5 (productIndex == index) ("product " ++ show index))
           (foldr (\index -> cover 10 (qualifierIndex == index) ("qualifier " ++ show index))
             (counterexample caseName $ conjoin
-              [ (leftEvidence == rightEvidence) === renderedEqual
-              , (left == right) === oldEqual
-              , property (caseName `elem` ["equal","empty","independent"] || not oldEqual)
+              [ (leftEvidence == rightEvidence) === wireEqual
+              , (left == right) === selectedWireEqual
+              , property (caseName `elem` ["equal","empty","independent"] || not selectedWireEqual)
               ]) [0..2]) [0..4]
-  unless (isSuccess result) (fail "structural source evidence equality differs from its rendered relation")
+  unless (isSuccess result) (fail "structural equality differs from the wire relation on scalar text")
+  let surrogate = DependencyEvidence True True [] [] ["\xd800"] []
+      replacement = surrogate {dependencyPackages=["\xfffd"]}
+  unless (surrogate /= replacement && encodeDependencyEvidence surrogate == encodeDependencyEvidence replacement)
+    (fail "UTF-8 replacement concealed a distinct in-memory dependency")
   where
     escapedCharacters :: String
     escapedCharacters = "\NUL\"\\\n\r\t"

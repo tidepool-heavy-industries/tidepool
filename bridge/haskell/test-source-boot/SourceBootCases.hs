@@ -206,7 +206,7 @@ import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencyModule(..), DependencyImport(..)
   , DependencyResolution(..), ProductAvailability(..), DependencySource(..), sourceEvidence
   , DependencyQualifier(..), renderDependencyQualifier
-  , selectedFreshHomeRequirements, renderDependencyEvidence, validateDependencyEvidence )
+  , selectedFreshHomeRequirements, encodeDependencyEvidence, validateDependencyEvidence )
 import Tidepool.ExactHydration
   ( CheckedTemplateInterface(..), CheckedTemplateImports(..), newOriginalInterfaceArtifacts, originalInterfaceBytes, ExactIfaceArtifact(..), freshExactState, noCheckedValueImports, CheckedValueImportAuthority, noGeneratedScaffoldImports, projectExactLexicalGraph, exactInterfaceSummary
   , runExactInterfaceOperation, readCheckedValueImportAuthority, readExactIfaceArtifacts, hydrateExactScope
@@ -3137,7 +3137,7 @@ originalPackageCohort coreRoot output = do
       (encodePackageImports (ExactIfaceArtifact (unitString (moduleUnit owner)) name path (digest ifaceBytes) []) roots)
     pure (T.pack (unitString (moduleUnit owner)),T.pack name,ifaceBytes,groups)
   BS.writeFile (output </> "module-products.cbor") (encodeModuleProducts fresh)
-  writeFile (output </> "dependency-evidence.json") (renderDependencyEvidence evidence)
+  BS.writeFile (output </> "dependency-evidence.json") (encodeDependencyEvidence evidence)
   writeFile (output </> "original-eligibility.txt") (unlines (map show (Set.toAscList eligible)))
   putStrLn "actual original cohort: Time/FilePath/Fmt.Runtime and Prelude/Core closed with generation-free package requirements and canonical package certificates"
 
@@ -3171,7 +3171,7 @@ certifyProjectedProducts work label original outcomes targets env = do
   finalized <- captureFinalizedModuleArtifacts originals env (pprFinalizedModules original)
     (pprPackageImports original) evidence work
   encodeCertifiedProducts env OrdinaryExecutionSource (pprProductInterfaces original) finalized [] Nothing fresh targets evidence bytes
-    (BSC.pack (renderDependencyEvidence evidence))
+    (encodeDependencyEvidence evidence)
 
 certificateFacts :: BS.ByteString -> IO CertificateCodecFacts
 certificateFacts bytes = withScratch $ \work -> do
@@ -7386,7 +7386,7 @@ packageInputs = withScratch $ \work -> do
       _ -> fail "real primitive-extension interface did not retain a complete input proof"
   putStrLn "package inputs: absent/accepted/refused offers preserve native demand and checked closure; demanded candidate, explicit certification, package roots and omission refusals passed"
   where
-    normalized result = renderDependencyEvidence ((preparedFreshDependencies result)
+    normalized result = encodeDependencyEvidence ((preparedFreshDependencies result)
       { dependencyModules = sortOn (\node -> (dependencyModuleUnit node, dependencyModuleName node))
           [node { dependencyModuleProduct = ProductInterfaceOnly }
           | node <- dependencyModules (preparedFreshDependencies result)] })
@@ -7395,7 +7395,7 @@ packageInputs = withScratch $ \work -> do
       let directory = work </> ("input-proof-" ++ label)
           evidence = preparedFreshDependencies result
       createDirectory directory
-      writeFile (directory </> "dependencies.json") (renderDependencyEvidence evidence)
+      BS.writeFile (directory </> "dependencies.json") (encodeDependencyEvidence evidence)
       writeCompileInputProof directory (prHscEnv (pprPipelineResult result)) evidence packages
       let inputPath = directory </> "compiler-inputs.cbor"
       readCompilerInputCodecFacts directory inputPath (directory </> "dependencies.json")
@@ -8174,7 +8174,7 @@ resolutionPaths = do
             , dependencyResolutionModule row == name, not (dependencyResolutionBoot row)] of
           [row] -> pure row
           _ -> fail ("resolution path fixture lacks one import: " ++ name)
-        resolutionBytes evidence = renderDependencyEvidence (evidence
+        resolutionBytes evidence = encodeDependencyEvidence (evidence
           {dependencySources = [], dependencyModules = [], dependencyPackages = []})
         verify evidence = do
           package <- resolution "Prelude" evidence

@@ -55,7 +55,7 @@ import Tidepool.Metadata
 import Tidepool.CborEncode (encodeMetadata)
 import Tidepool.Json (jsonString)
 import Tidepool.DependencyEvidence
-  ( renderDependencyEvidence, revalidateDependencyEvidence )
+  ( encodeDependencyEvidence, revalidateDependencyEvidence )
 
 data Record = Record String (Maybe String) [RecoveryFailure] Outcome
 
@@ -94,8 +94,8 @@ runProbe compile rawArguments = do
       unchanged <- revalidateDependencyEvidence (preparedFreshDependencies prepared)
       unless unchanged $
         ioError (userError "source changed while corpus artifacts were being published")
-      writeFile (outputDir </> "dependencies.json")
-        (renderDependencyEvidence (preparedFreshDependencies prepared))
+      BS.writeFile (outputDir </> "dependencies.json")
+        (encodeDependencyEvidence (preparedFreshDependencies prepared))
       formattingAuthority <- resolveFormattingAuthority
         (prHscEnv (pprPipelineResult prepared))
       timeAuthority <- resolveTimeAuthority (prHscEnv (pprPipelineResult prepared))

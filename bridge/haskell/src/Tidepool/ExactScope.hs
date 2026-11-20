@@ -130,7 +130,7 @@ import Tidepool.FinalizedModuleArtifacts
   , revalidateLocalFinalizedAdmission )
 import Tidepool.Timing (readTimingEnabled, readSummaryTimingEnabled, timeDetailPhase, emitCount, withValidationTiming)
 import Tidepool.DependencyEvidence
-  ( DependencyEvidence(..), DependencySource(..), DependencyModule(..), DependencyImport(..), DependencyResolution(..), renderDependencyEvidence
+  ( DependencyEvidence(..), DependencySource(..), DependencyModule(..), DependencyImport(..), DependencyResolution(..), encodeDependencyEvidence
   , DependencyQualifier(..), renderDependencyQualifier, parseDependencyQualifier, revalidateDependencyEvidence, revalidateDependencySources )
 
 data ExactScope = ExactScope
@@ -1471,7 +1471,7 @@ encodeSourceSelectedOriginals (Just selected) = E.encodeListLen 2
   <> E.encodeListLen (fromIntegral (length (selectedOriginalRows selected)))
   <> foldMap (\((unit,name),certificate,interfaceSha,sourceSha) -> E.encodeListLen 5
       <> text unit <> text name <> text certificate <> text interfaceSha <> text sourceSha) (selectedOriginalRows selected)
-  <> text (renderDependencyEvidence (selectedOriginalEvidence selected))
+  <> E.encodeString (TE.decodeUtf8 (encodeDependencyEvidence (selectedOriginalEvidence selected)))
   where text = E.encodeString . T.pack
 
 revalidateSourceSelectedOriginals :: SourceSelectedOriginals -> IO Bool

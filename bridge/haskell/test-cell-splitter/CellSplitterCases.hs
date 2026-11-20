@@ -17,6 +17,7 @@ import Data.Dynamic (fromDynamic)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
 import qualified Data.Text as Text
+import qualified Data.Text.Encoding as TE
 import Codec.CBOR.Encoding (encodeListLen, encodeString)
 import Codec.CBOR.Read (deserialiseFromBytes)
 import Codec.CBOR.Term (Term(..), decodeTerm)
@@ -305,7 +306,16 @@ dependencyQualifierChecks = do
         ++ "],\"packages\":[],\"modules\":[{\"unit\":\"main\",\"module\":\"Consumer\""
         ++ ",\"boot\":false,\"source\":\"/Consumer.hs\",\"imports\":["
         ++ intercalate "," (map (imported . snd) spellings) ++ "],\"product\":\"ready\"}]}"
-  assertEqual "dependency evidence retains version 4 qualifier bytes" expected (renderDependencyEvidence evidence)
+  assertEqual "dependency evidence retains version 4 qualifier bytes" (TE.encodeUtf8 (Text.pack expected)) (encodeDependencyEvidence evidence)
+  -- These bytes are carried verbatim by both the file writer and compilation receipts.
+  let special = "\\\"\n\r\t\b\f\x001f\x0000λ😀\xd800"
+      escaped = "\\\\\\\"\\n\\r\\t\\u0008\\u000c\\u001f\\u0000λ😀\xfffd"
+      empty = DependencyEvidence False False [] [] [] []
+      packet value = TE.encodeUtf8 (Text.pack ("{\"version\":4,\"cache_safe\":false"
+        ++ ",\"selection_complete\":false,\"sources\":[],\"resolutions\":[],\"packages\":[\""
+        ++ value ++ "\"],\"modules\":[]}"))
+  assertEqual "dependency strings retain canonical escaping and UTF-8 scalar replacement"
+    (packet escaped) (encodeDependencyEvidence (empty {dependencyPackages=[special]}))
   putStrLn "dependency qualifiers: admission and unchanged evidence encoding passed"
 
 requestOwnedParserDefaults :: IO ()

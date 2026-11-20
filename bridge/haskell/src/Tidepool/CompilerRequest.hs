@@ -1456,7 +1456,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         correlated <- correlateWorldCellItems items artifacts (heldWorldCellStageItems issued) captures
           signaturesByItem
         products <- maybe (fail "world cell has no actual original inventory") pure context
-        pendingProducts <- measureCompilerTimingPhase stageTiming ProductCertification $ stageWorldProducts originalInterfaces stageDirectory inputs products
+        pendingProducts <- measureCompilerTimingPhase stageTiming StageOriginalProducts $ stageWorldProducts originalInterfaces stageDirectory inputs products
         let staged = pendingWorldNative pendingProducts
         preparedItemsWithInputs <- forM correlated $ \correlatedItem -> do
           let item = worldCellItemTyped correlatedItem
@@ -1475,7 +1475,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
           createDirectoryIfMissing True child
           sidecarFiles <- measureCompilerTimingPhase stageTiming OutputMaterialization $ writePreparedSidecars InlineYieldSites child bindingFacts Nothing (map T.pack (prWarnings result)) [output]
           programFiles <- measureCompilerTimingPhase stageTiming OutputMaterialization $ writePreparedArtifacts child [output]
-          (productFile,executionInputs) <- measureCompilerTimingPhase stageTiming ProductCertification $ writeCertifiedSegmentItemProductsWithInputs
+          (productFile,executionInputs) <- measureCompilerTimingPhase stageTiming CertifySegmentItem $ writeCertifiedSegmentItemProductsWithInputs
             prepared staged child packageTarget
           let turnFile = "turn.cbor"
           writeMeasuredBytes stageTiming (child </> turnFile) (encodeTurnOut turn)
@@ -1513,7 +1513,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
           pure (PreparedWorldCellItem (fromIntegral ordinal,heldWorldCellItemSlot sourceItem,SHA256.hash description) observation,executionInputs)
         -- Actual certification completes before exposing any private item table.
         -- Nothing here adopts a runtime value or updates an actor-current world.
-        _ <- measureCompilerTimingPhase stageTiming ProductCertification (publishStagedOriginalProducts prepared staged)
+        _ <- measureCompilerTimingPhase stageTiming PublishStageProducts (publishStagedOriginalProducts prepared staged)
         identity <- encodeWorldCellStageIdentity . worldProductStageIdentity <$> worldStageProductIdentity inputs
         finishStage stageTiming stageDirectory identity (map (plannedItemOrdinal . typedItemPlan) items)
           rendered (map fst preparedItemsWithInputs) [typedPlan] completion prepared pendingProducts
@@ -1553,9 +1553,9 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         (artifacts,context) <- measureCompilerTimingPhase stageTiming Projection $ prepareArtifactsWithProjectionIntent (Just inputs) requireProjection
           interfaces stageDirectory completion [scaffoldTargetName] [] generations []
         products <- maybe (fail "world declaration has no actual original inventory") pure context
-        pendingProducts <- measureCompilerTimingPhase stageTiming ProductCertification $ stageWorldProducts interfaces stageDirectory inputs products
+        pendingProducts <- measureCompilerTimingPhase stageTiming StageOriginalProducts $ stageWorldProducts interfaces stageDirectory inputs products
         let staged = pendingWorldNative pendingProducts
-        certified <- measureCompilerTimingPhase stageTiming ProductCertification (publishStagedOriginalProducts prepared staged)
+        certified <- measureCompilerTimingPhase stageTiming PublishStageProducts (publishStagedOriginalProducts prepared staged)
         let (unit,owner) = plannedOriginalOwner inventory
         originalProduct <- case [product | product <- certifiedOriginalProducts certified
             , let (actualUnit,actualOwner,_,_) = moduleProductInput product
