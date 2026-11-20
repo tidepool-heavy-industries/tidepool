@@ -250,7 +250,7 @@ struct PendingCell {
 struct DisplayedCell {
     pending: PendingCell,
     elapsed_ns: u128,
-    successor: ResponsesRequest,
+    response: Value,
     release: oneshot::Sender<()>,
 }
 
@@ -272,18 +272,13 @@ impl WarmTransport {
             let mut pending = self.pending.lock();
             if let Some(cell) = pending.as_ref() {
                 let call_id = &cell.operation.call.0;
-                let workload = &self.workloads[cell.sequence];
                 if let Some(output) = request.input.iter().find(|item| {
-                    item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == *call_id
+                    item.0["type"] == "function_call_output" && item.0["call_id"] == *call_id
                 }) {
                     let displayed = Instant::now();
-                    assert!(
-                        explicit_cell_display_matches(output, call_id, &workload.expected),
-                        "source-backed display mismatch for {}: {:?}",
-                        workload.source,
-                        output
-                    );
-                    Some((pending.take().unwrap(), displayed))
+                    let response = explicit_cell_display_response(output, call_id)
+                        .expect("provider received the exact cell display receipt");
+                    Some((pending.take().unwrap(), displayed, response))
                 } else {
                     None
                 }
@@ -291,14 +286,14 @@ impl WarmTransport {
                 None
             }
         };
-        if let Some((pending, displayed)) = completed {
+        if let Some((pending, displayed, response)) = completed {
             let elapsed_ns = displayed.duration_since(pending.started).as_nanos();
             let (release, released) = oneshot::channel();
             self.displayed
                 .send(DisplayedCell {
                     pending,
                     elapsed_ns,
-                    successor: request.clone(),
+                    response,
                     release,
                 })
                 .unwrap();
@@ -332,9 +327,7 @@ impl WarmTransport {
                     operation,
                     started: Instant::now(),
                 });
-                harness::item::Item(
-                    json!({"type":"custom_tool_call", "name":"haskell", "call_id":call_id, "input":workload.source}),
-                )
+                haskell_call(&call_id, &workload.source)
             }
         };
         Ok(ResponsesTurn {
@@ -918,6 +911,10 @@ async fn production_engine_store_warm_display_cells_50() {
         .await
         .unwrap();
     assert_eq!(accepted.status(), reqwest::StatusCode::ACCEPTED);
+    let output_origin = actor_output_origin(
+        fixture.runtime.run_identity(),
+        fixture.context.actor.identity(),
+    );
     let mut workers: HashMap<u64, HashSet<usize>> = HashMap::new();
     for sequence in 0..WARM_UP + MEASURED {
         let observation = tokio::time::timeout(Duration::from_secs(300), observations.recv()).await;
@@ -948,19 +945,23 @@ async fn production_engine_store_warm_display_cells_50() {
             turns
                 .iter()
                 .flat_map(|turn| &turn.model_response.items)
-                .any(|item| {
-                    item.0["type"] == "custom_tool_call"
-                        && item.0["call_id"] == operation.call.0
-                        && item.0["input"] == workload.source
+                .filter_map(|item| item.tool_call().expect("valid stored tool call"))
+                .any(|call| {
+                    call.call_id == operation.call
+                        && call.name == "haskell"
+                        && call.input
+                            == harness::item::ToolInput::Function(
+                                json!({"source": workload.source}),
+                            )
                 }),
             "exact authored source must be durably retained under its original request"
         );
-        assert!(observed
-            .successor
-            .input
-            .iter()
-            .any(|item| item.0["call_id"] == operation.call.0
-                && item.0["type"] == "custom_tool_call_output"));
+        assert_eq!(
+            retained_committed_display_text(&store, &output_origin, &observed.response),
+            workload.expected,
+            "source-backed display for {}",
+            workload.source
+        );
         let correlations = clients.requests(operation);
         let expected = correlations.iter().cloned().collect::<BTreeSet<_>>();
         assert_eq!(

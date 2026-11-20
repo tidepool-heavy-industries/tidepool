@@ -13,8 +13,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-use super::hosted_test_context::{explicit_cell_display_matches, HostedTestRuntime};
-use super::test_campaign::haskell_call;
+use super::hosted_test_context::{explicit_cell_display_response, HostedTestRuntime};
+use super::test_campaign::{actor_output_origin, haskell_call, retained_committed_display_text};
 
 #[path = "m1_browser_process.rs"]
 mod browser_process;
@@ -361,13 +361,17 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
         1,
         "browser command must be included exactly once"
     );
-    assert!(
-        request_after_cell
-            .input
-            .iter()
-            .any(|item| explicit_cell_display_matches(item, "host-real-cell", "42")),
-        "successor request must retain the real resident Haskell result: {:#?}",
-        request_after_cell.input
+    let provider_display = request_after_cell
+        .input
+        .iter()
+        .find_map(|item| explicit_cell_display_response(item, "host-real-cell"))
+        .expect("the successor must present the actual resident output");
+    let store = embedded_runtime.store();
+    let root_origin =
+        actor_output_origin(embedded_runtime.run_identity(), campaign.actor.identity());
+    assert_eq!(
+        retained_committed_display_text(&store, &root_origin, &provider_display),
+        "42"
     );
 
     let duplicate = client
@@ -398,7 +402,6 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
         "idle"
     );
 
-    let store = embedded_runtime.store();
     let mut request = store
         .agent(&target.actor)
         .unwrap()
@@ -415,13 +418,7 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
             .unwrap();
         assert_eq!(history.status(), reqwest::StatusCode::OK);
         let history: Value = history.json().await.unwrap();
-        retained_items.extend(
-            history["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|item| item["item"].clone()),
-        );
+        retained_items.extend(history["items"].as_array().unwrap().iter().cloned());
         let Some(parent) = history["parentId"].as_str() else {
             break;
         };
@@ -434,7 +431,7 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
     assert_eq!(
         retained_items
             .iter()
-            .filter(|item| item["content"] == command)
+            .filter(|row| row["item"]["content"] == command)
             .count(),
         1,
         "reconnected history must retain one copy of the browser command"
@@ -442,7 +439,14 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
     assert_eq!(
         retained_items
             .iter()
-            .filter(|item| item["call_id"] == "host-real-cell" && item["type"] == "function_call")
+            .map(|row| harness::item::Item(row["item"].clone()))
+            .filter_map(|item| item.tool_call().expect("valid retained call"))
+            .filter(|call| call.call_id.0 == "host-real-cell"
+                && call.name == "haskell"
+                && call.input
+                    == harness::item::ToolInput::Function(
+                        json!({"source":"_ <- display (40 + 2 :: Int)"})
+                    ))
             .count(),
         1,
         "reconnect/replay must not re-execute the Haskell call"
@@ -451,16 +455,19 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
         transport.calls.load(Ordering::SeqCst),
         completed_provider_turns
     );
-    assert!(
-        retained_items.iter().any(|item| {
-            explicit_cell_display_matches(
-                &harness::item::Item(item.clone()),
-                "host-real-cell",
-                "42",
-            )
-        }),
-        "browser history did not retain the real Haskell output"
-    );
+    let history_output = retained_items
+        .iter()
+        .find(|row| {
+            row["item"]["type"] == "function_call_output"
+                && row["item"]["call_id"] == "host-real-cell"
+        })
+        .expect("browser history retains the real cell result");
+    let history_projection = explicit_cell_display_response(
+        &harness::item::Item(history_output["modelItem"].clone()),
+        "host-real-cell",
+    )
+    .expect("protected history carries the certified model item for the native result");
+    assert_eq!(history_projection, provider_display);
     reconnected.close(None).await.unwrap();
 
     let retire_operation = harness::embedding::ClientOperationId(uuid::Uuid::new_v4());

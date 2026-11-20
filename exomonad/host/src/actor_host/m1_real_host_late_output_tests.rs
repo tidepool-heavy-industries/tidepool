@@ -111,25 +111,12 @@ impl ResponsesTransport for FinalCellTransport {
             assert!(request.tools.iter().any(|tool| tool["name"] == "haskell"));
             return Ok(ResponsesTurn {
                 response_id: "m1-final-cell-start".into(),
-                items: vec![Item(json!({
-                    "type":"function_call", "call_id":CELL_CALL_ID, "name":"haskell",
-                    "arguments":{"source":include_str!("fixtures/final_result_command_gate.hs")}
-                }))],
+                items: vec![haskell_call(
+                    CELL_CALL_ID,
+                    include_str!("fixtures/final_result_command_gate.hs"),
+                )],
                 usage: Usage::default(),
             });
-        }
-        if normal_round == Some(2) {
-            let final_outputs = outputs(&request).collect::<Vec<_>>();
-            assert_eq!(
-                final_outputs.len(),
-                1,
-                "the first successor inference must already contain the final result"
-            );
-            assert!(
-                explicit_cell_display_matches(final_outputs[0], CELL_CALL_ID, "42"),
-                "the first successor lost the exact final result: {:?}",
-                final_outputs[0]
-            );
         }
         let (reply, response) = oneshot::channel();
         self.requests
@@ -208,28 +195,29 @@ async fn armed_operation(
     .expect("resident Haskell must arm its native command wait before the final result")
 }
 
-fn assert_retained_result(host: &HostedTestRuntime, operation: &OperationId) {
-    let retained = host
-        .runtime
-        .store()
-        .replay_output_operation(operation)
+fn retained_result(host: &HostedTestRuntime, operation: &OperationId) -> Value {
+    let store = host.runtime.store();
+    let recorded = store
+        .inspect_embedded_result(&browser_target(&host.context), operation)
         .unwrap()
         .expect("original final result remains durable");
-    assert!(
-        explicit_cell_display_matches(&retained, CELL_CALL_ID, "42"),
-        "original final result lost its exact committed value: {retained:?}"
+    assert_eq!(recorded.terminal, harness::store::TerminalOutcome::Success);
+    let projection = super::super::embedded_policy::project_retained_result(&recorded, operation)
+        .unwrap()
+        .expect("the native result names the original operation");
+    let origin = actor_output_origin(host.runtime.run_identity(), host.context.actor.identity());
+    assert_eq!(
+        retained_committed_display_text(&store, &origin, &projection),
+        "42"
     );
-    let claims = host
-        .runtime
-        .store()
-        .claims_for_operation(operation)
-        .unwrap();
+    let claims = store.claims_for_operation(operation).unwrap();
     assert!(claims
         .iter()
         .any(|claim| claim.request == operation.request));
     assert!(claims
         .iter()
         .all(|claim| { claim.operation == *operation && claim.state == ClaimState::Settled }));
+    projection
 }
 
 pub(super) async fn submit_host_input(
@@ -334,17 +322,18 @@ async fn real_host_retains_final_haskell_result_across_compaction() {
                 host.runtime.scheduler().output(&operation).await.unwrap(),
                 Some(JobOutput::Completed(Ok(_)))
             ));
-            assert_retained_result(host, &operation);
+            let retained = retained_result(host, &operation);
             let output = outputs(&before_compaction.request).collect::<Vec<_>>();
             assert_eq!(
                 output.len(),
                 1,
                 "the next inference receives exactly one final result"
             );
-            assert!(
-                explicit_cell_display_matches(output[0], CELL_CALL_ID, "42"),
-                "provider did not receive the exact final result: {:?}",
-                output[0]
+            let display = explicit_cell_display_response(output[0], CELL_CALL_ID)
+                .expect("first successor inference contains the final display");
+            assert_eq!(
+                display, retained,
+                "provider must present the original operation’s certified projection"
             );
             let declared_tools = before_compaction.request.tools.clone();
             let mut trigger = final_turn(
@@ -360,7 +349,7 @@ async fn real_host_retains_final_haskell_result_across_compaction() {
                 .tools_allowed
                 .as_ref()
                 .is_some_and(Vec::is_empty));
-            assert_retained_result(host, &operation);
+            assert_eq!(retained_result(host, &operation), retained);
             compact
                 .reply
                 .send(final_turn(
@@ -371,7 +360,7 @@ async fn real_host_retains_final_haskell_result_across_compaction() {
             let successor = issued(&mut receiver).await;
             assert_eq!(successor.request.tools, declared_tools);
             assert_applied_compaction(host, &operation);
-            assert_retained_result(host, &operation);
+            assert_eq!(retained_result(host, &operation), retained);
             successor
                 .reply
                 .send(final_turn(

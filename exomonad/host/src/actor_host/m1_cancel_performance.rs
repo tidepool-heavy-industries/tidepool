@@ -7,6 +7,7 @@ use harness::provider::CancellationAcknowledgment;
 use harness::turn::JobOutput;
 use std::collections::HashSet;
 use std::time::Instant;
+use tokio::sync::oneshot;
 use tracing_subscriber::prelude::*;
 
 const SAMPLES: usize = 50;
@@ -25,7 +26,7 @@ struct CancelTransport {
     clients: ClientRequests,
     issued: Mutex<HashSet<usize>>,
     warmup_issued: AtomicUsize,
-    warmup_displayed: tokio::sync::Notify,
+    warmup_displayed: Mutex<Option<oneshot::Sender<Value>>>,
     calls: mpsc::UnboundedSender<IssuedCell>,
 }
 
@@ -35,12 +36,21 @@ fn input_text(index: usize) -> String {
 
 impl CancelTransport {
     fn turn(&self, request_id: &RequestId, request: &ResponsesRequest) -> ResponsesTurn {
-        if request
-            .input
-            .iter()
-            .any(|item| explicit_cell_display_matches(item, WARMUP_CALL, "42"))
         {
-            self.warmup_displayed.notify_one();
+            let mut warmup_displayed = self.warmup_displayed.lock();
+            if warmup_displayed.is_some() {
+                if let Some(response) = request
+                    .input
+                    .iter()
+                    .find_map(|item| explicit_cell_display_response(item, WARMUP_CALL))
+                {
+                    warmup_displayed
+                        .take()
+                        .unwrap()
+                        .send(response)
+                        .expect("measurement owner awaits the warm-up receipt");
+                }
+            }
         }
         let index = (0..SAMPLES).rev().find(|index| {
             request
@@ -68,18 +78,14 @@ impl CancelTransport {
             };
             self.clients.issue(&operation);
             self.calls.send(IssuedCell { index, operation }).unwrap();
-            harness::item::Item(
-                json!({"type":"custom_tool_call", "call_id":call_id, "name":"haskell", "input":sleep_source()}),
-            )
+            haskell_call(&call_id, &sleep_source())
         } else if request
             .input
             .iter()
             .any(|item| item.0["content"] == WARMUP_INPUT)
             && self.warmup_issued.fetch_add(1, Ordering::SeqCst) == 0
         {
-            harness::item::Item(
-                json!({"type":"custom_tool_call", "call_id":WARMUP_CALL, "name":"haskell", "input":"_ <- display (40 + 2 :: Int)"}),
-            )
+            haskell_call(WARMUP_CALL, "_ <- display (40 + 2 :: Int)")
         } else {
             harness::item::Item(json!({
                 "type":"message", "role":"assistant", "phase":"final_answer",
@@ -274,11 +280,12 @@ async fn production_engine_store_active_cancellation_50() {
         .try_init()
         .expect("isolated fixture owns tracing subscriber");
     let (calls, mut issued) = mpsc::unbounded_channel();
+    let (warmup_displayed, warmup_response) = oneshot::channel();
     let transport = Arc::new(CancelTransport {
         clients: clients.clone(),
         issued: Mutex::new(HashSet::new()),
         warmup_issued: AtomicUsize::new(0),
-        warmup_displayed: tokio::sync::Notify::new(),
+        warmup_displayed: Mutex::new(Some(warmup_displayed)),
         calls,
     });
     let files = tempfile::tempdir().unwrap();
@@ -327,12 +334,18 @@ async fn production_engine_store_active_cancellation_50() {
         .unwrap()
         .to_owned();
     submit_input(&client, &api, &origin, &cookie, &target, WARMUP_INPUT).await;
-    tokio::time::timeout(
-        Duration::from_secs(300),
-        transport.warmup_displayed.notified(),
-    )
-    .await
-    .expect("production Engine must return the real warm-up display 42");
+    let warmup = tokio::time::timeout(Duration::from_secs(300), warmup_response)
+        .await
+        .expect("production Engine must return the warm-up display")
+        .expect("provider must return the original receipt");
+    let output_origin = actor_output_origin(
+        fixture.runtime.run_identity(),
+        fixture.context.actor.identity(),
+    );
+    assert_eq!(
+        retained_committed_display_text(&fixture.runtime.store(), &output_origin, &warmup),
+        "42"
+    );
     idle_projection(&fixture, &cookie).await;
     let mut operations = HashSet::new();
     for index in 0..SAMPLES {
@@ -354,10 +367,12 @@ async fn production_engine_store_active_cancellation_50() {
             turns
                 .iter()
                 .flat_map(|turn| &turn.model_response.items)
-                .any(|item| {
-                    item.0["type"] == "custom_tool_call"
-                        && item.0["call_id"] == cell.operation.call.0
-                        && item.0["input"] == sleep_source()
+                .filter_map(|item| item.tool_call().expect("valid stored tool call"))
+                .any(|call| {
+                    call.call_id == cell.operation.call
+                        && call.name == "haskell"
+                        && call.input
+                            == harness::item::ToolInput::Function(json!({"source": sleep_source()}))
                 }),
             "the exact armed call must retain its real single-Sleep authored source"
         );

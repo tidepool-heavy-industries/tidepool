@@ -20,6 +20,7 @@ struct ActorCell {
 }
 struct Display {
     cell: ActorCell,
+    response: Value,
     elapsed_ns: u128,
     release: tokio::sync::oneshot::Sender<()>,
 }
@@ -36,13 +37,21 @@ struct EightActorTransport {
     ready: watch::Sender<bool>,
     root_round: AtomicUsize,
     displays: mpsc::UnboundedSender<Display>,
-    root_finished: tokio::sync::Notify,
+    root_displays: mpsc::UnboundedSender<Value>,
 }
 
 fn final_item(text: &str) -> harness::item::Item {
     harness::item::Item(
         json!({"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":text}]}),
     )
+}
+
+fn display_response(request: &ResponsesRequest, call_id: &str) -> Value {
+    request
+        .input
+        .iter()
+        .find_map(|item| explicit_cell_display_response(item, call_id))
+        .unwrap_or_else(|| panic!("missing published display for {call_id}"))
 }
 
 impl EightActorTransport {
@@ -63,34 +72,29 @@ impl EightActorTransport {
             match self.root_round.fetch_add(1, Ordering::SeqCst) {
                 0 => {
                     self.clients.issue(&operation("eight-actor-setup"));
-                    harness::item::Item(
-                        json!({"type":"custom_tool_call","call_id":"eight-actor-setup","name":"haskell","input":format!("{}\n_ <- display True", tidepool_testing::fixture_source("exomonad/host/src/actor_host/embedded_later_failure_scope_setup.hs"))}),
+                    haskell_call(
+                        "eight-actor-setup",
+                        &tidepool_testing::fixture_source(
+                            "exomonad/host/src/actor_host/embedded_later_failure_scope_setup.hs",
+                        ),
                     )
                 }
                 1 => {
-                    assert!(request
-                        .input
-                        .iter()
-                        .any(|item| explicit_cell_display_matches(
-                            item,
-                            "eight-actor-setup",
-                            "True"
-                        )));
+                    self.root_displays
+                        .send(display_response(&request, "eight-actor-setup"))
+                        .unwrap();
                     self.clients.issue(&operation("eight-actor-launch"));
-                    harness::item::Item(
-                        json!({"type":"custom_tool_call","call_id":"eight-actor-launch","name":"haskell","input":tidepool_testing::fixture_source("exomonad/host/src/actor_host/m1_eight_actor_launch.hs")}),
+                    haskell_call(
+                        "eight-actor-launch",
+                        &tidepool_testing::fixture_source(
+                            "exomonad/host/src/actor_host/m1_eight_actor_launch.hs",
+                        ),
                     )
                 }
                 2 => {
-                    assert!(request
-                        .input
-                        .iter()
-                        .any(|item| explicit_cell_display_matches(
-                            item,
-                            "eight-actor-launch",
-                            "True"
-                        )));
-                    self.root_finished.notify_one();
+                    self.root_displays
+                        .send(display_response(&request, "eight-actor-launch"))
+                        .unwrap();
                     final_item(
                         "All eight typed replies arrived through their original parent invocation.",
                     )
@@ -109,29 +113,19 @@ impl EightActorTransport {
                     });
                 assert!(child.ordinal < ACTORS, "only eight measured child actors");
                 if let Some(cell) = child.pending.take() {
-                    let workload = &self.workloads[cell.sequence];
-                    assert!(
-                        request
-                            .input
-                            .iter()
-                            .any(|item| explicit_cell_display_matches(
-                                item,
-                                &cell.operation.call.0,
-                                &workload.expected
-                            )),
-                        "exact source display before next cell"
-                    );
+                    let response = display_response(&request, &cell.operation.call.0);
                     let elapsed_ns = cell.started.elapsed().as_nanos();
-                    Some((cell, elapsed_ns))
+                    Some((cell, response, elapsed_ns))
                 } else {
                     None
                 }
             };
-            if let Some((cell, elapsed_ns)) = display {
+            if let Some((cell, response, elapsed_ns)) = display {
                 let (release, released) = tokio::sync::oneshot::channel();
                 self.displays
                     .send(Display {
                         cell,
+                        response,
                         elapsed_ns,
                         release,
                     })
@@ -165,14 +159,10 @@ impl EightActorTransport {
                     operation,
                     started: Instant::now(),
                 });
-                harness::item::Item(
-                    json!({"type":"custom_tool_call","call_id":call,"name":"haskell","input":self.workloads[sequence].source}),
-                )
+                haskell_call(&call, &self.workloads[sequence].source)
             } else if sequence == PER_ACTOR + 1 {
                 self.clients.issue(&operation("eight-actor-reply"));
-                harness::item::Item(
-                    json!({"type":"custom_tool_call","call_id":"eight-actor-reply","name":"haskell","input":"respond (42 :: Int)"}),
-                )
+                haskell_call("eight-actor-reply", "respond (42 :: Int)")
             } else {
                 final_item("Measured cells and typed reply complete.")
             }
@@ -259,6 +249,7 @@ async fn production_engine_store_eight_actors_sequential_cells() {
         .try_init()
         .expect("isolated measurement subscriber");
     let (displays, mut observations) = mpsc::unbounded_channel();
+    let (root_displays, mut root_responses) = mpsc::unbounded_channel();
     let (ready, _) = watch::channel(false);
     let transport = Arc::new(EightActorTransport {
         clients: clients.clone(),
@@ -267,7 +258,7 @@ async fn production_engine_store_eight_actors_sequential_cells() {
         ready,
         root_round: AtomicUsize::new(0),
         displays,
-        root_finished: tokio::sync::Notify::new(),
+        root_displays,
     });
     let files = tempfile::tempdir().unwrap();
     let assets = files.path().join("assets");
@@ -325,6 +316,19 @@ async fn production_engine_store_eight_actors_sequential_cells() {
         .await
         .unwrap();
     assert_eq!(accepted.status(), reqwest::StatusCode::ACCEPTED);
+    let store = fixture.runtime.store();
+    let root = actor_output_origin(
+        fixture.runtime.run_identity(),
+        fixture.context.actor.identity(),
+    );
+    let setup = tokio::time::timeout(Duration::from_secs(300), root_responses.recv())
+        .await
+        .expect("supervisor setup settles")
+        .expect("supervisor setup receipt");
+    assert_eq!(
+        retained_committed_display_text(&store, &root, &setup),
+        "True"
+    );
     let mut measured = Vec::new();
     let mut next = [0; ACTORS];
     for sequence in 0..=PER_ACTOR {
@@ -349,7 +353,6 @@ async fn production_engine_store_eight_actors_sequential_cells() {
             assert_eq!(observed.cell.sequence, next[observed.cell.actor]);
             next[observed.cell.actor] += 1;
             let operation = &observed.cell.operation;
-            let store = fixture.runtime.store();
             let claims = store.claims_for_operation(operation).unwrap();
             assert_eq!(claims.len(), 1);
             assert_eq!(claims[0].state, harness::store::ClaimState::Settled);
@@ -369,6 +372,13 @@ async fn production_engine_store_eight_actors_sequential_cells() {
                 "exact measured actor incarnation is in the existing host graph"
             );
             let actor = matching[0].actor;
+            let child = actor_output_origin(fixture.runtime.run_identity(), actor);
+            let workload = &transport.workloads[observed.cell.sequence];
+            assert_eq!(
+                retained_committed_display_text(&store, &child, &observed.response),
+                workload.expected,
+                "unexpected displayed workload value for {operation:?}"
+            );
             let session = fixture
                 .context
                 .forest
@@ -386,7 +396,6 @@ async fn production_engine_store_eight_actors_sequential_cells() {
             if observed.cell.sequence > 0 {
                 let correlations = clients.requests(operation);
                 assert!(!correlations.is_empty());
-                let workload = &transport.workloads[observed.cell.sequence];
                 measured.push(json!({"schema":2,"composition":"engine-store-eight-actor","runner_id":"actor_workload","actor_index":observed.cell.actor,"sequence":observed.cell.sequence - 1,"operation_id":operation,"elapsed_ns":observed.elapsed_ns,"completed":true,"displayed":true,"workload":workload.workload,"source":workload.source,"source_digest":workload.source_digest,"daemon_epoch":epoch,"compiler_requests":correlations,"machine_owner":{"actor":actor,"session":session.0},"machine":machine,"counter_scope":"exact-session-gauges-at-display-wave"}));
             }
             releases.push(observed.release);
@@ -395,9 +404,14 @@ async fn production_engine_store_eight_actors_sequential_cells() {
             release.send(()).unwrap();
         }
     }
-    tokio::time::timeout(Duration::from_secs(300), transport.root_finished.notified())
+    let launch = tokio::time::timeout(Duration::from_secs(300), root_responses.recv())
         .await
-        .expect("all eight real typed replies before parent return");
+        .expect("all eight real typed replies before parent return")
+        .expect("supervisor launch receipt");
+    assert_eq!(
+        retained_committed_display_text(&store, &root, &launch),
+        "True"
+    );
     assert_eq!(transport.children.lock().len(), ACTORS);
     assert_eq!(next, [PER_ACTOR + 1; ACTORS]);
     let expected = measured

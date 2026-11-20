@@ -2175,18 +2175,6 @@ pub(super) async fn test_stop(hooks: &mut Option<HostTestHooks>) {
     }
 }
 
-/// Inline presentation consumers require an explicit text field. Authored-value
-/// checks follow the canonical reference into Store instead.
-pub(super) fn committed_explicit_display_operation(
-    response: &serde_json::Value,
-) -> Result<&serde_json::Value, String> {
-    let operation = committed_explicit_display_reference(response)?;
-    if operation["display"]["text"].as_str().is_none() {
-        return Err("explicit display: missing inline presentation".into());
-    }
-    Ok(operation)
-}
-
 /// Validate the issued display reference and settled publication. A presentation
 /// pointer identifies feedback; only the retained Store row proves authored text.
 pub(super) fn committed_explicit_display_reference(
@@ -2265,27 +2253,28 @@ pub(super) fn committed_explicit_display_reference(
     Ok(operation)
 }
 
-pub(super) fn explicit_cell_display_matches(
+pub(super) fn explicit_cell_display_response(
     item: &harness::item::Item,
     call_id: &str,
-    expected: &str,
-) -> bool {
-    if item.0["type"] != "custom_tool_call_output" || item.0["call_id"] != call_id {
-        return false;
+) -> Option<serde_json::Value> {
+    if item.0["call_id"] != call_id {
+        return None;
+    }
+    match item.0["type"].as_str() {
+        Some("function_call_output") => {}
+        Some("custom_tool_call_output") => {
+            panic!("call {call_id} has a custom result on a function-only host")
+        }
+        _ => return None,
     }
     let output = item.0["output"]
         .as_str()
         .expect("settled explicit-display call has text output");
     let response = serde_json::from_str::<serde_json::Value>(output)
         .expect("settled explicit-display call has a Workbench response");
-    let operation = committed_explicit_display_operation(&response)
+    committed_explicit_display_reference(&response)
         .unwrap_or_else(|error| panic!("call {call_id}: {error}; response={response}"));
-    assert_eq!(
-        operation["display"]["text"].as_str().unwrap().trim(),
-        expected,
-        "call {call_id} settled with the wrong explicit display"
-    );
-    true
+    Some(response)
 }
 
 #[cfg(test)]
@@ -2355,7 +2344,7 @@ mod tests {
     fn committed_explicit_display_requires_the_published_operation() {
         let valid = committed_display_response_fixture("42");
         assert_eq!(
-            committed_explicit_display_operation(&valid).unwrap()["display"]["text"],
+            committed_explicit_display_reference(&valid).unwrap()["display"]["text"],
             "42"
         );
         let mut multi = valid.clone();
@@ -2369,7 +2358,7 @@ mod tests {
         multi["items"][1]["index"] = json!(1);
         multi["items"][1]["operations"][0]["id"]["inputUnitIndex"] = json!(1);
         multi["nextIndex"] = json!(2);
-        assert!(committed_explicit_display_operation(&multi).is_ok());
+        assert!(committed_explicit_display_reference(&multi).is_ok());
         let changes = [
             ("/status", json!("replied")),
             ("/nextIndex", json!(0)),
@@ -2406,7 +2395,7 @@ mod tests {
             let mut response = valid.clone();
             *response.pointer_mut(pointer).unwrap() = replacement;
             assert!(
-                committed_explicit_display_operation(&response).is_err(),
+                committed_explicit_display_reference(&response).is_err(),
                 "accepted {pointer}"
             );
         }
@@ -2416,22 +2405,37 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(operation);
-        assert!(committed_explicit_display_operation(&duplicate).is_err());
+        assert!(committed_explicit_display_reference(&duplicate).is_err());
         assert!(
-            committed_explicit_display_operation(&json!({"error":"execution failed"})).is_err()
+            committed_explicit_display_reference(&json!({"error":"execution failed"})).is_err()
         );
     }
 
     #[test]
     fn explicit_display_rejects_a_settled_wrong_result_promptly() {
-        let item = harness::item::Item(
-            json!({"type":"custom_tool_call_output", "call_id":"fixture",
-            "output":committed_display_response_fixture("41").to_string()}),
+        let mut projected = committed_display_response_fixture("42");
+        let display = projected["items"][0]["operations"][0]["display"]
+            .as_object_mut()
+            .unwrap();
+        display.remove("text");
+        display.insert("textSource".into(), json!("/items/0/output"));
+        projected["items"][0]["output"] = json!("aggregate model feedback");
+        let output = |response: &serde_json::Value| {
+            harness::item::Item(
+                json!({"type":"function_call_output", "call_id":"fixture", "output":response.to_string()}),
+            )
+        };
+        assert!(explicit_cell_display_response(&output(&projected), "other").is_none());
+        assert_eq!(
+            explicit_cell_display_response(&output(&projected), "fixture"),
+            Some(projected.clone())
         );
-        assert!(
-            std::panic::catch_unwind(|| explicit_cell_display_matches(&item, "fixture", "42"))
-                .is_err()
-        );
+        projected["items"][0]["operations"][0]["displayPublication"]["status"] = json!("refused");
+        assert!(std::panic::catch_unwind(|| explicit_cell_display_response(
+            &output(&projected),
+            "fixture"
+        ))
+        .is_err());
     }
 
     fn operation_claim(
