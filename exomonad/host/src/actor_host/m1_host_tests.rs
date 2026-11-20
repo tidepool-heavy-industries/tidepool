@@ -288,7 +288,6 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
         .unwrap();
     let campaign = &fixture.context;
     let target = browser_target(campaign);
-    let embedded_runtime = Arc::clone(&fixture.runtime);
     let address = fixture.address;
     let origin = format!("https://{address}");
     let api = format!("http://{address}/api");
@@ -363,9 +362,9 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
         .iter()
         .find_map(|item| explicit_cell_display_response(item, "host-real-cell"))
         .expect("the successor must present the actual resident output");
-    let store = embedded_runtime.store();
+    let store = fixture.runtime.store();
     let root_origin =
-        actor_output_origin(embedded_runtime.run_identity(), campaign.actor.identity());
+        actor_output_origin(fixture.runtime.run_identity(), campaign.actor.identity());
     assert_eq!(
         retained_committed_display_text(&store, &root_origin, &provider_display),
         "42"
