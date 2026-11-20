@@ -447,7 +447,8 @@ async fn draining_join_retains_failed_cancellation_receipt_for_later_release_wai
     let (request, reply) = ReleaseAwait::channel(actor);
     let mut waiters = HashMap::from([(actor, vec![request])]);
     let failure = actual_round_failure(RoundOutcome::UnstartedClaimRefusal { reopen: false }).await;
-    assert!(matches!(
+    let cause = failure.to_string();
+    assert_eq!(
         application_supervisor::settle_embedded_completion(
             actor,
             task.id(),
@@ -455,11 +456,12 @@ async fn draining_join_retains_failed_cancellation_receipt_for_later_release_wai
             &owners,
             &mut waiters,
         ),
-        Ok(application_supervisor::EmbeddedTaskCompletion::CleanupFailed(_))
-    ));
+        Ok(application_supervisor::EmbeddedTaskCompletion::CleanupFailed(cause.clone()))
+    );
     let release = reply.await.unwrap();
     assert!(
-        matches!(&release, ResourceRelease::Retained(detail) if detail.contains("did not acknowledge"))
+        matches!(&release, ResourceRelease::Retained(detail) if detail.contains(&cause)),
+        "the release waiter must retain the original claim failure {cause:?}, received {release:?}"
     );
     assert_eq!(observed_resource_release(actor, &owners), Some(release));
     assert_eq!(
