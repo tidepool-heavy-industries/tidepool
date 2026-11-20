@@ -548,6 +548,12 @@ async function runJourney(ready) {
           for (const barrier of barriers) {
             historyRequestId = await releaseBarrier(barrier, text, observeDisplay);
           }
+          if (step.pending_sleep_call) {
+            // Function results wait for completion. Interrupt the issuing round while its native effect is still pending.
+            const pendingSleep = await receive('pending_sleep', 300_000);
+            assert.equal(pendingSleep.call_id, step.pending_sleep_call);
+            assert.equal(pendingSleep.request_id, historyRequestId);
+          }
           if (step.wait_for_receipt !== false) {
             const receipt = await waitForReceipt(lastOperation.operation_id);
             assert.equal(receipt.commandId, lastOperation.operation_id);

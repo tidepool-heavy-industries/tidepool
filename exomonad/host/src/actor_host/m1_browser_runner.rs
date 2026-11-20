@@ -323,11 +323,6 @@ impl BrowserTransport {
                     "continued",
                     final_answer("Continued after the interrupted cell."),
                 )
-            } else if state.cancel_issued && !state.continued {
-                (
-                    "cancel_wait",
-                    final_answer("Waiting for the cancellable resident cell."),
-                )
             } else if state.raw_issued && !state.raw_completed {
                 ("raw_wait", final_answer("Waiting for the resident cell."))
             } else if state.typed_issued > 0 && !state.typed_completed {
@@ -729,9 +724,8 @@ async fn drive_browser(
             ], "wait_for_text":"Installed typed tools returned 42 and 43."},
             {"action":"reload"}, {"action":"assert_settled_retry"},
             {"action":"input","text":CANCEL_INPUT,"provider_barriers":[
-                {"phase":"cancel_input","expected_request_text":CANCEL_INPUT},
-                {"phase":"cancel_wait","timeout_ms":300000,"expected_request_text":CANCEL_INPUT}
-            ]},
+                {"phase":"cancel_input","expected_request_text":CANCEL_INPUT}
+            ],"pending_sleep_call":"browser-cancellable-cell"},
             {"action":"interrupt"}, {"action":"wait_actor_state","state":"waiting"},
             {"action":"input","text":CONTINUE_INPUT,"provider_barriers":[
                 {"phase":"continued","expected_request_text":CONTINUE_INPUT}
@@ -751,7 +745,6 @@ async fn drive_browser(
         let mut raw_display = None;
         let mut typed_completed = false;
         let mut typed_compile_count = None;
-        let mut cancel_wait = false;
         let mut cancel_pending_at = None;
         let mut cancel_operation = None;
         let mut continued = false;
@@ -790,21 +783,6 @@ async fn drive_browser(
                         }
                         typed_completed = true;
                     }
-                    if barrier.phase == "cancel_wait" {
-                        cancel_operation = Some(fixture.context.while_root_live(
-                            "browser pending native sleep effect",
-                            tokio::time::timeout(Duration::from_secs(300), async {
-                                loop {
-                                    if let Some(operation) = pending_sleep_operation(fixture).await? {
-                                        return Ok::<_, String>(operation);
-                                    }
-                                    tokio::time::sleep(Duration::from_millis(10)).await;
-                                }
-                            }),
-                        ).await.map_err(|error| error.to_string())?
-                            .map_err(|_| "cancellable cell exceeded its compilation/effect-admission budget before reaching the captured native sleep effect")??);
-                        cancel_pending_at = Some(tokio::time::Instant::now());
-                    }
                     if barrier.phase == "continued" {
                         let operation = cancel_operation.as_ref().ok_or(
                             "cancellation completed without an exact pending operation witness",
@@ -819,7 +797,6 @@ async fn drive_browser(
                     } else { None };
                     if let Some(row) = &committed_display { raw_display = Some(row.clone()); }
                     raw_completed |= barrier.phase == "raw_result";
-                    cancel_wait |= barrier.phase == "cancel_wait";
                     continued |= barrier.phase == "continued";
                     let display_projection = committed_display.as_ref()
                         .map(harness::server::browser_contract::ActorOutputProjection::from);
@@ -840,13 +817,34 @@ async fn drive_browser(
                             let barrier = waiting.take().ok_or("browser released an absent barrier")?;
                             if frame["id"] != barrier.id { return Err("browser released another barrier identity".into()); }
                             barrier.release.send(()).map_err(|_| "provider abandoned its barrier")?;
+                            if barrier.phase == "cancel_input" {
+                                let operation = fixture.context.while_root_live(
+                                    "browser pending native sleep effect",
+                                    tokio::time::timeout(Duration::from_secs(300), async {
+                                        loop {
+                                            if let Some(operation) = pending_sleep_operation(fixture).await? {
+                                                return Ok::<_, String>(operation);
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(10)).await;
+                                        }
+                                    }),
+                                ).await.map_err(|error| error.to_string())?
+                                    .map_err(|_| "cancellable cell exceeded its compilation/effect-admission budget before reaching the captured native sleep effect")??;
+                                if issued.get(&operation.call) != Some(&operation) {
+                                    return Err("pending native sleep belongs to another issued operation".into());
+                                }
+                                cancel_pending_at = Some(tokio::time::Instant::now());
+                                process.send_frame(&json!({"type":"pending_sleep","call_id":operation.call,
+                                    "request_id":operation.request})).await?;
+                                cancel_operation = Some(operation);
+                            }
                         }
                         Some("driver_result") => {
                             if frame["ok"] != true {
                                 let detail = frame["detail"].as_str().unwrap_or("driver rejected the journey");
                                 return Err(format!("browser journey failed: {}", detail.replace(secret, "[test-secret]")));
                             }
-                            if !started || waiting.is_some() || !raw_completed || !typed_completed || !cancel_wait || !continued {
+                            if !started || waiting.is_some() || !raw_completed || !typed_completed || cancel_operation.is_none() || !continued {
                                 return Err("browser finished before the real provider scenario completed".into());
                             }
                             let row = raw_display.as_ref().ok_or("browser finished without canonical display evidence")?;
