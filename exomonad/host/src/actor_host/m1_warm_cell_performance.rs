@@ -20,6 +20,38 @@ pub(super) struct Workload {
     pub(super) source_digest: String,
 }
 
+impl Workload {
+    pub(super) fn retained_source(
+        &self,
+        store: &harness::store::Store,
+        operation: &OperationId,
+    ) -> String {
+        let turns = store.replay_turns(&operation.request).unwrap();
+        let mut calls = turns
+            .iter()
+            .flat_map(|turn| &turn.model_response.items)
+            .filter_map(|item| item.tool_call().expect("valid stored tool call"))
+            .filter(|call| call.call_id == operation.call);
+        let call = calls
+            .next()
+            .expect("original request contains its issued call");
+        assert!(
+            calls.next().is_none(),
+            "repeated call ID in original request"
+        );
+        assert_eq!(call.name, "haskell");
+        let harness::item::ToolInput::Function(arguments) = call.input else {
+            panic!("original operation {operation:?} did not issue a function call");
+        };
+        assert_eq!(
+            arguments,
+            json!({"source": self.source}),
+            "wrong workload for {operation:?}"
+        );
+        arguments["source"].as_str().unwrap().to_owned()
+    }
+}
+
 #[derive(
     Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -944,22 +976,7 @@ async fn production_engine_store_warm_display_cells_50() {
             "measured display must be the projection of this exact operation"
         );
         let workload = &transport.workloads[sequence];
-        let turns = store.replay_turns(&operation.request).unwrap();
-        assert!(
-            turns
-                .iter()
-                .flat_map(|turn| &turn.model_response.items)
-                .filter_map(|item| item.tool_call().expect("valid stored tool call"))
-                .any(|call| {
-                    call.call_id == operation.call
-                        && call.name == "haskell"
-                        && call.input
-                            == harness::item::ToolInput::Function(
-                                json!({"source": workload.source}),
-                            )
-                }),
-            "exact authored source must be durably retained under its original request"
-        );
+        let source = workload.retained_source(&store, operation);
         assert_eq!(
             retained_committed_display_text(&store, &output_origin, &observed.response),
             workload.expected,
@@ -997,7 +1014,7 @@ async fn production_engine_store_warm_display_cells_50() {
                 json!({
                     "schema":1, "runner_id":"warm_cell", "composition":"engine-store", "kind":"warm_cell", "index":index,
                     "elapsed_ns":observed.elapsed_ns, "completed":true, "displayed":true,
-                    "workload":workload.workload, "source":workload.source, "source_digest":workload.source_digest,
+                    "workload":workload.workload, "source":source, "source_digest":workload.source_digest,
                     "daemon_epoch":epoch, "compiler_requests":correlations, "operation_id":operation,
                     "boundary":"raw-tool-submission-to-engine-returned-display", "compiler_trace":trace_path,
                     "trace_cursor":trace.input.stream_position().unwrap(),

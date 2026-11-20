@@ -14,6 +14,7 @@ import hashlib
 import re
 from pathlib import Path
 import sys
+import tarfile
 
 GHC_SOURCE_HELPER = Path(__file__).resolve().parents[1] / 'build/testing/ghc_source_options.py'
 sys.path.insert(0, str(GHC_SOURCE_HELPER.parent))
@@ -32,6 +33,7 @@ REUSE_SPEC.loader.exec_module(REUSE_REPORT)
 PREFIX = "resident-performance "
 LIMITS_MS = {"warm_cell": 1000, "cold_start": 10000, "cancel_ack": 250}
 MIN_COUNTS = {"warm_cell": 50, "cold_start": 5, "cancel_ack": 50}
+WORKLOAD_PATH = "exomonad/host/src/actor_host/m1_warm_cell_workloads.json"
 MAX_BUILD_JSON = 16 * 1024 * 1024
 CURRENT_RECOVERY_SCHEMA = "paired-public-v6"
 RECOVERY_SCHEMA_VERSIONS = {"paired-public-v4": 4, "paired-public-v5": 5, CURRENT_RECOVERY_SCHEMA: 6}
@@ -119,6 +121,7 @@ def rust_build_evidence(manifest, runner, kind, problems):
         profile = matches[0].get('profile', {})
         if profile.get('opt_level') not in ('2', '3', 's', 'z') or profile.get('test') is not (kind != 'cold_start'):
             raise ValueError('selected Cargo compiler artifact has another optimization or test profile')
+        return packet
     except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
         problems.append(f'runner {kind} optimized build evidence: {error}')
 
@@ -160,10 +163,11 @@ def runner_evidence(manifest, kind, problems):
         problems.append(f"runner {kind} has no exact argv array")
     if runner.get("exit_code") != 0:
         problems.append(f"runner {kind} is not a successful execution")
+    packet = None
     if "native_qualification" in runner:
         problems.append("retired frozen qualification is historical, not current runtime acceptance")
     else:
-        rust_build_evidence(manifest, runner, kind, problems)
+        packet = rust_build_evidence(manifest, runner, kind, problems)
     expected, executed = runner.get("expected_test_count"), runner.get("executed_test_count")
     minimum = 0 if kind == "cold_start" else 1
     if type(expected) is not int or expected < minimum or type(executed) is not int or expected != executed:
@@ -171,7 +175,43 @@ def runner_evidence(manifest, kind, problems):
     if kind == "cold_start":
         if not retained_digest(runner.get("package_entrypoint"), runner.get("package_entrypoint_sha256")):
             problems.append("cold runner has no matching packaged entrypoint")
-    return runner
+    return runner, packet
+
+
+def captured_workloads(packet, problems):
+    if packet is None:
+        return []
+    try:
+        before = build_json(build_reference(packet["source_before"]))
+        entries = [entry for entry in before["source"]["entries"] if entry["path"] == WORKLOAD_PATH]
+        if len(entries) != 1 or entries[0].get("kind") != "file":
+            raise ValueError("expected one captured workload file")
+        with tarfile.open(packet["source_archive"]["path"], "r:") as archive:
+            members = [member for member in archive if member.name == WORKLOAD_PATH]
+            if len(members) != 1 or not members[0].isfile() or members[0].size > MAX_BUILD_JSON:
+                raise ValueError("expected one bounded regular workload file in the source archive")
+            contents = archive.extractfile(members[0]).read()
+        if len(contents) != entries[0]["bytes"] or hashlib.sha256(contents).hexdigest() != entries[0]["sha256"]:
+            raise ValueError("archived workload bytes differ from the source capture")
+        workloads = json.loads(contents)
+        if not isinstance(workloads, list) or len(workloads) != 60:
+            raise ValueError("expected the sixty-cell workload")
+        for cell in workloads:
+            if (not isinstance(cell, dict) or not isinstance(cell.get("workload"), str)
+                    or not isinstance(cell.get("source"), str)
+                    or hashlib.sha256(cell["source"].encode()).hexdigest() != cell.get("source_digest")):
+                raise ValueError("workload has an invalid source or digest")
+        return workloads
+    except (KeyError, OSError, ValueError, TypeError, tarfile.TarError) as error:
+        problems.append(f"captured measurement workload: {error}")
+        return []
+
+
+def matches_workload(row, workloads, position):
+    if type(position) is not int or position not in range(len(workloads)):
+        return False
+    expected = workloads[position]
+    return all(row.get(field) == expected[field] for field in ("workload", "source", "source_digest"))
 
 
 def operation_identity(value, problems, label):
@@ -251,7 +291,10 @@ def analyze(samples, events, manifest):
         value = manifest.get(key)
         if not isinstance(value, str) or len(value) != length or any(char not in "0123456789abcdef" for char in value):
             problems.append(f"manifest {key} is not a complete hexadecimal digest")
-    runners = {kind: runner_evidence(manifest, kind, problems) for kind in MIN_COUNTS}
+    cold_runner, _ = runner_evidence(manifest, "cold_start", problems)
+    _, warm_build = runner_evidence(manifest, "warm_cell", problems)
+    runner_evidence(manifest, "cancel_ack", problems)
+    warm_workloads = captured_workloads(warm_build, problems)[10:]
     worker_build_evidence(manifest, problems)
     command = manifest.get("command")
     if not isinstance(command, list) or not command or any(not isinstance(arg, str) for arg in command):
@@ -334,7 +377,7 @@ def analyze(samples, events, manifest):
         if kind == "cold_start":
             if row.get("packaged") is not True or type(row.get("host_pid")) is not int or row["host_pid"] <= 0 or row.get("readiness") != "workspace-ready":
                 problems.append(f"cold sample {key} lacks packaged host/readiness evidence")
-            host_hash = runners["cold_start"].get("binary_sha256")
+            host_hash = cold_runner.get("binary_sha256")
             if row.get("host_sha256") != host_hash or not retained_digest(row.get("actual_retained_host_executable"), host_hash):
                 problems.append(f"cold sample {key} used another host binary")
             if row.get("provider_requests") != 0:
@@ -390,13 +433,8 @@ def analyze(samples, events, manifest):
             if operation in warm_operations:
                 problems.append(f"warm sample {key} repeats an original operation")
             warm_operations.add(operation)
-            source_digest = row.get("source_digest")
-            if not isinstance(source_digest, str) or len(source_digest) != 64 or any(char not in "0123456789abcdef" for char in source_digest):
-                problems.append(f"warm sample {key} has no actual cell source digest")
-            if "source" in row:
-                source = row["source"]
-                if not isinstance(source, str) or hashlib.sha256(source.encode()).hexdigest() != source_digest:
-                    problems.append(f"warm sample {key} source differs from its SHA256 digest")
+            if not matches_workload(row, warm_workloads, row.get("index")):
+                problems.append(f"warm sample {key} differs from its captured workload")
             if row.get("displayed") is not True:
                 problems.append(f"warm sample {key} has no display evidence")
             epoch = row.get("daemon_epoch")
@@ -473,7 +511,7 @@ def analyze(samples, events, manifest):
                 problems.append("cold starts require five distinct host processes")
             if len({row.get("run_id") for row in selected if row.get("run_id")}) < 5:
                 problems.append("cold starts require five distinct run identities")
-            if runners[kind].get("process_execution_count") != len(selected):
+            if cold_runner.get("process_execution_count") != len(selected):
                 problems.append("cold runner process count differs from actual samples")
         limit = LIMITS_MS.get(kind)
         measured = max(values) if kind == "cold_start" and values else p95
@@ -504,7 +542,9 @@ def analyze_actors(rows, events, manifest):
     if not rows:
         return {"status": "unmeasured", "count": 0, "evidence_problems": []}
     problems = []
-    runner_evidence(manifest, "actor_workload", problems)
+    _, actor_build = runner_evidence(manifest, "actor_workload", problems)
+    # Each child first warms on cell zero, then measures the next ten cells.
+    actor_workloads = captured_workloads(actor_build, problems)[1:11]
     ready, request_starts, request_terminals, admissions = {}, {}, {}, {}
     for event in events:
         row = fields(event)
@@ -542,9 +582,8 @@ def analyze_actors(rows, events, manifest):
             problems.append(f"actor cell {key} lacks actual display/reply/owner cleanup")
         if type(row.get("elapsed_ns")) is not int or row["elapsed_ns"] < 0:
             problems.append(f"actor cell {key} has invalid latency")
-        source = row.get("source")
-        if not isinstance(source, str) or hashlib.sha256(source.encode()).hexdigest() != row.get("source_digest"):
-            problems.append(f"actor cell {key} has no matching retained source")
+        if not matches_workload(row, actor_workloads, sequence):
+            problems.append(f"actor cell {key} differs from its captured workload")
         machine, owner = row.get("machine"), row.get("machine_owner")
         if row.get("counter_scope") != "exact-session-gauges-at-display-wave" or not isinstance(owner, dict) or not owner.get("session") or not owner.get("actor"):
             problems.append(f"actor cell {key} lacks exact machine counter ownership")

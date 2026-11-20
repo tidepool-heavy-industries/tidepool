@@ -383,6 +383,7 @@ async fn production_engine_store_eight_actors_sequential_cells() {
             );
             let child = actor_output_origin(fixture.runtime.run_identity(), actor);
             let workload = &transport.workloads[observed.cell.sequence];
+            let source = workload.retained_source(&store, operation);
             assert_eq!(
                 retained_committed_display_text(&store, &child, &observed.response),
                 workload.expected,
@@ -405,7 +406,7 @@ async fn production_engine_store_eight_actors_sequential_cells() {
             if observed.cell.sequence > 0 {
                 let correlations = clients.requests(operation);
                 assert!(!correlations.is_empty());
-                measured.push(json!({"schema":2,"composition":"engine-store-eight-actor","runner_id":"actor_workload","actor_index":observed.cell.actor,"sequence":observed.cell.sequence - 1,"operation_id":operation,"elapsed_ns":observed.elapsed_ns,"completed":true,"displayed":true,"workload":workload.workload,"source":workload.source,"source_digest":workload.source_digest,"daemon_epoch":epoch,"compiler_requests":correlations,"machine_owner":{"actor":actor,"session":session.0},"machine":machine,"counter_scope":"exact-session-gauges-at-display-wave"}));
+                measured.push(json!({"schema":2,"composition":"engine-store-eight-actor","runner_id":"actor_workload","actor_index":observed.cell.actor,"sequence":observed.cell.sequence - 1,"operation_id":operation,"elapsed_ns":observed.elapsed_ns,"completed":true,"displayed":true,"workload":workload.workload,"source":source,"source_digest":workload.source_digest,"daemon_epoch":epoch,"compiler_requests":correlations,"machine_owner":{"actor":actor,"session":session.0},"machine":machine,"counter_scope":"exact-session-gauges-at-display-wave"}));
             }
             releases.push(observed.release);
         }

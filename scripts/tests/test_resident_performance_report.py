@@ -14,6 +14,8 @@ from unittest.mock import patch
 SPEC = importlib.util.spec_from_file_location(
     "resident_performance", Path(__file__).parents[1] / "resident-performance-report.py"
 )
+WORKLOAD_PATH = Path(__file__).resolve().parents[2] / "exomonad/host/src/actor_host/m1_warm_cell_workloads.json"
+WORKLOADS = json.loads(WORKLOAD_PATH.read_bytes())
 REPORT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(REPORT)
 
@@ -63,6 +65,7 @@ class ResidentPerformanceReport(unittest.TestCase):
             'bridge/haskell/app/Main.hs': b'module Main where\nmain = pure ()\n',
             'bridge/haskell/src/Tidepool/Support.hs': b'module Tidepool.Support where\nsupport = pure ()\n',
             'build/testing/ghc_source_options.py': helper_bytes,
+            REPORT.WORKLOAD_PATH: WORKLOAD_PATH.read_bytes(),
         }
         source_entries = []
         with tarfile.open(archive, 'w') as retained:
@@ -186,8 +189,8 @@ class ResidentPerformanceReport(unittest.TestCase):
                 "schema": 1, "composition": "engine-store", "kind": "warm_cell",
                 "runner_id": "warm_cell",
                 "index": index, "elapsed_ns": 100_000_000, "completed": True,
-                "displayed": True, "workload": str(index % 10),
-                "source_digest": f"{index % 10:064x}",
+                "displayed": True,
+                **{key: WORKLOADS[index + 10][key] for key in ("workload", "source", "source_digest")},
                 "daemon_epoch": "0", "compiler_requests": [warm_identity],
                 "operation_id": {"origin":{"kind":"embedded","run":"run","actor":"/root","incarnation":"1"}, "request":f"request-{index}", "call":"reused-call"},
             })
@@ -699,15 +702,24 @@ class ResidentPerformanceReport(unittest.TestCase):
                 row["source_digest"] = "0" * 64
         self.assertFalse(REPORT.analyze(samples, events, manifest)["accepted"])
 
-    def test_retained_cell_source_must_match_its_digest(self):
+    def test_cell_sources_must_match_the_work_in_the_measured_build(self):
         samples, events, manifest = self.fixture()
-        for row in samples:
-            if row["kind"] == "warm_cell":
-                row["source"] = f"({row['index']} + 42 :: Int)"
-                row["source_digest"] = hashlib.sha256(row["source"].encode()).hexdigest()
+        row = next(row for row in samples if row["kind"] == "warm_cell")
         self.assertTrue(REPORT.analyze(samples, events, manifest)["accepted"])
-        samples[0]["source"] = "(0 :: Int)"
+        row.pop("source")
         self.assertFalse(REPORT.analyze(samples, events, manifest)["accepted"])
+        row.update({field: WORKLOADS[0][field] for field in ("source", "source_digest", "workload")})
+        self.assertFalse(REPORT.analyze(samples, events, manifest)["accepted"])
+
+        rows, events, manifest = self.actor_fixture()
+        self.assertEqual(REPORT.analyze_actors(rows, events, manifest)["status"], "measured")
+        row = rows[0]
+        self.assertEqual(row["source"], "_ <- display (100 - 6 :: Int)")
+        row["source"] = "_ <- display (94 :: Int)"
+        row["source_digest"] = hashlib.sha256(row["source"].encode()).hexdigest()
+        report = REPORT.analyze_actors(rows, events, manifest)
+        self.assertEqual(report["status"], "invalid")
+        self.assertIn("actor cell (0, 0) differs from its captured workload", report["evidence_problems"])
 
     def test_worker_phase_costs_and_io_counts_remain_separate_from_wall_clock(self):
         samples, events, manifest = self.fixture()
@@ -1015,8 +1027,8 @@ class ResidentPerformanceReport(unittest.TestCase):
                 events.append({"fields":{"message":"compiler job dequeued","daemon_epoch":"0","admission_id":admission,"queue_ms":1}})
                 events.append({"fields":{"message":"compiler request started","daemon_epoch":"0",**invocation}})
                 events.append({"fields":{"message":"compiler request finished","daemon_epoch":"0",**invocation,"worker_pid":300,"daemon_pid":200,"transport":"daemon","exit_code":0}})
-                source = f"({sequence} + 42 :: Int)"
-                rows.append({"schema":2,"composition":"engine-store-eight-actor","runner_id":"actor_workload","actor_index":actor,"sequence":sequence,"operation_id":{"origin":{"kind":"embedded","run":"run","actor":f"/root/a{actor}_i1","incarnation":"1"},"request":f"request-{actor}-{sequence}","call":f"reused-call-{sequence}"},"source":source,"source_digest":hashlib.sha256(source.encode()).hexdigest(),"elapsed_ns":100,"completed":True,"displayed":True,"typed_reply_confirmed":True,"owner_cleanup_confirmed":True,"daemon_epoch":"0","compiler_requests":[invocation],"machine_owner":{"actor":{"id":actor+1,"incarnation":1},"session":"shared-session"},"machine":{field:1 for field in gauges},"counter_scope":"exact-session-gauges-at-display-wave"})
+                workload = WORKLOADS[sequence + 1]
+                rows.append({"schema":2,"composition":"engine-store-eight-actor","runner_id":"actor_workload","actor_index":actor,"sequence":sequence,"operation_id":{"origin":{"kind":"embedded","run":"run","actor":f"/root/a{actor}_i1","incarnation":"1"},"request":f"request-{actor}-{sequence}","call":f"reused-call-{sequence}"},**{field: workload[field] for field in ("workload", "source", "source_digest")},"elapsed_ns":100,"completed":True,"displayed":True,"typed_reply_confirmed":True,"owner_cleanup_confirmed":True,"daemon_epoch":"0","compiler_requests":[invocation],"machine_owner":{"actor":{"id":actor+1,"incarnation":1},"session":"shared-session"},"machine":{field:1 for field in gauges},"counter_scope":"exact-session-gauges-at-display-wave"})
         return rows, events, manifest
 
     def test_eight_real_actor_matrix_is_separate_and_exact(self):
