@@ -12,6 +12,7 @@ from uuid import uuid4
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 from agent_sharing.scenarios.declaration import driver
+from agent_sharing.campaign import original_settlement
 
 
 def sha(data):
@@ -312,6 +313,20 @@ class OfflineTrial(unittest.TestCase):
         put(latest, failed)
         result = self.verify("unavailable", "passed", "confirmed")
         self.assertIn("before root admission", result["reason"])
+
+    def test_failed_admitted_host_can_release_resources_after_publishing_a_valid_answer(self):
+        self.verify("passed", "passed")
+        admitted = get(self.admission)
+        self.assertEqual(original_settlement(self.evidence, admitted)["outcome"], "confirmed")
+        put(self.shutdown, {**get(self.shutdown), "termination": "host_run_failed"})
+        result = self.verify("host_failed", "passed", "confirmed")
+        self.assertIn("after root admission", result["reason"])
+        self.assertEqual(original_settlement(self.evidence, admitted)["outcome"], "unverified")
+
+        failed = get(self.shutdown)
+        failed["cleanup"]["settlement"] = {"outcome": "unconfirmed", "detail": "host lease unavailable"}
+        put(self.shutdown, failed)
+        self.verify("cleanup_unknown", "passed", "unknown")
 
     def test_pre_host_stop_may_confirm_cleanup_without_a_live_semantic_result(self):
         self.epoch.unlink()

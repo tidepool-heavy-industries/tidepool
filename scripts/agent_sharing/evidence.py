@@ -201,7 +201,7 @@ def read_shutdown(admitted, generation, path):
     require(type(receipt["host_generation"]) is int, "invalid host shutdown generation")
     match(receipt["host_generation"], generation, "host shutdown generation")
     termination = receipt["termination"]
-    require(termination in ("intentional_drain", "natural_completion", "root_preparation_failed"),
+    require(termination in ("intentional_drain", "natural_completion", "root_preparation_failed", "host_run_failed"),
             "unknown host termination")
     return receipt
 
@@ -349,7 +349,8 @@ def attempt_stop(root, admitted):
     status, path = stop_action(stop, Path(admitted["run_root"]))
     require(status == "confirmed", "original stop action did not confirm cleanup")
     status, termination = issued_shutdown(admitted, generation, path)
-    require(status == "confirmed" and termination != "root_preparation_failed", "original shutdown unconfirmed")
+    require(status == "confirmed" and termination in ("intentional_drain", "natural_completion"),
+            "original attempt lacks a successful host termination")
     return {"outcome": "confirmed", "run_id": admitted["run_id"], "host_generation": generation, "stop_receipt": source.name,
             "stop_sha256": hashlib.sha256(contents).hexdigest(), "host_shutdown_receipt": path}
 
@@ -401,6 +402,8 @@ def verify_trial(root: Path, admission: Path) -> dict:
         result["cleanup"], termination = stop_evidence(root, admitted)
         if termination == "root_preparation_failed":
             issues.append(("unavailable", "latest host failed before root admission"))
+        elif termination == "host_run_failed":
+            issues.append(("host_failed", "latest host failed after root admission"))
         if result["cleanup"] != "confirmed":
             issues.append(("cleanup_" + result["cleanup"], "host cleanup " + result["cleanup"]))
     except EVIDENCE_ERRORS as error:
@@ -433,7 +436,8 @@ def verify_trial(root: Path, admission: Path) -> dict:
         issues.append(("intervened", "operator intervention recorded"))
 
     if issues:
-        priority = ("stale", "invalid", "wrong_result", "cleanup_failed", "cleanup_unknown", "unavailable", "intervened")
+        priority = ("stale", "invalid", "wrong_result", "host_failed", "cleanup_failed", "cleanup_unknown",
+                    "unavailable", "intervened")
         result["status"], result["reason"] = min(issues, key=lambda issue: priority.index(issue[0]))
     else:
         result.update(status="passed", passed=True)
