@@ -2,8 +2,8 @@
 
 use super::hosted_test_context::{HostedActorContext, HostedTestRuntime, ObservedInstallation};
 use super::test_campaign::{
-    dispatch_structured_tool, hosted_script_provider, hosted_test_settings, next_hosted_script_round,
-    COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
+    dispatch_structured_tool, hosted_script_provider, hosted_test_settings,
+    next_hosted_script_round, COLD_DEBUG_CELL_SETTLEMENT_BUDGET,
 };
 use std::sync::Arc;
 use std::time::Duration;
