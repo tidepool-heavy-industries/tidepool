@@ -97,6 +97,19 @@ fn reply_properties(round: &HostedScriptRound) -> Vec<String> {
     names
 }
 
+fn presented_web_result(round: &HostedScriptRound, call: &str) -> Value {
+    let receipt = round.settled_output(call);
+    let output = receipt["items"][0]["output"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing researcher presentation for {call}: {receipt}"));
+    let result: Value = serde_json::from_str(output)
+        .unwrap_or_else(|error| panic!("invalid researcher JSON for {call}: {error}: {output}"));
+    result
+        .get("Right")
+        .unwrap_or_else(|| panic!("researcher tool {call} failed: {result}"))
+        .clone()
+}
+
 async fn research_history(child_machines: HostedChildMachines, script: ResearchScript) {
     let files = tempfile::tempdir().unwrap();
     let settings = hosted_test_settings(&files, 4);
@@ -172,16 +185,15 @@ async fn research_history(child_machines: HostedChildMachines, script: ResearchS
         first.function("search-moss", "search", json!({"query":"moss", "limit":3}));
         let opened = host.while_operation_succeeds(&tutorial,
             next_hosted_child_round(&mut requests, &mut pending, &child.actor, &root, "researcher-tutorial")).await.unwrap();
-        let search = opened.settled_output("search-moss");
-        assert_eq!(search["items"][0]["value"]["Right"][0]["url"], PAGE, "{search}");
+        let search = presented_web_result(&opened, "search-moss");
+        assert_eq!(search[0]["url"], PAGE, "{search}");
         opened.function("open-moss", "open", json!({"url":PAGE}));
         let first_reply = host.while_operation_succeeds(&tutorial,
             next_hosted_child_round(&mut requests, &mut pending, &child.actor, &root, "researcher-tutorial")).await.unwrap();
         assert_eq!(tidepool_extract_cmd::extract_spawn_count(), installed_requests,
             "installed search/open handlers submit no extractor requests");
-        let open = first_reply.settled_output("open-moss");
-        let evidence = &open["items"][0]["value"]["Right"];
-        assert_eq!(evidence["content"], BODY, "{open}");
+        let evidence = presented_web_result(&first_reply, "open-moss");
+        assert_eq!(evidence["content"], BODY, "{evidence}");
         assert_eq!(evidence["url"], PAGE);
         let reference = evidence["reference"].as_str().unwrap().to_owned();
         let report = json!({"question":"Which plants retain water?", "summary":"Moss absorbs moisture. λ", "sources":[{"sourceUrl":PAGE, "sourceReference":reference}]});
@@ -234,9 +246,10 @@ async fn research_history(child_machines: HostedChildMachines, script: ResearchS
             let refusal: exomonad_actor::RequestReplyAdmissionError = serde_json::from_value(
                 failure.metadata().unwrap()["requestReplyRefusal"]["refusal"].clone()).unwrap();
             assert_eq!(refusal, exomonad_actor::RequestReplyAdmissionError::Refused(exomonad_actor::ReplyError::AlreadySettled));
-            let accepted = recorded_output(&host, &accepted).await;
-            assert_eq!(accepted.terminal, harness::store::TerminalOutcome::Success);
-            let value: Value = serde_json::from_str(accepted.item.0["output"].as_str().unwrap()).unwrap();
+            let recorded = recorded_output(&host, &accepted).await;
+            assert_eq!(recorded.terminal, harness::store::TerminalOutcome::Success);
+            let value = super::embedded_policy::project_retained_result(&recorded, &accepted)
+                .unwrap().expect("the native receipt belongs to the accepted reply operation");
             assert_eq!(value["status"], serde_json::to_value(tidepool_runtime::session::WorkbenchRunStatus::Replied).unwrap());
             assert_eq!(value["items"].as_array().unwrap().iter().filter(|item| item["terminalTransfer"] ==
                 serde_json::to_value(tidepool_runtime::session::WorkbenchTerminalTransfer::ReplyAccepted).unwrap()).count(), 1);
