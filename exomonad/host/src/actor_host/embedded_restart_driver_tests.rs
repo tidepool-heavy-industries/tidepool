@@ -294,13 +294,16 @@ impl ResponsesTransport for InterruptedStream {
                 .map(|_| unreachable!("response.incomplete must return its typed error"));
         }
         if matches!(self.interruption, InterruptedResponse::CompletedCallEof) {
+            let item = crate::actor_host::test_campaign::haskell_call(
+                "effect-before-eof",
+                &tidepool_testing::fixture_source(
+                    "exomonad/host/src/actor_host/restart_effect_once.hs",
+                ),
+            );
             let event = response
                 .accept(
-                    &json!({"type":"response.output_item.done", "output_index":0, "item": {
-                        "type":"custom_tool_call", "call_id":"effect-before-eof", "name":"haskell",
-                        "input": tidepool_testing::fixture_source("exomonad/host/src/actor_host/restart_effect_once.hs"),
-                    }})
-                    .to_string(),
+                    &json!({"type":"response.output_item.done", "output_index":0, "item":item})
+                        .to_string(),
                 )
                 .map_err(|error| self.failed(format!("fixture event: {error}")))?
                 .ok_or_else(|| self.failed("fixture event did not emit an item".into()))?;
@@ -645,14 +648,14 @@ async fn driver_retains_actor_after_eof_and_explicit_recovery_never_redispatches
                 );
                 if emit_call {
                     assert_eq!(
-                        continued.input.iter().filter(|item| item.0["type"] == "custom_tool_call" && item.0["call_id"] == "effect-before-eof").count(),
+                        continued.input.iter().filter(|item| item.0["type"] == "function_call" && item.0["call_id"] == "effect-before-eof").count(),
                         1
                     );
                     assert_eq!(
                         continued
                             .input
                             .iter()
-                            .filter(|item| item.0["type"] == "custom_tool_call_output"
+                            .filter(|item| item.0["type"] == "function_call_output"
                                 && item.0["call_id"] == "effect-before-eof")
                             .count(),
                         1
