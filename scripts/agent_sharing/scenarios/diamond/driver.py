@@ -61,7 +61,7 @@ def run(root: Path):
     evidence.store("cleanup-root-outputs.json", client.outputs(parent))
 
 
-def matched_calls(rows, actor):
+def notebook_calls(rows, actor):
     """Join every native settlement to its exact provider invocation and typed assignment."""
     ident = actor["identity"]
     pending = {}
@@ -101,6 +101,11 @@ def matched_calls(rows, actor):
             matched.append((source, operation, body, request))
         else:
             require(native["kind"] == "failure" or body["status"] == "rejected", "unexpected settlement")
+    return matched, pending
+
+
+def matched_calls(rows, actor):
+    matched, pending = notebook_calls(rows, actor)
     require(not pending, "missing Haskell settlement in captured head")
     return matched
 

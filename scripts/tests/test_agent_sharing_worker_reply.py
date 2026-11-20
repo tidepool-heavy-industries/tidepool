@@ -1,9 +1,10 @@
 from pathlib import Path
+import json
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agent_sharing.scenarios.shared_worker.driver import accepted_reply
+from agent_sharing.scenarios.shared_worker.driver import accepted_reply, complete_calls
 
 
 class WorkerReplyTests(unittest.TestCase):
@@ -54,3 +55,36 @@ class WorkerReplyTests(unittest.TestCase):
                     edge = dict(self.edge, id={**self.edge["id"], field: value})
                     unit = dict(self.unit, operations=[edge])
                     self.assertFalse(self.accepts(source, dict(self.body, items=[unit])))
+
+    def test_open_inspection_cannot_lend_a_later_reply_to_a_completed_window(self):
+        identity = dict(actor="/root/worker", run="test-run", incarnation="1")
+        actor = {"identity": identity}
+        assignment = (2,"Job")
+        admission = {"item": {"role": "user", "content": "Request 2\n\nAssignment (available as `sessionInput :: Job`)"},
+                     "inputOperation":{"target":identity, "operationId":"session:2:1", "envelopeId":"4"}}
+
+        def invocation(number, call, source):
+            op = {"origin":identity, "request":"request-"+call, "call":call}
+            return {"sequence":str(number),"tool":{"operation":op},
+                    "item":{"type":"function_call","name":"haskell","call_id":call,"arguments":{"source":source}}}
+
+        reply = invocation(10,"answer","respond (Trial.solve (sessionInput :: Trial.Job))")
+        original = reply["tool"]["operation"]
+        returned = {"sequence":"11","item":{"type":"function_call_output","call_id":"answer","output":json.dumps({
+            "nativeResult":{"kind":"workbench","body":self.body,"operation":{
+                "origin":identity,"request_id":original["request"],"call_id":"answer"}}})}}
+        src = "display (show (sessionInput :: Trial.Job))"
+        inspection = invocation(12,"inspect",src)
+        op = inspection["tool"]["operation"]
+        body = {"status":"committed","publication":{"status":"published","bindings":[]},
+                "items":[{"kind":"expression","status":"committed","operations":[{"effect":"display","disposition":"committed"}]}]}
+        rows = [admission,reply,returned,inspection]
+        settled = (src,op,body,assignment)
+        observed = complete_calls(rows,actor,lambda:[settled])
+        self.assertEqual([c[1] for c in observed], [original])
+        for later in [[], [(src,op,body,(7,"Job"))], [(src,op,{**body,"status":"replied"},assignment)],
+                      [(src,op,{**body,"publication":{"status":"published","bindings":["cached"]}},assignment)]]:
+            with self.subTest(later=later), self.assertRaises(ValueError):
+                complete_calls(rows,actor,lambda:later)
+        with self.assertRaisesRegex(ValueError,"precedes its required accepted reply"):
+            complete_calls([admission,reply],actor,lambda:[(reply["item"]["arguments"]["source"],original,self.body,assignment)])

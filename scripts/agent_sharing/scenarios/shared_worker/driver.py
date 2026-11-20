@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from ...identity import u64
 from ..common import Client, Snapshot, typed_assignment, wait_until
-from ..diamond.driver import displays, effect_id, matched_calls, witnesses
+from ..diamond.driver import displays, effect_id, matched_calls, notebook_calls, witnesses
 from ..stages import committed_stage, committed_statements, matching_statement
 
 
@@ -107,15 +107,6 @@ def outcome(actual, expected, label):
         raise AssertionError(f"{label}: expected {expected!r}, observed {actual!r}")
 
 
-def terminal_calls(rows, actor, in_flight):
-    # The worker's open form and the relay's await intentionally have no settlement yet.
-    if in_flight:
-        closed = {i["call_id"] for row in rows if (i := row.get("item") or {}).get("type") == "function_call_output"}
-        rows = [row for row in rows if (i := row.get("item") or {}).get("type") != "function_call"
-                or i.get("call_id") in closed]
-    return matched_calls(rows, actor)
-
-
 def accepted_reply(call, expression, result_type):
     source, _, body, _ = call
     if body["status"] != "replied":
@@ -135,6 +126,33 @@ def accepted_reply(call, expression, result_type):
             and isinstance(issued.get("execution"), str) and bool(issued["execution"]) and same_unit
             and committed_statements(source, unit) in (
                 (f"respond ({expression})",), (f"respond ({expression} :: Trial.{result_type})",)))
+
+
+def complete_calls(rows, actor, cleanup_calls):
+    matched, pending = notebook_calls(rows, actor)
+    if not pending:
+        return matched
+    settled = cleanup_calls()
+    positions = {(i.get("type"), i["call_id"]): int(row["sequence"]) for row in rows
+                 if (i := row.get("item") or {}).get("call_id")}
+    for call_id, (operation, source, assignment) in pending.items():
+        require(assignment and assignment[1] == "Job" and
+                any(c[3] == assignment and accepted_reply(c, WORK_RESULT, "Answer")
+                    and positions["function_call_output", c[1]["call"]] < positions["function_call", call_id]
+                    for c in matched), "outstanding worker call precedes its required accepted reply")
+        later = [c for c in settled if (c[0], c[1], c[3]) == (source, operation, assignment)]
+        require(len(later) == 1, "outstanding worker call lacks its exact later settlement")
+        body = later[0][2]
+        effects = {(edge["effect"], edge["disposition"]) for unit in body["items"] for edge in unit["operations"]}
+        require(body["status"] == "committed" and body["publication"] == {"status": "published", "bindings": []}
+                and all(unit["status"] == "committed" and unit["kind"] == "expression"
+                        and not unit.get("terminalTransfer") for unit in body["items"])
+                and ("display", "committed") in effects
+                and effects <= {("display allowance", "read"), ("display", "committed")},
+                "outstanding worker call did not settle as a display-only inspection")
+    # A later settlement only identifies a harmless tail. All witnesses for
+    # this stage must still come from calls settled inside the original window.
+    return matched
 
 
 def ref(actor):
@@ -169,7 +187,7 @@ def run(root: Path):
             # The closed verifier later matches its exact settled effect and sequence.
             return any(r["emission"]["origin"] == actor["outputOrigin"]
                        and r["emission"]["page"]["text"].startswith(prefix) for r in output)
-        calls = terminal_calls(client.chat(actor), actor, True)
+        calls, _ = notebook_calls(client.chat(actor), actor)
         ids = {key for _, key in witnesses(calls, expression, "display")}
         return any(r["emission"]["origin"] == actor["outputOrigin"]
                    and r["emission"]["execution"].get("kind") == "notebook"
@@ -237,7 +255,7 @@ def run(root: Path):
     def reply_committed():
         for actor in client.actors():
             if actor["parent"] is not None and ref(actor) != worker:
-                calls = terminal_calls(client.chat(actor), actor, True)
+                calls, _ = notebook_calls(client.chat(actor), actor)
                 return any(accepted_reply(call, RELAY_RESULT, "Delivery") for call in calls
                            if call[3] is not None and call[3][1] == "Dispatch")
         return False
@@ -288,7 +306,10 @@ def _verify(root: Path, run_id: str) -> dict:
         call_key, output_key = (call_stage, suffix), (stage, suffix)
         if call_key not in checked_calls:
             rows = snap.read(f"{call_stage}-chat{suffix}.json")
-            checked_calls[call_key] = matched_calls(rows, actor)
+            if call_stage == "complete":
+                checked_calls[call_key] = complete_calls(rows, actor, lambda: history("cleanup", actor)[0])
+            else:
+                checked_calls[call_key] = matched_calls(rows, actor)
         if output_key not in checked_outputs:
             checked_outputs[output_key] = snap.read(f"{stage}-output{suffix}.json")
         return checked_calls[call_key], checked_outputs[output_key]
