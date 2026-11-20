@@ -6397,10 +6397,7 @@ impl<'a> MaterializationCollection<'a> {
         Self { owners, identities }
     }
 
-    fn push(
-        &mut self,
-        owner: &Arc<crate::declaration_context::RetainedArtifactMaterialization>,
-    ) {
+    fn push(&mut self, owner: &Arc<crate::declaration_context::RetainedArtifactMaterialization>) {
         if self.identities.insert(Arc::as_ptr(owner) as usize) {
             self.owners.push(Arc::clone(owner));
         }
