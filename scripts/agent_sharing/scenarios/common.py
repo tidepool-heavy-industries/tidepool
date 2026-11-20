@@ -15,6 +15,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 import uuid
 
 from ..autonomy import record_driver_form, record_driver_input
+from ..evidence import unique_object
 from ..identity import actor_output_origin
 
 
@@ -52,6 +53,19 @@ def _started(root):
     return admission
 
 
+def same_settled_output(observed, stored):
+    if observed == stored:
+        return True
+    if stored.get("output_format") != "native_receipt_v1":
+        return False
+    # Browser exports may reformat the nested JSON document. Compare its typed
+    # value; Python equality alone would equate booleans and numeric identifiers.
+    def canonical(item):
+        payload = json.loads(item["output"], object_pairs_hook=unique_object)
+        return json.dumps({**item, "output": payload}, sort_keys=True)
+    return canonical(observed) == canonical(stored)
+
+
 class Snapshot:
     def __init__(self, root: Path, run_id: str):
         self.root = Path(root)
@@ -85,7 +99,7 @@ class Snapshot:
                     claims = connection.execute(sql, (self.run_id, operation["request"], operation["call"]))
                     issued = [(digest, data) for owner, digest, data in claims if json.loads(owner) == operation["origin"]]
                     if (len(issued) != 1 or issued[0][0] != row["hash"] or issued[0][1] is None
-                            or json.loads(issued[0][1]) != item):
+                            or not same_settled_output(item, json.loads(issued[0][1]))):
                         raise ValueError("chat output differs from the run-owned settled tool receipt")
         except sqlite3.Error as error:
             raise OSError("could not read the run-owned Harness tool settlements") from error

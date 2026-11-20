@@ -156,7 +156,8 @@ class OfflineTrial(unittest.TestCase):
             status = "replied" if any(e[1] == "reply" for e in effects) else "committed"
             payload = {"nativeResult": {"operation": {"origin": origin, "request_id": request, "call_id": call},
                                         "body": {"status": status, "items": items}}}
-            item = {"type": "function_call_output", "call_id": call, "output": json.dumps(payload)}
+            item = {"type": "function_call_output", "call_id": call, "output": json.dumps(payload),
+                    "output_format": "native_receipt_v1"}
             blob = json.dumps(item)
             digest = sha(blob.encode())
             with self.store:
@@ -272,6 +273,9 @@ class OfflineTrial(unittest.TestCase):
         rows = get(chat)
         output = rows[-1]["item"]
         receipt = json.loads(output["output"])
+        output["output"] = json.dumps(receipt, indent=2, sort_keys=True)
+        put(chat, rows)
+        self.verify("passed", "passed")
         reply = receipt["nativeResult"]["body"]["items"][0]["operations"][0]
         _, child = get(self.evidence / "observed-actors.json")
         self.capture_calls("other", child, [(driver.reply, [(1, "reply", None)])])
