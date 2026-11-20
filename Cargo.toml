@@ -72,8 +72,8 @@ tidepool-mcp = { version = "0.1.0", path = "bridge/mcp" }
 exomonad-model = { version = "0.1.0", path = "exomonad/model" }
 exomonad-node = { version = "0.1.0", path = "exomonad/node" }
 exomonad-tool = { version = "0.1.0", path = "exomonad/tool" }
-harness = { git = "https://github.com/tidepool-heavy-industries/exomonad-harness.git", rev = "94ae2fee0a89f5de46a97bc9a35ebe17d025309c", package = "harness" }
-harness-schema = { git = "https://github.com/tidepool-heavy-industries/exomonad-harness.git", rev = "94ae2fee0a89f5de46a97bc9a35ebe17d025309c", package = "harness-schema" }
+harness = { git = "https://github.com/tidepool-heavy-industries/exomonad-harness.git", rev = "f95490ef78672a7b61e94180dc00571f993fd2e1", package = "harness" }
+harness-schema = { git = "https://github.com/tidepool-heavy-industries/exomonad-harness.git", rev = "f95490ef78672a7b61e94180dc00571f993fd2e1", package = "harness-schema" }
 tidepool-protocol = { version = "0.1.0", path = "bridge/protocol" }
 tidepool-repr = { version = "0.1.0", path = "tidepool/repr" }
 tidepool-runtime = { version = "0.1.0", path = "tidepool/runtime" }
