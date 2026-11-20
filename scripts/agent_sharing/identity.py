@@ -1,4 +1,4 @@
-"""Exact output principal identity on the Harness browser and durable store boundaries."""
+"""Native and wire identities shared by Harness evidence consumers."""
 import re
 
 
@@ -24,3 +24,22 @@ def actor_output_origin(origin, run: str, *, wire: bool) -> tuple[str, int, int]
             or not isinstance(run, str) or not run or origin["run"] != run):
         raise ValueError("foreign or malformed actor output origin")
     return run, u64(origin["nativeActor"], wire=wire), u64(origin["incarnation"], wire=wire)
+
+
+def operation_key(operation, run):
+    if not isinstance(operation, dict):
+        raise ValueError("invalid operation")
+    origin = operation.get("origin")
+    if not isinstance(origin, dict) or origin.get("kind") != "embedded" or origin.get("run") != run:
+        raise ValueError("operation origin differs from run")
+    fields = (origin.get("actor"), origin.get("incarnation"), operation.get("request"),
+              operation.get("call"))
+    if not all(isinstance(value, str) and value for value in fields):
+        raise ValueError("incomplete operation identity")
+    return fields
+
+
+def operation_wire(key, run):
+    actor, incarnation, request, call = key
+    return {"origin": {"kind": "embedded", "run": run, "actor": actor, "incarnation": incarnation},
+            "request": request, "call": call}

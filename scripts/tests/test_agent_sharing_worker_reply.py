@@ -4,6 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from agent_sharing.scenarios.diamond.driver import matched_calls
 from agent_sharing.scenarios.shared_worker.driver import accepted_reply, complete_calls
 
 
@@ -64,15 +65,15 @@ class WorkerReplyTests(unittest.TestCase):
                      "inputOperation":{"target":identity, "operationId":"session:2:1", "envelopeId":"4"}}
 
         def invocation(number, call, source):
-            op = {"origin":identity, "request":"request-"+call, "call":call}
+            op = {"origin":{"kind":"embedded", **identity}, "request":"request-"+call, "call":call}
             return {"sequence":str(number),"tool":{"operation":op},
                     "item":{"type":"function_call","name":"haskell","call_id":call,"arguments":{"source":source}}}
 
         reply = invocation(10,"answer","respond (Trial.solve (sessionInput :: Trial.Job))")
         original = reply["tool"]["operation"]
-        returned = {"sequence":"11","item":{"type":"function_call_output","call_id":"answer","output":json.dumps({
+        returned = {"sequence":"11","tool":{"operation":original},"item":{"type":"function_call_output","call_id":"answer","output":json.dumps({
             "nativeResult":{"kind":"workbench","body":self.body,"operation":{
-                "origin":identity,"request_id":original["request"],"call_id":"answer"}}})}}
+                "origin":original["origin"],"request_id":original["request"],"call_id":"answer"}}})}}
         src = "display (show (sessionInput :: Trial.Job))"
         inspection = invocation(12,"inspect",src)
         op = inspection["tool"]["operation"]
@@ -88,3 +89,24 @@ class WorkerReplyTests(unittest.TestCase):
                 complete_calls(rows,actor,lambda:later)
         with self.assertRaisesRegex(ValueError,"precedes its required accepted reply"):
             complete_calls([admission,reply],actor,lambda:[(reply["item"]["arguments"]["source"],original,self.body,assignment)])
+
+        # A provider may issue the same local call ID on another request.
+        reused = {**op, "call":original["call"]}
+        inspect_same_id = {**inspection, "tool":{"operation":reused},
+                           "item":{**inspection["item"], "call_id":reused["call"]}}
+        later = [(src, reused, body, assignment)]
+        self.assertEqual(complete_calls([admission,reply,returned,inspect_same_id],actor,lambda:later),observed)
+        status = {"sequence":"13","tool":{"operation":{**op,"request":"a-different-request"}},
+                  "item":{"type":"function_call","name":"status","call_id":op["call"]}}
+        with self.assertRaisesRegex(ValueError,"precedes its required accepted reply"):
+            complete_calls([admission,{**inspection,"sequence":"9"},reply,returned,status],actor,lambda:[settled])
+
+        inspect_output = {"sequence":"14", "tool":{"operation":reused},
+                          "item":{"type":"function_call_output", "call_id":reused["call"], "output":json.dumps({
+                              "nativeResult":{"kind":"workbench", "body":body, "operation":{
+                                  "origin":reused["origin"], "request_id":reused["request"], "call_id":reused["call"]}}})}}
+        for outputs in ([returned,inspect_output], [inspect_output,returned]):
+            ordered = [{**row, "sequence":str(n)} for n,row in
+                       enumerate([reply, inspect_same_id, *outputs], 10)]
+            calls = matched_calls([admission, *ordered],actor)
+            self.assertEqual([c[1] for c in calls], [r["tool"]["operation"] for r in outputs])

@@ -3,7 +3,7 @@ import json
 import re
 from pathlib import Path
 
-from ..chat import haskell_source
+from ..chat import NotebookInvocations
 from ..common import Client, Snapshot, typed_assignment, wait_until
 from ..display import published_display
 from ..stages import committed_stage, matching_statement
@@ -64,20 +64,17 @@ def run(root: Path):
 def notebook_calls(rows, actor):
     """Join every native settlement to its exact provider invocation and typed assignment."""
     ident = actor["identity"]
-    pending = {}
+    calls = NotebookInvocations(ident["run"])
     matched = []
     assignment = None
     for row in rows:
         item = row.get("item") or {}
         if item.get("role") == "user":
             assignment = typed_assignment(row, ident)
-        if item.get("type") == "function_call" and item.get("name") in ("haskell", "haskell_sync"):
-            call_id = item["call_id"]
-            require(call_id not in pending, "duplicate Haskell invocation")
-            pending[call_id] = (row["tool"]["operation"], haskell_source(item), assignment)
-        if item.get("type") != "function_call_output" or item.get("call_id") not in pending:
+        issued = calls.observe(row, (assignment, len(matched)))
+        if issued is None:
             continue
-        operation, source, request = pending.pop(item["call_id"])
+        source, operation, (request, _) = issued
         payload = json.loads(item["output"])
         native = payload.get("nativeResult")
         if native is None:
@@ -101,7 +98,7 @@ def notebook_calls(rows, actor):
             matched.append((source, operation, body, request))
         else:
             require(native["kind"] == "failure" or body["status"] == "rejected", "unexpected settlement")
-    return matched, pending
+    return matched, calls.pending
 
 
 def matched_calls(rows, actor):

@@ -5,7 +5,7 @@ import json
 import sqlite3
 
 from ..evidence import unique_object
-from ..identity import actor_output_origin, envelope_id, u64
+from ..identity import actor_output_origin, envelope_id, operation_key, u64
 
 
 def function_arguments(item):
@@ -23,6 +23,28 @@ def haskell_source(item):
     if arguments is None or not isinstance(arguments.get("source"), str):
         raise ValueError("Haskell call lacks issued source text")
     return arguments["source"]
+
+
+class NotebookInvocations:
+    """Match Haskell settlements to their issuer-scoped call and capture its context at issuance."""
+
+    def __init__(self, run):
+        self.run = run
+        self.pending = {}
+
+    def observe(self, row, context=None):
+        item = row.get("item") or {}
+        invoke = item.get("type") == "function_call" and item.get("name") in ("haskell", "haskell_sync")
+        if not invoke and not (item.get("type") == "function_call_output" and row.get("tool") and self.pending):
+            return None
+        operation = row["tool"]["operation"]
+        key = operation_key(operation, self.run)
+        check(operation["call"] == item["call_id"], "chat item differs from its original tool call")
+        if invoke:
+            check(key not in self.pending, "duplicate Haskell invocation")
+            self.pending[key] = (haskell_source(item), operation, context)
+            return None
+        return self.pending.pop(key, None)
 
 
 def same_item(observed, stored):

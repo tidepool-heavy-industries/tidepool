@@ -21,6 +21,8 @@ from pathlib import Path
 import runpy
 import sqlite3
 
+from .identity import operation_key, operation_wire
+
 
 # The existing usage reporter owns the legacy reported-zero semantics and versions.
 observed_usage = runpy.run_path(str(Path(__file__).resolve().parents[1] /
@@ -47,25 +49,6 @@ TRANSPORT_ENDS = {"clean_eof", "read_failed", "protocol_error", "http_rejected",
 TERMINALS = {"completed", "interaction_cancelled", "incomplete", "response_failed",
              "interaction_failed", "error"}
 PROVIDER_FAILURES = {"response_failed", "interaction_failed", "error", "http_rejected"}
-
-
-def operation_key(operation, run):
-    if not isinstance(operation, dict):
-        raise ValueError("invalid operation")
-    origin = operation.get("origin")
-    if not isinstance(origin, dict) or origin.get("kind") != "embedded" or origin.get("run") != run:
-        raise ValueError("operation origin differs from run")
-    fields = (origin.get("actor"), origin.get("incarnation"), operation.get("request"),
-              operation.get("call"))
-    if not all(isinstance(value, str) and value for value in fields):
-        raise ValueError("incomplete operation identity")
-    return fields
-
-
-def operation_wire(key, run):
-    actor, incarnation, request, call = key
-    return {"origin": {"kind": "embedded", "run": run, "actor": actor, "incarnation": incarnation},
-            "request": request, "call": call}
 
 
 def provider_outcome(record):

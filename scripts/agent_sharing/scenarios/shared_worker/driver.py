@@ -5,7 +5,7 @@ import re
 from urllib.parse import urlencode
 from uuid import uuid4
 
-from ...identity import u64
+from ...identity import operation_key, u64
 from ..common import Client, Snapshot, typed_assignment, wait_until
 from ..diamond.driver import displays, effect_id, matched_calls, notebook_calls, witnesses
 from ..stages import committed_stage, committed_statements, matching_statement
@@ -133,13 +133,10 @@ def complete_calls(rows, actor, cleanup_calls):
     if not pending:
         return matched
     settled = cleanup_calls()
-    positions = {(i.get("type"), i["call_id"]): int(row["sequence"]) for row in rows
-                 if (i := row.get("item") or {}).get("call_id")}
-    for call_id, (operation, source, assignment) in pending.items():
+    for source, operation, (assignment, earlier_settlements) in pending.values():
         require(assignment and assignment[1] == "Job" and
                 any(c[3] == assignment and accepted_reply(c, WORK_RESULT, "Answer")
-                    and positions["function_call_output", c[1]["call"]] < positions["function_call", call_id]
-                    for c in matched), "outstanding worker call precedes its required accepted reply")
+                    for c in matched[:earlier_settlements]), "outstanding worker call precedes its required accepted reply")
         later = [c for c in settled if (c[0], c[1], c[3]) == (source, operation, assignment)]
         require(len(later) == 1, "outstanding worker call lacks its exact later settlement")
         body = later[0][2]
@@ -501,11 +498,12 @@ def _verify(root: Path, run_id: str) -> dict:
             if phase:
                 require(issued_input["target"] == parent["identity"], "foreign root input")
                 observed_phases.append(phase)
-        if item.get("type") == "function_call":
-            op = row["tool"]["operation"]
-            positions[(op["request"], op["call"])] = (phase, index)
-        elif item.get("type") == "function_call_output":
-            settled_positions[item["call_id"]] = index
+        if row.get("tool"):
+            key = operation_key(row["tool"]["operation"], run_id)
+            if item.get("type") == "function_call":
+                positions[key] = (phase, index)
+            elif item.get("type") == "function_call_output":
+                settled_positions[key] = index
     require(observed_phases == ["start", "forget", "reissue", "retire"], "root input history differs")
     for expected_phase, statements in (
         ("start", [(FIRST, "request"), (RELAY_REQUEST, "request"), ("pendingForget <- forgetResponse firstWork", "forgetResponse")]),
@@ -518,9 +516,10 @@ def _verify(root: Path, run_id: str) -> dict:
         order_in_input = []
         for expression, effect in statements:
             operation, (_, unit, _) = edge("cleanup", parent, expression, effect)[0]
-            actual_phase, index = positions[operation["request"], operation["call"]]
+            key = operation_key(operation, run_id)
+            actual_phase, index = positions[key]
             require(actual_phase == expected_phase, f"{expression} executed under another root input")
-            order_in_input.append((index, unit, settled_positions[operation["call"]]))
+            order_in_input.append((index, unit, settled_positions[key]))
         require(all((a[0] == b[0] and a[1] < b[1]) or a[2] < b[0]
                     for a, b in zip(order_in_input, order_in_input[1:])),
                 f"root effects out of order during {expected_phase}")

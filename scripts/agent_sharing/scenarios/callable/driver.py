@@ -3,7 +3,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from ..chat import check_preceding_head, haskell_source
+from ..chat import NotebookInvocations, check_preceding_head
 from ..common import Client, Snapshot, typed_assignment, wait_until
 from ..display import published_display
 from ..stages import command_rows, committed_stage, matching_statement
@@ -130,7 +130,7 @@ class Transcript:
         self.assignment_data = {}
         self.call_assignments = {}
         current = None
-        starts = {}
+        starts = NotebookInvocations(actor["identity"]["run"])
         for row in self.rows:
             item = row.get("item") or {}
             if item.get("role") == "user":
@@ -147,13 +147,11 @@ class Transcript:
             op = (row.get("tool") or {}).get("operation")
             if not op or any(op["origin"].get(k) != v for k, v in actor["identity"].items()):
                 continue  # ForkCtx includes inherited parent calls.
-            cid = item.get("call_id")
-            if item.get("type") == "function_call" and item.get("name") in ("haskell", "haskell_sync"):
-                starts[cid] = (haskell_source(item), op, current)
-            if item.get("type") != "function_call_output" or cid not in starts:
+            issued_call = starts.observe(row, current)
+            if issued_call is None:
                 continue
-            source, start, started_in = starts.pop(cid)
-            require(start == op and cid == op["call"], "call did not match its original operation")
+            source, op, started_in = issued_call
+            cid = item["call_id"]
             result = json.loads(item["output"])
             native = result.get("nativeResult")
             if native is None:

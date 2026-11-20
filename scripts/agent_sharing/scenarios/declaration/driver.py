@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from ..chat import haskell_source
+from ..chat import NotebookInvocations
 from ..common import Client, Snapshot, wait_until
 from ..display import published_display
 from ..stages import assignment_intervals, committed_stage, matching_statement
@@ -30,14 +30,13 @@ display (show outcome)"""
 
 
 def _calls(rows, identity):
-    sources = {}
+    calls = NotebookInvocations(identity["run"])
     for row in rows:
         item = row.get("item") or {}
-        if item.get("type") == "function_call" and item["name"] in ("haskell", "haskell_sync"):
-            sources[item["call_id"]] = (haskell_source(item), row["tool"]["operation"])
-        if item.get("type") != "function_call_output" or item["call_id"] not in sources:
+        issued_call = calls.observe(row)
+        if issued_call is None:
             continue
-        source, op = sources[item["call_id"]]
+        source, op, _ = issued_call
         payload = json.loads(item["output"])
         native = payload.get("nativeResult") or payload["result"]["nativeResult"]
         issued = native["operation"]

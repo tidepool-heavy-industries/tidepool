@@ -2,7 +2,7 @@
 
 import json
 
-from .chat import haskell_source
+from .chat import NotebookInvocations
 from .common import typed_assignment
 
 
@@ -70,15 +70,14 @@ def command_rows(client, command_id):
 def committed_stage(client, command_id, expression, effect=None):
     """Return the native operation for an authored unit independently of its answer."""
     actor = client.root()
-    sources = {}
+    calls = NotebookInvocations(actor["identity"]["run"])
     rows = command_rows(client, command_id)
     for row in rows:
         item = row.get("item") or {}
-        if item.get("type") == "function_call" and item.get("name") in ("haskell", "haskell_sync"):
-            sources[item["call_id"]] = (row["tool"]["operation"], haskell_source(item))
-        if item.get("type") != "function_call_output" or item["call_id"] not in sources:
+        issued_call = calls.observe(row)
+        if issued_call is None:
             continue
-        operation, source = sources.pop(item["call_id"])
+        source, operation, _ = issued_call
         native = json.loads(item["output"]).get("nativeResult")
         if not native or native["body"].get("status") not in ("committed", "replied"):
             continue

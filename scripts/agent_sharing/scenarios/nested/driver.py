@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from ..chat import haskell_source
+from ..chat import NotebookInvocations
 from ..common import Client, Snapshot, wait_until
 from ..display import published_display
 from ..stages import assignment_intervals, committed_stage, committed_statements
@@ -68,7 +68,7 @@ def evidence(snapshot, phase, actor):
         key = effect_id(emission["execution"])
         pages.setdefault(key, []).append(row)
 
-    calls = {}
+    calls = NotebookInvocations(ident["run"])
     matched = []
     rejected = []
     assignments = []
@@ -77,13 +77,10 @@ def evidence(snapshot, phase, actor):
         assignments.append(assignment)
     for row in rows:
         item = row.get("item") or {}
-        if item.get("type") == "function_call" and item.get("name") in ("haskell", "haskell_sync"):
-            call = item["call_id"]
-            require(call not in calls, "duplicate Haskell call")
-            calls[call] = (row["tool"]["operation"], haskell_source(item))
-        if item.get("type") != "function_call_output" or item["call_id"] not in calls:
+        issued_call = calls.observe(row)
+        if issued_call is None:
             continue
-        op, source = calls.pop(item["call_id"])
+        source, op, _ = issued_call
         require(op["call"] == item["call_id"] and all(op["origin"][k] == v for k, v in ident.items()),
                 "operation belongs to a different actor or call")
         payload = json.loads(item["output"])

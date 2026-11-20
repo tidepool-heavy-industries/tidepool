@@ -149,7 +149,7 @@ class OfflineTrial(unittest.TestCase):
 
         for index, (source, effects) in enumerate(calls):
             call, request, execution = (str(uuid4()) for _ in range(3))
-            origin = actor["identity"]
+            origin = {"kind":"embedded", **actor["identity"]}
             self.store.execute("INSERT INTO requests VALUES (?,?,?,?,?)",
                                (request,head,origin["actor"],self.run,origin["incarnation"]))
             head = request
