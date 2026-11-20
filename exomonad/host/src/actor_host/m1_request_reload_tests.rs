@@ -124,10 +124,14 @@ fn outputs<'a>(request: &'a ResponsesRequest, call: &'a str) -> impl Iterator<It
         .filter(move |item| item.0["type"] == "function_call_output" && item.0["call_id"] == call)
 }
 
-fn assert_value(item: &Item, call: &str, expected: i64) {
+fn assert_presented_output(item: &Item, call: &str, expected: i64) {
     assert_eq!(item.0["type"], "function_call_output");
     assert_eq!(item.0["call_id"], call);
     let response: Value = serde_json::from_str(item.0["output"].as_str().unwrap()).unwrap();
+    assert_value(&response, expected);
+}
+
+fn assert_value(response: &Value, expected: i64) {
     use tidepool_runtime::session::{WorkbenchItemStatus, WorkbenchRunStatus};
     assert!(
         [WorkbenchRunStatus::Committed, WorkbenchRunStatus::Completed]
@@ -164,8 +168,13 @@ async fn completed(host: &HostedTestRuntime, operation: &OperationId, expected: 
                 None => {}
                 Some(JobOutput::Completed(Ok(_))) => {
                     let store = host.runtime.store();
-                    if let Some(retained) = store.replay_output_operation(operation).unwrap() {
-                        assert_value(&retained, &operation.call.0, expected);
+                    if let Some(retained) = store.replay_tool_output_operation(operation).unwrap() {
+                        let presented = super::super::embedded_policy::project_retained_result(
+                            &retained, operation,
+                        )
+                        .unwrap()
+                        .expect("the original typed operation retained its native receipt");
+                        assert_value(&presented, expected);
                         let claims = store.claims_for_operation(operation).unwrap();
                         assert!(!claims.is_empty());
                         assert!(claims.iter().all(|claim| {
@@ -290,7 +299,7 @@ async fn real_host_pins_issued_typed_handler_across_reload_and_final_result_comp
                 1,
                 "the issued handler must finish before inference"
             );
-            assert_value(retained[0], OLD_CALL, 42);
+            assert_presented_output(retained[0], OLD_CALL, 42);
             let actor = host.context.actor.identity();
             let original_placement = host
                 .context
@@ -398,7 +407,7 @@ async fn real_host_pins_issued_typed_handler_across_reload_and_final_result_comp
                 1,
                 "new handler must return one final result"
             );
-            assert_value(retained[0], NEW_CALL, 43);
+            assert_presented_output(retained[0], NEW_CALL, 43);
             assert_eq!(
                 tidepool_extract_cmd::extract_spawn_count(),
                 compiled_after_reload,
