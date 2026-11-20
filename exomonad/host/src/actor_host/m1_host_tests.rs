@@ -330,11 +330,8 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
     let admitted = next_browser_event(&mut socket, "command.receipt").await;
     assert_eq!(admitted["event"]["event"]["value"]["commandId"], command_id);
     assert_eq!(admitted["event"]["event"]["value"]["outcome"], "admitted");
-    let envelope_id = admitted["event"]["event"]["value"]["envelopeId"]
-        .as_str()
-        .unwrap()
-        .parse::<i64>()
-        .unwrap();
+    let envelope_id: harness::server::WireI64 =
+        serde_json::from_value(admitted["event"]["event"]["value"]["envelopeId"].clone()).unwrap();
 
     let request_after_cell = tokio::time::timeout(Duration::from_secs(300), second_rx.recv()).await;
     let diagnostic = if request_after_cell.is_err() {
@@ -407,7 +404,7 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
         .await
         .unwrap();
     assert_eq!(duplicate.status(), reqwest::StatusCode::ACCEPTED);
-    let observation: Value = client
+    let observation: harness::server::browser_contract::EmbeddedCommandRecord = client
         .get(format!("{api}/commands/{command_id}"))
         .header(reqwest::header::COOKIE, &cookie)
         .send()
@@ -416,7 +413,8 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
         .json()
         .await
         .unwrap();
-    assert_eq!(observation["envelopeId"], envelope_id);
+    assert_eq!(observation.operation_id.0.to_string(), command_id);
+    assert_eq!(observation.envelope_id, Some(envelope_id));
 
     socket.close(None).await.unwrap();
     let (mut reconnected, idle_snapshot) =
