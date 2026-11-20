@@ -399,6 +399,7 @@ mod process_helpers {
         );
         let phase = std::env::var("TIDEPOOL_RECOVERY_TEST_PHASE")
             .expect("production recovery parent must supply TIDEPOOL_RECOVERY_TEST_PHASE");
+        super::super::test_campaign::ensure_campaign_tracing();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
