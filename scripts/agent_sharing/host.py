@@ -393,8 +393,8 @@ def _unadmitted_capacity(root, trial, refusal, key, deadline):
     with _administration_lock(stage):
         # A refused retention can leave complete input products. Only later launch
         # and host authority contradict the lifecycle owner's observation.
-        authorities = ("launch.json", "host-incarnation.json", "host-shutdown", "compiler-owner.json",
-                       "compiler-owners", "compiler.sock", "resource-budget.json", "status.json")
+        authorities = ("launch.json", "host-incarnation.owner.lock", "host-incarnation.json", "host-shutdown",
+                       "compiler-owner.json", "compiler-owners", "compiler.sock", "resource-budget.json", "status.json")
         for path in [stage / name for name in authorities] + [session_dir / "run-id"]:
             try:
                 path.lstat()

@@ -87,7 +87,7 @@ class HostDeadlineTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "inconsistent prelaunch"):
                         host.stop(root, entry)
                 campaign.write(root / "init.json", report)
-                for name in ("launch.json", "compiler-owner.json", "host-incarnation.json"):
+                for name in ("launch.json", "compiler-owner.json", "host-incarnation.owner.lock", "host-incarnation.json"):
                     (stage / name).touch()
                     with self.assertRaisesRegex(ValueError, "issued launch coordinates"):
                         host.stop(root, entry)
