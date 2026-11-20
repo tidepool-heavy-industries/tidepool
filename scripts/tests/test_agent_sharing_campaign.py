@@ -184,13 +184,58 @@ class CampaignTests(unittest.TestCase):
         campaign.write(owner / "host-incarnation.json", {"version": 1, "last_incarnation": 1})
         shutdown(owner, 1, "intentional_drain")
         campaign.write(work / "stop.json", stop_receipt(owner, 1))
+        evidence.preserve_attempt_stop(work)
+        admission = campaign.read(root / "admissions" / (slot["slot"] + ".json"))
         result = {**slot, "run_id": run_id, "status": "passed", "passed": True,
                   "started": 1, "capacity_released": True, "cleanup": "confirmed",
+                  "attempt_stop": evidence.attempt_stop(work, admission),
                   "verification": {"scenario": slot["scenario"], "run_id": run_id,
+                      "host_generation": 1, "observed": {"answer": 42},
                       "passed": True, "status": "passed", "semantic": "passed",
                       "autonomous": True, "cleanup": "confirmed"}}
         campaign.write(root / "trials" / slot["slot"] / "result.json", result)
         return result
+
+    def test_recorded_pass_requires_the_issued_epoch_and_scenario_observation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout, receipt, config = self.frozen_checkout(root)
+            selection = campaign.frozen_inputs(receipt, config, 31, checkout)
+            slot = selection["slots"][0]
+            original = self.pass_result(root, slot)
+            file = root / "trials" / slot["slot"] / "result.json"
+            campaign.write(root / "campaign.json", selection)
+            package = campaign.read(receipt)
+            descriptor = root / "package-descriptor.json"
+            descriptor.write_bytes(Path(package["descriptor"]).read_bytes())
+            campaign.write(root / "package.json", {**package, "descriptor": str(descriptor)})
+            path = root / "admissions" / (slot["slot"] + ".json")
+            campaign.write(path, {**campaign.read(path), "source": selection["source"],
+                "config_sha256": selection["config_sha256"], "sha256": selection["descriptor_sha256"]})
+            # This older workload reporter simply returns each recorded row.
+            self.assertTrue(campaign.report(root, workload_checkout=checkout)["slots"][0]["passed"])
+            for field, key, value, message in (
+                ("verification", "host_generation", None, "generations"),
+                ("verification", "host_generation", True, "generations"),
+                ("attempt_stop", "host_generation", 1.0, "generations"),
+                ("verification", "host_generation", 2, "generations"),
+                ("verification", "observed", None, "scenario observation"),
+                ("verification", "observed", {}, "scenario observation"),
+            ):
+                with self.subTest(field=field, key=key, value=value):
+                    changed = dict(original[field])
+                    if value is None:
+                        del changed[key]
+                    else:
+                        changed[key] = value
+                    campaign.write(file, {**original, field: changed})
+                    with self.assertRaisesRegex(ValueError, message):
+                        campaign.slot_evidence(root, slot, selection)
+                    with self.assertRaisesRegex(ValueError, message):
+                        campaign.report(root, workload_checkout=checkout)
+            campaign.write(file, {k: v for k, v in original.items() if k != "attempt_stop"})
+            with self.assertRaisesRegex(ValueError, "generations"):
+                campaign.report(root, workload_checkout=checkout)
 
     def test_report_rechecks_the_staged_revision_for_a_recorded_pass(self):
         with tempfile.TemporaryDirectory() as temp:

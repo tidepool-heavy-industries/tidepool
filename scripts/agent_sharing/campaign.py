@@ -149,6 +149,27 @@ def check_selection(admission, selection, slot):
             raise ValueError(f"{slot}: admission {field} differs from frozen campaign selection")
 
 
+def check_recorded_pass(result, run_id, scenario):
+    if not result["passed"]:
+        return
+    key = result["slot"]
+    verified = result.get("verification")
+    if (run_id is None or not isinstance(verified, dict) or verified.get("passed") is not True
+            or verified.get("status") != "passed" or verified.get("semantic") != "passed"
+            or verified.get("run_id") != run_id or verified.get("scenario") != scenario
+            or verified.get("autonomous") is not True or verified.get("cleanup") != "confirmed"
+            or result.get("cleanup") != "confirmed" or result.get("capacity_released") is not True):
+        raise ValueError(f"{key}: pass lacks matching verified autonomous result and cleanup")
+    if not isinstance(verified.get("observed"), dict) or not verified["observed"]:
+        raise ValueError(f"{key}: pass lacks a recorded scenario observation")
+    generation = verified.get("host_generation")
+    stop = result.get("attempt_stop")
+    if (type(generation) is not int or not 0 < generation < 2**64 or not isinstance(stop, dict)
+            or stop.get("outcome") != "confirmed" or stop.get("run_id") != run_id
+            or type(stop.get("host_generation")) is not int or stop["host_generation"] != generation):
+        raise ValueError(f"{key}: pass lacks matching recorded verification and stop generations")
+
+
 def slot_evidence(campaign, slot, selection):
     key, scenario = slot["slot"], slot["scenario"]
     root = campaign / "trials" / key
@@ -177,14 +198,7 @@ def slot_evidence(campaign, slot, selection):
         passed = result.get("passed")
         if type(passed) is not bool or passed != (result.get("status") == "passed"):
             raise ValueError(f"{key}: inconsistent pass status")
-        if passed:
-            verified = result.get("verification") or {}
-            if (run_id is None or verified.get("passed") is not True
-                    or verified.get("status") != "passed" or verified.get("semantic") != "passed"
-                    or verified.get("run_id") != run_id or verified.get("scenario") != scenario
-                    or verified.get("autonomous") is not True or verified.get("cleanup") != "confirmed"
-                    or result.get("cleanup") != "confirmed" or result.get("capacity_released") is not True):
-                raise ValueError(f"{key}: pass lacks matching verified autonomous result and cleanup")
+        check_recorded_pass(result, run_id, scenario)
     return run_id, result
 
 
@@ -478,6 +492,7 @@ def original_settlement(root, admission, recorded=None, verified_generation=None
 
 def reported_attempt(root, admission, result):
     from .evidence import EVIDENCE_ERRORS, check_authored_workspace
+    check_recorded_pass(result, admission["run_id"], admission["scenario"])
     proof = original_settlement(root, admission, result.get("attempt_stop"),
                                 (result.get("verification") or {}).get("host_generation"))
     result = {**result, "attempt_stop": proof}
@@ -497,6 +512,8 @@ def report(campaign, *, workload_checkout=None):
     if workload_checkout is not None:
         check_workload(workload_checkout, manifest)
         check_campaign_package(campaign, manifest)
+        policy = workload_call(workload_checkout, manifest["source"], "policy", manifest["seed"])
+        campaign_evidence(campaign, manifest, expected_slots=policy["slots"])
         summary = workload_call(workload_checkout, manifest["source"], "report", campaign)
         check_workload(workload_checkout, manifest)
         for row in summary['slots']:
