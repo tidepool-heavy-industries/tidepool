@@ -2981,8 +2981,12 @@ fn audit_current_native_emission(
 pub struct PreparedRuntimeCell {
     origin: crate::CompilerTransactionOrigin,
     source_origin: super::resident::CapturedSourceOrigin,
-    checked: CellCheck,
-    program: tidepool_toolchain::artifacts::PreparedCellProgram,
+    /// Declarations may issue further compiler requests after product admission.
+    /// A value-only cell admits its products after its actual compiler END.
+    declaration_program: Option<(
+        CellCheck,
+        tidepool_toolchain::artifacts::PreparedCellProgram,
+    )>,
     evidence: Arc<tidepool_toolchain::compiler_world::CheckedWorldCellProgram>,
     work: super::CellAdmissionWork,
 }
@@ -3169,8 +3173,7 @@ pub fn finish_cell_program_admitted(
         let cancellation = cancellation.ok_or(CompileError::CompilerPublication(
             crate::CompilerTransactionPublicationError::MissingOwner,
         ))?;
-        timing.advance("program_seal");
-        prepared.seal(&cancellation)
+        prepared.seal(&cancellation, &mut timing)
     })();
     timing.finish(result.is_ok());
     result.map_err(|mut failure| {
@@ -3180,6 +3183,36 @@ pub fn finish_cell_program_admitted(
 }
 
 impl PreparedRuntimeCell {
+    fn prepare_products(
+        &self,
+        compiler_settlement: Option<&mut dyn FnMut(crate::CompilerTransactionClose)>,
+        timing: &mut tidepool_toolchain::timing::InvocationTiming,
+    ) -> Result<
+        (
+            CellCheck,
+            tidepool_toolchain::artifacts::PreparedCellProgram,
+        ),
+        CellCheckFailure,
+    > {
+        timing.advance("products_admission");
+        let program =
+            tidepool_toolchain::artifacts::prepare_world_cell_program(self.evidence.clone())?;
+        timing.advance("declaration_projections");
+        self.work
+            .prepare_declaration_projections(program.checked_cell(), compiler_settlement)?;
+        timing.advance("result_decode");
+        let mut checked = decode_cell_out(
+            program.checked_cell().observations(),
+            &self.work.world_reservation().plan().recipe().source,
+            self.work.initial_value_generation().0,
+            "",
+        )?;
+        checked.warnings = self.evidence.compiler_observation().diagnostics().to_vec();
+        checked.authority = Some(program.checked_cell().clone());
+        checked.admission = Some(self.work.facts().clone());
+        Ok((checked, program))
+    }
+
     #[tracing::instrument(
         target = "exomonad_harness::timing",
         name = "cell_program.seal",
@@ -3188,24 +3221,31 @@ impl PreparedRuntimeCell {
         fields(inclusive = true)
     )]
     fn seal(
-        self,
+        mut self,
         cancellation: &crate::HostAdmissionCancellation,
+        timing: &mut tidepool_toolchain::timing::InvocationTiming,
     ) -> Result<(CellCheck, SettledCellProgram), CellCheckFailure> {
-        let program = cancellation
-            .run_sync(|| self.program.seal(cancellation))
-            .map_err(|error| {
-                tracing::debug!(target: "exomonad_harness::timing", certificate = ?self.evidence.certificate_sha256(), "world cell executable seal refused");
-                error
-            })?;
-        Ok((
-            self.checked,
-            SettledCellProgram {
-                source_origin: self.source_origin,
-                work: self.work,
-                program,
-                cancellation: cancellation.clone(),
-            },
-        ))
+        cancellation.run_sync(|| {
+                cancellation.checkpoint().map_err(CompileError::Io)?;
+                let (checked, program) = match self.declaration_program.take() {
+                    Some(program) => program,
+                    None => self.prepare_products(None, timing)?,
+                };
+                timing.advance("program_seal");
+                let program = program.seal(cancellation).map_err(|error| {
+                    tracing::debug!(target: "exomonad_harness::timing", certificate = ?self.evidence.certificate_sha256(), "world cell executable seal refused");
+                    error
+                })?;
+                Ok((
+                    checked,
+                    SettledCellProgram {
+                        source_origin: self.source_origin,
+                        work: self.work,
+                        program,
+                        cancellation: cancellation.clone(),
+                    },
+                ))
+        })
     }
 }
 
@@ -3296,32 +3336,27 @@ fn prepare_cell_program_admitted_inner(
                 &origin,
             )?
             .map_err(CompileError::WorldCellPreparationRefused)?;
-            timing.advance("products_admission");
-            let program =
-                tidepool_toolchain::artifacts::prepare_world_cell_program(output.clone())?;
-            timing.advance("declaration_projections");
-            admission
-                .prepare_declaration_projections(program.checked_cell(), settlement)
-                .map_err(CellCheckFailure::from)?;
-            timing.advance("result_decode");
-            let mut checked = decode_cell_out(
-                program.checked_cell().observations(),
-                &reservation.plan().recipe().source,
-                admission.initial_value_generation().0,
-                "",
-            )?;
-            checked.warnings = output.compiler_observation().diagnostics().to_vec();
-            checked.authority = Some(program.checked_cell().clone());
-            checked.admission = Some(admission.facts().clone());
+            use tidepool_toolchain::checked_cell::CheckedPlannedCellSlot;
+            let needs_compiler = reservation.slots().any(|slot| {
+                matches!(
+                    slot,
+                    CheckedPlannedCellSlot::Prologue { .. }
+                        | CheckedPlannedCellSlot::Declaration { .. }
+                )
+            });
             tracing::debug!(target: "exomonad_harness::timing", logical_world = ?output.logical().logical_id(), certificate = ?output.certificate_sha256(), origin = ?output.origin(), "world cell compiler output prepared");
-            return Ok(PreparedRuntimeCell {
+            let mut prepared = PreparedRuntimeCell {
                 origin,
                 source_origin,
-                checked,
-                program,
+                declaration_program: None,
                 evidence: output,
                 work: admission,
-            });
+            };
+            if needs_compiler {
+                prepared.declaration_program =
+                    Some(prepared.prepare_products(Some(settlement), &mut timing)?);
+            }
+            return Ok(prepared);
         }
     })();
     timing.finish(result.is_ok());
@@ -6954,6 +6989,60 @@ mod tests {
         let early: CellCheckFailure =
             CompileError::ExtractFailed("pre-settlement refusal".into()).into();
         assert!(early.compiler_close.is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn value_cell_products_are_admitted_after_the_original_compiler_end() {
+        use tidepool_toolchain::timing::{HostWorkCounter, HostWorkObservation};
+        let mut fixture = CheckedHomeFixture::new();
+        let admission = CheckedHomeFixture::admit_in(
+            &mut fixture.resident,
+            &fixture.execution,
+            &fixture.recipe,
+            "let first = (41 :: Int)\nlet second = first + 1",
+            &[],
+        )
+        .unwrap();
+        let work = HostWorkObservation::new();
+        let original = admission.compiler_preparation_source();
+        let before = tidepool_extract_cmd::extract_spawn_count();
+        let settled = original
+            .with_source_compiler_transaction(
+                tidepool_toolchain::artifacts::CompileWorkload::Foreground,
+                crate::CompilerTransactionCancellation::new(),
+                None,
+                |_| {},
+                |owner, report| {
+                    work.scope(|| prepare_cell_program_admitted(owner, admission, report))
+                },
+            )
+            .unwrap();
+        assert_eq!(*settled.close(), crate::CompilerTransactionClose::Clean);
+        let after_end = tidepool_extract_cmd::extract_spawn_count();
+        assert_eq!(after_end - before, 1);
+        assert_eq!(
+            work.snapshot().get(HostWorkCounter::CellStageVisit),
+            0,
+            "the compiler closes before host product admission starts"
+        );
+        let (_, program) = work
+            .scope(|| finish_cell_program_admitted(settled))
+            .unwrap();
+        assert_eq!(
+            program
+                .items()
+                .iter()
+                .filter(|item| item.native().is_some())
+                .count(),
+            2
+        );
+        assert!(work.snapshot().get(HostWorkCounter::CellStageVisit) > 0);
+        assert_eq!(
+            tidepool_extract_cmd::extract_spawn_count(),
+            after_end,
+            "host admission does not submit a new compiler request"
+        );
     }
 
     #[test]

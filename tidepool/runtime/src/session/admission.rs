@@ -4816,7 +4816,7 @@ impl RuntimeCellAdmission {
     pub(super) fn prepare_declaration_projections(
         &self,
         cell: &Arc<tidepool_toolchain::checked_cell::ExactCheckedCell>,
-        settlement: &mut dyn FnMut(crate::CompilerTransactionClose),
+        mut compiler_settlement: Option<&mut dyn FnMut(crate::CompilerTransactionClose)>,
     ) -> Result<(), SessionError> {
         let mut basis = None;
         let mut prepared = Vec::new();
@@ -4851,6 +4851,11 @@ impl RuntimeCellAdmission {
                 introduced_export_count = evidence.introduced_exports().len(),
             )
             .entered();
+            // A value-only reservation finishes after END and cannot start a
+            // compiler for an unexpected declaration in the checked output.
+            let settlement = compiler_settlement
+                .as_deref_mut()
+                .ok_or(SessionError::StaleStagedDeclaration)?;
             let includes = item.include_paths();
             let prior = match basis.take() {
                 Some(prior) => prior,
