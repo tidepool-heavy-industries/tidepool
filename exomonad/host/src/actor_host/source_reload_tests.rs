@@ -445,6 +445,7 @@ async fn a_reloaded_module_starts_a_fresh_notebook_and_preserves_issued_bindings
     campaign.run_scenario(|campaign| Box::pin(async move {
     let policy = campaign.root_installation.policy.clone();
     let policy = policy.as_ref();
+    let original_placement = campaign.forest.root_recovery_placement(campaign.actor.identity()).await.unwrap();
     let issued_a = policy.snapshot_for_request().expect("installed generation A");
 
     // A value bound while the first revision is active.
@@ -482,9 +483,10 @@ async fn a_reloaded_module_starts_a_fresh_notebook_and_preserves_issued_bindings
     let absent = dispatch_haskell_script(policy, "display saved").await;
     assert_eq!(absent["status"], "rejected", "B must not inherit A bindings: {absent}");
 
-    // An issued A request still sees A bindings; B starts without those names.
-    let kept = displayed(campaign, issued_a.as_ref(), "display saved").await;
-    assert_eq!(super::test_campaign::committed_display_text(&kept), "1", "{kept}");
+    let successor = policy.snapshot_for_request().unwrap().request_generation().unwrap();
+    let refusal = super::test_campaign::dispatch_original_tool_response(issued_a.as_ref(), "haskell_sync",
+        exomonad_tool::ToolArguments::Raw("display saved".into())).await.expect_err("new work on A is closed");
+    super::test_campaign::assert_retired_source_refusal(refusal, &original_placement, successor);
 
     let memory = displayed(campaign, policy,
         "import qualified Tidepool.Effects.Authored as Files\nRight body <- Files.readFile \".exomonad/state/memory/persona.md\"\ndisplay (body == \"retained memory\")"

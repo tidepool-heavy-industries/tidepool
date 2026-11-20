@@ -437,6 +437,7 @@ async fn coherent_reload_replaces_the_notebook_and_prompts_without_rewriting_iss
                 .observer
                 .installation(host.context.actor.identity())
                 .await;
+            let original_placement = host.context.forest.root_recovery_placement(host.context.actor.identity()).await.unwrap();
             let old_request = installation
                 .policy
                 .snapshot_for_request()
@@ -530,21 +531,11 @@ async fn coherent_reload_replaces_the_notebook_and_prompts_without_rewriting_iss
                 .to_owned();
             assert_ne!(instructions_b, instructions_a);
             assert!(instructions_b.contains(include_str!("fixtures/coherent_reload_prompt_b.md")));
-            let late = super::tests::dispatch_haskell_script(
-                old_request.as_ref(),
-                include_str!("fixtures/coherent_reload_late_a.hs"),
-            )
-            .await;
-            assert_eq!(
-                late["status"], "committed",
-                "issued A must remain usable: {late}"
-            );
-            assert_true_page(host, &late);
-            assert_eq!(
-                selected_root_generation(host).await,
-                durable_b,
-                "late A private publication leaves B's exact durable selected generation intact"
-            );
+            let refusal = super::test_campaign::dispatch_haskell_script_response(
+                old_request.as_ref(), include_str!("fixtures/coherent_reload_late_a.hs"),
+            ).await.expect_err("a fresh invocation through the retired snapshot is refused");
+            super::test_campaign::assert_retired_source_refusal(refusal, &original_placement, durable_b.generation());
+            assert_eq!(selected_root_generation(host).await, durable_b);
             let current = host
                 .context
                 .observer
@@ -2053,6 +2044,7 @@ async fn authored_sync_reload_publishes_an_opted_in_surface_and_waits_for_settle
         assert_eq!(tools_a, ["haskell", "apply_draft"]);
         let instructions_a = round.request.instructions.clone();
         let installation = host.context.observer.installation(host.context.actor.identity()).await;
+        let original_placement = host.context.forest.root_recovery_placement(host.context.actor.identity()).await.unwrap();
         let issued_a = installation.policy.snapshot_for_request().unwrap();
         let durable_a = selected_root_generation(host).await;
         round = authored_cell(host, &mut requests, &mut pending, &root, round, "bind-a",
@@ -2129,9 +2121,9 @@ async fn authored_sync_reload_publishes_an_opted_in_surface_and_waits_for_settle
         let selected_b = source_owner.get().expect("running source owner")
             .restore_source(&durable_b.references.source).expect("published source graph");
         assert_eq!(selected_b.source_revision_identity(), Some(candidate));
-        let late = super::tests::dispatch_haskell_script(issued_a.as_ref(),
-            include_str!("fixtures/coherent_reload_late_a.hs")).await;
-        assert_true_page(host, &late);
+        let refusal = super::test_campaign::dispatch_haskell_script_response(issued_a.as_ref(),
+            include_str!("fixtures/coherent_reload_late_a.hs")).await.expect_err("new work on A is closed");
+        super::test_campaign::assert_retired_source_refusal(refusal, &original_placement, durable_b.generation());
         assert_eq!(selected_root_generation(host).await, durable_b);
         let current = host.context.observer.installation(host.context.actor.identity()).await;
         let missing = super::tests::dispatch_haskell_script(current.policy.as_ref(), "display aOnly").await;

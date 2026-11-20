@@ -479,6 +479,11 @@ async fn coherent_reload_installs_handlers_and_preserves_an_issued_request() {
         .run_scenario(|campaign| {
             Box::pin(async move {
                 let policy = campaign.root_installation.policy.as_ref();
+                let original_placement = campaign
+                    .forest
+                    .root_recovery_placement(campaign.actor.identity())
+                    .await
+                    .unwrap();
                 let old_request = policy.snapshot_for_request().expect("installed old spec");
                 assert!(probe(old_request.as_ref()).await.contains("one"));
                 std::fs::write(
@@ -553,9 +558,24 @@ async fn coherent_reload_installs_handlers_and_preserves_an_issued_request() {
                     probe(policy).await.contains("two"),
                     "coherent reload installs the new handler"
                 );
-                assert!(
-                    probe(old_request.as_ref()).await.contains("one"),
-                    "accepted old call keeps its original handler"
+                let successor = policy
+                    .snapshot_for_request()
+                    .unwrap()
+                    .request_generation()
+                    .unwrap();
+                let refusal = super::test_campaign::dispatch_original_tool_response(
+                    old_request.as_ref(),
+                    "probe",
+                    exomonad_tool::ToolArguments::Structured(
+                        serde_json::json!({"topic": "anything"}),
+                    ),
+                )
+                .await
+                .expect_err("old declarations cannot authorize a fresh probe");
+                super::test_campaign::assert_retired_source_refusal(
+                    refusal,
+                    &original_placement,
+                    successor,
                 );
             })
         })

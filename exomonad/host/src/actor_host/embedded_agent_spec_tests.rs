@@ -1143,16 +1143,7 @@ async fn full_source_reload_refuses_fresh_calls_through_retired_snapshot() {
                 old_request.complete_boxed(completion).await.unwrap();
                 result
             }).await.unwrap().expect_err("retained facts cannot admit fresh work in a retired scope");
-            let exomonad_actor::ResidentToolError::Invocation(
-                exomonad_actor::KernelInvocationFailure::Failed { actor, detail, receipts, .. }
-            ) = refusal else { panic!("expected source-admission failure: {refusal:?}"); };
-            assert_eq!(actor, host.context.actor.identity());
-            assert!(receipts.is_empty(), "refusal must precede handler and hook execution");
-            let expected = tidepool_runtime::session::SourceAdmissionError::Closed {
-                scope: original_placement.placement().lexical_scope,
-                phase: tidepool_runtime::session::SourceAdmissionPhase::Retired { successor },
-            };
-            assert_eq!(detail, expected.to_string());
+            super::test_campaign::assert_retired_source_refusal(refusal, &original_placement, successor);
             let new_result = host
                 .while_host_running(probe(new_request.as_ref()))
                 .await

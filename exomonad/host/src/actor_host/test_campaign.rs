@@ -31,6 +31,34 @@ pub(crate) fn persisted_root_owner(
         .expect("durable root incarnation issues a recovery owner")
 }
 
+pub(super) fn assert_retired_source_refusal(
+    refusal: exomonad_actor::ResidentToolError,
+    original: &exomonad_actor::RootRecoveryPlacement,
+    successor: tidepool_runtime::session::NotebookGenerationId,
+) {
+    let exomonad_actor::ResidentToolError::Invocation(
+        exomonad_actor::KernelInvocationFailure::Failed {
+            actor,
+            detail,
+            receipts,
+            ..
+        },
+    ) = refusal
+    else {
+        panic!("expected source-admission failure: {refusal:?}")
+    };
+    assert_eq!(actor, original.actor());
+    assert!(
+        receipts.is_empty(),
+        "source refusal precedes handler and hook execution"
+    );
+    let expected = tidepool_runtime::session::SourceAdmissionError::Closed {
+        scope: original.placement().lexical_scope,
+        phase: tidepool_runtime::session::SourceAdmissionPhase::Retired { successor },
+    };
+    assert_eq!(detail, expected.to_string());
+}
+
 pub(super) fn settled_reload_candidate(receipt: &Value) -> &str {
     assert_eq!(receipt["status"], "committed", "{receipt}");
     let items = receipt["items"].as_array().expect("reload item receipts");
