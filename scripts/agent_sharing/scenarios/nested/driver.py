@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path
 
+from ..chat import haskell_source
 from ..common import Client, Snapshot, wait_until
 from ..display import published_display
 from ..stages import assignment_intervals, committed_stage, committed_statements
@@ -79,7 +80,7 @@ def evidence(snapshot, phase, actor):
         if item.get("type") == "function_call" and item.get("name") in ("haskell", "haskell_sync"):
             call = item["call_id"]
             require(call not in calls, "duplicate Haskell call")
-            calls[call] = (row["tool"]["operation"], json.loads(item["arguments"])["source"])
+            calls[call] = (row["tool"]["operation"], haskell_source(item))
         if item.get("type") != "function_call_output" or item["call_id"] not in calls:
             continue
         op, source = calls.pop(item["call_id"])

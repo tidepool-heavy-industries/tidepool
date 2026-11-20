@@ -2,6 +2,7 @@
 
 import json
 
+from .chat import haskell_source
 from .common import typed_assignment
 
 
@@ -74,7 +75,7 @@ def committed_stage(client, command_id, expression, effect=None):
     for row in rows:
         item = row.get("item") or {}
         if item.get("type") == "function_call" and item.get("name") in ("haskell", "haskell_sync"):
-            sources[item["call_id"]] = (row["tool"]["operation"], json.loads(item["arguments"])["source"])
+            sources[item["call_id"]] = (row["tool"]["operation"], haskell_source(item))
         if item.get("type") != "function_call_output" or item["call_id"] not in sources:
             continue
         operation, source = sources.pop(item["call_id"])

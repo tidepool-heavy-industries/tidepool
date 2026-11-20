@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 
+from ..chat import haskell_source
 from ..common import Client, Snapshot, wait_until
 from ..display import published_display
 from ..stages import assignment_intervals, committed_stage, matching_statement
@@ -33,7 +34,7 @@ def _calls(rows, identity):
     for row in rows:
         item = row.get("item") or {}
         if item.get("type") == "function_call" and item["name"] in ("haskell", "haskell_sync"):
-            sources[item["call_id"]] = (json.loads(item["arguments"])["source"], row["tool"]["operation"])
+            sources[item["call_id"]] = (haskell_source(item), row["tool"]["operation"])
         if item.get("type") != "function_call_output" or item["call_id"] not in sources:
             continue
         source, op = sources[item["call_id"]]

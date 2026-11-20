@@ -8,18 +8,35 @@ from ..evidence import unique_object
 from ..identity import actor_output_origin, u64
 
 
+def function_arguments(item):
+    value = item.get("arguments")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value, object_pairs_hook=unique_object)
+        except ValueError:
+            return None
+    return value if isinstance(value, dict) else None
+
+
+def haskell_source(item):
+    arguments = function_arguments(item)
+    if arguments is None or not isinstance(arguments.get("source"), str):
+        raise ValueError("Haskell call lacks issued source text")
+    return arguments["source"]
+
+
 def same_item(observed, stored):
     # Browser exports may reformat the nested JSON document. Compare its typed
     # value; Python equality alone would equate booleans and numeric identifiers.
-    field = None
-    if stored.get("output_format") == "native_receipt_v1":
-        field = "output"
-    elif stored.get("type") == "function_call":
-        field = "arguments"
-
     def canonical(item):
-        if field is not None:
-            item = {**item, field: json.loads(item[field], object_pairs_hook=unique_object)}
+        if stored.get("output_format") == "native_receipt_v1":
+            item = {**item, "output": json.loads(item["output"], object_pairs_hook=unique_object)}
+        elif stored.get("type") == "function_call":
+            value = function_arguments(item)
+            # Harness decodes only object-valued function arguments. Preserve the
+            # original shape of missing, malformed and non-object arguments.
+            if isinstance(value, dict):
+                item = {**item, "arguments": value}
         return json.dumps(item, sort_keys=True)
     return canonical(observed) == canonical(stored)
 
@@ -34,6 +51,15 @@ LINEAGE = """
               WHERE ri.source_request IS NOT NULL
     )
 """
+
+def check_preceding_head(path, head, later_request):
+    check(head is not None, "expected an earlier selected model head")
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            found = db.execute(LINEAGE + "SELECT 1 FROM lineage WHERE id=?", (later_request, head)).fetchone()
+    except sqlite3.Error as error:
+        raise OSError("could not read the run-owned Harness chat lineage") from error
+    check(found is not None, "selected head is later than or unrelated to the witnessed request")
 
 def check(condition, message):
     if not condition:

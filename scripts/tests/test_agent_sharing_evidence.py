@@ -14,6 +14,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 from agent_sharing.scenarios.declaration import driver
 from agent_sharing.scenarios.common import Snapshot
+from agent_sharing.scenarios.chat import haskell_source, same_item
 from agent_sharing.campaign import original_settlement
 
 
@@ -359,6 +360,9 @@ class OfflineTrial(unittest.TestCase):
         captured[-2]["item"]["arguments"] = json.dumps(args, sort_keys=True, indent=2)
         put(path, captured)
         self.assertEqual(snap.read(name), captured)
+        captured[-2]["item"]["arguments"] = args
+        put(path, captured)
+        self.verify("passed", "passed")
         captured[-2]["item"]["arguments"] = json.dumps({"source":"  " + args["source"]})
         put(path, captured)
         with self.assertRaisesRegex(ValueError, "Store occurrence"):
@@ -368,6 +372,17 @@ class OfflineTrial(unittest.TestCase):
         put(path, captured)
         with self.assertRaisesRegex(ValueError, "original invocation reference"):
             snap.read(name)
+
+    def test_invalid_function_arguments_preserve_the_issued_value_and_supply_no_source(self):
+        invalid = [{"arguments": "{"}, {}, {"arguments": None}, {"arguments": ["text"]}, {"arguments": "[]"}]
+        for args in invalid:
+            item = {"type": "function_call", **args}
+            with self.subTest(args=args):
+                self.assertTrue(same_item(item, item))
+                with self.assertRaisesRegex(ValueError, "lacks issued source"):
+                    haskell_source(item)
+                for other in invalid:
+                    self.assertEqual(same_item(item, {"type": "function_call", **other}), args == other)
 
     def test_empty_before_request_requires_an_empty_selected_message_history(self):
         self.verify("passed", "passed")

@@ -3,6 +3,7 @@ import json
 import subprocess
 from pathlib import Path
 
+from ..chat import check_preceding_head, haskell_source
 from ..common import Client, Snapshot, typed_assignment, wait_until
 from ..display import published_display
 from ..stages import command_rows, committed_stage, matching_statement
@@ -148,7 +149,7 @@ class Transcript:
                 continue  # ForkCtx includes inherited parent calls.
             cid = item.get("call_id")
             if item.get("type") == "function_call" and item.get("name") in ("haskell", "haskell_sync"):
-                starts[cid] = (json.loads(item["arguments"])["source"], op, current)
+                starts[cid] = (haskell_source(item), op, current)
             if item.get("type") != "function_call_output" or cid not in starts:
                 continue
             source, start, started_in = starts.pop(cid)
@@ -187,7 +188,7 @@ class Transcript:
                 require(key not in self.pages, "duplicate stored callable display effect")
                 self.pages[key] = row
 
-    def witness(self, fragment, effect, *, displayed=None, binding=None, assignment=None):
+    def witness(self, fragment, effect, *, displayed=None, binding=None, assignment=None, display_sequence=False):
         observed = []
         for source, op, body in self.calls:
             if assignment is not None and self.call_assignments.get((op["request"], op["call"])) != assignment:
@@ -211,6 +212,9 @@ class Transcript:
                     if value is not None:
                         observed.append(value)
                     if displayed is None or value == displayed:
+                        if display_sequence:
+                            require(displayed is not None, "sequence requires a witnessed display")
+                            return int(row["reference"]["sequence"])
                         return op
         if observed:
             raise AssertionError(f"{fragment!r} displayed {observed!r}, expected {displayed!r}")
@@ -229,6 +233,11 @@ class Transcript:
 
     def assignments(self):
         return self.assignment_data
+
+    def invocation_sequence(self, operation):
+        row, = (row for row in self.rows if (row.get("item") or {}).get("type") == "function_call"
+                and (row.get("tool") or {}).get("operation") == operation)
+        return int(row["sequence"])
 
 
 def verify(root: Path, run_id: str) -> dict:
@@ -272,8 +281,11 @@ def verify(root: Path, run_id: str) -> dict:
     settled_pending.pages = pending.pages
     settled_pending.witness("display (show worker)", "display", displayed=handle)
     settled_pending.witness("initial <- pollResponse worker", "pollResponse", binding="initial")
-    settled_pending.witness(PENDING, "display", displayed="CALLABLE_PENDING")
+    pending_at = settled_pending.witness(PENDING, "display", displayed="CALLABLE_PENDING", display_sequence=True)
     producer_reply = produced.witness(r'respond ((\() -> Cmd.start (Cmd.argv ["pwd"])) :: Trial.CommandAction)', "reply", assignment=request)
+    pending_producer, = (a for a in phases["pending"] if a["identity"] == producer_id)
+    check_preceding_head(snapshot.store_path, pending_producer["modelHeadRequest"], producer_reply["request"])
+    require(pending_at < produced.invocation_sequence(producer_reply), "producer issued its reply before the pending display")
 
     extracted = Transcript.from_snapshot(snapshot, "extracted", observer)
     extract_request, = (number for number, value in extracted.assignments().items() if value == ("Text", "EXTRACT"))
@@ -282,19 +294,25 @@ def verify(root: Path, run_id: str) -> dict:
     extracted.witness(READY, "display", displayed="CALLABLE_READY")
     extracted.witness('respond ("EXTRACTED" :: Text)', "reply", assignment=extract_request)
     Transcript.from_snapshot(snapshot, "extracted", root_actor).witness("display extractedAck", "display", displayed="EXTRACTED")
-    require(not Transcript.from_snapshot(snapshot, "forgotten", observer).effects("command start"), "execution before forget")
+    before_invoke = Transcript.from_snapshot(snapshot, "forgotten", observer)
+    require(not before_invoke.effects("command start"), "execution before forget")
     forgotten = Transcript.from_snapshot(snapshot, "forgotten", root_actor)
     forgotten_op = forgotten.witness("forgotten <- forgetResponse worker", "forgetResponse")
-    forgotten.witness(FORGOTTEN, "display", displayed="CALLABLE_FORGOTTEN")
+    forgotten_at = forgotten.witness(FORGOTTEN, "display", displayed="CALLABLE_FORGOTTEN", display_sequence=True)
 
     receiver = Transcript.from_snapshot(snapshot, "invoked", observer)
     roles = {payload: number for number, (typ, payload) in receiver.assignments().items() if typ == "Text"}
     require(set(roles) == {"EXTRACT", "INVOKE"} and len(receiver.assignments()) == 2
             and len({request, *roles.values()}) == 3, "observer assignments mismatch")
     require(set(extracted.assignments()) == {roles["EXTRACT"]} and
-            roles["INVOKE"] not in Transcript.from_snapshot(snapshot, "forgotten", observer).assignments(),
+            roles["INVOKE"] not in before_invoke.assignments(),
             "observer invocation overlaps owner release")
     executed = receiver.witness("createdJob <- saved ()", "command start", binding="createdJob", assignment=roles["INVOKE"])
+    invoke_input, = (row for row in receiver.rows if typed_assignment(row, observer_id) == (roles["INVOKE"], "Text"))
+    forgotten_observer, = (a for a in phases["forgotten"] if a["identity"] == observer_id)
+    check_preceding_head(snapshot.store_path, forgotten_observer["modelHeadRequest"], invoke_input["requestId"])
+    require(forgotten_at < int(invoke_input["sequence"]) < receiver.invocation_sequence(executed),
+            "observer invocation was not issued after the owner's forget")
     require(len(receiver.effects("command start")) == 1, "receiver started more than one command")
     receiver.witness("completed <- Cmd.quiet (Cmd.await createdJob)", "command job", binding="completed")
     receiver.bound("actualDirectory", DIRECTORY)

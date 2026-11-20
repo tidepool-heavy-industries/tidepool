@@ -3,6 +3,7 @@ import json
 import re
 from pathlib import Path
 
+from ..chat import haskell_source
 from ..common import Client, Snapshot, typed_assignment, wait_until
 from ..display import published_display
 from ..stages import committed_stage, matching_statement
@@ -73,7 +74,7 @@ def matched_calls(rows, actor):
         if item.get("type") == "function_call" and item.get("name") in ("haskell", "haskell_sync"):
             call_id = item["call_id"]
             require(call_id not in pending, "duplicate Haskell invocation")
-            pending[call_id] = (row["tool"]["operation"], json.loads(item["arguments"])["source"], assignment)
+            pending[call_id] = (row["tool"]["operation"], haskell_source(item), assignment)
         if item.get("type") != "function_call_output" or item.get("call_id") not in pending:
             continue
         operation, source, request = pending.pop(item["call_id"])
