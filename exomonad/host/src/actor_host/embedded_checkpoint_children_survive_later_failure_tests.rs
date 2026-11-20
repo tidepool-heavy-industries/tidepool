@@ -80,11 +80,12 @@ async fn exercise_captured_children(
         .observer
         .installations()
         .into_iter()
-        .filter(|child| child.checkpoint && child.context_parent == Some(actor))
+        .filter(|child| child.checkpoint)
         .collect::<Vec<_>>();
     assert_eq!(children.len(), 2);
     let mut held = Vec::new();
     for child in &children {
+        assert_eq!(child.context_parent, Some(actor));
         let id = child.actor.identity();
         let path = AgentPath(format!("/root/a{}_i{}", id.id.0, id.incarnation.0));
         let first = next_hosted_script_round(&mut requests, &mut pending, &path).await;
@@ -144,7 +145,7 @@ async fn exercise_captured_children(
             &mut pending,
             after,
             "reply",
-            "respond (getX :: Int)",
+            "respond (getX + sessionInput :: Int)",
         )
         .await;
         assert_eq!(
@@ -160,7 +161,7 @@ async fn exercise_captured_children(
         &mut pending,
         parent,
         "join-original-requests",
-        "Right (Right a, Right b) <- await (observed replies)\ndisplay ((a, b) == (42, 42))",
+        "Right (Right a, Right b) <- await (observed replies)\ndisplay ((a, b) == (52, 62))",
     )
     .await;
     joined.assert_authored_value(&store, &root_origin, "join-original-requests", "True");

@@ -294,6 +294,15 @@ impl ResponsesTransport for InterruptedStream {
                 .map(|_| unreachable!("response.incomplete must return its typed error"));
         }
         if matches!(self.interruption, InterruptedResponse::CompletedCallEof) {
+            if !request.request().tools.iter().any(|tool| {
+                tool["name"] == "haskell"
+                    && tool["type"] == "function"
+                    && tool["parameters"]["properties"]["source"]["type"] == "string"
+            }) {
+                return Err(self.failed(
+                    "issuing request did not advertise Haskell source as function arguments".into(),
+                ));
+            }
             let item = crate::actor_host::test_campaign::haskell_call(
                 "effect-before-eof",
                 &tidepool_testing::fixture_source(
@@ -466,34 +475,19 @@ async fn driver_retains_actor_after_eof_and_explicit_recovery_never_redispatches
         let inputs = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::new(AtomicUsize::new(0));
         let (failure, observed_failure) = oneshot::channel();
+        let command_policy =
+            emit_call.then(|| exomonad_node::command_resources::CommandResourcePolicy {
+                general_bytes: 2 * exomonad_node::command_resources::GIB,
+                protected_bytes: 0,
+                swap_max_bytes: 0,
+                ..Default::default()
+            });
         let host = HostedTestRuntime::start_with_factory(
             &settings,
-            None,
+            command_policy,
             |config| {
                 retained_config(config, repository.path(), &run_root);
                 configure_command_path(config);
-                if emit_call {
-                    let owner = exomonad_node::command_resources::CommandResources::delegated(
-                        exomonad_node::command_resources::CommandResourcePolicy {
-                            general_bytes: 2 * exomonad_node::command_resources::GIB,
-                            protected_bytes: 0,
-                            swap_max_bytes: 0,
-                            ..Default::default()
-                        },
-                    )
-                    .expect("the isolated test delegates production command resources");
-                    config.command_resources = Some(
-                        exomonad_node::command_resources::CommandResourceClient::local(
-                            owner,
-                            exomonad_node::command_resources::CommandRunIdentity::new(
-                                "isolated-test".into(),
-                                1,
-                            )
-                            .unwrap(),
-                        )
-                        .unwrap(),
-                    );
-                }
             },
             {
                 let inputs = Arc::clone(&inputs);
@@ -641,25 +635,30 @@ async fn driver_retains_actor_after_eof_and_explicit_recovery_never_redispatches
                 for pair in retained_inputs.windows(2) {
                     assert_eq!(host.runtime.store().request(&pair[1].0).unwrap().unwrap().parent, Some(pair[0].0.clone()));
                 }
-                assert_eq!(
-                    host.runtime.store().claims(&harness::model::CallId("effect-before-eof".into())).unwrap().len(),
-                    usize::from(emit_call),
-                    "continuation must preserve the original invocation ownership"
-                );
-                if emit_call {
-                    assert_eq!(
-                        continued.input.iter().filter(|item| item.0["type"] == "function_call" && item.0["call_id"] == "effect-before-eof").count(),
-                        1
-                    );
-                    assert_eq!(
-                        continued
-                            .input
-                            .iter()
-                            .filter(|item| item.0["type"] == "function_call_output"
-                                && item.0["call_id"] == "effect-before-eof")
-                            .count(),
-                        1
-                    );
+                let store = host.runtime.store();
+                let claims = store.claims(&harness::model::CallId("effect-before-eof".into())).unwrap();
+                assert_eq!(claims.len(), usize::from(emit_call),
+                    "continuation must preserve the original invocation ownership");
+                if let [claim] = claims.as_slice() {
+                    let original = &claim.operation;
+                    assert_eq!(original.request, retained_inputs[0].0);
+                    let calls = continued.input.iter().filter(|item| item.0["type"] == "function_call"
+                        && item.0["call_id"] == original.call.0).collect::<Vec<_>>();
+                    let [call] = calls.as_slice() else { panic!("continued request must contain the original call exactly once") };
+                    let parsed = call.tool_call().unwrap().unwrap();
+                    assert_eq!(parsed.name, "haskell");
+                    assert_eq!(parsed.input, harness::item::ToolInput::Function(json!({"source":
+                        tidepool_testing::fixture_source("exomonad/host/src/actor_host/restart_effect_once.hs")})));
+                    let recorded = store.inspect_embedded_result(conversation.identity(), original)
+                        .unwrap().expect("the original operation retains its native result");
+                    assert_eq!(recorded.terminal, harness::store::TerminalOutcome::Success);
+                    let expected = crate::actor_host::embedded_policy::project_retained_result(&recorded, original)
+                        .unwrap().expect("the recorded native result was issued by the exact operation");
+                    let outputs = continued.input.iter().filter(|item| item.0["type"] == "function_call_output"
+                        && item.0["call_id"] == original.call.0).collect::<Vec<_>>();
+                    let [output] = outputs.as_slice() else { panic!("continued request must contain exactly one original result") };
+                    let delivered: serde_json::Value = serde_json::from_str(output.0["output"].as_str().unwrap()).unwrap();
+                    assert_eq!(delivered, expected);
                     assert_eq!(
                         std::fs::read(repository.path().join("restart-effect-executions")).unwrap(),
                         b"x",
