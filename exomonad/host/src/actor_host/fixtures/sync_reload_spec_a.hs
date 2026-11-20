@@ -9,14 +9,17 @@ import Control.Monad.Freer (Members)
 import GHC.Generics (Generic)
 import Tidepool.Agent.Contract
 import Tidepool.Effects.Core (FsRead, FsWrite)
+import Tidepool.Model (OpenAI, SpawnAgent)
 import Persona.Spec (PersonaEffects)
 import qualified Persona.Orientation as Orientation
 
+type WorkshopEffects = SpawnAgent OpenAI ': PersonaEffects
+
 data WorkshopTools mode = WorkshopTools
-  { haskell :: mode :- Sync (HaskellCell PersonaEffects)
+  { haskell :: mode :- Sync (HaskellCell WorkshopEffects)
   , applyDraft :: mode :- Sync (Call ReloadInput (Either ReloadError ReloadOutcome))
   } deriving (Generic)
-agentSpec :: (Subset PersonaEffects (ContextOrderedEffects effects), Members '[FsRead, FsWrite] effects)
+agentSpec :: (Subset WorkshopEffects (ContextOrderedEffects effects), Members '[FsRead, FsWrite] effects)
   => AgentSpec WorkshopTools effects
 agentSpec = defaultSpec
   { specTools = WorkshopTools
