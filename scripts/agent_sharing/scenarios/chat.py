@@ -115,6 +115,7 @@ def check_history(path, actor, rows, *, complete_messages=False):
     origin = actor["outputOrigin"]
     run, native, incarnation = actor_output_origin(origin, actor["identity"]["run"], wire=True)
     head = actor["modelHeadRequest"]
+    check(head is not None or not complete_messages, "absence of messages requires a selected model head")
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             db.execute("BEGIN")

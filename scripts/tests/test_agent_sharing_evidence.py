@@ -201,6 +201,11 @@ class OfflineTrial(unittest.TestCase):
             output["tool"] = tool
             self.store.execute("INSERT INTO claims VALUES (?,?,?,?,'settled',?)",
                                (json.dumps(origin),request,request,call,output["hash"]))
+        if head is None:
+            # Fresh context has a bootstrap head before its first message.
+            head = str(uuid4())
+            self.store.execute("INSERT INTO requests VALUES (?,NULL,?,NULL,NULL)",
+                               (head,actor["identity"]["actor"]))
         self.store.commit()
         roster = self.evidence/(phase+"-actors.json")
         if roster.is_file():
@@ -372,6 +377,10 @@ class OfflineTrial(unittest.TestCase):
         prior[1]["modelHeadRequest"] = later["modelHeadRequest"]
         put(path, prior)
         self.assertIn("selected history interval", self.verify("invalid","unknown")["reason"])
+        prior[1]["modelHeadRequest"] = None
+        put(path, prior)
+        self.assertEqual(Snapshot(self.evidence, self.run).read("before-request-chat_root_worker.json"), [])
+        self.assertIn("selected model head", self.verify("invalid","unknown")["reason"])
 
     def test_external_manifest_and_retained_bytes(self):
         inside = self.evidence / "admission.json"
