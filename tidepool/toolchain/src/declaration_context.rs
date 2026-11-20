@@ -1931,11 +1931,7 @@ impl NativeTransportAvailability {
         }
         self.contributions
             .iter()
-            .find(|contribution| {
-                contribution
-                    .groups(key)
-                    .any(|candidate| candidate == binding)
-            })
+            .find(|contribution| contribution.contains_group(binding))
             .map(|contribution| ChosenNativeGroupSupport {
                 binding,
                 contribution: Arc::clone(contribution),
@@ -2061,20 +2057,19 @@ impl NativeTransportAvailability {
         let ArtifactPayload::Original(product) = &self.original.payload else {
             return Err(failure("normalized Full is not original"));
         };
-        let groups = crate::certified_products::original_available_groups(product)
-            .map_err(compiler_evidence_failure)?
-            .map(|group| group.original_ordinal())
-            .collect::<Vec<_>>();
-        if !self.contributions.iter().any(|contribution| {
-            contribution.offer().original() == self.original.descriptor.id
-                && contribution.offer().is_full()
-                && groups.iter().all(|ordinal| {
-                    contribution.permits(NativeGroupKey {
-                        artifact: self.original.descriptor.id,
-                        original_ordinal: *ordinal,
-                    })
-                })
-        }) {
+        let required = &product
+            .original_native()
+            .inventory_facts()
+            .native_group_ordinals;
+        let original = self.original_artifact_id();
+        if !self
+            .contributions
+            .iter()
+            .filter(|contribution| {
+                contribution.offer().original() == original && contribution.offer().is_full()
+            })
+            .any(|contribution| contribution.covers_ordinals(original, required))
+        {
             return Err(failure(
                 "normalized Full lacks its issued complete contribution",
             ));
@@ -2174,15 +2169,16 @@ impl<'a> NativeDependencySupport<'a> {
         &self,
         group: crate::artifact_inventory::NativeGroupBinding,
     ) -> Option<&'a crate::artifact_inventory::IssuedNativeOffer> {
+        if group.binding.artifact() != self.key.artifact
+            || group.original_ordinal != self.key.original_ordinal
+        {
+            return None;
+        }
         self.availability
             .contributions
             .iter()
-            .find_map(|contribution| {
-                contribution
-                    .groups(self.key)
-                    .any(|candidate| candidate == group)
-                    .then(|| contribution.offer())
-            })
+            .find(|contribution| contribution.contains_group(group))
+            .map(|contribution| contribution.offer())
     }
 
     /// Candidate issuances for this exact artifact and ordinal. Their retained

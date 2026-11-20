@@ -2705,11 +2705,10 @@ fn optional_baseline_census_preserves_competing_exact_private_issuances() {
                         native.owner(),
                     )
                     .unwrap();
-                let expected = chosen
-                    .issued_group_carriers()
-                    .unwrap()
+                let carriers = chosen.issued_group_carriers().unwrap();
+                let expected = carriers
                     .keys()
-                    .cloned()
+                    .copied()
                     .filter(|group| group.original_ordinal == ordinal)
                     .collect::<BTreeSet<_>>();
                 let actual = support.groups().collect::<BTreeSet<_>>();
@@ -2721,6 +2720,14 @@ fn optional_baseline_census_preserves_competing_exact_private_issuances() {
                         .unwrap()
                         .same_issuance(chosen));
                 }
+                let other = carriers
+                    .keys()
+                    .find(|group| {
+                        group.binding.artifact() == entry.descriptor.id
+                            && group.original_ordinal != ordinal
+                    })
+                    .unwrap();
+                assert!(support.offer_for_group(*other).is_none());
             }
             assert!(retained.same_issuance(chosen));
             assert_eq!(retained.proof(), chosen.proof());

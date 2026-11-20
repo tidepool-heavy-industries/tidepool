@@ -2323,6 +2323,24 @@ impl NativeOfferContribution {
         self.groups(key).next().is_some()
     }
 
+    /// Check the full census within this contribution. Its rows are ordered
+    /// by issuer and then ordinal. One issuer can therefore be checked in a
+    /// single ordered pass. Distinct issuers may cover overlapping ordinals.
+    pub(crate) fn covers_ordinals(&self, original: ArtifactId, required: &BTreeSet<u32>) -> bool {
+        let mut remaining = required.iter().copied().peekable();
+        let mut issuer = None;
+        for group in self.original_groups(original) {
+            if remaining.peek().is_none() {
+                return true;
+            }
+            if *issuer.get_or_insert(group.binding) != group.binding {
+                return required.is_subset(&self.ordinals(original).collect());
+            }
+            remaining.next_if_eq(&group.original_ordinal);
+        }
+        remaining.peek().is_none()
+    }
+
     pub(crate) fn ordinals(&self, original: ArtifactId) -> impl Iterator<Item = u32> + '_ {
         self.original_groups(original)
             .map(|group| group.original_ordinal)
@@ -4430,6 +4448,11 @@ mod normalized_dependency_tests {
         assert!(narrowed.permits(key(7)));
         assert!(!narrowed.permits(key(9001)));
         assert!(closed.permits(key(9001)));
+        let complete = BTreeSet::from([7, 9001]);
+        assert!(closed.covers_ordinals(original, &complete));
+        assert!(!narrowed.covers_ordinals(original, &complete));
+        assert!(closed.covers_ordinals(original, &BTreeSet::from([9001])));
+        assert!(!closed.covers_ordinals(original, &BTreeSet::from([8, 9001])));
         assert!(narrowed.offer().same_issuance(offer));
         let narrow_identity = narrowed.identity().unwrap();
         let narrow_repeat = narrowed.for_groups(&only_seven).unwrap();
@@ -4439,6 +4462,8 @@ mod normalized_dependency_tests {
         let empty = narrowed.for_groups(&BTreeSet::new()).unwrap();
         assert!(!Arc::ptr_eq(&narrowed, &empty));
         assert!(empty.originals().is_empty());
+        assert!(empty.covers_ordinals(original, &BTreeSet::new()));
+        assert!(!empty.covers_ordinals(original, &complete));
         assert!(!empty.permits(key(7)));
         assert!(!empty.permits(key(9001)));
         assert!(empty.offer().same_issuance(offer));
