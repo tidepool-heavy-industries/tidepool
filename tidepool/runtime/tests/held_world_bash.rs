@@ -199,19 +199,25 @@ fn bash_controls(shadow_provider: bool) {
         }
         Ok(())
     };
+    let after_import = "import qualified CheckedQuoterFacade as Selected\nresult <- pure (Selected.describe [Selected.bash|literal|])";
     if shadow_provider {
-        let error = prepare(
-            "same-name provider replacement",
-            "result <- pure (Q.describe [Q.bash|literal|])",
-            false,
-        )
-        .expect_err("a workspace replacement cannot borrow shipped expansion semantics");
-        assert!(
-            error.contains("literal Bash source authority refused"),
-            "{error}"
-        );
+        for (cell, reason) in [
+            (
+                "result <- pure (Q.describe [Q.bash|literal|])",
+                "ShippedSourceMismatch",
+            ),
+            (after_import, "ShippedSourceProofMismatch"),
+        ] {
+            let error = prepare("same-name provider replacement", cell, false)
+                .expect_err("a workspace replacement cannot borrow shipped expansion semantics");
+            assert!(
+                error.contains(reason) && error.contains("Tidepool.QQ.Bash"),
+                "{error}"
+            );
+        }
         return;
     }
+    prepare("quote after import prologue", after_import, false).unwrap();
     for phase in ["cold", "warm"] {
         prepare(
             phase,

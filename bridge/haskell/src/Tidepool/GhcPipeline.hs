@@ -137,7 +137,7 @@ import Tidepool.TypedSegment.Source
   , SegmentDemandScope, newSegmentDemandScope, updateSegmentDemandScope, associateSegmentDemandName )
 import Tidepool.BashQuote
   ( BashQuoteProducerObservation, observeFreshBashQuoteInterface, observeAdmittedBashQuoteInterface
-  , bashQuoteProducerDependencies, bashQuoteQuoterOwner, bashQuoteRequiredOwners )
+  , bashQuoteProducerDependencies, bashQuoteQuoterOwner, bashQuoteRequiredOwners, capturePrefixBashQuoteSources )
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), SourceRejection(..), InputRejection(..), DependencyLoadFailure(..), dependencyDiagnostic, diagsFromMessages, renderDiag, spanOf)
 import GHC.Data.FastString (unpackFS, mkFastString)
 import GHC.Fingerprint.Type (Fingerprint)
@@ -308,7 +308,7 @@ import Tidepool.Timing
   , WorldRetentionEvent(..), emitWorldRetention
   , readMemoTraceEnabled, MemoSelectionState(..), MemoSelectionTrace(..), MemoExecutableTrace(..)
   , emitMemoCycleGraph, emitMemoMissTrace )
-import Tidepool.PreparedJson (JsonSourceOrigins)
+import Tidepool.PreparedJson (JsonSourceOrigins, captureCompletedJsonSourceOrigins)
 import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext,
   PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
   , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
@@ -3594,7 +3594,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
               ++ maybe [] (Map.elems . worldCellOperandTypes) operand)
         , pvTransformParsed = \sourceBasis admitted target environment summary parsed -> do
             completed <- requireWorldSourceInputBasis sourceBasis
-            let quoteInputs = worldModuleQuoteInputs (wsibDemand completed) (wsibImports completed) (wsibAccumulated completed)
+            let quoteInputs = worldModuleQuoteInputs operation (wsibDemand completed) (wsibImports completed) (wsibAccumulated completed)
             annotated <- if ms_mod_name summary /= target
               then pvTransformParsed variant (pvWorldSources variant) admitted target environment summary parsed
               else do
@@ -3945,7 +3945,7 @@ restoreWorldCellPrefixForPhase :: CycleInterfaceViews -> SourceGraphObservation 
 restoreWorldCellPrefixForPhase views observation basis summary prefix@(WorldCellPrefix _ prefixHomes _ _ _ _ _ _) authority = do
   support <- case prefixHomes of
     EmptyPrefixHomes -> restoreCompletedInterfaceInputsForPhase authority emptyHydratedInterfaceClosure
-    CompletedPrefixHomes selected -> restoreHydratedInterfacePhase authority selected
+    CompletedPrefixHomes selected _ -> restoreHydratedInterfacePhase authority selected
   advanced <- advancePhaseHomeAuthority authority support
   demand <- worldCellPrefixLexicalDemand observation basis summary (phaEnvironment advanced) prefix
   case demand of
@@ -3962,9 +3962,10 @@ restoreWorldCellPrefixForPhase views observation basis summary prefix@(WorldCell
 -- Retain the successful graph projection, including SOURCE/boot identity.
 -- Virtual locations keep these completed nodes out of Make without retaining
 -- paths or buffers owned by an earlier stage's disposable source directory.
-retainWorldCellOriginal :: PreparedPipelineResult -> WorldCompilerCompletion -> PrefixHomeInterfaces -> ModuleGraph -> PlannedDeclaration
+retainWorldCellOriginal :: PreparedPipelineResult -> WorldCompilerCompletion
+  -> Map.Map (String,String) CanonicalInterfaceProof -> PrefixHomeInterfaces -> ModuleGraph -> PlannedDeclaration
   -> IO (PrefixHomeInterfaces,ModuleGraph)
-retainWorldCellOriginal prepared completion previousHomes graph planned = do
+retainWorldCellOriginal prepared completion certified previousHomes graph planned = do
   let previousInputs = prefixHydratedInputs previousHomes
   previousCaptured <- either throwIO pure (hydratedClosureAsCapturedInputs previousInputs)
   -- The finalized producer supplies immutable bytes. Retention below selects
@@ -4017,7 +4018,8 @@ retainWorldCellOriginal prepared completion previousHomes graph planned = do
     [artifact | product' <- verifiedInterfaceProducts captured, let (artifact,_) = verifiedExactInterface product'] allInputs)
   installed <- retainPhaseSelectedInterfaceInputs environment
     (worldCellSelectedInterfaces (worldCompilerCompletionInputs completion)) selectedClosure
-  pure (CompletedPrefixHomes installed,mkModuleGraph (mgModSummaries' graph ++ added))
+  sources <- capturePrefixBashQuoteSources certified captured
+  pure (CompletedPrefixHomes installed sources,mkModuleGraph (mgModSummaries' graph ++ added))
   where
     environment = prHscEnv (pprPipelineResult prepared)
     homes = prefixHomeTable previousHomes
@@ -4083,8 +4085,8 @@ retainWorldCellOriginal prepared completion previousHomes graph planned = do
 
 advanceWorldCellPrefix :: CompilerExecutor -> WorldInputFacts -> WorldCellPrepareRequest -> Int -> CellSourcePlan
   -> PreparedPipelineResult -> WorldCompilerCompletion -> FinalizedSourceDependencies
-  -> Map.Map Name FinalizedSourceDependencies -> Maybe JsonSourceOrigins -> WorldCellPrefix -> IO WorldCellPrefix
-advanceWorldCellPrefix executor facts question offset current result completion sources outputs jsonOrigins
+  -> Map.Map Name FinalizedSourceDependencies -> Map.Map (String,String) CanonicalInterfaceProof -> WorldCellPrefix -> IO WorldCellPrefix
+advanceWorldCellPrefix executor facts question offset current result completion sources outputs certified
     (WorldCellPrefix cursor homes graph dependencies inventories scope inherited _) = do
   let environment = prHscEnv (pprPipelineResult result)
       captures = prProducedSessionInterfaces (pprPipelineResult result)
@@ -4120,9 +4122,10 @@ advanceWorldCellPrefix executor facts question offset current result completion 
   (nextHomes,nextGraph,nextInventories) <- case worldCompilerCompletionPlannedDeclaration completion of
     Nothing -> pure (homes,graph,inventories)
     Just (planned,inventory) -> do
-      (retained,extended) <- retainWorldCellOriginal result completion homes graph planned
+      (retained,extended) <- retainWorldCellOriginal result completion certified homes graph planned
       pure (retained,extended,inventories ++ [inventory])
   nextScope <- updateSegmentDemandScope environment [(alias,Just (WorldPriorBinding value)) | (alias,value) <- additions] scope
+  jsonOrigins <- captureCompletedJsonSourceOrigins environment certified
   nextDependencies <- borrowHeldWorldDependencies executor facts (worldCellPrepareRealization question)
     dependencies (worldCompilerCompletionDependencies completion) sources outputs jsonOrigins
   pure (WorldCellPrefix (cursor+1) nextHomes nextGraph (Just nextDependencies) nextInventories nextScope inherited WorldStagePending)
@@ -5340,17 +5343,17 @@ resolveWorldModuleInputs plan authority support admitted = do
     offset = wmpOffset plan
     sourceOwners = wmpSourceOwners plan
     matched = wmpMatched plan
-    quoteInputs = worldModuleQuoteInputs parsedDemand (wmpImportBasis plan) accumulated
+    quoteInputs = worldModuleQuoteInputs operation parsedDemand (wmpImportBasis plan) accumulated
     refineDeclarationImports env parsed = do
       local <- case originalPurpose (wmpPurpose plan) of
         OriginalDeclarationCompile -> refineOriginalDeclaration (wmpPurpose plan) env parsed
         _ -> pure parsed
       refineProgramDeclarationImports (wmpDeclarationImports plan) env local
 
-worldModuleQuoteInputs :: ParsedModuleDemand -> WorldImportBasis -> IORef HydratedInterfaceClosure
+worldModuleQuoteInputs :: WorldSourceOperation result -> ParsedModuleDemand -> WorldImportBasis -> IORef HydratedInterfaceClosure
   -> Map.Map (String,String) CanonicalInterfaceAdmission
   -> IO (Map.Map (String,String) CanonicalInterfaceAdmission,CapturedInterfaceInputs)
-worldModuleQuoteInputs parsedDemand importBasis accumulated admitted
+worldModuleQuoteInputs operation parsedDemand importBasis accumulated admitted
   | not (moduleDemandHasBashQuotes parsedDemand) = do
       empty <- either throwIO pure (capturedInterfaceInputs [])
       pure (Map.empty,empty)
@@ -5370,7 +5373,10 @@ worldModuleQuoteInputs parsedDemand importBasis accumulated admitted
               (throwIO WorldCellCorrupt)
             pure (Map.insert key proof known)) admitted (worldImportEntries importBasis)
       captured <- readIORef accumulated >>= either throwIO pure . hydratedClosureAsCapturedInputs
-      pure (selected,captured)
+      let prefix = case operation of
+            WorldCellSource _ _ (WorldCellPrefix _ (CompletedPrefixHomes _ sources) _ _ _ _ _ _) _ _ _ -> sources
+            _ -> Map.empty
+      pure (Map.union selected prefix,captured)
 
 data LoadHomeRestorePhase
   = MakeModuleFrontend !ModSummary
@@ -7514,7 +7520,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         issuePhaseHomeAuthority completed phase environment = do
           completedPrefix <- case pepRegime plan of
             WorldPhaseEnvironment world -> case wmpOperation world of
-              WorldCellSource _ _ (WorldCellPrefix _ (CompletedPrefixHomes selected) _ _ _ _ _ _) _ _ _ ->
+              WorldCellSource _ _ (WorldCellPrefix _ (CompletedPrefixHomes selected _) _ _ _ _ _ _) _ _ _ ->
                 hydratedOrdinaryInterfaces environment selected
               _ -> pure []
             _ -> pure []
@@ -9734,15 +9740,16 @@ data HeldWorldCellAdmission = HeldWorldCellAdmission (IORef CompilerPhase)
 
 -- Private compiler facts from successfully completed earlier stages. They grant
 -- neither runtime values nor permission to publish a partial cell.
-data PrefixHomeInterfaces = EmptyPrefixHomes | CompletedPrefixHomes HydratedExactInterfaces
+data PrefixHomeInterfaces = EmptyPrefixHomes
+  | CompletedPrefixHomes HydratedExactInterfaces !(Map.Map (String,String) CanonicalInterfaceAdmission)
 
 prefixHydratedInputs :: PrefixHomeInterfaces -> HydratedInterfaceClosure
 prefixHydratedInputs EmptyPrefixHomes = emptyHydratedInterfaceClosure
-prefixHydratedInputs (CompletedPrefixHomes selected) = hydratedExactInputs selected
+prefixHydratedInputs (CompletedPrefixHomes selected _) = hydratedExactInputs selected
 
 prefixHomeTable :: PrefixHomeInterfaces -> HomePackageTable
 prefixHomeTable EmptyPrefixHomes = emptyHomePackageTable
-prefixHomeTable (CompletedPrefixHomes selected) = foldr
+prefixHomeTable (CompletedPrefixHomes selected _) = foldr
   (\(_,home) table -> addToHpt table (moduleName (mi_module (hm_iface home))) home)
   emptyHomePackageTable (hydratedExactInterfaces selected)
 
@@ -10005,7 +10012,7 @@ worldCompilerCompletionPlannedDeclaration (WorldCompilerCompletion _ _ original)
 -- seals it. The completed predecessor below retains metadata, never this handle.
 data CompiledWorldStage = CompiledWorldStage PreparedPipelineResult WorldCompilerCompletion WorldInputFacts
   !WorldNativeCoordinates RecoveryWorkspace (IO ())
-  (FinalizedSourceDependencies -> Map.Map Name FinalizedSourceDependencies -> Maybe JsonSourceOrigins -> IO ())
+  (FinalizedSourceDependencies -> Map.Map Name FinalizedSourceDependencies -> Map.Map (String,String) CanonicalInterfaceProof -> IO ())
 
 -- Identity facts describe the successfully compiled stage. They grant neither
 -- an exact request nor permission to select native products.
@@ -10100,13 +10107,13 @@ compiledWorldStageCompletion :: CompiledWorldStage -> WorldCompilerCompletion
 compiledWorldStageCompletion (CompiledWorldStage _ completion _ _ _ _ _) = completion
 
 finishCompiledWorldStage :: CompiledWorldStage -> [OriginalVersion] -> FinalizedSourceDependencies
-  -> Map.Map Name FinalizedSourceDependencies -> Maybe JsonSourceOrigins -> IO WorldCompilerCompletion
-finishCompiledWorldStage (CompiledWorldStage prepared completion _ _ recovery guard finish) versions sources outputs jsonOrigins = do
+  -> Map.Map Name FinalizedSourceDependencies -> Map.Map (String,String) CanonicalInterfaceProof -> IO WorldCompilerCompletion
+finishCompiledWorldStage (CompiledWorldStage prepared completion _ _ recovery guard finish) versions sources outputs certified = do
   guard
   let target = tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
   evictCompilerRecovery recovery (== target)
   sealWorldCanonicalRecovery (worldCompilerCompletionDependencies completion) versions
-  finish sources outputs jsonOrigins
+  finish sources outputs certified
   pure completion
 
 -- A compiler result carries a private publication capability. Materialized-output
@@ -10665,7 +10672,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                                 pure (CompletedWorldCompilerResult value recovery fence owner (Just compiled))
                               _ -> throwIO WorldCellCorrupt
                     _ -> throwIO WorldCellUnavailable
-                completeWorldCellStage (HeldWorldCellAdmission issuingPhase expected question _ _ executor prefixRef _) prepared completion sources outputs jsonOrigins = runGuarded $ do
+                completeWorldCellStage (HeldWorldCellAdmission issuingPhase expected question _ _ executor prefixRef _) prepared completion sources outputs certified = runGuarded $ do
                   unless (issuingPhase == phase) (throwIO CheckedPurposeMismatch)
                   requireCompilerExecutorOpen executor
                   held <- readIORef heldWorld
@@ -10678,7 +10685,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                               | samePendingWorldDependencies pending (worldCompilerCompletionDependencies completion) -> pure selected
                             _ -> throwIO CheckedPurposeMismatch
                           advanced <- advanceWorldCellPrefix executor facts question (heldWorldCellStageOffset stage)
-                            (heldWorldCellStagePlan stage) prepared completion sources outputs jsonOrigins prefix
+                            (heldWorldCellStagePlan stage) prepared completion sources outputs certified prefix
                           writeIORef prefixRef advanced
                     _ -> throwIO WorldCellUnavailable
                 commitWorldDependencies (HeldWorldCellAdmission issuingPhase expected question _ _ executor _ _)

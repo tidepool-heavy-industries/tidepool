@@ -7,7 +7,7 @@ module Tidepool.BashQuote
   , bashQuoteNames, bashQuoteExpression
   , bashQuoteQuoterOwner, bashQuoteRequiredOwners, BashQuoteProducerObservation
   , observeFreshBashQuoteInterface, observeAdmittedBashQuoteInterface
-  , bashQuoteProducerDependencies
+  , bashQuoteProducerDependencies, capturePrefixBashQuoteSources
   ) where
 
 import Control.Exception (evaluate)
@@ -35,12 +35,13 @@ import GHC.Unit.Module (Module, ModuleName, mkModuleName, moduleName, moduleName
 import GHC.Types.SourceFile (HscSource(..))
 import GHC.Unit.Types (unitString)
 import GHC.Utils.Fingerprint (fingerprintByteString)
-import Tidepool.ExactHydration (CapturedInterfaceInputs, ExactIfaceArtifact(..), readVerifiedExactIfaceClosureWithCheckedValuesReader, selectVerifiedExactInterfaceProducts, verifiedExactInterface)
+import Tidepool.ExactHydration (CapturedInterfaceInputs, ExactIfaceArtifact(..), readVerifiedExactIfaceClosureWithCheckedValuesReader, selectVerifiedExactInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, verifiedInterfaceProducts, sameExactInterfaceIdentity)
 import Language.Haskell.TH.Syntax (addDependentFile, lift, loc_filename, location, runIO)
 import System.FilePath (takeDirectory, (</>))
 import Tidepool.ExactScope
   ( CanonicalInterfaceAdmission(..), canonicalInterfaceInput, canonicalOrigin, isSourceOriginal, admittedInterfaceSourceSha256, canonicalProofInterfaceBytes, ShippedHomeModuleOrigin(..), CanonicalAdmissionKind(..)
-  , resolveShippedHomeModuleWithEvidence )
+  , CanonicalInterfaceProof, captureCanonicalMetadata, capturedCanonicalMetadataProof
+  , canonicalProofInterfaceBody, relocateCanonicalInterfaceProof, resolveShippedHomeModuleWithEvidence )
 import Tidepool.ArtifactBytes (captureArtifactBytes, artifactSha256)
 
 -- These files are declared native compiler inputs. Changing the implementation
@@ -181,6 +182,28 @@ bashQuoteProducerDependencies home observations = case traverse selected bashQuo
         , moduleNameString (moduleName (mi_module interface)) == owner] of
       [actual] -> Just actual
       _ -> Nothing
+
+-- The declaration prefix retains its own TYPE aliases. Attach source evidence
+-- only for the matching compiler-issued interface and its immutable bytes.
+capturePrefixBashQuoteSources :: Map.Map (String,String) CanonicalInterfaceProof -> CapturedInterfaceInputs
+  -> IO (Map.Map (String,String) CanonicalInterfaceAdmission)
+capturePrefixBashQuoteSources certified inputs = fmap Map.fromList $ forM matching $ \(key,selected,artifact,proof) -> do
+  metadata <- capturedCanonicalMetadataProof <$> captureCanonicalMetadata Nothing proof
+  let (original,packages,packageSha) = canonicalInterfaceInput metadata
+  issued <- canonicalProofInterfaceBody metadata original
+  unless (issued == verifiedExactInterfaceBody selected)
+    (fail "literal Bash completed source differs from its retained interface bytes")
+  relocated <- either fail pure (relocateCanonicalInterfaceProof metadata (artifact,packages,packageSha) Nothing)
+  pure (key,ModuleInterfaceAdmission relocated)
+  where
+    recipeOwners = Set.insert bashQuoteQuoterOwner bashQuoteRequiredOwners
+    matching = [(key,selected,artifact,proof)
+      | selected <- verifiedInterfaceProducts inputs, let (artifact,_) = verifiedExactInterface selected
+      , mkModuleName (exactModule artifact) `Set.member` recipeOwners
+      , let key = (exactUnit artifact,exactModule artifact), Just proof <- [Map.lookup key certified]
+      , isSourceOriginal (canonicalOrigin proof)
+      , let (original,_,_) = canonicalInterfaceInput proof
+      , sameExactInterfaceIdentity original artifact]
 
 bashQuoteName :: BashQuoteAuthority -> Name
 bashQuoteName authority = bqaRetainedInterfaces authority `seq` bqaQuoterName authority

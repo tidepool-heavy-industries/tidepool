@@ -146,7 +146,7 @@ import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), Candi
 import qualified Tidepool.NativeOriginalCensus as Native
 import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..))
 import Tidepool.PreparedFormatting (resolveFormattingAuthority)
-import Tidepool.PreparedJson (JsonAuthority, JsonSourceOrigins, captureCompletedJsonSourceOrigins, resolveJsonAuthorityWithCompletedSources)
+import Tidepool.PreparedJson (JsonAuthority, JsonSourceOrigins, resolveJsonAuthorityWithCompletedSources)
 import Tidepool.PreparedTime (resolveTimeAuthority)
 import Tidepool.DependencyPlan
   ( requireUnambiguousDependencySymbols, FinalizedSourceDependencies, finalizeSourceDependencies
@@ -332,9 +332,8 @@ completeWorldProducts (PendingWorldProducts inputs@(WorldStageInputs stage prior
     unless (needed `Set.isSubsetOf` Set.fromList
         (map worldCellInputReferenceBinding selected ++ map terminalBinding (finalizedSourceTerminals sources ++ native)))
       (throwIO WorldCellCorrupt)
-    origins <- captureCompletedJsonSourceOrigins (prHscEnv (pprPipelineResult prepared))
-      (certifiedSourceOriginals (case staged of StagedOriginalProducts certified _ _ _ _ -> certified))
-    completed <- finishCompiledWorldStage stage versions sources sourceOutputs origins
+    let certified = case staged of StagedOriginalProducts issued _ _ _ _ -> certifiedSourceOriginals issued
+    completed <- finishCompiledWorldStage stage versions sources sourceOutputs certified
     pure (CompletedWorldProducts completed staged prior (CompletedWorldStageInputs needed selected sources native))
 
 -- One persistent map records only actual certified output binders. A later
