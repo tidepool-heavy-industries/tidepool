@@ -689,6 +689,27 @@ impl Fixture {
             run: run.path().to_path_buf(),
         }
     }
+    fn selected_source(
+        &self,
+        assembled: &Value,
+    ) -> tidepool_runtime::session::GenerationArtifactReference {
+        let actor = serde_json::from_value(assembled["actor"].clone()).unwrap();
+        let records = exomonad_actor::ActorRecoveryJournal::read_observed(
+            &self.run.join("actor-lifecycle.v2.jsonl"),
+        )
+        .unwrap();
+        let owner = crate::actor_host::test_campaign::persisted_root_owner(&records, actor);
+        tidepool_runtime::session::RunRecoveryStore::read_notebook_generation_at(
+            &self.run.join("recovery.sqlite"),
+            tidepool_runtime::session::RecoveryDomainId::Root,
+            &owner,
+        )
+        .unwrap()
+        .expect("assembled root has a selected notebook generation")
+        .references
+        .source
+    }
+
     fn root(&self) -> &Path {
         self.files.path()
     }
@@ -885,6 +906,7 @@ async fn outer_host_stop_and_crash_restore_accepted_source_and_selected_account_
     let resources = ResourceService::start(fixture.root()).await;
     let mut fresh = Process::start(fixture.root(), "fresh", None);
     let first = fixture.ready("fresh", &mut fresh).await;
+    let source_a = fixture.selected_source(&first);
     fixture
         .input(&first, "Establish accepted B and retained declarations.")
         .await;
@@ -901,9 +923,8 @@ async fn outer_host_stop_and_crash_restore_accepted_source_and_selected_account_
         .await;
     }
     observed(fixture.root(), "fresh", "final.json", &mut fresh).await;
-    let source_b = source::SourceLayer::new(&fixture.run)
-        .reopen_active()
-        .unwrap();
+    let source_b = fixture.selected_source(&first);
+    assert_ne!(source_b, source_a);
     let accepted_request: ResponsesRequest = serde_json::from_slice(
         &std::fs::read(evidence(
             fixture.root(),
@@ -989,13 +1010,7 @@ async fn outer_host_stop_and_crash_restore_accepted_source_and_selected_account_
         restarted["selected_account"],
         serde_json::to_value(&second).unwrap()
     );
-    assert_eq!(
-        source::SourceLayer::new(&fixture.run)
-            .reopen_active()
-            .unwrap()
-            .identity,
-        source_b.identity
-    );
+    assert_eq!(fixture.selected_source(&restarted), source_b);
     assert!(
         !evidence(fixture.root(), "crash", "request-0.json").exists(),
         "settled conversation must await explicit input"
@@ -1202,13 +1217,7 @@ async fn outer_host_stop_and_crash_restore_accepted_source_and_selected_account_
         std::fs::read_to_string(fixture.workspace().join("initializer-count.txt")).unwrap(),
         "x"
     );
-    assert_eq!(
-        source::SourceLayer::new(&fixture.run)
-            .reopen_active()
-            .unwrap()
-            .identity,
-        source_b.identity
-    );
+    assert_eq!(fixture.selected_source(&third), source_b);
     recovered.stop().await;
 }
 

@@ -1,3 +1,4 @@
+use super::test_campaign::persisted_root_owner;
 use super::*;
 use harness::transport::{ResponsesTurn, TransportError, Usage};
 use serde_json::json;
@@ -543,31 +544,6 @@ fn observed_root(root: &Path) -> Option<exomonad_actor::DurableActorRecord> {
     }
     let records = exomonad_actor::ActorRecoveryJournal::read_observed(&journal).unwrap();
     latest_durable_root_application(&records).unwrap().cloned()
-}
-
-fn persisted_root_owner(
-    records: &[exomonad_actor::DurableActorRecord],
-    actor: ActorRef,
-) -> tidepool_runtime::session::RecoveryPublicOwner {
-    // This cold-process assertion has no live ResidentForest handle. Bind the
-    // lookup to the exact canonical path retained in that actor's admission.
-    let admission = records
-        .iter()
-        .find(|record| record.admission.actor == actor)
-        .map(|record| &record.admission)
-        .expect("exact root incarnation has retained admission evidence");
-    assert!(admission.creator.is_none());
-    assert!(admission.supervisor_parent.is_none());
-    assert!(admission.context_parent.is_none());
-    let rendered = admission
-        .actor_path
-        .as_deref()
-        .expect("durable root admission retains its actor path");
-    let path = tidepool_repr::ActorPath::parse(rendered)
-        .expect("durable root admission path is canonical");
-    assert_eq!(path.to_string(), rendered);
-    tidepool_runtime::session::RecoveryPublicOwner::new(&path, actor.incarnation.0)
-        .expect("durable root incarnation issues a recovery owner")
 }
 
 impl Drop for Process {
