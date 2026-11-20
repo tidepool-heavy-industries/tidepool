@@ -197,27 +197,31 @@ fn check_publication_foreign_native_scopes(fixture: &CompiledPublicationFixture)
         .collect();
     let producer = root.descriptor.producer_sha256;
     let mut entries = source.artifact_view().entries();
-    entries.push(Arc::new(ArtifactEntry::canonical(
+    let later_only = Arc::new(ArtifactEntry::canonical(
         crate::certified_products::fixture_module_interface(
             producer,
             "fixture",
             "IndependentNativeDataScope",
             BTreeMap::new(),
         ),
-    )));
+    ));
+    let later_id = later_only.descriptor.id;
+    entries.push(later_only);
     let independent = ArtifactInventory::default();
     // This issues native DATA from already certified payloads. It has no
     // completed output or SOURCE publication authority. Match the actual
     // issuer's group demand independently of its broader byte custody.
-    let foreign_view = independent
+    let independent_data = independent
         .admit_recovery_selection(&independent.empty_view(), entries, &demand)
         .unwrap();
     assert_eq!(
-        foreign_view.selected_native_groups(),
+        independent_data.selected_native_groups(),
         demand,
         "independent DATA admission preserves the completed target's whole selected closure"
     );
-    let foreign_view = foreign_view.select_roots(vec![root.descriptor.id]).unwrap();
+    let foreign_view = independent_data
+        .select_roots(vec![root.descriptor.id])
+        .unwrap();
     let foreign = foreign_view.capture_graph_selection();
     let foreign_groups = foreign
         .native_groups
@@ -421,6 +425,75 @@ fn check_publication_foreign_native_scopes(fixture: &CompiledPublicationFixture)
         "adding DATA before birth preserves the recorded issued permission"
     );
     assert_target_selection(&prebirth);
+
+    let expected_birth = birth.artifacts().capture_graph_selection();
+    assert!(!expected_birth
+        .bindings
+        .iter()
+        .any(|binding| binding.artifact == later_id));
+    let widened = prebirth
+        .compiler_source_support()
+        .retain_custody(&independent_data)
+        .unwrap();
+    let context = prebirth
+        .rebuild(|facts| facts.compiler_support = widened)
+        .finish()
+        .unwrap();
+    let world = context
+        .capture_world_primary_inputs(context.toolchain_identity_sha256())
+        .unwrap();
+    let cold = world.inputs();
+    assert!(cold
+        .compiler_source_support()
+        .artifacts()
+        .observed_payload(&later_id)
+        .is_some());
+
+    let mut validation = PackageInterfaceValidation::default();
+    let operation = Arc::clone(&validation.inventory);
+    let roles = cold
+        .demanded_compiler_projection(&BTreeSet::from([root.descriptor.owner.clone()]), &operation)
+        .unwrap();
+    let demand = cold
+        .demanded_native_inputs(roles, &BTreeSet::new(), &operation)
+        .unwrap();
+    let groups = demand
+        .certify_receipt_groups(
+            &ReceiptNativeInputDemand {
+                sources: Vec::new(),
+                resolved_originals: None,
+            },
+            &[],
+            &mut validation,
+        )
+        .unwrap();
+    let projected = demand.semantic_source_support(&groups, &operation).unwrap();
+    assert_eq!(
+        projected.projection().snapshot_roles(),
+        demand.demand().projection().snapshot_roles()
+    );
+    assert!(projected
+        .native_availability()
+        .same_recorded_facts(demand.native_availability()));
+    assert!(projected.artifacts().selected_native_groups().is_empty());
+    assert!(projected.artifacts().observed_payload(&later_id).is_none());
+    let narrowed = context
+        .rebuild(|facts| facts.compiler_support = projected.as_ref().clone())
+        .finish()
+        .expect("the projected World prefix retains the published role's exact birth custody");
+    assert_target_selection(&narrowed);
+    let (_scratch, _, _, restored) =
+        super::history_properties::restored_snapshot(&narrowed).unwrap();
+    assert_eq!(
+        restored
+            .compiler_source_support()
+            .publication_birth_support(&root.descriptor.owner)
+            .unwrap()
+            .artifacts()
+            .capture_graph_selection(),
+        expected_birth,
+    );
+    assert_target_selection(&restored);
 
     let (_scratch, inventory, _, recovered) =
         super::history_properties::restored_snapshot(&held).unwrap();
