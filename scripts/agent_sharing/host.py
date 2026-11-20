@@ -14,7 +14,7 @@ import time
 import tomllib
 import uuid
 
-from .evidence import EVIDENCE_ERRORS, UnavailableEvidence, capacity_evidence, preserve_attempt_stop
+from .evidence import EVIDENCE_ERRORS, UnavailableEvidence, capacity_evidence, parse, preserve_attempt_stop
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -292,30 +292,86 @@ def start(root: Path, scenario: str, entry: Path, config: Path, *, package: Path
                 config_sha256=config_sha256, **selection)
 
 
+def _state_runs():
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+    return state / "tidepool/exomonad/runs"
+
+
 def _cleanup_owner(workspace, session, deadline):
     marker = workspace / ".exomonad/sessions" / session / "run-id"
-    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
-    runs = state / "tidepool/exomonad/runs"
+    runs = _state_runs()
     # init admits immutable launch coordinates before writing the workspace's
     # run-id. A failed launch can therefore be identified before that marker.
     if marker.is_file():
         expected = str(uuid.UUID(marker.read_text().strip()))
         candidates = [runs / expected / "launch.json"]
     else:
-        candidates = runs.glob("*/launch.json")
+        try:
+            candidates = [directory / "launch.json" for directory in runs.iterdir() if directory.is_dir()]
+        except FileNotFoundError:
+            candidates = []
     matches = []
     for candidate in candidates:
         _remaining(deadline)
-        launch = _read(candidate)
+        try:
+            launch = _read(candidate)
+        except FileNotFoundError:
+            continue
         if launch.get("workspace") == str(workspace) and launch.get("session") == session:
             run_id = str(uuid.UUID(launch["run_id"]))
             run_root = candidate.parent.resolve(strict=True)
             if run_id != candidate.parent.name or run_root.name != run_id:
                 raise ValueError("inconsistent run launch coordinates")
             matches.append({"run_id": run_id, "run_root": str(run_root)})
-    if len(matches) != 1:
+    if len(matches) > 1:
         raise RuntimeError("init attempted without unique admitted launch coordinates; cleanup unconfirmed")
-    return matches[0]
+    return matches[0] if matches else None
+
+
+def _prelaunch_refusal(root):
+    path = root / "init.json"
+    try:
+        contents = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    try:
+        report = parse(path, contents)
+    except ValueError:
+        return None  # A lost init report may still have independently admitted launch coordinates.
+    result = report.get("result")
+    primary = result.get("primary") if isinstance(result, dict) else None
+    if not isinstance(primary, dict) or primary.get("kind") != "prelaunch_runtime_input_refusal":
+        return None
+    if (type(report.get("schema")) is not int or report["schema"] != 1 or report.get("kind") != "exomonad-lifecycle"
+            or report.get("operation") != "init" or result.get("outcome") != "failed"
+            or result.get("cleanup") != {"outcome": "not_requested"}
+            or any(result[k] is not None for k in ("completed_action", "status_publication_error", "observation_error"))
+            or not isinstance(primary.get("reason"), str) or not primary["reason"]):
+        raise ValueError("inconsistent prelaunch runtime-input refusal")
+    return primary, hashlib.sha256(contents).hexdigest()
+
+
+def _unadmitted_capacity(root, trial, refusal, key, deadline):
+    primary, digest = refusal
+    workspace = root / "workspace"
+    run_id = str(uuid.UUID(primary["run_id"]))
+    stage = (_state_runs().resolve(strict=True) / run_id)
+    if (primary["run_id"] != run_id or primary["run_root"] != str(stage) or stage.resolve(strict=True) != stage
+            or primary["workspace"] != str(workspace) or primary["session"] != trial["session"]):
+        raise ValueError("prelaunch refusal identifies another workspace, session or staging root")
+    with (stage / "run-administration.owner.lock").open("rb") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for path in (stage / "launch.json", workspace / ".exomonad/sessions" / trial["session"] / "run-id"):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError("prelaunch refusal conflicts with issued launch coordinates")
+        if _cleanup_owner(workspace, trial["session"], deadline) is not None:
+            raise ValueError("prelaunch refusal conflicts with an admitted workspace session")
+        key.unlink(missing_ok=True)
+        return {"outcome": "host_not_admitted", "staging_run_id": run_id, "session": trial["session"],
+                "workspace": str(workspace), "init_sha256": digest}
 
 
 def stop(root: Path, entry: Path, *, admitted: dict | None = None, deadline: float | None = None) -> dict | None:
@@ -340,7 +396,14 @@ def stop(root: Path, entry: Path, *, admitted: dict | None = None, deadline: flo
         key.unlink(missing_ok=True)
         return
     workspace = root / "workspace"
+    refusal = _prelaunch_refusal(root)
+    if refusal is not None:
+        if admitted is not None:
+            raise ValueError("prelaunch refusal conflicts with the external admission")
+        return _unadmitted_capacity(root, trial, refusal, key, deadline)
     owner = _cleanup_owner(workspace, trial["session"], deadline)
+    if owner is None:
+        raise RuntimeError("init attempted without unique admitted launch coordinates; cleanup unconfirmed")
     if admitted is not None and (admitted["workspace_path"] != str(workspace)
             or any(admitted[field] != value for field, value in owner.items())):
         raise ValueError("cleanup owner differs from the external admission")

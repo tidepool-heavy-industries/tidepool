@@ -38,6 +38,68 @@ def shutdown(run_root, generation, termination):
 
 
 class HostDeadlineTests(unittest.TestCase):
+    def test_prelaunch_runtime_refusal_accounts_for_host_capacity_and_retains_staged_inputs(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, XDG_STATE_HOME=temp, XDG_RUNTIME_DIR=temp):
+            root = Path(temp)
+            run = str(uuid.uuid4())
+            stage = root / "tidepool/exomonad/runs" / run
+            stage.mkdir(parents=True)
+            guard = stage / "run-administration.owner.lock"
+            guard.touch()
+            retained = stage / "runtime-admission-error.json"
+            retained.write_bytes(b"retained diagnostic")
+            entry = root / "exomonad"
+            entry.touch()
+            session = "sharing-" + "a" * 32
+            key = host._key_path(session)
+            key.touch()
+            workspace = root / "workspace"
+            (workspace / ".exomonad/sessions" / session).mkdir(parents=True)
+            trial = {"session": session, "key": str(key), "exe": str(entry)}
+            campaign.write(root / "trial.json", trial)
+            primary = {"kind": "prelaunch_runtime_input_refusal", "run_id": run, "run_root": str(stage),
+                       "workspace": str(workspace), "session": session, "reason": "owner_command",
+                       "message": "runtime input owner refused"}
+            result = {"outcome": "failed", "primary": primary, "cleanup": {"outcome": "not_requested"},
+                      "completed_action": None, "status_publication_error": None, "observation_error": None}
+            report = {"kind": "exomonad-lifecycle", "schema": 1, "operation": "init", "result": result}
+            campaign.write(root / "init.json", report)
+            with patch.object(host, "_run") as cli:
+                with guard.open("rb") as active:
+                    fcntl.flock(active, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with self.assertRaises(BlockingIOError):
+                        host.stop(root, entry)
+                for field, wrong in (("workspace", str(root)), ("session", "sharing-" + "f" * 32),
+                                     ("run_id", str(uuid.uuid4())), ("run_root", str(root))):
+                    with self.subTest(field=field):
+                        campaign.write(root / "init.json", {**report, "result": {**result,
+                            "primary": {**primary, field: wrong}}})
+                        with self.assertRaises((ValueError, FileNotFoundError)):
+                            host.stop(root, entry)
+                campaign.write(root / "init.json", report)
+                with self.assertRaisesRegex(ValueError, "external admission"):
+                    host.stop(root, entry, admitted={"run_id": run})
+                (stage / "launch.json").touch()
+                with self.assertRaisesRegex(ValueError, "issued launch coordinates"):
+                    host.stop(root, entry)
+                (stage / "launch.json").unlink()
+                peer = stage.parent / str(uuid.uuid4())
+                peer.mkdir()
+                campaign.write(peer / "launch.json", {"run_id": peer.name, "workspace": str(workspace),
+                                                      "session": session})
+                with self.assertRaisesRegex(ValueError, "admitted workspace session"):
+                    host.stop(root, entry)
+                self.assertTrue(key.exists())
+                (peer / "launch.json").unlink()
+                proof = host.stop(root, entry)
+                self.assertEqual(proof, {"outcome": "host_not_admitted", "staging_run_id": run,
+                    "session": session, "workspace": str(workspace),
+                    "init_sha256": campaign.digest(root / "init.json")})
+                self.assertEqual(host.stop(root, entry), proof)
+                cli.assert_not_called()
+            self.assertFalse(key.exists())
+            self.assertEqual(retained.read_bytes(), b"retained diagnostic")
+
     def test_failed_application_can_release_only_its_own_stopped_generation(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ,
                 XDG_STATE_HOME=temporary, XDG_RUNTIME_DIR=temporary):

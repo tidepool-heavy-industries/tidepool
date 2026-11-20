@@ -274,7 +274,9 @@ def run_slot(campaign, slot, entry, config, selection):
     finally:
         work_finished = time.monotonic()
         try:
-            stop(root, entry, admitted=admission)
+            proof = stop(root, entry, admitted=admission)
+            if not admission and proof and proof["outcome"] == "host_not_admitted":
+                result["host_capacity"] = proof
             result["capacity_released"] = True
         except Exception:
             (root / "stop-error.log").write_text(traceback.format_exc())
@@ -413,6 +415,8 @@ def run_frozen_slot(checkout, campaign, slot, config, selection):
         if not proof or proof["run_id"] != run_id or proof["outcome"] != "released":
             raise ValueError(f"{key}: unconfirmed host capacity")
         write(root / "capacity.json", proof)
+    elif proof is not None and proof["outcome"] == "host_not_admitted":
+        write(root / "prelaunch-capacity.json", proof)
     return original
 
 
