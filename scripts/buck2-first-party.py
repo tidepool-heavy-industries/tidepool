@@ -1133,6 +1133,9 @@ def unit_families(package, target):
             "launch_inputs": TestFamily(CompilerOwnership.NONE, launch_inputs, {"exact": launch_inputs_cases}),
             "hosted": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(), {"modules": [*hosted_modules, *owned_exomonad], "exclude_exact": launch_inputs_cases, "exclude_modules": [*measurements, *live, "actor_host::embedded_recovery_tests::process_helpers", "exomonad::production_restart_acceptance_tests::process_helpers", *browser]}, delegated=True,
                 case_timeouts={
+                    # Three real host processes, cold checkpoints and seven native Haskell calls.
+                    # The fresh calls and first cold admission alone take over 520s in fast-dev.
+                    "exomonad::production_restart_acceptance_tests::outer_host_stop_and_crash_restore_accepted_source_and_selected_account_without_replay": 1200,
                     # Sixteen sequential notebook calls and two HTTP form gates took 629s.
                     "actor_host::scripted_recursive_acceptance::production_shared_worker_isolates_simultaneous_request_owners_and_replay": 1200,
                 }),

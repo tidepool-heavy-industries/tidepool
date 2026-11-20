@@ -1338,7 +1338,8 @@
           },
           "hosted": {
             "case_timeouts": {
-              "actor_host::scripted_recursive_acceptance::production_shared_worker_isolates_simultaneous_request_owners_and_replay": 1200
+              "actor_host::scripted_recursive_acceptance::production_shared_worker_isolates_simultaneous_request_owners_and_replay": 1200,
+              "exomonad::production_restart_acceptance_tests::outer_host_stop_and_crash_restore_accepted_source_and_selected_account_without_replay": 1200
             },
             "compiler": "owned-rooted",
             "disposition": "ordinary",
