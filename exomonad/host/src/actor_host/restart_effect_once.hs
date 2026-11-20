@@ -5,4 +5,4 @@ _ <- do
   let result = Cmd.commandResult finished
   if Cmd.commandOutcome result == Cmd.CommandExited 0 && Cmd.commandCleanup result == Cmd.CommandClean
     then display True
-    else error ("restart effect command failed: " <> show result)
+    else error "restart effect command did not exit cleanly"
