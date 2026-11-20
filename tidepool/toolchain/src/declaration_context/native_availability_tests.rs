@@ -1606,6 +1606,28 @@ fn private_complete_product_prefers_carried_dependency_proof_over_selected_fallb
         .unwrap();
     assert!(!competing_offer.is_full());
     assert_eq!(competing_offer.proof(), Some(&competing));
+    let original = native_entry.descriptor.id;
+    let contribution = Arc::new(
+        competing_offer
+            .contribution_for(&BTreeSet::from([original]))
+            .unwrap()
+            .unwrap(),
+    );
+    let alternatives = competing.issued_groups(&broad).unwrap();
+    let first = alternatives.first().unwrap().binding;
+    let split_roots = alternatives
+        .iter()
+        .copied()
+        .filter(|group| group.original_ordinal == if group.binding == first { 9001 } else { 7 })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(split_roots.len(), 2);
+    let split = contribution.for_groups(&split_roots).unwrap();
+    assert_eq!(
+        split.original_groups(original).collect::<BTreeSet<_>>(),
+        split_roots
+    );
+    assert!(split.covers_ordinals(original, &BTreeSet::from([7, 9001])));
+    assert!(!split.covers_ordinals(original, &BTreeSet::from([7, 8, 9001])));
     let marker = product("DifferentCarrier", 80);
     let other = inventory
         .admit_shared_with_demand(
