@@ -48,6 +48,14 @@ python3 scripts/qualify-agent-sharing.py verify --admission "$admission" --evide
 python3 scripts/qualify-agent-sharing.py report --campaign "$campaign"
 ```
 
+To resume an existing campaign from a newer coordinator, pass
+`--workload-checkout /absolute/path/to/original/checkout` to `run`, `report`,
+or `verify`. The checkout must still be clean at the original revision and own
+the selected Buck package. Recovery executes the original slot, driver and
+verifier from that commit. The report retains the original outcome and includes
+`latest_capacity` when the current host owner has independently proved release
+for an admitted run. A failed attempt still counts as failed after release.
+
 ## Read the campaign evidence
 
 The host adapter stages the Persona seed and scenario from the Git commit named by the production package receipt. The independent admission records the staged project commit and its bundled workspace pin. A completed trial needs the same staged project commit in its trial receipt to count as verified.

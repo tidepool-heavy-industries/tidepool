@@ -6,7 +6,8 @@ import os
 import sys
 from pathlib import Path
 
-from agent_sharing.campaign import SCENARIOS, build_receipt, drive, report, run_campaign
+from agent_sharing.campaign import (SCENARIOS, build_receipt, check_workload, clean_source,
+                                    drive, read, report, run_campaign, workload_call)
 
 
 def main():
@@ -24,6 +25,9 @@ def main():
     verify.add_argument("--evidence", type=Path, required=True)
     summary = commands.add_parser("report")
     summary.add_argument("--campaign", type=Path, required=True)
+    for command in (run, summary, verify):
+        command.add_argument("--workload-checkout", type=Path,
+                             help="original clean checkout that built the frozen package")
     worker = commands.add_parser("drive", help="execute the workload on one admitted host")
     worker.add_argument("scenario", choices=SCENARIOS)
     worker.add_argument("evidence", type=Path)
@@ -33,7 +37,16 @@ def main():
         return 0
     if args.command == "verify":
         from agent_sharing.evidence import verify_trial
-        result = verify_trial(args.evidence.resolve(), args.admission.resolve())
+        root, admission = args.evidence.resolve(), args.admission.resolve()
+        if args.workload_checkout:
+            checkout = args.workload_checkout.resolve(strict=True)
+            selected = {**read(admission), "entrypoint": read(root / "trial.json")["exe"]}
+            check_workload(checkout, selected)
+            result = workload_call(checkout, selected["source"], "verify", root, config=admission)
+        else:
+            if clean_source() != read(admission)["source"]:
+                raise ValueError("select the original workload checkout to verify this admission")
+            result = verify_trial(root, admission)
         print(json.dumps(result, indent=2))
         return 0 if result["passed"] else 1
     if args.command == "drive":
@@ -47,9 +60,13 @@ def main():
             print(str(error), file=sys.stderr)
             return 124
         return 0
+    workload = args.workload_checkout.resolve(strict=True) if args.workload_checkout else None
+    if args.command == "report" and workload is None and clean_source() != read(args.campaign / "campaign.json")["source"]:
+        raise ValueError("select the original workload checkout to report this campaign")
     if args.command == "run":
-        run_campaign(args.campaign.resolve(), args.package.resolve(), args.config.resolve(), args.seed)
-    summary = report(args.campaign.resolve())
+        run_campaign(args.campaign.resolve(), args.package.resolve(), args.config.resolve(), args.seed,
+                     workload_checkout=workload)
+    summary = report(args.campaign.resolve(), workload_checkout=workload)
     print(json.dumps(summary, indent=2))
     if args.command == "run" and not all(row["passed"] for row in summary["slots"]):
         return 1

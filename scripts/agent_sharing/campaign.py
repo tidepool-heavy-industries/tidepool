@@ -40,11 +40,43 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def clean_source():
-    repo = CLI.parents[1]
-    if subprocess.check_output(["git", "status", "--porcelain"], cwd=repo):
+def clean_source(repo=None):
+    repo = (repo or CLI.parents[1]).resolve(strict=True)
+    top = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=repo, text=True).strip()
+    if Path(top).resolve() != repo:
+        raise ValueError("workload checkout must be the Git worktree root")
+    if subprocess.check_output(["git", "--no-replace-objects", "status", "--porcelain",
+                                "--untracked-files=all", "--ignore-submodules=none"], cwd=repo):
         raise ValueError("qualification requires a clean source checkout")
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    return subprocess.check_output(["git", "--no-replace-objects", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+
+def check_workload(checkout, selection):
+    if clean_source(checkout) != selection["source"]:
+        raise ValueError("workload checkout differs from the frozen source revision")
+    if not Path(selection["entrypoint"]).resolve(strict=True).is_relative_to(checkout / "buck-out"):
+        raise ValueError("workload checkout does not own the frozen production package")
+    scripts = checkout / "scripts"
+    paths = ["scripts/qualify-agent-sharing.py", "scripts/agent_sharing", "scripts/deepseek-usage-report.py"]
+    listing = subprocess.check_output(["git", "--no-replace-objects", "ls-tree", "-rz",
+                                       selection["source"], "--", *paths], cwd=checkout)
+    tracked = set()
+    for row in listing.split(b"\0"):
+        if not row:
+            continue
+        metadata, name = row.split(b"\t", 1)
+        mode, kind, blob = metadata.split()
+        path = checkout / os.fsdecode(name)
+        if mode not in (b"100644", b"100755") or kind != b"blob" or path.resolve() != path:
+            raise ValueError(f"invalid frozen workload file: {path}")
+        contents = path.read_bytes()
+        actual = hashlib.sha1(b"blob " + str(len(contents)).encode() + b"\0" + contents).hexdigest()
+        if actual != blob.decode():
+            raise ValueError(f"workload file differs from frozen Git bytes: {path}")
+        tracked.add(path)
+    for path in (scripts / "agent_sharing").rglob("*"):
+        if (path.is_file() and "__pycache__" not in path.parts and path not in tracked):
+            raise ValueError(f"untracked frozen workload file: {path}")
 
 
 def build_receipt(receipt):
@@ -156,9 +188,9 @@ def slot_evidence(campaign, slot, selection):
     return run_id, result
 
 
-def campaign_evidence(campaign, selection):
+def campaign_evidence(campaign, selection, *, expected_slots=None):
     slots = selection["slots"]
-    if slots != schedule(selection["seed"]):
+    if slots != (schedule(selection["seed"]) if expected_slots is None else expected_slots):
         raise ValueError("campaign slots differ from its seeded schedule")
     owners = {}
     results = {}
@@ -272,9 +304,9 @@ def run_slot(campaign, slot, entry, config, selection):
     return result
 
 
-def frozen_inputs(package_path, config, seed):
+def frozen_inputs(package_path, config, seed, workload_checkout=None):
     package = read(package_path)
-    source = clean_source()
+    source = clean_source(workload_checkout)
     if package["source"] != source:
         raise ValueError("campaign requires the clean source revision selected by the build receipt")
     descriptor = Path(package["descriptor"])
@@ -282,17 +314,92 @@ def frozen_inputs(package_path, config, seed):
     active = entry.parents[1] / "share/exomonad/runtime-inputs.json"
     if digest(descriptor) != package["sha256"] or digest(active) != package["sha256"]:
         raise ValueError("production descriptor differs from the supplied build receipt")
+    policy = {"deadline_seconds": DEADLINE, "slots": schedule(seed)}
+    if workload_checkout is not None:
+        check_workload(workload_checkout, package)
+        policy = workload_call(workload_checkout, package["source"], "policy", seed)
     return {"schema": 1, "source": source, "workspace": package["workspace"], "descriptor_sha256": package["sha256"],
             "config_sha256": digest(config), "entrypoint": str(entry),
-            "deadline_seconds": DEADLINE, "seed": seed, "slots": schedule(seed)}
+            "seed": seed, **policy}
 
 
-def run_campaign(campaign, package_path, config, seed):
+def workload_call(checkout, revision, operation, subject, slot=None, config=None):
+    # A fresh interpreter keeps the frozen package's absolute and relative
+    # imports together, including its host launcher, drivers and verifiers.
+    code = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd() / 'scripts'))
+from agent_sharing import campaign
+operation, subject, slot, config = json.load(sys.stdin)
+if operation == 'policy':
+    json.dump(dict(slots=campaign.schedule(int(subject)), deadline_seconds=campaign.DEADLINE), sys.stdout)
+elif operation == 'report':
+    json.dump(campaign.report(Path(subject)), sys.stdout)
+elif operation == 'verify':
+    from agent_sharing.evidence import verify_trial
+    json.dump(verify_trial(Path(subject), Path(config)), sys.stdout)
+elif operation == 'slot':
+    directory = Path(subject)
+    selection = campaign.read(directory / 'campaign.json')
+    campaign.run_slot(directory, slot, Path(selection['entrypoint']), Path(config), selection)
+else:
+    raise ValueError(operation)
+"""
+    # The original driver starts its own Python child. Apply the same import
+    # boundary there and leave both the checkout and its existing bytecode alone.
+    with tempfile.TemporaryDirectory() as temporary:
+        snapshot = Path(temporary) / "workload"
+        cache = str(Path(temporary) / "pycache")
+        # Drivers may import helpers long after admission. Read them from one
+        # private Git tree even if the operator's checkout subsequently moves.
+        subprocess.run(["git", "--no-replace-objects", "clone", "-q", "--shared", "--local", "--no-tags",
+                        "--single-branch", "--no-checkout", checkout, snapshot], check=True)
+        subprocess.run(["git", "--no-replace-objects", "restore", "--source", revision,
+                        "--worktree", "--", "scripts"], cwd=snapshot, check=True)
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+        env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", PYTHONPYCACHEPREFIX=cache)
+        result = subprocess.run([sys.executable, "-I", "-S", "-B", "-X", f"pycache_prefix={cache}", "-c", code],
+                                cwd=snapshot, env=env, input=json.dumps([operation, str(subject), slot,
+                                str(config) if config else None]), text=True,
+                                stdout=None if operation == "slot" else subprocess.PIPE, check=True)
+    if operation != "slot":
+        return json.loads(result.stdout)
+
+
+def run_frozen_slot(checkout, campaign, slot, config, selection):
+    from .evidence import capacity_evidence
+    from .host import stop
+    check_workload(checkout, selection)
+    key = slot["slot"]
+    root = campaign / "trials" / key
+    run_id, original = slot_evidence(campaign, slot, selection)
+    completed = original is not None
+    if not completed:
+        workload_call(checkout, selection["source"], "slot", campaign, slot, config)
+        run_id, original = slot_evidence(campaign, slot, selection)
+        if original is None:
+            raise ValueError(f"{key}: frozen workload did not publish its original result")
+    admission = read(campaign / "admissions" / (key + ".json")) if run_id else None
+    if completed or not original.get("capacity_released") or admission is None:
+        proof = stop(root, Path(selection["entrypoint"]), admitted=admission)
+    else:
+        proof = capacity_evidence(root, admission)
+    if admission is not None:
+        if not proof or proof["run_id"] != run_id or proof["outcome"] != "released":
+            raise ValueError(f"{key}: unconfirmed host capacity")
+        write(root / "capacity.json", proof)
+    return original
+
+
+def run_campaign(campaign, package_path, config, seed, *, workload_checkout=None):
+    manifest = campaign / "campaign.json"
+    if workload_checkout is not None and not manifest.is_file():
+        raise ValueError("workload checkout recovery requires an existing frozen campaign")
     campaign.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (campaign / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        selection = frozen_inputs(package_path, config, seed)
-        manifest = campaign / "campaign.json"
+        selection = frozen_inputs(package_path, config, seed, workload_checkout)
         if manifest.exists():
             if read(manifest) != selection:
                 raise ValueError("existing campaign has different frozen inputs")
@@ -304,10 +411,18 @@ def run_campaign(campaign, package_path, config, seed):
             shutil.copyfile(package["descriptor"], descriptor)
             write(campaign / "package.json", {**package, "descriptor": str(descriptor)})
             write(manifest, selection)
-        campaign_evidence(campaign, selection)
+        if workload_checkout is not None:
+            retained = read(campaign / "package.json")
+            if (retained != {**read(package_path), "descriptor": str(campaign / "package-descriptor.json")}
+                    or digest(campaign / "package-descriptor.json") != selection["descriptor_sha256"]):
+                raise ValueError("retained campaign package differs from the frozen build receipt")
+        campaign_evidence(campaign, selection, expected_slots=selection["slots"] if workload_checkout else None)
         entry = Path(selection["entrypoint"])
 
         def execute(slot):
+            if workload_checkout is not None:
+                run_frozen_slot(workload_checkout, campaign, slot, config, selection)
+                return
             if clean_source() != selection["source"]:
                 raise ValueError("source revision changed since campaign admission")
             result = run_slot(campaign, slot, entry, config, selection)
@@ -322,8 +437,8 @@ def run_campaign(campaign, package_path, config, seed):
                 execute(slot)
             else:
                 remaining.append(slot)
-        for block in range(1, BLOCKS + 1):
-            if frozen_inputs(package_path, config, seed) != selection:
+        for block in dict.fromkeys(slot["block"] for slot in selection["slots"]):
+            if frozen_inputs(package_path, config, seed, workload_checkout) != selection:
                 raise ValueError("campaign inputs changed after admission")
             rows = [slot for slot in remaining if slot["block"] == block]
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -367,9 +482,32 @@ def reported_attempt(root, admission, result):
     return result
 
 
-def report(campaign):
+def report(campaign, *, workload_checkout=None):
     from .evidence import settlement_report
     manifest = read(campaign / "campaign.json")
+    if workload_checkout is not None:
+        check_workload(workload_checkout, manifest)
+        retained = read(campaign / "package.json")
+        descriptor = campaign / "package-descriptor.json"
+        if (any(manifest[key] != retained[key] for key in ("source", "workspace", "entrypoint"))
+                or retained["descriptor"] != str(descriptor)
+                or retained["sha256"] != manifest["descriptor_sha256"] or digest(descriptor) != retained["sha256"]):
+            raise ValueError("retained package differs from the frozen campaign")
+        summary = workload_call(workload_checkout, manifest["source"], "report", campaign)
+        check_workload(workload_checkout, manifest)
+        for row in summary['slots']:
+            root = campaign / 'trials' / row['slot']
+            if (root / 'capacity.json').exists():
+                from .evidence import EVIDENCE_ERRORS, capacity_evidence
+                admission = read(campaign / 'admissions' / (row['slot'] + '.json'))
+                try:
+                    proof = capacity_evidence(root, admission)
+                    if proof != read(root / 'capacity.json'):
+                        raise ValueError("recorded capacity differs from current host evidence")
+                    row['latest_capacity'] = proof
+                except EVIDENCE_ERRORS as error:
+                    row['latest_capacity'] = {'outcome': 'unverified', 'reason': str(error)}
+        return summary
     stored = campaign_evidence(campaign, manifest)
     slots = []
     totals = {case: Counter() for case in SCENARIOS}

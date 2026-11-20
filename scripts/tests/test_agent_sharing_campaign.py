@@ -1,5 +1,6 @@
 """Pilot slots, denominators and recovery from interrupted workflow execution."""
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,131 @@ from scripts.tests.test_agent_sharing_host import shutdown, stop_receipt
 
 
 class CampaignTests(unittest.TestCase):
+    def frozen_checkout(self, root):
+        checkout = root / "workload"
+        package = checkout / "scripts/agent_sharing"
+        package.mkdir(parents=True)
+        (checkout / ".gitignore").write_text("buck-out/\n")
+        (package / "marker.py").write_text("value = 'frozen-only'\n")
+        (package / "campaign.py").write_text(
+            "from agent_sharing.marker import value\n"
+            "import json\n"
+            "DEADLINE = 1700\n"
+            f"def schedule(seed): return {campaign.schedule(31)!r}\n"
+            "def read(path): return json.loads(path.read_bytes())\n"
+            "def run_slot(root, slot, entry, config, selection):\n"
+            "    trial = root / 'trials' / slot['slot']\n"
+            "    trial.mkdir()\n"
+            "    (trial / 'result.json').write_text(json.dumps(dict(slot, passed=False,\n"
+            "        status='launch_failed', cleanup='not_started', workload=value)))\n"
+            "def report(root):\n"
+            "    slots = read(root / 'campaign.json')['slots']\n"
+            "    return dict(workload=value, slots=[read(root/'trials'/s['slot']/'result.json')\n"
+            "       for s in slots if (root/'trials'/s['slot']/'result.json').exists()])\n")
+        subprocess.run(["git", "init", "-q", checkout], check=True)
+        subprocess.run(["git", "-C", checkout, "add", "."], check=True)
+        subprocess.run(["git", "-C", checkout, "-c", "user.name=test", "-c", "user.email=t@localhost",
+                        "commit", "-qm", "frozen workload"], check=True)
+        entry = checkout / "buck-out/package/bin/exomonad"
+        entry.parent.mkdir(parents=True)
+        entry.touch()
+        descriptor = entry.parents[1] / "share/exomonad/runtime-inputs.json"
+        descriptor.parent.mkdir(parents=True)
+        descriptor.write_text("frozen package")
+        receipt, config = root / "package.json", root / "config"
+        config.write_text("same input")
+        campaign.write(receipt, {"source": campaign.clean_source(checkout), "workspace": "2" * 40,
+                                "entrypoint": str(entry), "descriptor": str(descriptor),
+                                "sha256": campaign.digest(descriptor)})
+        return checkout, receipt, config
+
+    def test_separate_coordinator_runs_and_reports_frozen_slots_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout, receipt, config = self.frozen_checkout(root)
+            pilot = root / "pilot"
+            with self.assertRaisesRegex(ValueError, "existing frozen campaign"):
+                campaign.run_campaign(pilot, receipt, config, 31, workload_checkout=checkout)
+            self.assertFalse(pilot.exists())
+            (pilot / "trials").mkdir(parents=True)
+            (pilot / "admissions").mkdir()
+            selected = campaign.frozen_inputs(receipt, config, 31, checkout)
+            self.assertEqual(selected["deadline_seconds"], 1700)
+            campaign.write(pilot / "campaign.json", selected)
+            descriptor = pilot / "package-descriptor.json"
+            package = campaign.read(receipt)
+            descriptor.write_bytes(Path(package["descriptor"]).read_bytes())
+            campaign.write(pilot / "package.json", {**package, "descriptor": str(descriptor)})
+            campaign.run_campaign(pilot, receipt, config, 31, workload_checkout=checkout)
+            report = campaign.report(pilot, workload_checkout=checkout)
+            self.assertEqual(report["workload"], "frozen-only")
+            self.assertEqual(len(report["slots"]), 30)
+            self.assertTrue(all(row["workload"] == "frozen-only" for row in report["slots"]))
+            # The fixture's slot writer refuses a second launch in an existing directory.
+            campaign.run_campaign(pilot, receipt, config, 31, workload_checkout=checkout)
+            self.assertEqual(campaign.report(pilot, workload_checkout=checkout), report)
+            original = (pilot / "campaign.json").read_bytes()
+            clone = root / "copy"
+            subprocess.run(["git", "clone", "-q", checkout, clone], check=True)
+            for path, reason in ((clone, "does not own"), (checkout / "scripts", "worktree root")):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, reason):
+                    campaign.run_campaign(pilot, receipt, config, 31, workload_checkout=path)
+                with self.assertRaisesRegex(ValueError, reason):
+                    campaign.report(pilot, workload_checkout=path)
+            (checkout / "scripts/agent_sharing/marker.py").write_text("value='different'\n")
+            with self.assertRaisesRegex(ValueError, "clean source"):
+                campaign.run_campaign(pilot, receipt, config, 31, workload_checkout=checkout)
+            with self.assertRaisesRegex(ValueError, "clean source"):
+                campaign.report(pilot, workload_checkout=checkout)
+            self.assertEqual((pilot / "campaign.json").read_bytes(), original)
+
+    def test_frozen_failed_result_remains_original_while_latest_capacity_is_rechecked(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_STATE_HOME=tmp, XDG_RUNTIME_DIR=tmp):
+            root = Path(tmp)
+            checkout, receipt, config = self.frozen_checkout(root)
+            selection = campaign.frozen_inputs(receipt, config, 31, checkout)
+            slot = selection["slots"][0]
+            original = self.pass_result(root, slot)
+            work = root / "trials" / slot["slot"]
+            original.update(status="driver_error", passed=False, cleanup="failed")
+            original.pop("capacity_released")
+            original.pop("verification")
+            campaign.write(work / "result.json", original)
+            initial = (work / "result.json").read_bytes()
+            (work / "attempt-stop.json").write_bytes((work / "stop.json").read_bytes())
+            old_stop = (work / "attempt-stop.json").read_bytes()
+            campaign.write(root / "campaign.json", selection)
+            package = campaign.read(receipt)
+            descriptor = root / "package-descriptor.json"
+            descriptor.write_bytes(Path(package["descriptor"]).read_bytes())
+            campaign.write(root / "package.json", {**package, "descriptor": str(descriptor)})
+            run = original["run_id"]
+            admitted_path = root / "admissions" / (slot["slot"] + ".json")
+            admission = campaign.read(admitted_path)
+            admission.update(source=selection["source"], config_sha256=selection["config_sha256"],
+                             sha256=selection["descriptor_sha256"])
+            campaign.write(admitted_path, admission)
+            owner = Path(admission["run_root"])
+            workspace = work / "workspace"
+            session = "sharing-" + "a" * 32
+            marker = workspace / ".exomonad/sessions" / session / "run-id"
+            marker.parent.mkdir(parents=True)
+            marker.write_text(run)
+            campaign.write(owner / "launch.json", {"run_id": run, "workspace": str(workspace), "session": session})
+            campaign.write(work / "trial.json", {**campaign.read(work / "trial.json"), "session": session,
+                           "exe": selection["entrypoint"], "key": str(root / (session + ".key"))})
+            self.assertEqual(campaign.run_frozen_slot(checkout, root, slot, config, selection), original)
+            row, = campaign.report(root, workload_checkout=checkout)["slots"]
+            self.assertEqual((row["status"], row["passed"]), ("driver_error", False))
+            self.assertEqual(row["latest_capacity"]["outcome"], "released")
+            self.assertEqual((row["latest_capacity"]["run_id"], row["latest_capacity"]["host_generation"]), (run, 1))
+            self.assertNotIn("capacity_released", row)
+            campaign.write(owner / "host-incarnation.json", {"version": 1, "last_incarnation": 2})
+            row, = campaign.report(root, workload_checkout=checkout)["slots"]
+            self.assertEqual(row["latest_capacity"]["outcome"], "unverified")
+            self.assertEqual((work / "result.json").read_bytes(), initial)
+            self.assertEqual((work / "attempt-stop.json").read_bytes(), old_stop)
+
     def selection(self):
         return {"source": "1" * 40, "workspace": "2" * 40, "descriptor_sha256": "3" * 64,
                 "config_sha256": "4" * 64, "seed": 31, "slots": campaign.schedule(31),
