@@ -13,7 +13,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 import uuid
 
 from ..autonomy import record_driver_form, record_driver_input
-from ..identity import actor_output_origin
+from ..identity import actor_output_origin, envelope_id
 from .chat import check_history
 
 
@@ -29,8 +29,9 @@ def typed_assignment(row, identity):
     content = item.get("content")
     header = r"Request (\d+)\n\nAssignment \(available as `sessionInput :: ([^`]+)`\)"
     match = re.match(header, content) if isinstance(content, str) else None
-    if not match or issued[1] != match[1] or not re.fullmatch("[1-9][0-9]*", str(origin.get("envelopeId"))):
+    if not match or issued[1] != match[1]:
         raise ValueError("native session admission and typed assignment disagree")
+    envelope_id(origin.get("envelopeId"), wire=True)
     return int(issued[1]), match[2]
 
 

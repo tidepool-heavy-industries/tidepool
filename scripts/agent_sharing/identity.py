@@ -12,6 +12,13 @@ def u64(value, *, wire: bool) -> int:
     return value
 
 
+def envelope_id(value, *, wire: bool) -> int:
+    value = u64(value, wire=wire)
+    if not 0 < value < (1 << 63):
+        raise ValueError("expected a positive signed 64-bit envelope ID")
+    return value
+
+
 def actor_output_origin(origin, run: str, *, wire: bool) -> tuple[str, int, int]:
     if (not isinstance(origin, dict) or set(origin) != {"run", "nativeActor", "incarnation"}
             or not isinstance(run, str) or not run or origin["run"] != run):

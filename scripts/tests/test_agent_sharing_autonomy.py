@@ -104,6 +104,20 @@ class AutonomyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "owner disagree"):
             self.assess()
 
+    def test_projected_and_retained_envelope_ids_must_be_positive_wire_i64_values(self):
+        self.assertEqual(self.assess()["status"], "unassisted")
+        inventory = json.loads((self.root / "operator-inputs.json").read_text())
+        for value in (1, True, "0", "01", str(2**63)):
+            with self.subTest(value=value):
+                self.chat[0]["inputOperation"]["envelopeId"] = value
+                self.observe()
+                with self.assertRaises(ValueError):
+                    autonomy.capture(self.root, self.run)
+                inventory["inputs"][0]["envelope_id"] = inventory["projection"][0]["envelope_id"] = value
+                self.write("operator-inputs.json", inventory)
+                with self.assertRaises(ValueError):
+                    autonomy.assess(self.root, self.run)
+
     def test_external_retire_is_intervention_without_chat_entry(self):
         op = str(uuid4())
         self.db.execute("insert into embedded_commands values(?,?,?,?,?,?,?,?)",

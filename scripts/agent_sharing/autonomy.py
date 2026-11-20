@@ -9,7 +9,7 @@ import re
 import sqlite3
 from uuid import UUID
 
-from .identity import actor_output_origin
+from .identity import actor_output_origin, envelope_id
 
 
 def _json(path):
@@ -78,7 +78,7 @@ def _database_inputs(database, run_id):
                     or item_hash is None or envelope is None):
                 raise ValueError("admitted input lacks its matching inbox observation")
             inputs.append(dict(operation_id=op, target=target, state=state,
-                               envelope_id=str(envelope) if envelope is not None else None,
+                               envelope_id=str(envelope_id(envelope, wire=False)) if envelope is not None else None,
                                item_hash=item_hash, command_sha256=_digest(command)))
     return inputs
 
@@ -124,7 +124,8 @@ def _projection(root, run_id):
             if target["actor"] != "/root" or (row.get("item") or {}).get("role") != "user":
                 raise ValueError("root chat input observation differs from target or role")
             op = origin["operationId"]
-            item = dict(operation_id=op, target=target, envelope_id=str(origin["envelopeId"]), item_hash=row["hash"])
+            number = envelope_id(origin["envelopeId"], wire=True)
+            item = dict(operation_id=op, target=target, envelope_id=str(number), item_hash=row["hash"])
             if observed.setdefault(op, item) != item:
                 raise ValueError("conflicting root projections for one operator input")
     return list(observed.values())
@@ -174,7 +175,11 @@ def assess(root: Path, run_id: str) -> dict:
         raise ValueError("foreign or unsupported operator input inventory")
     issued = _unique(owner["inputs"], run_id)
     observed = _unique(owner["projection"], run_id)
+    for row in issued.values():
+        if row["state"] == "input_admitted" or row["envelope_id"] is not None:
+            envelope_id(row["envelope_id"], wire=True)
     for op, row in observed.items():
+        envelope_id(row["envelope_id"], wire=True)
         if op not in issued:
             raise ValueError("root projection includes an input without an external owner command")
         if any(row[k] != issued[op][k] for k in ("target", "envelope_id", "item_hash")):

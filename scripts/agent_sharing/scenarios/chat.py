@@ -5,7 +5,7 @@ import json
 import sqlite3
 
 from ..evidence import unique_object
-from ..identity import actor_output_origin, u64
+from ..identity import actor_output_origin, envelope_id, u64
 
 
 def function_arguments(item):
@@ -125,6 +125,8 @@ def check_message(db, row, request, event):
     check(same_item(row["item"], stored), "chat item differs from the run-owned Store occurrence")
     check_tool(db, row, request, position, digest, occurrence[1])
     envelope = event.get("envelopeId")
+    if envelope is not None:
+        envelope = envelope_id(envelope, wire=False)
     inputs = list(db.execute("""SELECT run_id,agent_path,incarnation,operation_id FROM embedded_inputs
                                 WHERE envelope_id=? AND item_hash=?""", (envelope, digest)))
     check(len(inputs) <= 1, "ambiguous input envelope")
