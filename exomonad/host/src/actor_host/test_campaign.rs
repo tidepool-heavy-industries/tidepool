@@ -31,6 +31,34 @@ pub(crate) fn persisted_root_owner(
         .expect("durable root incarnation issues a recovery owner")
 }
 
+pub(super) fn settled_reload_candidate(receipt: &Value) -> &str {
+    assert_eq!(receipt["status"], "committed", "{receipt}");
+    let items = receipt["items"].as_array().expect("reload item receipts");
+    let [item] = items.as_slice() else {
+        panic!("one authored reload item: {receipt}")
+    };
+    assert_eq!(item["status"], "committed", "{receipt}");
+    let outcome = &item["value"]["Right"];
+    assert_eq!(outcome["tag"], "ReloadRetirement", "{receipt}");
+    let contents = &outcome["contents"];
+    assert_eq!(
+        contents["reloadRetirementState"]["tag"], "ReloadBPublished",
+        "{receipt}"
+    );
+    assert_eq!(
+        contents["reloadOperationalSettlement"]["tag"], "ReloadOperationalSettled",
+        "{receipt}"
+    );
+    let previous = contents["reloadPrevious"]["revisionIdentity"]
+        .as_str()
+        .expect("previous revision");
+    let candidate = contents["reloadCandidate"]["revisionIdentity"]
+        .as_str()
+        .expect("published revision");
+    assert_ne!(previous, candidate, "{receipt}");
+    candidate
+}
+
 /// Scripted provider calls use the same flat function contract as production.
 pub(crate) fn scripted_tool_call(
     call_id: &str,
@@ -2535,6 +2563,31 @@ impl HostedScriptRound {
                 usage: Default::default(),
             })
             .expect("production provider request remains live");
+    }
+
+    pub fn retained_workbench_receipt(
+        &self,
+        store: &harness::store::Store,
+        issuer: &harness::embedding::HostIdentity,
+        operation: &harness::model::OperationId,
+    ) -> Value {
+        let recorded = store
+            .inspect_embedded_result(issuer, operation)
+            .unwrap()
+            .expect("the issuing operation retains its canonical result");
+        assert_eq!(recorded.terminal, harness::store::TerminalOutcome::Success);
+        assert_eq!(
+            recorded.output_format,
+            harness::provider::OutputFormat::NativeReceiptV1
+        );
+        let projected = super::embedded_policy::project_retained_result(&recorded, operation)
+            .unwrap()
+            .expect("validated native envelope and original operation");
+        assert_eq!(self.settled_output(&operation.call.0), projected);
+        let envelope: Value =
+            serde_json::from_str(recorded.item.0["output"].as_str().unwrap()).unwrap();
+        assert_eq!(envelope["nativeResult"]["kind"], "workbench");
+        envelope["nativeResult"]["body"].clone()
     }
 
     pub fn settled_output(&self, call_id: &str) -> serde_json::Value {

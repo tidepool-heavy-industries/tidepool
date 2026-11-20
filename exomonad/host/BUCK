@@ -887,6 +887,7 @@ rust_filegroup(
         "src/actor_host/fixtures/inspect_selected_result.hs": "exomonad/host/src/actor_host/fixtures/inspect_selected_result.hs",
         "src/actor_host/fixtures/introspection-discovery.hs": "exomonad/host/src/actor_host/fixtures/introspection-discovery.hs",
         "src/actor_host/fixtures/introspection-probes.hs": "exomonad/host/src/actor_host/fixtures/introspection-probes.hs",
+        "src/actor_host/fixtures/jev_recording_publish.hs": "exomonad/host/src/actor_host/fixtures/jev_recording_publish.hs",
         "src/actor_host/fixtures/m3_fresh_default_cleanup.hs": "exomonad/host/src/actor_host/fixtures/m3_fresh_default_cleanup.hs",
         "src/actor_host/fixtures/m3_fresh_default_request.hs": "exomonad/host/src/actor_host/fixtures/m3_fresh_default_request.hs",
         "src/actor_host/fixtures/m3_recursive_child.hs": "exomonad/host/src/actor_host/fixtures/m3_recursive_child.hs",
@@ -919,7 +920,9 @@ rust_filegroup(
         "src/actor_host/fixtures/record_model_first.hs": "exomonad/host/src/actor_host/fixtures/record_model_first.hs",
         "src/actor_host/fixtures/record_model_retire.hs": "exomonad/host/src/actor_host/fixtures/record_model_retire.hs",
         "src/actor_host/fixtures/record_model_second.hs": "exomonad/host/src/actor_host/fixtures/record_model_second.hs",
+        "src/actor_host/fixtures/reload_added_vibe.hs": "exomonad/host/src/actor_host/fixtures/reload_added_vibe.hs",
         "src/actor_host/fixtures/reload_after_tool_spec.hs": "exomonad/host/src/actor_host/fixtures/reload_after_tool_spec.hs",
+        "src/actor_host/fixtures/reload_changed_work.hs": "exomonad/host/src/actor_host/fixtures/reload_changed_work.hs",
         "src/actor_host/fixtures/reload_supersession_binding.hs": "exomonad/host/src/actor_host/fixtures/reload_supersession_binding.hs",
         "src/actor_host/fixtures/reload_supersession_bound_result.hs": "exomonad/host/src/actor_host/fixtures/reload_supersession_bound_result.hs",
         "src/actor_host/fixtures/reload_supersession_declaration.hs": "exomonad/host/src/actor_host/fixtures/reload_supersession_declaration.hs",
@@ -1190,6 +1193,7 @@ tidepool_rust_binary(
         "exomonad/host/src/actor_host/fixtures/deepseek_offline_score_tests.rs",
         "exomonad/host/src/actor_host/fixtures/deepseek_offline_spawn.hs",
         "exomonad/host/src/actor_host/fixtures/jev-recording-reload.hs",
+        "exomonad/host/src/actor_host/fixtures/jev_recording_publish.hs",
         "exomonad/host/src/actor_host/fixtures/m3_fresh_default_cleanup.hs",
         "exomonad/host/src/actor_host/fixtures/m3_fresh_default_request.hs",
         "exomonad/host/src/actor_host/fixtures/m3_recursive_child.hs",
@@ -1206,6 +1210,8 @@ tidepool_rust_binary(
         "exomonad/host/src/actor_host/fixtures/ordinary_history_later_use.hs",
         "exomonad/host/src/actor_host/fixtures/ordinary_history_mixed.hs",
         "exomonad/host/src/actor_host/fixtures/ordinary_history_retained.hs",
+        "exomonad/host/src/actor_host/fixtures/reload_added_vibe.hs",
+        "exomonad/host/src/actor_host/fixtures/reload_changed_work.hs",
         "exomonad/host/src/actor_host/fixtures/request_reload_agent_spec.hs",
         "exomonad/host/src/actor_host/fixtures/retained_handler_agent_spec.hs",
         "exomonad/host/src/actor_host/fixtures/retained_handler_tools.hs",
@@ -4518,6 +4524,7 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/inspect_selected_result.hs": "src/actor_host/fixtures/inspect_selected_result.hs",
         "exomonad/host/src/actor_host/fixtures/introspection-discovery.hs": "src/actor_host/fixtures/introspection-discovery.hs",
         "exomonad/host/src/actor_host/fixtures/introspection-probes.hs": "src/actor_host/fixtures/introspection-probes.hs",
+        "exomonad/host/src/actor_host/fixtures/jev_recording_publish.hs": "src/actor_host/fixtures/jev_recording_publish.hs",
         "exomonad/host/src/actor_host/fixtures/m3_fresh_default_cleanup.hs": "src/actor_host/fixtures/m3_fresh_default_cleanup.hs",
         "exomonad/host/src/actor_host/fixtures/m3_fresh_default_request.hs": "src/actor_host/fixtures/m3_fresh_default_request.hs",
         "exomonad/host/src/actor_host/fixtures/m3_recursive_child.hs": "src/actor_host/fixtures/m3_recursive_child.hs",
@@ -4550,7 +4557,9 @@ filegroup(
         "exomonad/host/src/actor_host/fixtures/record_model_first.hs": "src/actor_host/fixtures/record_model_first.hs",
         "exomonad/host/src/actor_host/fixtures/record_model_retire.hs": "src/actor_host/fixtures/record_model_retire.hs",
         "exomonad/host/src/actor_host/fixtures/record_model_second.hs": "src/actor_host/fixtures/record_model_second.hs",
+        "exomonad/host/src/actor_host/fixtures/reload_added_vibe.hs": "src/actor_host/fixtures/reload_added_vibe.hs",
         "exomonad/host/src/actor_host/fixtures/reload_after_tool_spec.hs": "src/actor_host/fixtures/reload_after_tool_spec.hs",
+        "exomonad/host/src/actor_host/fixtures/reload_changed_work.hs": "src/actor_host/fixtures/reload_changed_work.hs",
         "exomonad/host/src/actor_host/fixtures/reload_supersession_binding.hs": "src/actor_host/fixtures/reload_supersession_binding.hs",
         "exomonad/host/src/actor_host/fixtures/reload_supersession_bound_result.hs": "src/actor_host/fixtures/reload_supersession_bound_result.hs",
         "exomonad/host/src/actor_host/fixtures/reload_supersession_declaration.hs": "src/actor_host/fixtures/reload_supersession_declaration.hs",
@@ -5736,6 +5745,13 @@ export_file(
 )
 
 export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f6a65765f7265636f7264696e675f7075626c6973682e6873",
+    src = "src/actor_host/fixtures/jev_recording_publish.hs",
+    out = "jev_recording_publish.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f6d335f66726573685f64656661756c745f636c65616e75702e6873",
     src = "src/actor_host/fixtures/m3_fresh_default_cleanup.hs",
     out = "m3_fresh_default_cleanup.hs",
@@ -6023,9 +6039,23 @@ export_file(
 )
 
 export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f72656c6f61645f61646465645f766962652e6873",
+    src = "src/actor_host/fixtures/reload_added_vibe.hs",
+    out = "reload_added_vibe.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
     name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f72656c6f61645f61667465725f746f6f6c5f737065632e6873",
     src = "src/actor_host/fixtures/reload_after_tool_spec.hs",
     out = "reload_after_tool_spec.hs",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "haskell_test_fixture_7372632f6163746f725f686f73742f66697874757265732f72656c6f61645f6368616e6765645f776f726b2e6873",
+    src = "src/actor_host/fixtures/reload_changed_work.hs",
+    out = "reload_changed_work.hs",
     visibility = ["PUBLIC"],
 )
 

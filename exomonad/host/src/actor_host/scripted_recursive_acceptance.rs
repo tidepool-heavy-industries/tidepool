@@ -55,25 +55,7 @@ fn canonical_tool_receipt(
     original: &OperationId,
     model_round: &HostedScriptRound,
 ) -> serde_json::Value {
-    let recorded = host
-        .runtime
-        .store()
-        .inspect_embedded_result(issuer, original)
-        .unwrap()
-        .expect("the issuing operation retains its canonical result");
-    assert_eq!(recorded.terminal, harness::store::TerminalOutcome::Success);
-    assert_eq!(
-        recorded.output_format,
-        harness::provider::OutputFormat::NativeReceiptV1
-    );
-    let projected = super::embedded_policy::project_retained_result(&recorded, original)
-        .unwrap()
-        .expect("the native envelope owner validates its version and exact operation");
-    assert_eq!(model_tool_receipt(model_round, &original.call.0), projected);
-    let envelope: serde_json::Value =
-        serde_json::from_str(recorded.item.0["output"].as_str().unwrap()).unwrap();
-    assert_eq!(envelope["nativeResult"]["kind"], "workbench");
-    let canonical = envelope["nativeResult"]["body"].clone();
+    let canonical = model_round.retained_workbench_receipt(&host.runtime.store(), issuer, original);
     assert_eq!(canonical["status"], "committed", "{canonical}");
     assert_eq!(
         canonical["publication"]["status"], "published",
@@ -87,6 +69,7 @@ fn canonical_tool_receipt(
         "{canonical}"
     );
     assert!(items[0].get("value").is_some(), "{canonical}");
+    let projected = model_tool_receipt(model_round, &original.call.0);
     assert!(projected["items"][0].get("value").is_none(), "{projected}");
     canonical
 }

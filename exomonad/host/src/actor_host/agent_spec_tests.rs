@@ -18,7 +18,7 @@
 
 use std::path::Path;
 
-use super::test_campaign::TestCampaign;
+use super::test_campaign::{settled_reload_candidate, TestCampaign};
 use super::tests::{dispatch_haskell_script, dispatch_structured_tool};
 use super::*;
 
@@ -313,7 +313,7 @@ mod measurements {
                             before,
                             started,
                         );
-                        assert_reload_outcome(&receipt, "ReloadPublished");
+                        settled_reload_candidate(&receipt);
                         let changed = probe(policy).await;
                         assert!(changed.contains("measurement-two"), "{changed}");
                         assert!(
@@ -349,7 +349,7 @@ async fn a_rebuilt_record_with_the_same_surface_swaps_and_later_calls_run_new_co
                 )
                 .unwrap();
                 let receipt = reload(policy).await;
-                assert_reload_outcome(&receipt, "ReloadPublished");
+                settled_reload_candidate(&receipt);
 
                 let after = probe(policy).await;
                 assert!(after.contains("two"), "{after}");
@@ -440,7 +440,7 @@ async fn removing_only_the_slot_keeps_transitive_tool_implementation_linkable() 
                 )
                 .unwrap();
                 let receipt = dispatch_structured_tool(policy, "reload", serde_json::json!({})).await;
-                assert_reload_outcome(&receipt, "ReloadPublished");
+                settled_reload_candidate(&receipt);
                 let after = policy.snapshot_for_request().expect("issued reloaded workspace tools");
                 assert!(after.tools().iter().any(|tool| tool.name() == "bash"));
                 assert!(exomonad_tool::surface::compare_surfaces(before.tools(), after.tools()).is_empty());
@@ -491,7 +491,7 @@ async fn coherent_reload_installs_handlers_and_preserves_an_issued_request() {
                 .unwrap();
                 log.0.lock().unwrap().clear();
                 let source_reload = reload(policy).await;
-                assert_reload_outcome(&source_reload, "ReloadPublished");
+                settled_reload_candidate(&source_reload);
                 let captured = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
                 let rows = captured
                     .lines()

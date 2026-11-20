@@ -109,14 +109,7 @@ async fn authored_helpers_publish_explicitly_and_children_keep_their_inherited_r
                     .contains("helperAnswer = 41"));
                 let published =
                     dispatch_structured_tool(root.as_ref(), "reload", serde_json::json!({})).await;
-                assert_eq!(
-                    published["items"][0]["value"]["Right"]["tag"], "ReloadPublished",
-                    "{published}"
-                );
-                let first = published["items"][0]["value"]["Right"]["contents"][1]
-                    ["revisionIdentity"]
-                    .as_str()
-                    .unwrap();
+                let first = super::test_campaign::settled_reload_candidate(&published);
                 assert!(issued_source_identity_matches(campaign, root.as_ref(), first).await);
                 committed(root.as_ref(), "import SessionHelpers").await;
                 let answer = displayed(campaign, root.as_ref(), "display helperAnswer").await;
@@ -154,14 +147,7 @@ async fn authored_helpers_publish_explicitly_and_children_keep_their_inherited_r
                 .unwrap();
                 let published =
                     dispatch_structured_tool(root.as_ref(), "reload", serde_json::json!({})).await;
-                assert_eq!(
-                    published["items"][0]["value"]["Right"]["tag"], "ReloadPublished",
-                    "{published}"
-                );
-                let second = published["items"][0]["value"]["Right"]["contents"][1]
-                    ["revisionIdentity"]
-                    .as_str()
-                    .unwrap();
+                let second = super::test_campaign::settled_reload_candidate(&published);
                 assert_ne!(second, first);
                 assert!(issued_source_identity_matches(campaign, root.as_ref(), second).await);
                 committed(root.as_ref(), "import SessionHelpers").await;
@@ -206,10 +192,7 @@ async fn authored_helpers_publish_explicitly_and_children_keep_their_inherited_r
                 .unwrap();
                 let published =
                     dispatch_structured_tool(root.as_ref(), "reload", serde_json::json!({})).await;
-                assert_eq!(
-                    published["items"][0]["value"]["Right"]["tag"], "ReloadPublished",
-                    "{published}"
-                );
+                super::test_campaign::settled_reload_candidate(&published);
                 committed(root.as_ref(), "import SessionHelpers").await;
                 let parent_answer =
                     displayed(campaign, root.as_ref(), "display helperAnswer").await;
@@ -484,7 +467,7 @@ async fn a_reloaded_module_starts_a_fresh_notebook_and_preserves_issued_bindings
     assert_eq!(super::test_campaign::committed_display_text(&edited), "1", "draft edits preserve active code: {edited}");
     let reloaded = displayed(
         campaign, policy,
-        "Right outcome <- reloadSource []\ndisplay (case outcome of { ReloadPublished _ _ changed _ -> changed == [\"Project.Work\"]; _ -> False })",
+        include_str!("fixtures/reload_changed_work.hs"),
     )
     .await;
     assert_eq!(
@@ -528,30 +511,47 @@ async fn reload_admits_a_valid_new_module_into_the_complete_graph() {
         },
     )
     .await;
-    campaign.run_scenario(|campaign| Box::pin(async move {
-    let workspace = campaign._repository.path().to_path_buf();
-    let policy = campaign.root_installation.policy.clone();
-    let new_module = workspace.join(".exomonad/Project/Vibe.hs");
-    std::fs::write(
+    campaign
+        .run_scenario(|campaign| {
+            Box::pin(async move {
+                let workspace = campaign._repository.path().to_path_buf();
+                let policy = campaign.root_installation.policy.clone();
+                let new_module = workspace.join(".exomonad/Project/Vibe.hs");
+                std::fs::write(
         &new_module,
         "module Project.Vibe (vibeAnswer) where\n\nvibeAnswer :: Int\nvibeAnswer = 42\n",
     )
     .unwrap();
 
-    let result = displayed(
-        campaign,
-        policy.as_ref(),
-        "Right before <- sourceStatus\nRight outcome <- reloadSource []\nRight after <- sourceStatus\ndisplay ((case outcome of { ReloadPublished _ _ changed _ -> \"Project.Vibe\" `elem` changed; _ -> False }) && (revisionIdentity (statusActive before) == revisionIdentity (statusActive after)) && (case outcome of { ReloadPublished previous current _ _ -> revisionIdentity previous == revisionIdentity (statusActive before) && revisionIdentity current /= revisionIdentity (statusActive before); _ -> False }))",
-    )
-    .await;
-    assert_eq!(super::test_campaign::committed_display_text(&result), "True", "{result}");
-    assert!(
-        new_module.is_file(),
-        "publication leaves the authored edit in place"
-    );
-    let fresh = displayed(campaign, policy.as_ref(), "import Project.Vibe\ndisplay vibeAnswer").await;
-    assert_eq!(super::test_campaign::committed_display_text(&fresh), "42", "{fresh}");
-})).await;
+                let result = displayed(
+                    campaign,
+                    policy.as_ref(),
+                    include_str!("fixtures/reload_added_vibe.hs"),
+                )
+                .await;
+                assert_eq!(
+                    super::test_campaign::committed_display_text(&result),
+                    "True",
+                    "{result}"
+                );
+                assert!(
+                    new_module.is_file(),
+                    "publication leaves the authored edit in place"
+                );
+                let fresh = displayed(
+                    campaign,
+                    policy.as_ref(),
+                    "import Project.Vibe\ndisplay vibeAnswer",
+                )
+                .await;
+                assert_eq!(
+                    super::test_campaign::committed_display_text(&fresh),
+                    "42",
+                    "{fresh}"
+                );
+            })
+        })
+        .await;
 }
 
 /// A reload whose affected set does not typecheck is an ordinary result a
@@ -672,8 +672,7 @@ async fn reloaded_choice_retains_a_file_read_continuation_across_cells() {
         let reloaded = dispatch_structured_tool(
             policy.as_ref(), "reload", serde_json::json!({"also_check": ["Persona.ChoiceProbe"]}),
         ).await;
-        assert_eq!(reloaded["status"], "committed", "{reloaded}");
-        assert_eq!(reloaded["items"][0]["value"]["Right"]["tag"], "ReloadPublished", "{reloaded}");
+        super::test_campaign::settled_reload_candidate(&reloaded);
         eprintln!("choice-probe phase=reloaded elapsed={:?}", phase_started.elapsed());
         let policy = policy.snapshot_for_request().expect("reloaded source generation");
         let observed = committed(policy.as_ref(), r#"import qualified Persona.ChoiceProbe as Probe

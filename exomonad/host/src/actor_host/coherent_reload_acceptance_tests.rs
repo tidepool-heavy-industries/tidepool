@@ -337,7 +337,10 @@ fn configure_workshop_inventory(
             }
             for (name, body) in [
                 ("spec-b.txt", include_str!("fixtures/sync_reload_spec_b.hs")),
-                ("also-check-broken.txt", include_str!("fixtures/coherent_reload_also_check_broken.hs")),
+                (
+                    "also-check-broken.txt",
+                    include_str!("fixtures/coherent_reload_also_check_broken.hs"),
+                ),
                 (
                     "work-a.txt",
                     include_str!("fixtures/coherent_reload_work_a.hs"),
@@ -2057,17 +2060,19 @@ async fn authored_sync_reload_publishes_an_opted_in_surface_and_waits_for_settle
             include_str!("fixtures/coherent_reload_bind_a.hs")).await;
         round = authored_cell(host, &mut requests, &mut pending, &root, round, "invalid-draft",
             include_str!("fixtures/sync_reload_invalid_draft.hs")).await;
+        let invalid_operation = round.operation("invalid-refusal");
         round = authored_reload(host, &mut requests, &mut pending, &root, round,
             "invalid-refusal", "apply_draft", serde_json::json!({})).await;
-        assert_reload_tool(&round.settled_output("invalid-refusal"), "ReloadRejected");
+        assert_reload_tool(&round.retained_workbench_receipt(&host.runtime.store(), &root_identity, &invalid_operation), "ReloadRejected");
         assert_eq!(selected_root_generation(host).await, durable_a);
         assert_eq!(authored_tool_names(&round.request), tools_a);
         assert_eq!(round.request.instructions, instructions_a);
         round = authored_cell(host, &mut requests, &mut pending, &root, round, "draft-b",
             include_str!("fixtures/sync_reload_publish_b_draft.hs")).await;
+        let surface_operation = round.operation("surface-refusal");
         round = authored_reload(host, &mut requests, &mut pending, &root, round,
             "surface-refusal", "apply_draft", serde_json::json!({})).await;
-        let refused = round.settled_output("surface-refusal");
+        let refused = round.retained_workbench_receipt(&host.runtime.store(), &root_identity, &surface_operation);
         assert_reload_tool(&refused, "ReloadRefused");
         let refusal = &refused["items"][0]["value"]["Right"]["contents"][2];
         assert_eq!(refusal["refusalCategory"], "SurfaceIncompatible");
@@ -2114,7 +2119,8 @@ async fn authored_sync_reload_publishes_an_opted_in_surface_and_waits_for_settle
         }).await.unwrap();
         round = host.while_operation_succeeds(&reload_operation,
             next_hosted_script_round(&mut requests, &mut pending, &root)).await.unwrap();
-        assert_reload_tool(&round.settled_output("accept-surface"), "ReloadPublished");
+        super::test_campaign::settled_reload_candidate(
+            &round.retained_workbench_receipt(&store, &root_identity, &reload_operation));
         assert_eq!(authored_tool_names(&round.request), ["web_search", "activate_draft", "haskell"]);
         assert!(round.request.instructions.contains(include_str!("fixtures/coherent_reload_prompt_b.md")));
         assert_ne!(round.request.instructions, instructions_a);
@@ -2132,21 +2138,23 @@ async fn authored_sync_reload_publishes_an_opted_in_surface_and_waits_for_settle
         round.function("new-tool", "web_search", serde_json::json!({"query":"needle"}));
         round = host.while_operation_succeeds(&search_operation,
             next_hosted_script_round(&mut requests, &mut pending, &root)).await.unwrap();
-        assert_eq!(round.settled_output("new-tool")["items"][0]["value"], "B:needle:42");
+        assert_eq!(round.retained_workbench_receipt(&store, &root_identity, &search_operation)["items"][0]["value"], "B:needle:42");
         round = authored_cell(host, &mut requests, &mut pending, &root, round, "use-b",
             include_str!("fixtures/coherent_reload_use_b.hs")).await;
         round = authored_cell(host, &mut requests, &mut pending, &root, round, "memory-only",
             include_str!("fixtures/sync_reload_noop_draft.hs")).await;
+        let unchanged_operation = round.operation("no-change");
         round = authored_reload(host, &mut requests, &mut pending, &root, round,
             "no-change", "activate_draft", serde_json::json!({"accept_cache_invalidation":false})).await;
-        assert_reload_tool(&round.settled_output("no-change"), "ReloadUnchanged");
+        assert_reload_tool(&round.retained_workbench_receipt(&host.runtime.store(), &root_identity, &unchanged_operation), "ReloadUnchanged");
         round = authored_cell(host, &mut requests, &mut pending, &root, round, "names-survive-noop",
             include_str!("fixtures/sync_reload_after_noop.hs")).await;
         round = authored_cell(host, &mut requests, &mut pending, &root, round, "invalid-b-draft",
             include_str!("fixtures/sync_reload_invalid_b_draft.hs")).await;
+        let invalid_b_operation = round.operation("invalid-b-refusal");
         round = authored_reload(host, &mut requests, &mut pending, &root, round,
             "invalid-b-refusal", "activate_draft", serde_json::json!({})).await;
-        assert_reload_tool(&round.settled_output("invalid-b-refusal"), "ReloadRejected");
+        assert_reload_tool(&round.retained_workbench_receipt(&host.runtime.store(), &root_identity, &invalid_b_operation), "ReloadRejected");
         round = authored_cell(host, &mut requests, &mut pending, &root, round, "after-refusal",
             include_str!("fixtures/coherent_reload_after_rejection.hs")).await;
         assert_eq!(selected_root_generation(host).await, durable_b);

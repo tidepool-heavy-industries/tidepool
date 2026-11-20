@@ -291,11 +291,7 @@ async fn real_host_pins_issued_typed_handler_across_reload_and_final_result_comp
                 .await;
             let reloaded =
                 dispatch_structured_tool(installed.policy.as_ref(), "reload_spec", json!({})).await;
-            assert_eq!(reloaded["status"], "committed", "{reloaded}");
-            assert_eq!(
-                reloaded["items"][0]["value"]["Right"]["tag"], "ReloadPublished",
-                "{reloaded}"
-            );
+            super::test_campaign::settled_reload_candidate(&reloaded);
             let compiled_after_reload = tidepool_extract_cmd::extract_spawn_count();
             first
                 .reply

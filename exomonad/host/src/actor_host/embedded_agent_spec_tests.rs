@@ -1084,14 +1084,12 @@ async fn full_source_reload_refuses_fresh_calls_through_retired_snapshot() {
                 .while_host_running(super::test_campaign::dispatch_haskell_script_named(
                     old_request.as_ref(),
                     "haskell_sync",
-                    "Right outcome <- reloadSource []\n\
-                     if (case outcome of { ReloadPublished _ _ _ _ -> True; _ -> False }) \
-                     then pure () else error \"same-surface source reload was refused\"",
+                    "Right _ <- reloadSource []\ndisplay (error \"retired notebook suffix executed\" :: Bool)",
                 ))
                 .await
                 .unwrap();
             // Publication retires the original generation before the trailing
-            // notebook unit can inspect its now-discarded outcome binding.
+            // notebook unit can execute.
             assert_eq!(receipt["status"], "rejected", "{receipt}");
             assert_eq!(receipt["publication"]["status"], "rejected", "{receipt}");
             assert_eq!(receipt["items"].as_array().unwrap().len(), 2);
