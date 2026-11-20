@@ -424,6 +424,7 @@ impl ResidentToolEndpoint for ValidationOnlyEndpoint {
 
 #[derive(Clone)]
 struct SchemaRefusalTransport {
+    close_before_delivery: Option<exomonad_actor::LocalActorRef>,
     close_timing: NativeCloseTiming,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     successor: tokio::sync::mpsc::UnboundedSender<RequestId>,
@@ -475,6 +476,13 @@ impl harness::engine::ResponsesTransport for SchemaRefusalTransport {
         let request = prepared.request_id();
         match self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
             0 => {
+                if let Some(actor) = &self.close_before_delivery {
+                    actor.shutdown(ActorTerminal {
+                        kind: exomonad_actor::ActorExitKind::Cancelled,
+                        summary: "close before delivering the pinned call".into(),
+                        diagnostic: None,
+                    }).await.unwrap();
+                }
                 let turn = harness::transport::ResponsesTurn {
                     response_id: "schema-refusal".into(),
                     items: vec![self.refusal.item()],
@@ -505,6 +513,7 @@ impl harness::engine::ResponsesTransport for SchemaRefusalTransport {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativeCloseTiming {
+    BeforeCallDelivery,
     AfterAcknowledgement,
     DuringSuccessor,
 }
@@ -660,6 +669,11 @@ impl AcknowledgedSchemaRefusal {
 }
 
 #[tokio::test]
+async fn native_close_after_surface_pin_refuses_call_before_dispatch() {
+    refusal_then_native_close(NativeCloseTiming::BeforeCallDelivery, RefusalInput::ValidNotebook).await;
+}
+
+#[tokio::test]
 async fn acknowledged_schema_refusal_then_closed_admission_cancels_successor_without_signal() {
     schema_refusal_then_native_close(NativeCloseTiming::AfterAcknowledgement).await;
 }
@@ -675,6 +689,7 @@ async fn schema_refusal_then_native_close(close_timing: NativeCloseTiming) {
 
 #[derive(Clone, Copy, Debug)]
 enum RefusalInput {
+    ValidNotebook,
     AmbiguousSchema,
     Missing,
     InvalidJson,
@@ -689,6 +704,10 @@ impl RefusalInput {
         match self {
             Self::AmbiguousSchema => {
                 item["arguments"] = json!(serde_json::to_string(&schema_refusal_input()).unwrap())
+            }
+            Self::ValidNotebook => {
+                item["name"] = json!("notebook");
+                item["arguments"] = json!("{\"source\":\"pure ()\"}");
             }
             Self::Missing => {}
             Self::InvalidJson => item["arguments"] = json!("{"),
@@ -789,6 +808,7 @@ async fn refusal_then_native_close(close_timing: NativeCloseTiming, refusal: Ref
     let engine = conversation
         .engine::<Offline, _>(
             SchemaRefusalTransport {
+                close_before_delivery: (close_timing == NativeCloseTiming::BeforeCallDelivery).then(|| actor.clone()),
                 close_timing,
                 calls: calls.clone(),
                 successor,
@@ -819,7 +839,7 @@ async fn refusal_then_native_close(close_timing: NativeCloseTiming, refusal: Ref
         );
         tokio::pin!(run);
         let successor = match close_timing {
-            NativeCloseTiming::AfterAcknowledgement => None,
+            NativeCloseTiming::BeforeCallDelivery | NativeCloseTiming::AfterAcknowledgement => None,
             NativeCloseTiming::DuringSuccessor => {
                 let successor = tokio::select! {
                     request = successors.recv() => request.unwrap(),
@@ -869,6 +889,26 @@ async fn refusal_then_native_close(close_timing: NativeCloseTiming, refusal: Ref
             assert!(!*cancellation.borrow());
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
+    }
+    if close_timing == NativeCloseTiming::BeforeCallDelivery {
+        let issuer = store.request(&head).unwrap().unwrap().parent.unwrap();
+        assert!(store.latest_tool_surface(&issuer).unwrap().is_some());
+        let claims = store.claims_on_branch_lineage(&issuer, &host.identity().actor.0).unwrap();
+        assert_eq!(claims.len(), 1);
+        let claim = &claims[0];
+        assert_eq!(claim.operation.request, issuer);
+        assert_eq!(claim.operation.call.0, "schema");
+        assert_eq!(claim.state, harness::store::ClaimState::Settled);
+        let output = store.replay_tool_output_operation(&claim.operation).unwrap().unwrap();
+        let harness::store::TerminalOutcome::Failure(failure) = output.terminal else {
+            panic!("expected pre-dispatch refusal");
+        };
+        assert!(failure.message().contains("host request admission closed"), "{failure:?}");
+        assert!(host.retained.lock().unwrap().is_none());
+        let refusal = host.inner.output_committed(&claim.operation).await.unwrap_err();
+        assert!(refusal.contains("no issued native"), "{refusal}");
+        task.await.unwrap();
+        return;
     }
     let (operation, output, claims) = host.retained.lock().unwrap().clone().unwrap();
     assert_eq!(
