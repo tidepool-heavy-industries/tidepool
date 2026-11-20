@@ -422,9 +422,21 @@ async fn observed(root: &Path, phase: &str, suffix: &str, process: &mut Process)
 
 struct ResourceService {
     unit: String,
+    test_unit: String,
 }
 impl ResourceService {
     async fn start(root: &Path) -> Self {
+        let owner = Command::new("systemctl")
+            .args(["--user", "whoami", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            owner.status.success(),
+            "cannot identify the owning test unit: {}",
+            String::from_utf8_lossy(&owner.stderr)
+        );
+        let owner = String::from_utf8(owner.stdout).unwrap();
+        let owner = owner.trim();
         let unit = format!("restart-resource-{}.service", uuid::Uuid::new_v4());
         let mut command = Command::new("systemd-run");
         command
@@ -437,6 +449,9 @@ impl ResourceService {
             ])
             .arg(format!("--unit={unit}"))
             .arg(format!("--slice={SLICE}"))
+            // A watchdog can kill the test before its Drop implementation runs.
+            .arg(format!("--property=BindsTo={owner}"))
+            .arg(format!("--property=After={owner}"))
             .arg(format!("--setenv={ROOT}={}", root.display()))
             .arg(format!("--setenv={PHASE}=resources"));
         if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
@@ -455,7 +470,10 @@ impl ResourceService {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let service = Self { unit };
+        let service = Self {
+            unit,
+            test_unit: owner.to_owned(),
+        };
         service.ready(root).await;
         service.record(root);
         service
@@ -498,12 +516,25 @@ impl ResourceService {
                 "--user",
                 "show",
                 &self.unit,
-                "--property=MainPID,ControlGroup",
+                "--property=MainPID,ControlGroup,InvocationID,BindsTo,After",
             ])
             .output()
             .unwrap();
         assert!(output.status.success());
         let properties = String::from_utf8(output.stdout).unwrap();
+        for key in ["BindsTo=", "After="] {
+            assert!(
+                properties
+                    .lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .is_some_and(|units| units
+                        .split_whitespace()
+                        .any(|unit| unit == self.test_unit)),
+                "resource unit {} lacks {key}{}: {properties}",
+                self.unit,
+                self.test_unit,
+            );
+        }
         let pid = properties
             .lines()
             .find_map(|line| line.strip_prefix("MainPID="))
