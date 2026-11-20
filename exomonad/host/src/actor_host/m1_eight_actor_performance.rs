@@ -2,7 +2,7 @@
 
 use super::warm_cell_performance::{
     require_owned_daemon, ClientRequests, CompilerInvocation, DaemonTrace, MeasurementProfile,
-    Workload,
+    TimingFile, Workload,
 };
 use super::*;
 use harness::model::{CallId, ConversationIdentity, OperationId, RequestId};
@@ -165,7 +165,7 @@ impl EightActorTransport {
                 // Deliberately reuse these provider IDs across actors.
                 let call = format!("eight-actor-cell-{sequence}");
                 let operation = operation(&call);
-                self.clients.issue(&operation);
+                self.clients.issue_display(&operation, sequence > 0);
                 child.pending = Some(ActorCell {
                     actor: child.ordinal,
                     sequence,
@@ -267,7 +267,7 @@ async fn measure_eight_actors(profile: MeasurementProfile) {
     require_owned_daemon(&boots[0]);
     assert_eq!(boots[0]["producer"], endpoint.producer_hex());
     let epoch = boots[0]["daemon_epoch"].as_str().unwrap();
-    let clients = ClientRequests::default();
+    let clients = ClientRequests::for_profile(profile);
     tracing_subscriber::registry()
         .with(clients.layer())
         .try_init()
@@ -358,6 +358,7 @@ async fn measure_eight_actors(profile: MeasurementProfile) {
         retained_committed_display_text(&store, &root, &setup),
         "True"
     );
+    let mut timings = TimingFile::open(profile);
     let mut measured = Vec::new();
     let mut next = [0; ACTORS];
     for sequence in 0..=PER_ACTOR {
@@ -425,6 +426,7 @@ async fn measure_eight_actors(profile: MeasurementProfile) {
                 .unwrap()
                 .expect("paused measured actor has an idle native owner snapshot");
             if observed.cell.sequence > 0 {
+                timings.retain(&clients, operation);
                 let correlations = clients.requests(operation);
                 assert!(!correlations.is_empty());
                 measured.push(json!({"schema":2,"composition":"engine-store-eight-actor","runner_id":"actor_workload","actor_index":observed.cell.actor,"sequence":observed.cell.sequence - 1,"operation_id":operation,"elapsed_ns":observed.elapsed_ns,"completed":true,"displayed":true,"workload":workload.workload,"source":source,"source_digest":workload.source_digest,"daemon_epoch":epoch,"compiler_requests":correlations,"machine_owner":{"actor":actor,"session":session.0},"machine":machine,"counter_scope":"exact-session-gauges-at-display-wave"}));

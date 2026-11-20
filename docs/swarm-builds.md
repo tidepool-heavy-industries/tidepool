@@ -330,6 +330,33 @@ swarm-build just test-native //exomonad/host:exomonad_host_hosted_tests \
   --expected-count 1
 ```
 
+The scripted display workloads have separate full and minimal measurements. Both
+use the same source catalog, production HTTP/Engine/Store path, and exact
+operation-to-compiler request checks. For a low-overhead warm run use:
+
+```sh
+swarm-build --disk-growth-gib 3 -- just --set native_profile production test-native \
+  //exomonad/host:exomonad_host_latency_measurements_tests \
+  --exact actor_host::m1_host_tests::warm_cell_performance::production_engine_store_warm_display_cells_50_minimal \
+  --expected-count 1 --retain-artifacts --compiler-diagnostics off --output-dir /absolute/evidence/warm
+```
+
+The other case in this family is
+`actor_host::m1_host_tests::eight_actor_performance::production_engine_store_eight_actors_sequential_cells_minimal`.
+For detailed attribution, select the corresponding case without the `_minimal`
+suffix in `//exomonad/host:exomonad_host_measurements_tests`. Each family fixes
+its compiler trace profile. The independent `--compiler-diagnostics off`
+switch uses ordinary scratch lifetimes in either family.
+
+The full cases write `operation-timings.jsonl` in the case artifact directory.
+Each row binds the measured display's complete operation and actor execution to
+the World output's exact physical request, four workbench wall-clock boundaries,
+one preparation summary, one post-END seal, the checkout or native turn that
+owns native execution, and aggregated image registry decisions. Nested phases
+are inclusive. Thread CPU covers the observed thread. Registry decision times
+include waiting. The minimal cases retain the request identities, compiler
+lifecycle evidence and measured displays with host timing collection disabled.
+
 The runtime `durable_measurements` family requires an explicit existing absolute
 parent through `--retained-workspace /absolute/evidence/parent`. The frontend
 validates it before Buck starts, and the runner binds only that declared path

@@ -382,6 +382,25 @@ sha2-0_11_0 = { package = "sha2", version = "=0.11.0" }
         with self.assertRaisesRegex(ValueError, "must match exactly one family"):
             owner.validate_discovery(orphaned, names + numeric + [compiler])
 
+    def test_host_display_profiles_own_disjoint_cases_with_matching_runtime_inputs(self):
+        result = self.generate("--package", "exomonad-host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        def family(name):
+            rule = self.rule("exomonad/host", f"exomonad_host_{name}_tests", "tidepool_rust_test_cases")
+            return self.family_for_rule("exomonad/host", rule)
+        minimal, full = family("latency_measurements"), family("measurements")
+        self.assertEqual(minimal["env"]["TIDEPOOL_TEST_TRACE_PROFILE"], "minimal")
+        self.assertEqual(full["env"]["TIDEPOOL_TEST_TRACE_PROFILE"], "full")
+        for key in ("compiler", "isolation", "resource_env", "disposition"):
+            self.assertEqual(minimal[key], full[key])
+        self.assertEqual(minimal["compiler"], "owned-rooted")
+        low_cases = set(minimal["members"]["exact"])
+        self.assertEqual(low_cases, set(full["members"]["exclude_exact"]))
+        self.assertEqual({case.rsplit("::", 1)[0] for case in low_cases}, {
+            "actor_host::m1_host_tests::warm_cell_performance",
+            "actor_host::m1_host_tests::eight_actor_performance",
+        })
+
     def test_hosted_aliases_share_the_canonical_setup_and_only_narrow_selection(self):
         result = self.generate("--package", "exomonad-host")
         self.assertEqual(result.returncode, 0, result.stderr)

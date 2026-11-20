@@ -499,3 +499,89 @@ fn preparation_background_observations_have_a_hard_bound() {
     }));
     assert!(attempt.is_err());
 }
+
+#[test]
+fn display_measurement_filter_preserves_exact_native_and_host_owners() {
+    use tidepool_toolchain::timing::InvocationTiming;
+    fn expensive_value() -> u64 {
+        panic!("filtered field evaluated")
+    }
+    let first = operation("request-A", "/root/A");
+    let second = operation("request-B", "/root/B");
+    let setup = operation("setup", "/root");
+    for profile in [MeasurementProfile::Minimal, MeasurementProfile::Full] {
+        let clients = ClientRequests::for_profile(profile);
+        clients.issue_display(&first, true);
+        clients.issue_display(&second, true);
+        clients.issue(&setup);
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(clients.layer()),
+            || {
+                assert!(!tracing::enabled!(target:"foreign", tracing::Level::DEBUG));
+                assert_eq!(
+                    tracing::enabled!(target:"exomonad_harness::timing", tracing::Level::DEBUG),
+                    profile == MeasurementProfile::Full
+                );
+                dispatched(&first, "exec-A");
+                dispatched(&second, "exec-B");
+                dispatched(&setup, "exec-setup");
+                for (id, n) in [("exec-B", 42), ("exec-setup", 43), ("exec-A", 41)] {
+                    let span = tracing::info_span!(target:"exomonad_actor::resident_actor", "cell", execution=id);
+                    span.in_scope(|| {
+                    tracing::info!(target:"exomonad_actor::workbench_phase", phase="cell_prepare_started","workbench phase");
+                    identified(n, 1);
+                    tracing::debug!(target:"exomonad_harness::timing", output_certificate=?[0_u8;32],
+                        compile_request=%"0123456789abcdef", "checked World cell output admitted");
+                    tracing::info!(target:"exomonad_actor::workbench_phase", phase="cell_prepare_completed","workbench phase");
+                    tracing::info!(target:"exomonad_actor::workbench_phase", phase="native_item_bootstrap_started","workbench phase");
+                    InvocationTiming::start_summary("cell.prepare", "products").finish(true);
+                    InvocationTiming::start_summary("cell.seal", "seal").finish(true);
+                    let checkout = InvocationTiming::start_diagnostic_summary("runtime.resident_checkout", "run");
+                    InvocationTiming::start_diagnostic_summary("runtime.native_turn", "resolve").finish(true);
+                    checkout.finish(true);
+                    tracing::info!(target:"tidepool_codegen::image_registry", schema=1_u64,
+                        process_id=std::process::id(), image_registry=n, operation="get_or_compile",
+                        key_domain="literal_group", disposition="live_hit", outcome="ready",
+                        wall_ns=17_u64, shared_wait_ns=0_u64, shared_wait_count=0_u64, "native image registry decision");
+                    tracing::info!(target:"exomonad_actor::workbench_phase", phase="native_item_bootstrap_completed","workbench phase");
+                    tracing::debug!(target:"foreign", ignored=%expensive_value(), "ignored");
+                });
+                }
+            },
+        );
+        assert_eq!(clients.requests(&first), [invocation(41, 1)]);
+        assert_eq!(clients.requests(&second), [invocation(42, 1)]);
+        assert!(!clients.0.lock().timings.contains_key(&setup));
+        if profile == MeasurementProfile::Minimal {
+            assert!(clients.0.lock().timings.is_empty());
+            continue;
+        }
+        let path = tempfile::NamedTempFile::new().unwrap();
+        let mut output = TimingFile(Some(path.reopen().unwrap()));
+        output.retain(&clients, &first);
+        output.retain(&clients, &second);
+        let bytes = std::fs::read_to_string(path.path()).unwrap();
+        let rows = bytes
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        for (row, op, execution, registry) in [
+            (&rows[0], &first, "exec-A", 41),
+            (&rows[1], &second, "exec-B", 42),
+        ] {
+            assert_eq!(row["operation_id"], serde_json::to_value(op).unwrap());
+            let timing = &row["timing"];
+            assert_eq!(
+                timing["checked_world_request"],
+                serde_json::to_value(invocation(registry, 1)).unwrap()
+            );
+            for owner in ["prepare", "seal", "native"] {
+                assert_eq!(timing[owner]["execution"], execution);
+            }
+            assert_eq!(timing["native"]["sequence"], "runtime.resident_checkout");
+            assert_eq!(timing["image_registry"][0]["image_registry"], registry);
+            assert_eq!(timing["image_registry"][0]["count"], 1);
+        }
+    }
+}

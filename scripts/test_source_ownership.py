@@ -61,6 +61,7 @@ TEST_ONLY_MODULES = _ownership_table("modules", (
         'exomonad/host/src/actor_host/m1_cancel_performance.rs',
         'exomonad/host/src/actor_host/m1_chat_projection_tests.rs',
         'exomonad/host/src/actor_host/m1_compiler_attribution_tests.rs',
+        'exomonad/host/src/actor_host/m1_operation_timings.rs',
         'exomonad/host/src/actor_host/m1_eight_actor_performance.rs',
         'exomonad/host/src/actor_host/m1_request_reload_tests.rs',
         'exomonad/host/src/actor_host/m1_warm_cell_performance.rs',

@@ -316,6 +316,19 @@ fn matches_selection(
             .is_none_or(|wanted| Some(wanted) == call)
 }
 impl InvocationSummary {
+    /// Parse a live measurement through the same bounded schema as a saved host trace.
+    #[cfg(test)]
+    pub(crate) fn from_measurement_fields(fields: &str, execution: &str) -> Result<Self, String> {
+        let span = serde_json::json!({"name":"cell", "execution":execution});
+        let row = format!(r#"{{"fields":{fields},"span":{span}}}"#);
+        let record =
+            serde_json::from_str(&row).map_err(|error| format!("measurement row: {error}"))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?;
+        Self::read(&record, now.as_millis() as u64, "host".into())
+    }
+
     fn read(record: &Record<'_>, at_unix_ms: u64, source: String) -> Result<Self, String> {
         let f = &record.fields;
         let number = |key: &str| {

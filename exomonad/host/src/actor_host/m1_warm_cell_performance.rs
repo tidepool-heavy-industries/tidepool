@@ -28,6 +28,11 @@ impl MeasurementProfile {
     }
 }
 
+#[path = "m1_operation_timings.rs"]
+mod operation_timings;
+use operation_timings::OperationTimings;
+pub(super) use operation_timings::TimingFile;
+
 const WARM_UP: usize = 10;
 const MEASURED: usize = 50;
 const MAX_PENDING_PREPARATION: usize = 128;
@@ -118,15 +123,35 @@ struct CompilerAttribution {
     executions: HashMap<String, OperationId>,
     requests: HashMap<OperationId, Vec<CompilerInvocation>>,
     owners: HashMap<(String, u64, u64), OperationId>,
+    collect_timings: bool,
+    timings: HashMap<OperationId, OperationTimings>,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct ClientRequests(Arc<Mutex<CompilerAttribution>>);
 
 impl ClientRequests {
+    pub(super) fn for_profile(profile: MeasurementProfile) -> Self {
+        Self(Arc::new(Mutex::new(CompilerAttribution {
+            collect_timings: profile == MeasurementProfile::Full,
+            ..Default::default()
+        })))
+    }
+
+    pub(super) fn issue_display(&self, operation: &OperationId, measured: bool) {
+        self.issue(operation);
+        let mut state = self.0.lock();
+        if measured && state.collect_timings {
+            state
+                .timings
+                .insert(operation.clone(), OperationTimings::default());
+        }
+    }
+
     pub(super) fn layer(&self) -> impl tracing_subscriber::Layer<tracing_subscriber::Registry> {
+        let collect_timings = self.0.lock().collect_timings;
         self.clone()
-            .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+            .with_filter(tracing_subscriber::filter::filter_fn(move |meta| {
                 let fields = meta.fields();
                 match meta.target() {
                     "exomonad_actor::resident_actor" => {
@@ -145,6 +170,24 @@ impl ClientRequests {
                             && fields.field("admission_id").is_some()
                             && fields.field("request_ordinal").is_some()
                             && fields.field("compile_request").is_some()
+                    }
+                    "exomonad_harness::timing" if collect_timings => {
+                        // InvocationTiming checks INFO/DEBUG interest before installing its scoped counters.
+                        (!meta.is_span() && !meta.is_event())
+                            || (meta.is_event()
+                                && (fields.field("timing_kind").is_some()
+                                    || (fields.field("output_certificate").is_some()
+                                        && fields.field("compile_request").is_some())))
+                    }
+                    "exomonad_actor::workbench_phase" if collect_timings => {
+                        meta.is_event()
+                            && fields.field("phase").is_some()
+                            && fields.field("step").is_none()
+                    }
+                    "tidepool_codegen::image_registry" if collect_timings => {
+                        meta.is_event()
+                            && fields.field("shared_wait_ns").is_some()
+                            && fields.field("disposition").is_some()
                     }
                     _ => false,
                 }
@@ -202,6 +245,30 @@ where
         event: &tracing::Event<'_>,
         context: tracing_subscriber::layer::Context<'_, S>,
     ) {
+        if matches!(
+            event.metadata().target(),
+            "exomonad_harness::timing"
+                | "tidepool_codegen::image_registry"
+                | "exomonad_actor::workbench_phase"
+        ) {
+            let execution = context.event_scope(event).and_then(|mut scope| {
+                scope.find_map(|ancestor| ancestor.extensions().get::<CellExecution>().cloned())
+            });
+            if let Some(execution) = execution {
+                let operation = {
+                    let state = self.0.lock();
+                    state
+                        .executions
+                        .get(&execution.0)
+                        .filter(|op| state.timings.contains_key(*op))
+                        .cloned()
+                };
+                if let Some(operation) = operation {
+                    operation_timings::record(self, operation, &execution.0, event);
+                }
+            }
+            return;
+        }
         let mut fields = TraceFields::default();
         event.record(&mut fields);
         let message = fields.0.get("message").map(String::as_str);
@@ -400,7 +467,7 @@ impl WarmTransport {
                     request: request_id.clone(),
                     call: CallId(call_id.clone()),
                 };
-                self.clients.issue(&operation);
+                self.clients.issue_display(&operation, sequence >= WARM_UP);
                 *self.pending.lock() = Some(PendingCell {
                     sequence,
                     operation,
@@ -902,7 +969,7 @@ async fn measure_warm_display_cells(profile: MeasurementProfile) {
     let epoch = startup["daemon_epoch"].as_str().unwrap().to_owned();
     let daemon_pid = startup["daemon_pid"].clone();
     assert!(daemon_pid.as_u64().is_some_and(|pid| pid > 0));
-    let clients = ClientRequests::default();
+    let clients = ClientRequests::for_profile(profile);
     tracing_subscriber::registry()
         .with(clients.layer())
         .with((profile == MeasurementProfile::Full).then(|| {
@@ -1006,6 +1073,7 @@ async fn measure_warm_display_cells(profile: MeasurementProfile) {
         fixture.context.actor.identity(),
     );
     let mut workers: HashMap<u64, HashSet<usize>> = HashMap::new();
+    let mut timings = TimingFile::open(profile);
     for sequence in 0..WARM_UP + MEASURED {
         let observation = tokio::time::timeout(Duration::from_secs(300), observations.recv()).await;
         if observation.is_err() {
@@ -1061,6 +1129,7 @@ async fn measure_warm_display_cells(profile: MeasurementProfile) {
             )
             .await;
         if measured {
+            timings.retain(&clients, operation);
             for request in completion.foreground {
                 workers
                     .entry(request["worker_pid"].as_u64().unwrap())
