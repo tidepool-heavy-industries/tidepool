@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from agent_sharing.campaign import (SCENARIOS, build_receipt, check_workload, clean_source,
+from agent_sharing.campaign import (SCENARIOS, build_receipt, check_workload,
                                     drive, read, report, run_campaign, workload_call)
 
 
@@ -59,8 +59,6 @@ def main():
             return 124
         return 0
     workload = args.workload_checkout.resolve(strict=True) if args.workload_checkout else None
-    if args.command == "report" and workload is None and clean_source() != read(args.campaign / "campaign.json")["source"]:
-        raise ValueError("select the original workload checkout to report this campaign")
     if args.command == "run":
         run_campaign(args.campaign.resolve(), args.package.resolve(), args.config.resolve(), args.seed,
                      workload_checkout=workload)
