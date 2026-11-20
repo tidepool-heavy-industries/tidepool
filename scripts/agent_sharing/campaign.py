@@ -513,17 +513,28 @@ def report(campaign, *, workload_checkout=None):
         check_workload(workload_checkout, manifest)
         check_campaign_package(campaign, manifest)
         policy = workload_call(workload_checkout, manifest["source"], "policy", manifest["seed"])
-        campaign_evidence(campaign, manifest, expected_slots=policy["slots"])
+        stored = campaign_evidence(campaign, manifest, expected_slots=policy["slots"])
         summary = workload_call(workload_checkout, manifest["source"], "report", campaign)
         check_workload(workload_checkout, manifest)
         for row in summary['slots']:
             root = campaign / 'trials' / row['slot']
-            if (root / 'capacity.json').exists():
+            capacity = root / 'capacity.json'
+            if not row["passed"] and not capacity.exists():
+                continue
+            admission = read(campaign / 'admissions' / (row['slot'] + '.json'))
+            if row["passed"]:
+                original = stored[row["slot"]]
+                if not original or not original["passed"] or row.get("run_id") != original["run_id"]:
+                    raise ValueError(f"{row['slot']}: frozen pass differs from the stored attempt")
+                checked = reported_attempt(root, admission, original)
+                if not checked["passed"]:
+                    raise ValueError(f"{row['slot']}: frozen pass lacks original evidence: "
+                                     f"{checked.get('workspace_error') or checked['attempt_stop'].get('reason')}")
+            if capacity.exists():
                 from .evidence import EVIDENCE_ERRORS, capacity_evidence
-                admission = read(campaign / 'admissions' / (row['slot'] + '.json'))
                 try:
                     proof = capacity_evidence(root, admission)
-                    if proof != read(root / 'capacity.json'):
+                    if proof != read(capacity):
                         raise ValueError("recorded capacity differs from current host evidence")
                     row['latest_capacity'] = proof
                 except EVIDENCE_ERRORS as error:

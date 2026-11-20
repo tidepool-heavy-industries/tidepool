@@ -236,6 +236,15 @@ class CampaignTests(unittest.TestCase):
             campaign.write(file, {k: v for k, v in original.items() if k != "attempt_stop"})
             with self.assertRaisesRegex(ValueError, "generations"):
                 campaign.report(root, workload_checkout=checkout)
+            campaign.write(file, {**original,
+                "verification": {**original["verification"], "host_generation": 2},
+                "attempt_stop": {**original["attempt_stop"], "host_generation": 2}})
+            with self.assertRaisesRegex(ValueError, "frozen pass lacks original evidence"):
+                campaign.report(root, workload_checkout=checkout)
+            campaign.write(file, original)
+            Path(original["attempt_stop"]["host_shutdown_receipt"]).unlink()
+            with self.assertRaisesRegex(ValueError, "frozen pass lacks original evidence"):
+                campaign.report(root, workload_checkout=checkout)
 
     def test_report_rechecks_the_staged_revision_for_a_recorded_pass(self):
         with tempfile.TemporaryDirectory() as temp:
