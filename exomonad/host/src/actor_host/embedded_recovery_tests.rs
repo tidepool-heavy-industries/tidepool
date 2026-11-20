@@ -34,6 +34,12 @@ const PROCESS_TEST: &str =
     "actor_host::embedded_recovery_tests::process_helpers::production_recovery_process";
 const SECRET: &str = "offline-production-recovery-secret-is-long-enough";
 
+#[derive(Clone, Copy)]
+enum RecoveryObservation {
+    Cell(&'static str),
+    Status(&'static str),
+}
+
 struct RecoveryTransport {
     root: PathBuf,
     phase: String,
@@ -107,30 +113,37 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                 serde_json::to_vec(&request).unwrap(),
             )
             .unwrap();
-            let sources: &[(&str, &str)] = if self.phase == "coherent-original" {
+            use RecoveryObservation::{Cell, Status};
+            let sources: &[(&str, RecoveryObservation)] = if self.phase == "coherent-original" {
                 &[
                     (
                         "stage-b",
-                        include_str!("fixtures/coherent_recovery_stage_b.hs"),
+                        Cell(include_str!("fixtures/coherent_recovery_stage_b.hs")),
                     ),
                     (
                         "publish-b",
-                        include_str!("fixtures/coherent_recovery_publish_b.hs"),
+                        Cell(include_str!("fixtures/coherent_recovery_publish_b.hs")),
                     ),
                     (
                         "bind-b",
-                        include_str!("fixtures/coherent_recovery_bind_b.hs"),
+                        Cell(include_str!("fixtures/coherent_recovery_bind_b.hs")),
                     ),
+                    ("original-heap", Status("recovery")),
                 ]
             } else {
-                &[(
-                    "observe-b",
-                    include_str!("fixtures/coherent_recovery_observe_b.hs"),
-                )]
+                &[
+                    ("before-values", Status("recovery")),
+                    (
+                        "observe-b",
+                        Cell(include_str!("fixtures/coherent_recovery_observe_b.hs")),
+                    ),
+                    ("after-values", Status("recovery")),
+                    ("live-values", Status("bindings")),
+                ]
             };
             assert!(count <= sources.len() + 1);
             if count > 1 {
-                let previous = sources[count - 2].0;
+                let (previous, observation) = sources[count - 2];
                 let item = request
                     .input
                     .iter()
@@ -141,7 +154,9 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                 let output: serde_json::Value =
                     serde_json::from_str(item.0["output"].as_str().unwrap()).unwrap();
                 assert_eq!(output["status"], "committed", "{output}");
-                self.assert_authored_value(&output, "True");
+                if matches!(observation, Cell(_)) {
+                    self.assert_authored_value(&output, "True");
+                }
                 std::fs::write(
                     self.root.join(format!("{}.{previous}.json", self.phase)),
                     serde_json::to_vec(&output).unwrap(),
@@ -149,11 +164,15 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                 .unwrap();
             }
             let items = if count <= sources.len() {
-                let (call, source) = sources[count - 1];
+                let (call, observation) = sources[count - 1];
+                let (name, args) = match observation {
+                    Cell(source) => (exomonad_actor::HASKELL_TOOL, json!({"source":source})),
+                    Status(view) => ("status", json!({"view":view})),
+                };
                 vec![super::test_campaign::scripted_tool_call(
                     call,
-                    exomonad_actor::HASKELL_TOOL,
-                    harness::item::ToolInput::Function(json!({"source":source})),
+                    name,
+                    harness::item::ToolInput::Function(args),
                 )]
             } else {
                 std::fs::write(self.root.join(format!("{}.settled", self.phase)), "settled")
@@ -1208,15 +1227,14 @@ async fn coherent_recovery_history(fault: InstallerFault) {
     let transferred_records =
         exomonad_actor::ActorRecoveryJournal::read_observed(&run.join("actor-lifecycle.v2.jsonl"))
             .unwrap();
-    let transferred_b = exomonad_actor::RootStartupManifestPin::capture_for_actor(
-        &run.join("recovery.sqlite"),
-        &persisted_root_owner(&transferred_records, actor_b),
-    )
-    .unwrap();
-    assert_eq!(
-        transferred_b.public_owner.surface_root, selected_b.public_owner.surface_root,
-        "cold ownership transfer preserves B's exact declaration and binding-winner content"
-    );
+    let admitted = transferred_records
+        .iter()
+        .find(|row| row.admission.actor == actor_b)
+        .and_then(|row| row.startup.as_ref())
+        .expect("recovered root startup intent");
+    assert_eq!(admitted.manifest_predecessor, Some(actor_a));
+    assert_eq!(admitted.manifest.as_ref(), Some(&selected_b),
+        "startup transfers the predecessor's exact B state before publishing this heap's live scope");
     assert!(!root.join("coherent-recovered.calls").exists());
     assert_eq!(
         std::fs::read_to_string(root.join("project/initializer-count.txt")).unwrap(),
@@ -1225,6 +1243,54 @@ async fn coherent_recovery_history(fault: InstallerFault) {
     input(resumed["address"].as_str().unwrap(), &identity_b, None).await;
     cell_settled(root, "coherent-recovered", &mut recovered).await;
     settled_frontier(root, &identity_b).await;
+    let status = |phase_and_call: &str| {
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join(format!("{phase_and_call}.json"))).unwrap(),
+        )
+        .unwrap();
+        receipt["items"][0]["output"].as_str().unwrap().to_owned()
+    };
+    let original = status("coherent-original.original-heap");
+    let issued_session: u64 = original
+        .lines()
+        .next()
+        .unwrap()
+        .split(';')
+        .find_map(|field| field.trim().strip_prefix("successor_session="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let loss = |report: &str| -> u64 {
+        let prefix = format!("unavailable binding bOnly session {issued_session} variable ");
+        let variables: Vec<u64> = report
+            .lines()
+            .filter_map(|line| line.strip_prefix(&prefix))
+            .map(|number| number.parse().unwrap())
+            .collect();
+        assert_eq!(
+            variables.len(),
+            1,
+            "one retained bOnly winner from the crashed heap: {report}"
+        );
+        variables[0]
+    };
+    assert_eq!(
+        loss(&status("coherent-recovered.before-values")),
+        loss(&status("coherent-recovered.after-values"))
+    );
+    let bindings = status("coherent-recovered.live-values");
+    let names: Vec<_> = bindings
+        .lines()
+        .filter_map(|line| line.trim().split_once(" :: ").map(|(name, _)| name))
+        .collect();
+    assert!(
+        names.contains(&"marker"),
+        "the recovered cell published its own heap binding: {bindings}"
+    );
+    assert!(
+        !names.contains(&"bOnly"),
+        "the predecessor heap value is unavailable live: {bindings}"
+    );
     let request_recovered: harness::transport::ResponsesRequest = serde_json::from_slice(
         &std::fs::read(root.join("coherent-recovered.request-1.json")).unwrap(),
     )
