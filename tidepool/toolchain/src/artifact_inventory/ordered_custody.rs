@@ -28,10 +28,10 @@ impl ArtifactView {
     pub(super) fn retain_publication_birth(&self, birth: &Self) -> Result<Self, CompileError> {
         let issued = birth.selection_snapshot();
         let current = self.selection_snapshot();
-        if Arc::ptr_eq(issued, current) {
+        if Arc::ptr_eq(&self.lease, &birth.lease) {
             return Ok(self.clone());
         }
-        {
+        if Arc::ptr_eq(&self.lease.inventory.0, &birth.lease.inventory.0) {
             let state = self.lease.inventory.0.lock().expect("inventory lock");
             let owned = &self.read_projection(&state).nodes;
             if issued

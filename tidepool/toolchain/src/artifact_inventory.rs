@@ -11134,6 +11134,15 @@ mod tests {
         payloads.insert(child.descriptor.id, Arc::new(incompatible));
         let incompatible = altered(live.selection_snapshot().as_ref().clone(), payloads);
         assert!(accepted.validate_issued_merge(&incompatible).is_err());
+        let selected = accepted.capture_graph_selection();
+        accepted.retain_publication_birth(&live).unwrap();
+        assert!(matches!(
+            accepted.retain_publication_birth(&incompatible),
+            Err(CompileError::ArtifactInventory(error))
+                if matches!(error.failure, ArtifactInventoryFailure::MetadataConflict { artifact }
+                    if artifact == child.descriptor.id)
+        ));
+        assert_eq!(accepted.capture_graph_selection(), selected);
     }
 
     #[test]
