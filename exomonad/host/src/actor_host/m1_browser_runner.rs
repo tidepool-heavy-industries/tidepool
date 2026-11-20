@@ -84,7 +84,7 @@ fn final_answer(text: &str) -> harness::item::Item {
 }
 
 fn real_cell_committed_display_reference(item: &harness::item::Item) -> bool {
-    if item.0["type"] != "custom_tool_call_output" || item.0["call_id"] != "browser-real-cell" {
+    if item.0["type"] != "function_call_output" || item.0["call_id"] != "browser-real-cell" {
         return false;
     }
     item.0["output"]
@@ -124,7 +124,7 @@ fn validate_completed_replies(input: &[harness::item::Item]) -> Result<(), Brows
             continue;
         };
         let matches = match (item.0["type"].as_str(), call_id) {
-            (Some("custom_tool_call_output"), "browser-real-cell") => {
+            (Some("function_call_output"), "browser-real-cell") => {
                 real_cell_committed_display_reference(item)
             }
             (Some("function_call_output"), "browser-typed-first") => {
@@ -243,7 +243,7 @@ impl BrowserTransport {
             );
         }
         for item in request.input.iter().filter(|item| {
-            item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == "browser-real-cell"
+            item.0["type"] == "function_call_output" && item.0["call_id"] == "browser-real-cell"
         }) {
             let response = item.0["output"]
                 .as_str()
@@ -278,10 +278,7 @@ impl BrowserTransport {
                 state.raw_issued = true;
                 (
                     "raw_input",
-                    harness::item::Item(json!({
-                        "type":"custom_tool_call", "name":"haskell",
-                        "call_id":"browser-real-cell", "input":"_ <- display (40 + 2 :: Int)"
-                    })),
+                    haskell_call("browser-real-cell", "_ <- display (40 + 2 :: Int)"),
                 )
             } else if !state.raw_completed && result_present {
                 state.raw_completed = true;
@@ -315,12 +312,10 @@ impl BrowserTransport {
                 state.cancel_issued = true;
                 (
                     "cancel_input",
-                    harness::item::Item(json!({
-                        "type":"custom_tool_call", "name":"haskell",
-                        "call_id":"browser-cancellable-cell",
-                        "async":true,
-                        "input":"do { sleep (seconds 30); _ <- display (99 :: Int); pure () }"
-                    })),
+                    haskell_call(
+                        "browser-cancellable-cell",
+                        "do { sleep (seconds 30); _ <- display (99 :: Int); pure () }",
+                    ),
                 )
             } else if state.cancel_issued && !state.continued && contains_input(CONTINUE_INPUT) {
                 state.continued = true;
@@ -347,20 +342,19 @@ impl BrowserTransport {
             };
             (format!("browser-request-{}", state.requests), phase, item)
         };
-        let required_kind = match item.0["type"].as_str() {
-            Some("custom_tool_call") => Some("custom"),
-            Some("function_call") => Some("function"),
-            _ => None,
-        };
-        if let Some(kind) = required_kind {
+        if item.0.get("call_id").is_some() {
+            harness::transport::ToolEncodingProfile::FunctionResults
+                .validate_invocation_item(&item)
+                .map_err(|error| {
+                    BrowserReplyFailure::Protocol(format!("browser scripted {phase} call: {error}"))
+                })?;
             if !request.tools.iter().any(|tool| {
-                tool["type"] == kind
+                tool["type"] == "function"
                     && tool["name"] == item.0["name"]
-                    && (kind != "function" || tool["strict"] == true)
-                    && (item.0["async"] != true || tool["async"] == true)
+                    && tool["strict"] == true
             }) {
                 return Err(BrowserReplyFailure::Protocol(format!(
-                    "browser scripted {phase} call requires installed {kind} tool {} with its selected execution mode in its issuing request",
+                    "browser scripted {phase} call requires installed strict function {} in its issuing request",
                     item.0["name"],
                 )));
             }
@@ -536,7 +530,7 @@ fn committed_browser_display(
     let call = harness::model::CallId("browser-real-cell".into());
     let replies = input
         .iter()
-        .filter(|item| item.0["type"] == "custom_tool_call_output" && item.0["call_id"] == call.0)
+        .filter(|item| item.0["type"] == "function_call_output" && item.0["call_id"] == call.0)
         .collect::<Vec<_>>();
     let [reply] = replies.as_slice() else {
         return Err("raw display barrier must retain exactly one original call reply".into());
@@ -1024,7 +1018,7 @@ fn browser_request(input: Vec<harness::item::Item>) -> ResponsesRequest {
         input,
         instructions: String::new(),
         tools: vec![
-            json!({"type":"custom", "name":"haskell"}),
+            json!({"type":"function", "name":"haskell", "strict":true}),
             json!({"type":"function", "name":"probe", "strict":true}),
         ]
         .into(),
@@ -1055,7 +1049,7 @@ async fn browser_transport_failure_reaches_runner_with_original_operation() {
         let next = RequestId("next-request".into());
         let mut inputs = vec![vec![harness::item::Item(json!({"content":RAW_INPUT}))]];
         if typed {
-            inputs.push(vec![harness::item::Item(json!({"type":"custom_tool_call_output", "call_id":"browser-real-cell", "output":super::super::hosted_test_context::committed_display_response_fixture("42").to_string()}))]);
+            inputs.push(vec![harness::item::Item(json!({"type":"function_call_output", "call_id":"browser-real-cell", "output":super::super::hosted_test_context::committed_display_response_fixture("42").to_string()}))]);
             inputs.push(vec![harness::item::Item(json!({"content":TYPED_INPUT}))]);
         }
         for input in inputs {
@@ -1070,10 +1064,10 @@ async fn browser_transport_failure_reaches_runner_with_original_operation() {
             let (result, ()) = tokio::join!(produce, consume);
             assert!(result.is_ok());
         }
-        let (kind, call) = if typed {
-            ("function_call_output", "browser-typed-first")
+        let call = if typed {
+            "browser-typed-first"
         } else {
-            ("custom_tool_call_output", "browser-real-cell")
+            "browser-real-cell"
         };
         let output = if typed {
             json!({"status":"completed","total":1,"nextIndex":1,"items":[{"status":"committed","output":"41"}]}).to_string()
@@ -1081,7 +1075,7 @@ async fn browser_transport_failure_reaches_runner_with_original_operation() {
             json!({"error":"compile failed"}).to_string()
         };
         let request = browser_request(vec![harness::item::Item(
-            json!({"type":kind,"call_id":call,"output":output}),
+            json!({"type":"function_call_output","call_id":call,"output":output}),
         )]);
         let (result, failure) = tokio::time::timeout(Duration::from_secs(1), async {
             tokio::join!(transport.create_for_request(request, Some(&next)), async {
@@ -1168,7 +1162,7 @@ async fn browser_barrier_preserves_progress_identity_and_teardown() {
         (vec![], "raw_wait"),
         (
             vec![harness::item::Item(
-                json!({"type":"custom_tool_call_output","call_id":"browser-cancellable-cell","output":"cancelled"}),
+                json!({"type":"function_call_output","call_id":"browser-cancellable-cell","output":"cancelled"}),
             )],
             "raw_wait",
         ),
@@ -1249,14 +1243,14 @@ async fn browser_barrier_preserves_progress_identity_and_teardown() {
 
 #[test]
 fn completed_browser_replies_report_bad_raw_receipts_and_wrong_typed_results() {
-    for (kind, call_id) in [
-        ("custom_tool_call_output", "browser-real-cell"),
-        ("function_call_output", "browser-typed-first"),
-        ("function_call_output", "browser-typed-second"),
+    for call_id in [
+        "browser-real-cell",
+        "browser-typed-first",
+        "browser-typed-second",
     ] {
         for output in [
             json!({"error":"native custody requires identical certified inputs", "failure":{"phase":"compile"}}).to_string(),
-            if kind == "custom_tool_call_output" {
+            if call_id == "browser-real-cell" {
                 let mut receipt = super::super::hosted_test_context::committed_display_response_fixture("41");
                 receipt["items"][0]["operations"][0]["displayPublication"]["status"] = json!("notPublished");
                 receipt.to_string()
@@ -1266,7 +1260,7 @@ fn completed_browser_replies_report_bad_raw_receipts_and_wrong_typed_results() {
             "not a JSON response".to_owned(),
         ] {
             let input = [harness::item::Item(json!({
-                "type":kind, "call_id":call_id, "output":output,
+                "type":"function_call_output", "call_id":call_id, "output":output,
             }))];
             let failure = validate_completed_replies(&input).unwrap_err().to_string();
             assert!(failure.contains(call_id));
@@ -1279,22 +1273,20 @@ fn completed_browser_replies_report_bad_raw_receipts_and_wrong_typed_results() {
 fn browser_reply_observation_allows_pending_and_successful_calls() {
     let mut input = vec![
         final_answer("Waiting for the resident cell."),
+        haskell_call("browser-real-cell", "pending"),
         harness::item::Item(json!({
-            "type":"custom_tool_call", "call_id":"browser-real-cell", "input":"pending",
-        })),
-        harness::item::Item(json!({
-            "type":"custom_tool_call_output", "call_id":"browser-cancellable-cell", "output":"cancelled",
+            "type":"function_call_output", "call_id":"browser-cancellable-cell", "output":"cancelled",
         })),
     ];
     assert!(validate_completed_replies(&input).is_ok());
-    for (kind, call_id, expected) in [
-        ("custom_tool_call_output", "browser-real-cell", "42"),
-        ("function_call_output", "browser-typed-first", "42"),
-        ("function_call_output", "browser-typed-second", "43"),
+    for (call_id, expected) in [
+        ("browser-real-cell", "42"),
+        ("browser-typed-first", "42"),
+        ("browser-typed-second", "43"),
     ] {
         input.push(harness::item::Item(json!({
-            "type":kind, "call_id":call_id,
-            "output": if kind == "custom_tool_call_output" {
+            "type":"function_call_output", "call_id":call_id,
+            "output": if call_id == "browser-real-cell" {
                 super::super::hosted_test_context::committed_display_response_fixture(expected).to_string()
             } else {
                 json!({"status":"completed", "total":1, "nextIndex":1,
@@ -1311,14 +1303,14 @@ fn browser_reply_observation_allows_pending_and_successful_calls() {
         .remove("text");
     response["items"][0]["operations"][0]["display"]["textSource"] = json!("/items/0/output");
     let pointer = harness::item::Item(
-        json!({"type":"custom_tool_call_output", "call_id":"browser-real-cell", "output":response.to_string()}),
+        json!({"type":"function_call_output", "call_id":"browser-real-cell", "output":response.to_string()}),
     );
     assert!(validate_completed_replies(&[pointer]).is_ok());
     for path in ["/items/0/missing", "/items/0/operations"] {
         let mut malformed = response.clone();
         malformed["items"][0]["operations"][0]["display"]["textSource"] = json!(path);
         let item = harness::item::Item(
-            json!({"type":"custom_tool_call_output", "call_id":"browser-real-cell", "output":malformed.to_string()}),
+            json!({"type":"function_call_output", "call_id":"browser-real-cell", "output":malformed.to_string()}),
         );
         assert!(validate_completed_replies(&[item]).is_err());
     }
