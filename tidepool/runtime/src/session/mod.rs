@@ -868,7 +868,7 @@ impl CertifiedPublication {
     }
     pub fn stage(self) -> Result<StagedPublicManifest, SessionError> {
         let mut ticket = match &self {
-            Self::Bindings(base) => base.clone().stage_materialized(None)?,
+            Self::Bindings(base) => base.clone().stage_materialized(None, &[])?,
             Self::Declarations(accepted) => accepted.stage_materialized()?,
         };
         ticket.certified = self;
@@ -1030,6 +1030,7 @@ impl PublicManifestBase {
     fn stage_materialized(
         self,
         context: Option<recovery::PreparedCompilerContext>,
+        declared_names: &[String],
     ) -> Result<StagedPublicManifest, SessionError> {
         let target = match &self.target {
             PublicPublicationBaseline::Ephemeral => StagedPublicationTarget::Ephemeral,
@@ -1050,16 +1051,10 @@ impl PublicManifestBase {
                     .epoch
                     .checked_add(1)
                     .ok_or(SessionError::WrongPublicManifestTicket)?;
-                surface.set_visibility(
-                    self.final_bindings.iter().cloned().map(|(name, id)| {
-                        recovery::RecoveryPublicBinding {
-                            name,
-                            owner: recovery::RecoveryBindingId {
-                                session: self.session.0,
-                                variable: id.raw(),
-                            },
-                        }
-                    }),
+                surface.set_live_visibility(
+                    self.session,
+                    &self.final_bindings,
+                    declared_names,
                     self.final_source_instances.clone(),
                 );
                 let mut candidate = graph.candidate();

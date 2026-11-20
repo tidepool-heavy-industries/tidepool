@@ -259,6 +259,119 @@ fn library(id: u64, recovery: &RecoveryFixture, include: &[PathBuf]) -> SessionL
 }
 
 #[test]
+fn recovered_binding_losses_follow_subsequent_public_winners() {
+    use super::world_cell_test_support::bootstrap_public_world_for;
+
+    tidepool_testing::eval_harness::require_extract();
+    let effects = TestEffectSurface::minimal(&[]).unwrap();
+    let durable = tempfile::tempdir().unwrap();
+    let recovery = RecoveryFixture::create(durable.path());
+    let owner = owner(1);
+    let mut original = recovery_world(
+        library(4431, &recovery, effects.include_paths()),
+        &effects,
+        Some(owner.clone()),
+    );
+    let execution = begin_recovery_execution(&mut original);
+    complete_recovery_cell(
+        &mut original,
+        &execution,
+        "seedValue :: Int\nseedValue = 17\nstillLost <- pure seedValue\nnewValue <- pure seedValue\nnewDecl <- pure seedValue",
+    );
+    publish_recovery_world(&mut original, &execution, owner.clone());
+    let original_loss = |name: &str| UnavailableBinding {
+        name: name.to_owned(),
+        session: original.resident.state.lib().session_id().0,
+        variable: original
+            .resident
+            .current_binding_in(original.source.scope(), name)
+            .unwrap()
+            .0
+            .raw(),
+    };
+    let still_lost = original_loss("stillLost");
+    let replaced_value = original_loss("newValue");
+    let replaced_decl = original_loss("newDecl");
+    drop(execution);
+    drop(original);
+    let reopened = RecoveryFixture::reopen(recovery.owner.clone());
+    let mut persistent = PersistentSession::new(
+        Some(library(4432, &reopened, effects.include_paths())),
+        1024 * 1024,
+    );
+    let scope = persistent.recover_public_scope(&owner).unwrap();
+    assert!(persistent
+        .public_visibility_snapshot_in(scope)
+        .unwrap()
+        .bindings
+        .is_empty());
+    let mut resident =
+        ResidentSession::from_persistent_for_test(frunk::HNil, EmptyOutput, persistent);
+    let source = resident
+        .adopt_initial_notebook_scope_with_source(scope, None)
+        .unwrap();
+    let recipe = super::world_cell_test_support::InputRecipe::capture(
+        effects.preamble().to_owned(),
+        effects.row().to_owned(),
+        effects.include_paths().to_vec(),
+    );
+    resident
+        .set_run_context(SessionRunContext {
+            lexical_scope: scope,
+            ..SessionRunContext::ROOT
+        })
+        .unwrap();
+    bootstrap_public_world_for(&mut resident, &recipe, &source, Some(&owner));
+    assert_eq!(
+        resident
+            .declaration_recovery_report()
+            .unwrap()
+            .unavailable_bindings,
+        [replaced_decl, replaced_value, still_lost.clone()]
+    );
+    let mut successor = RecoveryWorld {
+        resident,
+        source,
+        recipe,
+    };
+    let execution = begin_recovery_execution(&mut successor);
+    complete_recovery_cell(
+        &mut successor,
+        &execution,
+        "newDecl :: Int\nnewDecl = 23\nnewValue <- pure (newDecl + 1)",
+    );
+    publish_recovery_world(&mut successor, &execution, owner);
+    assert_eq!(
+        successor
+            .resident
+            .declaration_recovery_report()
+            .unwrap()
+            .unavailable_bindings,
+        [still_lost.clone()]
+    );
+    let new_loss = UnavailableBinding {
+        name: "newValue".into(),
+        session: successor.resident.state.lib().session_id().0,
+        variable: successor
+            .resident
+            .current_binding_in(scope, "newValue")
+            .unwrap()
+            .0
+            .raw(),
+    };
+    drop(execution);
+    drop(successor);
+    let third = RecoveryFixture::reopen(recovery.owner.clone());
+    assert_eq!(
+        library(4433, &third, effects.include_paths())
+            .declaration_recovery_report()
+            .unwrap()
+            .unavailable_bindings,
+        [new_loss, still_lost]
+    );
+}
+
+#[test]
 fn recovered_owner_validation_checks_the_current_domain_without_minting_scopes() {
     let durable = tempfile::tempdir().unwrap();
     let recovery = RecoveryFixture::create(durable.path());

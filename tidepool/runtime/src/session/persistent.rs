@@ -3741,23 +3741,12 @@ impl PersistentSession {
         let installing_context = context
             .as_ref()
             .map(|context| super::recovery::ScopedCompilerContext::new(context.exact().clone()));
-        let bindings = snapshot
-            .bindings
-            .iter()
-            .map(|(name, id)| super::recovery::RecoveryPublicBinding {
-                name: name.clone(),
-                owner: super::recovery::RecoveryBindingId {
-                    session: lib.id.0,
-                    variable: id.raw(),
-                },
-            })
-            .collect::<Vec<_>>();
         let sources = self.recovery_source_instances(snapshot.source_instances.iter().cloned())?;
         let mut surface = previous
             .as_ref()
             .map(|s| (**s).clone())
             .unwrap_or_else(|| super::recovery::RecoveryPublicSurface::empty(owner.clone()));
-        surface.set_visibility(bindings, sources);
+        surface.set_live_visibility(lib.id, &snapshot.bindings, &[], sources);
         surface.declaration_root =
             (snapshot.declaration_tip.0 > 0).then_some(snapshot.declaration_tip);
         surface.context_root = context_root;
@@ -4163,19 +4152,10 @@ impl PersistentSession {
         replacement.initial_facades = lib
             .initial_facades_in(scope)
             .map(|selected| selected.references().to_vec());
-        let bindings = current
-            .bindings
-            .iter()
-            .map(|(name, id)| super::recovery::RecoveryPublicBinding {
-                name: name.clone(),
-                owner: super::recovery::RecoveryBindingId {
-                    session: lib.id.0,
-                    variable: id.raw(),
-                },
-            })
-            .collect::<Vec<_>>();
-        replacement.set_visibility(
-            bindings,
+        replacement.set_live_visibility(
+            lib.id,
+            &current.bindings,
+            &[],
             self.recovery_source_instances(current.source_instances.iter().cloned())?,
         );
         let mut candidate = graph.candidate();

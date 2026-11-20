@@ -453,16 +453,10 @@ impl PersistentSession {
             replacement.initial_facades = lib
                 .initial_facades_in(scope)
                 .map(|selected| selected.references().to_vec());
-            replacement.set_visibility(
-                pending.admitted.bindings.iter().map(|(name, id)| {
-                    super::recovery::RecoveryPublicBinding {
-                        name: name.clone(),
-                        owner: super::recovery::RecoveryBindingId {
-                            session: lib.id.0,
-                            variable: id.raw(),
-                        },
-                    }
-                }),
+            replacement.set_live_visibility(
+                lib.id,
+                &pending.admitted.bindings,
+                &[],
                 self.recovery_source_instances(pending.admitted.source_instances.iter().cloned())?,
             );
             let mut candidate = graph.candidate();

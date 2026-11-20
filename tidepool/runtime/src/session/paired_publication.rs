@@ -1607,10 +1607,8 @@ impl AcceptedDeclarationPublication {
                 surface: base.surface.clone(),
             },
         };
-        public
-            .final_bindings
-            .retain(|(name, _)| !declaration.declared_names.contains(name));
-        let mut ticket = public.stage_materialized(prepared_context)?;
+        let mut ticket =
+            public.stage_materialized(prepared_context, &declaration.declared_names)?;
         ticket.declaration = Some(declaration);
         Ok(ticket)
     }

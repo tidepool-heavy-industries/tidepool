@@ -9,6 +9,7 @@ use cid::Cid;
 use fvm_ipld_blockstore::Blockstore;
 use imbl::OrdMap;
 use parking_lot::Mutex;
+use tidepool_repr::{SessionId, SessionVarId};
 use tidepool_toolchain::declaration_join::ExactDeclarationContext;
 use tidepool_toolchain::exact_context::{
     hydrate_contexts, hydrate_map, lookup_map, read_value, DecodedContext, MaterializedMap,
@@ -224,30 +225,37 @@ impl RecoveryPublicSurface {
             source_receipt: None,
         }
     }
-    /// Apply the owning visibility snapshot to the actual predecessor trees.
-    /// Retained values stay shared and the materializer sees only map changes.
-    pub(crate) fn set_visibility(
+    /// The live frame is complete for this machine session. A previous machine's
+    /// binding winners remain diagnostic evidence until a binding or declaration
+    /// replaces the name. Physical source instances belong to the current machine.
+    pub(crate) fn set_live_visibility(
         &mut self,
-        bindings: impl IntoIterator<Item = RecoveryPublicBinding>,
+        session: SessionId,
+        bindings: &[(String, SessionVarId)],
+        declared_names: &[String],
         sources: impl IntoIterator<Item = RecoveryPublicSourceInstance>,
     ) {
-        let mut next = std::collections::BTreeMap::new();
-        for binding in bindings {
-            next.insert(binding.name, binding.owner);
-        }
+        let next: BTreeMap<_, _> = bindings.iter().map(|(name, id)| (name, id)).collect();
         let removed = self
             .bindings
-            .keys()
-            .filter(|name| !next.contains_key(*name))
-            .cloned()
+            .iter()
+            .filter(|(name, owner)| owner.session == session.0 && !next.contains_key(name))
+            .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
         for name in removed {
             self.bindings.remove(&name);
         }
-        for (name, owner) in next {
-            if self.bindings.get(&name) != Some(&owner) {
-                self.bindings.insert(name, owner);
+        for (name, id) in next {
+            let owner = RecoveryBindingId {
+                session: session.0,
+                variable: id.raw(),
+            };
+            if self.bindings.get(name) != Some(&owner) {
+                self.bindings.insert(name.clone(), owner);
             }
+        }
+        for name in declared_names {
+            self.bindings.remove(name);
         }
         let next: std::collections::BTreeSet<_> = sources.into_iter().collect();
         let removed = self

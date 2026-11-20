@@ -62,13 +62,6 @@ impl RecoveryPublicOwner {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RecoveryPublicBinding {
-    pub name: String,
-    pub owner: RecoveryBindingId,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RecoveryLostPublicBinding {
     pub name: String,
