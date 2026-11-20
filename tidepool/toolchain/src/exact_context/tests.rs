@@ -1751,11 +1751,19 @@ fn context_adopts_native_maps_and_stages_newly_nested_descriptor() {
     for (cid, block) in &acquired.blocks {
         let issued = &receipt.frontier.blocks[cid];
         assert!(Arc::ptr_eq(&block.bytes, &issued.bytes));
-        assert!(Arc::ptr_eq(&projected.blocks[cid].children, &issued.children));
+        assert!(Arc::ptr_eq(
+            &projected.blocks[cid].children,
+            &issued.children
+        ));
     }
     // An authentic receipt beside substituted bytes cannot bless them.
     let mut wrong = packet.clone();
-    wrong.blocks.iter_mut().find(|(cid, _)| *cid == roots[0]).unwrap().1 = Arc::from(&b"wrong"[..]);
+    wrong
+        .blocks
+        .iter_mut()
+        .find(|(cid, _)| *cid == roots[0])
+        .unwrap()
+        .1 = Arc::from(&b"wrong"[..]);
     assert!(matches!(
         empty.replace_roots(&wrong, roots),
         Err(SnapshotError::Integrity(cid)) if cid == *receipt.roles.root.cid()
@@ -2229,7 +2237,7 @@ fn reachable_blocks_count_duplicate_edges_and_release_obsolete_fork_paths() {
             &StagedBlocks {
                 blocks: vec![],
                 metrics: Default::default(),
-                scope_leaves: Default::default(),
+                issued_blocks: Default::default(),
             },
             vec![],
         )
@@ -2403,7 +2411,7 @@ fn scope_leaf_receipt_does_not_authenticate_raw_recovered_or_replaced_bytes() {
     let mut recovered_writer = Materializer::new(&empty);
     recovered_writer.materialize_scope(&recovered).unwrap();
     let recovered_staged = recovered_writer.finish().unwrap();
-    assert!(recovered_staged.scope_leaves.is_empty());
+    assert!(recovered_staged.issued_blocks.is_empty());
     let cold = ReachableBlocks::default()
         .replace_roots(&recovered_staged, vec![cid])
         .unwrap();
@@ -2607,7 +2615,7 @@ fn reachable_frontier_missing_child_does_not_change_existing_or_fork() {
             .cloned()
             .collect(),
         metrics: Default::default(),
-        scope_leaves: Default::default(),
+        issued_blocks: Default::default(),
     };
     assert!(matches!(initial.replace_roots(&incomplete, vec![nodes[3]]),
         Err(SnapshotError::MissingBlock(cid)) if cid == nodes[2]));
@@ -2634,7 +2642,7 @@ fn reachable_frontier_refuses_malformed_cid_link_shapes() {
         let staged = StagedBlocks {
             blocks: vec![(cid, body.into())],
             metrics: Default::default(),
-            scope_leaves: Default::default(),
+            issued_blocks: Default::default(),
         };
         assert!(ReachableBlocks::default()
             .replace_roots(&staged, vec![cid])
