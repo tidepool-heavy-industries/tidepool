@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 use tracing_subscriber::prelude::*;
 
 const SAMPLES: usize = 50;
+const ACK_OBSERVATION_INTERVAL_MS: u64 = 1;
 const WARMUP_INPUT: &str = "Warm the real cancellation measurement host.";
 const WARMUP_CALL: &str = "cancel-performance-warmup";
 fn sleep_source() -> String {
@@ -414,27 +415,41 @@ async fn production_engine_store_active_cancellation_50() {
         let started_ns = started.duration_since(monotonic_origin).as_nanos();
         let scheduler = fixture.runtime.scheduler();
         let acknowledged = async {
-            assert!(matches!(
-                scheduler.wait(&cell.operation).await.unwrap(),
-                JobOutput::CancelledWithReceipt(_)
-            ));
-            assert!(
-                matches!(
-                    scheduler
-                        .cancellation_acknowledgment(&cell.operation)
-                        .await
-                        .unwrap(),
-                    Some(CancellationAcknowledgment::StoppedWithReceipt(_))
-                ),
-                "only the retained native cancellation owner can acknowledge stop"
-            );
-            Instant::now()
+            let output = scheduler.wait(&cell.operation).await.unwrap();
+            let JobOutput::CancelledWithReceipt(stopped) = &output else {
+                panic!("active Sleep did not retain its cancellation receipt: {output:?}");
+            };
+            // Native settlement can wake this waiter while the cancellation owner
+            // is still returning its independent acknowledgment to the scheduler.
+            loop {
+                match scheduler
+                    .cancellation_acknowledgment(&cell.operation)
+                    .await
+                    .unwrap()
+                {
+                    Some(CancellationAcknowledgment::StoppedWithReceipt(receipt)) => {
+                        let observed_at = Instant::now();
+                        assert_eq!(
+                            &receipt, stopped,
+                            "owner and scheduler must retain the same stopped invocation"
+                        );
+                        return (observed_at, output);
+                    }
+                    Some(other) => panic!(
+                        "native owner did not acknowledge stopping the active Sleep: {other:?}"
+                    ),
+                    None => {
+                        tokio::time::sleep(Duration::from_millis(ACK_OBSERVATION_INTERVAL_MS)).await
+                    }
+                }
+            }
         };
-        let (acknowledged_at, response) = tokio::time::timeout(Duration::from_secs(8), async {
-            tokio::join!(acknowledged, request.send())
-        })
-        .await
-        .expect("actual active interrupt and acknowledgment must settle");
+        let ((acknowledged_at, stopped), response) =
+            tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(acknowledged, request.send())
+            })
+            .await
+            .expect("actual active interrupt and acknowledgment must settle");
         assert_eq!(response.unwrap().status(), reqwest::StatusCode::ACCEPTED);
         let settled_ns = acknowledged_at.duration_since(monotonic_origin).as_nanos();
         assert_eq!(
@@ -455,7 +470,7 @@ async fn production_engine_store_active_cancellation_50() {
                 "started_ns":started_ns, "settled_ns":settled_ns, "elapsed_ns":settled_ns-started_ns,
                 "completed":true, "daemon_epoch":epoch, "operation_id":operation_id,
                 "original_operation":cell.operation, "compiler_requests":compiler_requests, "effect_active_ns":effect_active_ns,
-                "acknowledged":true, "acknowledgment":"stopped", "workbench_execution_id":execution,
+                "acknowledged":true, "acknowledgment":"stopped", "acknowledgment_observation_interval_ms":ACK_OBSERVATION_INTERVAL_MS, "workbench_execution_id":execution,
                 "interrupt_operation_id":interrupt_id, "interrupted_round":round,
             })
         );
@@ -478,13 +493,22 @@ async fn production_engine_store_active_cancellation_50() {
         .await
         .expect("exact cancelled output and claim must become durable");
         let cancelled_output = store
-            .replay_output_operation(&cell.operation)
+            .replay_tool_output_operation(&cell.operation)
             .unwrap()
-            .unwrap();
+            .expect("the original operation retains its settled output");
         assert_eq!(
-            serde_json::from_str::<Value>(cancelled_output.0["output"].as_str().unwrap()).unwrap(),
-            json!({"error":"job cancelled"}),
-            "durable output must retain cancellation, never the authored post-Sleep success"
+            cancelled_output.terminal,
+            harness::store::TerminalOutcome::from(&stopped)
+        );
+        let projected = super::super::embedded_policy::project_retained_result(
+            &cancelled_output,
+            &cell.operation,
+        )
+        .unwrap()
+        .expect("the durable cancellation receipt authenticates this original operation");
+        assert_eq!(
+            projected["error"], "job cancelled",
+            "the post-Sleep value must never be published"
         );
         idle_projection(&fixture, &cookie).await;
         assert!(fixture
