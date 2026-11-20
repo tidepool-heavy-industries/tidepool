@@ -1625,6 +1625,76 @@ fn write_raw_native_context(
     root
 }
 
+fn assert_transferred_native_frontier(facts: &PublicationNativeFacts, packet: &StagedBlocks) {
+    use tidepool_repr::execution_schema::{InventoryDecodeLimits, InventoryOperation, ParseError};
+    let receipt = &facts.receipt;
+    let roots = vec![
+        *receipt.roles.root.cid(),
+        *receipt.roles.root.cid(),
+        *receipt.offers.root.cid(),
+        *receipt.native_availability.root.cid(),
+    ];
+    // Rebuild a second frontier from raw persisted bytes. Duplicate requests for
+    // the roles root change its incoming count independently of the issuer.
+    let raw = StagedBlocks {
+        blocks: packet.blocks.clone(),
+        ..Default::default()
+    };
+    let empty = ReachableBlocks::default();
+    let acquired = empty.replace_roots(packet, roots.clone()).unwrap();
+    let decoded = empty.replace_roots(&raw, roots.clone()).unwrap();
+    let operation = InventoryOperation::new(Default::default());
+    let (projected, _) = empty
+        .project_roots(packet, roots.clone(), &operation)
+        .unwrap();
+    assert_eq!(acquired.blocks, decoded.blocks);
+    assert_eq!(projected.blocks, decoded.blocks);
+    assert!(acquired.blocks[&roots[0]].incoming > receipt.frontier.blocks[&roots[0]].incoming);
+    assert!(decoded.work.decoded_bytes > 0);
+    assert_eq!(acquired.work.verified_bytes, 0);
+    assert_eq!(projected.work.decoded_bytes, 0);
+    for (cid, block) in &acquired.blocks {
+        let issued = &receipt.frontier.blocks[cid];
+        assert!(Arc::ptr_eq(&block.bytes, &issued.bytes));
+        assert!(Arc::ptr_eq(
+            &projected.blocks[cid].children,
+            &issued.children
+        ));
+    }
+    let limited = InventoryOperation::new(InventoryDecodeLimits {
+        max_work: operation.work_usage().unwrap().0 - 1,
+        ..Default::default()
+    });
+    assert!(matches!(
+        empty.project_roots(packet, roots.clone(), &limited),
+        Err(SnapshotProjectionError::Operation(
+            ParseError::LimitExceeded("work")
+        ))
+    ));
+    let limited = InventoryOperation::new(InventoryDecodeLimits {
+        max_bytes: acquired.blocks[&roots[0]].bytes.len() - 1,
+        ..Default::default()
+    });
+    assert!(matches!(
+        empty.project_roots(packet, vec![roots[0]], &limited),
+        Err(SnapshotProjectionError::Operation(
+            ParseError::ByteLimit { .. }
+        ))
+    ));
+    // An authentic receipt beside substituted bytes cannot bless them.
+    let mut wrong = packet.clone();
+    wrong
+        .blocks
+        .iter_mut()
+        .find(|(cid, _)| *cid == roots[0])
+        .unwrap()
+        .1 = Arc::from(&b"wrong"[..]);
+    assert!(matches!(
+        empty.replace_roots(&wrong, roots),
+        Err(SnapshotError::Integrity(cid)) if cid == *receipt.roles.root.cid()
+    ));
+}
+
 #[test]
 fn context_adopts_native_maps_and_stages_newly_nested_descriptor() {
     let store = MemoryBlockstore::new();
@@ -1719,55 +1789,7 @@ fn context_adopts_native_maps_and_stages_newly_nested_descriptor() {
     let mut writer = Materializer::new(&other);
     let copied = writer.materialize_context(None, &next).unwrap();
     let packet = writer.finish().unwrap();
-    let receipt = &next.native_fact_owner.receipt;
-    let roots = vec![
-        *receipt.roles.root.cid(),
-        *receipt.roles.root.cid(),
-        *receipt.offers.root.cid(),
-        *receipt.native_availability.root.cid(),
-    ];
-    // Rebuild a second frontier from raw persisted bytes. Duplicate requests for
-    // the roles root change its incoming count independently of the issuer.
-    let raw = StagedBlocks {
-        blocks: packet.blocks.clone(),
-        ..Default::default()
-    };
-    let empty = ReachableBlocks::default();
-    let acquired = empty.replace_roots(&packet, roots.clone()).unwrap();
-    let decoded = empty.replace_roots(&raw, roots.clone()).unwrap();
-    let (projected, _) = empty
-        .project_roots(
-            &packet,
-            roots.clone(),
-            &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
-        )
-        .unwrap();
-    assert_eq!(acquired.blocks, decoded.blocks);
-    assert_eq!(projected.blocks, decoded.blocks);
-    assert!(acquired.blocks[&roots[0]].incoming > receipt.frontier.blocks[&roots[0]].incoming);
-    assert!(decoded.work.decoded_bytes > 0);
-    assert_eq!(acquired.work.verified_bytes, 0);
-    assert_eq!(projected.work.decoded_bytes, 0);
-    for (cid, block) in &acquired.blocks {
-        let issued = &receipt.frontier.blocks[cid];
-        assert!(Arc::ptr_eq(&block.bytes, &issued.bytes));
-        assert!(Arc::ptr_eq(
-            &projected.blocks[cid].children,
-            &issued.children
-        ));
-    }
-    // An authentic receipt beside substituted bytes cannot bless them.
-    let mut wrong = packet.clone();
-    wrong
-        .blocks
-        .iter_mut()
-        .find(|(cid, _)| *cid == roots[0])
-        .unwrap()
-        .1 = Arc::from(&b"wrong"[..]);
-    assert!(matches!(
-        empty.replace_roots(&wrong, roots),
-        Err(SnapshotError::Integrity(cid)) if cid == *receipt.roles.root.cid()
-    ));
+    assert_transferred_native_frontier(&next.native_fact_owner, &packet);
     install(&other, packet);
     assert_eq!(copied.root(), next_context.root());
     assert_eq!(
@@ -1776,13 +1798,15 @@ fn context_adopts_native_maps_and_stages_newly_nested_descriptor() {
             .recorded_rows(),
         next.recorded_rows()
     );
-    struct Missing<'a>(&'a MemoryBlockstore, Cid);
-    impl Blockstore for Missing<'_> {
+    struct ReadFault<'a>(&'a MemoryBlockstore, Cid, Option<std::io::ErrorKind>);
+    impl Blockstore for ReadFault<'_> {
         fn get(&self, cid: &Cid) -> anyhow::Result<Option<Vec<u8>>> {
-            if *cid == self.1 {
-                Ok(None)
-            } else {
-                self.0.get(cid)
+            if *cid != self.1 {
+                return self.0.get(cid);
+            }
+            match self.2 {
+                Some(kind) => Err(std::io::Error::from(kind).into()),
+                None => Ok(None),
             }
         }
         fn put_keyed(&self, _: &Cid, _: &[u8]) -> anyhow::Result<()> {
@@ -1790,9 +1814,26 @@ fn context_adopts_native_maps_and_stages_newly_nested_descriptor() {
         }
     }
     assert!(
-        matches!(hydrate_context(&Missing(&other, native_root), copied.root()),
+        matches!(hydrate_context(&ReadFault(&other, native_root, None), copied.root()),
         Err(SnapshotError::MissingBlock(cid)) if cid == native_root)
     );
+    let role_root = *next.native_fact_owner.receipt.roles.root.cid();
+    let refused = ReadFault(
+        &other,
+        role_root,
+        Some(std::io::ErrorKind::PermissionDenied),
+    );
+    assert!(matches!(
+        Materializer::new(&refused).materialize_context(None, &next),
+        Err(SnapshotError::Storage(_))
+    ));
+    let valid = other.get(&role_root).unwrap().unwrap();
+    other.put_keyed(&role_root, &[0]).unwrap();
+    assert!(
+        matches!(Materializer::new(&other).materialize_context(None, &next),
+        Err(SnapshotError::Integrity(cid)) if cid == role_root)
+    );
+    other.put_keyed(&role_root, &valid).unwrap();
     other.put_keyed(&native_root, &[0]).unwrap();
     let mut writer = Materializer::new(&other);
     assert!(
