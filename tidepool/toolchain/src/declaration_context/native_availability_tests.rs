@@ -5971,7 +5971,9 @@ fn equal_payload_full_offers_preserve_distinct_carrier_and_group_issuance() {
     );
     let mut offer_validation =
         crate::recovery_artifacts::PackageInterfaceValidation::with_inventory(offer_operation);
-    use crate::artifact_inventory::{NativeArtifactDemand, NativeOriginalRequirement};
+    use crate::artifact_inventory::{
+        NativeAdmissionRefusal, NativeArtifactDemand, NativeOriginalRequirement,
+    };
     let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER);
     let native = product("EqualPrivateFull", 125);
     let entry = Arc::new(ArtifactEntry::original(producer.sha256(), native.clone()).unwrap());
@@ -6111,6 +6113,51 @@ fn equal_payload_full_offers_preserve_distinct_carrier_and_group_issuance() {
                 .all(|role| role.original().is_none()));
             assert!(inputs.artifacts().selected_native_groups().is_empty());
             let mut validation = PackageInterfaceValidation::default();
+            let key = NativeGroupKey {
+                artifact: entry.descriptor.id,
+                original_ordinal: 9001,
+            };
+            let row = inputs.native_availability(key.artifact).unwrap();
+            let mut exact_bindings = BTreeSet::new();
+            for (witness, offer) in witnesses.iter().zip(&offers) {
+                let mut matching = witness.groups().iter().copied().filter(|binding| {
+                    binding.binding.artifact() == key.artifact
+                        && binding.original_ordinal == key.original_ordinal
+                });
+                let binding = matching
+                    .next()
+                    .expect("issuer supplies the requested group");
+                assert!(matching.next().is_none());
+                assert!(
+                    exact_bindings.insert(binding),
+                    "issuers have distinct group bindings"
+                );
+                let exact = row.exact_group_support(binding).unwrap();
+                assert_eq!(exact.binding(), binding);
+                assert!(exact.contribution().offer().same_issuance(offer));
+                let product = exact.issued_group().unwrap().product();
+                assert_eq!(product.owner(), native.owner());
+                assert_eq!(product.group().original_ordinal(), key.original_ordinal);
+            }
+            let ambiguous = row
+                .choose_group(
+                    inputs.compiler_source_support(),
+                    key,
+                    NativeGroupChoiceIdentity::CompilerRole(canonical.descriptor.id),
+                    native.owner(),
+                    &validation.inventory,
+                )
+                .err()
+                .expect("both unqualified group bindings compete");
+            let CompileError::ArtifactInventory(error) = ambiguous else {
+                panic!("unexpected unqualified group error {ambiguous:?}");
+            };
+            assert_eq!(
+                error.failure,
+                ArtifactInventoryFailure::BindingAmbiguity {
+                    artifact: key.artifact
+                }
+            );
             let selection =
                 crate::certified_products::CertifiedSourceSelection::from_compiler_inputs(
                     inputs,
@@ -6161,9 +6208,24 @@ fn equal_payload_full_offers_preserve_distinct_carrier_and_group_issuance() {
                 &BTreeMap::new(),
                 &mut validation,
             );
-            assert!(
-                matches!(demanded, Err(CompileError::ArtifactInventory(error)) if matches!(error.failure, ArtifactInventoryFailure::BindingAmbiguity { artifact } if artifact == entry.descriptor.id)),
-                "availability preserves alternatives until an exact demand needs a unique binding"
+            let refusal = demanded
+                .err()
+                .expect("root demand requires an issued choice");
+            let CompileError::ArtifactInventory(error) = refusal else {
+                panic!("unexpected unselected root error {refusal:?}");
+            };
+            assert_eq!(
+                error.failure,
+                ArtifactInventoryFailure::NativeGroupUnavailable {
+                    artifact: key.artifact,
+                    original_ordinal: key.original_ordinal,
+                }
+            );
+            assert_eq!(
+                error.native_refusal,
+                Some(NativeAdmissionRefusal::RootChoiceMissing {
+                    owner: entry.descriptor.owner.clone(),
+                })
             );
         }
         if !shared_carrier {
