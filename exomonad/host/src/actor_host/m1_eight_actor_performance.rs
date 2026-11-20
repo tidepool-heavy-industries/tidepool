@@ -30,14 +30,20 @@ struct ChildState {
     next: usize,
     pending: Option<ActorCell>,
 }
+enum RootStep {
+    Setup,
+    AwaitSetup(OperationId),
+    AwaitJoin(OperationId),
+    Complete,
+}
 struct EightActorTransport {
     clients: ClientRequests,
     workloads: Vec<Workload>,
     children: Mutex<HashMap<ConversationIdentity, ChildState>>,
     ready: watch::Sender<bool>,
-    root_round: AtomicUsize,
+    root_step: Mutex<RootStep>,
     displays: mpsc::UnboundedSender<Display>,
-    root_displays: mpsc::UnboundedSender<Value>,
+    root_displays: mpsc::UnboundedSender<(OperationId, Value)>,
 }
 
 fn final_item(text: &str) -> harness::item::Item {
@@ -69,9 +75,12 @@ impl EightActorTransport {
             call: CallId(call.into()),
         };
         let item = if path == "/root" {
-            match self.root_round.fetch_add(1, Ordering::SeqCst) {
-                0 => {
-                    self.clients.issue(&operation("eight-actor-setup"));
+            let mut step = self.root_step.lock();
+            match &*step {
+                RootStep::Setup => {
+                    let setup = operation("eight-actor-setup");
+                    self.clients.issue(&setup);
+                    *step = RootStep::AwaitSetup(setup);
                     haskell_call(
                         "eight-actor-setup",
                         &tidepool_testing::fixture_source(
@@ -79,11 +88,13 @@ impl EightActorTransport {
                         ),
                     )
                 }
-                1 => {
+                RootStep::AwaitSetup(setup) => {
                     self.root_displays
-                        .send(display_response(&request, "eight-actor-setup"))
+                        .send((setup.clone(), display_response(&request, &setup.call.0)))
                         .unwrap();
-                    self.clients.issue(&operation("eight-actor-launch"));
+                    let launch = operation("eight-actor-launch");
+                    self.clients.issue(&launch);
+                    *step = RootStep::AwaitJoin(launch);
                     haskell_call(
                         "eight-actor-launch",
                         &tidepool_testing::fixture_source(
@@ -91,15 +102,16 @@ impl EightActorTransport {
                         ),
                     )
                 }
-                2 => {
+                RootStep::AwaitJoin(launch) => {
                     self.root_displays
-                        .send(display_response(&request, "eight-actor-launch"))
+                        .send((launch.clone(), display_response(&request, &launch.call.0)))
                         .unwrap();
+                    *step = RootStep::Complete;
                     final_item(
                         "All eight typed replies arrived through their original parent invocation.",
                     )
                 }
-                _ => panic!("unexpected supervisor model request"),
+                RootStep::Complete => panic!("unexpected supervisor model request"),
             }
         } else {
             let display = {
@@ -256,7 +268,7 @@ async fn production_engine_store_eight_actors_sequential_cells() {
         workloads: serde_json::from_str(include_str!("m1_warm_cell_workloads.json")).unwrap(),
         children: Mutex::new(HashMap::new()),
         ready,
-        root_round: AtomicUsize::new(0),
+        root_step: Mutex::new(RootStep::Setup),
         displays,
         root_displays,
     });
@@ -321,18 +333,15 @@ async fn production_engine_store_eight_actors_sequential_cells() {
         fixture.runtime.run_identity(),
         fixture.context.actor.identity(),
     );
-    let root_projection = |call_id: &str| {
-        let claims = store.claims(&CallId(call_id.into())).unwrap();
-        let [claim] = claims.as_slice() else {
-            panic!("one original root operation for {call_id}")
-        };
-        fixture.retained_success_projection(fixture.context.actor.identity(), &claim.operation)
+    let root_projection = |operation: &OperationId| {
+        fixture.retained_success_projection(fixture.context.actor.identity(), operation)
     };
-    let setup = tokio::time::timeout(Duration::from_secs(300), root_responses.recv())
-        .await
-        .expect("supervisor setup settles")
-        .expect("supervisor setup receipt");
-    assert_eq!(setup, root_projection("eight-actor-setup"));
+    let (setup_operation, setup) =
+        tokio::time::timeout(Duration::from_secs(300), root_responses.recv())
+            .await
+            .expect("supervisor setup settles")
+            .expect("supervisor setup receipt");
+    assert_eq!(setup, root_projection(&setup_operation));
     assert_eq!(
         retained_committed_display_text(&store, &root, &setup),
         "True"
@@ -414,11 +423,12 @@ async fn production_engine_store_eight_actors_sequential_cells() {
             release.send(()).unwrap();
         }
     }
-    let launch = tokio::time::timeout(Duration::from_secs(300), root_responses.recv())
-        .await
-        .expect("all eight real typed replies before parent return")
-        .expect("supervisor launch receipt");
-    let launch_projection = root_projection("eight-actor-launch");
+    let (launch_operation, launch) =
+        tokio::time::timeout(Duration::from_secs(300), root_responses.recv())
+            .await
+            .expect("all eight real typed replies before parent return")
+            .expect("supervisor launch receipt");
+    let launch_projection = root_projection(&launch_operation);
     assert_ne!(
         setup, launch_projection,
         "the earlier True page cannot satisfy the later operation"
