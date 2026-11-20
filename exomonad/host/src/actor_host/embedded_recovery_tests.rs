@@ -410,20 +410,16 @@ mod process_helpers {
                     super::super::startup_persona_acceptance_tests::configure_persona(&mut project, super::super::startup_persona_acceptance_tests::PersonaSpec::Companion, |workspace, project| {
                         let authored = workspace.join(".exomonad");
                         std::fs::create_dir_all(authored.join("Project")).unwrap();
-                        std::fs::create_dir_all(authored.join("Recovery")).unwrap();
                         std::fs::create_dir_all(workspace.join("reload-inputs")).unwrap();
                         for (path, body) in [
                             (".exomonad/Project/Work.hs", include_str!("fixtures/coherent_reload_work_a.hs")),
-                            (".exomonad/Recovery/Initializer.hs", include_str!("fixtures/coherent_recovery_initializer.hs")),
+                            (".exomonad/AgentSpec.hs", include_str!("fixtures/coherent_recovery_initializer.hs")),
                             ("reload-inputs/work-b.txt", include_str!("fixtures/coherent_reload_work_b.hs")),
                             ("reload-inputs/prompt-b.txt", include_str!("fixtures/coherent_reload_prompt_b.md")),
                             ("reload-inputs/extra-b.txt", include_str!("fixtures/coherent_recovery_extra_b.hs")),
                             ("initializer-count.txt", ""),
                         ] { std::fs::write(workspace.join(path), body).unwrap(); }
-                        let spec = std::fs::read_to_string(authored.join("Persona/Spec.hs")).unwrap()
-                            .replace("import qualified Persona.Orientation as Orientation", "import qualified Recovery.Initializer as Orientation");
-                        std::fs::write(authored.join("Persona/Spec.hs"), spec).unwrap();
-                        project.haskell.modules.extend(["Project.Work".into(), "Recovery.Initializer".into()]);
+                        project.haskell.modules.push("Project.Work".into());
                     });
                 } else {
                     project.reopen_selection().unwrap();
