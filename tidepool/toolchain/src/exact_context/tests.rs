@@ -1718,7 +1718,49 @@ fn context_adopts_native_maps_and_stages_newly_nested_descriptor() {
     let other = MemoryBlockstore::new();
     let mut writer = Materializer::new(&other);
     let copied = writer.materialize_context(None, &next).unwrap();
-    install(&other, writer.finish().unwrap());
+    let packet = writer.finish().unwrap();
+    let receipt = &next.native_fact_owner.receipt;
+    let roots = vec![
+        *receipt.roles.root.cid(),
+        *receipt.roles.root.cid(),
+        *receipt.offers.root.cid(),
+        *receipt.native_availability.root.cid(),
+    ];
+    // Rebuild a second frontier from raw persisted bytes. Duplicate requests for
+    // the roles root change its incoming count independently of the issuer.
+    let raw = StagedBlocks {
+        blocks: packet.blocks.clone(),
+        ..Default::default()
+    };
+    let empty = ReachableBlocks::default();
+    let acquired = empty.replace_roots(&packet, roots.clone()).unwrap();
+    let decoded = empty.replace_roots(&raw, roots.clone()).unwrap();
+    let (projected, _) = empty
+        .project_roots(
+            &packet,
+            roots.clone(),
+            &tidepool_repr::execution_schema::InventoryOperation::new(Default::default()),
+        )
+        .unwrap();
+    assert_eq!(acquired.blocks, decoded.blocks);
+    assert_eq!(projected.blocks, decoded.blocks);
+    assert!(acquired.blocks[&roots[0]].incoming > receipt.frontier.blocks[&roots[0]].incoming);
+    assert!(decoded.work.decoded_bytes > 0);
+    assert_eq!(acquired.work.verified_bytes, 0);
+    assert_eq!(projected.work.decoded_bytes, 0);
+    for (cid, block) in &acquired.blocks {
+        let issued = &receipt.frontier.blocks[cid];
+        assert!(Arc::ptr_eq(&block.bytes, &issued.bytes));
+        assert!(Arc::ptr_eq(&projected.blocks[cid].children, &issued.children));
+    }
+    // An authentic receipt beside substituted bytes cannot bless them.
+    let mut wrong = packet.clone();
+    wrong.blocks.iter_mut().find(|(cid, _)| *cid == roots[0]).unwrap().1 = Arc::from(&b"wrong"[..]);
+    assert!(matches!(
+        empty.replace_roots(&wrong, roots),
+        Err(SnapshotError::Integrity(cid)) if cid == *receipt.roles.root.cid()
+    ));
+    install(&other, packet);
     assert_eq!(copied.root(), next_context.root());
     assert_eq!(
         hydrate_context(&other, copied.root())
