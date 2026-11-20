@@ -1473,6 +1473,50 @@
             ],
             "service_slice": "tidepool-completion-build.slice"
           },
+          "latency_measurements": {
+            "compiler": "owned-rooted",
+            "disposition": "manual_measurement",
+            "env": {
+              "EXOMONAD_NIX_OFFLINE": "1",
+              "TIDEPOOL_KEEP_TEST_LOGS": "1",
+              "TIDEPOOL_TEST_TRACE_PROFILE": "minimal"
+            },
+            "isolation": "delegated",
+            "members": {
+              "exact": [
+                "actor_host::m1_host_tests::warm_cell_performance::production_engine_store_warm_display_cells_50_minimal",
+                "actor_host::m1_host_tests::eight_actor_performance::production_engine_store_eight_actors_sequential_cells_minimal"
+              ],
+              "exclude_exact": [],
+              "exclude_modules": [],
+              "modules": []
+            },
+            "resource_env": [
+              "EXOMONAD_EMBEDDED_ASSET_ROOT",
+              "EXOMONAD_NIX_BIN",
+              "EXOMONAD_OFFLINE_CC",
+              "EXOMONAD_OFFLINE_RUSTC",
+              "EXOMONAD_PERSONA_SEED",
+              "EXOMONAD_WORKSPACE_GITLINK",
+              "EXOMONAD_WORKSPACE_GIT_BUNDLE",
+              "PATH",
+              "TIDEPOOL_COMPILER_SERVICE_DEPLOYMENT",
+              "TIDEPOOL_COMPILER_SERVICE_SOURCE_CONFIG",
+              "TIDEPOOL_EFFECTS_SOURCE_ROOT",
+              "TIDEPOOL_EXTRACT",
+              "TIDEPOOL_EXTRACT_WORKER",
+              "TIDEPOOL_GHC",
+              "TIDEPOOL_HASKELL_ACTORS_DIR",
+              "TIDEPOOL_PRELUDE_DIR",
+              "TIDEPOOL_RECIPE_WORKSPACE",
+              "TIDEPOOL_TEST_BASH",
+              "TIDEPOOL_TEST_FIXTURE_ROOT",
+              "TIDEPOOL_TEST_SLEEP",
+              "TIDEPOOL_TEST_SYSTEMCTL",
+              "TIDEPOOL_TEST_SYSTEMD_RUN"
+            ],
+            "service_slice": "tidepool-completion-build.slice"
+          },
           "launch_inputs": {
             "compiler": "none",
             "disposition": "ordinary",
@@ -1551,7 +1595,10 @@
             "isolation": "delegated",
             "members": {
               "exact": [],
-              "exclude_exact": [],
+              "exclude_exact": [
+                "actor_host::m1_host_tests::warm_cell_performance::production_engine_store_warm_display_cells_50_minimal",
+                "actor_host::m1_host_tests::eight_actor_performance::production_engine_store_eight_actors_sequential_cells_minimal"
+              ],
               "exclude_modules": [
                 "actor_host::scripted_three_actor_performance::roster_tests"
               ],
@@ -1706,6 +1753,10 @@
         "hosted": {
           "disposition": "ordinary",
           "target": "//exomonad/host:exomonad_host_hosted_tests"
+        },
+        "latency_measurements": {
+          "disposition": "manual_measurement",
+          "target": "//exomonad/host:exomonad_host_latency_measurements_tests"
         },
         "launch_inputs": {
           "disposition": "ordinary",

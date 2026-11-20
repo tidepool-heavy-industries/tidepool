@@ -1,7 +1,8 @@
 //! Eight real captured child actors, sequential cells within each actor.
 
 use super::warm_cell_performance::{
-    require_owned_daemon, ClientRequests, CompilerInvocation, DaemonTrace, Workload,
+    require_owned_daemon, ClientRequests, CompilerInvocation, DaemonTrace, MeasurementProfile,
+    Workload,
 };
 use super::*;
 use harness::model::{CallId, ConversationIdentity, OperationId, RequestId};
@@ -237,6 +238,17 @@ impl ResponsesTransport for EightActorTransport {
 #[tokio::test]
 #[ignore = "requires exclusive owned matched measurement daemon"]
 async fn production_engine_store_eight_actors_sequential_cells() {
+    measure_eight_actors(MeasurementProfile::Full).await
+}
+
+#[tokio::test]
+#[ignore = "requires the minimal-profile owned measurement daemon"]
+async fn production_engine_store_eight_actors_sequential_cells_minimal() {
+    measure_eight_actors(MeasurementProfile::Minimal).await
+}
+
+async fn measure_eight_actors(profile: MeasurementProfile) {
+    profile.check_compiler_profile();
     let trace_path = std::path::PathBuf::from(
         std::env::var_os("TIDEPOOL_PERFORMANCE_COMPILER_TRACE").expect("owned daemon trace"),
     );
@@ -257,7 +269,7 @@ async fn production_engine_store_eight_actors_sequential_cells() {
     let epoch = boots[0]["daemon_epoch"].as_str().unwrap();
     let clients = ClientRequests::default();
     tracing_subscriber::registry()
-        .with(clients.clone())
+        .with(clients.layer())
         .try_init()
         .expect("isolated measurement subscriber");
     let (displays, mut observations) = mpsc::unbounded_channel();

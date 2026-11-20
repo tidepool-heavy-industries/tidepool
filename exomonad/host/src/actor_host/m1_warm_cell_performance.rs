@@ -8,6 +8,26 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 use tracing_subscriber::prelude::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MeasurementProfile {
+    Minimal,
+    Full,
+}
+
+impl MeasurementProfile {
+    pub(super) fn check_compiler_profile(self) {
+        let expected = match self {
+            Self::Minimal => "minimal",
+            Self::Full => "full",
+        };
+        assert_eq!(
+            std::env::var("TIDEPOOL_TEST_TRACE_PROFILE").as_deref(),
+            Ok(expected),
+            "measurement belongs to its canonical trace family"
+        );
+    }
+}
+
 const WARM_UP: usize = 10;
 const MEASURED: usize = 50;
 const MAX_PENDING_PREPARATION: usize = 128;
@@ -104,6 +124,33 @@ struct CompilerAttribution {
 pub(super) struct ClientRequests(Arc<Mutex<CompilerAttribution>>);
 
 impl ClientRequests {
+    pub(super) fn layer(&self) -> impl tracing_subscriber::Layer<tracing_subscriber::Registry> {
+        self.clone()
+            .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                let fields = meta.fields();
+                match meta.target() {
+                    "exomonad_actor::resident_actor" => {
+                        meta.is_span()
+                            && meta.name() == "cell"
+                            && fields.field("execution").is_some()
+                    }
+                    "exomonad_actor::resident_tools" => {
+                        meta.is_event()
+                            && fields.field("turn_id").is_some()
+                            && fields.field("context_call_id").is_some()
+                            && fields.field("execution").is_some()
+                    }
+                    "tidepool_extract_cmd::endpoint" => {
+                        meta.is_event()
+                            && fields.field("admission_id").is_some()
+                            && fields.field("request_ordinal").is_some()
+                            && fields.field("compile_request").is_some()
+                    }
+                    _ => false,
+                }
+            }))
+    }
+
     pub(super) fn issue(&self, operation: &OperationId) {
         let mut state = self.0.lock();
         assert!(
@@ -810,6 +857,17 @@ impl DaemonTrace {
 #[tokio::test]
 #[ignore = "requires exclusive owned matched daemon and retained TIDEPOOL_PERFORMANCE_COMPILER_TRACE"]
 async fn production_engine_store_warm_display_cells_50() {
+    measure_warm_display_cells(MeasurementProfile::Full).await
+}
+
+#[tokio::test]
+#[ignore = "requires the minimal-profile owned measurement daemon"]
+async fn production_engine_store_warm_display_cells_50_minimal() {
+    measure_warm_display_cells(MeasurementProfile::Minimal).await
+}
+
+async fn measure_warm_display_cells(profile: MeasurementProfile) {
+    profile.check_compiler_profile();
     let allow_preparation = preparation_opt_in();
     let trace_path = std::path::PathBuf::from(
         std::env::var_os("TIDEPOOL_PERFORMANCE_COMPILER_TRACE")
@@ -846,14 +904,14 @@ async fn production_engine_store_warm_display_cells_50() {
     assert!(daemon_pid.as_u64().is_some_and(|pid| pid > 0));
     let clients = ClientRequests::default();
     tracing_subscriber::registry()
-        .with(clients.clone())
-        .with(
+        .with(clients.layer())
+        .with((profile == MeasurementProfile::Full).then(|| {
             tracing_subscriber::fmt::layer()
                 .with_test_writer()
                 .with_filter(tracing_subscriber::EnvFilter::new(
                     "exomonad_actor::workbench_phase=info",
-                )),
-        )
+                ))
+        }))
         .try_init()
         .expect("isolated fixture owns the process tracing subscriber");
     let workloads: Vec<Workload> =

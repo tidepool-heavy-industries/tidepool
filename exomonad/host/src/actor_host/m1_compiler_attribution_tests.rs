@@ -13,7 +13,7 @@ fn operation(request: &str, actor: &str) -> OperationId {
 }
 
 fn dispatched(operation: &OperationId, execution: &str) {
-    tracing::info!(turn_id = %operation.request.0, context_call_id = %operation.call.0,
+    tracing::info!(target: "exomonad_actor::resident_tools", turn_id = %operation.request.0, context_call_id = %operation.call.0,
         execution = %execution, "workbench cell dispatched to its actor");
 }
 
@@ -93,11 +93,11 @@ fn compiler_attribution_keeps_interleaved_duplicate_content_invocations_exact() 
     let second = operation("request-two", "/root/second");
     clients.issue(&first);
     clients.issue(&second);
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(clients.clone()), || {
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(clients.layer()), || {
         dispatched(&first, "execution-one");
         dispatched(&second, "execution-two");
-        let first_cell = tracing::info_span!("cell", execution = "execution-one");
-        let second_cell = tracing::info_span!("cell", execution = "execution-two");
+        let first_cell = tracing::info_span!(target: "exomonad_actor::resident_actor", "cell", execution = "execution-one");
+        let second_cell = tracing::info_span!(target: "exomonad_actor::resident_actor", "cell", execution = "execution-two");
         second_cell.in_scope(|| identified(8, 1));
         first_cell.in_scope(|| identified(7, 1));
         second_cell.in_scope(|| identified(8, 2));
@@ -115,10 +115,10 @@ fn compiler_attribution_requires_the_endpoint_identified_event_in_an_actual_cell
     let clients = ClientRequests::default();
     let operation = operation("request", "/root");
     clients.issue(&operation);
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(clients.clone()), || {
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(clients.layer()), || {
         dispatched(&operation, "execution");
         identified(1, 1); // No active cell cannot acquire operation ownership.
-        let cell = tracing::info_span!("cell", execution = "execution");
+        let cell = tracing::info_span!(target: "exomonad_actor::resident_actor", "cell", execution = "execution");
         cell.in_scope(|| {
             let digest = tracing::info_span!(target: "tidepool_extract_cmd::endpoint",
                 "compile_request", compile_request = "0123456789abcdef");
@@ -146,11 +146,11 @@ fn compiler_attribution_refuses_cross_operation_reuse_without_changing_the_owner
     let second = operation("request-two", "/root/second");
     clients.issue(&first);
     clients.issue(&second);
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(clients.clone()), || {
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(clients.layer()), || {
         dispatched(&first, "execution-one");
         dispatched(&second, "execution-two");
-        let first_cell = tracing::info_span!("cell", execution = "execution-one");
-        let second_cell = tracing::info_span!("cell", execution = "execution-two");
+        let first_cell = tracing::info_span!(target: "exomonad_actor::resident_actor", "cell", execution = "execution-one");
+        let second_cell = tracing::info_span!(target: "exomonad_actor::resident_actor", "cell", execution = "execution-two");
         first_cell.in_scope(|| identified(7, 1));
         for cell in [&second_cell, &first_cell] {
             assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

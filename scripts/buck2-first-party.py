@@ -1126,6 +1126,12 @@ def unit_families(package, target):
         launch_inputs = host_pure_inputs()
         launch_inputs.resource_env["EXOMONAD_EMBEDDED_ASSET_ROOT"] = "$(location //web:dist)/web"
         launch_inputs.resources.append("//web:dist")
+        latency_cases = [
+            "actor_host::m1_host_tests::warm_cell_performance::production_engine_store_warm_display_cells_50_minimal",
+            "actor_host::m1_host_tests::eight_actor_performance::production_engine_store_eight_actors_sequential_cells_minimal",
+        ]
+        latency_inputs = host_inputs()
+        latency_inputs.env["TIDEPOOL_TEST_TRACE_PROFILE"] = "minimal"
         measurement_inputs = host_inputs()
         measurement_inputs.env["TIDEPOOL_TEST_TRACE_PROFILE"] = "full"
         return {
@@ -1141,7 +1147,8 @@ def unit_families(package, target):
                 }),
             "cli": TestFamily(CompilerOwnership.ROOTED, host_inputs(), {"modules": ["exomonad"], "exclude_modules": [*owned_exomonad, "exomonad::host_shutdown::tests::process_helpers", "exomonad::tests::measurements"]}, delegated=True),
             "browser": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(browser=True), {"modules": browser}, delegated=True, timeout=900),
-            "measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, measurement_inputs, {"modules": measurements, "exclude_modules": ["actor_host::scripted_three_actor_performance::roster_tests"]}, FamilyDisposition.MANUAL, True, 1800),
+            "measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, measurement_inputs, {"modules": measurements, "exclude_modules": ["actor_host::scripted_three_actor_performance::roster_tests"], "exclude_exact": latency_cases}, FamilyDisposition.MANUAL, True, 1800),
+            "latency_measurements": TestFamily(CompilerOwnership.OWNED_ROOTED, latency_inputs, {"exact": latency_cases}, FamilyDisposition.MANUAL, True, 1800),
             "storage_measurements": TestFamily(CompilerOwnership.NONE, host_pure_inputs(), {"modules": ["exomonad::tests::measurements"]}, FamilyDisposition.MANUAL),
             "live": TestFamily(CompilerOwnership.OWNED_ROOTED, host_inputs(), {"modules": live}, FamilyDisposition.MANUAL, True, 900),
             "process_helpers": TestFamily(CompilerOwnership.ROOTED, host_inputs(), {"modules": support}, FamilyDisposition.SUPPORT, True),
