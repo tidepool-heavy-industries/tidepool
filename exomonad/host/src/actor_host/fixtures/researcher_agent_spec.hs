@@ -1,13 +1,15 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeOperators #-}
 module AgentSpec (agentSpec, invalidSpec) where
 import GHC.Generics (Generic)
 import Tidepool.Agent.Contract
-import Tidepool.Actors.Exomonad (ActorEffects)
 import Tidepool.Effects.Core (Web)
-agentSpec :: AgentSpec (WorkbenchTools ActorEffects) ActorEffects
+
+agentSpec :: (KnownToolEffects effects, ConcurrentEffects effects)
+          => AgentSpec (WorkbenchTools effects) effects
 agentSpec = defaultWorkbenchSpec
 
 data ScalarTools mode = ScalarTools
