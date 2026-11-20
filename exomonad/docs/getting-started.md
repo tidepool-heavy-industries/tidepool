@@ -439,6 +439,11 @@ The schema-1 `exomonad-lifecycle` report carries the operation and its typed
 result. Startup returns the issued run, status and operator socket; stop confirms
 the ordered host, lease, compiler and tmux cleanup observations. A failed check
 can retain a completed source action separately from unconfirmed compiler cleanup.
+If fresh `init` issues a run and runtime-input retention fails before launch
+admission, `result.primary.kind` is `prelaunch_runtime_input_refusal`. Its
+`run_id`, `run_root`, `workspace` and `session` identify the attempt. The
+`reason` classifies the failure and `message` carries the diagnostic. Cleanup
+is `not_requested`. Partially retained runtime products and GC roots can remain.
 Keep the report and process exit status together. Missing or incomplete evidence
 is not permission to replay; use the recorded run and operator operation identities.
 

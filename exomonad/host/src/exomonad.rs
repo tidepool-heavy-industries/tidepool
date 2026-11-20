@@ -197,6 +197,18 @@ impl std::error::Error for HostBootRefusal {
 }
 pub use exomonad_node::systemd_slice::HOST_BOOT_REFUSAL_EXIT;
 
+/// A fresh run was issued, but its runtime-input owner refused retention.
+#[derive(Debug, thiserror::Error)]
+#[error("runtime inputs refused before launch for run {run_id} at {run_root}: {source}", run_root = .run_root.display())]
+pub struct PrelaunchRuntimeInputRefusal {
+    run_id: String,
+    run_root: PathBuf,
+    workspace: PathBuf,
+    session: String,
+    #[source]
+    source: runtime_inputs::RuntimeInputError,
+}
+
 /// Host admission policy survives until the process reporting boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum HostCommandError {
@@ -208,6 +220,8 @@ pub enum HostCommandError {
     },
     #[error("{0}")]
     BootRefusal(#[from] HostBootRefusal),
+    #[error("{0}")]
+    PrelaunchRuntimeInputRefusal(#[source] Box<PrelaunchRuntimeInputRefusal>),
     #[error("{0}")]
     StartupSettlement(#[source] Box<StartupSettlementFailure>),
     #[error("startup observation lost for Host pane {pane:?}; host outcome is unknown")]
@@ -246,6 +260,7 @@ impl HostCommandError {
                 .as_ref()
                 .map_or(1, |primary| primary.exit_code()),
             Self::Cleanup(_)
+            | Self::PrelaunchRuntimeInputRefusal(_)
             | Self::StartupObservationLost { .. }
             | Self::StartupObservationFailed(_)
             | Self::StartupHostExited { .. }
@@ -1609,7 +1624,15 @@ async fn init_outcome(
     })?;
     let inputs = runtime_inputs::RunRuntimeInputs::retain(&run_root)
         .await
-        .map_err(HostCommandError::other)?;
+        .map_err(|source| {
+            HostCommandError::PrelaunchRuntimeInputRefusal(Box::new(PrelaunchRuntimeInputRefusal {
+                run_id: run_id.clone(),
+                run_root: run_root.clone(),
+                workspace: workspace.clone(),
+                session: session_name.clone(),
+                source,
+            }))
+        })?;
     let executable = inputs.programs.host.clone();
     let compiler_bin = inputs.programs.frontend.clone();
     let authority = inputs

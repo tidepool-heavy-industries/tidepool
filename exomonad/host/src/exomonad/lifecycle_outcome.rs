@@ -99,8 +99,59 @@ impl CleanupEvidence {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RuntimeInputFailureKind {
+    MissingSelection,
+    Read,
+    Decode,
+    UnsupportedFormat,
+    InvalidPath,
+    Invoke,
+    OwnerInvalidInputs,
+    OwnerIo,
+    OwnerCommand,
+    Protocol,
+    InvalidProjection,
+    AmbientOverride,
+}
+
+impl From<&super::runtime_inputs::RuntimeInputError> for RuntimeInputFailureKind {
+    fn from(error: &super::runtime_inputs::RuntimeInputError) -> Self {
+        use super::runtime_inputs::{RefusalKind, RuntimeInputError};
+        match error {
+            RuntimeInputError::MissingSelection => Self::MissingSelection,
+            RuntimeInputError::Read { .. } => Self::Read,
+            RuntimeInputError::Decode { .. } => Self::Decode,
+            RuntimeInputError::UnsupportedFormat(_) => Self::UnsupportedFormat,
+            RuntimeInputError::InvalidPath(_) => Self::InvalidPath,
+            RuntimeInputError::Invoke(_) => Self::Invoke,
+            RuntimeInputError::Refused { kind, .. } => match kind {
+                RefusalKind::InvalidInputs => Self::OwnerInvalidInputs,
+                RefusalKind::Io => Self::OwnerIo,
+                RefusalKind::Command => Self::OwnerCommand,
+            },
+            RuntimeInputError::Protocol { .. } => Self::Protocol,
+            RuntimeInputError::InvalidProjection(_) => Self::InvalidProjection,
+            RuntimeInputError::AmbientOverride(_) => Self::AmbientOverride,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrelaunchRuntimeInputObservation {
+    run_id: String,
+    run_root: PathBuf,
+    workspace: PathBuf,
+    session: String,
+    reason: RuntimeInputFailureKind,
+    message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Cause {
+    PrelaunchRuntimeInputRefusal(PrelaunchRuntimeInputObservation),
     BootRefusal {
         stage: String,
         message: String,
@@ -170,6 +221,16 @@ struct Failure {
 impl Failure {
     fn observe(error: &HostCommandError) -> Self {
         match error {
+            HostCommandError::PrelaunchRuntimeInputRefusal(refusal) => Self::cause(
+                Cause::PrelaunchRuntimeInputRefusal(PrelaunchRuntimeInputObservation {
+                    run_id: refusal.run_id.clone(),
+                    run_root: refusal.run_root.clone(),
+                    workspace: refusal.workspace.clone(),
+                    session: refusal.session.clone(),
+                    reason: (&refusal.source).into(),
+                    message: refusal.source.to_string(),
+                }),
+            ),
             HostCommandError::IntentionalDrain { receipt, .. } => Self::other(format!(
                 "host intentionally drained; receipt: {}",
                 receipt.display()
@@ -358,11 +419,14 @@ impl ReportSink {
         };
         let publication = self.publish(&report);
         if let Err(source) = publication {
-            let run_id = result
-                .as_ref()
-                .ok()
-                .and_then(Success::run_id)
-                .map(str::to_owned);
+            let run_id = match &result {
+                Ok(value) => value.run_id(),
+                Err(HostCommandError::PrelaunchRuntimeInputRefusal(refusal)) => {
+                    Some(refusal.run_id.as_str())
+                }
+                Err(_) => None,
+            }
+            .map(str::to_owned);
             return Err(HostCommandError::ReportPublication(Box::new(
                 ReportPublicationFailure {
                     run_id,
@@ -647,6 +711,8 @@ fn read_worker_report(path: &Path) -> Result<Report<Success>, Box<dyn std::error
         || report.kind != "exomonad-lifecycle"
         || report.operation != Operation::Check
         || matches!(&report.result, ResultObservation::Succeeded { value } if !matches!(value, Success::Checked { .. }))
+        || matches!(&report.result, ResultObservation::Failed { failure }
+            if matches!(failure.primary, Cause::PrelaunchRuntimeInputRefusal(_)))
     {
         return Err(std::io::Error::other("check worker returned a different operation").into());
     }
@@ -737,6 +803,175 @@ mod tests {
             );
             assert_eq!(std::fs::read(&path).unwrap(), retained);
         }
+    }
+
+    #[tokio::test]
+    async fn init_reports_only_fresh_runtime_retention_with_the_issued_run() {
+        use super::super::{
+            admit_run_launch, runtime_inputs, write_scripted_fixture_project_config,
+            ExomonadAgentDefaults, InitOptions, PreflightMode, RunLaunchCoordinates,
+            RUN_LAUNCH_VERSION,
+        };
+        use crate::actor_host::test_campaign::hosted_test_settings;
+
+        // The CLI family runs this case in its declared slice and a separate process.
+        let files = tempfile::tempdir_in("/tmp").unwrap();
+        let workspace = files.path().join("project");
+        let state = files.path().join("state");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        exomonad_worktree::GitCli::new()
+            .init_repository(&workspace, &["--quiet"])
+            .unwrap();
+        write_scripted_fixture_project_config(&workspace.join(".exomonad"), "test-model", |cfg| {
+            cfg.launch.systemd_slice = "tidepool-completion-build.slice"
+                .to_owned()
+                .try_into()
+                .unwrap();
+            cfg.launch.embedded = Some(hosted_test_settings(&files, 1));
+        });
+        std::env::set_var("XDG_STATE_HOME", &state);
+        let owner = files.path().join("refusing-owner.py");
+        std::fs::write(&owner, r#"import json, sys
+from pathlib import Path
+assert sys.argv[1] == "retain-run-runtime"
+root = Path(sys.argv[sys.argv.index("--run-root") + 1])
+(root / "partial-product").write_text("retained")
+print(json.dumps({"schema": 1, "kind": "runtime-input-error",
+                  "error": {"kind": "Command", "message": "fixture command failed"}}), file=sys.stderr)
+sys.exit(1)
+"#).unwrap();
+        let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .find_map(|dir| dir.join("python3").canonicalize().ok())
+            .unwrap();
+        let local = files.path().join("local-runtime.json");
+        std::fs::write(
+            &local,
+            serde_json::to_vec(&serde_json::json!({
+                "schema":1, "kind":"exomonad-local-runtime",
+                "issuer":{"python":python, "qualification":owner}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::env::set_var(runtime_inputs::RUNTIME_INPUTS_ENV, local);
+        let session = format!("prelaunch-{}", uuid::Uuid::new_v4().simple());
+        let report_path = files.path().join("init.json");
+        let error = init(
+            InitOptions {
+                workspace: Some(workspace.clone()),
+                session: Some(session.clone()),
+                recreate: false,
+                no_attach: true,
+                model: None,
+                reasoning: None,
+                preflight: PreflightMode::Skip,
+            },
+            &report_path,
+        )
+        .await
+        .unwrap_err();
+        let runs: Vec<_> = state
+            .join("tidepool/exomonad/runs")
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let [run] = runs.as_slice() else {
+            panic!("expected one issued run: {runs:?} ({error})")
+        };
+        let id = run.file_name().unwrap().to_str().unwrap();
+        uuid::Uuid::parse_str(id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(run.join("partial-product")).unwrap(),
+            "retained"
+        );
+        assert!(!run.join("launch.json").exists());
+        let bytes = std::fs::read(&report_path).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "schema":1, "kind":"exomonad-lifecycle", "operation":"init",
+                "result":{"outcome":"failed",
+                    "primary":{"kind":"prelaunch_runtime_input_refusal","run_id":id,
+                        "run_root":run, "workspace":workspace,"session":session,"reason":"owner_command",
+                        "message":"runtime input owner refused: Command: fixture command failed"},
+                    "cleanup":{"outcome":"not_requested"},"observation_error":null,
+                    "status_publication_error":null,"completed_action":null}
+            }),
+            "{error}"
+        );
+        let _: Report<Success> = serde_json::from_slice(&bytes).unwrap();
+        for (field, value) in [("reason", "unknown_cause"), ("cleanup_confirmed", "yes")] {
+            let mut malformed = wire.clone();
+            malformed["result"]["primary"][field] = value.into();
+            assert!(serde_json::from_value::<Report<Success>>(malformed).is_err());
+        }
+        let mut mismatched = wire;
+        mismatched["operation"] = "check".into();
+        let check = files.path().join("check.json");
+        std::fs::write(&check, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+        assert!(read_worker_report(&check).is_err());
+
+        // A second failure while writing the receipt preserves the original run.
+        let lost = files.path().join("lost").join("report.json");
+        std::fs::create_dir(lost.parent().unwrap()).unwrap();
+        let sink = ReportSink::reserve(&lost).unwrap();
+        std::fs::remove_file(&lost).unwrap();
+        std::fs::remove_dir(lost.parent().unwrap()).unwrap();
+        std::fs::write(lost.parent().unwrap(), "not a directory").unwrap();
+        let Err(HostCommandError::ReportPublication(publication)) =
+            sink.finish(Operation::Init, Err(error))
+        else {
+            panic!("expected publication failure")
+        };
+        assert_eq!(publication.run_id.as_deref(), Some(id));
+        assert!(matches!(publication.primary.as_deref(),
+        Some(HostCommandError::PrelaunchRuntimeInputRefusal(refusal))
+            if matches!(refusal.source, runtime_inputs::RuntimeInputError::Refused {
+                kind: runtime_inputs::RefusalKind::Command, ..
+            })));
+
+        // At launch admission the same runtime-input owner reopens durable state.
+        let coordinates = RunLaunchCoordinates {
+            version: RUN_LAUNCH_VERSION,
+            run_id: id.into(),
+            session,
+            workspace,
+            agent: ExomonadAgentDefaults::deepseek_default(),
+            run_resources: None,
+        };
+        let later = admit_run_launch(run, &coordinates).await.unwrap_err();
+        assert!(
+            matches!(later.downcast_ref::<runtime_inputs::RuntimeInputError>(),
+            Some(runtime_inputs::RuntimeInputError::Read { path, source })
+                if path == &run.join("runtime-inputs.json") && source.kind() == std::io::ErrorKind::NotFound)
+        );
+        assert!(matches!(
+            Failure::observe(&HostCommandError::from(later)).primary,
+            Cause::Other { .. }
+        ));
+
+        let restart_report = files.path().join("restart.json");
+        let restart_error = restart(id, &restart_report).await.unwrap_err();
+        assert!(
+            matches!(&restart_error, HostCommandError::BootRefusal(refusal)
+            if refusal.source.downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+        );
+        let restarted: Report<Success> =
+            serde_json::from_slice(&std::fs::read(restart_report).unwrap()).unwrap();
+        assert_eq!(restarted.operation, Operation::Restart);
+        assert!(
+            matches!(restarted.result, ResultObservation::Failed { failure }
+            if matches!(&failure.primary, Cause::BootRefusal { stage, .. } if stage == "admission")
+                && matches!(failure.cleanup, Cleanup::NotRequested))
+        );
+        assert_eq!(
+            std::fs::read_to_string(run.join("partial-product")).unwrap(),
+            "retained"
+        );
     }
 
     #[tokio::test]
