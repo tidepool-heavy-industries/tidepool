@@ -455,7 +455,7 @@ async fn coherent_reload_replaces_the_notebook_and_prompts_without_rewriting_iss
             round.sync_call_named(
                 "bind-a",
                 "haskell",
-                include_str!("fixtures/coherent_reload_bind_a.hs"),
+                concat!("import qualified Tidepool.Effects.Authored as Files\n", include_str!("fixtures/coherent_reload_bind_a.hs")),
             );
             round = host
                 .while_operation_succeeds(
