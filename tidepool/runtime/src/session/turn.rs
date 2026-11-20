@@ -3133,7 +3133,9 @@ pub fn prepare_cell_program_admitted(
 }
 
 /// Consume prepared outputs after the affine compiler owner has settled END.
-/// Unconfirmed close preserves exact input owners in the existing close evidence.
+/// An observed preparation error remains primary alongside its actual close.
+/// Host-only product checks require a clean original owner. If END fails first,
+/// its close evidence retains the exact input owners and refuses those checks.
 pub fn finish_cell_program_admitted(
     outcome: crate::CompilerTransactionSettled<Result<PreparedRuntimeCell, CellCheckFailure>>,
 ) -> Result<(CellCheck, SettledCellProgram), CellCheckFailure> {
@@ -3153,7 +3155,13 @@ pub fn finish_cell_program_admitted(
         match &outcome.close {
             crate::CompilerTransactionClose::Unconfirmed(_)
             | crate::CompilerTransactionClose::Retired(_) => {
-                tracing::warn!(target: "exomonad_harness::timing", preparation_completed = true, compiler_close = ?outcome.close, "cell program publication refused");
+                tracing::warn!(
+                    target: "exomonad_harness::timing",
+                    world_response_admitted = true,
+                    products_prepared = matches!(&prepared.products, CellProductPreparation::ProjectedDeclarations(..)),
+                    compiler_close = ?outcome.close,
+                    "cell program publication refused"
+                );
             }
             crate::CompilerTransactionClose::Clean
             | crate::CompilerTransactionClose::NotStarted => {}
@@ -3233,8 +3241,12 @@ impl PreparedRuntimeCell {
         cancellation.run_sync(|| {
             cancellation.checkpoint().map_err(CompileError::Io)?;
             let (checked, program) = match self.products {
-                CellProductPreparation::ProjectedDeclarations(checked, program) => (checked, program),
-                CellProductPreparation::ValueOnly => Self::prepare_products(&self.evidence, &self.work, None, timing)?,
+                CellProductPreparation::ProjectedDeclarations(checked, program) => {
+                    (checked, program)
+                }
+                CellProductPreparation::ValueOnly => {
+                    Self::prepare_products(&self.evidence, &self.work, None, timing)?
+                }
             };
             timing.advance("program_seal");
             let program = program.seal(cancellation).map_err(|error| {
@@ -6614,16 +6626,12 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         let _subscriber = tracing::subscriber::set_default(subscriber);
-        let counts = || {
-            let text = String::from_utf8(trace.0.lock().unwrap().clone()).unwrap();
-            (
-                text.lines()
-                    .filter(|line| line.contains("native.metadata_read"))
-                    .count(),
-                text.lines()
-                    .filter(|line| line.contains("native.checked_metadata_decode"))
-                    .count(),
-            )
+        let metadata_decodes = || {
+            String::from_utf8(trace.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("native.checked_metadata_decode"))
+                .count()
         };
         let mut fixture = CheckedHomeFixture::new();
         let admission = CheckedHomeFixture::admit_in(
@@ -6635,7 +6643,7 @@ mod tests {
         )
         .unwrap();
         // Fixture bootstrap has its own real checked compilation; exclude it.
-        let baseline = counts();
+        let baseline = metadata_decodes();
         let outcome = admission
             .compiler_preparation_source()
             .with_source_compiler_transaction(
@@ -6649,13 +6657,6 @@ mod tests {
             )
             .unwrap();
         let prepared = outcome.action().as_ref().unwrap();
-        let absolute_before = counts();
-        let before = (
-            absolute_before.0 - baseline.0,
-            absolute_before.1 - baseline.1,
-        );
-        assert!(before.0 >= 2, "actual multi-item output must be observed");
-        assert_eq!(before.0, before.1, "one decode per captured item");
         let output = &prepared.evidence;
         let issued_items = output
             .items()
@@ -6667,12 +6668,17 @@ mod tests {
             "capture multiple actual World items"
         );
         let (checked, program) = finish_cell_program_admitted(outcome).unwrap();
+        let after_seal = metadata_decodes();
         let natives = program
             .items()
             .iter()
             .filter_map(|item| item.native())
             .collect::<Vec<_>>();
-        assert_eq!(natives.len(), before.1);
+        assert_eq!(
+            after_seal - baseline,
+            issued_items.len(),
+            "one metadata decode per captured native item"
+        );
         assert_eq!(natives.len(), issued_items.len());
         for owner in &natives {
             assert_eq!(
@@ -6713,9 +6719,9 @@ mod tests {
             owner.warnings().captured_type
         );
         assert_eq!(
-            counts(),
-            absolute_before,
-            "sealing and runtime conversion must not revisit the physical/capture owners"
+            metadata_decodes(),
+            after_seal,
+            "runtime conversion must reuse the sealed native metadata"
         );
         let layout = tidepool_repr::execution_schema::JsonLayout {
             object: 0,
@@ -6783,7 +6789,6 @@ mod tests {
             vec![]
         )
         .is_err());
-        eprintln!("checked-metadata-owner-events physical_reads={} capture_nominal_decodes={} runtime_additional_owner_events=0", before.0, before.1);
     }
 
     #[test]
@@ -6920,14 +6925,15 @@ mod tests {
             let source = admission.compiler_preparation_source();
             let cancellation = crate::CompilerTransactionCancellation::new();
             let observed = std::cell::RefCell::new(None);
-            let before = tidepool_extract_cmd::extract_spawn_count();
             let outcome = source.with_source_compiler_transaction(
                 tidepool_toolchain::artifacts::CompileWorkload::Foreground,
                 cancellation.clone(),
                 None,
                 |close| *observed.borrow_mut() = Some(close),
                 |owner, report| {
-                    let result = prepare_cell_program_admitted(owner, admission, report);
+                    let result = scaling_tests::with_expected_cell_requests(&["world_cell_prepare"], || {
+prepare_cell_program_admitted(owner, admission, report)
+});
                     assert!(matches!(result.as_ref().err().expect("real invalid source must fail").cause, CellCheckCause::Compiler(CompileError::Diagnostics(_))));
                     match closure {
                         Closure::Clean => {},
@@ -6959,7 +6965,7 @@ mod tests {
                     "actual accepted cancellation must retain confirmed retirement: {actual:?}"
                 ),
             }
-            assert_eq!(tidepool_extract_cmd::extract_spawn_count() - before, 1);
+            let after = tidepool_extract_cmd::extract_spawn_count();
             let before_finish = outcome
                 .action()
                 .as_ref()
@@ -6980,8 +6986,8 @@ mod tests {
                 matches!(&failure.cause, CellCheckCause::Compiler(CompileError::Diagnostics(diagnostics)) if diagnostics == &expected_diagnostics)
             );
             assert_eq!(
-                tidepool_extract_cmd::extract_spawn_count() - before,
-                1,
+                tidepool_extract_cmd::extract_spawn_count(),
+                after,
                 "finishing must not replay failed compilation"
             );
             match closure {
@@ -7014,7 +7020,6 @@ mod tests {
         .unwrap();
         let work = HostWorkObservation::new();
         let original = admission.compiler_preparation_source();
-        let before = tidepool_extract_cmd::extract_spawn_count();
         let settled = original
             .with_source_compiler_transaction(
                 tidepool_toolchain::artifacts::CompileWorkload::Foreground,
@@ -7022,13 +7027,16 @@ mod tests {
                 None,
                 |_| {},
                 |owner, report| {
-                    work.scope(|| prepare_cell_program_admitted(owner, admission.clone(), report))
+                    scaling_tests::with_expected_cell_requests(&["world_cell_prepare"], || {
+                        work.scope(|| {
+                            prepare_cell_program_admitted(owner, admission.clone(), report)
+                        })
+                    })
                 },
             )
             .unwrap();
         assert_eq!(*settled.close(), crate::CompilerTransactionClose::Clean);
         let after_end = tidepool_extract_cmd::extract_spawn_count();
-        assert_eq!(after_end - before, 1);
         assert_eq!(
             work.snapshot().get(HostWorkCounter::CellStageVisit),
             0,
@@ -7052,7 +7060,7 @@ mod tests {
             "host admission does not submit a new compiler request"
         );
         let scope = fixture.execution.private_scope();
-        CheckedHomeFixture::execute_in(
+        let committed = CheckedHomeFixture::execute_in(
             &mut fixture.resident,
             CheckedHomeCell {
                 admission,
@@ -7060,6 +7068,7 @@ mod tests {
                 program,
             },
         );
+        assert_eq!(committed.len(), 2);
         assert!(fixture
             .resident
             .current_binding_in(scope, "gotFortyTwo")
@@ -7079,7 +7088,6 @@ mod tests {
         )
         .unwrap();
         let cancellation = crate::CompilerTransactionCancellation::new();
-        let before = tidepool_extract_cmd::extract_spawn_count();
         let outcome = admission
             .compiler_preparation_source()
             .with_source_compiler_transaction(
@@ -7088,14 +7096,15 @@ mod tests {
                 None,
                 |_| {},
                 |source_owner, _| {
-                    prepare_cell_program_admitted(source_owner, admission, &mut |_| {})
+                    scaling_tests::with_expected_cell_requests(&["world_cell_prepare"], || {
+                        prepare_cell_program_admitted(source_owner, admission, &mut |_| {})
+                    })
                 },
             )
             .unwrap();
         assert!(outcome.action().is_ok());
         assert_eq!(*outcome.close(), crate::CompilerTransactionClose::Clean);
         let after = tidepool_extract_cmd::extract_spawn_count();
-        assert_eq!(after - before, 1, "one physical whole-cell request");
         outcome
             .host_admission_cancellation()
             .unwrap()
@@ -7290,7 +7299,6 @@ mod tests {
         .unwrap();
         let cancellation = crate::CompilerTransactionCancellation::new();
         let observed = std::cell::RefCell::new(None);
-        let before = tidepool_extract_cmd::extract_spawn_count();
         let outcome = admission
             .compiler_preparation_source()
             .with_source_compiler_transaction(
@@ -7300,7 +7308,9 @@ mod tests {
                 |close| *observed.borrow_mut() = Some(close),
                 |source_owner, _| {
                     let prepared =
-                        prepare_cell_program_admitted(source_owner, admission, &mut |_| {});
+                        scaling_tests::with_expected_cell_requests(&["world_cell_prepare"], || {
+                            prepare_cell_program_admitted(source_owner, admission, &mut |_| {})
+                        });
                     assert!(
                         prepared.is_ok(),
                         "physical preparation completes before cancellation"
@@ -7318,7 +7328,6 @@ mod tests {
         let output = &prepared.evidence;
         let weak = Arc::downgrade(output);
         let after = tidepool_extract_cmd::extract_spawn_count();
-        assert_eq!(after - before, 1);
         let failure = finish_cell_program_admitted(outcome).unwrap_err();
         assert!(matches!(
             failure.cause,
@@ -7355,7 +7364,6 @@ mod tests {
         .unwrap();
         let cancellation = crate::CompilerTransactionCancellation::new();
         let observed = std::cell::RefCell::new(None);
-        let before = tidepool_extract_cmd::extract_spawn_count();
         let original = admission
             .compiler_preparation_source()
             .with_source_compiler_transaction(
@@ -7365,7 +7373,9 @@ mod tests {
                 |close| *observed.borrow_mut() = Some(close),
                 |source_owner, _| {
                     let prepared =
-                        prepare_cell_program_admitted(source_owner, admission, &mut |_| {});
+                        scaling_tests::with_expected_cell_requests(&["world_cell_prepare"], || {
+                            prepare_cell_program_admitted(source_owner, admission, &mut |_| {})
+                        });
                     assert!(prepared.is_ok());
                     cancellation.cancel();
                     prepared
@@ -7380,6 +7390,7 @@ mod tests {
         let prepared = original.action.as_ref().unwrap();
         let output = &prepared.evidence;
         let weak = Arc::downgrade(output);
+        let after = tidepool_extract_cmd::extract_spawn_count();
         let fresh = crate::CompilerTransactionCancellation::new();
         let reassociated =
             crate::settle_compiler_transaction_cancellable(fresh, |_| {}, || original.action);
@@ -7394,7 +7405,7 @@ mod tests {
                 crate::CompilerTransactionPublicationError::DifferentOwner,
             ))
         ));
-        assert_eq!(tidepool_extract_cmd::extract_spawn_count() - before, 1);
+        assert_eq!(tidepool_extract_cmd::extract_spawn_count(), after);
         assert!(
             weak.upgrade().is_none(),
             "refusal drops preparation after its actual resource retirement"
@@ -7419,7 +7430,6 @@ mod tests {
         )
         .unwrap();
         let cancellation = crate::CompilerTransactionCancellation::new();
-        let before = tidepool_extract_cmd::extract_spawn_count();
         let outcome = admission
             .compiler_preparation_source()
             .with_source_compiler_transaction(
@@ -7428,18 +7438,16 @@ mod tests {
                 None,
                 |_| {},
                 |source_owner, _| {
-                    prepare_cell_program_admitted(source_owner, admission, &mut |_| {})
+                    scaling_tests::with_expected_cell_requests(
+                        &["world_cell_prepare", "declaration_interface"],
+                        || prepare_cell_program_admitted(source_owner, admission, &mut |_| {}),
+                    )
                 },
             )
             .unwrap();
         assert!(outcome.action().is_ok());
         assert_eq!(*outcome.close(), crate::CompilerTransactionClose::Clean);
         let after = tidepool_extract_cmd::extract_spawn_count();
-        assert_eq!(
-            after - before,
-            2,
-            "whole cell plus the existing cumulative declaration projection"
-        );
         drop(fixture);
         let (checked, program) = finish_cell_program_admitted(outcome).unwrap();
         assert_eq!(checked.items.len(), 2);

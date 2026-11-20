@@ -135,6 +135,17 @@ fn with_compiler_mode_capture<T>(action: impl FnOnce() -> T) -> (T, Vec<Compiler
     (result, requests)
 }
 
+pub(super) fn with_expected_cell_requests<T>(expected: &[&str], action: impl FnOnce() -> T) -> T {
+    let (result, requests) = with_compiler_mode_capture(action);
+    let cell_requests = requests
+        .iter()
+        .map(|request| request.mode.as_str())
+        .filter(|mode| *mode != "ensure_exact_inputs")
+        .collect::<Vec<_>>();
+    assert_eq!(cell_requests, expected, "physical requests: {requests:?}");
+    result
+}
+
 #[derive(Default)]
 struct RequestState {
     active: Option<CellCaptureState>,
