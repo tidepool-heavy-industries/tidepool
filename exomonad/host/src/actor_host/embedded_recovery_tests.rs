@@ -152,11 +152,7 @@ impl harness::engine::ResponsesTransport for RecoveryTransport {
                 let (call, source) = sources[count - 1];
                 vec![super::test_campaign::scripted_tool_call(
                     call,
-                    if call == "publish-b" {
-                        "haskell_sync"
-                    } else {
-                        "haskell"
-                    },
+                    exomonad_actor::HASKELL_TOOL,
                     harness::item::ToolInput::Function(json!({"source":source})),
                 )]
             } else {
