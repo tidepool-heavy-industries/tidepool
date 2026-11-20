@@ -1,5 +1,6 @@
 """Stage a Persona workspace and use its selected production package for lifecycle operations."""
 
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -9,6 +10,7 @@ import re
 import secrets
 import signal
 import socket
+import stat
 import subprocess
 import time
 import tomllib
@@ -297,35 +299,58 @@ def _state_runs():
     return state / "tidepool/exomonad/runs"
 
 
+def _launches(directories, deadline):
+    for directory in directories:
+        _remaining(deadline)
+        if not stat.S_ISDIR(directory.lstat().st_mode) or directory.resolve(strict=True) != directory:
+            raise ValueError("unexpected run directory")
+        path = directory / "launch.json"
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("run launch coordinates must be a regular file")
+        launch = parse(path, path.read_bytes())
+        session = launch.get("session")
+        workspace = launch.get("workspace")
+        if (type(launch.get("version")) is not int or launch["version"] not in (1, 2)
+                or launch.get("run_id") != directory.name or str(uuid.UUID(directory.name)) != directory.name
+                or not isinstance(workspace, str) or not Path(workspace).is_absolute()
+                or not isinstance(session, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", session)):
+            raise ValueError("inconsistent run launch coordinates")
+        yield directory, launch
+
+
 def _cleanup_owner(workspace, session, deadline):
     marker = workspace / ".exomonad/sessions" / session / "run-id"
     runs = _state_runs()
-    # init admits immutable launch coordinates before writing the workspace's
-    # run-id. A failed launch can therefore be identified before that marker.
-    if marker.is_file():
+    # init publishes immutable coordinates before writing the workspace's run-id.
+    try:
         expected = str(uuid.UUID(marker.read_text().strip()))
-        candidates = [runs / expected / "launch.json"]
+    except FileNotFoundError:
+        directories = runs.iterdir()
     else:
-        try:
-            candidates = [directory / "launch.json" for directory in runs.iterdir() if directory.is_dir()]
-        except FileNotFoundError:
-            candidates = []
-    matches = []
-    for candidate in candidates:
-        _remaining(deadline)
-        try:
-            launch = _read(candidate)
-        except FileNotFoundError:
-            continue
-        if launch.get("workspace") == str(workspace) and launch.get("session") == session:
-            run_id = str(uuid.UUID(launch["run_id"]))
-            run_root = candidate.parent.resolve(strict=True)
-            if run_id != candidate.parent.name or run_root.name != run_id:
-                raise ValueError("inconsistent run launch coordinates")
-            matches.append({"run_id": run_id, "run_root": str(run_root)})
+        directories = [runs / expected]
+    matches = [{"run_id": launch["run_id"], "run_root": str(directory)}
+               for directory, launch in _launches(directories, deadline)
+               if launch["workspace"] == str(workspace) and launch["session"] == session]
     if len(matches) > 1:
         raise RuntimeError("init attempted without unique admitted launch coordinates; cleanup unconfirmed")
     return matches[0] if matches else None
+
+
+@contextmanager
+def _administration_lock(stage):
+    path = stage / "run-administration.owner.lock"
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as guard:
+        info = os.fstat(guard.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("invalid run administration lock")
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(info, path.lstat()):
+            raise ValueError("run administration lock was replaced")
+        yield
 
 
 def _prelaunch_refusal(root):
@@ -342,11 +367,14 @@ def _prelaunch_refusal(root):
     primary = result.get("primary") if isinstance(result, dict) else None
     if not isinstance(primary, dict) or primary.get("kind") != "prelaunch_runtime_input_refusal":
         return None
-    if (type(report.get("schema")) is not int or report["schema"] != 1 or report.get("kind") != "exomonad-lifecycle"
-            or report.get("operation") != "init" or result.get("outcome") != "failed"
-            or result.get("cleanup") != {"outcome": "not_requested"}
-            or any(result[k] is not None for k in ("completed_action", "status_publication_error", "observation_error"))
-            or not isinstance(primary.get("reason"), str) or not primary["reason"]):
+    reasons = {"missing_selection", "read", "decode", "unsupported_format", "invalid_path", "invoke",
+               "owner_invalid_inputs", "owner_io", "owner_command", "protocol", "invalid_projection", "ambient_override"}
+    if (set(report) != {"schema", "kind", "operation", "result"} or type(report["schema"]) is not int
+            or report["schema"] != 1 or report["kind"] != "exomonad-lifecycle" or report["operation"] != "init"
+            or set(primary) != {"kind", "run_id", "run_root", "workspace", "session", "reason", "message"}
+            or primary["reason"] not in reasons or not isinstance(primary["message"], str)
+            or result != {"outcome": "failed", "primary": primary, "cleanup": {"outcome": "not_requested"},
+                          "completed_action": None, "status_publication_error": None, "observation_error": None}):
         raise ValueError("inconsistent prelaunch runtime-input refusal")
     return primary, hashlib.sha256(contents).hexdigest()
 
@@ -359,16 +387,23 @@ def _unadmitted_capacity(root, trial, refusal, key, deadline):
     if (primary["run_id"] != run_id or primary["run_root"] != str(stage) or stage.resolve(strict=True) != stage
             or primary["workspace"] != str(workspace) or primary["session"] != trial["session"]):
         raise ValueError("prelaunch refusal identifies another workspace, session or staging root")
-    with (stage / "run-administration.owner.lock").open("rb") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for path in (stage / "launch.json", workspace / ".exomonad/sessions" / trial["session"] / "run-id"):
+    session_dir = workspace / ".exomonad/sessions" / trial["session"]
+    if session_dir.resolve(strict=True) != session_dir:
+        raise ValueError("prelaunch session directory differs from the issued workspace")
+    with _administration_lock(stage):
+        # A refused retention can leave complete input products. Only later launch
+        # and host authority contradict the lifecycle owner's observation.
+        authorities = ("launch.json", "host-incarnation.json", "host-shutdown", "compiler-owner.json",
+                       "compiler-owners", "compiler.sock", "resource-budget.json", "status.json")
+        for path in [stage / name for name in authorities] + [session_dir / "run-id"]:
             try:
                 path.lstat()
             except FileNotFoundError:
                 continue
             raise ValueError("prelaunch refusal conflicts with issued launch coordinates")
-        if _cleanup_owner(workspace, trial["session"], deadline) is not None:
-            raise ValueError("prelaunch refusal conflicts with an admitted workspace session")
+        for _, launch in _launches(stage.parent.iterdir(), deadline):
+            if launch["session"] == trial["session"] or Path(launch["workspace"]).resolve() == workspace:
+                raise ValueError("prelaunch refusal conflicts with an admitted workspace or session")
         key.unlink(missing_ok=True)
         return {"outcome": "host_not_admitted", "staging_run_id": run_id, "session": trial["session"],
                 "workspace": str(workspace), "init_sha256": digest}
@@ -414,9 +449,7 @@ def stop(root: Path, entry: Path, *, admitted: dict | None = None, deadline: flo
 
     def release_after_observation(*, cli_failed=False):
         # Restart can select a new compiler before its host issues the next epoch.
-        lock = Path(owner["run_root"]) / "run-administration.owner.lock"
-        with lock.open("rb") as guard:
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with _administration_lock(Path(owner["run_root"])):
             proof = capacity_evidence(root, owner)
             if cli_failed and proof["settlement"] != "failed":
                 raise ValueError("stop exit disagrees with its settlement receipt")

@@ -48,6 +48,7 @@ class HostDeadlineTests(unittest.TestCase):
             guard.touch()
             retained = stage / "runtime-admission-error.json"
             retained.write_bytes(b"retained diagnostic")
+            (stage / "runtime-inputs.json").write_text("{}")
             entry = root / "exomonad"
             entry.touch()
             session = "sharing-" + "a" * 32
@@ -79,18 +80,42 @@ class HostDeadlineTests(unittest.TestCase):
                 campaign.write(root / "init.json", report)
                 with self.assertRaisesRegex(ValueError, "external admission"):
                     host.stop(root, entry, admitted={"run_id": run})
-                (stage / "launch.json").touch()
-                with self.assertRaisesRegex(ValueError, "issued launch coordinates"):
+                for malformed in ({**result, "value": {}}, {**result, "cleanup": {"outcome": "succeeded"}},
+                                  {**result, "primary": {**primary, "reason": "unknown"}},
+                                  {**result, "primary": {key: val for key, val in primary.items() if key != "message"}}):
+                    campaign.write(root / "init.json", {**report, "result": malformed})
+                    with self.assertRaisesRegex(ValueError, "inconsistent prelaunch"):
+                        host.stop(root, entry)
+                campaign.write(root / "init.json", report)
+                for name in ("launch.json", "compiler-owner.json", "host-incarnation.json"):
+                    (stage / name).touch()
+                    with self.assertRaisesRegex(ValueError, "issued launch coordinates"):
+                        host.stop(root, entry)
+                    (stage / name).unlink()
+                guard.rename(stage / "unrelated.lock")
+                guard.symlink_to(stage / "unrelated.lock")
+                with self.assertRaises(OSError):
                     host.stop(root, entry)
-                (stage / "launch.json").unlink()
+                guard.unlink()
+                (stage / "unrelated.lock").rename(guard)
                 peer = stage.parent / str(uuid.uuid4())
                 peer.mkdir()
-                campaign.write(peer / "launch.json", {"run_id": peer.name, "workspace": str(workspace),
-                                                      "session": session})
-                with self.assertRaisesRegex(ValueError, "admitted workspace session"):
+                coordinates = {"version": 2, "run_id": peer.name, "workspace": str(root / "other"), "session": "other"}
+                path = peer / "launch.json"
+                for conflict in ({"workspace": str(workspace)}, {"session": session}):
+                    campaign.write(path, {**coordinates, **conflict})
+                    with self.assertRaisesRegex(ValueError, "admitted workspace or session"):
+                        host.stop(root, entry)
+                campaign.write(path, {})
+                with self.assertRaisesRegex(ValueError, "inconsistent run launch coordinates"):
+                    host.stop(root, entry)
+                path.unlink()
+                path.symlink_to(peer / "missing")
+                with self.assertRaisesRegex(ValueError, "regular file"):
                     host.stop(root, entry)
                 self.assertTrue(key.exists())
-                (peer / "launch.json").unlink()
+                path.unlink()
+                campaign.write(path, coordinates)
                 proof = host.stop(root, entry)
                 self.assertEqual(proof, {"outcome": "host_not_admitted", "staging_run_id": run,
                     "session": session, "workspace": str(workspace),
