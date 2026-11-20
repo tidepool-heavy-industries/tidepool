@@ -272,16 +272,16 @@ impl WarmTransport {
             let mut pending = self.pending.lock();
             if let Some(cell) = pending.as_ref() {
                 let call_id = &cell.operation.call.0;
-                if let Some(output) = request.input.iter().find(|item| {
-                    item.0["type"] == "function_call_output" && item.0["call_id"] == *call_id
-                }) {
-                    let displayed = Instant::now();
-                    let response = explicit_cell_display_response(output, call_id)
-                        .expect("provider received the exact cell display receipt");
-                    Some((pending.take().unwrap(), displayed, response))
-                } else {
-                    None
-                }
+                request
+                    .input
+                    .iter()
+                    .filter(|item| item.0["call_id"] == *call_id)
+                    .find_map(|item| {
+                        let displayed = Instant::now();
+                        explicit_cell_display_response(item, call_id)
+                            .map(|response| (displayed, response))
+                    })
+                    .map(|(displayed, response)| (pending.take().unwrap(), displayed, response))
             } else {
                 None
             }

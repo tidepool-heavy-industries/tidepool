@@ -374,6 +374,30 @@ async fn production_host_retains_http_haskell_commands_and_reconnects_without_re
         "42"
     );
 
+    // Even when feedback names a different value, the published reference
+    // still selects the original actor's page.
+    let mut misleading = provider_display.clone();
+    let [item] = misleading["items"].as_array_mut().unwrap().as_mut_slice() else {
+        panic!("one submitted display cell");
+    };
+    let operation = item["operations"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|operation| operation.get("display").is_some())
+        .unwrap();
+    let display = operation["display"].as_object_mut().unwrap();
+    display.remove("text");
+    display.insert("textSource".into(), json!("/items/0/output"));
+    item["output"] = json!("41");
+    super::hosted_test_context::committed_explicit_display_reference(&misleading).unwrap();
+    let published = retained_committed_display_text(&store, &root_origin, &misleading);
+    assert_ne!(
+        published, "41",
+        "matching a committed presentation does not certify its claimed value"
+    );
+    assert_eq!(published, "42");
+
     let duplicate = client
         .post(format!("{api}/commands"))
         .header("Origin", &origin)

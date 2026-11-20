@@ -2412,7 +2412,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_display_rejects_a_settled_wrong_result_promptly() {
+    fn function_display_admits_aggregate_feedback_and_refuses_unpublished_results() {
         let mut projected = committed_display_response_fixture("42");
         let display = projected["items"][0]["operations"][0]["display"]
             .as_object_mut()
@@ -2430,6 +2430,13 @@ mod tests {
             explicit_cell_display_response(&output(&projected), "fixture"),
             Some(projected.clone())
         );
+        let mut wrong_wire = output(&projected);
+        wrong_wire.0["type"] = json!("custom_tool_call_output");
+        assert!(std::panic::catch_unwind(|| explicit_cell_display_response(
+            &wrong_wire,
+            "fixture"
+        ))
+        .is_err());
         projected["items"][0]["operations"][0]["displayPublication"]["status"] = json!("refused");
         assert!(std::panic::catch_unwind(|| explicit_cell_display_response(
             &output(&projected),
