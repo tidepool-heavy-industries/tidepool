@@ -2014,9 +2014,12 @@ async fn authored_sync_reload_publishes_an_opted_in_surface_and_waits_for_settle
     let (provider, mut requests) = hosted_script_provider();
     let judgments = Arc::new(UnexpectedJudgment(AtomicUsize::new(0)));
     let gate = Arc::new(ReloadGate::default());
+    let source_owner = Arc::new(std::sync::OnceLock::new());
     let transform: super::hosted_test_context::HostSourceLayersTransform = {
         let gate = gate.clone();
+        let source_owner = source_owner.clone();
         Arc::new(move |owner| {
+            assert!(source_owner.set(owner.clone()).is_ok());
             Arc::new(GatedSourceLayers {
                 owner,
                 gate: gate.clone(),
@@ -2115,14 +2118,17 @@ async fn authored_sync_reload_publishes_an_opted_in_surface_and_waits_for_settle
         }).await.unwrap();
         round = host.while_operation_succeeds(&reload_operation,
             next_hosted_script_round(&mut requests, &mut pending, &root)).await.unwrap();
-        super::test_campaign::settled_reload_candidate(
-            &round.retained_workbench_receipt(&store, &root_identity, &reload_operation));
+        let receipt = round.retained_workbench_receipt(&store, &root_identity, &reload_operation);
+        let candidate = super::test_campaign::settled_reload_candidate(&receipt);
         assert_eq!(authored_tool_names(&round.request), ["web_search", "activate_draft", "haskell"]);
         assert!(round.request.instructions.contains(include_str!("fixtures/coherent_reload_prompt_b.md")));
         assert_ne!(round.request.instructions, instructions_a);
         assert_eq!(issued_a.request_instructions(), Some(instructions_a.as_str()));
         let durable_b = selected_root_generation(host).await;
         assert_ne!(durable_b, durable_a);
+        let selected_b = source_owner.get().expect("running source owner")
+            .restore_source(&durable_b.references.source).expect("published source graph");
+        assert_eq!(selected_b.source_revision_identity(), Some(candidate));
         let late = super::tests::dispatch_haskell_script(issued_a.as_ref(),
             include_str!("fixtures/coherent_reload_late_a.hs")).await;
         assert_true_page(host, &late);
