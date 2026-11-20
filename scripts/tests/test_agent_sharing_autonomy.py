@@ -117,7 +117,7 @@ class AutonomyTest(unittest.TestCase):
         mount = "gate"
         body = dict(origin=origin, mountId=mount, operationId=str(uuid4()), draft={"f0": "release"})
         autonomy.record_driver_form(self.root, "actor-form/submit", body)
-        identity = json.dumps([origin, mount])
+        identity = json.dumps([dict(run=self.run, nativeActor=3, incarnation=1), mount])
         self.db.execute("insert into actor_form_operations values(?,?,?)",
                         (identity, body["operationId"], json.dumps(body["draft"])))
         self.db.commit()
@@ -129,6 +129,44 @@ class AutonomyTest(unittest.TestCase):
         evidence = self.assess()
         self.assertEqual(evidence["status"], "intervened")
         self.assertEqual(evidence["additional_forms"][0]["operation_id"], other)
+
+    def test_form_origin_counters_match_their_wire_and_store_contracts(self):
+        for counter in (0, 1, 2**53 + 1, 2**64 - 1):
+            self.assertEqual(autonomy._form_counter(str(counter), wire=True), counter)
+            self.assertEqual(autonomy._form_counter(counter, wire=False), counter)
+        for wire, invalid in [(True, (1, True, 1.0, "01", "+1", "-1", " 1", "١", str(2**64))),
+                              (False, ("1", True, 1.0, -1, 2**64))]:
+            for value in invalid:
+                with self.subTest(wire=wire, value=value), self.assertRaisesRegex(ValueError, "counter"):
+                    autonomy._form_counter(value, wire=wire)
+
+    def test_changed_and_duplicate_form_evidence_cannot_establish_autonomy(self):
+        origin = dict(run=self.run, nativeActor="3", incarnation="1")
+        body = dict(origin=origin, mountId="gate", operationId=str(uuid4()), draft={"f0": "release"})
+        autonomy.record_driver_form(self.root, "actor-form/submit", body)
+        owner = dict(run=self.run, nativeActor=3, incarnation=1)
+        self.db.execute("insert into actor_form_operations values(?,?,?)",
+                        (json.dumps([owner, "gate"]), body["operationId"], json.dumps(body["draft"])))
+        self.db.commit()
+        self.assertEqual(self.assess()["status"], "unassisted")
+        sealed = self.root / "operator-inputs.json"
+        original = json.loads(sealed.read_text())
+        row, = original["forms"]
+        for changed in [dict(origin=owner | {"nativeActor": 4}), dict(origin=owner | {"incarnation": 2}),
+                        dict(mount="another"), dict(operation_id=str(uuid4())), dict(action="dismiss"),
+                        dict(draft_sha256="a" * 64), dict(origin=owner | {"run": str(uuid4())}),
+                        dict(origin=owner | {"nativeActor": True})]:
+            with self.subTest(changed=changed):
+                self.write(sealed.name, original | {"forms": [row | changed]})
+                with self.assertRaises(ValueError):
+                    autonomy.assess(self.root, self.run)
+        self.write(sealed.name, original | {"forms": [row, row]})
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            autonomy.assess(self.root, self.run)
+        self.write(sealed.name, original)
+        autonomy.record_driver_form(self.root, "actor-form/submit", body)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            autonomy.assess(self.root, self.run)
 
     def test_stopped_owner_required_even_when_all_intents_are_matched(self):
         self.write("stop.json", {"result": {"value": dict(kind="stopped", run_id=self.run,

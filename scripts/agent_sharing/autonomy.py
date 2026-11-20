@@ -48,6 +48,17 @@ def _admission(root, run_id):
     return admission
 
 
+def _form_counter(value, *, wire: bool) -> int:
+    """Harness uses canonical WireU64 strings over HTTP and u64 integers in its store."""
+    if wire:
+        if type(value) is not str or not re.fullmatch(r"0|[1-9][0-9]{0,19}", value):
+            raise ValueError("invalid HTTP form origin counter")
+        value = int(value)
+    if type(value) is not int or not 0 <= value < 1 << 64:
+        raise ValueError("invalid form origin counter")
+    return value
+
+
 def _target(target, run_id):
     if (target.get("run") != run_id or not target["actor"].startswith("/root")
             or not str(target["incarnation"]).isdecimal()):
@@ -205,22 +216,27 @@ def assess(root: Path, run_id: str) -> dict:
     if controls.keys() & issued.keys():
         raise ValueError("duplicate operator control/input ID")
 
-    def form_index(rows):
+    def form_index(rows, *, wire):
         operations = {}
         for row in rows:
             origin = row["origin"]
-            key = (origin["nativeActor"], origin["incarnation"], row["mount"], row["operation_id"])
-            if (origin["run"] != run_id or key in operations or row["action"] not in {"submit", "dismiss"}
+            if (not isinstance(origin, dict) or set(origin) != {"run", "nativeActor", "incarnation"}
+                    or origin["run"] != run_id):
+                raise ValueError("foreign or malformed form origin")
+            actor = _form_counter(origin["nativeActor"], wire=wire)
+            incarnation = _form_counter(origin["incarnation"], wire=wire)
+            key = (run_id, actor, incarnation, row["mount"], row["operation_id"])
+            if (key in operations or row["action"] not in {"submit", "dismiss"}
                     or not re.fullmatch("[0-9a-f]{64}", row["draft_sha256"])):
                 raise ValueError("invalid or duplicate form operation")
-            operations[key] = row
+            operations[key] = dict(row, origin=dict(run=run_id, nativeActor=actor, incarnation=incarnation))
         return operations
 
     expected_forms = {}
     form_journal = root / "driver-forms.jsonl"
     if form_journal.exists():
-        expected_forms = form_index(json.loads(line) for line in form_journal.read_text().splitlines())
-    actual_forms = form_index(owner["forms"])
+        expected_forms = form_index((json.loads(line) for line in form_journal.read_text().splitlines()), wire=True)
+    actual_forms = form_index(owner["forms"], wire=False)
     if any(actual_forms.get(key) != value for key, value in expected_forms.items()):
         raise ValueError("driver form mutation lacks its owner operation")
     other_forms = [value for key, value in actual_forms.items() if key not in expected_forms]
