@@ -84,7 +84,7 @@ def verify(root: Path, run_id: str) -> dict:
     parent_key = parent["identity"]["actor"].replace("/", "_")
     child_key = child["identity"]["actor"].replace("/", "_")
 
-    if assignment_intervals(snapshot.read(f"before-request-chat{child_key}.json"), child["identity"]):
+    if assignment_intervals(snapshot.read(f"before-request-chat{child_key}.json", complete_messages=True), child["identity"]):
         raise ValueError("child already received an assignment before the issued request")
     directories = snapshot.read("worktrees.json")
     workspace = snapshot.read("init.json")["result"]["value"]["workspace"]

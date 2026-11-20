@@ -13,6 +13,7 @@ from uuid import uuid4
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 from agent_sharing.scenarios.declaration import driver
+from agent_sharing.scenarios.common import Snapshot
 from agent_sharing.campaign import original_settlement
 
 
@@ -44,8 +45,11 @@ class OfflineTrial(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.store.executescript("""
             CREATE TABLE items(hash TEXT PRIMARY KEY, json TEXT);
-            CREATE TABLE requests(id TEXT PRIMARY KEY, embedded_run TEXT);
-            CREATE TABLE claims(origin TEXT, origin_request_id TEXT, call_id TEXT, state TEXT, output_hash TEXT);
+            CREATE TABLE requests(id TEXT PRIMARY KEY,parent_id TEXT,branch TEXT,embedded_run TEXT,embedded_incarnation TEXT);
+            CREATE TABLE request_items(request_id TEXT,position INTEGER,item_hash TEXT,source_request TEXT,output_operation TEXT);
+            CREATE TABLE events(id INTEGER PRIMARY KEY,request_id TEXT,kind TEXT,payload TEXT);
+            CREATE TABLE claims(origin TEXT, origin_request_id TEXT, request_id TEXT, call_id TEXT, state TEXT, output_hash TEXT);
+            CREATE TABLE embedded_inputs(run_id TEXT,agent_path TEXT,incarnation TEXT,operation_id TEXT,envelope_id INTEGER,item_hash TEXT);
         """)
         (self.runtime / "bin").mkdir()
         (self.runtime / "runtime").mkdir()
@@ -54,6 +58,7 @@ class OfflineTrial(unittest.TestCase):
         self.admission = self.home / "admission.json"
         self.output_sequence = 0
         self.display_slots = {}
+        self.envelope_id = 0
         self.package_receipts()
         self.host_receipts()
         self.declaration_receipts()
@@ -111,17 +116,51 @@ class OfflineTrial(unittest.TestCase):
 
     def actor(self, name, number, parent):
         return {"identity": {"actor": name, "run": self.run, "incarnation": "1"}, "parent": parent,
+                "modelConversation": name, "modelHeadRequest": None,
                 "outputOrigin": {"nativeActor": number, "run": self.run, "incarnation": "1"}, "lifecycle": "waiting"}
 
-    def capture_calls(self, phase, actor, calls, assignment=None):
-        chat = [assignment] if assignment else []
+    def capture_calls(self, phase, actor, calls, assignment=None, later_input=None):
+        chat = []
         pages = []
-        for source, effects in calls:
+        head = None
+
+        def publish(request, position, item, *, owner=None, operation=None):
+            blob = json.dumps(item)
+            digest = sha(blob.encode())
+            envelope = None
+            if owner:
+                self.envelope_id += 1
+                envelope = self.envelope_id
+                owner = {**owner, "envelopeId": str(envelope)}
+                target = owner["target"]
+                self.store.execute("INSERT INTO embedded_inputs VALUES (?,?,?,?,?,?)",
+                                   (self.run,target["actor"],target["incarnation"],owner["operationId"],envelope,digest))
+            event = json.dumps({"position": position, "hash": digest, "envelopeId": envelope})
+            self.store.execute("INSERT OR IGNORE INTO items VALUES (?,?)", (digest, blob))
+            self.store.execute("INSERT INTO request_items VALUES (?,?,?,NULL,?)",
+                               (request,position,digest,json.dumps(operation) if operation else None))
+            seq = self.store.execute("INSERT INTO events(request_id,kind,payload) VALUES (?,'chat_message',?)",
+                                     (request,event)).lastrowid
+            row = {"kind": "message", "sequence": str(seq), "requestId": request, "position": str(position),
+                   "item": item, "hash": digest, "inputOperation": owner}
+            chat.append(row)
+            return row
+
+        for index, (source, effects) in enumerate(calls):
             call, request, execution = (str(uuid4()) for _ in range(3))
             origin = actor["identity"]
-            chat.append({"item": {"type": "function_call", "name": "haskell", "call_id": call,
-                                  "arguments": json.dumps({"source": source})},
-                         "tool": {"operation": {"origin": origin, "request": request, "call": call}}})
+            self.store.execute("INSERT INTO requests VALUES (?,?,?,?,?)",
+                               (request,head,origin["actor"],self.run,origin["incarnation"]))
+            head = request
+            input_row = assignment if index == 0 else later_input if index == len(calls)-1 else None
+            if input_row:
+                publish(request,0,input_row["item"],owner=input_row["inputOperation"])
+            position = int(input_row is not None)
+            invoke = publish(request,position, {"type":"function_call", "name":"haskell", "call_id":call,
+                                                "arguments":json.dumps({"source":source})})
+            operation = {"origin":origin,"request":request,"call":call}
+            tool = {"operation":operation,"invocation":{"request":request,"position":str(position),"hash":invoke["hash"]}}
+            invoke["tool"] = tool
             items = []
             for line, text in enumerate(source.splitlines(), 1):
                 span = {"startLine": line, "endLine": line}
@@ -158,15 +197,16 @@ class OfflineTrial(unittest.TestCase):
                                         "body": {"status": status, "items": items}}}
             item = {"type": "function_call_output", "call_id": call, "output": json.dumps(payload),
                     "output_format": "native_receipt_v1"}
-            blob = json.dumps(item)
-            digest = sha(blob.encode())
-            with self.store:
-                self.store.execute("INSERT INTO requests VALUES (?,?)", (request, self.run))
-                self.store.execute("INSERT INTO items VALUES (?,?)", (digest, blob))
-                self.store.execute("INSERT INTO claims VALUES (?,?,?,'settled',?)",
-                                   (json.dumps(origin), request, call, digest))
-            chat.append({"item": item, "hash": digest,
-                         "tool": {"operation": {"origin": origin, "request": request, "call": call}}})
+            output = publish(request,position+1,item,operation=operation)
+            output["tool"] = tool
+            self.store.execute("INSERT INTO claims VALUES (?,?,?,?,'settled',?)",
+                               (json.dumps(origin),request,request,call,output["hash"]))
+        self.store.commit()
+        roster = self.evidence/(phase+"-actors.json")
+        if roster.is_file():
+            actors = get(roster)
+            next(a for a in actors if a["identity"] == actor["identity"])["modelHeadRequest"] = head
+            put(roster,actors)
         name = actor["identity"]["actor"].replace("/", "_") + ".json"
         put(self.evidence / (phase + "-chat" + name), chat)
         put(self.evidence / (phase + "-output" + name), pages)
@@ -259,12 +299,13 @@ class OfflineTrial(unittest.TestCase):
         self.assertIn("canonical browser counter", self.verify("invalid", "unknown")["reason"])
 
     def test_reply_after_a_later_input_cannot_settle_the_typed_assignment(self):
-        chat = self.evidence / "observed-chat_root_worker.json"
-        rows = get(chat)
-        rows.insert(-2, {"item": {"role": "user", "content": "Return the same value."},
-                         "inputOperation": {"operationId": str(uuid4()), "envelopeId": "10",
-                                            "target": rows[0]["inputOperation"]["target"]}})
-        put(chat, rows)
+        _, child = get(self.evidence/"observed-actors.json")
+        assignment = get(self.evidence/"observed-chat_root_worker.json")[0]
+        later = {"item": {"role": "user", "content": "Return the same value."},
+                 "inputOperation": {"operationId":str(uuid4()),"target":child["identity"]}}
+        self.capture_calls("observed", child, [(driver.child_cell, [(3,"display","42")]),
+                                               (driver.reply, [(1,"reply",None)])],
+                           assignment=assignment, later_input=later)
         self.assertIn("missing committed reply", self.verify("invalid", "unknown")["reason"])
 
     def test_reply_effect_must_belong_to_the_claim_settled_for_its_call(self):
@@ -287,7 +328,50 @@ class OfflineTrial(unittest.TestCase):
         reply["id"] = other["id"]
         output["output"] = json.dumps(receipt)
         put(chat, rows)
-        self.assertIn("settled tool receipt", self.verify("invalid", "unknown")["reason"])
+        self.assertIn("Store occurrence", self.verify("invalid", "unknown")["reason"])
+
+    def test_chat_history_accepts_a_partial_window_and_rejects_reordered_or_reused_occurrences(self):
+        name = "observed-chat_root_worker.json"
+        path = self.evidence / name
+        captured = get(path)
+        snap = Snapshot(self.evidence, self.run)
+        partial = captured[1:3]
+        put(path, partial)
+        self.assertEqual(snap.read(name), partial)
+        for replacement in ([*captured[:1], *captured[3:], *captured[1:3]],
+                            [*captured[:3], *captured[1:3]], [captured[0], *captured[3:]]):
+            with self.subTest(sequences=[r["sequence"] for r in replacement]):
+                put(path, replacement)
+                with self.assertRaisesRegex(ValueError, "chat (publication sequence|rows)"):
+                    snap.read(name)
+
+    def test_source_and_invocation_reference_must_match_the_original_store_occurrence(self):
+        name = "observed-chat_root_worker.json"
+        path = self.evidence / name
+        snap = Snapshot(self.evidence, self.run)
+        captured = snap.read(name)
+        args = json.loads(captured[-2]["item"]["arguments"])
+        captured[-2]["item"]["arguments"] = json.dumps(args, sort_keys=True, indent=2)
+        put(path, captured)
+        self.assertEqual(snap.read(name), captured)
+        captured[-2]["item"]["arguments"] = json.dumps({"source":"  " + args["source"]})
+        put(path, captured)
+        with self.assertRaisesRegex(ValueError, "Store occurrence"):
+            snap.read(name)
+        captured[-2]["item"]["arguments"] = json.dumps(args)
+        del captured[-1]["tool"]["invocation"]
+        put(path, captured)
+        with self.assertRaisesRegex(ValueError, "original invocation reference"):
+            snap.read(name)
+
+    def test_empty_before_request_requires_an_empty_selected_message_history(self):
+        self.verify("passed", "passed")
+        path = self.evidence / "before-request-actors.json"
+        prior = get(path)
+        _, later = get(self.evidence / "observed-actors.json")
+        prior[1]["modelHeadRequest"] = later["modelHeadRequest"]
+        put(path, prior)
+        self.assertIn("selected history interval", self.verify("invalid","unknown")["reason"])
 
     def test_external_manifest_and_retained_bytes(self):
         inside = self.evidence / "admission.json"
