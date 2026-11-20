@@ -503,13 +503,13 @@ async fn driver_join_after_forest_settlement_preserves_execution_and_cleanup_out
         let actor = ActorRef::first(ActorId(42));
         let (complete, completion) = oneshot::channel();
         let mut tasks = JoinSet::new();
+        let error = if cleanup_failed {
+            actual_round_failure(RoundOutcome::UnstartedClaimRefusal { reopen: false }).await
+        } else {
+            actual_round_failure(RoundOutcome::CompletedHeadRefusal { reopen: false }).await
+        };
         let task = tasks.spawn(async move {
             completion.await.unwrap();
-            let error = if cleanup_failed {
-                actual_round_failure(RoundOutcome::UnstartedClaimRefusal { reopen: false }).await
-            } else {
-                actual_round_failure(RoundOutcome::CompletedHeadRefusal { reopen: false }).await
-            };
             (actor, (), Err(error))
         });
         let owners = registered_shutdown_owners([(actor, task.id())]);

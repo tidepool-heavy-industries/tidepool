@@ -1043,8 +1043,10 @@ pub(super) mod round_fixture {
                 return Err(TransportError::Authentication);
             }
             let items = if matches!(self.0, Outcome::UnstartedClaimRefusal { .. }) {
-                vec![harness::item::Item(
-                    serde_json::json!({"type":"function_call","call_id":"fixture-work","name":"work","arguments":"{}","async":true}),
+                vec![crate::actor_host::test_campaign::scripted_tool_call(
+                    "fixture-work",
+                    "work",
+                    harness::item::ToolInput::Function(serde_json::json!({})),
                 )]
             } else {
                 vec![harness::item::Item(
@@ -1141,6 +1143,20 @@ pub(super) mod round_fixture {
                 .run_round(selection, cancellation, mpsc::unbounded_channel().1)
                 .await
         };
+        if matches!(outcome, Outcome::UnstartedClaimRefusal { .. }) {
+            let error = result
+                .as_ref()
+                .expect_err("the injected claim retirement must refuse");
+            let assessment = error.assessment();
+            let [operation] = assessment.outstanding_operations() else {
+                panic!("the fixture must reach its exact unretired durable claim: {error:?}");
+            };
+            assert_eq!(operation.call.0, "fixture-work");
+            assert_eq!(
+                assessment.cleanup(),
+                harness::engine::RoundCleanup::Unconfirmed
+            );
+        }
         admitted.finish().await;
         result
     }
