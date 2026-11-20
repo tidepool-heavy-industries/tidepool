@@ -20,15 +20,24 @@ class CampaignTests(unittest.TestCase):
         package.mkdir(parents=True)
         (checkout / ".gitignore").write_text("buck-out/\n")
         (package / "marker.py").write_text("value = 'frozen-only'\n")
+        (package / "late.py").write_text("value = 'original-late-import'\n")
         (package / "campaign.py").write_text(
             "from agent_sharing.marker import value\n"
             "import json\n"
             "DEADLINE = 1700\n"
-            f"def schedule(seed): return {campaign.schedule(31)!r}\n"
+            f"def schedule(seed): return {list(reversed(campaign.schedule(31)))!r}\n"
             "def read(path): return json.loads(path.read_bytes())\n"
             "def run_slot(root, slot, entry, config, selection):\n"
             "    trial = root / 'trials' / slot['slot']\n"
             "    trial.mkdir()\n"
+            "    if (config.parent / 'change-during-slot').exists():\n"
+            "        original = config.parent / 'workload/scripts/agent_sharing/late.py'\n"
+            "        saved = original.read_bytes()\n"
+            "        try:\n"
+            "            original.write_text(\"value = 'changed-during-run'\\n\")\n"
+            "            from agent_sharing.late import value as observed\n"
+            "            assert observed == 'original-late-import'\n"
+            "        finally: original.write_bytes(saved)\n"
             "    (trial / 'result.json').write_text(json.dumps(dict(slot, passed=False,\n"
             "        status='launch_failed', cleanup='not_started', workload=value)))\n"
             "def report(root):\n"
@@ -64,11 +73,15 @@ class CampaignTests(unittest.TestCase):
             (pilot / "admissions").mkdir()
             selected = campaign.frozen_inputs(receipt, config, 31, checkout)
             self.assertEqual(selected["deadline_seconds"], 1700)
+            self.assertEqual(selected["slots"], list(reversed(campaign.schedule(31))))
             campaign.write(pilot / "campaign.json", selected)
             descriptor = pilot / "package-descriptor.json"
             package = campaign.read(receipt)
             descriptor.write_bytes(Path(package["descriptor"]).read_bytes())
             campaign.write(pilot / "package.json", {**package, "descriptor": str(descriptor)})
+            (root / "change-during-slot").touch()
+            campaign.run_frozen_slot(checkout, pilot, selected["slots"][0], config, selected)
+            (root / "change-during-slot").unlink()
             campaign.run_campaign(pilot, receipt, config, 31, workload_checkout=checkout)
             report = campaign.report(pilot, workload_checkout=checkout)
             self.assertEqual(report["workload"], "frozen-only")
@@ -124,7 +137,7 @@ class CampaignTests(unittest.TestCase):
             marker = workspace / ".exomonad/sessions" / session / "run-id"
             marker.parent.mkdir(parents=True)
             marker.write_text(run)
-            campaign.write(owner / "launch.json", {"run_id": run, "workspace": str(workspace), "session": session})
+            campaign.write(owner / "launch.json", {"version": 2, "run_id": run, "workspace": str(workspace), "session": session})
             campaign.write(work / "trial.json", {**campaign.read(work / "trial.json"), "session": session,
                            "exe": selection["entrypoint"], "key": str(root / (session + ".key"))})
             self.assertEqual(campaign.run_frozen_slot(checkout, root, slot, config, selection), original)

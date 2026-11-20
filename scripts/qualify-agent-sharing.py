@@ -44,8 +44,6 @@ def main():
             check_workload(checkout, selected)
             result = workload_call(checkout, selected["source"], "verify", root, config=admission)
         else:
-            if clean_source() != read(admission)["source"]:
-                raise ValueError("select the original workload checkout to verify this admission")
             result = verify_trial(root, admission)
         print(json.dumps(result, indent=2))
         return 0 if result["passed"] else 1

@@ -323,7 +323,17 @@ def frozen_inputs(package_path, config, seed, workload_checkout=None):
             "seed": seed, **policy}
 
 
-def workload_call(checkout, revision, operation, subject, slot=None, config=None):
+def check_campaign_package(campaign, selection):
+    retained = read(campaign / "package.json")
+    descriptor = campaign / "package-descriptor.json"
+    if (any(selection[key] != retained[key] for key in ("source", "workspace", "entrypoint"))
+            or retained["descriptor"] != str(descriptor)
+            or retained["sha256"] != selection["descriptor_sha256"] or digest(descriptor) != retained["sha256"]):
+        raise ValueError("retained package differs from the frozen campaign")
+    return retained
+
+
+def workload_call(checkout, revision, operation, subject, slot_inputs=None, config=None):
     # A fresh interpreter keeps the frozen package's absolute and relative
     # imports together, including its host launcher, drivers and verifiers.
     code = """
@@ -331,7 +341,7 @@ import json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path.cwd() / 'scripts'))
 from agent_sharing import campaign
-operation, subject, slot, config = json.load(sys.stdin)
+operation, subject, slot_inputs, config = json.load(sys.stdin)
 if operation == 'policy':
     json.dump(dict(slots=campaign.schedule(int(subject)), deadline_seconds=campaign.DEADLINE), sys.stdout)
 elif operation == 'report':
@@ -340,9 +350,8 @@ elif operation == 'verify':
     from agent_sharing.evidence import verify_trial
     json.dump(verify_trial(Path(subject), Path(config)), sys.stdout)
 elif operation == 'slot':
-    directory = Path(subject)
-    selection = campaign.read(directory / 'campaign.json')
-    campaign.run_slot(directory, slot, Path(selection['entrypoint']), Path(config), selection)
+    slot, selection = slot_inputs
+    campaign.run_slot(Path(subject), slot, Path(selection['entrypoint']), Path(config), selection)
 else:
     raise ValueError(operation)
 """
@@ -360,7 +369,7 @@ else:
         env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
         env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", PYTHONPYCACHEPREFIX=cache)
         result = subprocess.run([sys.executable, "-I", "-S", "-B", "-X", f"pycache_prefix={cache}", "-c", code],
-                                cwd=snapshot, env=env, input=json.dumps([operation, str(subject), slot,
+                                cwd=snapshot, env=env, input=json.dumps([operation, str(subject), slot_inputs,
                                 str(config) if config else None]), text=True,
                                 stdout=None if operation == "slot" else subprocess.PIPE, check=True)
     if operation != "slot":
@@ -371,12 +380,13 @@ def run_frozen_slot(checkout, campaign, slot, config, selection):
     from .evidence import capacity_evidence
     from .host import stop
     check_workload(checkout, selection)
+    check_campaign_package(campaign, selection)
     key = slot["slot"]
     root = campaign / "trials" / key
     run_id, original = slot_evidence(campaign, slot, selection)
     completed = original is not None
     if not completed:
-        workload_call(checkout, selection["source"], "slot", campaign, slot, config)
+        workload_call(checkout, selection["source"], "slot", campaign, (slot, selection), config)
         run_id, original = slot_evidence(campaign, slot, selection)
         if original is None:
             raise ValueError(f"{key}: frozen workload did not publish its original result")
@@ -412,9 +422,8 @@ def run_campaign(campaign, package_path, config, seed, *, workload_checkout=None
             write(campaign / "package.json", {**package, "descriptor": str(descriptor)})
             write(manifest, selection)
         if workload_checkout is not None:
-            retained = read(campaign / "package.json")
-            if (retained != {**read(package_path), "descriptor": str(campaign / "package-descriptor.json")}
-                    or digest(campaign / "package-descriptor.json") != selection["descriptor_sha256"]):
+            retained = check_campaign_package(campaign, selection)
+            if retained != {**read(package_path), "descriptor": str(campaign / "package-descriptor.json")}:
                 raise ValueError("retained campaign package differs from the frozen build receipt")
         campaign_evidence(campaign, selection, expected_slots=selection["slots"] if workload_checkout else None)
         entry = Path(selection["entrypoint"])
@@ -487,12 +496,7 @@ def report(campaign, *, workload_checkout=None):
     manifest = read(campaign / "campaign.json")
     if workload_checkout is not None:
         check_workload(workload_checkout, manifest)
-        retained = read(campaign / "package.json")
-        descriptor = campaign / "package-descriptor.json"
-        if (any(manifest[key] != retained[key] for key in ("source", "workspace", "entrypoint"))
-                or retained["descriptor"] != str(descriptor)
-                or retained["sha256"] != manifest["descriptor_sha256"] or digest(descriptor) != retained["sha256"]):
-            raise ValueError("retained package differs from the frozen campaign")
+        check_campaign_package(campaign, manifest)
         summary = workload_call(workload_checkout, manifest["source"], "report", campaign)
         check_workload(workload_checkout, manifest)
         for row in summary['slots']:
