@@ -2981,14 +2981,20 @@ fn audit_current_native_emission(
 pub struct PreparedRuntimeCell {
     origin: crate::CompilerTransactionOrigin,
     source_origin: super::resident::CapturedSourceOrigin,
-    /// Declarations may issue further compiler requests after product admission.
-    /// A value-only cell admits its products after its actual compiler END.
-    declaration_program: Option<(
-        CellCheck,
-        tidepool_toolchain::artifacts::PreparedCellProgram,
-    )>,
+    products: CellProductPreparation,
     evidence: Arc<tidepool_toolchain::compiler_world::CheckedWorldCellProgram>,
     work: super::CellAdmissionWork,
+}
+
+/// A declaration or prologue can issue another compiler request while its
+/// native products are being projected. Value-only plans need just their
+/// checked World response under the worker's lease.
+enum CellProductPreparation {
+    ValueOnly,
+    ProjectedDeclarations(
+        CellCheck,
+        tidepool_toolchain::artifacts::PreparedCellProgram,
+    ),
 }
 
 /// Executable runtime admission issued only after the SAME compiler owner has
@@ -3184,7 +3190,8 @@ pub fn finish_cell_program_admitted(
 
 impl PreparedRuntimeCell {
     fn prepare_products(
-        &self,
+        evidence: &Arc<tidepool_toolchain::compiler_world::CheckedWorldCellProgram>,
+        work: &super::CellAdmissionWork,
         compiler_settlement: Option<&mut dyn FnMut(crate::CompilerTransactionClose)>,
         timing: &mut tidepool_toolchain::timing::InvocationTiming,
     ) -> Result<
@@ -3195,21 +3202,19 @@ impl PreparedRuntimeCell {
         CellCheckFailure,
     > {
         timing.advance("products_admission");
-        let program =
-            tidepool_toolchain::artifacts::prepare_world_cell_program(self.evidence.clone())?;
+        let program = tidepool_toolchain::artifacts::prepare_world_cell_program(evidence.clone())?;
         timing.advance("declaration_projections");
-        self.work
-            .prepare_declaration_projections(program.checked_cell(), compiler_settlement)?;
+        work.prepare_declaration_projections(program.checked_cell(), compiler_settlement)?;
         timing.advance("result_decode");
         let mut checked = decode_cell_out(
             program.checked_cell().observations(),
-            &self.work.world_reservation().plan().recipe().source,
-            self.work.initial_value_generation().0,
+            &work.world_reservation().plan().recipe().source,
+            work.initial_value_generation().0,
             "",
         )?;
-        checked.warnings = self.evidence.compiler_observation().diagnostics().to_vec();
+        checked.warnings = evidence.compiler_observation().diagnostics().to_vec();
         checked.authority = Some(program.checked_cell().clone());
-        checked.admission = Some(self.work.facts().clone());
+        checked.admission = Some(work.facts().clone());
         Ok((checked, program))
     }
 
@@ -3221,30 +3226,30 @@ impl PreparedRuntimeCell {
         fields(inclusive = true)
     )]
     fn seal(
-        mut self,
+        self,
         cancellation: &crate::HostAdmissionCancellation,
         timing: &mut tidepool_toolchain::timing::InvocationTiming,
     ) -> Result<(CellCheck, SettledCellProgram), CellCheckFailure> {
         cancellation.run_sync(|| {
-                cancellation.checkpoint().map_err(CompileError::Io)?;
-                let (checked, program) = match self.declaration_program.take() {
-                    Some(program) => program,
-                    None => self.prepare_products(None, timing)?,
-                };
-                timing.advance("program_seal");
-                let program = program.seal(cancellation).map_err(|error| {
-                    tracing::debug!(target: "exomonad_harness::timing", certificate = ?self.evidence.certificate_sha256(), "world cell executable seal refused");
-                    error
-                })?;
-                Ok((
-                    checked,
-                    SettledCellProgram {
-                        source_origin: self.source_origin,
-                        work: self.work,
-                        program,
-                        cancellation: cancellation.clone(),
-                    },
-                ))
+            cancellation.checkpoint().map_err(CompileError::Io)?;
+            let (checked, program) = match self.products {
+                CellProductPreparation::ProjectedDeclarations(checked, program) => (checked, program),
+                CellProductPreparation::ValueOnly => Self::prepare_products(&self.evidence, &self.work, None, timing)?,
+            };
+            timing.advance("program_seal");
+            let program = program.seal(cancellation).map_err(|error| {
+                tracing::debug!(target: "exomonad_harness::timing", certificate = ?self.evidence.certificate_sha256(), "world cell executable seal refused");
+                error
+            })?;
+            Ok((
+                checked,
+                SettledCellProgram {
+                    source_origin: self.source_origin,
+                    work: self.work,
+                    program,
+                    cancellation: cancellation.clone(),
+                },
+            ))
         })
     }
 }
@@ -3336,27 +3341,30 @@ fn prepare_cell_program_admitted_inner(
                 &origin,
             )?
             .map_err(CompileError::WorldCellPreparationRefused)?;
-            use tidepool_toolchain::checked_cell::CheckedPlannedCellSlot;
-            let needs_compiler = reservation.slots().any(|slot| {
-                matches!(
-                    slot,
-                    CheckedPlannedCellSlot::Prologue { .. }
-                        | CheckedPlannedCellSlot::Declaration { .. }
-                )
+            use tidepool_toolchain::checked_cell::CheckedPlannedCellSlot as Slot;
+            let needs_projection = reservation.slots().any(|slot| match slot {
+                Slot::Prologue { .. } | Slot::Declaration { .. } => true,
+                Slot::Bind { .. } | Slot::Expression => false,
             });
+            let products = if needs_projection {
+                let (checked, program) = PreparedRuntimeCell::prepare_products(
+                    &output,
+                    &admission,
+                    Some(settlement),
+                    &mut timing,
+                )?;
+                CellProductPreparation::ProjectedDeclarations(checked, program)
+            } else {
+                CellProductPreparation::ValueOnly
+            };
             tracing::debug!(target: "exomonad_harness::timing", logical_world = ?output.logical().logical_id(), certificate = ?output.certificate_sha256(), origin = ?output.origin(), "world cell compiler output prepared");
-            let mut prepared = PreparedRuntimeCell {
+            return Ok(PreparedRuntimeCell {
                 origin,
                 source_origin,
-                declaration_program: None,
+                products,
                 evidence: output,
                 work: admission,
-            };
-            if needs_compiler {
-                prepared.declaration_program =
-                    Some(prepared.prepare_products(Some(settlement), &mut timing)?);
-            }
-            return Ok(prepared);
+            });
         }
     })();
     timing.finish(result.is_ok());
@@ -7000,7 +7008,7 @@ mod tests {
             &mut fixture.resident,
             &fixture.execution,
             &fixture.recipe,
-            "let first = (41 :: Int)\nlet second = first + 1",
+            "first <- pure (41 :: Int)\ngotFortyTwo <- if first + 1 == 42 then pure True else error \"wrong recovered value\"",
             &[],
         )
         .unwrap();
@@ -7014,7 +7022,7 @@ mod tests {
                 None,
                 |_| {},
                 |owner, report| {
-                    work.scope(|| prepare_cell_program_admitted(owner, admission, report))
+                    work.scope(|| prepare_cell_program_admitted(owner, admission.clone(), report))
                 },
             )
             .unwrap();
@@ -7026,7 +7034,7 @@ mod tests {
             0,
             "the compiler closes before host product admission starts"
         );
-        let (_, program) = work
+        let (checked, program) = work
             .scope(|| finish_cell_program_admitted(settled))
             .unwrap();
         assert_eq!(
@@ -7043,6 +7051,19 @@ mod tests {
             after_end,
             "host admission does not submit a new compiler request"
         );
+        let scope = fixture.execution.private_scope();
+        CheckedHomeFixture::execute_in(
+            &mut fixture.resident,
+            CheckedHomeCell {
+                admission,
+                checked,
+                program,
+            },
+        );
+        assert!(fixture
+            .resident
+            .current_binding_in(scope, "gotFortyTwo")
+            .is_some());
     }
 
     #[test]
