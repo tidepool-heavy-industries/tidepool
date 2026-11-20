@@ -1,11 +1,13 @@
 """Run-bound client and evidence capture for production Persona scenarios."""
 import base64
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
 import re
 import secrets
 import socket
+import sqlite3
 import struct
 import time
 from urllib.parse import urlencode
@@ -53,9 +55,40 @@ def _started(root):
 class Snapshot:
     def __init__(self, root: Path, run_id: str):
         self.root = Path(root)
-        if _started(self.root)["run_id"] != run_id or str(uuid.UUID(run_id)) != run_id:
+        admission = _started(self.root)
+        if admission["run_id"] != run_id or str(uuid.UUID(run_id)) != run_id:
             raise ValueError("snapshot run differs from the selected host admission")
         self.run_id = run_id
+        self.store_path = Path(admission["run_root"]) / "harness/store.sqlite"
+
+    def check_chat_outputs(self, rows):
+        outputs = [row for row in rows if (row.get("item") or {}).get("type")
+                   in ("function_call_output", "custom_tool_call_output")]
+        if not outputs:
+            return
+        # Each claim names the native output actually settled for the original call.
+        # A reply from another execution can carry the very same unit index and ordinal.
+        sql = """
+            SELECT DISTINCT c.origin, c.output_hash, i.json
+            FROM claims c JOIN requests r ON r.id = c.origin_request_id
+            LEFT JOIN items i ON i.hash = c.output_hash
+            WHERE r.embedded_run = ? AND c.origin_request_id = ? AND c.call_id = ?
+              AND c.state = 'settled'
+        """
+        self.store_path.stat()
+        try:
+            with closing(sqlite3.connect(self.store_path.as_uri() + "?mode=ro", uri=True)) as connection:
+                for row in outputs:
+                    item, operation = row["item"], row["tool"]["operation"]
+                    if operation["origin"]["run"] != self.run_id or operation["call"] != item["call_id"]:
+                        raise ValueError("chat output differs from its original call")
+                    claims = connection.execute(sql, (self.run_id, operation["request"], operation["call"]))
+                    issued = [(digest, data) for owner, digest, data in claims if json.loads(owner) == operation["origin"]]
+                    if (len(issued) != 1 or issued[0][0] != row["hash"] or issued[0][1] is None
+                            or json.loads(issued[0][1]) != item):
+                        raise ValueError("chat output differs from the run-owned settled tool receipt")
+        except sqlite3.Error as error:
+            raise OSError("could not read the run-owned Harness tool settlements") from error
 
     def read(self, filename):
         value = json.loads((self.root / filename).read_text())
@@ -75,6 +108,8 @@ class Snapshot:
                         raise ValueError(f"foreign tool invocation in {filename}")
         elif str(filename).endswith("actors.json"):
             self.expect_actors(value)
+        if (match and match[2] == "chat") or str(filename).endswith("-chat.json"):
+            self.check_chat_outputs(value)
         return value
 
     def store(self, filename, value, exclusive=False):

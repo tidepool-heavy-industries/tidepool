@@ -8,7 +8,8 @@ from agent_sharing.scenarios.shared_worker.driver import accepted_reply
 
 class WorkerReplyTests(unittest.TestCase):
     def setUp(self):
-        self.edge = dict(effect="reply", disposition="committed", id=dict(inputUnitIndex=0))
+        self.edge = dict(effect="reply", disposition="committed",
+                         id=dict(execution="exec-" + "1" * 32, inputUnitIndex=0, effectOrdinal=0))
         self.unit = dict(index=0, kind="expression", status="committed", terminalTransfer="replyAccepted",
                          sourceItems=[dict(span=dict(startLine=1, endLine=1))], operations=[self.edge])
         self.body = dict(status="replied", items=[self.unit])
@@ -45,3 +46,11 @@ class WorkerReplyTests(unittest.TestCase):
                      dict(self.unit, operations=[self.edge, self.edge])]:
             with self.subTest(unit=unit):
                 self.assertFalse(self.accepts(source, dict(self.body, items=[unit])))
+
+        for field, values in (("execution", [None, "", True]), ("effectOrdinal", [None, False, -1, "0", 2**64]),
+                              ("inputUnitIndex", [None, False, "0"])):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    edge = dict(self.edge, id={**self.edge["id"], field: value})
+                    unit = dict(self.unit, operations=[edge])
+                    self.assertFalse(self.accepts(source, dict(self.body, items=[unit])))

@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,14 @@ class OfflineTrial(unittest.TestCase):
         self.run = str(uuid4())
         self.runtime = self.home / self.run
         self.runtime.mkdir()
+        (self.runtime / "harness").mkdir()
+        self.store = sqlite3.connect(self.runtime / "harness/store.sqlite")
+        self.addCleanup(self.store.close)
+        self.store.executescript("""
+            CREATE TABLE items(hash TEXT PRIMARY KEY, json TEXT);
+            CREATE TABLE requests(id TEXT PRIMARY KEY, embedded_run TEXT);
+            CREATE TABLE claims(origin TEXT, origin_request_id TEXT, call_id TEXT, state TEXT, output_hash TEXT);
+        """)
         (self.runtime / "bin").mkdir()
         (self.runtime / "runtime").mkdir()
         (self.runtime / "host-shutdown").mkdir()
@@ -147,7 +156,16 @@ class OfflineTrial(unittest.TestCase):
             status = "replied" if any(e[1] == "reply" for e in effects) else "committed"
             payload = {"nativeResult": {"operation": {"origin": origin, "request_id": request, "call_id": call},
                                         "body": {"status": status, "items": items}}}
-            chat.append({"item": {"type": "function_call_output", "call_id": call, "output": json.dumps(payload)}})
+            item = {"type": "function_call_output", "call_id": call, "output": json.dumps(payload)}
+            blob = json.dumps(item)
+            digest = sha(blob.encode())
+            with self.store:
+                self.store.execute("INSERT INTO requests VALUES (?,?)", (request, self.run))
+                self.store.execute("INSERT INTO items VALUES (?,?)", (digest, blob))
+                self.store.execute("INSERT INTO claims VALUES (?,?,?,'settled',?)",
+                                   (json.dumps(origin), request, call, digest))
+            chat.append({"item": item, "hash": digest,
+                         "tool": {"operation": {"origin": origin, "request": request, "call": call}}})
         name = actor["identity"]["actor"].replace("/", "_") + ".json"
         put(self.evidence / (phase + "-chat" + name), chat)
         put(self.evidence / (phase + "-output" + name), pages)
@@ -247,6 +265,25 @@ class OfflineTrial(unittest.TestCase):
                                             "target": rows[0]["inputOperation"]["target"]}})
         put(chat, rows)
         self.assertIn("missing committed reply", self.verify("invalid", "unknown")["reason"])
+
+    def test_reply_effect_must_belong_to_the_claim_settled_for_its_call(self):
+        self.verify("passed", "passed")
+        chat = self.evidence / "observed-chat_root_worker.json"
+        rows = get(chat)
+        output = rows[-1]["item"]
+        receipt = json.loads(output["output"])
+        reply = receipt["nativeResult"]["body"]["items"][0]["operations"][0]
+        _, child = get(self.evidence / "observed-actors.json")
+        self.capture_calls("other", child, [(driver.reply, [(1, "reply", None)])])
+        other_output = get(self.evidence / "other-chat_root_worker.json")[-1]["item"]["output"]
+        other = json.loads(other_output)["nativeResult"]["body"]["items"][0]["operations"][0]
+        self.assertNotEqual(reply["id"]["execution"], other["id"]["execution"])
+        self.assertEqual(reply["id"]["inputUnitIndex"], other["id"]["inputUnitIndex"])
+        self.assertEqual(reply["id"]["effectOrdinal"], other["id"]["effectOrdinal"])
+        reply["id"] = other["id"]
+        output["output"] = json.dumps(receipt)
+        put(chat, rows)
+        self.assertIn("settled tool receipt", self.verify("invalid", "unknown")["reason"])
 
     def test_external_manifest_and_retained_bytes(self):
         inside = self.evidence / "admission.json"

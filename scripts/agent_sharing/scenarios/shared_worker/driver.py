@@ -5,6 +5,7 @@ import re
 from urllib.parse import urlencode
 from uuid import uuid4
 
+from ...identity import u64
 from ..common import Client, Snapshot, typed_assignment, wait_until
 from ..diamond.driver import displays, effect_id, matched_calls, witnesses
 from ..stages import committed_stage, committed_statements, matching_statement
@@ -124,8 +125,14 @@ def accepted_reply(call, expression, result_type):
     if len(replies) != 1:
         return False
     unit, edge = replies[0]
+    issued = edge["id"]
+    try:
+        same_unit = u64(issued.get("inputUnitIndex"), wire=False) == u64(unit["index"], wire=False)
+        u64(issued.get("effectOrdinal"), wire=False)
+    except ValueError:
+        return False
     return (unit.get("terminalTransfer") == "replyAccepted" and unit["kind"] == "expression"
-            and edge["id"]["inputUnitIndex"] == unit["index"]
+            and isinstance(issued.get("execution"), str) and bool(issued["execution"]) and same_unit
             and committed_statements(source, unit) in (
                 (f"respond ({expression})",), (f"respond ({expression} :: Trial.{result_type})",)))
 
