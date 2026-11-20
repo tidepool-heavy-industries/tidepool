@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from ..common import Client, Snapshot, typed_assignment, wait_until
 from ..diamond.driver import displays, effect_id, matched_calls, witnesses
-from ..stages import committed_stage, matching_statement
+from ..stages import committed_stage, committed_statements, matching_statement
 
 
 HANDLE = re.compile(r"Request \{ request = RequestId (\d+), actor = AgentRef \((\d+),(\d+)\) \}")
@@ -91,7 +91,8 @@ FIRST = "Right firstWork <- request @Trial.Answer worker (Trial.Job 11) defaultR
 RELAY_REQUEST = "Right relayed <- request @Trial.Delivery relay (Trial.Dispatch worker firstWork (Trial.Job 7)) defaultRequestOptions"
 OWN = "Right ownWork <- request @Trial.Answer (Trial.target assignment) (Trial.relayJob assignment) defaultRequestOptions"
 NEW = "Right newWork <- request @Trial.Answer worker (Trial.Job 11) defaultRequestOptions"
-WORK_REPLY = "respond (Trial.solve (sessionInput :: Trial.Job))"
+WORK_RESULT = "Trial.solve (sessionInput :: Trial.Job)"
+RELAY_RESULT = "Trial.delivery received"
 GATE_CELL = 'F.Submitted "release" <- F.askUser (F.textInput (Trial.gateLabel (sessionInput :: Trial.Job)) Nothing)'
 
 
@@ -112,6 +113,21 @@ def terminal_calls(rows, actor, in_flight):
         rows = [row for row in rows if (i := row.get("item") or {}).get("type") != "function_call"
                 or i.get("call_id") in closed]
     return matched_calls(rows, actor)
+
+
+def accepted_reply(call, expression, result_type):
+    source, _, body, _ = call
+    if body["status"] != "replied":
+        return False
+    replies = [(unit, edge) for unit in body["items"] for edge in unit.get("operations", [])
+               if edge["effect"] == "reply" and edge["disposition"] == "committed"]
+    if len(replies) != 1:
+        return False
+    unit, edge = replies[0]
+    return (unit.get("terminalTransfer") == "replyAccepted" and unit["kind"] == "expression"
+            and edge["id"]["inputUnitIndex"] == unit["index"]
+            and committed_statements(source, unit) in (
+                (f"respond ({expression})",), (f"respond ({expression} :: Trial.{result_type})",)))
 
 
 def ref(actor):
@@ -215,7 +231,8 @@ def run(root: Path):
         for actor in client.actors():
             if actor["parent"] is not None and ref(actor) != worker:
                 calls = terminal_calls(client.chat(actor), actor, True)
-                return witnesses(calls, "respond (Trial.delivery received)", "reply")
+                return any(accepted_reply(call, RELAY_RESULT, "Delivery") for call in calls
+                           if call[3] is not None and call[3][1] == "Dispatch")
         return False
 
     wait_until("relay's terminal reply", reply_committed)
@@ -353,14 +370,11 @@ def _verify(root: Path, run_id: str) -> dict:
     probe("survivor", parent, "forgotten", "forgotten <- forgetResponse firstWork", "ResponseForgotten")
     probe("survivor", parent, "stale", "stale <- forgetResponse firstWork", "ResponseForgetRejected ReplyStale")
 
-    def checked_reply(actor, request_id, input_type, source):
+    def checked_reply(actor, request_id, input_type, expression, result_type):
         calls, _ = history("complete", actor)
         replies = [c for c in calls if c[3] == (request_id, input_type) and c[2]["status"] == "replied"]
-        reply, = replies
-        require(any(p.get("terminalTransfer") == "replyAccepted" for p in reply[2]["items"]),
-                "worker reply lacks terminal transfer")
-        hit, = witnesses([reply], source, "reply")
-        return hit[0]
+        require(len(replies) == 1 and accepted_reply(replies[0], expression, result_type),
+                f"missing or ambiguous accepted {input_type} reply for request {request_id}")
 
     # Form changes and display references both use the Store events journal. Their
     # shared positions establish ordering even if snapshot filenames are swapped.
@@ -402,7 +416,7 @@ def _verify(root: Path, run_id: str) -> dict:
         worker_page, shown_at = page("complete", worker, "(Trial.solve (sessionInput :: Trial.Job))", assignment)
         answer = f"Answer {job} {job * job + 3}"
         checks.append((worker_page, answer, f"{stage} computed worker output"))
-        checked_reply(worker, request_id, "Job", WORK_REPLY)
+        checked_reply(worker, request_id, "Job", WORK_RESULT, "Answer")
         delivery = f"Delivery {request_id} {native} {incarnation} ({answer})"
         holder_stage, holder, variable = {
             "overlap": ("survivor", parent, "(Trial.delivery firstReceipt)"),
@@ -427,7 +441,7 @@ def _verify(root: Path, run_id: str) -> dict:
     binding(relay, "received", "Right received <- await (response ownWork)", "observeWatchResponse", (transfer, "Dispatch"))
     binding(parent, "forwarded", "Right forwarded <- await (result relayed)", "observeWatchResponse")
     binding(parent, "newReceipt", "Right newReceipt <- await (response newWork)", "observeWatchResponse")
-    checked_reply(relay, transfer, "Dispatch", "respond (Trial.delivery received)")
+    checked_reply(relay, transfer, "Dispatch", RELAY_RESULT, "Delivery")
     forwarded, forwarded_at = page("reissued", parent, "forwarded")
     checks.append((forwarded, deliveries["survivor"][0], "relay forwarded value and exact worker receipt"))
     require(deliveries["survivor"][1] < forwarded_at < fresh_shown, "fresh request precedes survivor handoff")
