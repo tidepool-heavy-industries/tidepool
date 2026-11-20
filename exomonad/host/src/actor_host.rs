@@ -1980,6 +1980,7 @@ async fn run_owned(
     #[cfg(test)] test_transport: Option<Arc<dyn harness::engine::ResponsesTransport>>,
     #[cfg(test)] mut test_hooks: Option<hosted_test_context::HostTestHooks>,
 ) -> Result<crate::exomonad::host_shutdown::HostCompletion, crate::exomonad::HostCommandError> {
+    use crate::exomonad::host_shutdown::{Component, DrainCleanup, HostCompletion};
     let settings = config
         .embedded
         .as_ref()
@@ -2741,7 +2742,6 @@ async fn run_owned(
         applications,
         result,
     );
-    use crate::exomonad::host_shutdown::HostCompletion;
     Ok(HostCompletion::after_run(host_stopped, cleanup, settled))
 }
 
