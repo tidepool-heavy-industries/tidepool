@@ -276,8 +276,8 @@ async fn production_engine_store_active_cancellation_50() {
     require_owned_daemon(&boots[0]);
     let epoch = boots[0]["daemon_epoch"].as_str().unwrap().to_owned();
     let clients = ClientRequests::default();
-    tracing_subscriber::registry()
-        .with(clients.layer())
+    clients
+        .subscriber(false)
         .try_init()
         .expect("isolated fixture owns tracing subscriber");
     let (calls, mut issued) = mpsc::unbounded_channel();

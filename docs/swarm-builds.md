@@ -341,10 +341,13 @@ swarm-build --disk-growth-gib 3 -- just --set native_profile production test-nat
   --expected-count 1 --retain-artifacts --compiler-diagnostics off --output-dir /absolute/evidence/warm
 ```
 
-The other case in this family is
+The eight-actor case in this family is
 `actor_host::m1_host_tests::eight_actor_performance::production_engine_store_eight_actors_sequential_cells_minimal`.
 For detailed attribution, select the corresponding case without the `_minimal`
-suffix in `//exomonad/host:exomonad_host_measurements_tests`. Each family fixes
+suffix in `//exomonad/host:exomonad_host_measurements_tests`. The warm module also
+provides `production_engine_store_display_attribution_smoke` and its `_minimal`
+counterpart. Each runs the first two real display inputs, one warmup and one
+measured operation, through the same Store and compiler checks. Each family fixes
 its compiler trace profile. The independent `--compiler-diagnostics off`
 switch uses ordinary scratch lifetimes in either family.
 

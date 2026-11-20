@@ -148,10 +148,30 @@ impl ClientRequests {
         }
     }
 
-    pub(super) fn layer(&self) -> impl tracing_subscriber::Layer<tracing_subscriber::Registry> {
+    pub(super) fn subscriber(
+        &self,
+        write_phase_log: bool,
+    ) -> impl tracing::Subscriber + Send + Sync {
         let collect_timings = self.0.lock().collect_timings;
-        self.clone()
-            .with_filter(tracing_subscriber::filter::filter_fn(move |meta| {
+        let write_phase_log = collect_timings && write_phase_log;
+        let logged_phase = |meta: &tracing::Metadata<'_>| {
+            meta.target() == "exomonad_actor::workbench_phase"
+                && *meta.level() <= tracing::Level::INFO
+        };
+        tracing_subscriber::registry()
+            .with(self.clone())
+            .with(write_phase_log.then(|| {
+                tracing_subscriber::fmt::layer()
+                    .with_test_writer()
+                    .with_filter(tracing_subscriber::filter::filter_fn(logged_phase))
+            }))
+            // A blocking worker re-enters only its captured current span. Apply
+            // the union of interests globally so the collector can walk that
+            // span's registry parents, including through a formatter-only span.
+            .with(tracing_subscriber::filter::filter_fn(move |meta| {
+                if write_phase_log && logged_phase(meta) {
+                    return true;
+                }
                 let fields = meta.fields();
                 match meta.target() {
                     "exomonad_actor::resident_actor" => {
@@ -354,7 +374,9 @@ where
         id: &tracing::Id,
         context: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        if attributes.metadata().name() != "cell" {
+        if attributes.metadata().target() != "exomonad_actor::resident_actor"
+            || attributes.metadata().name() != "cell"
+        {
             return;
         }
         let mut fields = TraceFields::default();
@@ -401,6 +423,7 @@ struct DisplayedCell {
 }
 
 struct WarmTransport {
+    warmup: usize,
     workloads: Vec<Workload>,
     clients: ClientRequests,
     pending: Mutex<Option<PendingCell>>,
@@ -451,7 +474,7 @@ impl WarmTransport {
             final_message("Waiting for the actual resident display.")
         } else {
             let sequence = self.next.fetch_add(1, Ordering::SeqCst);
-            if sequence >= WARM_UP + MEASURED {
+            if sequence >= self.workloads.len() {
                 final_message("All actual warm-cell displays were checked.")
             } else {
                 let workload = &self.workloads[sequence];
@@ -467,7 +490,8 @@ impl WarmTransport {
                     request: request_id.clone(),
                     call: CallId(call_id.clone()),
                 };
-                self.clients.issue_display(&operation, sequence >= WARM_UP);
+                self.clients
+                    .issue_display(&operation, sequence >= self.warmup);
                 *self.pending.lock() = Some(PendingCell {
                     sequence,
                     operation,
@@ -924,16 +948,32 @@ impl DaemonTrace {
 #[tokio::test]
 #[ignore = "requires exclusive owned matched daemon and retained TIDEPOOL_PERFORMANCE_COMPILER_TRACE"]
 async fn production_engine_store_warm_display_cells_50() {
-    measure_warm_display_cells(MeasurementProfile::Full).await
+    measure_warm_display_cells(MeasurementProfile::Full, WARM_UP, MEASURED).await
 }
 
 #[tokio::test]
 #[ignore = "requires the minimal-profile owned measurement daemon"]
 async fn production_engine_store_warm_display_cells_50_minimal() {
-    measure_warm_display_cells(MeasurementProfile::Minimal).await
+    measure_warm_display_cells(MeasurementProfile::Minimal, WARM_UP, MEASURED).await
 }
 
-async fn measure_warm_display_cells(profile: MeasurementProfile) {
+#[tokio::test]
+#[ignore = "requires the full-profile owned measurement daemon"]
+async fn production_engine_store_display_attribution_smoke() {
+    measure_warm_display_cells(MeasurementProfile::Full, 1, 1).await
+}
+
+#[tokio::test]
+#[ignore = "requires the minimal-profile owned measurement daemon"]
+async fn production_engine_store_display_attribution_smoke_minimal() {
+    measure_warm_display_cells(MeasurementProfile::Minimal, 1, 1).await
+}
+
+async fn measure_warm_display_cells(
+    profile: MeasurementProfile,
+    warmup: usize,
+    measured_cells: usize,
+) {
     profile.check_compiler_profile();
     let allow_preparation = preparation_opt_in();
     let trace_path = std::path::PathBuf::from(
@@ -970,18 +1010,11 @@ async fn measure_warm_display_cells(profile: MeasurementProfile) {
     let daemon_pid = startup["daemon_pid"].clone();
     assert!(daemon_pid.as_u64().is_some_and(|pid| pid > 0));
     let clients = ClientRequests::for_profile(profile);
-    tracing_subscriber::registry()
-        .with(clients.layer())
-        .with((profile == MeasurementProfile::Full).then(|| {
-            tracing_subscriber::fmt::layer()
-                .with_test_writer()
-                .with_filter(tracing_subscriber::EnvFilter::new(
-                    "exomonad_actor::workbench_phase=info",
-                ))
-        }))
+    clients
+        .subscriber(true)
         .try_init()
         .expect("isolated fixture owns the process tracing subscriber");
-    let workloads: Vec<Workload> =
+    let mut workloads: Vec<Workload> =
         serde_json::from_str(include_str!("m1_warm_cell_workloads.json")).unwrap();
     assert_eq!(workloads.len(), WARM_UP + MEASURED);
     assert!(
@@ -1001,8 +1034,10 @@ async fn measure_warm_display_cells(profile: MeasurementProfile) {
             .len(),
         MEASURED
     );
+    workloads.truncate(warmup + measured_cells);
     let (displayed, mut observations) = mpsc::unbounded_channel();
     let transport = Arc::new(WarmTransport {
+        warmup,
         workloads,
         clients: clients.clone(),
         pending: Mutex::new(None),
@@ -1074,7 +1109,7 @@ async fn measure_warm_display_cells(profile: MeasurementProfile) {
     );
     let mut workers: HashMap<u64, HashSet<usize>> = HashMap::new();
     let mut timings = TimingFile::open(profile);
-    for sequence in 0..WARM_UP + MEASURED {
+    for sequence in 0..warmup + measured_cells {
         let observation = tokio::time::timeout(Duration::from_secs(300), observations.recv()).await;
         if observation.is_err() {
             let diagnostic = fixture
@@ -1116,8 +1151,8 @@ async fn measure_warm_display_cells(profile: MeasurementProfile) {
             correlations.len(),
             "one exact invocation per compiler request"
         );
-        let measured = sequence >= WARM_UP;
-        let index = sequence.saturating_sub(WARM_UP);
+        let measured = sequence >= warmup;
+        let index = sequence.saturating_sub(warmup);
         let completion = trace
             .completion_with_preparation(
                 &expected,
@@ -1185,7 +1220,7 @@ async fn measure_warm_display_cells(profile: MeasurementProfile) {
     }
     assert!(!workers.is_empty());
     assert!(
-        workers.values().all(|cells| cells.len() >= 2),
+        measured_cells == 1 || workers.values().all(|cells| cells.len() >= 2),
         "every participating worker must have measured reuse: {workers:?}"
     );
     fixture
@@ -1193,7 +1228,7 @@ async fn measure_warm_display_cells(profile: MeasurementProfile) {
         .await
         .expect("production host and owned resident actors cleanly stop");
     for background in trace
-        .final_preparation_drain(&epoch, &daemon_pid, MEASURED - 1)
+        .final_preparation_drain(&epoch, &daemon_pid, measured_cells - 1)
         .await
     {
         eprintln!(
