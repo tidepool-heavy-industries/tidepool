@@ -40,7 +40,7 @@ class LocalRuntimeTests(unittest.TestCase):
         stack.enter_context(patch.object(owner, "_package_loader_roots", return_value=[self.tools]))
         stack.enter_context(patch.object(owner, "pin_nix_closure", side_effect=self.pin))
         stack.enter_context(patch.object(owner, "nix_metadata", side_effect=lambda tools, roots: {"roots": roots}))
-        stack.enter_context(patch.object(owner, "verify_registered_gc_roots", side_effect=lambda tools, roots: self.root_checks.append(roots)))
+        stack.enter_context(patch.object(owner, "verify_registered_gc_roots", side_effect=lambda tools, roots, diagnostics: self.root_checks.append(roots)))
         self.inputs = self.root / "inputs"
         self.inputs.mkdir()
         programs = {}
@@ -92,7 +92,7 @@ class LocalRuntimeTests(unittest.TestCase):
         self.assertEqual(owner.sha256(args.record), args.record_sha256)
         return json.loads(args.record.read_text()), self.tools
 
-    def pin(self, root, tools, selected):
+    def pin(self, root, tools, selected, diagnostics):
         self.pins.append(selected)
         return {"roots": [str(self.tools)]}, [{"path": str(root / "retained-root"), "store_path": str(self.tools)}]
 

@@ -10,7 +10,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SCRIPT = Path(__file__).resolve().parents[2] / "build/package/qualification.py"
 HELPER = Path(__file__).with_name("package_provider_lifetime_helper.py")
@@ -199,9 +199,64 @@ class PackageProviderLifetimeTests(unittest.TestCase):
             self.assertEqual(qualification.nix_metadata(tools, ["/fixture/object"])["closure"],
                              ["/fixture/object"])
             self.assertEqual(qualification._package_nar_bytes(tools, ["/fixture/object"]), 13)
-            observation = qualification._RegisteredGcRoots(tools, ["/fixture/object"])
-            self.assertEqual(observation.pairs, frozenset({("/fixture/root", "/fixture/object")}))
+            with patch.object(qualification, "_package_root_present", return_value=True):
+                qualification.verify_registered_gc_roots(
+                    tools, [{"path": "/fixture/root", "store_path": "/fixture/object"}], self.root)
         self.assertEqual(len(calls), 4)
+
+    def check_registration(self, *results, times=(0, 2, 5)):
+        destination = self.root / "object"
+        destination.touch()
+        link = self.root / "root"
+        if not link.is_symlink():
+            link.symlink_to(destination)
+        pin = {"path": str(link), "store_path": str(destination)}
+        self.command = [str(self.program), "--query", "--roots", str(destination)]
+        self.query = Mock(side_effect=results)
+        clock = SimpleNamespace(monotonic=Mock(side_effect=times))
+        with patch.object(qualification, "_package_nix_roots", return_value=[destination]), \
+                patch.object(qualification, "_package_subprocess", self.query), \
+                patch.object(qualification, "time", clock):
+            qualification.verify_registered_gc_roots(self.root / "tools", [pin], self.root)
+
+    def test_failed_inventory_then_complete_observation_shares_one_deadline(self):
+        first = subprocess.CalledProcessError(1, "query", output="partial inventory", stderr="first failure")
+        self.check_registration(first, f"{self.root / 'root'} -> {self.root / 'object'}\n")
+        self.assertEqual([call.args for call in self.query.call_args_list], [(self.command,), (self.command,)])
+        self.assertEqual([call.kwargs['timeout'] for call in self.query.call_args_list], [60, 55])
+        [path] = self.root.glob("nix-root-query-*.json")
+        evidence = json.loads(path.read_text())
+        self.assertEqual((evidence["command"], evidence["stdout"], evidence["stderr"]),
+                         (self.command, "partial inventory", "first failure"))
+
+    def test_completed_missing_registration_or_terminal_process_failure_never_retries(self):
+        cases = [(f"{self.root / 'unregistered-copy'} -> {self.root / 'object'}\n", ValueError),
+                 (subprocess.TimeoutExpired("query", 60), subprocess.TimeoutExpired),
+                 (FileNotFoundError("nix-store"), FileNotFoundError),
+                 (subprocess.CalledProcessError(-9, "query"), subprocess.CalledProcessError),
+                 (subprocess.CalledProcessError(125, "query"), subprocess.CalledProcessError)]
+        for result, error in cases:
+            with self.subTest(result=result), self.assertRaises(error):
+                self.check_registration(result)
+            self.query.assert_called_once()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.check_registration(subprocess.CalledProcessError(1, "query"), times=(0, 60))
+        self.query.assert_called_once()
+        self.assertFalse(list(self.root.glob("nix-root-query-*.json")))
+
+    def test_repeated_inventory_failures_retain_first_and_terminal_evidence(self):
+        first = subprocess.CalledProcessError(1, "query", stderr="first observation")
+        terminal = subprocess.CalledProcessError(1, "query", stderr="terminal observation")
+        with self.assertRaises(subprocess.CalledProcessError) as result:
+            self.check_registration(first, terminal)
+        self.assertIs(result.exception, terminal)
+        self.assertEqual(self.query.call_count, 2)
+        primary, _ = qualification._retain_package_failure(SimpleNamespace(owner_directory=self.root), terminal)
+        report = json.loads((self.root / "package-provider.failure.json").read_text())
+        first_path = Path(report["first_root_query_diagnostic"])
+        self.assertEqual(json.loads(first_path.read_text())["stderr"], "first observation")
+        self.assertEqual(Path(report['stderr']['artifact']['path']).read_text(), "terminal observation")
+        self.assertIn(str(first_path), primary)
 
 
 if __name__ == "__main__":

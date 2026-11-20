@@ -19,6 +19,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 
 
 UNSET_ENVIRONMENT = (
@@ -305,7 +307,7 @@ def nix_metadata(tools: Path, roots: list[str]) -> dict:
     return {"roots": roots, "closure": closure, "nar_hashes": dict(zip(closure, hashes))}
 
 
-def pin_nix_closure(root: Path, tools: Path, selected: list[Path]) -> tuple[dict, list[dict]]:
+def pin_nix_closure(root: Path, tools: Path, selected: list[Path], diagnostics: Path) -> tuple[dict, list[dict]]:
     roots = sorted({str(owner) for path in selected for owner in _package_nix_roots(path)})
     pinned = []
     plan = root / "share/exomonad/closure-retention.json"
@@ -323,7 +325,7 @@ def pin_nix_closure(root: Path, tools: Path, selected: list[Path]) -> tuple[dict
         pinned.append({"path": str(target), "store_path": selected_root, "command": command, "exit_code": 0})
         next(item for item in retention["roots"] if item["store_path"] == selected_root)["status"] = "registered"
         write_private_json(plan, retention)
-    verify_registered_gc_roots(tools, pinned)
+    verify_registered_gc_roots(tools, pinned, diagnostics)
     retention["status"] = "retained"
     write_private_json(plan, retention)
     return nix_metadata(tools, roots), pinned
@@ -710,6 +712,10 @@ def _package_failure(error: BaseException) -> str:
         message += "; argv=" + repr(error.cmd)[:8192]
         stderr = _package_stderr(error)[-PACKAGE_FAILURE_STDERR_TAIL_BYTES:]
         message += "; stderr_tail=" + stderr.decode("utf-8", errors="replace")
+    if publication := getattr(error, "root_query_publication_error", None):
+        message = f"root query diagnostic publication failed: {publication}; " + message
+    if first := getattr(error, "first_root_query_diagnostic", None):
+        message = f"first root query diagnostic={first}; " + message
     return message[:16384]
 
 
@@ -741,6 +747,8 @@ def _retain_package_failure(args, error: BaseException) -> tuple[str, list[str]]
                                     "sha256": captured["sha256"]}
         except BaseException as publication_error:
             publication.append("child stderr publication: " + _package_failure(publication_error))
+    if first := getattr(error, "first_root_query_diagnostic", None):
+        evidence["first_root_query_diagnostic"] = str(first)
     evidence["publication"].extend(publication)
     try:
         write_private_json(path, evidence)
@@ -869,7 +877,7 @@ def _acquire_compiler_service_source(args, attempt: dict, phase: dict) -> tuple[
                 raise ValueError("Nix registered another service package root")
             item["state"] = "registered"
             write_private_json(plan, state)
-        verify_registered_gc_roots(tools, planned)
+        verify_registered_gc_roots(tools, planned, owner)
         closure = nix_metadata(tools, roots)
         state.update(status="acquired", nix_closure=closure,
                      nar_serialized_bytes=_package_nar_bytes(tools, closure["closure"]),
@@ -1029,31 +1037,7 @@ def release_compiler_service_source(args) -> Path:
     return settlement
 
 
-class _RegisteredGcRoots:
-    """One current collector observation shared only within a verification."""
-
-    __slots__ = ("tools", "store_paths", "_pairs")
-
-    def __init__(self, tools: Path, store_paths: list[str]):
-        object.__setattr__(self, "tools", tools)
-        object.__setattr__(self, "store_paths", frozenset(store_paths))
-        object.__setattr__(self, "_pairs", None)
-
-    def __setattr__(self, name, value):
-        raise AttributeError("collector observations are immutable")
-
-    @property
-    def pairs(self) -> frozenset[tuple[str, ...]]:
-        if self._pairs is None:
-            registered = _package_subprocess(
-                [str(self.tools / "bin/nix-store"), "--query", "--roots", *sorted(self.store_paths)],
-                stdout_only=True, text=True, timeout=60).splitlines()
-            object.__setattr__(self, "_pairs", frozenset(tuple(line.split(" -> ", 1)) for line in registered))
-        return self._pairs
-
-
-def verify_registered_gc_roots(tools: Path, pins: list[dict],
-                               _registered_roots: _RegisteredGcRoots | None = None) -> None:
+def verify_registered_gc_roots(tools: Path, pins: list[dict], diagnostics: Path) -> None:
     """A symlink alone does not establish registration with the Nix collector."""
     expected = set()
     for pinned in pins:
@@ -1070,12 +1054,38 @@ def verify_registered_gc_roots(tools: Path, pins: list[dict],
     if not expected:
         return
     store_paths = {store_path for _, store_path in expected}
-    observation = _registered_roots or _RegisteredGcRoots(tools, sorted(store_paths))
-    if (type(observation) is not _RegisteredGcRoots
-            or observation.tools != tools or not store_paths <= observation.store_paths):
-        raise ValueError("Nix GC root observation does not cover the selected tools and roots")
-    if not expected <= observation.pairs:
-        raise ValueError("deployment Nix GC root is not registered")
+    command = [str(tools / "bin/nix-store"), "--query", "--roots", *sorted(store_paths)]
+
+    def observe(timeout: float) -> None:
+        result = _package_subprocess(command, stdout_only=True, text=True, timeout=timeout)
+        pairs = {tuple(line.split(" -> ", 1)) for line in result.splitlines()}
+        if not expected <= pairs:
+            raise ValueError("deployment Nix GC root is not registered")
+
+    deadline = time.monotonic() + 60
+    try:
+        observe(60)
+    except subprocess.CalledProcessError as first:
+        # Nix enumerates every collector root before filtering the requested paths.
+        if first.returncode != 1 or time.monotonic() >= deadline:
+            raise
+        diagnostic = diagnostics / ("nix-root-query-" + uuid.uuid4().hex + ".json")
+        try:
+            write_private_json(diagnostic, {"schema": 1, "kind": "nix-root-query-failure",
+                "command": command, "returncode": first.returncode,
+                "stdout": first.stdout, "stderr": first.stderr})
+        except OSError as publication:
+            first.root_query_publication_error = publication
+            raise first from publication
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            first.first_root_query_diagnostic = diagnostic
+            raise
+        try:
+            observe(remaining)
+        except Exception as terminal:
+            terminal.first_root_query_diagnostic = diagnostic
+            raise
 
 
 def _owned_service_report_codec():
@@ -1329,7 +1339,7 @@ def _verify_runtime_record(path: Path, kind: str) -> dict:
     if kind == "exomonad-run-runtime":
         if record["nix_closure"] != nix_metadata(tools, record["nix_closure"]["roots"]):
             raise ValueError("run runtime Nix closure changed")
-        verify_registered_gc_roots(tools, record["gc_roots"])
+        verify_registered_gc_roots(tools, record["gc_roots"], root)
     return record
 
 
@@ -1378,7 +1388,7 @@ def retain_run_runtime(args) -> dict:
     environment = _package_environment(ghc)
     closure_inputs = [Path(value) for value in service["nix_closure"]["roots"]]
     closure_inputs += [tools, *_package_loader_roots([Path(item["path"]) for item in programs.values()], environment)]
-    record["nix_closure"], record["gc_roots"] = pin_nix_closure(data, tools, closure_inputs)
+    record["nix_closure"], record["gc_roots"] = pin_nix_closure(data, tools, closure_inputs, root)
     record["scopes"] = ["bin", "runtime", "compiler-service", "compiler-deployment.json"]
     record["inventory"] = _runtime_inventory(root, record["scopes"])
     for scope in record["scopes"]:
@@ -1474,10 +1484,13 @@ def main(argv=None) -> int:
                 _private_package_directory(args.run_root)
                 def stream_text(value):
                     return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
-                write_private_json(diagnostic, {"schema": 1, "kind": "runtime-command-failure",
+                details = {"schema": 1, "kind": "runtime-command-failure",
                     "command": getattr(error, "cmd", None), "message": str(error),
                     "stdout": stream_text(getattr(error, "stdout", None)),
-                    "stderr": stream_text(getattr(error, "stderr", None))})
+                    "stderr": stream_text(getattr(error, "stderr", None))}
+                if first := getattr(error, "first_root_query_diagnostic", None):
+                    details["first_root_query_diagnostic"] = str(first)
+                write_private_json(diagnostic, details)
                 message += "; diagnostic=" + str(diagnostic)
             except (OSError, ValueError) as publication_error:
                 message += "; diagnostic publication failed: " + str(publication_error)

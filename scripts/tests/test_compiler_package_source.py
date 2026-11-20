@@ -662,7 +662,7 @@ class CompilerServicePackageTests(unittest.TestCase):
                 # Mock only the external Nix route/collector boundary; the generic
                 # pin owner must preserve the exact immediate source object.
                 with patch.object(qualification, '_package_nix_roots', return_value=[tools, alias]):
-                    closure, pins = qualification.pin_nix_closure(root / 'frozen', tools, [alias])
+                    closure, pins = qualification.pin_nix_closure(root / 'frozen', tools, [alias], root)
                 self.assertEqual(set(closure['roots']), {str(tools), str(alias)})
                 self.assertTrue(any(Path(item['path']).readlink() == alias for item in pins))
 
@@ -681,7 +681,7 @@ class CompilerServicePackageTests(unittest.TestCase):
                     observed.append(target)
                 return original(command, **options)
             with patch.object(qualification, '_package_subprocess', side_effect=owned):
-                _, pins = qualification.pin_nix_closure(root, tools, [tools])
+                _, pins = qualification.pin_nix_closure(root, tools, [tools], root)
             self.assertEqual(observed, [item['path'] for item in pins])
             self.assertTrue(observed)
             plan = json.loads((root / 'share/exomonad/closure-retention.json').read_text())
@@ -693,7 +693,7 @@ class CompilerServicePackageTests(unittest.TestCase):
             tools = Path(provider.record['runtime_tools'])
             with patch.object(qualification, '_package_subprocess', side_effect=InterruptedError('interrupted')):
                 with self.assertRaises(InterruptedError):
-                    qualification.pin_nix_closure(root, tools, [tools])
+                    qualification.pin_nix_closure(root, tools, [tools], root)
             plan = json.loads((root / 'share/exomonad/closure-retention.json').read_text())
             self.assertEqual(plan['status'], 'acquiring')
             self.assertTrue(all(item['status'] == 'planned' for item in plan['roots']))
