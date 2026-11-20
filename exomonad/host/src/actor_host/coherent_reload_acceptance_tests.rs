@@ -1704,6 +1704,7 @@ async fn frozen_source_reload_history(control: FrozenReloadControl) {
             )
             .unwrap();
             captured_gate.arm();
+            let issuer = round.host_identity();
             let operation = round.operation("frozen-b");
             let invocation = super::embedded_harness::embedded_invocation_context(
                 &round.host_identity(),
@@ -1728,7 +1729,7 @@ async fn frozen_source_reload_history(control: FrozenReloadControl) {
             )
             .unwrap();
             std::fs::write(authored.join("prompts/agent.md"), "Unpublished draft C.\n").unwrap();
-            let (round, published_call) = match control {
+            let (round, published_operation) = match control {
                 FrozenReloadControl::Publish => {
                     captured_gate.release();
                     let round = host
@@ -1738,7 +1739,7 @@ async fn frozen_source_reload_history(control: FrozenReloadControl) {
                         )
                         .await
                         .unwrap();
-                    (round, "frozen-b")
+                    (round, operation)
                 }
                 FrozenReloadControl::CancelBeforePublication => {
                     installation_a
@@ -1810,6 +1811,7 @@ async fn frozen_source_reload_history(control: FrozenReloadControl) {
                         include_str!("fixtures/coherent_reload_prompt_b.md"),
                     )
                     .unwrap();
+                    let retry = round.operation("ordinary-after-cancel");
                     let round = authored_reload(
                         host,
                         &mut requests,
@@ -1830,23 +1832,18 @@ async fn frozen_source_reload_history(control: FrozenReloadControl) {
                     .unwrap();
                     std::fs::write(authored.join("prompts/agent.md"), "Unpublished draft C.\n")
                         .unwrap();
-                    (round, "ordinary-after-cancel")
+                    (round, retry)
                 }
             };
-            let receipt = round.settled_output(published_call);
-            assert_reload_tool(&receipt, "ReloadRetirement");
+            let receipt = round.retained_workbench_receipt(
+                &host.runtime.store(),
+                &issuer,
+                &published_operation,
+            );
+            super::test_campaign::settled_reload_candidate(&receipt);
             assert_reload_disposition(
                 &receipt,
                 tidepool_runtime::session::WorkbenchOperationDisposition::Committed,
-            );
-            let contents = &receipt["items"][0]["value"]["Right"]["contents"];
-            assert_eq!(
-                contents["reloadRetirementState"]["tag"], "ReloadBPublished",
-                "{receipt}"
-            );
-            assert_eq!(
-                contents["reloadOperationalSettlement"]["tag"], "ReloadOperationalSettled",
-                "{receipt}"
             );
             let durable_b = selected_root_generation(host).await;
             assert_ne!(durable_b, durable_a);
@@ -1929,6 +1926,7 @@ async fn unsupported_force_preserves_the_original_generation_for_a_later_default
                 .while_host_running(next_hosted_script_round(&mut requests, &mut pending, &root))
                 .await
                 .unwrap();
+            let issuer = round.host_identity();
             let generation_a = selected_root_generation(host).await;
             let instructions_a = round.request.instructions.clone();
             let tools_a = authored_tool_names(&round.request);
@@ -1940,6 +1938,7 @@ async fn unsupported_force_preserves_the_original_generation_for_a_later_default
                 include_str!("fixtures/coherent_reload_work_b.hs"),
             )
             .unwrap();
+            let force_operation = round.operation("force-refused");
             let round = authored_reload(
                 host,
                 &mut requests,
@@ -1951,7 +1950,8 @@ async fn unsupported_force_preserves_the_original_generation_for_a_later_default
                 serde_json::json!({"force":true}),
             )
             .await;
-            let refused = round.settled_output("force-refused");
+            let refused =
+                round.retained_workbench_receipt(&host.runtime.store(), &issuer, &force_operation);
             assert_reload_disposition(
                 &refused,
                 tidepool_runtime::session::WorkbenchOperationDisposition::Rejected,
@@ -1979,6 +1979,7 @@ async fn unsupported_force_preserves_the_original_generation_for_a_later_default
             )
             .await;
             assert_eq!(selected_root_generation(host).await, generation_a);
+            let retry_operation = round.operation("ordinary-after-force");
             let round = authored_reload(
                 host,
                 &mut requests,
@@ -1990,18 +1991,13 @@ async fn unsupported_force_preserves_the_original_generation_for_a_later_default
                 serde_json::json!({}),
             )
             .await;
-            let published = round.settled_output("ordinary-after-force");
+            let published =
+                round.retained_workbench_receipt(&host.runtime.store(), &issuer, &retry_operation);
             assert_reload_disposition(
                 &published,
                 tidepool_runtime::session::WorkbenchOperationDisposition::Committed,
             );
-            assert_reload_tool(&published, "ReloadRetirement");
-            let receipt = &published["items"][0]["value"]["Right"]["contents"];
-            assert_eq!(receipt["reloadRetirementState"]["tag"], "ReloadBPublished");
-            assert_eq!(
-                receipt["reloadOperationalSettlement"]["tag"],
-                "ReloadOperationalSettled"
-            );
+            super::test_campaign::settled_reload_candidate(&published);
             assert_ne!(selected_root_generation(host).await, generation_a);
             assert_eq!(gate.staged.load(Ordering::SeqCst), 1);
             assert_eq!(judgments.0.load(Ordering::SeqCst), 0);
