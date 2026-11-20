@@ -125,6 +125,45 @@ async fn application_handoff_keeps_both_typed_failures_and_primary_source() {
 }
 
 #[tokio::test]
+async fn lost_host_lease_observation_preserves_driver_failure_and_refuses_settlement() {
+    use crate::exomonad::host_shutdown::{Component, DrainCleanup, HostCompletion};
+    let (owner, observation) = watch::channel(host_incarnation::HostLeaseRelease::Pending);
+    drop(owner);
+    let completion = HostCompletion::after_run(
+        true,
+        DrainCleanup {
+            forest: Vec::new(),
+            applications: Component::Confirmed,
+            settlement: Component::Confirmed,
+        },
+        Err(Box::new(HandoffTestError(
+            "driver failure before lease release",
+        ))),
+    );
+    let observed = acknowledge_completed_run_release(Ok(completion), observation)
+        .await
+        .unwrap();
+    let HostCompletion::IntentionalDrain {
+        cleanup,
+        retained: Some(failure),
+    } = observed
+    else {
+        panic!("host lease observation was lost");
+    };
+    assert_eq!(cleanup.applications, Component::Confirmed);
+    let Component::Unconfirmed { detail } = cleanup.settlement else {
+        panic!("missing host lease observation confirmed settlement");
+    };
+    assert!(detail.contains("without release acknowledgment"));
+    let pair = failure.downcast::<ApplicationRunCleanupError>().unwrap();
+    assert_eq!(
+        pair.run.downcast_ref::<HandoffTestError>(),
+        Some(&HandoffTestError("driver failure before lease release"))
+    );
+    assert_eq!(pair.cleanup.to_string(), detail);
+}
+
+#[tokio::test]
 async fn normal_shutdown_keeps_forest_observations_and_original_errors() {
     let owners = Arc::new(Mutex::new(HashMap::new()));
     let actor = ActorRef::first(exomonad_actor::ActorId(42));

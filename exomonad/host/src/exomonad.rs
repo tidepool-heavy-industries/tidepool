@@ -2742,7 +2742,11 @@ fn settle_host_completion(
     generation: u64,
 ) -> Result<(), HostCommandError> {
     match result {
-        Ok(host_shutdown::HostCompletion::RootPreparationFailed { cleanup, cause }) => {
+        Ok(host_shutdown::HostCompletion::Failed {
+            stage,
+            cleanup,
+            cause,
+        }) => {
             let phase = RunPhase::Failed {
                 error: cause.to_string(),
             };
@@ -2758,7 +2762,14 @@ fn settle_host_completion(
                 &options.run_root,
                 &options.run_id,
                 generation,
-                host_shutdown::Termination::RootPreparationFailed,
+                match stage {
+                    host_shutdown::FailedHostStage::RootPreparation => {
+                        host_shutdown::Termination::RootPreparationFailed
+                    }
+                    host_shutdown::FailedHostStage::HostRun => {
+                        host_shutdown::Termination::HostRunFailed
+                    }
+                },
                 cleanup.clone(),
             ) {
                 return Err(HostCommandError::other(host_shutdown::PublicationFailure {

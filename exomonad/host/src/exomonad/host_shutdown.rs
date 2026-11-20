@@ -93,7 +93,8 @@ impl DrainCleanup {
 /// A retained error continues to own its resources until the process exits.
 #[derive(Debug)]
 pub(crate) enum HostCompletion {
-    RootPreparationFailed {
+    Failed {
+        stage: FailedHostStage,
         cleanup: DrainCleanup,
         cause: Box<dyn std::error::Error>,
     },
@@ -104,6 +105,12 @@ pub(crate) enum HostCompletion {
         cleanup: DrainCleanup,
         retained: Option<Box<dyn std::error::Error>>,
     },
+}
+
+#[derive(Debug)]
+pub(crate) enum FailedHostStage {
+    RootPreparation,
+    HostRun,
 }
 
 #[derive(Debug)]
@@ -131,11 +138,32 @@ pub(crate) struct PublicationFailure {
     pub retained: Option<Box<dyn std::error::Error>>,
 }
 impl HostCompletion {
+    pub(crate) fn after_run(
+        intentional_stop: bool,
+        cleanup: DrainCleanup,
+        result: Result<(), Box<dyn std::error::Error>>,
+    ) -> Self {
+        if intentional_stop {
+            return Self::IntentionalDrain {
+                cleanup,
+                retained: result.err(),
+            };
+        }
+        match result {
+            Ok(()) => Self::Completed { cleanup },
+            Err(cause) => Self::Failed {
+                stage: FailedHostStage::HostRun,
+                cleanup,
+                cause,
+            },
+        }
+    }
+
     /// In-process observers consume cleanup, rather than process-manager policy.
     #[cfg(test)]
     pub fn into_cleanup_result(self) -> Result<(), Box<dyn std::error::Error>> {
         match self {
-            Self::RootPreparationFailed { cause, .. } => Err(cause),
+            Self::Failed { cause, .. } => Err(cause),
             Self::Completed { cleanup } if cleanup.is_confirmed() => Ok(()),
             Self::Completed { .. } => {
                 Err(std::io::Error::other("natural host cleanup remains unconfirmed").into())
@@ -186,6 +214,7 @@ struct Receipt {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Termination {
     RootPreparationFailed,
+    HostRunFailed,
     IntentionalDrain,
     NaturalCompletion,
 }
@@ -357,33 +386,46 @@ mod tests {
 
     #[test]
     fn failed_application_run_preserves_lifecycle_failure_and_confirmed_shutdown_receipt() {
-        let root = tempfile::tempdir().unwrap();
-        let host = issue_host(root.path());
-        let generation = host.incarnation().0;
-        let options = host_options(root.path(), "driver-failure");
-        let error = settle_host_completion(
-            Ok(HostCompletion::IntentionalDrain {
-                cleanup: clean(),
-                retained: Some(std::io::Error::other("actor driver refused the round").into()),
-            }),
-            &options,
-            generation,
-        )
-        .expect_err("intentional drains have a distinct process exit");
-        assert!(matches!(error, HostCommandError::IntentionalDrain { .. }));
-        let status = read_retained_run_status(&options.status_path)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            status.phase,
-            RunPhase::Failed {
-                error: "actor driver refused the round".into()
-            }
-        );
-        assert!(read(root.path(), &options.run_id, generation)
-            .unwrap()
-            .1
-            .is_confirmed());
+        for (intentional, expected_reason) in
+            [(true, "intentional_drain"), (false, "host_run_failed")]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let host = issue_host(root.path());
+            let generation = host.incarnation().0;
+            let options = host_options(root.path(), "driver-failure");
+            let cause = Box::new(std::io::Error::other("actor driver refused the round"));
+            let original = std::ptr::from_ref(cause.as_ref());
+            let completion = HostCompletion::after_run(intentional, clean(), Err(cause));
+            drop(host);
+            let error = settle_host_completion(Ok(completion), &options, generation)
+                .expect_err("driver failure remains attached to the matching process outcome");
+            let error = match error {
+                HostCommandError::IntentionalDrain {
+                    retained: Some(error),
+                    ..
+                } if intentional => error,
+                HostCommandError::Other(error) if !intentional => error,
+                other => panic!("wrong process outcome: {other:?}"),
+            };
+            assert!(std::ptr::eq(
+                original,
+                error.downcast_ref::<std::io::Error>().unwrap()
+            ));
+            let status = read_retained_run_status(&options.status_path)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                status.phase,
+                RunPhase::Failed {
+                    error: "actor driver refused the round".into()
+                }
+            );
+            let (path, cleanup) = read(root.path(), &options.run_id, generation).unwrap();
+            assert!(cleanup.is_confirmed());
+            let wire: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(wire["termination"], expected_reason);
+        }
     }
 
     #[test]

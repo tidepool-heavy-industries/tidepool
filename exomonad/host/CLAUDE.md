@@ -42,8 +42,10 @@ crash/OOM failure coupling. Natural application completion publishes the same
 generation receipt with a distinct reason and retains process exit zero.
 A root-preparation failure before forest admission records the joined browser shutdown,
 compiler settlement and host lease release for its own epoch. The startup cause
-remains a failure. Schema 1 retains earlier termination reasons; readers without
-the new reason refuse its receipt.
+remains a failure. A host run that fails after admission records its observed forest
+and application cleanup with the `host_run_failed` termination reason. The original
+failure remains its process outcome. Schema 1 retains earlier termination reasons,
+and readers refuse reasons they do not recognize.
 Canonical stop still validates the receipt, physical
 host lease release and compiler retirement independently. Retained actor cleanup
 keeps the final stop result failed while independent eligible owners settle.

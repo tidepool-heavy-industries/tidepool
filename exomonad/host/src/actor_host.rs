@@ -1885,8 +1885,6 @@ async fn acknowledge_completed_run_release(
     >,
     mut released: watch::Receiver<host_incarnation::HostLeaseRelease>,
 ) -> Result<crate::exomonad::host_shutdown::HostCompletion, crate::exomonad::HostCommandError> {
-    // Resource-bearing failures retain their original owner and error type.
-    // Only successful completion may promise physical run release.
     use crate::exomonad::host_shutdown::{Component, HostCompletion};
     let mut outcome = outcome?;
     match &mut outcome {
@@ -1903,10 +1901,14 @@ async fn acknowledge_completed_run_release(
                 cleanup.settlement = Component::Unconfirmed {
                     detail: detail.clone(),
                 };
-                *retained = Some(runtime_error(detail));
+                *retained = application_run_cleanup_error(
+                    Err(runtime_error(detail)),
+                    retained.take().map_or(Ok(()), Err),
+                )
+                .err();
             }
         }
-        HostCompletion::RootPreparationFailed { cleanup, .. } => {
+        HostCompletion::Failed { cleanup, .. } => {
             if let Err(detail) =
                 await_host_lease_release(&mut released, APPLICATION_SHUTDOWN_TIMEOUT).await
             {
@@ -2195,7 +2197,8 @@ async fn run_owned(
                     detail: format!("root compiler preparation: {preparation:?}"),
                 }
             };
-            return Ok(HostCompletion::RootPreparationFailed {
+            return Ok(HostCompletion::Failed {
+                stage: crate::exomonad::host_shutdown::FailedHostStage::RootPreparation,
                 cleanup: DrainCleanup {
                     forest: Vec::new(),
                     applications,
@@ -2735,16 +2738,7 @@ async fn run_owned(
         result,
     );
     use crate::exomonad::host_shutdown::HostCompletion;
-    if host_stopped {
-        Ok(HostCompletion::IntentionalDrain {
-            cleanup,
-            retained: settled.err(),
-        })
-    } else {
-        settled
-            .map(|()| HostCompletion::Completed { cleanup })
-            .map_err(crate::exomonad::HostCommandError::other)
-    }
+    Ok(HostCompletion::after_run(host_stopped, cleanup, settled))
 }
 
 /// An embedded application has no independently running native process.
