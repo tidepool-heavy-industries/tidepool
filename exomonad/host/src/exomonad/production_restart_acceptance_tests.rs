@@ -22,6 +22,7 @@ const HELPER: &str =
     "exomonad::production_restart_acceptance_tests::process_helpers::outer_host_process";
 const ROOT: &str = "TIDEPOOL_OUTER_RESTART_ROOT";
 const PHASE: &str = "TIDEPOOL_OUTER_RESTART_PHASE";
+const COORDINATOR_FAILURE: &str = "admitted coordinator failed before stop";
 const SLICE: &str = "tidepool-completion-build.slice";
 const DEADLINE: Duration = Duration::from_secs(300);
 
@@ -287,6 +288,9 @@ mod process_helpers {
                 "identity":identity, "actor":context.actor.identity(), "address":context.service_address,
                 "selected_account":context.store().run_account(&identity.run).unwrap(),
             }));
+            if phase == "failed-run" {
+                context.observer.fail_coordination(COORDINATOR_FAILURE);
+            }
             // Assembly handles carry authority; release them before the
             // production host's physical lease acknowledgement can complete.
             drop(context);
@@ -297,6 +301,11 @@ mod process_helpers {
                     assert!(receipt.path().exists(), "expected exit requires durable receipt");
                     write_json(&evidence(&root, &phase, "released.json"), &json!({"host_returned":true,"shutdown_receipt":receipt}));
                     std::process::exit(exomonad_node::systemd_slice::HOST_EXPECTED_DRAIN_EXIT);
+                },
+                Err(error) if phase == "failed-run" => {
+                    assert!(matches!(&error, HostCommandError::Other(cause) if cause.to_string() == COORDINATOR_FAILURE),
+                        "failed run returned an unrelated cause: {error:?}");
+                    std::process::exit(error.exit_code());
                 },
                 Err(error) => panic!("host failed: {error}"),
             }
@@ -1315,6 +1324,50 @@ async fn outer_host_before_launch_admission_is_nonrunnable_without_allocating_an
     assert!(refused.wait().await.success());
     assert!(!fixture.run.join("host-incarnation.json").exists());
     assert!(!fixture.run.join("launch.json").exists());
+}
+
+#[tokio::test]
+#[ignore = "requires the declared delegated user slice and isolated systemd service"]
+async fn failed_admitted_run_receipts_settlement_before_a_stop_request() {
+    let fixture = Fixture::new(true).await;
+    let _resources = ResourceService::start(fixture.root()).await;
+    let phase = "failed-run";
+    let mut process = Process::start(fixture.root(), phase, None);
+    assert_eq!(process.wait().await.code(), Some(1), "inspect {phase}.log");
+    let assembled: Value = serde_json::from_slice(
+        &std::fs::read(evidence(fixture.root(), phase, "assembled.json")).unwrap(),
+    )
+    .unwrap();
+    let actor: ActorRef = serde_json::from_value(assembled["actor"].clone()).unwrap();
+    let status =
+        decode_run_status(&std::fs::read(fixture.run.join("status.json")).unwrap()).unwrap();
+    assert_eq!(
+        status.phase,
+        RunPhase::Failed {
+            error: COORDINATOR_FAILURE.into()
+        }
+    );
+    assert_eq!(status.host_generation, 1);
+    let (path, cleanup) = host_shutdown::read(
+        &fixture.run,
+        fixture.run.file_name().unwrap().to_str().unwrap(),
+        1,
+    )
+    .unwrap();
+    let wire: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(wire["termination"], "host_run_failed");
+    assert!(cleanup.is_confirmed(), "{cleanup:?}");
+    assert!(cleanup.forest.iter().any(|row| matches!(row, host_shutdown::ForestCleanup::Settled { actor: retired, .. } if *retired == actor)));
+    assert!(cleanup.forest.iter().any(|row| matches!(
+        row,
+        host_shutdown::ForestCleanup::RunResources {
+            cleanup: host_shutdown::Component::Confirmed
+        }
+    )));
+    crate::actor_host::HostIncarnationLease::verify_released(&fixture.run).unwrap();
+    let _released_browser =
+        std::net::TcpListener::bind(assembled["address"].as_str().unwrap()).unwrap();
+    assert!(!evidence(fixture.root(), phase, "request-0.json").exists());
 }
 
 #[tokio::test]

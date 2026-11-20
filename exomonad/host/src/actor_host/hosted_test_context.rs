@@ -628,7 +628,7 @@ pub(super) struct ObservedInstallation {
 }
 
 #[derive(Clone)]
-pub(super) struct HostTestObserver {
+pub(crate) struct HostTestObserver {
     installations: Arc<Mutex<HashMap<ActorRef, ObservedInstallation>>>,
     changed: watch::Sender<u64>,
     coordination_failure: watch::Sender<Option<String>>,
@@ -689,7 +689,7 @@ impl HostTestObserver {
         }
     }
 
-    pub(super) fn fail_coordination(&self, message: &str) {
+    pub(crate) fn fail_coordination(&self, message: &str) {
         self.coordination_failure.send_replace(Some(message.into()));
     }
 
