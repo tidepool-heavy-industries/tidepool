@@ -93,7 +93,7 @@ fn compiler_attribution_keeps_interleaved_duplicate_content_invocations_exact() 
     let second = operation("request-two", "/root/second");
     clients.issue(&first);
     clients.issue(&second);
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(clients.layer()), || {
+    tracing::subscriber::with_default(clients.subscriber(false), || {
         dispatched(&first, "execution-one");
         dispatched(&second, "execution-two");
         let first_cell = tracing::info_span!(target: "exomonad_actor::resident_actor", "cell", execution = "execution-one");
@@ -115,7 +115,7 @@ fn compiler_attribution_requires_the_endpoint_identified_event_in_an_actual_cell
     let clients = ClientRequests::default();
     let operation = operation("request", "/root");
     clients.issue(&operation);
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(clients.layer()), || {
+    tracing::subscriber::with_default(clients.subscriber(false), || {
         dispatched(&operation, "execution");
         identified(1, 1); // No active cell cannot acquire operation ownership.
         let cell = tracing::info_span!(target: "exomonad_actor::resident_actor", "cell", execution = "execution");
@@ -146,7 +146,7 @@ fn compiler_attribution_refuses_cross_operation_reuse_without_changing_the_owner
     let second = operation("request-two", "/root/second");
     clients.issue(&first);
     clients.issue(&second);
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(clients.layer()), || {
+    tracing::subscriber::with_default(clients.subscriber(false), || {
         dispatched(&first, "execution-one");
         dispatched(&second, "execution-two");
         let first_cell = tracing::info_span!(target: "exomonad_actor::resident_actor", "cell", execution = "execution-one");
@@ -520,22 +520,26 @@ fn display_measurement_filter_preserves_exact_native_and_host_owners() {
         clients.issue_display(&first, true);
         clients.issue_display(&second, true);
         clients.issue(&setup);
-        tracing::subscriber::with_default(
-            tracing_subscriber::registry().with(clients.layer()),
-            || {
-                assert!(!tracing::enabled!(target:"foreign", tracing::Level::DEBUG));
-                assert_eq!(
-                    tracing::enabled!(target:"exomonad_harness::timing", tracing::Level::DEBUG),
-                    profile == MeasurementProfile::Full
-                );
-                dispatched(&first, "exec-A");
-                dispatched(&second, "exec-B");
-                dispatched(&setup, "exec-setup");
-                for (id, n) in [("exec-B", 42), ("exec-setup", 43), ("exec-A", 41)] {
-                    let span = tracing::info_span!(target:"exomonad_actor::resident_actor", "cell", execution=id);
-                    span.in_scope(|| {
+        tracing::subscriber::with_default(clients.subscriber(true), || {
+            assert!(!tracing::enabled!(target:"foreign", tracing::Level::DEBUG));
+            assert_eq!(
+                tracing::enabled!(target:"exomonad_harness::timing", tracing::Level::DEBUG),
+                profile == MeasurementProfile::Full
+            );
+            dispatched(&first, "exec-A");
+            dispatched(&second, "exec-B");
+            dispatched(&setup, "exec-setup");
+            for (id, n) in [("exec-B", 42), ("exec-setup", 43), ("exec-A", 41)] {
+                let span = tracing::info_span!(target:"exomonad_actor::resident_actor", "cell", execution=id);
+                span.in_scope(|| {
                     tracing::info!(target:"exomonad_actor::workbench_phase", phase="cell_prepare_started","workbench phase");
-                    identified(n, 1);
+                    // Production moves just the current cell_prepare span to
+                    // the blocking pool, which must retain its cell ancestor.
+                    let prepare = tracing::info_span!(target:"exomonad_actor::workbench_phase", "cell_prepare", source_bytes=5);
+                    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                    prepare.in_scope(|| runtime.block_on(async {
+                        tidepool_runtime::spawn_blocking_in_span(move || identified(n, 1)).await.unwrap();
+                    }));
                     tracing::debug!(target:"exomonad_harness::timing", output_certificate=?[0_u8;32],
                         compile_request=%"0123456789abcdef", "checked World cell output admitted");
                     tracing::info!(target:"exomonad_actor::workbench_phase", phase="cell_prepare_completed","workbench phase");
@@ -552,9 +556,8 @@ fn display_measurement_filter_preserves_exact_native_and_host_owners() {
                     image_decision(n);
                     tracing::debug!(target:"foreign", ignored=%expensive_value(), "ignored");
                 });
-                }
-            },
-        );
+            }
+        });
         assert_eq!(clients.requests(&first), [invocation(41, 1)]);
         assert_eq!(clients.requests(&second), [invocation(42, 1)]);
         assert!(!clients.0.lock().timings.contains_key(&setup));

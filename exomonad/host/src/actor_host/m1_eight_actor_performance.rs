@@ -268,8 +268,8 @@ async fn measure_eight_actors(profile: MeasurementProfile) {
     assert_eq!(boots[0]["producer"], endpoint.producer_hex());
     let epoch = boots[0]["daemon_epoch"].as_str().unwrap();
     let clients = ClientRequests::for_profile(profile);
-    tracing_subscriber::registry()
-        .with(clients.layer())
+    clients
+        .subscriber(false)
         .try_init()
         .expect("isolated measurement subscriber");
     let (displays, mut observations) = mpsc::unbounded_channel();
