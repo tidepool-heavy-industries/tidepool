@@ -12,6 +12,7 @@ use harness::{
 use tokio::sync::oneshot;
 
 const OLD_CALL: &str = "reload-old-issued-call";
+const RETIRED_CALL: &str = "reload-retired-request-call";
 const NEW_CALL: &str = "reload-new-issued-call";
 const CONTINUE_CALL: &str = "reload-continue-to-compaction";
 fn request_reload_spec() -> String {
@@ -260,29 +261,13 @@ async fn real_host_pins_issued_typed_handler_across_reload_and_final_result_comp
                 .iter()
                 .any(|tool| tool["name"] == "probe"));
             let declared = first.request.tools.clone();
-            // The transport already owns the request. Reload before its call is emitted.
-            std::fs::write(
-                host.context.config.workspace.join(".exomonad/AgentSpec.hs"),
-                request_reload_spec().replace("offset = 2", "offset = 3"),
-            )
-            .unwrap();
-            // The independent operator invocation owns reload compilation and its
-            // exact completion boundary while the provider request stays held.
-            let installed = host
-                .context
-                .observer
-                .installation(host.context.actor.identity())
-                .await;
-            let reloaded =
-                dispatch_structured_tool(installed.policy.as_ref(), "reload_spec", json!({})).await;
-            super::test_campaign::settled_reload_candidate(&reloaded);
-            let compiled_after_reload = tidepool_extract_cmd::extract_spawn_count();
+            let compiled_before_first_call = tidepool_extract_cmd::extract_spawn_count();
             first
                 .reply
                 .send(probe_turn("old-issued-handler", OLD_CALL))
                 .unwrap();
 
-            let before_compaction = issued(&mut receiver).await;
+            let held = issued(&mut receiver).await;
             let old = operation(host, &original_request, OLD_CALL);
             assert_eq!(old.request, original_request);
             assert_eq!(
@@ -294,14 +279,70 @@ async fn real_host_pins_issued_typed_handler_across_reload_and_final_result_comp
                 }
             );
             completed(host, &old, 42).await;
-            assert_eq!(before_compaction.request.tools, declared);
-            let retained = outputs(&before_compaction.request, OLD_CALL).collect::<Vec<_>>();
+            assert_eq!(
+                tidepool_extract_cmd::extract_spawn_count(),
+                compiled_before_first_call
+            );
+            assert_eq!(held.request.tools, declared);
+            let retained = outputs(&held.request, OLD_CALL).collect::<Vec<_>>();
             assert_eq!(
                 retained.len(),
                 1,
                 "the issued handler must finish before inference"
             );
             assert_value(retained[0], OLD_CALL, 42);
+            let actor = host.context.actor.identity();
+            let original_placement = host
+                .context
+                .forest
+                .root_recovery_placement(actor)
+                .await
+                .unwrap();
+            let installed = host.context.observer.installation(actor).await;
+            std::fs::write(
+                host.context.config.workspace.join(".exomonad/AgentSpec.hs"),
+                request_reload_spec().replace("offset = 2", "offset = 3"),
+            )
+            .unwrap();
+            let reloaded =
+                dispatch_structured_tool(installed.policy.as_ref(), "reload_spec", json!({})).await;
+            super::test_campaign::settled_reload_candidate(&reloaded);
+            let compiled_after_reload = tidepool_extract_cmd::extract_spawn_count();
+            let successor = installed
+                .policy
+                .snapshot_for_request()
+                .unwrap()
+                .request_generation()
+                .unwrap();
+            let expected = tidepool_runtime::session::SourceAdmissionError::Closed {
+                scope: original_placement.placement().lexical_scope,
+                phase: tidepool_runtime::session::SourceAdmissionPhase::Retired { successor },
+            };
+            let held_request = held.id.expect("request pinned before the source retired");
+            held.reply
+                .send(probe_turn("held-request-after-reload", RETIRED_CALL))
+                .unwrap();
+            let before_compaction = issued(&mut receiver).await;
+            let retired = operation(host, &held_request, RETIRED_CALL);
+            let Some(JobOutput::Completed(Err(failure))) =
+                host.runtime.scheduler().output(&retired).await.unwrap()
+            else {
+                panic!("fresh probe through the issued A request must fail after retirement")
+            };
+            let message = format!("tool failed: {expected}\nActor {actor} invocation failed");
+            assert_eq!(failure.message(), message);
+            let metadata = failure.metadata().unwrap();
+            assert_eq!(metadata["items"], json!([]));
+            assert_eq!(
+                metadata["originalOperation"],
+                serde_json::to_value(&retired).unwrap()
+            );
+            let refusal = outputs(&before_compaction.request, RETIRED_CALL)
+                .next()
+                .unwrap();
+            let body: Value = serde_json::from_str(refusal.0["output"].as_str().unwrap()).unwrap();
+            assert_eq!(body["error"], message);
+            completed(host, &old, 42).await;
             let continuation = OperationId {
                 origin: old.origin.clone(),
                 request: before_compaction
