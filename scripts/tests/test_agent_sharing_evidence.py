@@ -304,7 +304,18 @@ class OfflineTrial(unittest.TestCase):
         put(latest, get(self.shutdown))
         self.assertIn("host shutdown generation", self.verify("stale", "passed", "unknown")["reason"])
         put(latest, {**get(self.shutdown), "host_generation": 2})
+        self.verify("stale", "passed")
+        archived = get(path)
+        archived["result"]["value"]["cleanup"]["host_shutdown_receipt"] = str(self.shutdown)
+        put(self.evidence / "attempt-stop.json", archived)
         self.verify("passed", "passed")
+        put(latest, {**get(latest), "termination": "host_run_failed"})
+        observed = self.verify("passed", "passed")
+        self.assertEqual(observed["latest_cleanup"]["termination"], "host_run_failed")
+        put(latest, {**get(latest), "termination": "natural_completion"})
+        put(self.shutdown, {**get(self.shutdown), "termination": "intentional_drain_failed"})
+        observed = self.verify("host_failed", "passed")
+        self.assertEqual(observed["latest_cleanup"]["termination"], "natural_completion")
 
     def test_failed_successor_preparation_confirms_only_its_cleanup(self):
         put(self.epoch, {"version": 1, "last_incarnation": 2})
@@ -325,14 +336,37 @@ class OfflineTrial(unittest.TestCase):
         self.verify("passed", "passed")
         admitted = get(self.admission)
         self.assertEqual(original_settlement(self.evidence, admitted)["outcome"], "confirmed")
-        put(self.shutdown, {**get(self.shutdown), "termination": "host_run_failed"})
-        result = self.verify("host_failed", "passed", "confirmed")
-        self.assertIn("after root admission", result["reason"])
-        self.assertEqual(original_settlement(self.evidence, admitted)["outcome"], "unverified")
+        for termination in ("host_run_failed", "intentional_drain_failed"):
+            with self.subTest(termination=termination):
+                put(self.shutdown, {**get(self.shutdown), "termination": termination})
+                result = self.verify("host_failed", "passed", "confirmed")
+                self.assertIn("after root admission", result["reason"])
+                self.assertEqual(original_settlement(self.evidence, admitted)["outcome"], "unverified")
 
         failed = get(self.shutdown)
         failed["cleanup"]["settlement"] = {"outcome": "unconfirmed", "detail": "host lease unavailable"}
         put(self.shutdown, failed)
+        self.verify("cleanup_unknown", "passed", "unknown")
+
+    def test_admitted_forest_requires_its_issued_resource_observation(self):
+        self.verify("passed", "passed")
+        receipt = get(self.shutdown)
+        resource, = receipt["cleanup"]["forest"]
+        actor = {"outcome": "settled", "actor": {"id": 1, "incarnation": 1},
+                 **dict.fromkeys(("hook", "realm", "children"), {"outcome": "confirmed"})}
+        receipt["cleanup"]["forest"] = [actor, resource]
+        put(self.shutdown, receipt)
+        self.verify("passed", "passed")
+        anonymous = {k: v for k, v in actor.items() if k != "actor"}
+        invalid_actor = {**actor, "actor": {"id": True, "incarnation": 1}}
+        for corrupt in ([], [resource, resource], [resource, actor], [actor, actor, resource],
+                        [anonymous, resource], [invalid_actor, resource]):
+            receipt["cleanup"]["forest"] = corrupt
+            put(self.shutdown, receipt)
+            self.verify("invalid", "passed", "unknown")
+        receipt["cleanup"]["forest"] = [resource, {"outcome": "run_resources", "cleanup": {
+            "outcome": "unconfirmed", "detail": "run control retirement failed"}}]
+        put(self.shutdown, receipt)
         self.verify("cleanup_unknown", "passed", "unknown")
 
     def test_pre_host_stop_may_confirm_cleanup_without_a_live_semantic_result(self):

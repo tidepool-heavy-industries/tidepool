@@ -32,8 +32,9 @@ def shutdown(run_root, generation, termination):
     done = {"outcome": "confirmed"}
     path = run_root / "host-shutdown" / f"{generation}.json"
     path.parent.mkdir(exist_ok=True)
+    forest = [] if termination == "root_preparation_failed" else [{"outcome": "run_resources", "cleanup": done}]
     campaign.write(path, {"schema": 1, "run": run_root.name, "host_generation": generation,
-                          "termination": termination, "cleanup": {"applications": done, "settlement": done, "forest": []}})
+                          "termination": termination, "cleanup": {"applications": done, "settlement": done, "forest": forest}})
 
 
 class HostDeadlineTests(unittest.TestCase):
@@ -58,7 +59,8 @@ class HostDeadlineTests(unittest.TestCase):
             path = owner / "host-shutdown/1.json"
             issued = campaign.read(path)
             issued["cleanup"] = {"forest": [{"outcome": "run_resources", "cleanup": {"outcome": "confirmed"}}],
-                                 "applications": {"outcome": "unconfirmed"}, "settlement": {"outcome": "unconfirmed"}}
+                                 "applications": {"outcome": "unconfirmed", "detail": "driver failed"},
+                                 "settlement": {"outcome": "unconfirmed", "detail": "driver failed"}}
             campaign.write(path, issued)
             entry = root / "host"
             entry.touch()
@@ -105,7 +107,7 @@ class HostDeadlineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "shutdown stages"):
                 evidence.capacity_evidence(root, admitted)
             campaign.write(owner / "launch.json", launch)
-            issued["cleanup"]["forest"][0]["cleanup"]["outcome"] = "unconfirmed"
+            issued["cleanup"]["forest"][0]["cleanup"] = {"outcome": "unconfirmed", "detail": "resource remained"}
             campaign.write(path, issued)
             with self.assertRaisesRegex(ValueError, "run resources"):
                 evidence.capacity_evidence(root, admitted)

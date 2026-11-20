@@ -10,6 +10,7 @@ from uuid import UUID
 
 from . import autonomy
 from .campaign import SCENARIOS
+from .identity import u64
 
 PROGRAMS = {"host": "exomonad", "frontend": "tidepool-extract",
             "worker": "tidepool-extract-worker", "view_helper": "exomonad-view-helper"}
@@ -24,6 +25,10 @@ class StaleEvidence(ValueError):
 
 class UnavailableEvidence(ValueError):
     """An operation ended before the required evidence could be issued."""
+
+
+class FailedHostRun(ValueError):
+    """The issued terminal receipt records a failure after root admission."""
 
 
 def require(condition, message):
@@ -201,43 +206,71 @@ def read_shutdown(admitted, generation, path):
     require(type(receipt["host_generation"]) is int, "invalid host shutdown generation")
     match(receipt["host_generation"], generation, "host shutdown generation")
     termination = receipt["termination"]
-    require(termination in ("intentional_drain", "natural_completion", "root_preparation_failed", "host_run_failed"),
+    require(termination in ("intentional_drain", "natural_completion", "root_preparation_failed",
+                            "host_run_failed", "intentional_drain_failed"),
             "unknown host termination")
-    return receipt
+    cleanup = receipt["cleanup"]
+    require(set(receipt) == {"schema", "run", "host_generation", "termination", "cleanup"}
+            and set(cleanup) == {"forest", "applications", "settlement"}, "invalid host shutdown fields")
+    applications = [component_status(cleanup[k]) for k in ("applications", "settlement")]
+    return termination, forest_status(cleanup["forest"], termination), applications
 
 
-def forest_components(receipt):
-    outcome = receipt["cleanup"]
+def component_status(component):
+    status = component["outcome"]
+    if status == "unconfirmed":
+        require(set(component) == {"outcome", "detail"} and isinstance(component["detail"], str),
+                "invalid unconfirmed cleanup component")
+    else:
+        require(status in ("confirmed", "unsupported") and set(component) == {"outcome"},
+                "invalid cleanup component outcome")
+    return status
+
+
+def forest_status(forest, termination):
+    require(isinstance(forest, list), "invalid host forest cleanup")
+    if termination == "root_preparation_failed":
+        require(not forest, "root preparation failed after claimed forest admission")
+        return "confirmed"
+    resources = [row for row in forest if row["outcome"] == "run_resources"]
+    require(1 <= len(resources) <= 2 and forest[-len(resources):] == resources,
+            "admitted forest lacks its terminal run resource observation")
     components = []
-    require(isinstance(outcome["forest"], list), "invalid host forest cleanup")
-    if receipt["termination"] == "root_preparation_failed":
-        require(not outcome["forest"], "root preparation failed after claimed forest admission")
-    for row in outcome["forest"]:
-        if row["outcome"] == "run_resources":
-            components.append(row["cleanup"])
-        elif row["outcome"] == "settled":
-            components.extend(row[key] for key in ("hook", "realm", "children"))
-        elif row["outcome"] in ("failed", "timed_out"):
-            return None
+    actors = set()
+    for row in forest[:-len(resources)]:
+        kind = row["outcome"]
+        actor = (u64(row["actor"]["id"], wire=False), u64(row["actor"]["incarnation"], wire=False))
+        require(actor not in actors, "duplicate forest actor observation")
+        actors.add(actor)
+        if kind == "settled":
+            require(set(row) == {"outcome", "actor", "hook", "realm", "children"}, "invalid settled actor fields")
+            components.extend(component_status(row[k]) for k in ("hook", "realm", "children"))
+        elif kind == "failed":
+            require(set(row) == {"outcome", "actor", "detail"} and isinstance(row["detail"], str),
+                    "invalid failed actor observation")
+            components.append("failed")
         else:
-            raise ValueError("unknown host forest cleanup outcome")
-    return components
+            require(kind == "timed_out" and set(row) == {"outcome", "actor"}, "invalid actor cleanup outcome")
+            components.append("failed")
+    require(all(set(row) == {"outcome", "cleanup"} for row in resources), "invalid run resource fields")
+    resource_states = [component_status(row["cleanup"]) for row in resources]
+    if len(resources) == 2:
+        require(resource_states == ["confirmed", "unconfirmed"] and all(x == "confirmed" for x in components),
+                "invalid run control retirement failure")
+    if "failed" in components:
+        return "failed"
+    return "confirmed" if all(x == "confirmed" for x in components + resource_states) else "unknown"
 
 
 def issued_shutdown(admitted, generation, path):
     if path is None:
         return "unknown", None
-    receipt = read_shutdown(admitted, generation, path)
-    components = forest_components(receipt)
-    if components is None:
-        return "failed", None
-    components.extend(receipt["cleanup"][key] for key in ("applications", "settlement"))
-    for component in components:
-        require(component["outcome"] in ("confirmed", "unconfirmed", "unsupported"),
-                "unknown cleanup component outcome")
-    if any(component["outcome"] != "confirmed" for component in components):
+    termination, forest, applications = read_shutdown(admitted, generation, path)
+    if forest != "confirmed":
+        return forest, None
+    if applications != ["confirmed", "confirmed"]:
         return "unknown", None
-    return "confirmed", receipt["termination"]
+    return "confirmed", termination
 
 
 def stop_evidence(root, admitted):
@@ -276,14 +309,9 @@ def capacity_evidence(root, admitted):
         if resources is not None:
             stages = ["resource_observation", *stages, "run_slice_retirement"]
         match(cleanup["confirmed_stages"], stages, "physically released shutdown stages")
-        receipt = read_shutdown(admitted, generation, cleanup["host_shutdown_receipt"])
-        forest = forest_components(receipt)
-        require(forest is not None and all(row["outcome"] == "confirmed" for row in forest)
-                and sum(row["outcome"] == "run_resources" for row in receipt["cleanup"]["forest"]) == 1,
-                "run resources are not confirmed released")
-        applications = [receipt["cleanup"][key]["outcome"] for key in ("applications", "settlement")]
-        require(all(status in ("confirmed", "unconfirmed", "unsupported") for status in applications)
-                and applications != ["confirmed", "confirmed"], "shutdown contradicts failed host cleanup")
+        termination, forest, applications = read_shutdown(admitted, generation, cleanup["host_shutdown_receipt"])
+        require(termination != "root_preparation_failed" and forest == "confirmed", "run resources are not confirmed released")
+        require(applications != ["confirmed", "confirmed"], "shutdown contradicts failed host cleanup")
         settlement = "failed"
     else:
         settlement, _ = _stop_at_latest_generation(root, admitted, generation)
@@ -331,8 +359,8 @@ def preserve_attempt_stop(root):
         os.link(temporary.name, archived)
 
 
-def attempt_stop(root, admitted):
-    """Bind the original trial outcome to its startup epoch and its own successful stop."""
+def attempt_shutdown(root, admitted):
+    """Read the stop that belongs to the original trial's issued host epoch."""
     start = lifecycle(root, "init", admitted)
     require(start.get("kind") == "started", "original host did not start")
     generation = started_generation(start, admitted)
@@ -347,12 +375,21 @@ def attempt_stop(root, admitted):
         raise UnavailableEvidence("no original stop receipt")
     stop = lifecycle_value(record, "stop", admitted)
     status, path = stop_action(stop, Path(admitted["run_root"]))
-    require(status == "confirmed", "original stop action did not confirm cleanup")
-    status, termination = issued_shutdown(admitted, generation, path)
-    require(status == "confirmed" and termination in ("intentional_drain", "natural_completion"),
-            "original attempt lacks a successful host termination")
-    return {"outcome": "confirmed", "run_id": admitted["run_id"], "host_generation": generation, "stop_receipt": source.name,
-            "stop_sha256": hashlib.sha256(contents).hexdigest(), "host_shutdown_receipt": path}
+    termination = None
+    if status == "confirmed":
+        status, termination = issued_shutdown(admitted, generation, path)
+    return status, termination, {"run_id": admitted["run_id"], "host_generation": generation,
+                                "stop_receipt": source.name, "stop_sha256": hashlib.sha256(contents).hexdigest(),
+                                "host_shutdown_receipt": path}
+
+
+def attempt_stop(root, admitted):
+    status, termination, proof = attempt_shutdown(root, admitted)
+    if termination in ("host_run_failed", "intentional_drain_failed"):
+        raise FailedHostRun("original host failed after root admission")
+    if status != "confirmed" or termination == "root_preparation_failed":
+        raise UnavailableEvidence("original attempt lacks a successful host termination")
+    return {"outcome": "confirmed", **proof}
 
 
 def settlement_report(root, admitted):
@@ -366,6 +403,8 @@ def settlement_report(root, admitted):
 
 
 def problem(error):
+    if isinstance(error, FailedHostRun):
+        return "host_failed", str(error)
     if isinstance(error, StaleEvidence):
         return "stale", str(error)
     if isinstance(error, (UnavailableEvidence, FileNotFoundError, PermissionError, ModuleNotFoundError)):
@@ -399,10 +438,14 @@ def verify_trial(root: Path, admission: Path) -> dict:
     result.update(scenario=admitted["scenario"], run_id=admitted["run_id"])
     issues = []
     try:
-        result["cleanup"], termination = stop_evidence(root, admitted)
+        if (root / "attempt-stop.json").exists():
+            result["latest_cleanup"] = settlement_report(root, admitted)
+            result["cleanup"], termination, _ = attempt_shutdown(root, admitted)
+        else:
+            result["cleanup"], termination = stop_evidence(root, admitted)
         if termination == "root_preparation_failed":
             issues.append(("unavailable", "latest host failed before root admission"))
-        elif termination == "host_run_failed":
+        elif termination in ("host_run_failed", "intentional_drain_failed"):
             issues.append(("host_failed", "latest host failed after root admission"))
         if result["cleanup"] != "confirmed":
             issues.append(("cleanup_" + result["cleanup"], "host cleanup " + result["cleanup"]))
@@ -434,6 +477,13 @@ def verify_trial(root: Path, admission: Path) -> dict:
         issues.append(problem(error))
     if result["autonomous"] is False:
         issues.append(("intervened", "operator intervention recorded"))
+
+    if not issues:
+        try:
+            original = attempt_stop(root, admitted)
+            match(original["host_generation"], result["host_generation"], "verified original host generation")
+        except EVIDENCE_ERRORS as error:
+            issues.append(problem(error))
 
     if issues:
         priority = ("stale", "invalid", "wrong_result", "host_failed", "cleanup_failed", "cleanup_unknown",
