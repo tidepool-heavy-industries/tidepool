@@ -387,7 +387,7 @@ mod tests {
     #[test]
     fn failed_application_run_preserves_lifecycle_failure_and_confirmed_shutdown_receipt() {
         for (intentional, expected_reason) in
-            [(true, "intentional_drain"), (false, "host_run_failed")]
+            [(true, "intentional_drain_failed"), (false, "host_run_failed")]
         {
             let root = tempfile::tempdir().unwrap();
             let host = issue_host(root.path());
@@ -425,6 +425,41 @@ mod tests {
             let wire: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             assert_eq!(wire["termination"], expected_reason);
+        }
+    }
+
+    #[test]
+    fn shutdown_receipts_validate_the_forest_for_the_recorded_termination() {
+        let root = tempfile::tempdir().unwrap();
+        let _host = issue_host(root.path());
+        let valid = clean();
+        let path = publish_natural(root.path(), "forest-control", 1, valid).unwrap();
+        let original: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let resources = serde_json::json!({"outcome":"run_resources", "cleanup":{"outcome":"confirmed"}});
+        let refused = serde_json::json!({"outcome":"run_resources", "cleanup":{"outcome":"unconfirmed", "detail":"directory refused retirement"}});
+        let actor = serde_json::json!({"outcome":"timed_out", "actor":{"id":42,"incarnation":1}});
+        for (reason, forest, expected) in [
+            ("intentional_drain", vec![], None),
+            ("natural_completion", vec![actor.clone()], None),
+            ("host_run_failed", vec![resources.clone(), resources.clone()], None),
+            ("host_run_failed", vec![resources.clone(), actor.clone()], None),
+            ("host_run_failed", vec![actor.clone(), resources.clone(), refused.clone()], None),
+            ("root_preparation_failed", vec![resources.clone()], None),
+            ("root_preparation_failed", vec![], Some(true)),
+            ("host_run_failed", vec![refused.clone()], Some(false)),
+            ("intentional_drain", vec![actor, refused.clone()], Some(false)),
+            ("intentional_drain", vec![resources.clone(), refused], Some(false)),
+            ("intentional_drain", vec![resources], Some(true)),
+        ] {
+            let mut wire = original.clone();
+            wire["termination"] = reason.into();
+            wire["cleanup"]["forest"] = serde_json::Value::Array(forest);
+            std::fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
+            let observation = read(root.path(), "forest-control", 1);
+            match expected {
+                Some(confirmed) => assert_eq!(observation.unwrap().1.is_confirmed(), confirmed, "{wire}"),
+                None => assert_eq!(observation.expect_err("inconsistent forest evidence").kind(), std::io::ErrorKind::InvalidData, "{wire}"),
+            }
         }
     }
 
