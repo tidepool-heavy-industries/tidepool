@@ -444,9 +444,9 @@ def verify_trial(root: Path, admission: Path) -> dict:
         else:
             result["cleanup"], termination = stop_evidence(root, admitted)
         if termination == "root_preparation_failed":
-            issues.append(("unavailable", "latest host failed before root admission"))
+            issues.append(("unavailable", "host failed before root admission"))
         elif termination in ("host_run_failed", "intentional_drain_failed"):
-            issues.append(("host_failed", "latest host failed after root admission"))
+            issues.append(("host_failed", "host failed after root admission"))
         if result["cleanup"] != "confirmed":
             issues.append(("cleanup_" + result["cleanup"], "host cleanup " + result["cleanup"]))
     except EVIDENCE_ERRORS as error:
