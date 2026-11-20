@@ -938,7 +938,11 @@ async fn production_engine_store_warm_display_cells_50() {
         );
         assert_eq!(&claims[0].operation, operation);
         assert_eq!(claims[0].state, harness::store::ClaimState::Settled);
-        assert!(store.replay_output_operation(operation).unwrap().is_some());
+        assert_eq!(
+            observed.response,
+            fixture.retained_success_projection(fixture.context.actor.identity(), operation),
+            "measured display must be the projection of this exact operation"
+        );
         let workload = &transport.workloads[sequence];
         let turns = store.replay_turns(&operation.request).unwrap();
         assert!(

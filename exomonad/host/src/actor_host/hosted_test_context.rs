@@ -1141,6 +1141,30 @@ impl HostedTestRuntime {
         observe_host_barrier(self.terminal.clone(), future).await
     }
 
+    pub(super) fn retained_success_projection(
+        &self,
+        actor: ActorRef,
+        operation: &harness::model::OperationId,
+    ) -> serde_json::Value {
+        let binding = self
+            .context
+            .binding(actor)
+            .expect("installed actor binding");
+        let conversation = binding
+            .conversation()
+            .expect("installed actor conversation");
+        let recorded = self
+            .runtime
+            .store()
+            .inspect_embedded_result(conversation.identity(), operation)
+            .unwrap()
+            .expect("the issuing actor retains the original operation");
+        assert_eq!(recorded.terminal, harness::store::TerminalOutcome::Success);
+        super::embedded_policy::project_retained_result(&recorded, operation)
+            .unwrap()
+            .expect("the native result authenticates its original operation")
+    }
+
     /// Positive progress must still occur; a successful settlement does not
     /// replace it. An exact failed/cancelled operation preempts its long wait,
     /// including after the scheduler has released the job to the durable store.

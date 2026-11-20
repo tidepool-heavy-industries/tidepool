@@ -321,10 +321,18 @@ async fn production_engine_store_eight_actors_sequential_cells() {
         fixture.runtime.run_identity(),
         fixture.context.actor.identity(),
     );
+    let root_projection = |call_id: &str| {
+        let claims = store.claims(&CallId(call_id.into())).unwrap();
+        let [claim] = claims.as_slice() else {
+            panic!("one original root operation for {call_id}")
+        };
+        fixture.retained_success_projection(fixture.context.actor.identity(), &claim.operation)
+    };
     let setup = tokio::time::timeout(Duration::from_secs(300), root_responses.recv())
         .await
         .expect("supervisor setup settles")
         .expect("supervisor setup receipt");
+    assert_eq!(setup, root_projection("eight-actor-setup"));
     assert_eq!(
         retained_committed_display_text(&store, &root, &setup),
         "True"
@@ -356,10 +364,6 @@ async fn production_engine_store_eight_actors_sequential_cells() {
             let claims = store.claims_for_operation(operation).unwrap();
             assert_eq!(claims.len(), 1);
             assert_eq!(claims[0].state, harness::store::ClaimState::Settled);
-            assert!(store
-                .replay_tool_output_operation(operation)
-                .unwrap()
-                .is_some());
             let matching = nodes.iter().filter(|node| {
                 if node.actor == fixture.context.actor.identity() { return false; }
                 let parent = embedded_context::selected_provider_parent(&target.run, node.creator, &nodes, &conversations).unwrap();
@@ -372,6 +376,11 @@ async fn production_engine_store_eight_actors_sequential_cells() {
                 "exact measured actor incarnation is in the existing host graph"
             );
             let actor = matching[0].actor;
+            assert_eq!(
+                observed.response,
+                fixture.retained_success_projection(actor, operation),
+                "measured display must be the projection of this actor's exact operation"
+            );
             let child = actor_output_origin(fixture.runtime.run_identity(), actor);
             let workload = &transport.workloads[observed.cell.sequence];
             assert_eq!(
@@ -408,6 +417,12 @@ async fn production_engine_store_eight_actors_sequential_cells() {
         .await
         .expect("all eight real typed replies before parent return")
         .expect("supervisor launch receipt");
+    let launch_projection = root_projection("eight-actor-launch");
+    assert_ne!(
+        setup, launch_projection,
+        "the earlier True page cannot satisfy the later operation"
+    );
+    assert_eq!(launch, launch_projection);
     assert_eq!(
         retained_committed_display_text(&store, &root, &launch),
         "True"

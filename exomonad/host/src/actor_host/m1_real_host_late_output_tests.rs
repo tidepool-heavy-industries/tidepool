@@ -197,14 +197,7 @@ async fn armed_operation(
 
 fn retained_result(host: &HostedTestRuntime, operation: &OperationId) -> Value {
     let store = host.runtime.store();
-    let recorded = store
-        .inspect_embedded_result(&browser_target(&host.context), operation)
-        .unwrap()
-        .expect("original final result remains durable");
-    assert_eq!(recorded.terminal, harness::store::TerminalOutcome::Success);
-    let projection = super::super::embedded_policy::project_retained_result(&recorded, operation)
-        .unwrap()
-        .expect("the native result names the original operation");
+    let projection = host.retained_success_projection(host.context.actor.identity(), operation);
     let origin = actor_output_origin(host.runtime.run_identity(), host.context.actor.identity());
     assert_eq!(
         retained_committed_display_text(&store, &origin, &projection),
