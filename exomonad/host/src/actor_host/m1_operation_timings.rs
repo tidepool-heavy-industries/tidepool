@@ -18,6 +18,7 @@ pub(super) struct OperationTimings {
 
 #[derive(Default, Serialize, PartialEq, Eq)]
 struct ImageDecision {
+    during_bootstrap: bool,
     process_id: u64,
     image_registry: u64,
     operation: String,
@@ -48,6 +49,11 @@ struct ImageObservation {
 // The image registry can make thousands of decisions in one native turn.
 // Observe only its aggregate fields before dropping the event.
 impl tracing::field::Visit for ImageObservation {
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        if field.name() == "schema" {
+            self.schema = value.try_into().ok();
+        }
+    }
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
         match field.name() {
             "schema" => self.schema = Some(value),
@@ -93,7 +99,13 @@ impl OperationTimings {
         );
     }
 
-    fn image(&mut self, event: ImageObservation) {
+    fn image(&mut self, mut event: ImageObservation) {
+        event.decision.during_bootstrap = self
+            .boundaries_unix_ns
+            .contains_key("native_item_bootstrap_started")
+            && !self
+                .boundaries_unix_ns
+                .contains_key("native_item_bootstrap_completed");
         assert_eq!(event.schema, Some(1), "unsupported image registry schema");
         assert!(
             event.decision.process_id > 0

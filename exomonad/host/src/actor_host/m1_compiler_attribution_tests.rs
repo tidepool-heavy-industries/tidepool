@@ -506,6 +506,12 @@ fn display_measurement_filter_preserves_exact_native_and_host_owners() {
     fn expensive_value() -> u64 {
         panic!("filtered field evaluated")
     }
+    fn image_decision(registry: u64) {
+        tracing::info!(target:"tidepool_codegen::image_registry", schema=1,
+            process_id=std::process::id(), image_registry=registry, operation="get_or_compile",
+            key_domain="literal_group", disposition="live_hit", outcome="ready",
+            wall_ns=17_u64, shared_wait_ns=0_u64, shared_wait_count=0_u64, "native image registry decision");
+    }
     let first = operation("request-A", "/root/A");
     let second = operation("request-B", "/root/B");
     let setup = operation("setup", "/root");
@@ -533,17 +539,17 @@ fn display_measurement_filter_preserves_exact_native_and_host_owners() {
                     tracing::debug!(target:"exomonad_harness::timing", output_certificate=?[0_u8;32],
                         compile_request=%"0123456789abcdef", "checked World cell output admitted");
                     tracing::info!(target:"exomonad_actor::workbench_phase", phase="cell_prepare_completed","workbench phase");
+                    image_decision(n);
                     tracing::info!(target:"exomonad_actor::workbench_phase", phase="native_item_bootstrap_started","workbench phase");
                     InvocationTiming::start_summary("cell.prepare", "products").finish(true);
                     InvocationTiming::start_summary("cell.seal", "seal").finish(true);
                     let checkout = InvocationTiming::start_diagnostic_summary("runtime.resident_checkout", "run");
                     InvocationTiming::start_diagnostic_summary("runtime.native_turn", "resolve").finish(true);
                     checkout.finish(true);
-                    tracing::info!(target:"tidepool_codegen::image_registry", schema=1_u64,
-                        process_id=std::process::id(), image_registry=n, operation="get_or_compile",
-                        key_domain="literal_group", disposition="live_hit", outcome="ready",
-                        wall_ns=17_u64, shared_wait_ns=0_u64, shared_wait_count=0_u64, "native image registry decision");
+                    image_decision(n);
+                    image_decision(n);
                     tracing::info!(target:"exomonad_actor::workbench_phase", phase="native_item_bootstrap_completed","workbench phase");
+                    image_decision(n);
                     tracing::debug!(target:"foreign", ignored=%expensive_value(), "ignored");
                 });
                 }
@@ -580,8 +586,14 @@ fn display_measurement_filter_preserves_exact_native_and_host_owners() {
                 assert_eq!(timing[owner]["execution"], execution);
             }
             assert_eq!(timing["native"]["sequence"], "runtime.resident_checkout");
-            assert_eq!(timing["image_registry"][0]["image_registry"], registry);
-            assert_eq!(timing["image_registry"][0]["count"], 1);
+            let buckets = timing["image_registry"].as_array().unwrap();
+            assert_eq!(buckets.len(), 2);
+            for (bucket, during_bootstrap) in buckets.iter().zip([false, true]) {
+                assert_eq!(bucket["image_registry"], registry);
+                assert_eq!(bucket["during_bootstrap"], during_bootstrap);
+                assert_eq!(bucket["count"], 2);
+                assert_eq!(bucket["wall_ns"], 34);
+            }
         }
     }
 }

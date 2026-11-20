@@ -353,8 +353,9 @@ Each row binds the measured display's complete operation and actor execution to
 the World output's exact physical request, four workbench wall-clock boundaries,
 one preparation summary, one post-END seal, the checkout or native turn that
 owns native execution, and aggregated image registry decisions. Nested phases
-are inclusive. Thread CPU covers the observed thread. Registry decision times
-include waiting. The minimal cases retain the request identities, compiler
+are inclusive. Thread CPU covers the observed thread. Registry buckets distinguish
+decisions observed between the same execution’s bootstrap start and completion
+from decisions observed before or after it. Their durations include waiting. The minimal cases retain the request identities, compiler
 lifecycle evidence and measured displays with host timing collection disabled.
 
 The runtime `durable_measurements` family requires an explicit existing absolute
