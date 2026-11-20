@@ -329,6 +329,11 @@ async fn real_host_retains_final_haskell_result_across_compaction() {
                 Some(JobOutput::Completed(Ok(_)))
             ));
             let retained = retained_result(host, &operation, "42");
+            let store = host.runtime.store();
+            let canonical = store
+                .replay_output_operation(&operation)
+                .unwrap()
+                .expect("committed original output before compaction");
             let output = outputs(&before_compaction.request).collect::<Vec<_>>();
             assert_eq!(
                 output.len(),
@@ -374,7 +379,19 @@ async fn real_host_retains_final_haskell_result_across_compaction() {
             let successor = issued(&mut receiver).await;
             assert_eq!(successor.request.tools, declared_tools);
             assert_applied_compaction(host, &operation);
-            assert_eq!(retained_result(host, &operation, "42"), retained);
+            assert_eq!(outputs(&successor.request).count(), 0);
+            assert!(
+                matches!(
+                    store.inspect_embedded_result(&target, &operation),
+                    Err(harness::store::StoreError::OperationOriginMismatch)
+                ),
+                "the replacement summary omits the original call from the actor's current context"
+            );
+            assert_eq!(
+                store.replay_output_operation(&operation).unwrap(),
+                Some(canonical),
+                "the original operation retains its complete canonical output after compaction"
+            );
             successor
                 .reply
                 .send(final_turn(
