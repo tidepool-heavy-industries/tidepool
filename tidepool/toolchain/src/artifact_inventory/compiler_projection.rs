@@ -1938,6 +1938,12 @@ impl SupportDraft {
                 mut selected,
                 mut input_decisions,
             } = self;
+            let artifacts = selected
+                .values()
+                .filter_map(ResolvedCompilerRole::publication)
+                .try_fold(artifacts, |retained, publication| {
+                    retained.retain_publication_birth(publication.birth.artifacts())
+                })?;
             let changed = selected.changed_owners.clone();
             for owner in &changed {
                 match selected.rows.get(owner) {
@@ -7079,9 +7085,7 @@ impl CompilerSourceSupport {
                     "publication root is outside the current compiler namespace",
                 ));
             }
-            return self
-                .source_support(owners)?
-                .retain_custody(prior.artifacts());
+            return self.source_support(owners);
         }
         let artifacts = self.artifacts.select_publication_roots(original, roots)?;
         let projection = self.projection.project_roles(|_, role| {

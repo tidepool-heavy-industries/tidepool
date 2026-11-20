@@ -22,6 +22,59 @@ struct CustodyPrefix {
     topology_owners: BTreeMap<usize, Arc<ViewLease>>,
 }
 
+impl ArtifactView {
+    /// A retained publication must be reopenable from the receiver's own
+    /// snapshot. Its birth contributes custody, never roles or native demand.
+    pub(super) fn retain_publication_birth(&self, birth: &Self) -> Result<Self, CompileError> {
+        let issued = birth.selection_snapshot();
+        let current = self.selection_snapshot();
+        if Arc::ptr_eq(issued, current) {
+            return Ok(self.clone());
+        }
+        {
+            let state = self.lease.inventory.0.lock().expect("inventory lock");
+            let owned = &self.read_projection(&state).nodes;
+            if issued
+                .roots
+                .keys()
+                .chain(issued.custody_roots.keys())
+                .all(|root| owned.contains(root))
+                && issued
+                    .scopes
+                    .iter()
+                    .all(|(scope, proof)| current.scopes.get(scope) == Some(proof))
+                && birth
+                    .lease
+                    .payloads
+                    .keys()
+                    .all(|id| self.lease.payloads.contains_key(id))
+            {
+                return Ok(self.clone());
+            }
+        }
+        let mut assembly = OrderedCustodyAssembly::begin(self)?.push(birth)?;
+        let prefix = assembly.prefix.as_mut().expect("pushed publication birth");
+        // Ordinary custody follows reachable edges. A publication also commits
+        // opaque native evidence, including scopes and payloads beyond those edges.
+        for source in [self, birth] {
+            for (scope, proof) in &source.lease.selection.scopes {
+                prefix
+                    .selection
+                    .scopes
+                    .entry(*scope)
+                    .or_insert_with(|| proof.clone());
+            }
+            for (id, entry) in &source.lease.payloads {
+                prefix
+                    .payloads
+                    .entry(*id)
+                    .or_insert_with(|| Arc::clone(entry));
+            }
+        }
+        assembly.finish()
+    }
+}
+
 impl OrderedCustodyAssembly {
     pub(crate) fn begin(receiver: &ArtifactView) -> Result<Self, CompileError> {
         Ok(Self {
