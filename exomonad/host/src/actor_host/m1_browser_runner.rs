@@ -745,8 +745,7 @@ async fn drive_browser(
         let mut raw_display = None;
         let mut typed_completed = false;
         let mut typed_compile_count = None;
-        let mut cancel_pending_at = None;
-        let mut cancel_operation = None;
+        let mut pending_sleep: Option<(harness::model::OperationId, tokio::time::Instant)> = None;
         let mut continued = false;
         let mut root_retired = false;
         let readiness_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -784,11 +783,11 @@ async fn drive_browser(
                         typed_completed = true;
                     }
                     if barrier.phase == "continued" {
-                        let operation = cancel_operation.as_ref().ok_or(
+                        let (operation, started) = pending_sleep.as_ref().ok_or(
                             "cancellation completed without an exact pending operation witness",
                         )?;
                         verify_cancelled_resident_call(fixture, operation).await?;
-                        if !cancel_pending_at.is_some_and(|started| started.elapsed() < Duration::from_secs(8)) {
+                        if started.elapsed() >= Duration::from_secs(8) {
                             return Err("interrupt did not stop the pending 30-second cell promptly".into());
                         }
                     }
@@ -833,10 +832,10 @@ async fn drive_browser(
                                 if issued.get(&operation.call) != Some(&operation) {
                                     return Err("pending native sleep belongs to another issued operation".into());
                                 }
-                                cancel_pending_at = Some(tokio::time::Instant::now());
+                                let started = tokio::time::Instant::now();
                                 process.send_frame(&json!({"type":"pending_sleep","call_id":operation.call,
                                     "request_id":operation.request})).await?;
-                                cancel_operation = Some(operation);
+                                pending_sleep = Some((operation, started));
                             }
                         }
                         Some("driver_result") => {
@@ -844,7 +843,7 @@ async fn drive_browser(
                                 let detail = frame["detail"].as_str().unwrap_or("driver rejected the journey");
                                 return Err(format!("browser journey failed: {}", detail.replace(secret, "[test-secret]")));
                             }
-                            if !started || waiting.is_some() || !raw_completed || !typed_completed || cancel_operation.is_none() || !continued {
+                            if !started || waiting.is_some() || !raw_completed || !typed_completed || pending_sleep.is_none() || !continued {
                                 return Err("browser finished before the real provider scenario completed".into());
                             }
                             let row = raw_display.as_ref().ok_or("browser finished without canonical display evidence")?;
