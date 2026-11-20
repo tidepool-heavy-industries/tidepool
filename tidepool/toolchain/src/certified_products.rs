@@ -11120,6 +11120,7 @@ pub(crate) fn validate_canonical_native_bytes_with_operation(
 
 /// Availability census borrows the authenticated complete original. It does
 /// not select an executable group or resolve a live binding for a target.
+#[cfg(test)]
 pub(crate) fn original_available_groups(
     product: &crate::recovery_artifacts::CertifiedRecoveryProduct,
 ) -> CertResult<impl Iterator<Item = &ProjectedGroup> + '_> {
