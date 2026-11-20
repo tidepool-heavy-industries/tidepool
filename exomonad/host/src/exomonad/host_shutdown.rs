@@ -44,6 +44,15 @@ pub(crate) enum ForestCleanup {
     },
 }
 impl ForestCleanup {
+    fn actor(&self) -> Option<ActorRef> {
+        match self {
+            Self::RunResources { .. } => None,
+            Self::Settled { actor, .. } | Self::Failed { actor, .. } | Self::TimedOut { actor } => {
+                Some(*actor)
+            }
+        }
+    }
+
     fn is_confirmed(&self) -> bool {
         match self {
             Self::RunResources { cleanup } => cleanup == &Component::Confirmed,
@@ -230,23 +239,31 @@ impl Receipt {
         let forest = self.cleanup.forest.as_slice();
         let valid = match self.termination {
             Termination::RootPreparationFailed => forest.is_empty(),
-            _ => {
+            Termination::IntentionalDrain
+            | Termination::IntentionalDrainFailed
+            | Termination::HostRunFailed
+            | Termination::NaturalCompletion => {
                 // The resident forest settles each root, then its run resources.
                 // A failed finish_run can append one refusal after a confirmed drain.
                 let first_resource = forest
                     .iter()
-                    .position(|row| matches!(row, ForestCleanup::RunResources { .. }))
+                    .position(|row| row.actor().is_none())
                     .unwrap_or(forest.len());
                 let (actors, resources) = forest.split_at(first_resource);
-                match resources {
-                    [ForestCleanup::RunResources { .. }] => true,
-                    [ForestCleanup::RunResources {
-                        cleanup: Component::Confirmed,
-                    }, ForestCleanup::RunResources {
-                        cleanup: Component::Unconfirmed { .. },
-                    }] => actors.iter().all(ForestCleanup::is_confirmed),
-                    _ => false,
-                }
+                let mut seen = std::collections::HashSet::new();
+                actors
+                    .iter()
+                    .filter_map(ForestCleanup::actor)
+                    .all(|actor| seen.insert(actor))
+                    && match resources {
+                        [ForestCleanup::RunResources { .. }] => true,
+                        [ForestCleanup::RunResources {
+                            cleanup: Component::Confirmed,
+                        }, ForestCleanup::RunResources {
+                            cleanup: Component::Unconfirmed { .. },
+                        }] => actors.iter().all(ForestCleanup::is_confirmed),
+                        _ => false,
+                    }
             }
         };
         if valid {
@@ -489,8 +506,30 @@ mod tests {
             serde_json::json!({"outcome":"run_resources", "cleanup":{"outcome":"confirmed"}});
         let refused = serde_json::json!({"outcome":"run_resources", "cleanup":{"outcome":"unconfirmed", "detail":"directory refused retirement"}});
         let actor = serde_json::json!({"outcome":"timed_out", "actor":{"id":42,"incarnation":1}});
+        let confirmed = serde_json::json!({"outcome":"confirmed"});
+        let settled = |id| {
+            serde_json::json!({
+                "outcome":"settled", "actor":{"id":id,"incarnation":1},
+                "hook":confirmed,"realm":confirmed,"children":confirmed,
+            })
+        };
         for (reason, forest, expected) in [
             ("intentional_drain", vec![], None),
+            (
+                "intentional_drain",
+                vec![settled(42), settled(42), resources.clone()],
+                None,
+            ),
+            (
+                "intentional_drain",
+                vec![settled(42), actor.clone(), resources.clone()],
+                None,
+            ),
+            (
+                "intentional_drain",
+                vec![settled(42), settled(43), resources.clone()],
+                Some(true),
+            ),
             ("natural_completion", vec![actor.clone()], None),
             (
                 "host_run_failed",
