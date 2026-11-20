@@ -13615,9 +13615,9 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
     Ok(result)
 }
 
-pub(crate) enum ModuleProductPackets<'a> {
-    Borrowed(&'a [u8], &'a [u8]),
-    Captured(Arc<[u8]>, Arc<[u8]>),
+pub(crate) enum ModuleInventoryBytes<'a> {
+    Borrowed(&'a [u8]),
+    Captured(Arc<[u8]>),
 }
 
 /// Bounded decoded products tied to the exact immutable bytes that issued them.
@@ -13626,7 +13626,6 @@ pub(crate) enum ModuleProductPackets<'a> {
 pub(crate) struct ParsedModuleProducts {
     operation: Arc<InventoryOperation>,
     bytes: Arc<[u8]>,
-    package_bundle: Arc<[u8]>,
     products: Vec<FramedModuleProduct>,
     package_imports: Option<BTreeMap<(String, String), Vec<u8>>>,
 }
@@ -13634,7 +13633,8 @@ pub(crate) struct ParsedModuleProducts {
 impl ParsedModuleProducts {
     pub(crate) fn decode(bytes: &[u8], package_bundle: &[u8]) -> CertResult<Self> {
         Self::decode_with_operation(
-            ModuleProductPackets::Borrowed(bytes, package_bundle),
+            ModuleInventoryBytes::Borrowed(bytes),
+            package_bundle,
             Arc::new(InventoryOperation::new(Default::default())),
         )
     }
@@ -13642,15 +13642,16 @@ impl ParsedModuleProducts {
         &self.operation
     }
     pub(crate) fn decode_with_operation(
-        packets: ModuleProductPackets<'_>,
+        inventory: ModuleInventoryBytes<'_>,
+        package_bundle: &[u8],
         operation: Arc<InventoryOperation>,
     ) -> CertResult<Self> {
         #[cfg(test)]
         MODULE_PRODUCT_INVENTORY_DECODES.with(|count| count.set(count.get() + 1));
 
-        let (bytes, package_bundle): (&[u8], &[u8]) = match &packets {
-            ModuleProductPackets::Borrowed(bytes, packages) => (bytes, packages),
-            ModuleProductPackets::Captured(bytes, packages) => (bytes, packages),
+        let bytes: &[u8] = match &inventory {
+            ModuleInventoryBytes::Borrowed(bytes) => bytes,
+            ModuleInventoryBytes::Captured(bytes) => bytes,
         };
         let requirements = crate::prepared_artifact::production_requirements()
             .map_err(|_| CertificationError::Mismatch("production requirements"))?;
@@ -13662,30 +13663,23 @@ impl ParsedModuleProducts {
         )?;
         operation.charge(bytes.len())?;
         operation.charge(package_bundle.len())?;
-        let (bytes, package_bundle) = match packets {
-            ModuleProductPackets::Borrowed(bytes, packages) => {
-                (Arc::from(bytes), Arc::from(packages))
-            }
-            ModuleProductPackets::Captured(bytes, packages) => (bytes, packages),
+        let bytes = match inventory {
+            ModuleInventoryBytes::Borrowed(bytes) => Arc::from(bytes),
+            ModuleInventoryBytes::Captured(bytes) => bytes,
         };
         Ok(Self {
             operation,
             bytes,
-            package_bundle,
             products,
             package_imports,
         })
     }
 
     #[cfg(test)]
-    pub(crate) fn assert_shares_stage_outputs(&self, products: &Arc<[u8]>, packages: &Arc<[u8]>) {
+    pub(crate) fn assert_shares_stage_inventory(&self, expected: &Arc<[u8]>) {
         assert!(
-            Arc::ptr_eq(&self.bytes, products),
+            Arc::ptr_eq(&self.bytes, expected),
             "stage product inventory was copied"
-        );
-        assert!(
-            Arc::ptr_eq(&self.package_bundle, packages),
-            "stage package imports were copied"
         );
     }
 
@@ -13716,7 +13710,6 @@ impl ParsedModuleProducts {
         Ok(Self {
             operation: self.operation.clone(),
             bytes: self.bytes.clone(),
-            package_bundle: self.package_bundle.clone(),
             products: self.products.clone(),
             package_imports: self.package_imports.clone(),
         })
@@ -37083,7 +37076,6 @@ None,
         let spent = parsed.operation.work_usage().unwrap().0;
         let copy = parsed.copy_for_publication().unwrap();
         assert!(Arc::ptr_eq(&parsed.bytes, &copy.bytes));
-        assert!(Arc::ptr_eq(&parsed.package_bundle, &copy.package_bundle));
         assert!(Arc::ptr_eq(&parsed.operation, &copy.operation));
         assert_eq!(parsed.products, copy.products);
         assert_eq!(parsed.package_imports, copy.package_imports);
