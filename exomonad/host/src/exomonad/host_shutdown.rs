@@ -43,6 +43,22 @@ pub(crate) enum ForestCleanup {
         actor: ActorRef,
     },
 }
+impl ForestCleanup {
+    fn is_confirmed(&self) -> bool {
+        match self {
+            Self::RunResources { cleanup } => cleanup == &Component::Confirmed,
+            Self::Settled {
+                hook,
+                realm,
+                children,
+                ..
+            } => [hook, realm, children]
+                .into_iter()
+                .all(|part| part == &Component::Confirmed),
+            Self::Failed { .. } | Self::TimedOut { .. } => false,
+        }
+    }
+}
 impl From<&ForestRootShutdown> for ForestCleanup {
     fn from(value: &ForestRootShutdown) -> Self {
         match value {
@@ -75,18 +91,7 @@ impl DrainCleanup {
     pub fn is_confirmed(&self) -> bool {
         self.applications == Component::Confirmed
             && self.settlement == Component::Confirmed
-            && self.forest.iter().all(|row| match row {
-                ForestCleanup::RunResources { cleanup } => cleanup == &Component::Confirmed,
-                ForestCleanup::Settled {
-                    hook,
-                    realm,
-                    children,
-                    ..
-                } => [hook, realm, children]
-                    .into_iter()
-                    .all(|v| v == &Component::Confirmed),
-                _ => false,
-            })
+            && self.forest.iter().all(ForestCleanup::is_confirmed)
     }
 }
 
@@ -215,8 +220,44 @@ struct Receipt {
 pub(crate) enum Termination {
     RootPreparationFailed,
     HostRunFailed,
+    IntentionalDrainFailed,
     IntentionalDrain,
     NaturalCompletion,
+}
+
+impl Receipt {
+    fn validate_forest(&self) -> std::io::Result<()> {
+        let forest = self.cleanup.forest.as_slice();
+        let valid = match self.termination {
+            Termination::RootPreparationFailed => forest.is_empty(),
+            _ => {
+                // The resident forest settles each root, then its run resources.
+                // A failed finish_run can append one refusal after a confirmed drain.
+                let first_resource = forest
+                    .iter()
+                    .position(|row| matches!(row, ForestCleanup::RunResources { .. }))
+                    .unwrap_or(forest.len());
+                let (actors, resources) = forest.split_at(first_resource);
+                match resources {
+                    [ForestCleanup::RunResources { .. }] => true,
+                    [ForestCleanup::RunResources {
+                        cleanup: Component::Confirmed,
+                    }, ForestCleanup::RunResources {
+                        cleanup: Component::Unconfirmed { .. },
+                    }] => actors.iter().all(ForestCleanup::is_confirmed),
+                    _ => false,
+                }
+            }
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "shutdown forest evidence is inconsistent with its termination",
+            ))
+        }
+    }
 }
 
 fn path(root: &Path, generation: u64) -> PathBuf {
@@ -224,17 +265,22 @@ fn path(root: &Path, generation: u64) -> PathBuf {
         .join(format!("{generation}.json"))
 }
 
-pub(crate) fn publish(
+pub(crate) fn publish_intentional(
     root: &Path,
     run: &str,
     generation: u64,
     cleanup: DrainCleanup,
+    failed: bool,
 ) -> std::io::Result<PublishedReceipt> {
     publish_receipt(
         root,
         run,
         generation,
-        Termination::IntentionalDrain,
+        if failed {
+            Termination::IntentionalDrainFailed
+        } else {
+            Termination::IntentionalDrain
+        },
         cleanup,
     )
     .map(PublishedReceipt)
@@ -280,6 +326,7 @@ pub(crate) fn publish_receipt(
         termination,
         cleanup,
     };
+    receipt.validate_forest()?;
     let target = directory.path().join(format!("{generation}.json"));
     if !tidepool_atomic_write::write_durable_new(&target, &serde_json::to_vec(&receipt)?)? {
         return Err(std::io::Error::new(
@@ -307,6 +354,7 @@ pub(crate) fn read(
             "host shutdown receipt identity differs",
         ));
     }
+    receipt.validate_forest()?;
     Ok((target, receipt.cleanup))
 }
 
@@ -355,14 +403,14 @@ mod tests {
             },
         });
         assert!(!retained.is_confirmed());
-        let path = publish(root.path(), "run-a", 1, retained).unwrap();
+        let path = publish_intentional(root.path(), "run-a", 1, retained, true).unwrap();
         let original = std::fs::read(&path).unwrap();
         assert!(!read(root.path(), "run-a", 1).unwrap().1.is_confirmed());
         assert!(read(root.path(), "run-b", 1).is_err());
         assert!(read(root.path(), "run-a", 2).is_err());
-        assert!(publish(root.path(), "run-a", 2, clean()).is_err());
+        assert!(publish_intentional(root.path(), "run-a", 2, clean(), false).is_err());
         assert_eq!(
-            publish(root.path(), "run-a", 1, clean())
+            publish_intentional(root.path(), "run-a", 1, clean(), false)
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::AlreadyExists
@@ -386,9 +434,10 @@ mod tests {
 
     #[test]
     fn failed_application_run_preserves_lifecycle_failure_and_confirmed_shutdown_receipt() {
-        for (intentional, expected_reason) in
-            [(true, "intentional_drain_failed"), (false, "host_run_failed")]
-        {
+        for (intentional, expected_reason) in [
+            (true, "intentional_drain_failed"),
+            (false, "host_run_failed"),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let host = issue_host(root.path());
             let generation = host.incarnation().0;
@@ -434,21 +483,43 @@ mod tests {
         let _host = issue_host(root.path());
         let valid = clean();
         let path = publish_natural(root.path(), "forest-control", 1, valid).unwrap();
-        let original: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let resources = serde_json::json!({"outcome":"run_resources", "cleanup":{"outcome":"confirmed"}});
+        let original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let resources =
+            serde_json::json!({"outcome":"run_resources", "cleanup":{"outcome":"confirmed"}});
         let refused = serde_json::json!({"outcome":"run_resources", "cleanup":{"outcome":"unconfirmed", "detail":"directory refused retirement"}});
         let actor = serde_json::json!({"outcome":"timed_out", "actor":{"id":42,"incarnation":1}});
         for (reason, forest, expected) in [
             ("intentional_drain", vec![], None),
             ("natural_completion", vec![actor.clone()], None),
-            ("host_run_failed", vec![resources.clone(), resources.clone()], None),
-            ("host_run_failed", vec![resources.clone(), actor.clone()], None),
-            ("host_run_failed", vec![actor.clone(), resources.clone(), refused.clone()], None),
+            (
+                "host_run_failed",
+                vec![resources.clone(), resources.clone()],
+                None,
+            ),
+            (
+                "host_run_failed",
+                vec![resources.clone(), actor.clone()],
+                None,
+            ),
+            (
+                "host_run_failed",
+                vec![actor.clone(), resources.clone(), refused.clone()],
+                None,
+            ),
             ("root_preparation_failed", vec![resources.clone()], None),
             ("root_preparation_failed", vec![], Some(true)),
             ("host_run_failed", vec![refused.clone()], Some(false)),
-            ("intentional_drain", vec![actor, refused.clone()], Some(false)),
-            ("intentional_drain", vec![resources.clone(), refused], Some(false)),
+            (
+                "intentional_drain",
+                vec![actor, refused.clone()],
+                Some(false),
+            ),
+            (
+                "intentional_drain",
+                vec![resources.clone(), refused],
+                Some(false),
+            ),
             ("intentional_drain", vec![resources], Some(true)),
         ] {
             let mut wire = original.clone();
@@ -457,8 +528,16 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
             let observation = read(root.path(), "forest-control", 1);
             match expected {
-                Some(confirmed) => assert_eq!(observation.unwrap().1.is_confirmed(), confirmed, "{wire}"),
-                None => assert_eq!(observation.expect_err("inconsistent forest evidence").kind(), std::io::ErrorKind::InvalidData, "{wire}"),
+                Some(confirmed) => {
+                    assert_eq!(observation.unwrap().1.is_confirmed(), confirmed, "{wire}")
+                }
+                None => assert_eq!(
+                    observation
+                        .expect_err("inconsistent forest evidence")
+                        .kind(),
+                    std::io::ErrorKind::InvalidData,
+                    "{wire}"
+                ),
             }
         }
     }
@@ -468,7 +547,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         assert!(read(root.path(), "run", 1).is_err());
         let _host = issue_host(root.path());
-        let path = publish(root.path(), "run", 1, clean()).unwrap();
+        let path = publish_intentional(root.path(), "run", 1, clean(), false).unwrap();
         for mutation in [
             serde_json::json!({}),
             serde_json::json!({"schema":2,"run":"run","host_generation":1,"termination":"intentional_drain","cleanup":clean()}),

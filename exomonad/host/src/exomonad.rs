@@ -2808,7 +2808,8 @@ fn settle_host_completion(
             }
         }
         Ok(host_shutdown::HostCompletion::IntentionalDrain { cleanup, retained }) => {
-            let phase = if retained.is_none() && cleanup.is_confirmed() {
+            let failed = retained.is_some() || !cleanup.is_confirmed();
+            let phase = if !failed {
                 RunPhase::Exited
             } else {
                 RunPhase::Failed {
@@ -2825,11 +2826,12 @@ fn settle_host_completion(
                     cleanup,
                     retained,
                 })),
-                Ok(()) => match host_shutdown::publish(
+                Ok(()) => match host_shutdown::publish_intentional(
                     &options.run_root,
                     &options.run_id,
                     generation,
                     cleanup.clone(),
+                    failed,
                 ) {
                     Ok(receipt) => Err(HostCommandError::IntentionalDrain { receipt, retained }),
                     Err(source) => {

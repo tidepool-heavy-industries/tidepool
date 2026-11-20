@@ -44,7 +44,9 @@ A root-preparation failure before forest admission records the joined browser sh
 compiler settlement and host lease release for its own epoch. The startup cause
 remains a failure. A host run that fails after admission records its observed forest
 and application cleanup with the `host_run_failed` termination reason. The original
-failure remains its process outcome. Schema 1 retains earlier termination reasons,
+failure remains its process outcome. During an intentional stop, a retained failure
+is recorded as `intentional_drain_failed` and keeps the expected drain process exit.
+Schema 1 retains earlier termination reasons,
 and readers refuse reasons they do not recognize.
 Canonical stop still validates the receipt, physical
 host lease release and compiler retirement independently. Retained actor cleanup
