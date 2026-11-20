@@ -128,6 +128,36 @@ class HostDeadlineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "retired compiler owner"):
                 evidence.capacity_evidence(root, admitted)
 
+    def test_unissued_host_stop_requires_current_compiler_and_configured_slice(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            owner = root / str(uuid.uuid4())
+            owner.mkdir()
+            admitted = {"run_root": str(owner), "run_id": owner.name}
+            session = "sharing-" + uuid.uuid4().hex
+            campaign.write(root / "trial.json", {"session": session})
+            campaign.write(owner / "launch.json", {
+                "version": 2, "run_id": owner.name, "workspace": str(root / "workspace"), "session": session,
+                "run_resources": {"run_id": owner.name, "slice": "selected.slice"},
+            })
+            campaign.write(root / "init.json", {"schema": 1, "kind": "exomonad-lifecycle", "operation": "init",
+                           "result": {"outcome": "failed", "completed_action": None}})
+            stop = stop_receipt(owner, None)
+            cleanup = stop["result"]["value"]["cleanup"]
+            cleanup.update(host_shutdown_receipt=None, run_slice_retired="selected.slice")
+            campaign.write(root / "stop.json", stop)
+            proof = evidence.capacity_evidence(root, admitted)
+            self.assertEqual((proof["host_generation"], proof["settlement"]), (None, "confirmed"))
+            cleanup.pop("run_slice_retired")
+            campaign.write(root / "stop.json", stop)
+            with self.assertRaisesRegex(ValueError, "retired run slice"):
+                evidence.capacity_evidence(root, admitted)
+            cleanup["run_slice_retired"] = "selected.slice"
+            campaign.write(root / "stop.json", stop)
+            campaign.write(owner / "compiler-owner.json", {"version": 1, "owner": str(uuid.uuid4())})
+            with self.assertRaisesRegex(ValueError, "retired compiler owner"):
+                evidence.capacity_evidence(root, admitted)
+
     def test_selected_commit_supplies_seed_and_scenario_despite_checkout_drift(self):
         with tempfile.TemporaryDirectory() as temporary:
             repo = Path(temporary)
