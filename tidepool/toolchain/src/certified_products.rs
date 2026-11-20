@@ -13615,6 +13615,11 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
     Ok(result)
 }
 
+pub(crate) enum ModuleProductPackets<'a> {
+    Borrowed(&'a [u8], &'a [u8]),
+    Captured(Arc<[u8]>, Arc<[u8]>),
+}
+
 /// Bounded decoded products tied to the exact immutable bytes that issued them.
 /// Keeping construction private prevents pairing a different inventory with a
 /// valid sidecar. Shared consumers compare their observed bytes before reuse.
@@ -13629,8 +13634,7 @@ pub(crate) struct ParsedModuleProducts {
 impl ParsedModuleProducts {
     pub(crate) fn decode(bytes: &[u8], package_bundle: &[u8]) -> CertResult<Self> {
         Self::decode_with_operation(
-            bytes,
-            package_bundle,
+            ModuleProductPackets::Borrowed(bytes, package_bundle),
             Arc::new(InventoryOperation::new(Default::default())),
         )
     }
@@ -13638,13 +13642,16 @@ impl ParsedModuleProducts {
         &self.operation
     }
     pub(crate) fn decode_with_operation(
-        bytes: &[u8],
-        package_bundle: &[u8],
+        packets: ModuleProductPackets<'_>,
         operation: Arc<InventoryOperation>,
     ) -> CertResult<Self> {
         #[cfg(test)]
         MODULE_PRODUCT_INVENTORY_DECODES.with(|count| count.set(count.get() + 1));
 
+        let (bytes, package_bundle): (&[u8], &[u8]) = match &packets {
+            ModuleProductPackets::Borrowed(bytes, packages) => (bytes, packages),
+            ModuleProductPackets::Captured(bytes, packages) => (bytes, packages),
+        };
         let requirements = crate::prepared_artifact::production_requirements()
             .map_err(|_| CertificationError::Mismatch("production requirements"))?;
         let products = operation.parse_module_products_with_framing(bytes, &requirements)?;
@@ -13655,13 +13662,31 @@ impl ParsedModuleProducts {
         )?;
         operation.charge(bytes.len())?;
         operation.charge(package_bundle.len())?;
+        let (bytes, package_bundle) = match packets {
+            ModuleProductPackets::Borrowed(bytes, packages) => {
+                (Arc::from(bytes), Arc::from(packages))
+            }
+            ModuleProductPackets::Captured(bytes, packages) => (bytes, packages),
+        };
         Ok(Self {
             operation,
-            bytes: Arc::from(bytes),
-            package_bundle: Arc::from(package_bundle),
+            bytes,
+            package_bundle,
             products,
             package_imports,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_shares_stage_outputs(&self, products: &Arc<[u8]>, packages: &Arc<[u8]>) {
+        assert!(
+            Arc::ptr_eq(&self.bytes, products),
+            "stage product inventory was copied"
+        );
+        assert!(
+            Arc::ptr_eq(&self.package_bundle, packages),
+            "stage package imports were copied"
+        );
     }
 
     /// Candidate publication needs independent mutable container ownership;

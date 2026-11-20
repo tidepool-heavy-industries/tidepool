@@ -2871,8 +2871,7 @@ fn seal_turn_outputs_with_validation(
     timing::record_inventory_work("products.decode.before", output_dir, &validation.inventory);
     let start = Instant::now();
     let ordinary_products = certified_products::ParsedModuleProducts::decode_with_operation(
-        &product_bytes,
-        &packages,
+        certified_products::ModuleProductPackets::Borrowed(&product_bytes, &packages),
         validation.inventory.clone(),
     )
     .map_err(compiler_evidence_failure)?;
@@ -4698,8 +4697,7 @@ fn compile_invocation_inner(
         )?;
         invocation_timing.advance("product_decode_and_freshness");
         let fresh_products = certified_products::ParsedModuleProducts::decode_with_operation(
-            &product_bytes,
-            &package_bundle_bytes,
+            certified_products::ModuleProductPackets::Borrowed(product_bytes, package_bundle_bytes),
             validation.inventory.clone(),
         )
         .map_err(compiler_evidence_failure)?;

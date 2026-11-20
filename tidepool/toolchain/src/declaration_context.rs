@@ -15425,9 +15425,13 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
         validation
             .record_captured_bytes(&self.package_imports_path, &self.package_imports)
             .map_err(|error| failure(error.to_string()))?;
+        let stage_products =
+            crate::checked_cell::world_output_bytes(program, outputs.module_products().relative())?;
         let raw = crate::certified_products::ParsedModuleProducts::decode_with_operation(
-            crate::checked_cell::world_output_bytes(program, outputs.module_products().relative())?,
-            &self.package_imports,
+            crate::certified_products::ModuleProductPackets::Captured(
+                Arc::clone(stage_products),
+                Arc::clone(&self.package_imports),
+            ),
             validation.inventory.clone(),
         )
         .map_err(compiler_evidence_failure)?;
@@ -15562,7 +15566,12 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
         })
         .map_err(compiler_evidence_failure)?;
         #[cfg(test)]
-        stage_type_anchor_tests::assert_completed_current_stage_ceiling(&inputs, &originals);
+        {
+            originals
+                .raw()
+                .assert_shares_stage_outputs(stage_products, &self.package_imports);
+            stage_type_anchor_tests::assert_completed_current_stage_ceiling(&inputs, &originals);
+        }
         timing.advance("assemble_segment");
         let segment = WorldProgramSegment {
             package_products: package_products.into(),
