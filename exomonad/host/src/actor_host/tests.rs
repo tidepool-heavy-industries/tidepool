@@ -129,13 +129,32 @@ async fn lost_host_lease_observation_preserves_driver_failure_and_refuses_settle
     use crate::exomonad::host_shutdown::{Component, DrainCleanup, HostCompletion};
     let (owner, observation) = watch::channel(host_incarnation::HostLeaseRelease::Pending);
     drop(owner);
+    let clean = DrainCleanup {
+        forest: Vec::new(),
+        applications: Component::Confirmed,
+        settlement: Component::Confirmed,
+    };
+    let completed = HostCompletion::after_run(false, clean.clone(), Ok(()));
+    let observed = acknowledge_completed_run_release(Ok(completed), observation.clone())
+        .await
+        .unwrap();
+    let HostCompletion::Failed {
+        stage: crate::exomonad::host_shutdown::FailedHostStage::HostRun,
+        cleanup,
+        cause,
+    } = observed
+    else {
+        panic!("natural completion requires its physical lease");
+    };
+    assert_eq!(cleanup.applications, Component::Confirmed);
+    let Component::Unconfirmed { detail } = cleanup.settlement else {
+        panic!("missing host lease observation confirmed settlement")
+    };
+    assert!(detail.contains("without release acknowledgment"));
+    assert_eq!(detail, cause.to_string());
     let completion = HostCompletion::after_run(
         true,
-        DrainCleanup {
-            forest: Vec::new(),
-            applications: Component::Confirmed,
-            settlement: Component::Confirmed,
-        },
+        clean,
         Err(Box::new(HandoffTestError(
             "driver failure before lease release",
         ))),
@@ -148,13 +167,15 @@ async fn lost_host_lease_observation_preserves_driver_failure_and_refuses_settle
         retained: Some(failure),
     } = observed
     else {
-        panic!("host lease observation was lost");
+        panic!("host lease observation was lost")
     };
     assert_eq!(cleanup.applications, Component::Confirmed);
-    let Component::Unconfirmed { detail } = cleanup.settlement else {
-        panic!("missing host lease observation confirmed settlement");
-    };
-    assert!(detail.contains("without release acknowledgment"));
+    assert_eq!(
+        cleanup.settlement,
+        Component::Unconfirmed {
+            detail: detail.clone()
+        }
+    );
     let pair = failure.downcast::<ApplicationRunCleanupError>().unwrap();
     assert_eq!(
         pair.run.downcast_ref::<HandoffTestError>(),

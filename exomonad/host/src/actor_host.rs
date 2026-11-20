@@ -1885,41 +1885,45 @@ async fn acknowledge_completed_run_release(
     >,
     mut released: watch::Receiver<host_incarnation::HostLeaseRelease>,
 ) -> Result<crate::exomonad::host_shutdown::HostCompletion, crate::exomonad::HostCommandError> {
-    use crate::exomonad::host_shutdown::{Component, HostCompletion};
+    use crate::exomonad::host_shutdown::{Component, FailedHostStage, HostCompletion};
     let mut outcome = outcome?;
-    match &mut outcome {
-        HostCompletion::Completed { .. } => {
-            await_host_lease_release(&mut released, APPLICATION_SHUTDOWN_TIMEOUT)
-                .await
-                .map_err(runtime_error)
-                .map_err(crate::exomonad::HostCommandError::other)?;
-        }
-        HostCompletion::IntentionalDrain { cleanup, retained } if cleanup.is_confirmed() => {
-            if let Err(detail) =
-                await_host_lease_release(&mut released, APPLICATION_SHUTDOWN_TIMEOUT).await
-            {
-                cleanup.settlement = Component::Unconfirmed {
-                    detail: detail.clone(),
-                };
-                *retained = application_run_cleanup_error(
-                    Err(runtime_error(detail)),
-                    retained.take().map_or(Ok(()), Err),
-                )
-                .err();
-            }
-        }
-        HostCompletion::Failed { cleanup, .. } => {
-            if let Err(detail) =
-                await_host_lease_release(&mut released, APPLICATION_SHUTDOWN_TIMEOUT).await
-            {
-                cleanup.settlement = Component::Unconfirmed {
-                    detail: format!("{:?}; {detail}", cleanup.settlement),
-                };
-            }
-        }
-        HostCompletion::IntentionalDrain { .. } => {}
+    if matches!(&outcome, HostCompletion::IntentionalDrain { cleanup, .. } if !cleanup.is_confirmed())
+    {
+        return Ok(outcome);
     }
-    Ok(outcome)
+    let Err(detail) = await_host_lease_release(&mut released, APPLICATION_SHUTDOWN_TIMEOUT).await
+    else {
+        return Ok(outcome);
+    };
+    let cleanup = match &mut outcome {
+        HostCompletion::Completed { cleanup }
+        | HostCompletion::IntentionalDrain { cleanup, .. }
+        | HostCompletion::Failed { cleanup, .. } => cleanup,
+    };
+    cleanup.settlement = Component::Unconfirmed {
+        detail: match &cleanup.settlement {
+            Component::Unconfirmed { detail: previous } => format!("{previous}; {detail}"),
+            Component::Confirmed | Component::Unsupported => detail.clone(),
+        },
+    };
+    Ok(match outcome {
+        HostCompletion::Completed { cleanup } => HostCompletion::Failed {
+            stage: FailedHostStage::HostRun,
+            cleanup,
+            cause: runtime_error(detail),
+        },
+        HostCompletion::IntentionalDrain { cleanup, retained } => {
+            HostCompletion::IntentionalDrain {
+                cleanup,
+                retained: application_run_cleanup_error(
+                    Err(runtime_error(detail)),
+                    retained.map_or(Ok(()), Err),
+                )
+                .err(),
+            }
+        }
+        already_failed => already_failed,
+    })
 }
 
 pub(crate) async fn run(
