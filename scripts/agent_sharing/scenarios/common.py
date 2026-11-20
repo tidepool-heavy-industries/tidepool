@@ -13,6 +13,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 import uuid
 
 from ..autonomy import record_driver_form, record_driver_input
+from ..identity import actor_output_origin
 
 
 def typed_assignment(row, identity):
@@ -87,8 +88,8 @@ class Snapshot:
         for actor in actors:
             identity, origin = actor["identity"], actor["outputOrigin"]
             key = (identity["actor"], identity["incarnation"])
-            number = (origin["nativeActor"], origin["incarnation"])
-            if (identity["run"] != self.run_id or origin["run"] != self.run_id
+            number = actor_output_origin(origin, self.run_id, wire=True)
+            if (identity["run"] != self.run_id
                     or origin["incarnation"] != identity["incarnation"]
                     or key in identities or number in native):
                 raise ValueError("foreign or duplicate actor identity in snapshot")

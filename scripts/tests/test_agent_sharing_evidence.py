@@ -232,6 +232,13 @@ class OfflineTrial(unittest.TestCase):
         put(path, actors + actors[1:])
         self.assertIn("duplicate", self.verify("invalid", "unknown")["reason"])
 
+    def test_actor_roster_refuses_a_second_spelling_of_the_same_native_principal(self):
+        snapshot = self.evidence / "observed-actors.json"
+        actors = get(snapshot)
+        actors[1]["outputOrigin"]["nativeActor"] = "0" + actors[0]["outputOrigin"]["nativeActor"]
+        put(snapshot, actors)
+        self.assertIn("canonical browser counter", self.verify("invalid", "unknown")["reason"])
+
     def test_reply_after_a_later_input_cannot_settle_the_typed_assignment(self):
         chat = self.evidence / "observed-chat_root_worker.json"
         rows = get(chat)

@@ -9,6 +9,8 @@ import re
 import sqlite3
 from uuid import UUID
 
+from .identity import actor_output_origin
+
 
 def _json(path):
     return json.loads(path.read_bytes())
@@ -46,17 +48,6 @@ def _admission(root, run_id):
     if admission["kind"] != "started" or admission["run_id"] != run_id or str(UUID(run_id)) != run_id:
         raise ValueError("autonomy evidence belongs to another admission")
     return admission
-
-
-def _form_counter(value, *, wire: bool) -> int:
-    """Harness uses canonical WireU64 strings over HTTP and u64 integers in its store."""
-    if wire:
-        if type(value) is not str or not re.fullmatch(r"0|[1-9][0-9]{0,19}", value):
-            raise ValueError("invalid HTTP form origin counter")
-        value = int(value)
-    if type(value) is not int or not 0 <= value < 1 << 64:
-        raise ValueError("invalid form origin counter")
-    return value
 
 
 def _target(target, run_id):
@@ -219,13 +210,8 @@ def assess(root: Path, run_id: str) -> dict:
     def form_index(rows, *, wire):
         operations = {}
         for row in rows:
-            origin = row["origin"]
-            if (not isinstance(origin, dict) or set(origin) != {"run", "nativeActor", "incarnation"}
-                    or origin["run"] != run_id):
-                raise ValueError("foreign or malformed form origin")
-            actor = _form_counter(origin["nativeActor"], wire=wire)
-            incarnation = _form_counter(origin["incarnation"], wire=wire)
-            key = (run_id, actor, incarnation, row["mount"], row["operation_id"])
+            run, actor, incarnation = actor_output_origin(row["origin"], run_id, wire=wire)
+            key = (run, actor, incarnation, row["mount"], row["operation_id"])
             if (key in operations or row["action"] not in {"submit", "dismiss"}
                     or not re.fullmatch("[0-9a-f]{64}", row["draft_sha256"])):
                 raise ValueError("invalid or duplicate form operation")

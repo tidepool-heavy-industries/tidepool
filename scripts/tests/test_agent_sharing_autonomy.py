@@ -9,6 +9,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_sharing import autonomy
+from agent_sharing.identity import u64
 
 
 class AutonomyTest(unittest.TestCase):
@@ -132,13 +133,13 @@ class AutonomyTest(unittest.TestCase):
 
     def test_form_origin_counters_match_their_wire_and_store_contracts(self):
         for counter in (0, 1, 2**53 + 1, 2**64 - 1):
-            self.assertEqual(autonomy._form_counter(str(counter), wire=True), counter)
-            self.assertEqual(autonomy._form_counter(counter, wire=False), counter)
+            self.assertEqual(u64(str(counter), wire=True), counter)
+            self.assertEqual(u64(counter, wire=False), counter)
         for wire, invalid in [(True, (1, True, 1.0, "01", "+1", "-1", " 1", "١", str(2**64))),
                               (False, ("1", True, 1.0, -1, 2**64))]:
             for value in invalid:
                 with self.subTest(wire=wire, value=value), self.assertRaisesRegex(ValueError, "counter"):
-                    autonomy._form_counter(value, wire=wire)
+                    u64(value, wire=wire)
 
     def test_changed_and_duplicate_form_evidence_cannot_establish_autonomy(self):
         origin = dict(run=self.run, nativeActor="3", incarnation="1")

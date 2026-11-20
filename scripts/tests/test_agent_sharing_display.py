@@ -39,6 +39,21 @@ class DisplayPublicationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "available Store text"):
             self.observed(self.row)
 
+    def test_wire_and_native_display_ids_refuse_coercible_values(self):
+        self.assertEqual(self.observed(self.row)[0][0], "42")
+        origin = self.actor["outputOrigin"]
+        for field, value in [("nativeActor", "02"), ("incarnation", True)]:
+            with self.subTest(field=field):
+                original = origin[field]
+                origin[field] = value
+                with self.assertRaisesRegex(ValueError, "counter"):
+                    self.observed(self.row)
+                origin[field] = original
+        for bad_counter in (True, 1.0):
+            self.edge["displayPublication"]["publication"]["display"][1] = bad_counter
+            with self.subTest(bad_counter=bad_counter), self.assertRaisesRegex(ValueError, "page identity"):
+                self.observed(self.row)
+
     def test_slot_page_and_reference_agree_and_matching_is_unique(self):
         for field in ("displaySlot", "pageOrdinal"):
             row = copy.deepcopy(self.row)
