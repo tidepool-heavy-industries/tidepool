@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use harness::{
     engine::ResponsesTransport,
     item::Item,
-    model::{AgentPath, CallId, ConversationIdentity, OperationId},
+    model::{AgentPath, CallId, ConversationIdentity, OperationId, RequestId},
     store::ClaimState,
     transport::{ResponsesRequest, ResponsesTurn, TransportError, Usage},
     turn::JobOutput,
@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 const CELL_CALL_ID: &str = "m1-final-output-cell";
 
 struct IssuedRequest {
+    id: RequestId,
     request: ResponsesRequest,
     reply: oneshot::Sender<ResponsesTurn>,
 }
@@ -26,7 +27,7 @@ struct FinalCellTransport {
     normal_rounds: AtomicUsize,
 }
 
-fn final_turn(response_id: &str, text: &str) -> ResponsesTurn {
+pub(super) fn final_turn(response_id: &str, text: &str) -> ResponsesTurn {
     ResponsesTurn {
         response_id: response_id.into(),
         items: vec![Item(json!({
@@ -37,13 +38,21 @@ fn final_turn(response_id: &str, text: &str) -> ResponsesTurn {
     }
 }
 
-pub(super) fn compressible_history(request: &ResponsesRequest) -> String {
+pub(super) fn compaction_turn(
+    request: &ResponsesRequest,
+    response_id: &str,
+    continuation: Item,
+) -> ResponsesTurn {
     let input_bytes = serde_json::to_vec(&request.input)
         .expect("serialize issued input")
         .len();
     let bytes = input_bytes.checked_mul(2).unwrap().max(4096);
     assert!(bytes <= 1024 * 1024, "fixture history exceeds its bound");
-    "x".repeat(bytes)
+    let mut turn = final_turn(response_id, &"x".repeat(bytes));
+    turn.items[0].0["phase"] = json!("commentary");
+    turn.items.push(continuation);
+    turn.usage.input_tokens = Some(100_001);
+    turn
 }
 
 pub(super) fn assert_applied_compaction(host: &HostedTestRuntime, operation: &OperationId) {
@@ -120,7 +129,11 @@ impl ResponsesTransport for FinalCellTransport {
         }
         let (reply, response) = oneshot::channel();
         self.requests
-            .send(IssuedRequest { request, reply })
+            .send(IssuedRequest {
+                id: prepared.request_id().clone(),
+                request,
+                reply,
+            })
             .map_err(|_| TransportError::Stream("test closed issued requests".into()))?;
         response
             .await
@@ -195,13 +208,13 @@ async fn armed_operation(
     .expect("resident Haskell must arm its native command wait before the final result")
 }
 
-fn retained_result(host: &HostedTestRuntime, operation: &OperationId) -> Value {
+fn retained_result(host: &HostedTestRuntime, operation: &OperationId, expected: &str) -> Value {
     let store = host.runtime.store();
     let projection = host.retained_success_projection(host.context.actor.identity(), operation);
     let origin = actor_output_origin(host.runtime.run_identity(), host.context.actor.identity());
     assert_eq!(
         retained_committed_display_text(&store, &origin, &projection),
-        "42"
+        expected
     );
     let claims = store.claims_for_operation(operation).unwrap();
     assert!(claims
@@ -315,7 +328,7 @@ async fn real_host_retains_final_haskell_result_across_compaction() {
                 host.runtime.scheduler().output(&operation).await.unwrap(),
                 Some(JobOutput::Completed(Ok(_)))
             ));
-            let retained = retained_result(host, &operation);
+            let retained = retained_result(host, &operation, "42");
             let output = outputs(&before_compaction.request).collect::<Vec<_>>();
             assert_eq!(
                 output.len(),
@@ -329,20 +342,28 @@ async fn real_host_retains_final_haskell_result_across_compaction() {
                 "provider must present the original operation’s certified projection"
             );
             let declared_tools = before_compaction.request.tools.clone();
-            let mut trigger = final_turn(
+            let continuation = OperationId {
+                origin: operation.origin.clone(),
+                request: before_compaction.id,
+                call: CallId("m1-continue-to-compaction".into()),
+            };
+            let trigger = compaction_turn(
+                &before_compaction.request,
                 "m1-final-cell-trigger-compaction",
-                &compressible_history(&before_compaction.request),
+                haskell_call(&continuation.call.0, "_ <- display (43 :: Int)"),
             );
-            trigger.items[0].0["phase"] = json!("commentary");
-            trigger.usage.input_tokens = Some(100_001);
             before_compaction.reply.send(trigger).unwrap();
-            let compact = issued(&mut receiver).await;
+            let compact = host
+                .while_operation_succeeds(&continuation, issued(&mut receiver))
+                .await
+                .expect("the issued continuation settles before compaction");
+            retained_result(host, &continuation, "43");
             assert!(compact
                 .request
                 .tools_allowed
                 .as_ref()
                 .is_some_and(Vec::is_empty));
-            assert_eq!(retained_result(host, &operation), retained);
+            assert_eq!(retained_result(host, &operation, "42"), retained);
             compact
                 .reply
                 .send(final_turn(
@@ -353,7 +374,7 @@ async fn real_host_retains_final_haskell_result_across_compaction() {
             let successor = issued(&mut receiver).await;
             assert_eq!(successor.request.tools, declared_tools);
             assert_applied_compaction(host, &operation);
-            assert_eq!(retained_result(host, &operation), retained);
+            assert_eq!(retained_result(host, &operation, "42"), retained);
             successor
                 .reply
                 .send(final_turn(

@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 
 const OLD_CALL: &str = "reload-old-issued-call";
 const NEW_CALL: &str = "reload-new-issued-call";
+const CONTINUE_CALL: &str = "reload-continue-to-compaction";
 fn request_reload_spec() -> String {
     tidepool_testing::fixture_source(
         "exomonad/host/src/actor_host/fixtures/request_reload_agent_spec.hs",
@@ -100,34 +101,17 @@ async fn issued(receiver: &mut mpsc::UnboundedReceiver<IssuedRequest>) -> Issued
         .expect("production Engine dropped the transport")
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum MessagePhase {
-    Commentary,
-    FinalAnswer,
-}
-
-fn message_turn(id: &str, tokens: u64, phase: MessagePhase) -> ResponsesTurn {
-    ResponsesTurn {
-        response_id: id.into(),
-        items: vec![Item(json!({
-            "type":"message", "role":"assistant", "phase":phase,
-            "content":[{"type":"output_text","text":"The final typed result remains retained."}]
-        }))],
-        usage: Usage {
-            input_tokens: Some(tokens),
-            ..Usage::default()
-        },
-    }
+fn probe_call(call: &str) -> Item {
+    Item(json!({
+        "type":"function_call", "call_id":call, "name":"probe",
+        "arguments":{"number":40}
+    }))
 }
 
 fn probe_turn(id: &str, call: &str) -> ResponsesTurn {
     ResponsesTurn {
         response_id: id.into(),
-        items: vec![Item(json!({
-            "type":"function_call", "call_id":call, "name":"probe",
-            "arguments":{"number":40}
-        }))],
+        items: vec![probe_call(call)],
         usage: Usage::default(),
     }
 }
@@ -318,17 +302,24 @@ async fn real_host_pins_issued_typed_handler_across_reload_and_final_result_comp
                 "the issued handler must finish before inference"
             );
             assert_value(retained[0], OLD_CALL, 42);
-            let mut trigger = message_turn(
+            let continuation = OperationId {
+                origin: old.origin.clone(),
+                request: before_compaction
+                    .id
+                    .expect("request that issues the compaction continuation"),
+                call: CallId(CONTINUE_CALL.into()),
+            };
+            let trigger = real_host_late_output_tests::compaction_turn(
+                &before_compaction.request,
                 "compact-final-typed-result",
-                100_001,
-                MessagePhase::Commentary,
-            );
-            trigger.items[0].0["content"][0]["text"] = json!(
-                real_host_late_output_tests::compressible_history(&before_compaction.request)
+                probe_call(CONTINUE_CALL),
             );
             before_compaction.reply.send(trigger).unwrap();
-
-            let compact = issued(&mut receiver).await;
+            let compact = host
+                .while_operation_succeeds(&continuation, issued(&mut receiver))
+                .await
+                .expect("the reloaded handler completes the issued continuation before compaction");
+            completed(host, &continuation, 43).await;
             assert!(compact
                 .request
                 .tools_allowed
@@ -337,10 +328,9 @@ async fn real_host_pins_issued_typed_handler_across_reload_and_final_result_comp
             completed(host, &old, 42).await;
             compact
                 .reply
-                .send(message_turn(
+                .send(real_host_late_output_tests::final_turn(
                     "final-typed-summary",
-                    0,
-                    MessagePhase::FinalAnswer,
+                    "The original typed handler returned 42.",
                 ))
                 .unwrap();
             let successor = issued(&mut receiver).await;
@@ -375,10 +365,9 @@ async fn real_host_pins_issued_typed_handler_across_reload_and_final_result_comp
             );
             after_new_call
                 .reply
-                .send(message_turn(
+                .send(real_host_late_output_tests::final_turn(
                     "both-original-results-once",
-                    0,
-                    MessagePhase::FinalAnswer,
+                    "The reloaded handler returned 43.",
                 ))
                 .unwrap();
             let (mut socket, _) = browser_snapshot_until(host.address, &cookie, "waiting").await;
