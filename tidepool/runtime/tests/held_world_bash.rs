@@ -12,6 +12,7 @@ use tidepool_runtime::session::{
     ResidentSession, RuntimeLexicalScopeLease, SessionLib, SessionRunContext, SourceImports,
 };
 use tidepool_testing::effect_surface::TestEffectSurface;
+use tidepool_toolchain::checked_cell::CheckedItemKind;
 
 type Session = ResidentSession<frunk::HNil, tidepool_mcp::CapturedOutput>;
 
@@ -108,7 +109,10 @@ fn bash_controls(shadow_provider: bool) {
         "Tidepool.Effects.Core (CommandSpec(..))",
     ])
     .template_text();
-    let mut prepare = |label: &str, text: &str, execute: bool| -> Result<(), String> {
+    let mut prepare = |label: &str,
+                       text: &str,
+                       execute: bool|
+     -> Result<Vec<CheckedItemKind>, String> {
         let template = resident_cell_check_template(effects.preamble(), effects.row(), &imports);
         let templates = resident_workbench_templates(effects.preamble(), effects.row(), &imports);
         let recipe = Arc::new(tidepool_extract_cmd::WorldCellRecipe {
@@ -159,8 +163,19 @@ fn bash_controls(shadow_provider: bool) {
             .unwrap();
         let (checked, program) = finish_cell_program_admitted(settled)
             .map_err(|error| format!("{label} preparation: {error:?}"))?;
-        assert!(!program.items().is_empty());
-        assert!(program.items().iter().all(|item| item.native().is_some()));
+        let kinds = program
+            .items()
+            .iter()
+            .map(|item| {
+                let kind = item.checked_item().kind();
+                assert_eq!(
+                    item.native().is_some(),
+                    kind != CheckedItemKind::Declaration
+                );
+                kind
+            })
+            .collect::<Vec<_>>();
+        assert!(!kinds.is_empty());
         if execute {
             action(&mut session, &source, |session, report| {
                 let prefix = session.begin_cell_program(program).unwrap().unwrap();
@@ -168,7 +183,7 @@ fn bash_controls(shadow_provider: bool) {
                     let item = checked.checked_item(index).unwrap();
                     let kind = item.kind();
                     let reservation = session.admit_checked_item(prefix.clone(), item).unwrap();
-                    if kind == tidepool_toolchain::checked_cell::CheckedItemKind::Declaration {
+                    if kind == CheckedItemKind::Declaration {
                         session.adopt_checked_declaration(reservation).unwrap();
                         continue;
                     }
@@ -197,7 +212,7 @@ fn bash_controls(shadow_provider: bool) {
                 }
             });
         }
-        Ok(())
+        Ok(kinds)
     };
     let after_import = "import qualified CheckedQuoterFacade as Selected\nresult <- pure (Selected.describe [Selected.bash|literal|])";
     if shadow_provider {
@@ -217,7 +232,10 @@ fn bash_controls(shadow_provider: bool) {
         }
         return;
     }
-    prepare("quote after import prologue", after_import, false).unwrap();
+    assert_eq!(
+        prepare("quote after import prologue", after_import, false).unwrap(),
+        [CheckedItemKind::Declaration, CheckedItemKind::Bind]
+    );
     for phase in ["cold", "warm"] {
         prepare(
             phase,
