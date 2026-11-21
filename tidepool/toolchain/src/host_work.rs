@@ -82,6 +82,7 @@ pub enum HostWorkCounter {
     SupportClose,
     CompilerOutputSupportConstruction,
     NativeCandidateIndexConstruction,
+    WorldProjectedGroupReuse,
     DeclarationContextFinish,
     CompletionCustodyFold,
     /// Actual exact-snapshot closure walks, including unsuccessful walks.
@@ -222,6 +223,7 @@ impl HostWorkCounter {
         Self::SupportClose,
         Self::CompilerOutputSupportConstruction,
         Self::NativeCandidateIndexConstruction,
+        Self::WorldProjectedGroupReuse,
         Self::DeclarationContextFinish,
         Self::CompletionCustodyFold,
         Self::ExactSelectionWalkVisit,

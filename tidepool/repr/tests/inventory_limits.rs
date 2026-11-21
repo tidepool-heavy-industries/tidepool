@@ -224,3 +224,88 @@ fn many_real_rows_validate_and_duplicate_owners_or_group_ordinals_fail() {
         Err(ParseError::DuplicateDefinition(reason)) if reason == "original group ordinal"
     ));
 }
+
+#[test]
+fn repeated_module_bodies_still_validate_current_rows_policy_and_budget() {
+    use std::sync::Arc;
+    use tidepool_repr::execution_schema::ModuleProductBodyCache;
+
+    let requirements = requirements();
+    let group = testing::projected_group(testing::wire_program(), 7).unwrap();
+    let group = tidepool_test_data::prepared_encode::encode_projected_group(&group);
+    let stable = row("fixture", "Fixture", &[1], std::slice::from_ref(&group));
+    let change = |interface| row("unit", "Other", &[interface], &[]);
+    let first: Arc<[u8]> = inventory(vec![stable.clone(), change(3)]).into();
+    let second: Arc<[u8]> = inventory(vec![stable.clone(), change(4)]).into();
+    let policy = InventoryDecodeLimits::default();
+    let cache = ModuleProductBodyCache::default();
+    let op = || InventoryOperation::new(policy);
+
+    let first_checked = cache.parse(&op(), &first, &requirements).unwrap();
+    assert_eq!(first_checked.1, 0);
+    let cold = op();
+    let expected = cold
+        .parse_module_products_with_framing(&second, &requirements)
+        .unwrap();
+    let warm = op();
+    let (mixed, hits) = cache.parse(&warm, &second, &requirements).unwrap();
+    assert_eq!(hits, 1);
+    assert_eq!(mixed, expected);
+    assert_eq!(warm.work_usage().unwrap(), cold.work_usage().unwrap());
+
+    // The same old frame cannot lend its accounting owner or validation policy.
+    let near_limit = op();
+    let (spent, _) = cold.work_usage().unwrap();
+    near_limit.charge(policy.max_work - spent + 1).unwrap();
+    assert_eq!(
+        cache.parse(&near_limit, &second, &requirements),
+        Err(ParseError::LimitExceeded("work"))
+    );
+    for remaining in [spent / 4, spent / 2, spent * 3 / 4] {
+        let cold = op();
+        let warm = op();
+        for owner in [&cold, &warm] {
+            owner.charge(policy.max_work - remaining).unwrap();
+        }
+        let expected = cold
+            .parse_module_products_with_framing(&second, &requirements)
+            .unwrap_err();
+        assert_eq!(cache.parse(&warm, &second, &requirements), Err(expected));
+        assert_eq!(warm.work_usage().unwrap(), cold.work_usage().unwrap());
+    }
+    let mut other_policy = policy;
+    other_policy.program.max_bytes = group.len() - 1;
+    assert!(
+        matches!(cache.parse(&InventoryOperation::new(other_policy), &second, &requirements),
+        Err(ParseError::ByteLimit { limit, actual }) if limit + 1 == actual && actual == group.len())
+    );
+    let mut foreign = requirements.clone();
+    foreign.execution_abi_version += 1;
+    let refusal = op()
+        .parse_module_products_with_framing(&second, &foreign)
+        .unwrap_err();
+    assert_eq!(cache.parse(&op(), &second, &foreign), Err(refusal));
+
+    let duplicate: Arc<[u8]> = inventory(vec![stable.clone(), stable.clone()]).into();
+    assert!(matches!(cache.parse(&op(), &duplicate, &requirements),
+        Err(ParseError::DuplicateDefinition(label)) if label == "module fixture:Fixture"));
+    let broken: Arc<[u8]> = inventory(vec![
+        row("fixture", "Fixture", &[1], &[vec![0xff]]),
+        change(4),
+    ])
+    .into();
+    let refusal = op()
+        .parse_module_products_with_framing(&broken, &requirements)
+        .unwrap_err();
+    assert_eq!(cache.parse(&op(), &broken, &requirements), Err(refusal));
+    // Partial failures never replace the previous complete generation.
+    assert_eq!(cache.parse(&op(), &second, &requirements).unwrap().1, 1);
+    let reordered: Arc<[u8]> = inventory(vec![change(4), stable]).into();
+    let (actual, hits) = cache.parse(&op(), &reordered, &requirements).unwrap();
+    assert_eq!(hits, 0);
+    assert_eq!(
+        actual,
+        op().parse_module_products_with_framing(&reordered, &requirements)
+            .unwrap()
+    );
+}

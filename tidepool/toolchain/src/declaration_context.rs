@@ -15424,7 +15424,10 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
         let stage_products =
             crate::checked_cell::world_output_bytes(program, outputs.module_products().relative())?;
         let raw = crate::certified_products::ParsedModuleProducts::decode_with_operation(
-            crate::certified_products::ModuleInventoryBytes::Captured(Arc::clone(stage_products)),
+            crate::certified_products::ModuleInventoryBytes::World(
+                stage_products,
+                program.reservation().plan().world().module_product_bodies(),
+            ),
             &self.package_imports,
             validation.inventory.clone(),
         )

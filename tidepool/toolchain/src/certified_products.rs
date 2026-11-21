@@ -13618,7 +13618,12 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
 
 pub(crate) enum ModuleInventoryBytes<'a> {
     Borrowed(&'a [u8]),
+    #[cfg(test)]
     Captured(Arc<[u8]>),
+    World(
+        &'a Arc<[u8]>,
+        &'a tidepool_repr::execution_schema::ModuleProductBodyCache,
+    ),
 }
 
 /// Bounded decoded products tied to the exact immutable bytes that issued them.
@@ -13652,11 +13657,22 @@ impl ParsedModuleProducts {
 
         let bytes: &[u8] = match &inventory {
             ModuleInventoryBytes::Borrowed(bytes) => bytes,
+            #[cfg(test)]
             ModuleInventoryBytes::Captured(bytes) => bytes,
+            ModuleInventoryBytes::World(bytes, _) => bytes,
         };
         let requirements = crate::prepared_artifact::production_requirements()
             .map_err(|_| CertificationError::Mismatch("production requirements"))?;
-        let products = operation.parse_module_products_with_framing(bytes, &requirements)?;
+        let products = if let ModuleInventoryBytes::World(captured, cache) = &inventory {
+            let (products, reused_groups) = cache.parse(&operation, captured, &requirements)?;
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::WorldProjectedGroupReuse,
+                reused_groups as u64,
+            );
+            products
+        } else {
+            operation.parse_module_products_with_framing(bytes, &requirements)?
+        };
         let package_imports = crate::module_candidates::split_package_imports_with_operation(
             package_bundle,
             &products,
@@ -13666,7 +13682,9 @@ impl ParsedModuleProducts {
         operation.charge(package_bundle.len())?;
         let bytes = match inventory {
             ModuleInventoryBytes::Borrowed(bytes) => Arc::from(bytes),
+            #[cfg(test)]
             ModuleInventoryBytes::Captured(bytes) => bytes,
+            ModuleInventoryBytes::World(bytes, _) => Arc::clone(bytes),
         };
         Ok(Self {
             operation,
@@ -16342,9 +16360,29 @@ pub(crate) mod tests {
             let packets: Vec<Packet> =
                 serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
             assert!(!packets.is_empty());
-            for packet in packets {
-                assert!(packet.modules > 0 && packet.groups > 0);
-                for sample in 0..5 {
+            let bodies = match std::env::var("TIDEPOOL_WORLD_MODULE_DECODE_MODE").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("fresh") => None,
+                Ok("held") => {
+                    Some(tidepool_repr::execution_schema::ModuleProductBodyCache::default())
+                }
+                _ => panic!("expected fresh or held module decode mode"),
+            };
+            let rss_kib = || {
+                std::fs::read_to_string("/proc/self/status")
+                    .ok()?
+                    .lines()
+                    .find_map(|row| {
+                        row.strip_prefix("VmRSS:")?
+                            .split_whitespace()
+                            .next()?
+                            .parse::<u64>()
+                            .ok()
+                    })
+            };
+            for sample in 0..5 {
+                for packet in &packets {
+                    assert!(packet.modules > 0 && packet.groups > 0);
+                    let before_rss_kib = rss_kib();
                     let operation = Arc::new(InventoryOperation::new(Default::default()));
                     let (products, product_read_ns) = timed(|| {
                         read_bounded_with_operation(
@@ -16370,9 +16408,15 @@ pub(crate) mod tests {
                     assert_eq!(packages.len() as u64, packet.package_bytes);
                     let (backing, arc_ns) = timed(|| Arc::<[u8]>::from(products));
                     let initial_work = operation.work_usage().unwrap().0;
+                    let work = crate::host_work::HostWorkObservation::new();
+                    let _observation = work.enter();
                     let (parsed, decode_ns) = timed(|| {
+                        let input = match &bodies {
+                            Some(bodies) => ModuleInventoryBytes::World(&backing, bodies),
+                            None => ModuleInventoryBytes::Captured(Arc::clone(&backing)),
+                        };
                         ParsedModuleProducts::decode_with_operation(
-                            ModuleInventoryBytes::Captured(Arc::clone(&backing)),
+                            input,
                             &packages,
                             Arc::clone(&operation),
                         )
@@ -16403,11 +16447,16 @@ pub(crate) mod tests {
                     let witness_packages = &imports[&packet.witness];
                     assert!(!witness_packages.is_empty());
                     assert_eq!(hex(&sha(witness_packages)), packet.witness_packages_sha256);
+                    let decoded_rss_kib = rss_kib();
                     let ((), drop_parsed_ns) = timed(|| drop(parsed));
+                    let released_rss_kib = rss_kib();
                     println!(
                         "WORLD_MODULE_INVENTORY_COST {}",
                         serde_json::json!({
                             "sample": sample, "product_sha256": packet.product_sha256,
+                            "reuse_enabled": bodies.is_some(),
+                            "reused_groups": work.get(crate::host_work::HostWorkCounter::WorldProjectedGroupReuse),
+                            "before_rss_kib": before_rss_kib, "decoded_rss_kib": decoded_rss_kib, "released_rss_kib": released_rss_kib,
                             "package_sha256": packet.package_sha256, "modules": packet.modules,
                             "groups": packet.groups, "product_bytes": packet.product_bytes,
                             "package_bytes": packet.package_bytes, "product_read_ns": product_read_ns,
@@ -16419,9 +16468,14 @@ pub(crate) mod tests {
                     if sample == 0 {
                         let mut corrupt = backing.to_vec();
                         corrupt.push(0);
+                        let corrupt: Arc<[u8]> = corrupt.into();
+                        let input = match &bodies {
+                            Some(bodies) => ModuleInventoryBytes::World(&corrupt, bodies),
+                            None => ModuleInventoryBytes::Captured(corrupt),
+                        };
                         assert!(matches!(
                             ParsedModuleProducts::decode_with_operation(
-                                ModuleInventoryBytes::Captured(corrupt.into()),
+                                input,
                                 &packages,
                                 Arc::new(InventoryOperation::new(Default::default()))
                             ),

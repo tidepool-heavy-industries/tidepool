@@ -1625,6 +1625,7 @@ pub struct CompilerWorldOpenInputs {
 
 #[derive(Clone)]
 struct WorldInputResources {
+    module_bodies: Arc<tidepool_repr::execution_schema::ModuleProductBodyCache>,
     bindings: VisibleWorldBindings,
     sources: Arc<CapturedCompilerSources>,
     lexical: CompilerWorldLexicalSurface,
@@ -1642,6 +1643,7 @@ impl CompilerWorldOpenInputs {
         Ok(Self {
             primary_context,
             resources: WorldInputResources {
+                module_bodies: Arc::default(),
                 bindings,
                 sources,
                 lexical,
@@ -2048,6 +2050,12 @@ struct WorldCellPosition {
 }
 
 impl CompilerWorld {
+    pub(crate) fn module_product_bodies(
+        &self,
+    ) -> &tidepool_repr::execution_schema::ModuleProductBodyCache {
+        &self.restoration.inputs.module_bodies
+    }
+
     /// Offer an exact live TYPE binding to the physical output issuer only
     /// after that issuer has finalized the canonical artifact identity. This
     /// does not select a compiler role or retain a historical value after its
