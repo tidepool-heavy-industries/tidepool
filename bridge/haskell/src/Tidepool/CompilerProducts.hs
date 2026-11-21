@@ -70,7 +70,7 @@ import System.FilePath (normalise, (</>), takeDirectory)
 import System.IO (hPutStrLn, stderr)
 import System.Info qualified as SystemInfo
 import System.Mem.StableName (StableName, makeStableName)
-import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactSha256, artifactDigestBytes)
+import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactSha256, artifactDigestBytes, captureArtifactBytes)
 import qualified Crypto.Hash.SHA256 as SHA256
 import Tidepool.CertifiedProducts
   ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalReference, validatePriorHomeGroups
@@ -1668,7 +1668,7 @@ writeCertifiedProducts kind stageCertificate includes originalInterfaces outDir 
         freshEncodings = maybe [] currentOriginalProducts inventory
         freshProducts = map originalProductEncoding freshEncodings
         productPackages = maybe Map.empty currentOriginalPackages inventory
-    (productBytes,inventoryOutputs) <- timeDetailPhase timing "module_products" "write_products" $
+    (productOutput,packageInventoryOutput) <- timeDetailPhase timing "module_products" "write_products" $
       writeProductInventory outDir freshEncodings
         [(unit,name,bytes) | ((unit,name),bytes) <- Map.toAscList productPackages]
     let withCertified = foldr (\candidate -> Map.insert
@@ -1731,7 +1731,7 @@ writeCertifiedProducts kind stageCertificate includes originalInterfaces outDir 
         (pprCandidateAdmissions prepared)
         (compilationScope <$> preparedExactCompilation prepared)
         (map moduleProductInput freshProducts) targets validationTargets
-        finalDependencies productBytes evidenceBytes
+        finalDependencies (snd productOutput) evidenceBytes
       case certified of
         Right (bytes,_,context,writes) -> do
           pure (case kind of OrdinaryProductFacts -> Nothing; SegmentOriginalFacts -> Just context,bytes,writes)
@@ -1770,14 +1770,13 @@ writeCertifiedProducts kind stageCertificate includes originalInterfaces outDir 
             (fail "source original conflicts with its earlier captured identity")
           pure known) previousCaptures (Map.toAscList sourceOriginals)
     outputSeals <- either fail pure $ freshOutputSealsFromWrites
-      (finalizedOutputs
-        ++ inventoryOutputs
-        ++ packageInterfaceWrites
+      ([packageInventoryOutput]
         ++ [(outDir </> path,bytes) | (path,bytes) <- packageWrites]
         ++ [(outDir </> "dependencies.json",dependencyBytes)]
         ++ executionOutput
         ++ [(canonicalCertificatePath proof,canonicalCertificateBytes proof)
             | proof <- Map.elems sourceOriginals])
+      (productOutput : finalizedOutputs ++ packageInterfaceWrites)
     unless stageCertificate $ do
       revalidatePreparedCandidateInputs prepared
       let publishCertificate = BS.writeFile (outDir </> "certified-products.cbor") certificateBytes
@@ -1881,10 +1880,13 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
 
 -- Interface-only captures emit the same valid inventory framing with no native
 -- rows. Product absence never prevents retaining the actual finalization.
-writeProductInventory :: FilePath -> [ObservedOriginalProduct] -> [(String,String,BS.ByteString)] -> IO (BS.ByteString,[(FilePath,BS.ByteString)])
+writeProductInventory :: FilePath -> [ObservedOriginalProduct] -> [(String,String,BS.ByteString)]
+  -> IO ((FilePath,ArtifactBytes),(FilePath,BS.ByteString))
 writeProductInventory outDir products packageBundles = do
   timing <- readTimingEnabled
-  let productBytes = encodeModuleProductInventory (map originalProductEncoding products)
+  let productPath = outDir </> "module-products.cbor"
+      packagePath = outDir </> "module-package-imports.cbor"
+      productBytes = encodeModuleProductInventory (map originalProductEncoding products)
       packageBytes = toStrictByteString (encodeListLen 3
         <> encodeString (T.pack "TPPKGBUNDLES") <> encodeWord 1
         <> encodeListLen (fromIntegral (length packageBundles))
@@ -1892,18 +1894,16 @@ writeProductInventory outDir products packageBundles = do
           <> encodeString (T.pack unit) <> encodeString (T.pack moduleName')
           <> encodeBytes sidecar) packageBundles)
   timeDetailPhase timing "module_products" "encode_products" $
-    BS.writeFile (outDir </> "module-products.cbor") productBytes
+    BS.writeFile productPath productBytes
   when timing $ forM_ products $ \(ObservedOriginalProduct encoding observation) -> do
     let (unit,owner,_,groups) = moduleProductInput encoding
     emitOriginalGroupWork timing Nothing AcceptedOriginalOutput (T.unpack unit) (T.unpack owner)
       observation (map projectedOriginalOrdinal groups) []
-      (Just (outDir </> "module-products.cbor")) Nothing
+      (Just productPath) Nothing
   emitCount timing "original_inventory_written_bytes" (fromIntegral (BS.length productBytes))
   timeDetailPhase timing "module_products" "encode_package_bundles" $
-    BS.writeFile (outDir </> "module-package-imports.cbor") packageBytes
-  pure (productBytes,
-    [(outDir </> "module-products.cbor",productBytes)
-    ,(outDir </> "module-package-imports.cbor",packageBytes)])
+    BS.writeFile packagePath packageBytes
+  pure ((productPath,captureArtifactBytes productBytes),(packagePath,packageBytes))
 
 
 -- A later item can execute a quoter defined by an original retained here.

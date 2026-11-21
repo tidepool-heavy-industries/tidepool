@@ -293,7 +293,7 @@ materializeFinalizedModuleArtifacts directory artifacts =
   fst <$> materializeFinalizedModuleArtifactsWithOutputs directory artifacts
 
 materializeFinalizedModuleArtifactsWithOutputs :: FilePath -> FinalizedModuleArtifacts
-  -> IO (FinalizedModuleArtifacts,[(FilePath,BS.ByteString)])
+  -> IO (FinalizedModuleArtifacts,[(FilePath,ArtifactBytes)])
 materializeFinalizedModuleArtifactsWithOutputs directory artifacts@(FinalizedModuleArtifacts units captured values types) =
   case captured of
     Nothing -> pure (artifacts,[])
@@ -335,7 +335,7 @@ materializeFinalizedModuleArtifactsWithOutputs directory artifacts@(FinalizedMod
         emitCount timing "finalized_payload_validation_bytes" (fromIntegral (BS.length owned))
         unless (owned == bytes) $
           throwIO (CapturedFinalizedPayloadChanged output)
-        pure (output,bytes)
+        pure (output,body)
       pure (FinalizedModuleArtifacts units (Just (CapturedModules destination rows)) values types,outputs)
 
 payloadPath :: FilePath -> String -> ArtifactBytes -> FilePath

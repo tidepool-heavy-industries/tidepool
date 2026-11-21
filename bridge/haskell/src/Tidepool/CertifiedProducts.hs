@@ -917,7 +917,7 @@ encodeCertifiedProducts env sourceRecipe interfaces finalized cached exact fresh
             Left reason -> pure (Left reason)
             Right captured -> fmap (fmap (\(bytes,_,(),_) -> bytes)) $
               encodeCertifiedOriginalProductsWithCapture Nothing Nothing Nothing [] Map.empty issued Map.empty OrdinaryProductFacts Map.empty Map.empty Map.empty reconciled env sourceRecipe
-                interfaces finalized exact fresh targets (DataOnlyTargets captured) evidence productBytes evidenceBytes
+                interfaces finalized exact fresh targets (DataOnlyTargets captured) evidence (captureArtifactBytes productBytes) evidenceBytes
 
 -- Prior facts come from this same issuer's completed stage. They add imported
 -- group coordinates and retained type seals, never newly emitted module rows.
@@ -933,8 +933,8 @@ encodeCertifiedOriginalProductsWithPrior
   -> HscEnv -> WorkerExecutionSource -> Map.Map ModuleName ModIface -> FinalizedModuleArtifacts -> [AdmittedSourceCandidate] -> Maybe ExactScope
   -> [(T.Text, T.Text, BS.ByteString, [ProjectedGroup])]
   -> [(String, WireProgram)] -> [PreparedPackageTarget]
-  -> DependencyEvidence -> BS.ByteString -> BS.ByteString
-  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, TargetCertificationContext, [(FilePath,BS.ByteString)]))
+  -> DependencyEvidence -> ArtifactBytes -> BS.ByteString
+  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, TargetCertificationContext, [(FilePath,ArtifactBytes)]))
 encodeCertifiedOriginalProductsWithPrior outDir prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact fresh targets validationTargets =
   encodeCertifiedOriginalProductsWithCapture (Just outDir) prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact fresh targets (NativeTargets cached validationTargets)
 
@@ -956,9 +956,9 @@ encodeCertifiedOriginalProductsWithCapture
   -> HscEnv -> WorkerExecutionSource -> Map.Map ModuleName ModIface -> FinalizedModuleArtifacts -> Maybe ExactScope
   -> [(T.Text, T.Text, BS.ByteString, [ProjectedGroup])]
   -> [(String, WireProgram)] -> TargetValidation result
-  -> DependencyEvidence -> BS.ByteString -> BS.ByteString
-  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, result, [(FilePath,BS.ByteString)]))
-encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact fresh targets validation evidence productBytes evidenceBytes = do
+  -> DependencyEvidence -> ArtifactBytes -> BS.ByteString
+  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, result, [(FilePath,ArtifactBytes)]))
+encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact fresh targets validation evidence productBody evidenceBytes = do
   let withTypedSites = case validation of
         DataOnlyTargets _ -> False
         NativeTargets _ _ -> True
@@ -979,7 +979,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
         Nothing -> fmap (fmap snd) (resolveGlobal identity)
   let cached = map fst cachedWithPackages
       freshEvidenceSha = digest evidenceBytes
-      freshProductSha = digest productBytes
+      freshProductSha = T.pack (artifactSha256 productBody)
       freshProductResults =
         [ do
             let owner = (unit,name)
@@ -1226,7 +1226,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
       emitCount timing "certified_package_revalidation_bytes" (sum [size | (_, size, _) <- validated])
       emitCount timing "certified_package_reference_bytes" (sum [size | (_, _, size) <- validated])
       emitCount timing "certified_package_captured_interface_bytes"
-        (sum [fromIntegral (BS.length bytes) | (_,bytes) <- packageInterfaceWrites])
+        (sum [fromIntegral (artifactLength body) | (_,body) <- packageInterfaceWrites])
       let failures = either (:[]) (const []) moduleSiteMetadata
             ++ either (:[]) (const []) owned
             ++ [reason | Left reason <- retainedPackages]
@@ -1823,7 +1823,7 @@ packageOwner resolvePackage packageRef identity = do
 captureSelectedPackageWitnesses
   :: FilePath -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
   -> [PackageWitness]
-  -> IO (Either String (Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes),[(FilePath,BS.ByteString)]))
+  -> IO (Either String (Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes),[(FilePath,ArtifactBytes)]))
 captureSelectedPackageWitnesses outDir captured witnesses = do
   let selected = Map.fromListWith Set.union
         [((unit,name),Set.singleton (path,seal)) | (unit,name,path,seal) <- witnesses]
@@ -1839,9 +1839,9 @@ captureSelectedPackageWitnesses outDir captured witnesses = do
         Right (rows,bodies) -> do
           let path seal = outDir </> "package-interfaces" </> T.unpack seal ++ ".hi"
               used = Map.restrictKeys bodies (Set.fromList (Map.elems rows))
-              writes = [(path seal,artifactBytes body) | (seal,body) <- Map.toAscList used]
+              writes = [(path seal,body) | (seal,body) <- Map.toAscList used]
           when (not (null writes)) $ createDirectoryIfMissing True (outDir </> "package-interfaces")
-          mapM_ (uncurry BS.writeFile) writes
+          forM_ writes $ \(destination,body) -> BS.writeFile destination (artifactBytes body)
           pure (Right (Map.map (\seal -> (path seal,bodies Map.! seal)) rows,writes))
   where
     capture failure@(Left _) _ = pure failure

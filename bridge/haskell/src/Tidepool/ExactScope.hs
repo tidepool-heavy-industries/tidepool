@@ -317,22 +317,27 @@ emptyFreshOutputSeals = FreshOutputSeals []
 freshOutputSealFacts :: FreshOutputSeals -> [(FilePath,String)]
 freshOutputSealFacts (FreshOutputSeals outputs) = [(path,sha) | (path,sha,_) <- outputs]
 
-freshOutputSealsFromWrites :: [(FilePath,BS.ByteString)] -> Either String FreshOutputSeals
-freshOutputSealsFromWrites writes
+-- An immutable capture already owns its digest. Raw outputs are hashed only
+-- after the set passes the same path, size and byte-equality checks.
+freshOutputSealsFromWrites
+  :: [(FilePath,BS.ByteString)] -> [(FilePath,ArtifactBytes)] -> Either String FreshOutputSeals
+freshOutputSealsFromWrites raw captured
   | any (not . allEqual) (Map.elems grouped) =
       Left "fresh output writer issued conflicting bytes for one path"
   | length unique > maxFreshOutputEntries = Left "fresh output inventory exceeds its entry bound"
   | totalBytes > maxFreshOutputBytes = Left "fresh output inventory exceeds its byte bound"
-  | any (BS.null . snd) unique = Left "fresh output inventory contains an empty artifact"
-  | otherwise = Right (FreshOutputSeals [(path,digest bytes,Just (BS.length bytes)) | (path,bytes) <- unique])
+  | any (BS.null . fst . snd) unique = Left "fresh output inventory contains an empty artifact"
+  | otherwise = Right (FreshOutputSeals [(path,sha,Just (BS.length bytes)) | (path,(bytes,sha)) <- unique])
   where
-    grouped = Map.fromListWith (++) [(path,[bytes]) | (path,bytes) <- writes]
+    grouped = Map.fromListWith (++)
+      ([(path,[(bytes,digest bytes)]) | (path,bytes) <- raw]
+      ++ [(path,[(artifactBytes body,artifactSha256 body)]) | (path,body) <- captured])
     allEqual [] = True
-    allEqual (first:rest) = all (== first) rest
+    allEqual ((bytes,_):rest) = all ((== bytes) . fst) rest
     unique = Map.toAscList (Map.mapMaybe first grouped)
     first [] = Nothing
     first (bytes:_) = Just bytes
-    totalBytes = sum (map (toInteger . BS.length . snd) unique)
+    totalBytes = sum [toInteger (BS.length bytes) | (_,(bytes,_)) <- unique]
 
 appendFreshOutputSeals :: FreshOutputSeals -> FreshOutputSeals -> Either String FreshOutputSeals
 appendFreshOutputSeals (FreshOutputSeals left) (FreshOutputSeals right)

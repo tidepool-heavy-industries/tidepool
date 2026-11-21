@@ -126,7 +126,7 @@ import Tidepool.ExactScope
   , CanonicalInterfaceProof, bindCanonicalProofInputs, captureCanonicalProofs, CanonicalInterfaceUse(..)
   , canonicalCorePath, canonicalCoreSha256, readExactScope, revalidateExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
-  , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, appendFreshOutputSeals
+  , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals
   , newExactInputOwner, readExactScopeWithOwner, scopeInterfaceBytes, readScopedInterfaces
   , exactInputRetentionLimits, optionalInputByteLimit, commitWorldInputRetention
   , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration
@@ -6833,7 +6833,7 @@ retainedCompilationPublication = withTiming $ withScratch $ \work -> do
   let freshOutput = work </> "fresh-retained-output.cbor"
       publicationMarker = work </> "retained-publication-marker"
       freshOutputBytes = BS.pack [12,34,56,78]
-      outputSeal = either error id (freshOutputSealsFromWrites [(freshOutput,freshOutputBytes)])
+      outputSeal = either error id (freshOutputSealsFromWrites [] [(freshOutput,captureArtifactBytes freshOutputBytes)])
       publishWithOutput = writeRetainedExactCompilationWithOutputsAndPublication
         environment retained compilation evidence outputSeal
         (PublishCertificate publicationMarker (BS.pack [9,8,7]))
@@ -7197,12 +7197,19 @@ freshOutputSealSetLaws = withScratch $ \work -> do
       firstBytes = BS.pack [1,2,3]
       secondBytes = BS.pack [4,5,6]
       conflictingBytes = BS.pack [9,8,7]
-      seal writes = freshOutputSealsFromWrites writes
+      seal writes = freshOutputSealsFromWrites writes []
       merged seals = foldM appendFreshOutputSeals emptyFreshOutputSeals seals
   first <- either fail pure (seal [(firstPath,firstBytes)])
   second <- either fail pure (seal [(secondPath,secondBytes)])
   duplicateFirst <- either fail pure (seal [(firstPath,firstBytes),(firstPath,firstBytes)])
   conflict <- either fail pure (seal [(firstPath,conflictingBytes)])
+  let captured = [(firstPath,captureArtifactBytes firstBytes)]
+  mixed <- either fail pure (freshOutputSealsFromWrites [(firstPath,firstBytes)] captured)
+  unless (freshOutputSealFacts mixed == freshOutputSealFacts first)
+    (fail "raw and captured writes issued different identities for identical bytes")
+  case freshOutputSealsFromWrites [(firstPath,conflictingBytes)] captured of
+    Left reason | reason == "fresh output writer issued conflicting bytes for one path" -> pure ()
+    _ -> fail "conflicting raw and captured writes must refuse the same path"
   forM_ (permutations [(firstPath,firstBytes),(secondPath,secondBytes),(firstPath,firstBytes)]) $ \ordered ->
     case seal ordered of
       Left reason -> fail ("same-content output grouping depended on input order: " ++ reason)
