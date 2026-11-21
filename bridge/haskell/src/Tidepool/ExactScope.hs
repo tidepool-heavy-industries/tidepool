@@ -299,10 +299,9 @@ data CanonicalInterfaceProof = CanonicalInterfaceProof
 -- silently reconstruct a fresh-output set from the final scope inventory.
 newtype FreshOutputSeals = FreshOutputSeals [(FilePath,String,Maybe Int)]
 
--- At most 128 retained candidates issue three copies; 128 local finalized
--- owners issue three payloads plus one canonical certificate; and 4096
--- completed value interfaces issue two payloads. The fixed inventory writes
--- add fewer than ten entries; 16384 covers that schema-derived sum.
+-- Bound distinct filesystem entries and therefore validation I/O at final
+-- publication. Each original may issue several payloads and a certificate;
+-- this output-work budget applies to the combined set of distinct paths.
 maxFreshOutputEntries :: Int
 maxFreshOutputEntries = 16384
 

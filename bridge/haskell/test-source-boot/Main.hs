@@ -15,7 +15,7 @@ import RequestInputsTest (worldValueTypeHistories, worldCapturedValueTypeHistori
 import SourceBootFixtureSupport (withTiming, withScratch)
 import CandidateExecutionSourcesTest (candidateExecutionSourcesTest)
 import ExecutionSourceDecodeTest (executionSourceDecodeChecks, executionSourceResolutionBudgetChecks)
-import FinalizedCoreTest (finalizedCoreChecks, postloadProviderFrontendOnce, memoIngressSelectionHistory, snapshotExecutableHook, unownedUpToDateDependency, mixedCandidateLoads, canonicalLoadGraphHistories, agentPageDisplayFinalizationHistory)
+import FinalizedCoreTest (finalizedCoreChecks, wideFinalizedModuleArtifacts, finalizedPayloadBudgets, postloadProviderFrontendOnce, memoIngressSelectionHistory, snapshotExecutableHook, unownedUpToDateDependency, mixedCandidateLoads, canonicalLoadGraphHistories, agentPageDisplayFinalizationHistory)
 import ProgressBoundaryTest (progressBoundaryChecks, watchReplyEvidenceChecks, watchReplyWarmAuthorityChecks)
 import PhysicalExecutableEpochTest (exactInterfaceOwnerReuse, physicalExecutableEpoch, sourceSummaryContinuation, ordinaryPhaseAllocationBoundaries, ordinaryPhaseMismatchDiagnostics)
 
@@ -92,6 +92,8 @@ tests = testGroup "source-boot"
   , testCase "canonical load graph histories" canonicalLoadGraphHistories
   , testCase "Agent PageDisplay finalization history" agentPageDisplayFinalizationHistory
   , testCase "unowned up-to-date dependency" unownedUpToDateDependency
+  , testCase "129 finalized modules retain all home owners and requirements" wideFinalizedModuleArtifacts
+  , testCase "finalized payload budgets charge originals values and selected TYPE bytes" finalizedPayloadBudgets
   , testCase "finalized Core" $ finalizedCoreChecks
   , testCase "finalized frontend once" $ finalizedFrontendOnce
   , testCase "post-load provider frontend once" postloadProviderFrontendOnce

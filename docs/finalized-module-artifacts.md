@@ -68,9 +68,15 @@ from existing validated witnesses; it creates no additional authority store.
 
 Paths name distinct captured files beneath the worker output directory. No
 absolute, parent, current-directory, symlink or aliased payload path is admitted.
-Digest and declared length are checked on captured bytes. Interfaces/Core are
-individually limited to 32 MiB, package witnesses to 4 MiB; receipt metadata is 4 MiB,
-128 modules/home units, and aggregate captured finalization payload is 128 MiB.
+Digest and declared length are checked on captured bytes. The compiler retains
+up to 32 MiB per interface or Core body and 4 MiB per package sidecar. Each
+capture charges original payloads, value payloads and externally selected TYPE
+interfaces against one 128 MiB retention budget. Only originals and captured
+value descriptors appear in the envelope. The producer reports the payload
+kind, observed bytes and limit on refusal. The receipt decoder separately
+bounds packet bytes and decoding work, validates every home owner and dependency,
+and enforces bounds on materialized artifacts. A durable canonical certificate
+has its own 4 MiB metadata limit.
 
 The profile names the matched compiler's canonical frontend rules. The Rust
 issuer pins that profile and binds its configured endpoint producer SHA; the

@@ -5,7 +5,8 @@
 -- Receipts name bounded materialized views without duplicating bodies inline.
 module Tidepool.FinalizedModuleArtifacts
   ( FinalizedModuleArtifacts, captureFinalizedModuleArtifacts
-  , FinalizedArtifactFailure(..)
+  , FinalizedArtifactFailure(..), FinalizedPayloadKind(..)
+  , FinalizedPayloadUsage, emptyFinalizedPayloadUsage, chargeFinalizedPayload
   , captureFinalizedModuleTypeInterfaces, finalizedTypeInterfaces
   , materializeFinalizedModuleArtifacts, materializeFinalizedModuleArtifactsWithOutputs
   , emptyFinalizedModuleArtifacts, encodeFinalizedModuleArtifacts, finalizedInterfaceSeals, finalizedValueInterfaceSeals
@@ -22,6 +23,7 @@ import Control.Exception (Exception, IOException, bracket, evaluate, throwIO, tr
 import Control.Monad (forM, forM_, unless, when, replicateM)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
@@ -49,7 +51,8 @@ import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..)
 import Tidepool.Timing (readTimingEnabled, emitCount)
 import Tidepool.Session (capturedSessionInterface, capturedSessionInterfaceEvidence, capturedSessionInterfaceBody, capturedSessionInterfaceEvidenceBodies)
 
--- The producer's strict profile limits match the owning Rust receipt decoder.
+-- Producer retention budgets. The Rust receiver enforces its own descriptor
+-- and operation budgets. Selected TYPE bodies also consume compiler retention.
 interfaceLimit, packageLimit, coreLimit, payloadLimit :: Int
 interfaceLimit = 32 * 1024 * 1024
 packageLimit = 4 * 1024 * 1024
@@ -68,11 +71,48 @@ data FinalizedArtifactFailure
   | DuplicateFinalizedSourcePath FilePath
   | InvalidFinalizedSource FilePath
   | InvalidFinalizedPackage String String
-  | FinalizedPayloadTooLarge String
-  | FinalizedInventoryTooLarge
+  | InvalidFinalizedPayloadSize { finalizedPayloadKind :: FinalizedPayloadKind
+      , observedPayloadBytes :: Int, maximumPayloadBytes :: Int }
+  | FinalizedPayloadBudgetExceeded { finalizedPayloadKind :: FinalizedPayloadKind
+      , observedPayloadBytes :: Int, maximumPayloadBytes :: Int }
   | CapturedFinalizedPayloadChanged FilePath
   deriving Show
 instance Exception FinalizedArtifactFailure
+
+data FinalizedPayloadKind
+  = OriginalInterfacePayload | OriginalPackagePayload | OriginalCorePayload
+  | ValueInterfacePayload | ValuePackagePayload | TypeInterfacePayload
+  deriving (Eq, Show)
+
+newtype FinalizedPayloadUsage = FinalizedPayloadUsage Int
+  deriving (Eq, Show)
+
+emptyFinalizedPayloadUsage :: FinalizedPayloadUsage
+emptyFinalizedPayloadUsage = FinalizedPayloadUsage 0
+
+chargeFinalizedPayload :: FinalizedPayloadUsage -> FinalizedPayloadKind -> Int
+  -> Either FinalizedArtifactFailure FinalizedPayloadUsage
+chargeFinalizedPayload (FinalizedPayloadUsage used) kind bytes
+  | bytes <= 0 || bytes > limit = Left (InvalidFinalizedPayloadSize kind bytes limit)
+  | total > payloadLimit = Left (FinalizedPayloadBudgetExceeded kind total payloadLimit)
+  | otherwise = Right (FinalizedPayloadUsage total)
+  where
+    total = used + bytes
+    limit = case kind of
+      OriginalInterfacePayload -> interfaceLimit
+      OriginalPackagePayload -> packageLimit
+      OriginalCorePayload -> coreLimit
+      ValueInterfacePayload -> interfaceLimit
+      ValuePackagePayload -> packageLimit
+      TypeInterfacePayload -> interfaceLimit
+
+-- A capture is sequential and attempt-local. Refusing one addition leaves any
+-- previously returned owner usable and stops before retaining subsequent bodies.
+chargePayload :: IORef FinalizedPayloadUsage -> FinalizedPayloadKind -> Int -> IO ()
+chargePayload budget kind bytes = do
+  used <- readIORef budget
+  next <- either throwIO pure (chargeFinalizedPayload used kind bytes)
+  writeIORef budget next
 
 -- This identity pairs in-memory consumers with the exact compiler object that
 -- issued their files and the exact package facts used to encode its sidecar.
@@ -98,7 +138,7 @@ data CapturedTypeInterface = CapturedTypeInterface
 
 -- Selected type interfaces never enter the original source/native inventory.
 data FinalizedModuleArtifacts = FinalizedModuleArtifacts
-  [T.Text] (Maybe CapturedModules) [CapturedValueInterface] [CapturedTypeInterface]
+  [T.Text] (Maybe CapturedModules) [CapturedValueInterface] [CapturedTypeInterface] !FinalizedPayloadUsage
 
 -- Only this owner can project an admission from a completed capture. There is
 -- no decoder or public constructor: serialized descriptors cannot mint it.
@@ -108,7 +148,7 @@ data LocalFinalizedAdmission = LocalFinalizedAdmission [T.Text] FilePath Capture
 -- Owner-free targets still carry the complete compiler home-unit census.
 emptyFinalizedModuleArtifacts :: HscEnv -> FinalizedModuleArtifacts
 emptyFinalizedModuleArtifacts env = FinalizedModuleArtifacts
-  (map (T.pack . unitIdString) (Set.toAscList (hsc_all_home_unit_ids env))) Nothing [] []
+  (map (T.pack . unitIdString) (Set.toAscList (hsc_all_home_unit_ids env))) Nothing [] [] emptyFinalizedPayloadUsage
 
 -- Held capture owns bodies and logical output paths; only materialization
 -- writes packet files and issues output checks.
@@ -119,9 +159,9 @@ captureFinalizedModuleArtifacts
 captureFinalizedModuleArtifacts originals env finalized packages evidence directory = do
   absoluteDirectory <- normalise <$> makeAbsolute directory
   timing <- readTimingEnabled
+  budget <- newIORef emptyFinalizedPayloadUsage
   let homeUnits = map (T.pack . unitIdString) (Set.toAscList (hsc_all_home_unit_ids env))
       owners = map originalKey (Map.elems finalized)
-  when (length homeUnits > 128 || Map.size finalized > 128) $ throwIO FinalizedInventoryTooLarge
   forM_ (duplicates owners) $ \(unit,name) -> throwIO (DuplicateFinalizedOwner unit name)
   forM_ (Map.toAscList finalized) $ \(key,original) -> do
     let (unit,name) = originalKey original
@@ -167,14 +207,15 @@ captureFinalizedModuleArtifacts originals env finalized packages evidence direct
           || not (isAbsolute (packagePath root)) || not (validDigest (packageSha256 root))) $
         throwIO (InvalidFinalizedPackage (packageUnit root) (packageModule root))
     let interfaceSHA = T.pack (artifactSha256 interfaceBody)
-    interface <- capture "hi" interfaceLimit interfaceBody
+    chargePayload budget OriginalInterfacePayload (artifactLength interfaceBody)
     emitCount timing "finalized_package_encoding_attempts" 1
     sidecar <- evaluate (encodePackageImports (ExactIfaceArtifact unit name "" (T.unpack interfaceSHA) []) roots)
-    package <- capture "packages.cbor" packageLimit (captureArtifactBytes sidecar)
+    chargePayload budget OriginalPackagePayload (BS.length sidecar)
+    let package = captureArtifactBytes sidecar
     emitCount timing "finalized_package_encoding_completions" 1
     emitCount timing "finalized_package_encoded_bytes" (fromIntegral (artifactLength package))
     core <- captureFinalizedCore original >>= \case
-      Right bytes -> Just <$> capture "core" coreLimit bytes
+      Right bytes -> chargePayload budget OriginalCorePayload (artifactLength bytes) >> pure (Just bytes)
       Left refusal | isUnsupportedFinalizedCore refusal -> pure Nothing
                    | otherwise -> throwIO refusal
     requirements <- forM (homeInterfaceUsageOwners env iface) $ \(requiredUnit,requiredName) -> do
@@ -186,7 +227,7 @@ captureFinalizedModuleArtifacts originals env finalized packages evidence direct
         >>= maybe (throwIO (MissingFinalizedDependency requiredUnit requiredName)) pure
       unless (validDigest sha) $ throwIO (MissingFinalizedDependency requiredUnit requiredName)
       pure (T.pack requiredUnit,T.pack requiredName,T.pack sha)
-    pure (CapturedModule (T.pack unit) (T.pack name) source interface package core requirements (FinalizationIdentity identity roots))
+    pure (CapturedModule (T.pack unit) (T.pack name) source interfaceBody package core requirements (FinalizationIdentity identity roots))
   let rows = issuedRows
   let required = Set.fromList [(unit,name)
         | CapturedModule _ _ _ _ _ _ dependencies _ <- rows, (unit,name,_) <- dependencies]
@@ -214,28 +255,20 @@ captureFinalizedModuleArtifacts originals env finalized packages evidence direct
       sha <- originalInterfaceSha256 originals (mkModule (stringToUnit requiredUnit) (mkModuleName requiredName))
         >>= maybe (throwIO (MissingFinalizedDependency requiredUnit requiredName)) pure
       pure (T.pack requiredUnit,T.pack requiredName,T.pack sha)
-    interface <- capture "value.hi" interfaceLimit body
-    package <- capture "value.packages.cbor" packageLimit packageBody
-    pure (CapturedValueInterface (T.pack unit) (T.pack name) interface package dependencies)
+    chargePayload budget ValueInterfacePayload (artifactLength body)
+    chargePayload budget ValuePackagePayload (artifactLength packageBody)
+    pure (CapturedValueInterface (T.pack unit) (T.pack name) body packageBody dependencies)
   let values = issuedValues
   forM_ (duplicates [(unit,name) | CapturedValueInterface unit name _ _ _ <- values]) $
     \(unit,name) -> throwIO (DuplicateFinalizedOwner (T.unpack unit) (T.unpack name))
-  let total = sum [size iface + size packages' + maybe 0 size core
-        | CapturedModule _ _ _ iface packages' core _ _ <- rows]
-        + sum [size iface + size package | CapturedValueInterface _ _ iface package _ <- values]
-  when (total > payloadLimit) $ throwIO (FinalizedPayloadTooLarge "aggregate")
-  pure (FinalizedModuleArtifacts homeUnits (Just (CapturedModules absoluteDirectory rows)) values [])
+  usage <- readIORef budget
+  pure (FinalizedModuleArtifacts homeUnits (Just (CapturedModules absoluteDirectory rows)) values [] usage)
   where
     originalKey original = let owner = mi_module (hm_iface (finalizedHomeModInfo original))
       in (unitString (moduleUnit owner),moduleNameString (moduleName owner))
     sourcePath path = do
       when (null path) $ throwIO (InvalidFinalizedSource path)
       normalise <$> makeAbsolute path
-    capture suffix limit body = do
-      when (artifactLength body <= 0 || artifactLength body > limit) $
-        throwIO (FinalizedPayloadTooLarge suffix)
-      pure body
-    size = artifactLength
 
 -- Nonfresh compiler interfaces remain available to type witnesses without
 -- issuing source hashes, defining Core, local original admissions or output
@@ -243,7 +276,8 @@ captureFinalizedModuleArtifacts originals env finalized packages evidence direct
 captureFinalizedModuleTypeInterfaces
   :: OriginalInterfaceArtifacts -> HscEnv -> Map.Map ModuleName FinalizedModule
   -> FinalizedModuleArtifacts -> IO FinalizedModuleArtifacts
-captureFinalizedModuleTypeInterfaces originals env selected artifacts@(FinalizedModuleArtifacts units captured values previous) = do
+captureFinalizedModuleTypeInterfaces originals env selected artifacts@(FinalizedModuleArtifacts units captured values previous used) = do
+  budget <- newIORef used
   let originalOwners = Map.keysSet (finalizedLocalAdmissions artifacts)
   rows <- forM (Map.toAscList selected) $ \(key,original) -> do
     let iface = hm_iface (finalizedHomeModInfo original)
@@ -261,8 +295,7 @@ captureFinalizedModuleTypeInterfaces originals env selected artifacts@(Finalized
         && exactSha256 artifact == artifactSha256 body
         && exactRequirements artifact == homeInterfaceUsageOwners env iface)
       (throwIO (MissingFinalizedInterface unit name))
-    when (artifactLength body <= 0 || artifactLength body > interfaceLimit)
-      (throwIO (FinalizedPayloadTooLarge "type interface"))
+    chargePayload budget TypeInterfacePayload (artifactLength body)
     requirements <- forM (homeInterfaceUsageOwners env iface) $ \(requiredUnit,requiredName) -> do
       unless (T.pack requiredUnit `elem` units) (throwIO (MissingFinalizedDependency requiredUnit requiredName))
       sha <- originalInterfaceSha256 originals (mkModule (stringToUnit requiredUnit) (mkModuleName requiredName))
@@ -272,17 +305,10 @@ captureFinalizedModuleTypeInterfaces originals env selected artifacts@(Finalized
   let allTypes = previous ++ rows
   forM_ (duplicates [(exactUnit artifact,exactModule artifact) | CapturedTypeInterface artifact _ _ <- allTypes]) $ \(unit,name) ->
     throwIO (DuplicateFinalizedOwner unit name)
-  -- TYPE custody is not an encoded original row inventory. Its retention is
-  -- bounded by the interface and aggregate byte budgets, independently of
-  -- the fresh original producer's row allowance.
-  let total = sum [artifactLength body | CapturedTypeInterface _ body _ <- allTypes]
-        + sum [artifactLength interface + artifactLength package + maybe 0 artifactLength core
-          | CapturedModule _ _ _ interface package core _ _ <- capturedRows artifacts]
-        + sum [artifactLength interface + artifactLength package
-          | CapturedValueInterface _ _ interface package _ <- values]
-  when (total > payloadLimit)
-    (throwIO (FinalizedPayloadTooLarge "type aggregate"))
-  pure (FinalizedModuleArtifacts units captured values allTypes)
+  -- Selected TYPE bodies remain in this owner's retention budget. They carry
+  -- no original or value descriptors in the packet.
+  usage <- readIORef budget
+  pure (FinalizedModuleArtifacts units captured values allTypes usage)
 
 -- Each packet owns every relative payload it encodes, even when projection
 -- reuses a finalization captured for another packet in the same transaction.
@@ -294,7 +320,7 @@ materializeFinalizedModuleArtifacts directory artifacts =
 
 materializeFinalizedModuleArtifactsWithOutputs :: FilePath -> FinalizedModuleArtifacts
   -> IO (FinalizedModuleArtifacts,[(FilePath,ArtifactBytes)])
-materializeFinalizedModuleArtifactsWithOutputs directory artifacts@(FinalizedModuleArtifacts units captured values types) =
+materializeFinalizedModuleArtifactsWithOutputs directory artifacts@(FinalizedModuleArtifacts units captured values types usage) =
   case captured of
     Nothing -> pure (artifacts,[])
     Just (CapturedModules _ rows) -> do
@@ -336,7 +362,7 @@ materializeFinalizedModuleArtifactsWithOutputs directory artifacts@(FinalizedMod
         unless (owned == bytes) $
           throwIO (CapturedFinalizedPayloadChanged output)
         pure (output,body)
-      pure (FinalizedModuleArtifacts units (Just (CapturedModules destination rows)) values types,outputs)
+      pure (FinalizedModuleArtifacts units (Just (CapturedModules destination rows)) values types usage,outputs)
 
 payloadPath :: FilePath -> String -> ArtifactBytes -> FilePath
 payloadPath directory suffix body = directory </> (artifactSha256 body ++ ".finalized." ++ suffix)
@@ -346,7 +372,7 @@ finalizedInterfaceSeals artifacts =
     | ((unit,name),(artifact,_)) <- Map.toAscList (finalizedTypeInterfaces artifacts)]
 
 finalizedValueInterfaceSeals :: FinalizedModuleArtifacts -> [((T.Text,T.Text),T.Text)]
-finalizedValueInterfaceSeals (FinalizedModuleArtifacts _ _ values _) =
+finalizedValueInterfaceSeals (FinalizedModuleArtifacts _ _ values _ _) =
   [((unit,name),T.pack (artifactSha256 body)) | CapturedValueInterface unit name body _ _ <- values]
 
 decodeValueRequirements :: D.Decoder s [(String,String)]
@@ -359,14 +385,14 @@ decodeValueRequirements = do
     (,) <$> (T.unpack <$> D.decodeString) <*> (T.unpack <$> D.decodeString)
 
 finalizedLocalAdmissions :: FinalizedModuleArtifacts -> Map.Map (String,String) LocalFinalizedAdmission
-finalizedLocalAdmissions (FinalizedModuleArtifacts units captured _ _) = case captured of
+finalizedLocalAdmissions (FinalizedModuleArtifacts units captured _ _ _) = case captured of
   Nothing -> Map.empty
   Just (CapturedModules directory rows) -> Map.fromList
     [((T.unpack unit,T.unpack name),LocalFinalizedAdmission units directory row)
     | row@(CapturedModule unit name _ _ _ _ _ _) <- rows]
 
 finalizedTypeInterfaces :: FinalizedModuleArtifacts -> Map.Map (String,String) (ExactIfaceArtifact,ArtifactBytes)
-finalizedTypeInterfaces artifacts@(FinalizedModuleArtifacts _ _ _ types) = Map.union
+finalizedTypeInterfaces artifacts@(FinalizedModuleArtifacts _ _ _ types _) = Map.union
   (Map.map (\proof -> let (artifact,_,_) = localFinalizedInterface proof
     in (artifact,localFinalizedInterfaceBody proof)) (finalizedLocalAdmissions artifacts))
   (Map.fromList [((exactUnit artifact,exactModule artifact),(artifact,body))
@@ -429,7 +455,7 @@ localFinalizedCoreBody :: LocalFinalizedAdmission -> Maybe ArtifactBytes
 localFinalizedCoreBody (LocalFinalizedAdmission _ _ (CapturedModule _ _ _ _ _ body _ _)) = body
 
 capturedRows :: FinalizedModuleArtifacts -> [CapturedModule]
-capturedRows (FinalizedModuleArtifacts _ captured _ _) = case captured of
+capturedRows (FinalizedModuleArtifacts _ captured _ _ _) = case captured of
   Nothing -> []
   Just (CapturedModules _ rows) -> rows
 
@@ -437,7 +463,7 @@ payloadSha :: ArtifactBytes -> String
 payloadSha = artifactSha256
 
 encodeFinalizedModuleArtifacts :: FinalizedModuleArtifacts -> Encoding
-encodeFinalizedModuleArtifacts artifacts@(FinalizedModuleArtifacts units _ values _) =
+encodeFinalizedModuleArtifacts artifacts@(FinalizedModuleArtifacts units _ values _ _) =
   array [encodeString "tidepool-ghc-finalized-module-v2",list encodeString units
     ,list encodeModule (capturedRows artifacts),list encodeValue (sortOn valueOwner values)]
   where

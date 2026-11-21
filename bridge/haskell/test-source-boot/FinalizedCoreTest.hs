@@ -1,10 +1,10 @@
 {-# LANGUAGE GADTs #-}
 
-module FinalizedCoreTest (finalizedCoreChecks, postloadProviderFrontendOnce, memoIngressSelectionHistory, snapshotExecutableHook, unownedUpToDateDependency, mixedCandidateLoads, canonicalLoadGraphHistories, agentPageDisplayFinalizationHistory) where
+module FinalizedCoreTest (finalizedCoreChecks, wideFinalizedModuleArtifacts, finalizedPayloadBudgets, postloadProviderFrontendOnce, memoIngressSelectionHistory, snapshotExecutableHook, unownedUpToDateDependency, mixedCandidateLoads, canonicalLoadGraphHistories, agentPageDisplayFinalizationHistory) where
 
 import Control.Exception (SomeException, IOException, bracket, try, evaluate, throwIO)
 import Control.Concurrent (forkFinally, killThread, newEmptyMVar, readMVar, putMVar, takeMVar)
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (foldM, forM, forM_, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Crypto.Hash.SHA256 qualified as SHA256
 import Data.ByteString qualified as BS
@@ -75,7 +75,7 @@ import Tidepool.ExactScope
   , ExactScope, scopeManifestPath, scopeInterfaces, readExactScope, scopeModuleInterfaceProofs
   , canonicalCertificatePath, canonicalCertificateSha256, readScopedInterfaces, revalidateExactScope, captureCanonicalProofs, captureCanonicalMetadata, CanonicalInterfaceUse(..)
   , validateCanonicalInterfaceProof, admittedInterfaceCoreBytes, admittedInterfaceCoreBody, canonicalProofOriginalBytes, extendExactScopeInputs, ExactInterfaceEvidence(..) )
-import Tidepool.FinalizedModuleArtifacts (captureFinalizedModuleArtifacts, captureFinalizedModuleTypeInterfaces, emptyFinalizedModuleArtifacts, finalizedTypeInterfaces, materializeFinalizedModuleArtifactsWithOutputs, finalizedLocalAdmissions, materializeFinalizedModuleArtifacts, localFinalizedInterface, localFinalizedCore, localFinalizedCoreBody, localFinalizedInterfaceBody, localFinalizedPackageBody, localFinalizedPackageEvidence, matchesCapturedFinalization, revalidateLocalFinalizedAdmission, FinalizedModuleArtifacts, FinalizedArtifactFailure(..))
+import Tidepool.FinalizedModuleArtifacts (FinalizedPayloadKind(..), chargeFinalizedPayload, emptyFinalizedPayloadUsage, localFinalizedRequirements, localFinalizedSourceSha256, captureFinalizedModuleArtifacts, captureFinalizedModuleTypeInterfaces, emptyFinalizedModuleArtifacts, finalizedTypeInterfaces, materializeFinalizedModuleArtifactsWithOutputs, finalizedLocalAdmissions, materializeFinalizedModuleArtifacts, localFinalizedInterface, localFinalizedCore, localFinalizedCoreBody, localFinalizedInterfaceBody, localFinalizedPackageBody, localFinalizedPackageEvidence, matchesCapturedFinalization, revalidateLocalFinalizedAdmission, FinalizedModuleArtifacts, FinalizedArtifactFailure(..))
 import Tidepool.HomeProducts (AdmittedFinalizedOriginal, admitCompiledCanonicalOriginal, admittedOriginalModule, admittedOriginalProof, CandidateCoreFailure(..))
 import Tidepool.DependencyEvidence (DependencyEvidence(..), DependencyModule(..), ProductAvailability(..))
 import Tidepool.CompilerProducts (certifiedFinalizedArtifacts, newPreparedOriginalInterfaceArtifacts, retainTypeInterfaceCaptures, retainedTypeInterfaceBody)
@@ -248,6 +248,62 @@ captureCount name diagnostics = sum
   [read value | line <- lines diagnostics
     , ("tidepool-count name=" ++ name ++ " ") `isPrefixOf` line
     , field <- words line, Just value <- [stripPrefix "count=" field]]
+
+-- Compile every leaf into the same home unit. Only the retained source and
+-- the actual emitted interfaces can establish the expected identities.
+wideFinalizedModuleArtifacts :: IO ()
+wideFinalizedModuleArtifacts = withScratch $ \work -> do
+  let root = "WideFinalization"
+      leaves = ["Leaf" ++ show i | i <- [1 .. 128 :: Int]]
+      source name = work </> name ++ ".hs"
+      key name = ("main",name)
+  forM_ (zip leaves [1 :: Int ..]) $ \(name,n) -> writeFile (source name) (unlines
+    ["module " ++ name ++ " where", "{-# NOINLINE witness #-}", "witness :: Int", "witness = " ++ show n])
+  writeFile (source root) (unlines $
+    ["module " ++ root ++ " where"] ++ map ("import qualified " ++) leaves
+      ++ ["__result :: Int", "__result = sum [" ++ intercalate "," [name ++ ".witness" | name <- leaves] ++ "]"])
+  prepared <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+    Nothing (source root) [work] Nothing
+  let env = prHscEnv (pprPipelineResult prepared)
+      output = work </> "packet"
+  createDirectory output
+  interfaces <- newPreparedOriginalInterfaceArtifacts prepared output
+  captured <- captureFinalizedModuleArtifacts interfaces env (pprFinalizedModules prepared)
+    (pprPackageImports prepared) (preparedFreshDependencies prepared) output
+  issued <- materializeFinalizedModuleArtifacts output captured
+  let owners = finalizedLocalAdmissions issued
+  assert (Map.keysSet owners == Set.fromList (map key (root:leaves)))
+    "wide capture omitted or invented a home owner"
+  forM_ (Map.toAscList owners) $ \((_,name),owner) -> do
+    sourceDigest <- hexBytes . SHA256.hash <$> BS.readFile (source name)
+    let (iface,_,_) = localFinalizedInterface owner
+    actual <- BS.readFile (exactPath iface)
+    assert (localFinalizedSourceSha256 owner == sourceDigest && exactSha256 iface == hexBytes (SHA256.hash actual))
+      "wide owner source or materialized interface differs from its issued seal"
+  let leafDigests = Map.delete (key root) (Map.map (artifactSha256 . localFinalizedInterfaceBody) owners)
+  assert (localFinalizedRequirements (owners Map.! key root) == leafDigests)
+    "wide root lost an exact imported interface requirement"
+
+finalizedPayloadBudgets :: IO ()
+finalizedPayloadBudgets = do
+  let mib = 1024 * 1024
+      charge usage (kind,bytes) = chargeFinalizedPayload usage kind bytes
+      refusedOne kind bytes limit = case chargeFinalizedPayload emptyFinalizedPayloadUsage kind bytes of
+        Left (InvalidFinalizedPayloadSize observed size maximum') ->
+          observed == kind && size == bytes && maximum' == limit
+        _ -> False
+  forM_ [(OriginalInterfacePayload,32*mib),(OriginalPackagePayload,4*mib),(OriginalCorePayload,32*mib)
+        ,(ValueInterfacePayload,32*mib),(ValuePackagePayload,4*mib),(TypeInterfacePayload,32*mib)] $ \(kind,limit) -> do
+    assert (refusedOne kind 0 limit && refusedOne kind (limit+1) limit)
+      "individual finalized payload refusal lost its kind, observed size or limit"
+    _ <- either (fail . show) pure (chargeFinalizedPayload emptyFinalizedPayloadUsage kind limit)
+    pure ()
+  full <- either (fail . show) pure $ foldM charge emptyFinalizedPayloadUsage
+    [(kind,32*mib) | kind <- [OriginalInterfacePayload,OriginalCorePayload,ValueInterfacePayload,TypeInterfacePayload]]
+  case chargeFinalizedPayload full ValuePackagePayload 1 of
+    Left (FinalizedPayloadBudgetExceeded ValuePackagePayload observed limit) ->
+      assert (observed == 128*mib+1 && limit == 128*mib) "incorrect aggregate byte refusal"
+    other -> fail ("expected aggregate byte refusal for one extra package byte: " ++ show other)
 
 -- | A new GHC session hydrates captured interface bytes after the only source
 -- file has been removed. Its original Names, polymorphic types, recursive
