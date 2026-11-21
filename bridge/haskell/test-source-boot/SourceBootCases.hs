@@ -52,7 +52,7 @@ import Data.IORef (newIORef, readIORef, writeIORef, modifyIORef', atomicModifyIO
 import Crypto.Hash.SHA256 qualified as SHA
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
-import Data.List (nub, isInfixOf, isPrefixOf, isSuffixOf, sort, sortOn, stripPrefix)
+import Data.List (intercalate, nub, isInfixOf, isPrefixOf, isSuffixOf, sort, sortOn, stripPrefix)
 import Data.Maybe (mapMaybe, catMaybes, isJust, isNothing, maybeToList)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
@@ -156,7 +156,7 @@ import Tidepool.CompilerProducts
 import Tidepool.CertifiedProducts (encodeCertifiedProducts, resolvePackageGlobal, captureSelectedPackageWitnesses)
 import Tidepool.FinalizedModuleArtifacts
   ( captureFinalizedModuleArtifacts, emptyFinalizedModuleArtifacts, finalizedLocalAdmissions, localFinalizedInterface
-  , localFinalizedCore, localFinalizedSourceSha256, revalidateLocalFinalizedAdmissionWith )
+  , localFinalizedCore, localFinalizedSourceSha256, revalidateLocalFinalizedAdmissionWith, encodeFinalizedModuleArtifacts )
 import Tidepool.BoundedRead (withFileObservations, observeFile)
 import Tidepool.FinalizedModule (finalizedHomeModInfo, homeInterfaceUsageOwners)
 import Tidepool.ExecutionEncode (encodeModuleProducts, encodeProjectedGroup, moduleProductInput, moduleProductBytes, projectedGroupEncodingInput, projectedGroupEncodingBytes)
@@ -209,7 +209,7 @@ import Tidepool.DependencyEvidence
   , captureDependencySearchPath, dependencyCandidates
   , selectedFreshHomeRequirements, encodeDependencyEvidence, validateDependencyEvidence )
 import Tidepool.ExactHydration
-  ( CheckedTemplateInterface(..), CheckedTemplateImports(..), newOriginalInterfaceArtifacts, originalInterfaceBytes, ExactIfaceArtifact(..), freshExactState, noCheckedValueImports, CheckedValueImportAuthority, noGeneratedScaffoldImports, projectExactLexicalGraph, exactInterfaceSummary
+  ( CheckedTemplateInterface(..), CheckedTemplateImports(..), newOriginalInterfaceArtifacts, newOriginalInterfaceArtifactsWithSessionCaptures, originalInterfaceBytes, ExactIfaceArtifact(..), freshExactState, noCheckedValueImports, CheckedValueImportAuthority, noGeneratedScaffoldImports, projectExactLexicalGraph, exactInterfaceSummary
   , runExactInterfaceOperation, readCheckedValueImportAuthority, readExactIfaceArtifacts, hydrateExactScope
   , readVerifiedExactIfaceClosure, readVerifiedExactIfaceClosureWithCheckedValues
   , selectVerifiedExactInterfaces, selectVerifiedValueInterfaces, checkedValueImportAuthorityFromVerified
@@ -258,7 +258,7 @@ import Tidepool.SessionArtifacts (mkBoundBinders, parseValModule, emitHostBindin
 import Tidepool.DeclarationJoin (HostBindingInterfaceInput(..), BindingInterfacePurpose(..)
   , DeclarationOperation(..), JoinRejection(..), encodeHostBindingInterface, readDeclarationOperation)
 import Tidepool.FamilyConsistency (FamilyConsistencyRejection(..))
-import Tidepool.Session (sessionHiPath, Generation(..), SessionModule(..), SessionModuleKind(..))
+import Tidepool.Session (injectSessionIfaceWithBindings, sessionHiPath, Generation(..), SessionModule(..), SessionModuleKind(..))
 import Tidepool.ImportAdmission
   ( ExactCompilation, compilationScope, compilationSourceSelection, compilationSourceImports
   , compilationExactImports, sourceImportsSnapshot, sourceImportsHomeRoles, writeCheckedExactCompilation )
@@ -8171,6 +8171,71 @@ dependencyCandidateOrder = withScratch $ \work -> withCurrentDirectory work $ do
             actual = dependencyCandidates search name boot selected
         unless (actual == expected) $
           fail ("dependency candidates differ for " ++ show (paths, name, boot, selected, actual, expected))
+
+-- File-backed Val transport compares the sidecar with the names in the
+-- rehydrated GHC binder type. Original rows are unnecessary for this receipt.
+wideValueRequirements :: IO ()
+wideValueRequirements = withScratch $ \work -> do
+  let names = ["NominalOwner" ++ show i | i <- [1 .. 129 :: Int]]
+      target = work </> "WideValue.hs"
+      owner = SessionModule ValMod (Generation 1)
+      sidecar = sessionHiPath work owner ++ ".requirements"
+  forM_ names $ \name -> writeFile (work </> name ++ ".hs")
+    ("module " ++ name ++ " where\ndata Token = Token\n")
+  writeFile target $ unlines $
+    ["module WideValue where"] ++ ["import qualified " ++ name | name <- names]
+    ++ ["__result :: IO (" ++ intercalate " -> " (map (++ ".Token") names ++ ["()"]) ++ ")"
+       , "__result = pure (error \"unused wide fixture\")"]
+  prepared <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty CertifyHomeProductsCompile
+    Nothing target [work] Nothing
+  let result = pprPipelineResult prepared
+      environment = prHscEnv result
+  _ <- mkBoundBinders ["captured"] 1 work result
+  originals <- newPreparedOriginalInterfaceArtifacts prepared work
+  expected <- forM (sort names) $ \name -> do
+    bytes <- originalInterfaceBytes originals (mkModule (stringToUnit "main") (mkModuleName name))
+      >>= maybe (fail ("missing issued interface for " ++ name)) pure
+    pure (TList [TString (T.pack "main"), TString (T.pack name), TString (T.pack (digest bytes))])
+  let capture = do
+        (hydrated, _, snapshot) <- injectSessionIfaceWithBindings work owner environment
+        inputs <- newOriginalInterfaceArtifactsWithSessionCaptures hydrated (pprFinalizedModules prepared)
+          [] [snapshot] work
+        held <- captureFinalizedModuleArtifacts inputs hydrated Map.empty Map.empty
+          (DependencyEvidence False False [] [] [] []) work
+        pure (toStrictByteString (encodeFinalizedModuleArtifacts held))
+      refuse bytes = do
+        BS.writeFile sidecar bytes
+        outcome <- try (void capture) :: IO (Either IOException ())
+        case outcome of
+          Left err | isUserError err
+            && ioeGetErrorString err == "captured value requirements differ from its decoded binding types" -> pure ()
+          _ -> fail "malformed requirements did not reach the value-owner refusal"
+      encodeRows = toStrictByteString . encodeTerm . TList
+  issued <- BS.readFile sidecar
+  rows <- case deserialiseFromBytes decodeTerm (BSL.fromStrict issued) of
+    Right (rest,TList entries) | BSL.null rest && length entries == length names -> pure entries
+    _ -> fail "session binder writer omitted the wide nominal requirements"
+  sealed <- capture
+  case deserialiseFromBytes decodeTerm (BSL.fromStrict sealed) of
+    Right (rest,TList [TString version,TList [TString home],TList [],TList [TList value]])
+      | BSL.null rest, version == T.pack "tidepool-ghc-finalized-module-v2", home == T.pack "main"
+      , [TString unit,TString name,_,_,_,_,_,_,TList requirements] <- value
+      , unit == home, name == T.pack (moduleNameString (renderSessionModule owner))
+      , requirements == expected -> pure ()
+    _ -> fail "value capture lost its nominal owners or their issued interface seals"
+  BS.writeFile sidecar (encodeRows (reverse rows))
+  reordered <- capture
+  unless (reordered == sealed) (fail "sidecar enumeration changed the value receipt")
+  case rows of
+    (x:_:rest) -> do
+      refuse (encodeRows (x:x:rest))
+      refuse (encodeRows (x:TList [TString (T.pack "main"),TString (T.pack "WideValue")]:rest))
+    _ -> fail "wide value control needs distinct nominal owners"
+  refuse (BS.pack [0x9a,0xff,0xff,0xff,0xff])
+  refuse (BS.snoc issued 0)
+  BS.writeFile sidecar issued
+  restored <- capture
+  unless (restored == sealed) (fail "restored value requirements changed the receipt")
 
 resolutionPaths :: IO ()
 resolutionPaths = do

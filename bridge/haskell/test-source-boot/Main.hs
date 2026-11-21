@@ -159,6 +159,7 @@ tests = testGroup "source-boot"
   , testCase "quasiquote codegen transition" $ quasiQuoteCodegenTransition
   , testCase "package inputs" $ withTiming packageInputs
   , testCase "session native body demand" sessionNativeBodyDemand
+  , testCase "wide value requirements match the hydrated nominal owners" wideValueRequirements
   , testCase "selected home instance edges" $ selectedHomeInstanceEdges
   , testCase "factored dependency candidates preserve ordered normalized paths" dependencyCandidateOrder
   , testCase "ordered resolution paths" $ resolutionPaths
