@@ -34860,7 +34860,17 @@ pub(crate) mod tests {
         let canonical_producer = CanonicalProducerIdentity::from_producer_bytes(&producer).sha256();
         let include = [root.path().to_path_buf()];
         let bytes = nonempty_sidecar(0);
-        let parsed = ParsedModuleProducts::decode(&bytes, &empty_package_bundle()).unwrap();
+        let captured: Arc<[u8]> = Arc::from(bytes.as_slice());
+        let module_bodies = tidepool_repr::execution_schema::ModuleProductBodyCache::default();
+        let decode = |packages: &[u8]| {
+            ParsedModuleProducts::decode_with_operation(
+                ModuleInventoryBytes::World(&captured, &module_bodies),
+                packages,
+                Arc::new(InventoryOperation::new(Default::default())),
+            )
+            .unwrap()
+        };
+        let parsed = decode(&empty_package_bundle());
         let initial_input = root.path().join("Target.hs");
         std::fs::write(&initial_input, source).unwrap();
         let mut worker = admitted.clone();
@@ -34895,23 +34905,62 @@ pub(crate) mod tests {
             targets: BTreeMap::new(),
             packages: BTreeMap::new(),
         };
-        let initial = certify_products(
-            None,
-            &packet,
-            &parsed,
-            &crate::artifacts::admit_compiler_source(
-                parsed.operation(),
-                &initial_evidence,
-                &initial_input,
-                source,
-            )
-            .unwrap(),
-            root.path(),
-            &producer,
-            &include,
-            None,
+        let certify_initial =
+            |products: &ParsedModuleProducts,
+             source: &crate::artifacts::SourceEvidenceAdmission<'_>| {
+                certify_products(
+                    None,
+                    &packet,
+                    products,
+                    source,
+                    root.path(),
+                    &producer,
+                    &include,
+                    None,
+                )
+            };
+        let previous_source = crate::artifacts::admit_compiler_source(
+            parsed.operation(),
+            &initial_evidence,
+            &initial_input,
+            source,
         )
         .unwrap();
+        certify_initial(&parsed, &previous_source).unwrap();
+        let observed = crate::host_work::HostWorkObservation::new();
+        let missing = observed.scope(|| decode(&[]));
+        assert_eq!(
+            observed.get(crate::host_work::HostWorkCounter::WorldProjectedGroupReuse),
+            2
+        );
+        let missing_source = crate::artifacts::admit_compiler_source(
+            missing.operation(),
+            &initial_evidence,
+            &initial_input,
+            source,
+        )
+        .unwrap();
+        assert!(matches!(
+            certify_initial(&missing, &missing_source),
+            Err(CertificationError::Mismatch("fresh package import framing"))
+        ));
+        let parsed = observed.scope(|| decode(&empty_package_bundle()));
+        assert_eq!(
+            observed.get(crate::host_work::HostWorkCounter::WorldProjectedGroupReuse),
+            4
+        );
+        assert!(matches!(
+            certify_initial(&parsed, &previous_source),
+            Err(CertificationError::Mismatch("inventory accounting owner"))
+        ));
+        let current_source = crate::artifacts::admit_compiler_source(
+            parsed.operation(),
+            &initial_evidence,
+            &initial_input,
+            source,
+        )
+        .unwrap();
+        let initial = certify_initial(&parsed, &current_source).unwrap();
         let mut prior = vec![initial.data().recovery_products[0].clone()];
         assert!(prior[0].source_admission().is_some());
         assert_eq!(
