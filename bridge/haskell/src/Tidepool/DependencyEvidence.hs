@@ -10,6 +10,7 @@ module Tidepool.DependencyEvidence
   , DependencyModule(..)
   , DependencyImport(..)
   , DependencyQualifier(..)
+  , DependencySearchPath, captureDependencySearchPath, dependencyCandidates
   , renderDependencyQualifier
   , parseDependencyQualifier
   , ProductAvailability(..)
@@ -25,10 +26,12 @@ import qualified Crypto.Hash.SHA256 as SHA256
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as B
 import qualified Data.ByteString.Lazy as BL
+import Data.Containers.ListUtils (nubOrd)
 import Data.List (nub, sort, stripPrefix)
 import Control.Monad (forM, unless)
 import Numeric (showHex)
-import System.FilePath ((</>))
+import System.Directory (makeAbsolute)
+import System.FilePath (addTrailingPathSeparator, isRelative, normalise, pathSeparator, (</>))
 import GHC.Fingerprint.Type (Fingerprint)
 import GHC.Utils.Fingerprint (fingerprintByteString)
 
@@ -103,6 +106,32 @@ data DependencyResolution = DependencyResolution
   , dependencyResolutionSelected :: Maybe FilePath
   , dependencyResolutionCandidates :: [FilePath]
   } deriving (Eq)
+
+-- | Ordered canonical root prefixes for the current compiler request. Distinct
+-- absolute directories produce distinct candidates for the same relative name.
+newtype DependencySearchPath = DependencySearchPath [FilePath]
+
+captureDependencySearchPath :: [FilePath] -> IO DependencySearchPath
+captureDependencySearchPath paths = do
+  absolute <- mapM makeAbsolute (nubOrd paths)
+  pure (DependencySearchPath (nubOrd (map (addTrailingPathSeparator . normalise) absolute)))
+
+dependencyCandidates :: DependencySearchPath -> String -> Bool -> Maybe FilePath -> [FilePath]
+dependencyCandidates (DependencySearchPath roots) name boot selected =
+  case selected of
+    Nothing -> candidates
+    Just path -> case break (== path) candidates of
+      (higher, _ : _) -> higher ++ [path]
+      _ -> candidates ++ [path]
+  where
+    relative = map (\c -> if c == '.' then pathSeparator else c) name
+    extensions = if boot then [".hs-boot", ".lhs-boot"] else [".hs", ".lhs", ".hsig", ".lhsig"]
+    files = [normalise (relative ++ ext) | ext <- extensions]
+    -- An absolute synthetic name ignores the search root under (</>).
+    candidates
+      | null roots = []
+      | isRelative relative = [root ++ file | root <- roots, file <- files]
+      | otherwise = files
 
 -- | Selected fresh-source home imports only. Package imports have no selected
 -- source; an owner is resolved through the same downsweep source selection,

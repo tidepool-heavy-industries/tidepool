@@ -158,6 +158,7 @@ tests = testGroup "source-boot"
   , testCase "package inputs" $ withTiming packageInputs
   , testCase "session native body demand" sessionNativeBodyDemand
   , testCase "selected home instance edges" $ selectedHomeInstanceEdges
+  , testCase "factored dependency candidates preserve ordered normalized paths" dependencyCandidateOrder
   , testCase "ordered resolution paths" $ resolutionPaths
   , testCase "request resolution search order history" resolutionSearchOrderHistory
   , testCase "original package cohort" $ withEffects $ \effects -> withScratch (originalPackageCohort effects)

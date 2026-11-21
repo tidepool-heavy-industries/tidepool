@@ -52,7 +52,7 @@ import Data.IORef (newIORef, readIORef, writeIORef, modifyIORef', atomicModifyIO
 import Crypto.Hash.SHA256 qualified as SHA
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BSC
-import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort, sortOn, stripPrefix)
+import Data.List (nub, isInfixOf, isPrefixOf, isSuffixOf, sort, sortOn, stripPrefix)
 import Data.Maybe (mapMaybe, catMaybes, isJust, isNothing, maybeToList)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
@@ -134,7 +134,7 @@ import Numeric (showHex)
 import System.Directory
   ( copyFile, createDirectory, createDirectoryIfMissing, removeDirectoryRecursive
   , removeFile, renameFile, listDirectory, doesFileExist, doesDirectoryExist, doesPathExist, getPermissions, setPermissions, executable
-  , getModificationTime, setModificationTime, withCurrentDirectory, getCurrentDirectory, canonicalizePath )
+  , getModificationTime, setModificationTime, withCurrentDirectory, getCurrentDirectory, makeAbsolute, canonicalizePath )
 import System.Environment (setEnv, lookupEnv, unsetEnv)
 import System.Exit (ExitCode(..))
 import System.FilePath ((</>), (<.>), takeBaseName, takeDirectory, takeExtension, takeFileName, normalise, replaceExtension, addTrailingPathSeparator)
@@ -206,6 +206,7 @@ import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencyModule(..), DependencyImport(..)
   , DependencyResolution(..), ProductAvailability(..), DependencySource(..), sourceEvidence
   , DependencyQualifier(..), renderDependencyQualifier
+  , captureDependencySearchPath, dependencyCandidates
   , selectedFreshHomeRequirements, encodeDependencyEvidence, validateDependencyEvidence )
 import Tidepool.ExactHydration
   ( CheckedTemplateInterface(..), CheckedTemplateImports(..), newOriginalInterfaceArtifacts, originalInterfaceBytes, ExactIfaceArtifact(..), freshExactState, noCheckedValueImports, CheckedValueImportAuthority, noGeneratedScaffoldImports, projectExactLexicalGraph, exactInterfaceSummary
@@ -8150,6 +8151,26 @@ resolutionSearchOrderHistory = withScratch $ \work -> do
     verify compile catalog captured
     verify compile captured catalog
     verify compile catalog captured
+
+dependencyCandidateOrder :: IO ()
+dependencyCandidateOrder = withScratch $ \work -> withCurrentDirectory work $ do
+  let spellings = [".", work, "./", "first/./", "first", "first/../second", "/"]
+      modules = ["A", "A.B.C", "Mü.Page'", "", ".A", "A..B", "A.", "/Abs", "A//Q"]
+  forM_ [[], spellings, reverse spellings] $ \paths -> do
+    search <- captureDependencySearchPath paths
+    absolute <- mapM makeAbsolute paths
+    forM_ modules $ \name -> forM_ [False, True] $ \boot -> do
+      let relative = map (\c -> if c == '.' then '/' else c) name
+          extensions = if boot then [".hs-boot", ".lhs-boot"] else [".hs", ".lhs", ".hsig", ".lhsig"]
+          allPaths = nub [normalise (root </> relative ++ ext) | root <- absolute, ext <- extensions]
+          choices = Nothing : map Just (allPaths ++ [work </> "outside-search-path"])
+      forM_ choices $ \selected -> do
+        let expected = case selected of
+              Nothing -> allPaths
+              Just path -> takeWhile (/= path) allPaths ++ [path]
+            actual = dependencyCandidates search name boot selected
+        unless (actual == expected) $
+          fail ("dependency candidates differ for " ++ show (paths, name, boot, selected, actual, expected))
 
 resolutionPaths :: IO ()
 resolutionPaths = do
