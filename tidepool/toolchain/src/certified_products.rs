@@ -13618,7 +13618,12 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
 
 pub(crate) enum ModuleInventoryBytes<'a> {
     Borrowed(&'a [u8]),
+    #[cfg(test)]
     Captured(Arc<[u8]>),
+    World(
+        &'a Arc<[u8]>,
+        &'a tidepool_repr::execution_schema::ModuleProductBodyCache,
+    ),
 }
 
 /// Bounded decoded products tied to the exact immutable bytes that issued them.
@@ -13652,11 +13657,22 @@ impl ParsedModuleProducts {
 
         let bytes: &[u8] = match &inventory {
             ModuleInventoryBytes::Borrowed(bytes) => bytes,
+            #[cfg(test)]
             ModuleInventoryBytes::Captured(bytes) => bytes,
+            ModuleInventoryBytes::World(bytes, _) => bytes,
         };
         let requirements = crate::prepared_artifact::production_requirements()
             .map_err(|_| CertificationError::Mismatch("production requirements"))?;
-        let products = operation.parse_module_products_with_framing(bytes, &requirements)?;
+        let products = if let ModuleInventoryBytes::World(captured, cache) = &inventory {
+            let (products, reused_groups) = cache.parse(&operation, captured, &requirements)?;
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::WorldProjectedGroupReuse,
+                reused_groups as u64,
+            );
+            products
+        } else {
+            operation.parse_module_products_with_framing(bytes, &requirements)?
+        };
         let package_imports = crate::module_candidates::split_package_imports_with_operation(
             package_bundle,
             &products,
@@ -13666,7 +13682,9 @@ impl ParsedModuleProducts {
         operation.charge(package_bundle.len())?;
         let bytes = match inventory {
             ModuleInventoryBytes::Borrowed(bytes) => Arc::from(bytes),
+            #[cfg(test)]
             ModuleInventoryBytes::Captured(bytes) => bytes,
+            ModuleInventoryBytes::World(bytes, _) => Arc::clone(bytes),
         };
         Ok(Self {
             operation,
@@ -16342,9 +16360,29 @@ pub(crate) mod tests {
             let packets: Vec<Packet> =
                 serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
             assert!(!packets.is_empty());
-            for packet in packets {
-                assert!(packet.modules > 0 && packet.groups > 0);
-                for sample in 0..5 {
+            let bodies = match std::env::var("TIDEPOOL_WORLD_MODULE_DECODE_MODE").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("fresh") => None,
+                Ok("held") => {
+                    Some(tidepool_repr::execution_schema::ModuleProductBodyCache::default())
+                }
+                _ => panic!("expected fresh or held module decode mode"),
+            };
+            let rss_kib = || {
+                std::fs::read_to_string("/proc/self/status")
+                    .ok()?
+                    .lines()
+                    .find_map(|row| {
+                        row.strip_prefix("VmRSS:")?
+                            .split_whitespace()
+                            .next()?
+                            .parse::<u64>()
+                            .ok()
+                    })
+            };
+            for sample in 0..5 {
+                for packet in &packets {
+                    assert!(packet.modules > 0 && packet.groups > 0);
+                    let before_rss_kib = rss_kib();
                     let operation = Arc::new(InventoryOperation::new(Default::default()));
                     let (products, product_read_ns) = timed(|| {
                         read_bounded_with_operation(
@@ -16370,9 +16408,15 @@ pub(crate) mod tests {
                     assert_eq!(packages.len() as u64, packet.package_bytes);
                     let (backing, arc_ns) = timed(|| Arc::<[u8]>::from(products));
                     let initial_work = operation.work_usage().unwrap().0;
+                    let work = crate::host_work::HostWorkObservation::new();
+                    let _observation = work.enter();
                     let (parsed, decode_ns) = timed(|| {
+                        let input = match &bodies {
+                            Some(bodies) => ModuleInventoryBytes::World(&backing, bodies),
+                            None => ModuleInventoryBytes::Captured(Arc::clone(&backing)),
+                        };
                         ParsedModuleProducts::decode_with_operation(
-                            ModuleInventoryBytes::Captured(Arc::clone(&backing)),
+                            input,
                             &packages,
                             Arc::clone(&operation),
                         )
@@ -16403,11 +16447,16 @@ pub(crate) mod tests {
                     let witness_packages = &imports[&packet.witness];
                     assert!(!witness_packages.is_empty());
                     assert_eq!(hex(&sha(witness_packages)), packet.witness_packages_sha256);
+                    let decoded_rss_kib = rss_kib();
                     let ((), drop_parsed_ns) = timed(|| drop(parsed));
+                    let released_rss_kib = rss_kib();
                     println!(
                         "WORLD_MODULE_INVENTORY_COST {}",
                         serde_json::json!({
                             "sample": sample, "product_sha256": packet.product_sha256,
+                            "reuse_enabled": bodies.is_some(),
+                            "reused_groups": work.snapshot().get(crate::host_work::HostWorkCounter::WorldProjectedGroupReuse),
+                            "before_rss_kib": before_rss_kib, "decoded_rss_kib": decoded_rss_kib, "released_rss_kib": released_rss_kib,
                             "package_sha256": packet.package_sha256, "modules": packet.modules,
                             "groups": packet.groups, "product_bytes": packet.product_bytes,
                             "package_bytes": packet.package_bytes, "product_read_ns": product_read_ns,
@@ -16419,9 +16468,14 @@ pub(crate) mod tests {
                     if sample == 0 {
                         let mut corrupt = backing.to_vec();
                         corrupt.push(0);
+                        let corrupt: Arc<[u8]> = corrupt.into();
+                        let input = match &bodies {
+                            Some(bodies) => ModuleInventoryBytes::World(&corrupt, bodies),
+                            None => ModuleInventoryBytes::Captured(corrupt),
+                        };
                         assert!(matches!(
                             ParsedModuleProducts::decode_with_operation(
-                                ModuleInventoryBytes::Captured(corrupt.into()),
+                                input,
                                 &packages,
                                 Arc::new(InventoryOperation::new(Default::default()))
                             ),
@@ -16636,7 +16690,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn original_product_admission_shares_package_reads_and_rechecks_next_admission() {
+    fn target_package_reads_share_one_admission_while_originals_keep_issued_custody() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("Package.hi");
         let bytes = vec![0x42; 131_073];
@@ -16759,13 +16813,30 @@ pub(crate) mod tests {
         };
         let names = (0..17).map(|i| format!("Home{i}")).collect::<Vec<_>>();
         let (products, packages) = make_products(&names);
-        let target = Arc::new(testing::prepare(package_program("Target")).unwrap());
+        let targets = names
+            .iter()
+            .map(|name| Arc::new(testing::prepare(package_program(name)).unwrap()))
+            .collect::<Vec<_>>();
+        let expected_digest = sha(&bytes);
         let observed = crate::recovery_artifacts::package_interface_io;
         let before = observed();
         let mut admission = PackageInterfaceValidation::default();
-        let target_interfaces =
-            certify_target_package_interfaces_with_validation(&target, &packages, &mut admission)
-                .unwrap();
+        for target in &targets {
+            let selected = certify_target_package_interfaces_with_validation(
+                target,
+                &packages,
+                &mut admission,
+            )
+            .unwrap();
+            assert!(selected.matches_target(target));
+            assert_eq!(
+                selected.interface_digest("package-unit", "Package.Module"),
+                Some(expected_digest)
+            );
+        }
+        let after_selection = observed();
+        assert_eq!(after_selection.0 - before.0, 1);
+        assert_eq!(after_selection.1 - before.1, bytes.len() as u64);
         let view = crate::declaration_context::certified_product_artifact_view_with_validation(
             producer,
             &products,
@@ -16800,10 +16871,7 @@ pub(crate) mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(actual_roles, expected_roles);
         assert_eq!(descriptors.len(), expected_roles.len());
-        assert!(target_interfaces.matches_target(&target));
-        let after = observed();
-        assert_eq!(after.0 - before.0, 1);
-        assert_eq!(after.1 - before.1, bytes.len() as u64);
+        assert_eq!(observed(), after_selection);
         assert_eq!(admission.work().read_bytes, bytes.len() as u64);
         assert_eq!(admission.work().hash_bytes, bytes.len() as u64);
         assert!(
@@ -16820,74 +16888,58 @@ pub(crate) mod tests {
             "a captured path does not confer another producer's authority"
         );
 
-        // The former per-original validation shape rereads this same demanded
-        // package seventeen times. Shared admission must remain sensitive to it.
+        // Independently selected targets each validate the same mutable path.
         let before = observed();
-        for product in &products {
-            crate::artifact_inventory::ArtifactEntry::original(producer, product.clone()).unwrap();
+        for target in &targets {
+            let selected = certify_target_package_interfaces_with_validation(
+                target,
+                &packages,
+                &mut PackageInterfaceValidation::default(),
+            )
+            .unwrap();
+            assert!(selected.matches_target(target));
         }
         let after = observed();
-        assert_eq!(after.0 - before.0, products.len() as u64);
+        assert_eq!(after.0 - before.0, targets.len() as u64);
         assert_eq!(
             after.1 - before.1,
-            products.len() as u64 * bytes.len() as u64
+            targets.len() as u64 * bytes.len() as u64
         );
-
-        // Another admission must really open/read even unchanged package bytes.
-        let before = observed();
-        let mut next = PackageInterfaceValidation::default();
-        crate::declaration_context::certified_product_artifact_view_with_validation(
-            producer,
-            &products,
-            &[],
-            &[],
-            None,
-            crate::artifact_inventory::NativeArtifactDemand::AllGroups,
-            &mut next,
-        )
-        .unwrap();
-        let after = observed();
-        assert_eq!(after.0 - before.0, 1);
-        assert_eq!(after.1 - before.1, bytes.len() as u64);
-        assert_eq!(next.work().read_bytes, bytes.len() as u64);
 
         let replacement = root.path().join("replacement.hi");
         std::fs::write(&replacement, vec![0x43; bytes.len()]).unwrap();
         std::fs::rename(replacement, &path).unwrap();
         let before = observed();
         let mut changed = PackageInterfaceValidation::default();
-        assert!(
-            crate::declaration_context::certified_product_artifact_view_with_validation(
-                producer,
-                &products,
-                &[],
-                &[],
-                None,
-                crate::artifact_inventory::NativeArtifactDemand::AllGroups,
-                &mut changed,
-            )
-            .is_err()
-        );
+        let inherited =
+            inherited_package_witnesses_with_validation(&products, &mut changed).unwrap();
+        assert_eq!(inherited, packages);
+        assert_eq!(observed(), before);
+
+        let mut current = PackageInterfaceValidation::default();
+        assert!(matches!(
+            certify_target_package_interfaces_with_validation(&targets[0], &packages, &mut current),
+            Err(CertificationError::CapturedModulePayload(
+                crate::recovery_artifacts::RecoveryArtifactError::DigestMismatch(rejected),
+            )) if rejected == path
+        ));
         let after = observed();
         assert_eq!(after.0 - before.0, 1);
         assert_eq!(after.1 - before.1, bytes.len() as u64);
-        assert_eq!(changed.work().read_bytes, bytes.len() as u64);
+        assert_eq!(current.work().read_bytes, bytes.len() as u64);
 
-        let (replacement_products, _) = make_products(&["Replacement".into()]);
+        let (_, replacement_packages) = make_products(&["Replacement".into()]);
         let before = observed();
-        assert!(
-            crate::declaration_context::certified_product_artifact_view_with_validation(
-                producer,
-                &replacement_products,
-                &[],
-                &[],
-                None,
-                crate::artifact_inventory::NativeArtifactDemand::AllGroups,
+        assert!(matches!(
+            certify_target_package_interfaces_with_validation(
+                &targets[0],
+                &replacement_packages,
                 &mut admission,
-            )
-            .is_err(),
-            "the same path with a different expected digest cannot reuse a capture"
-        );
+            ),
+            Err(CertificationError::CapturedModulePayload(
+                crate::recovery_artifacts::RecoveryArtifactError::DigestMismatch(rejected),
+            )) if rejected == path
+        ));
         assert_eq!(observed(), before);
     }
 
@@ -34806,7 +34858,17 @@ pub(crate) mod tests {
         let canonical_producer = CanonicalProducerIdentity::from_producer_bytes(&producer).sha256();
         let include = [root.path().to_path_buf()];
         let bytes = nonempty_sidecar(0);
-        let parsed = ParsedModuleProducts::decode(&bytes, &empty_package_bundle()).unwrap();
+        let captured: Arc<[u8]> = Arc::from(bytes.as_slice());
+        let module_bodies = tidepool_repr::execution_schema::ModuleProductBodyCache::default();
+        let decode = |packages: &[u8]| {
+            ParsedModuleProducts::decode_with_operation(
+                ModuleInventoryBytes::World(&captured, &module_bodies),
+                packages,
+                Arc::new(InventoryOperation::new(Default::default())),
+            )
+            .unwrap()
+        };
+        let parsed = decode(&empty_package_bundle());
         let initial_input = root.path().join("Target.hs");
         std::fs::write(&initial_input, source).unwrap();
         let mut worker = admitted.clone();
@@ -34841,23 +34903,66 @@ pub(crate) mod tests {
             targets: BTreeMap::new(),
             packages: BTreeMap::new(),
         };
-        let initial = certify_products(
-            None,
-            &packet,
-            &parsed,
-            &crate::artifacts::admit_compiler_source(
-                parsed.operation(),
-                &initial_evidence,
-                &initial_input,
-                source,
-            )
-            .unwrap(),
-            root.path(),
-            &producer,
-            &include,
-            None,
+        let certify_initial =
+            |products: &ParsedModuleProducts,
+             source: &crate::artifacts::SourceEvidenceAdmission<'_>| {
+                certify_products(
+                    None,
+                    &packet,
+                    products,
+                    source,
+                    root.path(),
+                    &producer,
+                    &include,
+                    None,
+                )
+            };
+        let previous_source = crate::artifacts::admit_compiler_source(
+            parsed.operation(),
+            &initial_evidence,
+            &initial_input,
+            source,
         )
         .unwrap();
+        certify_initial(&parsed, &previous_source).unwrap();
+        let observed = crate::host_work::HostWorkObservation::new();
+        let missing = observed.scope(|| decode(&[]));
+        assert_eq!(
+            observed
+                .snapshot()
+                .get(crate::host_work::HostWorkCounter::WorldProjectedGroupReuse),
+            2
+        );
+        let missing_source = crate::artifacts::admit_compiler_source(
+            missing.operation(),
+            &initial_evidence,
+            &initial_input,
+            source,
+        )
+        .unwrap();
+        assert!(matches!(
+            certify_initial(&missing, &missing_source),
+            Err(CertificationError::Mismatch("fresh package import framing"))
+        ));
+        let parsed = observed.scope(|| decode(&empty_package_bundle()));
+        assert_eq!(
+            observed
+                .snapshot()
+                .get(crate::host_work::HostWorkCounter::WorldProjectedGroupReuse),
+            4
+        );
+        assert!(matches!(
+            certify_initial(&parsed, &previous_source),
+            Err(CertificationError::Mismatch("inventory accounting owner"))
+        ));
+        let current_source = crate::artifacts::admit_compiler_source(
+            parsed.operation(),
+            &initial_evidence,
+            &initial_input,
+            source,
+        )
+        .unwrap();
+        let initial = certify_initial(&parsed, &current_source).unwrap();
         let mut prior = vec![initial.data().recovery_products[0].clone()];
         assert!(prior[0].source_admission().is_some());
         assert_eq!(
