@@ -578,7 +578,9 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     assert_eq!(resolved.groups(), &BTreeSet::from([initial_binding]));
     assert!(matches!(
         resolved.shared_group(initial_binding).unwrap().imports(),
-        [PendingImportOwner::Package { .. }]
+        [PendingImportOwner::Package { unit, module, binder, interface_digest }]
+            if unit == PACKAGE_UNIT && module == PACKAGE_MODULE
+                && binder == &literal() && *interface_digest == witness.sha256
     ));
 
     // Public inheritance retains availability without selecting a body or
@@ -688,16 +690,29 @@ fn private_original_package_witness_survives_sparse_literal_target() {
         Err(crate::recovery_artifacts::RecoveryArtifactError::Unavailable(path))
             if path == witness.selected_path
     ));
+    let mut validation = PackageInterfaceValidation::default();
+    let missing_path_selection = selected_package_closure(
+        &BTreeMap::new(),
+        &issued,
+        admitted.certified_groups().as_ref(),
+        &mut validation,
+    )
+    .unwrap();
+    assert_eq!(missing_path_selection, inherited);
+    let retained_target = certified_products::certify_target_package_interfaces_with_validation(
+        &target,
+        &missing_path_selection,
+        &mut validation,
+    )
+    .unwrap();
+    assert!(retained_target.matches_target(&target));
     assert_eq!(
-        selected_package_closure(
-            &BTreeMap::new(),
-            &issued,
-            admitted.certified_groups().as_ref(),
-            &mut PackageInterfaceValidation::default(),
-        )
-        .unwrap(),
-        inherited,
-        "already captured package custody survives removal of its original path"
+        retained_target.interface_digest(PACKAGE_UNIT, PACKAGE_MODULE),
+        Some(witness.sha256)
+    );
+    assert_eq!(
+        retained_target.interface_digest(&arbitrary_owner.0, &arbitrary_owner.1),
+        None
     );
     std::fs::write(&witness.selected_path, package_bytes).unwrap();
     let alias_path = directory.path().join("Alias.hi");
@@ -1007,8 +1022,6 @@ fn private_original_package_witness_survives_sparse_literal_target() {
     assert_eq!(public.semantic_sha256(), public_hash);
     assert!(request.context().lexical_graph().is_empty());
     assert!(request.context().compiler_input_roles().is_empty());
-    // ImageTarget::acquire_originals uses this same-target digest to
-    // admit the package literal token consumed by the original reader group.
     assert_eq!(
         certified_target.interface_digest(PACKAGE_UNIT, PACKAGE_MODULE),
         Some(witness.sha256),
