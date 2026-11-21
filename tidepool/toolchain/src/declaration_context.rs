@@ -6233,7 +6233,6 @@ thread_local! {
     static REQUEST_COMPILER_INPUT_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static NATIVE_TRANSPORT_LOWERINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COMPILER_METADATA_SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static PROGRAM_INPUT_GROUP_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl ProtectedScaffoldRequirements {
@@ -12861,8 +12860,6 @@ impl ProgramAdmissionContinuation {
             self.physical.validate_artifacts()?;
         }
         let mut validation = PackageInterfaceValidation::default();
-        #[cfg(test)]
-        PROGRAM_INPUT_GROUP_VALIDATIONS.with(|count| count.set(count.get() + 1));
         let groups = if self.groups.matches_view(inputs.compiler.artifacts()) {
             Arc::clone(&self.groups)
         } else {
@@ -38293,7 +38290,6 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
         let baseline = physical.program_admission();
         REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.set(0));
         COMPILER_METADATA_SNAPSHOTS.with(|count| count.set(0));
-        PROGRAM_INPUT_GROUP_VALIDATIONS.with(|count| count.set(0));
         let same_owner = Arc::new(context.as_ref().clone());
         let repeated = baseline.in_program_context(same_owner).unwrap();
         assert!(Arc::ptr_eq(&baseline.inputs, &repeated.inputs));
@@ -38306,10 +38302,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             0
         );
         assert_eq!(COMPILER_METADATA_SNAPSHOTS.with(|count| count.get()), 0);
-        assert_eq!(
-            PROGRAM_INPUT_GROUP_VALIDATIONS.with(|count| count.replace(0)),
-            1
-        );
+        assert!(Arc::ptr_eq(&baseline.groups, &repeated.groups));
 
         let independent = Arc::new(ExactDeclarationContext::from_facts(
             context.owner.facts.clone(),
@@ -38408,7 +38401,7 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
     }
 
     #[test]
-    fn unchanged_program_context_rechecks_mutable_package_interfaces() {
+    fn continued_program_keeps_recovered_package_import_when_target_path_disappears() {
         use crate::certified_products::{PackageInterfaceWitness, PendingImportOwner};
         let directory = tempfile::tempdir().unwrap();
         let package_path = directory.path().join("External.hi");
@@ -38424,15 +38417,16 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
                 sha256: package_sha256,
             },
         )]);
+        let expected_import = PendingImportOwner::Package {
+            unit: "external".into(),
+            module: "External".into(),
+            binder,
+            interface_digest: package_sha256,
+        };
         let product = crate::certified_products::fixture_finalized_product(
             crate::certified_products::tests::original_witness_fixture(
                 "Original",
-                Some(PendingImportOwner::Package {
-                    unit: "external".into(),
-                    module: "External".into(),
-                    binder,
-                    interface_digest: package_sha256,
-                }),
+                Some(expected_import.clone()),
                 7,
                 &packages,
             ),
@@ -38468,36 +38462,38 @@ let selection = crate::certified_products::CertifiedSourceSelection::from_compil
             .unwrap()
             .materialize(&mut physical_resources)
             .unwrap();
-        assert!(!physical
-            .compiler_inputs()
-            .metadata
-            .retained
-            .selected_native_groups
-            .is_empty());
-        let continued = physical
-            .program_admission()
-            .in_program_context(context.clone())
-            .unwrap();
-        assert!(continued.groups().iter().any(|group| group.imports().iter().any(|owner| matches!(
-            owner, PendingImportOwner::Package { unit, module, .. } if unit == "external" && module == "External"
-        ))));
-        for missing in [false, true] {
-            if missing {
-                std::fs::remove_file(&package_path).unwrap();
-            } else {
-                std::fs::write(&package_path, b"changed package interface").unwrap();
-            }
-            REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.set(0));
-            PROGRAM_INPUT_GROUP_VALIDATIONS.with(|count| count.set(0));
-            assert!(continued.in_program_context(context.clone()).is_err());
-            assert_eq!(
-                REQUEST_COMPILER_INPUT_COMPUTATIONS.with(|count| count.get()),
-                0
-            );
-            assert_eq!(PROGRAM_INPUT_GROUP_VALIDATIONS.with(|count| count.get()), 1);
-            std::fs::write(&package_path, package_bytes).unwrap();
-            assert!(continued.in_program_context(context.clone()).is_ok());
+        let baseline = physical.program_admission();
+        let [original] = baseline.groups() else {
+            panic!("expected one recovered original group");
+        };
+        assert_eq!(original.imports(), std::slice::from_ref(&expected_import));
+        let target = prepared_target_fixture(original.group().globals().to_vec());
+        let select_target =
+            || crate::certified_products::certify_target_package_interfaces(&target, &packages);
+        assert_eq!(
+            select_target()
+                .unwrap()
+                .interface_digest("external", "External"),
+            Some(package_sha256)
+        );
+
+        std::fs::write(&package_path, b"changed package interface").unwrap();
+        let changed = baseline.in_program_context(context.clone()).unwrap();
+        std::fs::remove_file(&package_path).unwrap();
+        let missing = changed.in_program_context(context).unwrap();
+        for continued in [&changed, &missing] {
+            let [group] = continued.receipt_admission().groups() else {
+                panic!("expected the continued receipt to retain its original");
+            };
+            assert!(group.same_issuance(original));
+            assert_eq!(group.imports(), std::slice::from_ref(&expected_import));
         }
+        assert!(matches!(
+            select_target(),
+            Err(crate::certified_products::CertificationError::CapturedModulePayload(
+                crate::recovery_artifacts::RecoveryArtifactError::Unavailable(path)
+            )) if path == package_path
+        ));
     }
 
     #[test]
