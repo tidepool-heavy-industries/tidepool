@@ -40,7 +40,7 @@ module Tidepool.ExecutionProjection
   , preparedTopIdentities, preparedTopIdentityBindings
   , preparedTargetReferences
   , ReferenceFact(..)
-  , preparedModuleReferenceFacts
+  , preparedModuleRecoveryFacts, preparedModuleReferenceFacts
   , combinePreparedTargetReferences
   , preparedModuleReachFacts
   , preparedSeedUniques
@@ -139,7 +139,7 @@ import GHC.Types.PkgQual (PkgQual(OtherPkg))
 import GHC.Unit.State (lookupPackageName)
 import GHC.Unit.Types (Module, Unit, UnitId, stringToUnit, toUnitId, unitString)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
-import Tidepool.ExecutionIR (topBindingReferenceUniques, topBindingReferences)
+import Tidepool.ExecutionIR (topBindingReferences)
 import System.Environment (lookupEnv)
 import Tidepool.Timing (readTimingEnabled, timeModuleDetailPhase, emitModuleCounts
   , ProjectionObservation, newProjectionObservation, ReuseContext, OriginalGroupWork(..), emitOriginalGroupWork)
@@ -1503,40 +1503,26 @@ projectSelectedCandidateWithHostBindings :: [HostBindingRepresentation] -> Prepa
 projectSelectedCandidateWithHostBindings bindings (PreparedProjection context selected identities) =
   projectPreparedCandidateWithHostBindings bindings context selected identities
 
--- | The per-module, round-invariant part of 'preparedTargetReferences'.
---
--- For EVERY one of a module's own top-level binding groups -- unfiltered by
--- reachability, since 'selectPreparedTarget''s reachable set can grow round
--- to round as more of the closure is discovered, but a binding group's OWN
--- contributed references never do for a fixed 'context' -- this computes the
--- external value Ids that group's body refers to, via the same
--- 'recoveryReferences' + 'extractPreparedFacts' pipeline
--- 'preparedTargetReferences' used inline. Only the 'preparedReferencedIds'
--- field is ever read from 'extractPreparedFacts' downstream (by
--- 'combinePreparedTargetReferences'), and that field's 'Monoid' instance is
--- plain list append over the traversal, so computing it one binding group at
--- a time and concatenating in the module's own binding order reproduces
--- exactly what computing it over the whole (possibly reachability-filtered)
--- list would -- this is what lets 'combinePreparedTargetReferences' apply
--- 'selectPreparedTarget''s filter AFTER this lookup instead of before it.
---
--- Keyed by the 'Unique' key of each group's first top binder (a module's
--- groups have disjoint binders). The result depends only on 'context' and the
--- module's own 'pmBindings', so a caller may memoize it until that
--- 'PreparedModule' is replaced.
-preparedModuleReferenceFacts :: ProjectionContext -> PreparedModule
-  -> Map Word64 [ReferenceFact]
-preparedModuleReferenceFacts context prepared = Map.fromList
-  [ (getKey (varUnique firstBinder), entryReferences)
-  | (binding, _) <- pmBindings prepared
-  , firstBinder : _ <- [topBinders binding]
-  , let entryReferences =
-          [ ReferenceFact binder (idSymbol "value" binder)
-          | binder <- preparedReferencedIds (extractPreparedFacts
-              (pmModule prepared) (recoveryReferences context binding))
-          , isExternalName (varName binder)
-          , isNothing (nullaryWorkerConstructor binder) ]
-  ]
+-- A group's external references and each top's reachability edges come from
+-- the same STG variable uses. Keep the group boundary for external recovery
+-- and apply replacements and retained-generation cuts to each recursive member.
+preparedModuleRecoveryFacts :: ProjectionContext -> PreparedModule
+  -> (Map Word64 [ReferenceFact], [(Id, [Unique])])
+preparedModuleRecoveryFacts context prepared =
+  (Map.fromList [(getKey (varUnique first), external members)
+                | members@((first,_) : _) <- groups],
+   [(binder, map varUnique uses) | members <- groups, (binder, uses) <- members])
+  where
+    groups = [[(binder, if skippedFromRecovery context binder then [] else
+                 preparedReferencedIds (extractPreparedFacts (pmModule prepared) [single]))
+              | (binder, single) <- individualTops binding]
+             | (binding, _) <- pmBindings prepared]
+    external members =
+      [ReferenceFact binder (idSymbol "value" binder) | (_, uses) <- members, binder <- uses,
+        isExternalName (varName binder), isNothing (nullaryWorkerConstructor binder)]
+
+preparedModuleReferenceFacts :: ProjectionContext -> PreparedModule -> Map Word64 [ReferenceFact]
+preparedModuleReferenceFacts context = fst . preparedModuleRecoveryFacts context
 
 -- | One candidate external reference contributed by a binding group, together
 -- with the identity it is retained and deduplicated by.
@@ -1671,12 +1657,7 @@ preparedTargetReferences context modules =
 -- (none for a top 'skippedFromRecovery' leaves unrecovered, as in
 -- 'selectPreparedTarget').
 preparedModuleReachFacts :: ProjectionContext -> PreparedModule -> [(Id, [Unique])]
-preparedModuleReachFacts context prepared =
-  [ (binder, if skippedFromRecovery context binder then []
-      else topBindingReferenceUniques (pmModule prepared) single)
-  | (binding, _) <- pmBindings prepared
-  , (binder, single) <- individualTops binding
-  ]
+preparedModuleReachFacts context = snd . preparedModuleRecoveryFacts context
 
 -- | Tops of the home modules whose identity is the entry or an auxiliary
 -- root. Recovered modules never share a home module's identity namespace, so
@@ -1809,18 +1790,6 @@ updatePreparedReachability seeds update carried = case update of
   AdmitPreparedFacts additions -> advanceReachFacts IncrementalReached seeds additions carried
   ReplacePreparedFacts current -> advanceReachFacts ReplacementReached seeds current emptyPreparedReachability
 
--- A registered replacement has no source-body dependencies. Split recursive
--- groups for this fact query so unrelated siblings retain their own references.
--- A retained-generation import is the same shape: its own body is never
--- recovered, so its internal references are moot for this query too.
-recoveryReferences :: ProjectionContext -> CgStgTopBinding -> [CgStgTopBinding]
-recoveryReferences context (StgTopLifted (StgRec pairs)) =
-  [ StgTopLifted (StgNonRec binder rhs)
-  | (binder, rhs) <- pairs, not (skippedFromRecovery context binder) ]
-recoveryReferences context binding
-  | any (skippedFromRecovery context) (topBinders binding) = []
-  | otherwise = [binding]
-
 -- | Retention is looked up by external identity only (namespace "value"),
 -- never inferred from module membership: a symbol present in the caller's
 -- retained-generation map is an executable import regardless of whether its
@@ -1908,7 +1877,7 @@ selectPreparedTarget context modules =
     -- A top whose body is never recovered -- a registered replacement or a
     -- retained-generation import -- is a closure boundary: its own
     -- references must not make its floated sub-bindings reachable. The same
-    -- 'skippedFromRecovery' predicate governs 'recoveryReferences', so
+    -- 'skippedFromRecovery' predicate governs 'preparedModuleRecoveryFacts', so
     -- reachability and recovery cannot disagree about which bodies exist.
     dependencies = Map.fromListWith (<>)
       [ (mappedTopIdentity binder, Set.fromList

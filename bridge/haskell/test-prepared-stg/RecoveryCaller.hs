@@ -2,7 +2,7 @@
 
 module RecoveryCaller where
 
-import Prelude (Int, fst, (+), (*), (.))
+import Prelude (Int, Bool, fst, snd, (+), (*), (.))
 import Data.Functor.Identity (Identity(..))
 import Data.FTCQueue (FTCQueue, ViewL(..), tsingleton, tviewl, (><))
 import RecoveryHome (homeValue)
@@ -18,3 +18,11 @@ applyQueue :: FTCQueue Identity a b -> a -> b
 applyQueue queue input = case tviewl queue of
   TOne operation -> runIdentity (operation input)
   operation :| rest -> applyQueue rest (runIdentity (operation input))
+
+takeFirst, takeSecond :: [Bool] -> (Int, Int) -> Int
+takeFirst [] pair = fst pair
+takeFirst (_ : rest) pair = takeSecond rest pair
+takeSecond [] pair = snd pair
+takeSecond (_ : rest) pair = takeFirst rest pair
+{-# NOINLINE takeFirst #-}
+{-# NOINLINE takeSecond #-}
