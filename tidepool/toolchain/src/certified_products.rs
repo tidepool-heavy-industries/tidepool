@@ -38907,10 +38907,14 @@ None,
             historical_group_boundary
         );
 
-        for module_count in [127, 128, 129] {
+        for (module_count, single_unit) in [(127, false), (128, false), (129, false), (129, true)] {
             let modules = (0..module_count)
                 .map(|index| {
-                    let unit = format!("home-{index}");
+                    let unit = if single_unit {
+                        "main".to_owned()
+                    } else {
+                        format!("home-{index}")
+                    };
                     let module = format!("Module{index}");
                     let source = format!("module {module} where");
                     let mut module_bytes: Value =
@@ -38951,7 +38955,7 @@ None,
                 unreachable!()
             };
             header[2] = value_array(modules);
-            let compact = dictionary_receipt(&facts);
+            let mut compact = dictionary_receipt(&facts);
             let bytes = receipt_bytes(&compact);
             let operation = InventoryOperation::new(InventoryDecodeLimits {
                 max_bytes: bytes.len(),
@@ -38968,6 +38972,21 @@ None,
                         .modules
                         .contains_key(&(module.unit.clone(), module.module.clone()))
             }));
+            if single_unit {
+                assert_eq!(
+                    decoded.finalization.home_units,
+                    BTreeSet::from(["main".into()])
+                );
+                let finalization = receipt_payload_mut(&mut compact)[5].as_array_mut().unwrap();
+                let rows = finalization[2].as_array_mut().unwrap();
+                let first_source = rows[0].as_array().unwrap()[2].clone();
+                let last = rows.last_mut().unwrap().as_array_mut().unwrap();
+                last[2] = first_source;
+                assert!(matches!(
+                    decode_receipt(&receipt_bytes(&compact)),
+                    Err(CertificationError::Receipt("native finalization differs"))
+                ));
+            }
         }
     }
 
