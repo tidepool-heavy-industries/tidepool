@@ -20,7 +20,7 @@ import Codec.CBOR.Decoding qualified as D
 import Codec.CBOR.Read (deserialiseFromBytes)
 import Codec.CBOR.Encoding
 import Control.Exception (Exception, IOException, bracket, evaluate, throwIO, try)
-import Control.Monad (forM, forM_, unless, when, replicateM)
+import Control.Monad (forM, forM_, unless, when)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
@@ -244,12 +244,11 @@ captureFinalizedModuleArtifacts originals env finalized packages evidence direct
     let packageBytes = artifactBytes packageBody
         requirementBytes = artifactBytes requirementBody
     _ <- either fail pure (decodeCapturedPackageImports artifact packageBytes)
-    owners <- case deserialiseFromBytes decodeValueRequirements (BL.fromStrict requirementBytes) of
-      Right (remaining,selected) | BL.null remaining
-          , Set.size (Set.fromList selected) == length selected
-          , Set.fromList selected == Set.fromList nominalOwners -> pure selected
+    let owners = Set.fromList nominalOwners
+    case deserialiseFromBytes (checkValueRequirements owners) (BL.fromStrict requirementBytes) of
+      Right (remaining,()) | BL.null remaining -> pure ()
       _ -> fail "captured value requirements differ from its decoded binding types"
-    dependencies <- forM (sortOn id owners) $ \(requiredUnit,requiredName) -> do
+    dependencies <- forM (Set.toAscList owners) $ \(requiredUnit,requiredName) -> do
       unless (T.pack requiredUnit `elem` homeUnits && (requiredUnit,requiredName) /= (unit,name))
         (throwIO (MissingFinalizedDependency requiredUnit requiredName))
       sha <- originalInterfaceSha256 originals (mkModule (stringToUnit requiredUnit) (mkModuleName requiredName))
@@ -375,14 +374,22 @@ finalizedValueInterfaceSeals :: FinalizedModuleArtifacts -> [((T.Text,T.Text),T.
 finalizedValueInterfaceSeals (FinalizedModuleArtifacts _ _ values _ _) =
   [((unit,name),T.pack (artifactSha256 body)) | CapturedValueInterface unit name body _ _ <- values]
 
-decodeValueRequirements :: D.Decoder s [(String,String)]
-decodeValueRequirements = do
+-- The hydrated value types determine the exact number and identities of the
+-- requirements. The writer may enumerate those owners in any order.
+checkValueRequirements :: Set.Set (String,String) -> D.Decoder s ()
+checkValueRequirements expected = do
   count <- D.decodeListLen
-  when (count > 128) (fail "captured value requirement bound")
-  replicateM count $ do
-    width <- D.decodeListLen
-    unless (width == 2) (fail "captured value requirement shape")
-    (,) <$> (T.unpack <$> D.decodeString) <*> (T.unpack <$> D.decodeString)
+  unless (count == Set.size expected) (fail "captured value requirement count")
+  consume expected
+  where
+    consume remaining
+      | Set.null remaining = pure ()
+      | otherwise = do
+          width <- D.decodeListLen
+          unless (width == 2) (fail "captured value requirement shape")
+          owner <- (,) <$> (T.unpack <$> D.decodeString) <*> (T.unpack <$> D.decodeString)
+          unless (Set.member owner remaining) (fail "captured value requirement owner")
+          consume (Set.delete owner remaining)
 
 finalizedLocalAdmissions :: FinalizedModuleArtifacts -> Map.Map (String,String) LocalFinalizedAdmission
 finalizedLocalAdmissions (FinalizedModuleArtifacts units captured _ _ _) = case captured of
