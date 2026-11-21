@@ -16690,7 +16690,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn original_product_admission_shares_package_reads_and_rechecks_next_admission() {
+    fn target_package_reads_share_one_admission_while_originals_keep_issued_custody() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("Package.hi");
         let bytes = vec![0x42; 131_073];
@@ -16813,13 +16813,30 @@ pub(crate) mod tests {
         };
         let names = (0..17).map(|i| format!("Home{i}")).collect::<Vec<_>>();
         let (products, packages) = make_products(&names);
-        let target = Arc::new(testing::prepare(package_program("Target")).unwrap());
+        let targets = names
+            .iter()
+            .map(|name| Arc::new(testing::prepare(package_program(name)).unwrap()))
+            .collect::<Vec<_>>();
+        let expected_digest = sha(&bytes);
         let observed = crate::recovery_artifacts::package_interface_io;
         let before = observed();
         let mut admission = PackageInterfaceValidation::default();
-        let target_interfaces =
-            certify_target_package_interfaces_with_validation(&target, &packages, &mut admission)
-                .unwrap();
+        for target in &targets {
+            let selected = certify_target_package_interfaces_with_validation(
+                target,
+                &packages,
+                &mut admission,
+            )
+            .unwrap();
+            assert!(selected.matches_target(target));
+            assert_eq!(
+                selected.interface_digest("package-unit", "Package.Module"),
+                Some(expected_digest)
+            );
+        }
+        let after_selection = observed();
+        assert_eq!(after_selection.0 - before.0, 1);
+        assert_eq!(after_selection.1 - before.1, bytes.len() as u64);
         let view = crate::declaration_context::certified_product_artifact_view_with_validation(
             producer,
             &products,
@@ -16854,10 +16871,7 @@ pub(crate) mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(actual_roles, expected_roles);
         assert_eq!(descriptors.len(), expected_roles.len());
-        assert!(target_interfaces.matches_target(&target));
-        let after = observed();
-        assert_eq!(after.0 - before.0, 1);
-        assert_eq!(after.1 - before.1, bytes.len() as u64);
+        assert_eq!(observed(), after_selection);
         assert_eq!(admission.work().read_bytes, bytes.len() as u64);
         assert_eq!(admission.work().hash_bytes, bytes.len() as u64);
         assert!(
@@ -16874,74 +16888,58 @@ pub(crate) mod tests {
             "a captured path does not confer another producer's authority"
         );
 
-        // The former per-original validation shape rereads this same demanded
-        // package seventeen times. Shared admission must remain sensitive to it.
+        // Independently selected targets each validate the same mutable path.
         let before = observed();
-        for product in &products {
-            crate::artifact_inventory::ArtifactEntry::original(producer, product.clone()).unwrap();
+        for target in &targets {
+            let selected = certify_target_package_interfaces_with_validation(
+                target,
+                &packages,
+                &mut PackageInterfaceValidation::default(),
+            )
+            .unwrap();
+            assert!(selected.matches_target(target));
         }
         let after = observed();
-        assert_eq!(after.0 - before.0, products.len() as u64);
+        assert_eq!(after.0 - before.0, targets.len() as u64);
         assert_eq!(
             after.1 - before.1,
-            products.len() as u64 * bytes.len() as u64
+            targets.len() as u64 * bytes.len() as u64
         );
-
-        // Another admission must really open/read even unchanged package bytes.
-        let before = observed();
-        let mut next = PackageInterfaceValidation::default();
-        crate::declaration_context::certified_product_artifact_view_with_validation(
-            producer,
-            &products,
-            &[],
-            &[],
-            None,
-            crate::artifact_inventory::NativeArtifactDemand::AllGroups,
-            &mut next,
-        )
-        .unwrap();
-        let after = observed();
-        assert_eq!(after.0 - before.0, 1);
-        assert_eq!(after.1 - before.1, bytes.len() as u64);
-        assert_eq!(next.work().read_bytes, bytes.len() as u64);
 
         let replacement = root.path().join("replacement.hi");
         std::fs::write(&replacement, vec![0x43; bytes.len()]).unwrap();
         std::fs::rename(replacement, &path).unwrap();
         let before = observed();
         let mut changed = PackageInterfaceValidation::default();
-        assert!(
-            crate::declaration_context::certified_product_artifact_view_with_validation(
-                producer,
-                &products,
-                &[],
-                &[],
-                None,
-                crate::artifact_inventory::NativeArtifactDemand::AllGroups,
-                &mut changed,
-            )
-            .is_err()
-        );
+        let inherited =
+            inherited_package_witnesses_with_validation(&products, &mut changed).unwrap();
+        assert_eq!(inherited, packages);
+        assert_eq!(observed(), before);
+
+        let mut current = PackageInterfaceValidation::default();
+        assert!(matches!(
+            certify_target_package_interfaces_with_validation(&targets[0], &packages, &mut current),
+            Err(CertificationError::CapturedModulePayload(
+                crate::recovery_artifacts::RecoveryArtifactError::DigestMismatch(rejected),
+            )) if rejected == path
+        ));
         let after = observed();
         assert_eq!(after.0 - before.0, 1);
         assert_eq!(after.1 - before.1, bytes.len() as u64);
-        assert_eq!(changed.work().read_bytes, bytes.len() as u64);
+        assert_eq!(current.work().read_bytes, bytes.len() as u64);
 
-        let (replacement_products, _) = make_products(&["Replacement".into()]);
+        let (_, replacement_packages) = make_products(&["Replacement".into()]);
         let before = observed();
-        assert!(
-            crate::declaration_context::certified_product_artifact_view_with_validation(
-                producer,
-                &replacement_products,
-                &[],
-                &[],
-                None,
-                crate::artifact_inventory::NativeArtifactDemand::AllGroups,
+        assert!(matches!(
+            certify_target_package_interfaces_with_validation(
+                &targets[0],
+                &replacement_packages,
                 &mut admission,
-            )
-            .is_err(),
-            "the same path with a different expected digest cannot reuse a capture"
-        );
+            ),
+            Err(CertificationError::CapturedModulePayload(
+                crate::recovery_artifacts::RecoveryArtifactError::DigestMismatch(rejected),
+            )) if rejected == path
+        ));
         assert_eq!(observed(), before);
     }
 
