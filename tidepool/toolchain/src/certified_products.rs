@@ -16455,7 +16455,7 @@ pub(crate) mod tests {
                         serde_json::json!({
                             "sample": sample, "product_sha256": packet.product_sha256,
                             "reuse_enabled": bodies.is_some(),
-                            "reused_groups": work.get(crate::host_work::HostWorkCounter::WorldProjectedGroupReuse),
+                            "reused_groups": work.snapshot().get(crate::host_work::HostWorkCounter::WorldProjectedGroupReuse),
                             "before_rss_kib": before_rss_kib, "decoded_rss_kib": decoded_rss_kib, "released_rss_kib": released_rss_kib,
                             "package_sha256": packet.package_sha256, "modules": packet.modules,
                             "groups": packet.groups, "product_bytes": packet.product_bytes,
@@ -34930,7 +34930,9 @@ pub(crate) mod tests {
         let observed = crate::host_work::HostWorkObservation::new();
         let missing = observed.scope(|| decode(&[]));
         assert_eq!(
-            observed.get(crate::host_work::HostWorkCounter::WorldProjectedGroupReuse),
+            observed
+                .snapshot()
+                .get(crate::host_work::HostWorkCounter::WorldProjectedGroupReuse),
             2
         );
         let missing_source = crate::artifacts::admit_compiler_source(
@@ -34946,7 +34948,9 @@ pub(crate) mod tests {
         ));
         let parsed = observed.scope(|| decode(&empty_package_bundle()));
         assert_eq!(
-            observed.get(crate::host_work::HostWorkCounter::WorldProjectedGroupReuse),
+            observed
+                .snapshot()
+                .get(crate::host_work::HostWorkCounter::WorldProjectedGroupReuse),
             4
         );
         assert!(matches!(
