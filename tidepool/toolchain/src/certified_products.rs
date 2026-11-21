@@ -38848,11 +38848,24 @@ None,
         let value = dictionary_receipt(&value);
         let mut encoded = Vec::new();
         ciborium::ser::into_writer(&value, &mut encoded).unwrap();
+        // The fixture selects one target with zero package roots. The stage
+        // identity still commits to that target under the version-2 transcript.
+        let package_stage = value_array([
+            Value::Integer(2.into()),
+            value_array([]),
+            value_array([value_array([value_text("target"), value_array([])])]),
+            value_array([]),
+            value_array([]),
+            value_array([]),
+        ]);
         assert_eq!(
             decode_receipt(&encoded).unwrap(),
             CertifiedReceipt {
                 package_products: Vec::new(),
-                package_links: PackageLinks::empty(),
+                package_links: PackageLinks {
+                    stage_id: sha(&receipt_bytes(&package_stage)),
+                    ..PackageLinks::empty_for_target("target")
+                },
                 source_recipe: WorkerExecutionSource::Ordinary,
                 finalization: fixture_finalization(None, &vec![accepted.clone()]),
                 modules: vec![accepted],
