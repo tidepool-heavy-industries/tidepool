@@ -35,7 +35,7 @@ import Tidepool.ExecutionProjection
   ( PreparedReachability(..), ProjectionContext(..), PreparedReachUpdate(..), updatePreparedReachability, preparedReachabilityAfter
   , PreparedReferenceWorklist, emptyPreparedReferenceWorklist, discoverPreparedReferences
   , ReferenceFact, emptyPreparedReachability
-  , preparedModuleReachFacts, preparedModuleReferenceFacts, prepareHomeSeedIndex, indexedPreparedSeedUniques
+  , preparedModuleRecoveryFacts, prepareHomeSeedIndex, indexedPreparedSeedUniques
   , preparedTargetReferences, preparedRootIdentity, topBinders )
 import Tidepool.ExecutionSchema (SymbolIdentity)
 import Tidepool.FatIface
@@ -210,8 +210,7 @@ newPreparedRecoveryUsing :: Maybe PackagePreparationContext -> (SymbolIdentity -
 newPreparedRecoveryUsing packages checkDependency reuse executor demand env cache ownerCache bodyCache baseContext home initialRoots = do
   timing <- readTimingEnabled
   checking <- isJust <$> lookupEnv "TIDEPOOL_RECOVERY_CHECK"
-  let factsOf prepared =
-        (preparedModuleReferenceFacts baseContext prepared, preparedModuleReachFacts baseContext prepared)
+  let factsOf = preparedModuleRecoveryFacts baseContext
       homeFacts = [(prepared, factsOf prepared) | prepared <- home]
       homeSeedIndex = prepareHomeSeedIndex home
       definingEnvironment owner = case packages of

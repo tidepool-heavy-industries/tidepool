@@ -827,6 +827,33 @@ verifyStrictReachBenchmark context home package = do
     ++ " external=" ++ show (Set.size names) ++ " cardinality-probes-ms=" ++ show [probeMs, probeAgainMs]
     ++ " strict-updates-ms=" ++ show [strictMs, strictAgainMs])
 
+-- Both members share a recovery group. A generation cuts precisely the
+-- selected member's body while the original first binder still names the group.
+verifyRecursiveMemberCut :: ProjectionContext -> PreparedModule -> IO ()
+verifyRecursiveMemberCut context prepared = do
+  let name = occNameString . nameOccName . varName
+      marker binder = if name binder == "takeFirst" then "fst" else "snd"
+      groups = [map fst pairs | (Stg.StgTopLifted (Stg.StgRec pairs), _) <- pmBindings prepared
+               , Set.fromList (map (name . fst) pairs) == Set.fromList ["takeFirst", "takeSecond"]]
+  (first, second) <- case groups of
+    [[a,b]] -> pure (a,b)
+    _ -> fail "missing mutually recursive source binders"
+  let observations selected = do
+        let (references, reach) = Projection.preparedModuleRecoveryFacts selected prepared
+        group <- maybe (fail "recursive group lost its first binder key") pure
+          (Map.lookup (getKey (varUnique first)) references)
+        firstEdges <- maybe (fail "missing first recursive top") pure (lookup first reach)
+        secondEdges <- maybe (fail "missing second recursive top") pure (lookup second reach)
+        pure (Set.fromList [name binder | fact <- group, let binder = Projection.referenceBinder fact
+                            , name binder `elem` ["fst","snd"]], firstEdges, secondEdges)
+  (whole, firstEdges, secondEdges) <- observations context
+  assert (whole == Set.fromList ["fst","snd"] && varUnique second `elem` firstEdges
+    && varUnique first `elem` secondEdges) "uncut recursive group lacks its distinct dependencies"
+  (remaining, cutEdges, siblingEdges) <- observations
+    (context { projectionRetainedGenerations = Map.singleton (preparedRootIdentity first) 11 })
+  assert (remaining == Set.singleton (marker second) && null cutEdges && siblingEdges == secondEdges)
+    "retaining the first recursive binder changed the sibling or leaked the retained body"
+
 -- Generated replacement histories exercise the production reach update owner.
 -- The independent oracle always scans the current adjacency from all roots.
 data ReachOperation = AdmitNode Int [Int] | ReplaceArena [(Int,[Int])] | AddRoot Int
@@ -1329,6 +1356,7 @@ scenario = do
           , projectionTextUnit = selectedText
           }
     closure <- liftIO $ do
+      verifyRecursiveMemberCut context caller
       verifyReferenceHistories context modules
       cache <- newFatIfaceCache
       ownerCache <- newOwnerInterfaceCache
