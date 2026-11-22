@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 -- | Strict bounded prefixes without reserving the entire byte ceiling.
 -- Callers read their limit plus one byte to detect oversized or growing files.
 module Tidepool.BoundedRead
@@ -36,13 +37,11 @@ observeFile (FileObservations reference) path bound = do
   observation <- case previous of
     Just value -> pure value
     Nothing -> do
-      bytes <- maybe (BS.readFile path) (readFileAtMost path . (+ 1)) bound
-      let count = BS.length bytes
-          sha = concatMap byteHex (BS.unpack (SHA.hash bytes))
-      when (maybe False (count >) bound)
-        (fail "exact scope artifact exceeds its byte bound")
+      (digest,count) <- withBinaryFile path ReadMode $ \handle ->
+        hashContents handle SHA.init 0
+      let sha = concatMap byteHex (BS.unpack digest)
+          value = FileObservation sha count
       _ <- evaluate (length sha)
-      let value = FileObservation sha count
       modifyIORef' reference (Map.insert path value)
       timing <- readTimingEnabled
       emitCount timing ("hash_bytes.observed_file." ++ sha) (fromIntegral count)
@@ -50,8 +49,21 @@ observeFile (FileObservations reference) path bound = do
   when (maybe False (observedByteCount observation >) bound)
     (fail "exact scope artifact exceeds its byte bound")
   pure observation
-  where byteHex byte = let digits = showHex byte ""
-                      in replicate (2 - length digits) '0' ++ digits
+  where
+    -- Read one extra byte at a finite limit, including when the limit is zero.
+    -- Publication needs the digest and length, so consume each chunk once.
+    hashContents handle !context !count = do
+      let room = maybe maxBound id bound - count
+          chunkSize = 32 * 1024
+          requestSize = if room >= chunkSize then chunkSize else max 1 (room + 1)
+      chunk <- BS.hGetSome handle requestSize
+      let size = BS.length chunk
+      when (size > room) (fail "exact scope artifact exceeds its byte bound")
+      if BS.null chunk
+        then pure (SHA.finalize context,count)
+        else hashContents handle (SHA.update context chunk) (count + size)
+    byteHex byte = let digits = showHex byte ""
+                   in replicate (2 - length digits) '0' ++ digits
 
 readFileAtMost :: FilePath -> Int -> IO BS.ByteString
 readFileAtMost path count = withBinaryFile path ReadMode $ \handle ->

@@ -3,6 +3,8 @@ module BoundedReadTest (boundedReadChecks) where
 import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM_, unless)
 import Data.ByteString qualified as BS
+import Crypto.Hash.SHA256 qualified as SHA
+import Numeric (showHex)
 import System.Directory (getTemporaryDirectory, removeFile)
 import System.IO (hClose, hIsClosed, openBinaryTempFile, IOMode(ReadMode), withBinaryFile)
 import Tidepool.BoundedRead (hGetAtMost, readFileAtMost, FileObservation(..), withFileObservations, observeFile)
@@ -45,6 +47,11 @@ boundedReadChecks = do
       BS.writeFile path payload
       withFileObservations $ \observations -> do
         original <- observeFile observations path (Just (BS.length payload))
+        let expectedDigest = concatMap (\byte -> case showHex byte "" of
+              [digit] -> ['0',digit]
+              digits -> digits) (BS.unpack (SHA.hash payload))
+        unless (observedSha256 original == expectedDigest)
+          (fail "streamed observation differs from the whole-file SHA-256")
         unless (observedByteCount original == BS.length payload)
           (fail "file observation lost its exact byte count")
         -- The same proof can impose a stricter role bound on its observation.
