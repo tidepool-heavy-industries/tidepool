@@ -34,88 +34,46 @@ pub enum ModuleOfferEligibility {
     FinalStage,
 }
 
-enum RowIndex {
-    Validation(BTreeSet<DigestBytes>),
-    Candidate {
-        rows: BTreeMap<DigestBytes, Row>,
-        retained_work: usize,
-    },
+/// The optional index has its own retention allowance. Reaching that limit
+/// discards the partial candidate while mandatory stage validation continues.
+struct CandidateRows {
+    rows: BTreeMap<DigestBytes, Row>,
+    remaining: usize,
 }
 
-impl RowIndex {
+impl CandidateRows {
     fn new(
         eligibility: ModuleOfferEligibility,
-        req: &ProgramRequirements,
-        count: usize,
-        budget: &mut OperationBudget,
-    ) -> Result<Self, ParseError> {
-        match eligibility {
-            ModuleOfferEligibility::IntermediateStage => {
-                budget.reserve_index::<DigestBytes>(count)?;
-                Ok(Self::Validation(BTreeSet::new()))
-            }
-            ModuleOfferEligibility::FinalStage => {
-                budget.reserve_index::<(DigestBytes, Row)>(count)?;
-                Ok(Self::Candidate {
-                    rows: BTreeMap::new(),
-                    retained_work: retention_policy_bytes(req),
-                })
-            }
-        }
-    }
-
-    fn has_digest(&self, digest: &DigestBytes) -> bool {
-        match self {
-            Self::Validation(digests) => digests.contains(digest),
-            Self::Candidate { rows, .. } => rows.contains_key(digest),
-        }
-    }
-
-    fn insert(&mut self, digest: DigestBytes, row: &Row) {
-        match self {
-            Self::Validation(digests) => {
-                digests.insert(digest);
-            }
-            Self::Candidate {
-                rows,
-                retained_work,
-            } => {
-                // Hash, canonical size and equality each charge a pass over
-                // existing bytes without retaining another copy.
-                let resident_work = row
-                    .validation_work
-                    .saturating_sub(row.product.framing().len().saturating_mul(3));
-                *retained_work = retained_work
-                    .saturating_add(resident_work)
-                    .saturating_add(std::mem::size_of::<(DigestBytes, Row, [usize; 4])>());
-                rows.insert(digest, row.clone());
-            }
-        }
-    }
-
-    fn pending_offer(
-        self,
         requirements: &ProgramRequirements,
-        limits: InventoryDecodeLimits,
-        retention_limit: usize,
-    ) -> Option<ModuleProductOffer> {
-        let Self::Candidate {
-            rows,
-            retained_work,
-        } = self
-        else {
+        row_count: usize,
+        limit: usize,
+    ) -> Option<Self> {
+        if eligibility == ModuleOfferEligibility::IntermediateStage || row_count == 0 {
             return None;
+        }
+        let index_bytes =
+            row_count.checked_mul(std::mem::size_of::<(DigestBytes, Row, [usize; 4])>())?;
+        let remaining = limit
+            .checked_sub(retention_policy_bytes(requirements))?
+            .checked_sub(index_bytes)?;
+        Some(Self {
+            rows: BTreeMap::new(),
+            remaining,
+        })
+    }
+
+    fn try_insert(&mut self, digest: DigestBytes, row: &Row) -> bool {
+        // Hash, canonical size and equality each charge a pass over existing
+        // bytes without retaining another copy.
+        let resident_work = row
+            .validation_work
+            .saturating_sub(row.product.framing().len().saturating_mul(3));
+        let Some(remaining) = self.remaining.checked_sub(resident_work) else {
+            return false;
         };
-        // Optional future metadata has its own cap. Current accounting carries
-        // through package and receipt validation.
-        let generation = (!rows.is_empty() && retained_work <= retention_limit).then(|| {
-            Arc::new(Generation {
-                requirements: requirements.clone(),
-                limits,
-                rows,
-            })
-        });
-        Some(ModuleProductOffer(generation))
+        self.remaining = remaining;
+        self.rows.insert(digest, row.clone());
+        true
     }
 }
 
@@ -184,7 +142,10 @@ impl ModuleProductOffer {
             return Err(malformed("extra module pack bodies"));
         }
         budget.reserve::<FramedModuleProduct>(entries.len())?;
-        let mut index = RowIndex::new(eligibility, requirements, entries.len(), budget)?;
+        budget.reserve_index::<DigestBytes>(entries.len())?;
+        let mut digests = BTreeSet::new();
+        let mut candidate =
+            CandidateRows::new(eligibility, requirements, entries.len(), retention_limit);
         budget.reserve_index::<(&str, &str)>(entries.len())?;
         let mut owners = BTreeSet::new();
         let mut products = Vec::with_capacity(entries.len());
@@ -202,7 +163,7 @@ impl ModuleProductOffer {
                     entry.unit, entry.module
                 )));
             }
-            if index.has_digest(&entry.digest) {
+            if !digests.insert(entry.digest) {
                 return Err(malformed("duplicate module manifest digest"));
             }
             budget.charge(1)?; // one logical pack position, including hits
@@ -234,11 +195,25 @@ impl ModuleProductOffer {
             if row.product.unit != entry.unit || row.product.module != entry.module {
                 return Err(malformed("module body owner differs from manifest"));
             }
-            index.insert(entry.digest, &row);
+            if let Some(pending) = &mut candidate {
+                if !pending.try_insert(entry.digest, &row) {
+                    candidate = None;
+                }
+            }
             products.push(row.product);
         }
         bodies.finish()?;
-        let next = Mutex::new(index.pending_offer(requirements, limits, retention_limit));
+        let next = Mutex::new(
+            (eligibility == ModuleOfferEligibility::FinalStage).then(|| {
+                ModuleProductOffer(candidate.map(|candidate| {
+                    Arc::new(Generation {
+                        requirements: requirements.clone(),
+                        limits,
+                        rows: candidate.rows,
+                    })
+                }))
+            }),
+        );
         Ok(WorldModuleProducts {
             products,
             operation: Arc::clone(operation),
