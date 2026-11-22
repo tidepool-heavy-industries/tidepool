@@ -1044,6 +1044,7 @@ fn world_prepare_command(root: &Path) -> ExtractCmd {
             slots: Vec::new(),
             directory: root.join("operation"),
             output: root.join("prepared"),
+            row_offer: Vec::new(),
         })
         .unwrap();
     command

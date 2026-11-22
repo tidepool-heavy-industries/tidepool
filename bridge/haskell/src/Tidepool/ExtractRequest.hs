@@ -163,6 +163,7 @@ data WorldCellPrepareRequest = WorldCellPrepareRequest
   , worldCellPrepareSlots :: [(Word64,PlannedCellSlot)]
   , worldCellPrepareDirectory :: FilePath
   , worldCellPrepareOutput :: FilePath
+  , worldCellPrepareRowOffer :: [(BS.ByteString,Word64)]
   } deriving (Eq, Show)
 
 validWorldCellRecipe :: WorldCellRecipe -> Bool
@@ -203,7 +204,10 @@ validWorldCellPrepareRequest request = validWorldIdentity (worldCellPrepareIdent
   && all validSlot (map snd slots)
   && Set.size (Set.fromList owners) == length owners
   && all validWorldCellPath [worldCellPrepareDirectory request,worldCellPrepareOutput request]
+  && all (\(digest,bytes) -> BS.length digest == 32 && bytes > 0 && bytes <= 64 * 1024 * 1024) rowOffer
+  && and (zipWith (\a b -> fst a < fst b) rowOffer (drop 1 rowOffer))
   where
+    rowOffer = worldCellPrepareRowOffer request
     slots = worldCellPrepareSlots request
     owners = concatMap (owner . snd) slots
     owner slot = case slot of
@@ -911,7 +915,11 @@ workerRequestFlag = "--worker-request-v" ++ show workerRequestVersion
 
 -- The launcher flag and byte framing describe the same grammar version.
 workerRequestVersion :: Int
-workerRequestVersion = 31
+workerRequestVersion = 32
+
+-- The daemon bounds the cwd and all argv payload bytes before reading their frames.
+maxWorkerArgvBytes :: Int
+maxWorkerArgvBytes = 16 * 1024 * 1024
 
 workerRequestMagic :: BS.ByteString
 workerRequestMagic = TE.encodeUtf8 (T.pack ("TPREQ" ++ replicate (3 - length version) '0' ++ version))
@@ -926,6 +934,8 @@ workerRequestFromArgv :: [String] -> Either String (Maybe WorkerRequest)
 workerRequestFromArgv [] = Right Nothing
 workerRequestFromArgv [flag] | flag == workerRequestFlag = Left (workerRequestFlag ++ ": payload is required")
 workerRequestFromArgv [flag, payload]
+  | flag == workerRequestFlag && not (null (drop (maxWorkerArgvBytes - length flag) payload)) =
+      Left "worker request: payload exceeds request frame limit"
   | flag == workerRequestFlag = do
       (workload, jobs, capabilities, fields) <- decodeHex payload >>= decodeRequest
       validateExactInputsFields fields
@@ -1057,6 +1067,8 @@ encodeField field = case field of
     <> worldCellPrepareAdmission request <> putU64 (worldCellPrepareDefiningScope request)
     <> putU32 (length (worldCellPrepareSlots request)) <> foldMap encodeWorldCellSlot (worldCellPrepareSlots request)
     <> textFrame (worldCellPrepareDirectory request) <> textFrame (worldCellPrepareOutput request)
+    <> putU32 (length (worldCellPrepareRowOffer request))
+    <> BS.concat [digest <> putU64 bytes | (digest,bytes) <- worldCellPrepareRowOffer request]
   WorldQuery request -> BS.singleton 58
     <> textFrame (worldQueryIdentity request) <> textFrame (worldQueryRealization request)
     <> encodeWorldQueryQuestion (worldQueryQuestion request) <> textFrame (worldQueryOutput request)
@@ -1320,8 +1332,9 @@ pField bytes = do
       (slots,f) <- pCellList 10000 9 pWorldCellSlot afterScope
       (directory,g) <- pCellText 65536 f
       (output,h) <- pCellText 65536 g
-      let request = WorldCellPrepareRequest root reference recipe operand plan admission definingScope slots directory output
-      if validWorldCellPrepareRequest request then Right (WorldCellPrepare request,h)
+      (rowOffer,remaining) <- pCellList (maxWorkerArgvBytes `div` (2 * 40)) 40 pRowOfferEntry h
+      let request = WorldCellPrepareRequest root reference recipe operand plan admission definingScope slots directory output rowOffer
+      if validWorldCellPrepareRequest request then Right (WorldCellPrepare request,remaining)
         else Left "worker request: invalid held world cell preparation"
     45 -> retired tag
     _  -> Left ("worker request: unknown field tag " ++ show tag)
@@ -1361,6 +1374,12 @@ pWorldCellRecipe bytes = do
     (body,rest) <- pCellText (2 * 1024 * 1024) next
     Right ((kind,body),rest)) b
   Right (WorldCellRecipe source template templates,c)
+
+pRowOfferEntry :: Parser (BS.ByteString,Word64)
+pRowOfferEntry bytes = do
+  let (digest,afterDigest) = BS.splitAt 32 bytes
+  (size,remaining) <- pWord64 afterDigest
+  pure ((digest,size),remaining)
 
 pWorldCellSlot :: Parser (Word64,PlannedCellSlot)
 pWorldCellSlot bytes = do
@@ -1429,11 +1448,12 @@ pMaybeText bytes = do
     _ -> Left ("worker request: unknown optional-text tag " ++ show tag)
 
 pN :: Int -> Parser a -> Parser [a]
-pN 0 _ bytes = Right ([], bytes)
-pN count parser bytes = do
-  (value, rest) <- parser bytes
-  (values, trailing) <- pN (count - 1) parser rest
-  Right (value : values, trailing)
+pN count parser = go count []
+  where
+    go 0 acc bytes = Right (reverse acc,bytes)
+    go n acc bytes = do
+      (value,rest) <- parser bytes
+      go (n - 1) (value : acc) rest
 
 pWord8 :: Parser Word8
 pWord8 bytes = case BS.uncons bytes of

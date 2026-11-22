@@ -3347,7 +3347,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 let slots = (if null imports then [] else [(0,PlannedPrologue 161)])
                       ++ [(fromIntegral (ordinal-1),PlannedDeclaration 162),(fromIntegral ordinal,PlannedExpression)]
                     question = WorldCellPrepareRequest (worldInputsIdentity selectedFacts) reference recipe (Just repackedOperand)
-                      plan (BS.replicate 32 25) 161 slots directory (directory </> "prepared.cbor")
+                      plan (BS.replicate 32 25) 161 slots directory (directory </> "prepared.cbor") []
                 when (label == "plain" && alias == "input") $ do
                   let refuseOperand selected expected = do
                         rejectedArgs <- decodeWorldArgs [WorldCellPrepare question
@@ -3458,7 +3458,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 >=> finishCompletion) runBoundWorldCellPlan
               let question = WorldCellPrepareRequest (worldInputsIdentity memoFacts) memoReference recipe Nothing plan
                     (BS.replicate 32 24) 141 [(0,PlannedPrologue 141),(1,PlannedDeclaration 142),(2,PlannedBind 143)]
-                    directory (directory </> "prepared.cbor")
+                    directory (directory </> "prepared.cbor") []
               args <- decodeWorldArgs [WorldCellPrepare question]
               selectedPrefix <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
                 (completed,counters,diagnostics) <- captureDiagnosticsWithCounters
@@ -4007,7 +4007,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
               else PlannedDeclaration (generation+fromIntegral ordinal))
             else fail "nominal TYPE probe unexpectedly contains an executable item"
       let question = WorldCellPrepareRequest (worldInputsIdentity facts) reference recipe operand plan
-            (BS.replicate 32 23) generation slots directory (directory </> "prepared.cbor")
+            (BS.replicate 32 23) generation slots directory (directory </> "prepared.cbor") []
       args <- decodeWorldArgs [WorldCellPrepare question]
       (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
         admitted <- boundWorldCellPreparation request >>= either throwIO pure
@@ -4303,7 +4303,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         (WorldCellPlanRequest identity reference recipe Nothing (directory </> "plan.cbor"))]
       plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
       let question = WorldCellPrepareRequest identity reference recipe Nothing plan (BS.replicate 32 31)
-            901 [(0,PlannedPrologue 901),(1,PlannedDeclaration 902)] directory (directory </> "prepared.cbor")
+            901 [(0,PlannedPrologue 901),(1,PlannedDeclaration 902)] directory (directory </> "prepared.cbor") []
           frontend = "world.cell.source_frontends.main:SourceCoordinateFamily"
           dependentFrontend = "world.cell.source_frontends.main:SourceCoordinateDependent"
           startupCounters = ["world.startup_candidates.available","world.startup_candidates.selected"
@@ -4423,7 +4423,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
               ,(2,PlannedDeclaration (generation+2)),(3,PlannedBind (generation+3))]
             else [(0,PlannedPrologue generation),(1,PlannedDeclaration (generation+1)),(2,PlannedBind (generation+2))]
           question = WorldCellPrepareRequest identity reference recipe Nothing plan (BS.replicate 32 29)
-            generation slots directory (directory </> "prepared.cbor")
+            generation slots directory (directory </> "prepared.cbor") []
       args <- decodeWorldArgs [WorldCellPrepare question]
       (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
         completions <- prepareWorldCell request
@@ -4667,7 +4667,7 @@ worldTransportRelease = withCapturedWorldContext $ \handles work producer profil
             >=> finishCompletion) runBoundWorldCellPlan
           let question = WorldCellPrepareRequest identity reference recipe Nothing plan
                 (BS.replicate 32 48) 18 [(0,PlannedDeclaration 148)]
-                (work </> "released") (work </> "released.cbor")
+                (work </> "released") (work </> "released.cbor") []
           args <- decodeWorldArgs [WorldCellPrepare question]
           (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
             >=> finishCompletion) $ \request -> do
@@ -4727,7 +4727,7 @@ worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer p
         unless (reference /= oldReference) (fail "reacquisition reused the old physical realization")
         let question = WorldCellPrepareRequest identity reference recipe Nothing plan
               (BS.replicate 32 47) 17 [(0,PlannedDeclaration 147)]
-              (work </> "reacquired") (work </> "reacquired.cbor")
+              (work </> "reacquired") (work </> "reacquired.cbor") []
         grant <- either fail pure (compilerExecutionGrant 2)
         (withCompilerExecutor (const (pure ())) grant >=> finishCompletion) $ \executor -> do
           let refuse expected changed = do
@@ -4824,7 +4824,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
             let nameSlots = [(0,PlannedPrologue 91),(1,PlannedExpression)
                   ,(2,PlannedBind 93),(3,PlannedExpression)]
                 namesPrepare = WorldCellPrepareRequest identity reference nameRecipe Nothing namesBytes
-                  (BS.replicate 32 8) 17 nameSlots (work </> "expression-names") (work </> "expression-names.cbor")
+                  (BS.replicate 32 8) 17 nameSlots (work </> "expression-names") (work </> "expression-names.cbor") []
             grant <- either fail pure (compilerExecutionGrant 2)
             (withCompilerExecutor (const (pure ())) grant >=> finishCompletion) $ \executor -> do
               let wrong = namesPrepare {worldCellPrepareSlots=[(ordinal,case slot of
@@ -4884,7 +4884,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
             let renderedPrepare = WorldCellPrepareRequest identity reference renderedRecipe Nothing renderedBytes
                   (BS.replicate 32 10) 17
                   [(ordinal,PlannedExpression) | ordinal <- [0..2]]
-                  (work </> "rendered-expression-names") (work </> "rendered-expression-names.cbor")
+                  (work </> "rendered-expression-names") (work </> "rendered-expression-names.cbor") []
             renderedPrepareArgs <- decodeWorldArgs [WorldCellPrepare renderedPrepare]
             (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest renderedPrepareArgs) >=> finishCompletion) $ \request -> do
               admitted <- boundWorldCellPreparation request >>= either (fail . show) pure
@@ -4937,7 +4937,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
               liftIO (pure [(0, PlannedBind 1)])
             let directory = work </> "cell-admission"
                 prepareRequest = WorldCellPrepareRequest identity reference recipe Nothing planBytes
-                  (BS.replicate 32 7) 17 slots directory (directory </> "prepared.cbor")
+                  (BS.replicate 32 7) 17 slots directory (directory </> "prepared.cbor") []
             createDirectoryIfMissing True directory
             prepareArgs <- decodeWorldArgs [WorldCellPrepare prepareRequest]
             (validated,displacedLog) <- captureDiagnostics $
@@ -5154,7 +5154,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                       ownPlanBytes <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest ownPlanArgs) >=> finishCompletion)
                         runBoundWorldCellPlan
                       let ownPrepare = WorldCellPrepareRequest identity reference ownRecipe Nothing ownPlanBytes
-                            (BS.replicate 32 9) 17 caseSlots ownDirectory (ownDirectory </> "prepared.cbor")
+                            (BS.replicate 32 9) 17 caseSlots ownDirectory (ownDirectory </> "prepared.cbor") []
                       ownArgs <- decodeWorldArgs [WorldCellPrepare ownPrepare]
                       (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest ownArgs) >=> finishCompletion) $ \request -> do
                         completions <- prepareWorldCell request >>= either
@@ -5605,7 +5605,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
             args <- decodeWorldArgs [WorldCellPrepare (WorldCellPrepareRequest identity acrossReference
               acrossRecipe Nothing acrossBytes (BS.replicate 32 44) 17
               [(0,PlannedPrologue 143),(1,PlannedExpression)]
-              (work </> "across-end") (work </> "across-end.cbor"))]
+              (work </> "across-end") (work </> "across-end.cbor") [])]
             (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
               >=> finishCompletion) $ \request ->
                 boundWorldCellPreparation request >>= either (fail . show) (const (pure ()))
@@ -5632,7 +5632,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   >=> finishCompletion) runBoundWorldCellPlan
                 prepareArgs <- decodeWorldArgs [WorldCellPrepare (WorldCellPrepareRequest identity reference
                   cancellationRecipe Nothing bytes (BS.replicate 32 45) 17 [(0,PlannedBind 145)]
-                  (work </> "cancellation-native") (work </> "cancellation-native.cbor"))]
+                  (work </> "cancellation-native") (work </> "cancellation-native.cbor") [])]
                 (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest prepareArgs)
                   >=> finishCompletion) $ \request -> do
                     completed <- prepareWorldCell request >>= either (fail . show) pure

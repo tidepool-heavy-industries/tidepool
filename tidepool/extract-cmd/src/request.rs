@@ -3,8 +3,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(crate) const WORKER_REQUEST_FLAG: &str = "--worker-request-v31";
-const MAGIC: &[u8; 8] = b"TPREQ031";
+pub(crate) const WORKER_REQUEST_FLAG: &str = "--worker-request-v32";
+const MAGIC: &[u8; 8] = b"TPREQ032";
 
 /// A probe flag deliberately outside the versioned request grammar above: it
 /// asks a worker binary to print the request flag it was built against and
@@ -426,6 +426,10 @@ impl PlannedCellSlot {
     }
 }
 
+const ROW_OFFER_ENTRY_BYTES: usize = 32 + 8;
+// A singleton prepared module cannot exceed the production inventory's module byte allowance.
+const MAX_OFFERED_MODULE_BYTES: u64 = 64 << 20;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldCellPrepareRequest {
     pub world: String,
@@ -438,6 +442,8 @@ pub struct WorldCellPrepareRequest {
     pub slots: Vec<(u64, PlannedCellSlot)>,
     pub directory: PathBuf,
     pub output: PathBuf,
+    /// Prior verified module bodies the receiver has pinned for this request.
+    pub row_offer: Vec<([u8; 32], u64)>,
 }
 
 impl WorldCellPrepareRequest {
@@ -446,7 +452,7 @@ impl WorldCellPrepareRequest {
     }
 
     pub fn validate_transport(&self) -> Result<(), ProtocolError> {
-        Self::validate_borrowed(
+        let max_rows = Self::row_offer_capacity(
             &self.world,
             Some(&self.realization),
             &self.recipe,
@@ -455,12 +461,23 @@ impl WorldCellPrepareRequest {
             self.slots.iter().map(|(ordinal, slot)| (*ordinal, *slot)),
             &self.directory,
             &self.output,
-        )
+            Path::new(""),
+        )?;
+        if self.row_offer.len() > max_rows
+            || self
+                .row_offer
+                .iter()
+                .any(|(_, len)| !(1..=MAX_OFFERED_MODULE_BYTES).contains(len))
+            || self.row_offer.windows(2).any(|rows| rows[0].0 >= rows[1].0)
+        {
+            return Err(ProtocolError::InvalidWorldCell);
+        }
+        Ok(())
     }
 
-    /// Bound the complete request frame before copying caller-owned source.
-    /// Only the bounded generation sets allocate; source and receipt are borrowed.
-    pub fn validate_borrowed(
+    /// Validate the mandatory fields and bound the optional row count before taking a pin.
+    /// The physical envelope charges the cwd, request flag and hex expansion of every row.
+    pub fn row_offer_capacity(
         world: &str,
         realization: Option<&WorldRealizationRef>,
         recipe: &WorldCellRecipe,
@@ -469,7 +486,8 @@ impl WorldCellPrepareRequest {
         slots: impl IntoIterator<Item = (u64, PlannedCellSlot)>,
         directory: &Path,
         output: &Path,
-    ) -> Result<(), ProtocolError> {
+        cwd: &Path,
+    ) -> Result<usize, ProtocolError> {
         if !valid_world_identity(world)
             || !recipe.valid()
             || operand.is_some_and(|operand| !operand.valid())
@@ -501,27 +519,31 @@ impl WorldCellPrepareRequest {
             }
             slot_bytes += 8;
         }
-        check_world_cell_bytes(
-            21 + 1
-                + 4
-                + world.len()
-                + 4
-                + realization.map_or(WorldRealizationRef::MAX_ENCODED_LEN, |reference| {
-                    reference.as_str().len()
-                })
-                + recipe.encoded_len()
-                + 1
-                + operand.map_or(0, WorldCellOperandRequest::encoded_len)
-                + 8
-                + 4
-                + plan.len()
-                + 32
-                + 4
-                + slot_bytes
-                + 4
-                + directory.as_os_str().len()
-                + 4
-                + output.as_os_str().len(),
+        let binary_bytes = 21
+            + 1
+            + 4
+            + world.len()
+            + 4
+            + realization.map_or(WorldRealizationRef::MAX_ENCODED_LEN, |reference| {
+                reference.as_str().len()
+            })
+            + recipe.encoded_len()
+            + 1
+            + operand.map_or(0, WorldCellOperandRequest::encoded_len)
+            + 8
+            + 4
+            + plan.len()
+            + 32
+            + 4
+            + slot_bytes
+            + 4
+            + directory.as_os_str().len()
+            + 4
+            + output.as_os_str().len()
+            + 4; // number of offered rows
+        Ok(
+            remaining_worker_frame_bytes(binary_bytes, cwd.as_os_str().len())?
+                / (2 * ROW_OFFER_ENTRY_BYTES),
         )
     }
 }
@@ -532,15 +554,23 @@ impl WorldCellPrepareRequest {
 // before cloning/encoding/appending bulk source fields. It does not raise or
 // independently copy the daemon's operational receive limit.
 fn check_world_cell_bytes(binary_bytes: usize) -> Result<(), ProtocolError> {
+    remaining_worker_frame_bytes(binary_bytes, 0).map(|_| ())
+}
+
+fn remaining_worker_frame_bytes(
+    binary_bytes: usize,
+    cwd_bytes: usize,
+) -> Result<usize, ProtocolError> {
     let declared = (binary_bytes as u64)
         .checked_mul(2)
         .and_then(|bytes| bytes.checked_add(WORKER_REQUEST_FLAG.len() as u64))
+        .and_then(|bytes| bytes.checked_add(cwd_bytes as u64))
         .unwrap_or(u64::MAX);
     let limit = crate::daemon::MAX_REQUEST_FRAME_BYTES;
     if declared > u64::from(limit) {
         Err(ProtocolError::RequestBudgetExceeded { declared, limit })
     } else {
-        Ok(())
+        Ok((u64::from(limit) - declared) as usize)
     }
 }
 
@@ -1274,6 +1304,11 @@ impl ExtractRequest {
                     }
                     let directory = PathBuf::from(decoder.cell_string(65536)?);
                     let output = PathBuf::from(decoder.cell_string(65536)?);
+                    let count = decoder.count(ROW_OFFER_ENTRY_BYTES)?;
+                    let mut row_offer = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        row_offer.push((decoder.fixed()?, decoder.u64()?));
+                    }
                     Field::WorldCellPrepare(WorldCellPrepareRequest {
                         world,
                         realization,
@@ -1285,6 +1320,7 @@ impl ExtractRequest {
                         slots,
                         directory,
                         output,
+                        row_offer,
                     })
                 }
                 45 => return Err(ProtocolError::RetiredFieldTag(45)),
@@ -1338,6 +1374,11 @@ impl ExtractRequest {
             return Err(ProtocolError::InvalidWorkerArgv);
         }
         let payload = args[1].to_str().ok_or(ProtocolError::NonUtf8Payload)?;
+        let declared = WORKER_REQUEST_FLAG.len().saturating_add(payload.len()) as u64;
+        let limit = crate::daemon::MAX_REQUEST_FRAME_BYTES;
+        if declared > u64::from(limit) {
+            return Err(ProtocolError::RequestBudgetExceeded { declared, limit });
+        }
         Self::decode(&unhex(payload)?)
     }
 
@@ -2231,6 +2272,11 @@ fn encode_field(out: &mut Vec<u8>, field: &Field) {
             }
             push_frame(out, request.directory.as_os_str());
             push_frame(out, request.output.as_os_str());
+            push_u32(out, request.row_offer.len());
+            for (digest, bytes) in &request.row_offer {
+                out.extend_from_slice(digest);
+                out.extend_from_slice(&bytes.to_le_bytes());
+            }
         }
         Field::WorldQuery(request) => {
             out.push(58);
@@ -2988,6 +3034,7 @@ mod tests {
             b"TPREQ021",
             b"TPREQ026",
             b"TPREQ027",
+            b"TPREQ031",
             b"TPREQ028",
             b"TPREQ022",
             b"TPREQ023",
@@ -3344,7 +3391,7 @@ mod tests {
         };
         let mut request = ExtractRequest::default();
         request.world_query(query.clone());
-        let bytes = unhex("5450524551303331000100000001000000010000003a400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37000109000000446174612e4c69737401030000006d617001000000000000000c000000646973706c61792d6f6e6c790a000000616e737765722e62696e").unwrap();
+        let bytes = unhex("5450524551303332000100000001000000010000003a400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37000109000000446174612e4c69737401030000006d617001000000000000000c000000646973706c61792d6f6e6c790a000000616e737765722e62696e").unwrap();
         assert_eq!(request.encode(), bytes);
         let WorldQueryQuestion::PublicInfo(public) = &query.question else {
             panic!("public fixture")
@@ -3458,11 +3505,12 @@ mod tests {
             ],
             directory: "operation".into(),
             output: "prepared.cbor".into(),
+            row_offer: vec![([0x2a; 32], 65537), ([0x7f; 32], 4097)],
         };
         assert!(Arc::ptr_eq(&plan.recipe, &prepare.recipe));
         assert!(Arc::ptr_eq(&plan.recipe, &plan.clone().recipe));
-        let plan_bytes = unhex("5450524551303331000100000001000000010000003b400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72").unwrap();
-        let prepare_bytes = unhex("5450524551303331000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e64207768657265000c000000706c616e2d7265636569707462626262626262626262626262626262626262626262626262626262626262621300000000000000020000000000000000000000020700000000000000010000000000000003090000006f7065726174696f6e0d00000070726570617265642e63626f72").unwrap();
+        let plan_bytes = unhex("5450524551303332000100000001000000010000003b400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72").unwrap();
+        let prepare_bytes = unhex("5450524551303332000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e64207768657265000c000000706c616e2d7265636569707462626262626262626262626262626262626262626262626262626262626262621300000000000000020000000000000000000000020700000000000000010000000000000003090000006f7065726174696f6e0d00000070726570617265642e63626f72020000002a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a01000100000000007f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f0110000000000000").unwrap();
         let mut plan_request = ExtractRequest::default();
         plan_request.world_cell_plan(plan.clone()).unwrap();
         let mut prepare_request = ExtractRequest::default();
@@ -3573,6 +3621,62 @@ mod tests {
                 ProtocolError::InvalidWorldCell
             );
         }
+        for rows in [
+            vec![([1; 32], 1), ([1; 32], 1)],
+            vec![([1; 32], 1), ([1; 32], 2)],
+            vec![([2; 32], 1), ([1; 32], 1)],
+            vec![([1; 32], 0)],
+            vec![([1; 32], MAX_OFFERED_MODULE_BYTES + 1)],
+        ] {
+            let mut invalid = prepare.clone();
+            invalid.row_offer = rows;
+            let mut request = ExtractRequest::default();
+            assert!(request.world_cell_prepare(invalid.clone()).is_err());
+            request.fields.push(Field::WorldCellPrepare(invalid));
+            assert_eq!(
+                ExtractRequest::decode(&request.encode()).unwrap_err(),
+                ProtocolError::InvalidWorldCell
+            );
+        }
+        let mut empty = prepare.clone();
+        empty.row_offer.clear();
+        let mut empty_request = ExtractRequest::default();
+        empty_request.world_cell_prepare(empty.clone()).unwrap();
+        let argv_bytes: usize = empty_request
+            .worker_argv()
+            .iter()
+            .map(|arg| arg.len())
+            .sum();
+        for cwd_bytes in 0..=2 * ROW_OFFER_ENTRY_BYTES {
+            let cwd = "d".repeat(cwd_bytes);
+            let rows = WorldCellPrepareRequest::row_offer_capacity(
+                &empty.world,
+                Some(&empty.realization),
+                &empty.recipe,
+                empty.operand.as_ref(),
+                &empty.plan,
+                empty.slots.iter().copied(),
+                &empty.directory,
+                &empty.output,
+                Path::new(&cwd),
+            )
+            .unwrap();
+            assert_eq!(
+                rows,
+                (crate::daemon::MAX_REQUEST_FRAME_BYTES as usize - argv_bytes - cwd_bytes) / 80
+            );
+        }
+        let mut impossible_count = ExtractRequest::default();
+        impossible_count
+            .world_cell_prepare(prepare.clone())
+            .unwrap();
+        let mut malformed = impossible_count.encode();
+        let count_offset = malformed.len() - (4 + 2 * ROW_OFFER_ENTRY_BYTES);
+        malformed[count_offset..count_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            ExtractRequest::decode(&malformed),
+            Err(ProtocolError::Truncated)
+        ));
         let mut overlapping = prepare.clone();
         overlapping.slots = vec![
             (0, PlannedCellSlot::Declaration(1)),
@@ -3634,7 +3738,7 @@ mod tests {
                 Ok(())
             );
             assert_eq!(
-                WorldCellPrepareRequest::validate_borrowed(
+                WorldCellPrepareRequest::row_offer_capacity(
                     &world,
                     borrowed_reference,
                     &recipe,
@@ -3643,7 +3747,9 @@ mod tests {
                     std::iter::empty::<(u64, PlannedCellSlot)>(),
                     Path::new("operation"),
                     Path::new("prepared.cbor"),
-                ),
+                    Path::new("cwd"),
+                )
+                .map(|_| ()),
                 Ok(())
             );
         }
@@ -3671,7 +3777,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                WorldCellPrepareRequest::validate_borrowed(
+                WorldCellPrepareRequest::row_offer_capacity(
                     &world,
                     Some(&realization),
                     &recipe,
@@ -3679,8 +3785,10 @@ mod tests {
                     b"plan",
                     slots,
                     Path::new("operation"),
-                    Path::new("prepared.cbor")
-                ),
+                    Path::new("prepared.cbor"),
+                    Path::new("cwd"),
+                )
+                .map(|_| ()),
                 expected
             );
         }
@@ -3729,6 +3837,7 @@ mod tests {
             slots: vec![],
             directory: "operation".into(),
             output: "prepared.cbor".into(),
+            row_offer: Vec::new(),
         }) {
             Err(failure) => failure,
             Ok(_) => panic!("over-budget plan receipt was appended"),
@@ -3754,7 +3863,7 @@ mod tests {
         };
         let request = make(resident.clone());
         // Independent fixed bytes also checked by the maintained Haskell codec case.
-        let bytes = unhex("5450524551303331000100000001000000010000003940000000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610042000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37").unwrap();
+        let bytes = unhex("5450524551303332000100000001000000010000003940000000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610042000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37").unwrap();
         assert_eq!(request.encode(), bytes);
         assert_eq!(
             ExtractRequest::decode(&bytes).unwrap().mode(),

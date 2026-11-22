@@ -220,7 +220,7 @@ worldRequestSlotBoundaries = do
   let recipe = WorldCellRecipe "(this must not parse" "module CellCheck where" []
       cellPrepare = WorldCellPrepareRequest (replicate 64 'a') (replicate 64 '1' ++ ".7")
         recipe Nothing "untrusted-receipt" (BS.replicate 32 1) 17
-        [] "/unavailable/cell-operation" "/unavailable/cell-prepared.cbor"
+        [] "/unavailable/cell-operation" "/unavailable/cell-prepared.cbor" []
   let decodeSlots slots = workerRequestFromArgv (workerArgv
         [WorldCellPrepare cellPrepare {worldCellPrepareSlots=slots}])
   forM_ [[(0,PlannedDeclaration 1),(1,PlannedBind 1)]
@@ -273,7 +273,7 @@ worldRequestBoundaries = do
   let recipe = WorldCellRecipe "(this must not parse" "module CellCheck where" []
       cellPlan = WorldCellPlanRequest root foreignReference recipe Nothing "/unavailable/cell-plan.cbor"
       cellPrepare = WorldCellPrepareRequest root foreignReference recipe Nothing "untrusted-receipt" (BS.replicate 32 1) 17
-        [] "/unavailable/cell-operation" "/unavailable/cell-prepared.cbor"
+        [] "/unavailable/cell-operation" "/unavailable/cell-prepared.cbor" []
       decode fields = case workerRequestFromArgv (workerArgv fields) of
         Right (Just request) -> pure request
         other -> fail ("invalid held cell fixture: " ++ show other)
