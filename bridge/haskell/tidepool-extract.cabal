@@ -123,6 +123,7 @@ library tidepool-extract-internal
     Tidepool.PackageWitness
     Tidepool.CertifiedProducts
     Tidepool.CompilerProducts
+    Tidepool.WorldRowInventory
     Tidepool.CompilerRequest
     Tidepool.DependencyPlan
     Tidepool.CompileInput
