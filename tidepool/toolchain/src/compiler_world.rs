@@ -9842,13 +9842,18 @@ mod answer_tests {
                 let bytes = genuine_pack
                     .read_verified(&stage.module_pack, inventory)
                     .unwrap();
+                let eligibility = if stage.index + 1 == issued.stages().len() {
+                    ModuleOfferEligibility::FinalStage
+                } else {
+                    ModuleOfferEligibility::IntermediateStage
+                };
                 let products = literal
                     .resolve(
                         manifest.bytes(),
                         &bytes,
                         &requirements,
                         Arc::clone(inventory),
-                        ModuleOfferEligibility::IntermediateStage,
+                        eligibility,
                     )
                     .unwrap();
                 assert_eq!(products.products(), original.module_products().products());
