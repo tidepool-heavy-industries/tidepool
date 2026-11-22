@@ -82,16 +82,12 @@ impl ModuleProductOffer {
         check_inventory_bytes(manifest.len().saturating_add(pack.len()), limits.max_bytes)?;
         budget.charge(manifest.len())?;
         let manifest_sha256 = Sha256::digest(manifest).into();
-        let mut entries = envelope_rows(manifest, "TPMODMAN", limits, budget)?;
-        let mut bodies = envelope_rows(pack, "TPMODPACK", limits, budget)?;
+        let mut entries = manifest_rows(manifest, limits, budget)?;
+        let mut bodies = wire::ModulePack::read(pack, budget)?;
         let received_rows = bodies.len();
         if received_rows > entries.len() {
             return Err(malformed("extra module pack bodies"));
         }
-        // The pack is an array of opaque byte strings. Each item is visited
-        // twice by preflight, once by header.record and once by Array::next.
-        // Omitted entries pay these same logical wire visits.
-        budget.reserve::<[u8; 4]>(entries.len() - bodies.len())?;
         budget.reserve::<FramedModuleProduct>(entries.len())?;
         budget.reserve_index::<(DigestBytes, Row)>(entries.len())?;
         budget.reserve_index::<(&str, &str)>(entries.len())?;
@@ -117,6 +113,7 @@ impl ModuleProductOffer {
             if rows.contains_key(&entry.digest) {
                 return Err(malformed("duplicate module manifest digest"));
             }
+            budget.charge(1)?; // one logical pack position, including hits
             let known = self.0.as_ref().and_then(|g| g.rows.get(&entry.digest));
             let row = if let Some(known) = known {
                 if known.product.framing().len() != entry.len {
@@ -139,10 +136,7 @@ impl ModuleProductOffer {
                 reused_groups += resolved.product.groups.len();
                 resolved
             } else {
-                let body = bodies
-                    .next(budget)?
-                    .and_then(|item| item.bytes())
-                    .ok_or_else(|| malformed("missing module pack byte string"))?;
+                let body = bodies.take_inline()?;
                 decode_row(body, &entry, requirements, limits, budget)?
             };
             if row.product.unit != entry.unit || row.product.module != entry.module {
@@ -160,10 +154,11 @@ impl ModuleProductOffer {
             products.push(row.product.clone());
             rows.insert(entry.digest, row);
         }
-        if bodies.len() != 0 {
-            return Err(malformed("unexpected module pack bodies"));
-        }
-        let next = if !rows.is_empty() && retained_work <= retention_limit {
+        bodies.finish()?;
+        let next = if !rows.is_empty()
+            && retained_work <= retention_limit
+            && policy_bytes <= budget.remaining()
+        {
             budget.charge(policy_bytes)?;
             ModuleProductOffer(Some(Arc::new(Generation {
                 requirements: requirements.clone(),
@@ -290,16 +285,18 @@ fn retention_policy_bytes(req: &ProgramRequirements) -> usize {
     )
 }
 
-fn envelope_rows<'a>(
+fn manifest_rows<'a>(
     bytes: &'a [u8],
-    tag: &str,
     limits: InventoryDecodeLimits,
     budget: &mut OperationBudget,
 ) -> Result<wire::Array<'a>, ParseError> {
     let envelope = wire::preflight(bytes, limits.max_bytes, budget)?
         .record(budget)?
         .ok_or_else(|| malformed("module envelope requires an array"))?;
-    if envelope.len() != 3 || envelope[0].text() != Some(tag) || envelope[1].unsigned() != Some(1) {
+    if envelope.len() != 3
+        || envelope[0].text() != Some("TPMODMAN")
+        || envelope[1].unsigned() != Some(1)
+    {
         return Err(malformed("unsupported module envelope"));
     }
     envelope[2]

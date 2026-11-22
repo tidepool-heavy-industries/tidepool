@@ -220,6 +220,72 @@ impl<'a> Deref for Record<'a> {
     }
 }
 
+/// A closed TPMODPACK has one flat array of opaque byte strings. Check only
+/// the header up front, then consume each inline body at its manifest position.
+pub(super) struct ModulePack<'a> {
+    input: &'a [u8],
+    remaining: usize,
+}
+
+impl<'a> ModulePack<'a> {
+    pub(super) fn read(
+        mut input: &'a [u8],
+        budget: &mut OperationBudget,
+    ) -> Result<Self, ParseError> {
+        budget.charge(4)?; // envelope, tag, version, row array
+        if take_head(&mut input, 4)? != 3
+            || take_payload(&mut input, 3)? != b"TPMODPACK"
+            || take_head(&mut input, 0)? != 1
+        {
+            return Err(ParseError::Malformed("unsupported module pack".into()));
+        }
+        let remaining = usize_arg(take_head(&mut input, 4)?)?;
+        Ok(Self { input, remaining })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.remaining
+    }
+
+    /// The caller debits one logical visit per manifest position, including
+    /// offered rows, before deciding which positions consume inline bytes.
+    pub(super) fn take_inline(&mut self) -> Result<&'a [u8], ParseError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| ParseError::Malformed("missing module pack body".into()))?;
+        take_payload(&mut self.input, 2)
+    }
+
+    pub(super) fn finish(self) -> Result<(), ParseError> {
+        if self.remaining != 0 {
+            return Err(ParseError::Malformed(
+                "unexpected module pack bodies".into(),
+            ));
+        }
+        if !self.input.is_empty() {
+            return Err(ParseError::TrailingBytes);
+        }
+        Ok(())
+    }
+}
+
+fn take_head(input: &mut &[u8], major: u8) -> Result<u64, ParseError> {
+    let h = head(input)?;
+    if h.major != major {
+        return Err(ParseError::Malformed("invalid module pack field".into()));
+    }
+    *input = &input[h.bytes..];
+    Ok(h.argument)
+}
+
+fn take_payload<'a>(input: &mut &'a [u8], major: u8) -> Result<&'a [u8], ParseError> {
+    let len = usize_arg(take_head(input, major)?)?;
+    let (payload, remaining) = input.split_at_checked(len).ok_or(ParseError::Truncated)?;
+    *input = remaining;
+    Ok(payload)
+}
+
 pub(super) struct Array<'a> {
     bytes: &'a [u8],
     remaining: usize,

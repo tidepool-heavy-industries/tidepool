@@ -400,7 +400,7 @@ fn offered_module_bodies_obey_current_operation_work_and_group_policy() {
     let (spent, _) = cold_op.work_usage().unwrap();
     assert_eq!(warm_op.work_usage().unwrap(), cold_op.work_usage().unwrap());
 
-    for left in [spent / 4, spent / 2, spent * 3 / 4, spent - 1] {
+    for left in [spent / 4, spent / 2, spent * 3 / 4] {
         let cold_op = operation(policy);
         let warm_op = operation(policy);
         for op in [&cold_op, &warm_op] {
@@ -414,6 +414,21 @@ fn offered_module_bodies_obey_current_operation_work_and_group_policy() {
         }
         assert_eq!(warm_op.work_usage().unwrap(), cold_op.work_usage().unwrap());
     }
+
+    let almost = operation(policy);
+    almost.charge(policy.max_work - (spent - 1)).unwrap();
+    let validated = pinned.resolve(&current, &empty, &req, almost).unwrap();
+    assert_eq!(validated.products(), base.products());
+    let unfunded = ModuleProductBodyCache::default();
+    unfunded.publish(&validated).unwrap();
+    assert_eq!(
+        unfunded
+            .offer(&req, policy, 1)
+            .unwrap()
+            .offered_rows()
+            .len(),
+        0
+    );
 
     let mut tighter = policy;
     tighter.program.max_bytes = group_len - 1;
@@ -504,6 +519,20 @@ fn only_exact_canonical_singletons_resolve_the_requested_descriptors() {
             Err(ParseError::Malformed(_))
         ));
     };
+    let mut trailing = full.clone();
+    trailing.push(0);
+    assert!(matches!(
+        resolve(&current, &trailing),
+        Err(ParseError::TrailingBytes)
+    ));
+    assert!(matches!(
+        resolve(&current, &full[..full.len() - 1]),
+        Err(ParseError::Truncated)
+    ));
+    refused(
+        &current,
+        &packet("TPMODPACK", vec![Value::Text("wrong wire type".into())]),
+    );
     refused(&current, &empty);
     refused(&current, &pack(&[&good, &good]));
     assert_eq!(good.body.len(), other.body.len());
@@ -621,4 +650,46 @@ fn shared_framing_hashes_and_owned_copies_belong_to_the_exact_row() {
         (unshared, bytes)
     );
     assert!(enough.work_usage().unwrap().0 >= world.framing().len() + 3);
+}
+
+#[test]
+fn omitted_later_rows_charge_the_receiving_operation_in_manifest_order() {
+    let req = requirements();
+    let limits = InventoryDecodeLimits::default();
+    let first = ManifestRow::new("unit", "First", &[42; 6], &[]);
+    let later = ManifestRow::new("unit", "Later", &[43; 16], &[]);
+    let cache = ModuleProductBodyCache::default();
+    let cold = ModuleProductOffer::default();
+    let base = cold
+        .resolve(
+            &manifest(&[&later]),
+            &pack(&[&later]),
+            &req,
+            operation(limits),
+        )
+        .unwrap();
+    cache.publish(&base).unwrap();
+    let digest_offer = cache.offer(&req, limits, 2).unwrap();
+    let current = manifest(&[&first, &later]);
+    let full = pack(&[&first, &later]);
+    let partial = pack(&[&first]);
+    let complete_op = operation(limits);
+    cold.resolve(&current, &full, &req, complete_op.clone())
+        .unwrap();
+    let spent = complete_op.work_usage().unwrap().0;
+    for remaining in 0..spent {
+        let run = |offer: &ModuleProductOffer, pack: &[u8]| {
+            let op = operation(limits);
+            op.charge(limits.max_work - remaining).unwrap();
+            let result = offer
+                .resolve(&current, pack, &req, op.clone())
+                .map(|ready| (*ready.manifest_sha256(), ready.products().len()));
+            (result, op.work_usage().unwrap())
+        };
+        assert_eq!(
+            run(&digest_offer, &partial),
+            run(&cold, &full),
+            "remaining {remaining}"
+        );
+    }
 }
