@@ -1904,13 +1904,15 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
       when (BS.length sidecar > 4 * 1024 * 1024) $
         ioError (userError "direct package import witness exceeds four MiB")
       (reused,encoded,publish) <- encodeSettledModuleProduct (preparedRowCache productContext) groups interface
-      emitCount timing (if reused then "original_module_rows_reused" else "original_module_rows_encoded") 1
-      let observation = do
+      let recordPublication = do
+            publish
+            emitCount timing (if reused then "original_module_rows_reused" else "original_module_rows_encoded") 1
+          observation = do
             raw <- preparedRawProducts productContext
             case filter ((== owner) . rawOriginalProductOwner) raw of
               [selected] -> rawProjectionObservation selected
               _ -> Nothing
-      pure (key, ProductReady, Just (ObservedOriginalProduct encoded observation,publish), Just sidecar)
+      pure (key, ProductReady, Just (ObservedOriginalProduct encoded observation,recordPublication), Just sidecar)
 
 -- Interface-only captures emit the same valid inventory framing with no native
 -- rows. Product absence never prevents retaining the actual finalization.

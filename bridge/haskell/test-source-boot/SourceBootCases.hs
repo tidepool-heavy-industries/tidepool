@@ -2732,20 +2732,32 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
     fail "independently issued raw projection donated a row by nominal identity"
   (sameRaw,_) <- publish rowCache warmProducts iface
   unless sameRaw (fail "matching settled projection missed its published row")
-  let changed = captureArtifactBytes (BS.snoc (artifactBytes iface) 0)
-  (changedInterface,changedRow) <- publish rowCache warmProducts changed
-  unless (not changedInterface && moduleProductBytes changedRow /= moduleProductBytes old) $
-    fail "same raw projection ignored its changed interface"
+  (firstByte,rest) <- maybe (fail "empty original interface") pure (BS.uncons (artifactBytes iface))
+  let mutate index = captureArtifactBytes (BS.cons (firstByte `xor` index) rest)
+  heldVersions <- forM (zip [1..] forks) $ \(index,fork) -> do
+    let changed = mutate index
+    (hit,changedRow) <- publish fork warmProducts changed
+    (entries,charged,residual) <- originalProjectionRowRetention rowCache
+    unless (BS.length (artifactBytes changed) == BS.length (artifactBytes iface)
+        && artifactSha256 changed /= artifactSha256 iface && not hit
+        && entries == 1 && charged > 0 && charged <= residual) $
+      fail "distinct recovery forks retained duplicate donors or ignored a same-size interface change"
+    pure (changed,changedRow)
   when (case lookup requestOwner (settledModuleProductRows (settled warm (Set.singleton requestOwner))) of
           Just (Right (Just _)) -> True; _ -> False) $
     fail "withdrawn owner issued a row"
   commitWorldInputRetention inputOwner (optionalInputByteLimit (exactInputRetentionLimits inputOwner)) (pure ())
   forM_ forks $ \fork -> do
     retention <- originalProjectionRowRetention fork
-    (hit,_,_) <- issue fork warmProducts changed
+    (hit,_,_) <- issue fork warmProducts (mutate 20)
     unless (retention == (0,0,0) && not hit) (fail "evicted donor survived through a frozen fork")
-  unless (moduleProductDigest old == SHA.hash (moduleProductBytes old)) $
-    fail "eviction revoked an existing semantic output"
+  forM_ ((iface,old):heldVersions) $ \(expected,held) -> do
+    let (_,_,body,groups) = moduleProductInput held
+        (_,_,_,originalGroups) = moduleProductInput old
+    unless (body == artifactBytes expected && groups == originalGroups
+        && moduleProductBytes held == encodeModuleProducts [moduleProductInput held]
+        && moduleProductDigest held == SHA.hash (moduleProductBytes held)) $
+      fail "eviction changed a previously issued branch's semantic groups, interface or bytes"
   commitWorldInputRetention inputOwner 0 (pure ())
   (restored,restoredRow) <- publish rowCache warmProducts iface
   unless (not restored && moduleProductBytes restoredRow == moduleProductBytes old) $

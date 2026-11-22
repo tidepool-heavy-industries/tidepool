@@ -850,8 +850,10 @@ preparedModuleProductReplyWork (PreparedModuleProducts outcomes) =
 -- caller reconstructs the pairing from owner names or original ordinals.
 preparedModuleProductEncodings :: PreparedModuleProducts
   -> [(Module, Either ProjectionError [ProjectedGroupEncoding])]
-preparedModuleProductEncodings (PreparedModuleProducts outcomes) =
-  [(owner, map projectedGroupEncoding <$> outcome) | (owner, outcome, _, _) <- outcomes]
+preparedModuleProductEncodings products =
+  [(owner, maybe [] encodings <$> outcome) | (owner,outcome) <- settledModuleProductRows products]
+  where
+    encodings (SettledModuleGroups _ _ groups) = groups
 
 -- Constructed exclusively from the settlement that selected these groups.
 data SettledModuleGroups = SettledModuleGroups Module (Maybe RawModuleProducts) [ProjectedGroupEncoding]

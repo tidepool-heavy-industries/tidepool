@@ -11,11 +11,13 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Text qualified as T
 import Data.IntMap.Strict qualified as IntMap
+import Data.Maybe (isNothing)
 import Data.Word (Word32)
 import Tidepool.ExecutionEncode
   ( encodeConstructorIdentity, encodeWireProgram, encodeProjectedGroup, encodeModuleProducts
   , prepareModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductSize
-  , encodeModuleProductInventory )
+  , encodeModuleProductInventory, moduleProductDigest, prepareProjectedGroupEncoding
+  , retainModuleProductDonor, reuseModuleProductDonor )
 import Tidepool.ExecutionSchema
 
 assert :: Bool -> String -> IO ()
@@ -224,6 +226,17 @@ moduleProductEncodingChecks = do
   assert (moduleProductBytes changedInterface /= moduleProductBytes firstProduct
       && moduleProductBytes changedOrder /= moduleProductBytes firstProduct)
     "retained encoding lost exact interface or original group order identity"
+  let selected = map prepareProjectedGroupEncoding [firstGroup,secondGroup]
+      iface = moduleProductBytes firstProduct
+      (_,_,saveDonor) = retainModuleProductDonor "u" "M" iface selected
+  donor <- saveDonor
+  let reuse = reuseModuleProductDonor donor "u" "M" (moduleProductDigest firstProduct) (BS.length iface)
+  matching <- reuse selected
+  reversed <- reuse (reverse selected)
+  narrowed <- reuse (take 1 selected)
+  assert (fmap moduleProductBytes matching == Just (legacyModuleProducts [("u","M",iface,[firstGroup,secondGroup])])
+      && isNothing reversed && isNothing narrowed)
+    "a row donor ignored a change in the current ordered group selection"
   assert (encodeModuleProductInventory [] == legacyModuleProducts [])
     "empty retained inventory changed its canonical envelope"
   let lazyProduct = prepareModuleProductEncoding
