@@ -126,7 +126,7 @@ import Tidepool.ExactScope
   , CanonicalInterfaceProof, bindCanonicalProofInputs, captureCanonicalProofs, CanonicalInterfaceUse(..)
   , canonicalCorePath, canonicalCoreSha256, readExactScope, revalidateExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
-  , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals
+  , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, writeFreshOutputStream
   , newExactInputOwner, readExactScopeWithOwner, scopeInterfaceBytes, readScopedInterfaces
   , exactInputRetentionLimits, optionalInputByteLimit, commitWorldInputRetention
   , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration
@@ -7239,6 +7239,17 @@ freshOutputSealSetLaws = withScratch $ \work -> do
       seal writes = freshOutputSealsFromWrites writes []
       merged seals = foldM appendFreshOutputSeals emptyFreshOutputSeals seals
   first <- either fail pure (seal [(firstPath,firstBytes)])
+  let stream = BL.fromChunks (map BS.singleton (BS.unpack firstBytes))
+  (streamed,rawDigest) <- writeFreshOutputStream firstPath 3 stream
+  written <- BS.readFile firstPath
+  unless (written == firstBytes && SHA.hash written == rawDigest
+      && freshOutputSealFacts streamed == freshOutputSealFacts first)
+    (fail "physical chunks changed the actual file or its seal")
+  forM_ [(2,"exceeded its measured framing"),(4,"differed from its measured framing")] $ \(bound,reason) -> do
+    outcome <- try (writeFreshOutputStream secondPath bound stream) :: IO (Either IOException (FreshOutputSeals,BS.ByteString))
+    case outcome of
+      Left err | reason `isInfixOf` show err -> pure ()
+      _ -> fail "physical stream issued a seal for mismatched framing"
   second <- either fail pure (seal [(secondPath,secondBytes)])
   duplicateFirst <- either fail pure (seal [(firstPath,firstBytes),(firstPath,firstBytes)])
   conflict <- either fail pure (seal [(firstPath,conflictingBytes)])
