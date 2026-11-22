@@ -4251,7 +4251,7 @@ originalProjectionProductsWithRequest compiler work request = do
       (encodeTerm (TList [TString "TPPKGBUNDLES",TInt 1,TList packageRows]))) $
     fail "native package publication changed original package codec bytes"
   let segmentDirectory = captureDirectory </> "segment-originals"
-  sharedCertificate <- writeCertifiedSegmentProducts [work] currentInterfaces segmentDirectory paired issuedContext
+  sharedCertificate <- writeCertifiedSegmentProducts [] [work] currentInterfaces segmentDirectory paired issuedContext
   packageful <- findBinder ownerModule "packageful"
   packagefree <- findBinder ownerModule "packagefree"
   let currentDemand = requiredAdmittedOriginalPackageDemand (currentNativeInventory issued)
@@ -4312,9 +4312,12 @@ originalProjectionProductsWithRequest compiler work request = do
   unless (reversedPackagefulGroups /= packagefulGroups) $
     fail "later prior-body fixture lacks distinguishable direct package import order"
   rejectPrior "reordered direct package imports" reversedPackagefulGroups
-  sharedBytes <- BS.readFile (segmentDirectory </> "module-products.cbor")
+  rows <- readUnofferedModuleProducts segmentDirectory
+  let manifestPath = segmentDirectory </> "module-product-manifest.cbor"
+      sharedBytes = toStrictByteString (encodeTerm (TList [TString "TPMOD",TInt 1,TList (map snd rows)]))
   unless (sharedBytes == emittedInventory) $
     fail "segment original issuance changed the certified native inventory"
+  manifestBytes <- BS.readFile manifestPath
   let receiptDirectory = work </> ".exact-compilations"
   receiptsBefore <- doesDirectoryExist receiptDirectory >>= \exists ->
     if exists then listDirectory receiptDirectory else pure []
@@ -4325,13 +4328,13 @@ originalProjectionProductsWithRequest compiler work request = do
   unless (receiptsAfterItems == receiptsBefore) $
     fail "staged segment published a compilation receipt before completion"
   stagedFiles <- listDirectory segmentDirectory
-  let requiredOutputs = ["module-products.cbor","module-package-imports.cbor","dependencies.json"]
+  let requiredOutputs = ["module-product-manifest.cbor","module-product-pack.cbor","module-package-imports.cbor","dependencies.json"]
       materializedOutputs = filter (\name ->
         any (`isSuffixOf` name)
           [".finalized.core",".finalized.hi",".finalized.packages.cbor",".finalized.certificate.cbor"]
         || name == "execution-source.cbor") stagedFiles
       corruptionTargets = requiredOutputs ++ materializedOutputs
-  unless (all (`elem` stagedFiles) requiredOutputs
+  unless ("module-products.cbor" `notElem` stagedFiles && all (`elem` stagedFiles) requiredOutputs
       && any (".finalized.core" `isSuffixOf`) materializedOutputs
       && any (".finalized.hi" `isSuffixOf`) materializedOutputs
       && any (".finalized.packages.cbor" `isSuffixOf`) materializedOutputs) $
@@ -4347,6 +4350,11 @@ originalProjectionProductsWithRequest compiler work request = do
           after <- doesDirectoryExist receiptDirectory >>= \exists ->
             if exists then listDirectory receiptDirectory else pure []
           certificateExists <- doesFileExist (segmentDirectory </> "certified-products.cbor")
+          when (label == "changed" && name == "module-product-pack.cbor") $
+            unless (case published of
+                Left failure -> "fresh exact output changed before publication" `isInfixOf` show failure
+                Right _ -> False) $
+              fail "changed row pack did not reach the staged output seal check"
           unless (case published of Left _ -> after == before && not certificateExists; _ -> False) $
             fail ("staged " ++ label ++ " output published authority: " ++ name)
     removeFile path
@@ -4367,6 +4375,20 @@ originalProjectionProductsWithRequest compiler work request = do
   unless (codecCertificateModules sharedFacts == codecCertificateModules ordinaryFacts
       && null (codecCertificateTargets sharedFacts)) $
     fail "completed staged segment changed original certification facts"
+  case map fst rows of
+    first:second:rest -> do
+      let offer body = (SHA.hash body,fromIntegral (BS.length body))
+          (otherDigest,otherLength) = offer second
+          offers = sort [offer first,(otherDigest,otherLength + 1)]
+          offeredDirectory = captureDirectory </> "partial-row-offer"
+      offeredStage <- writeCertifiedSegmentProducts offers [work] currentInterfaces offeredDirectory paired issuedContext
+      _ <- publishStagedOriginalProducts paired offeredStage
+      offeredManifest <- BS.readFile (offeredDirectory </> "module-product-manifest.cbor")
+      offeredPack <- readCodecTerm (offeredDirectory </> "module-product-pack.cbor")
+      unless (offeredManifest == manifestBytes
+          && offeredPack == TList [TString "TPMODPACK",TInt 1,TList (map TBytes (second:rest))]) $
+        fail "row transport changed the semantic manifest or withheld a row without its exact offered length and digest"
+    _ -> fail "partial-offer control needs two distinct issued module products"
   let packetDirectory = captureDirectory </> "projected-packet"
   packetCertificate <- writeCertifiedProductsKeepingWithOriginals [work] currentInterfaces
     packetDirectory paired (Just issuedContext) [("usesGood",currentProgram)]
@@ -4969,7 +4991,7 @@ candidateSourceExactOriginal = withTiming $ withScratch $ \work -> do
           (compilationScope <$> preparedExactCompilation prepared) (pprProductInterfaces prepared)
           context (Set.fromList (Map.elems (pprOriginalBindings prepared))) (pprModules prepared)
         admitted <- admitCurrentOriginalProducts originals output prepared products
-        staged <- writeCertifiedSegmentProducts [work] originals output prepared admitted
+        staged <- writeCertifiedSegmentProducts [] [work] originals output prepared admitted
         validateStagedNativeInputs staged (pprNativeInputBasis prepared)
         _ <- publishStagedOriginalProducts prepared staged
         facts <- readCertificateCodecFacts work (output </> "certified-products.cbor")
@@ -5116,7 +5138,7 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
     (compilationScope <$> preparedExactCompilation original) (pprProductInterfaces original)
     sourceContext Set.empty (pprModules original)
   sourceAdmitted <- admitCurrentOriginalProducts sourceInterfaces sourceDirectory original sourceProducts
-  sourcePrior <- writeCertifiedSegmentProducts [work] sourceInterfaces
+  sourcePrior <- writeCertifiedSegmentProducts [] [work] sourceInterfaces
     (sourceDirectory </> "staged") original sourceAdmitted
   nativeScopePath <- writeGenuineExecutionScope ["MetadataQuoteSupport"] ["MetadataQuoteSupport"] work originalFixture
   exactPrepared <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty GeneralCompile
@@ -5291,7 +5313,7 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
             context supported (pprModules reused)
           issuedProducts <- admitCurrentOriginalProducts originals output reused products
           when (expected == 42) $ do
-            candidatePrior <- writeCertifiedSegmentProducts [work] originals (output </> "staged") reused issuedProducts
+            candidatePrior <- writeCertifiedSegmentProducts [] [work] originals (output </> "staged") reused issuedProducts
             let overlap = Set.fromList (Map.elems actual) `Set.intersection` stagedOriginalBinders candidatePrior
                 crossedOverlap = overlap `Set.intersection` stagedOriginalBinders sourcePrior
             unless (not (Set.null overlap) && not (Set.null crossedOverlap)) $
