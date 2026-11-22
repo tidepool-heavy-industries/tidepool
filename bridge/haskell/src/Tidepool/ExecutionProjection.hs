@@ -21,7 +21,7 @@ module Tidepool.ExecutionProjection
   , projectOriginalHomeModuleProductDemand
   , RawModuleProducts, projectRawOriginalHomeModuleProducts, forceRawModuleProducts
   , OriginalProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
-  , OriginalProjectionCache, newOriginalProjectionCache, copyOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches
+  , OriginalProjectionCache, newOriginalProjectionCache, newOriginalProjectionCacheWithRowBudget, emptyOriginalProjectionCacheLike, originalProjectionRowRetention, copyOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches
   , inheritOriginalProjectionOwner, evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts
   , rawOriginalProductOwner, rawOriginalProductBinders, rawOriginalProductDemands
@@ -61,12 +61,11 @@ module Tidepool.ExecutionProjection
   ) where
 
 import Control.Exception (evaluate)
-import Control.Applicative ((<|>))
 import Control.Concurrent.MVar (MVar, newMVar, readMVar, modifyMVar, modifyMVar_)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Control.Monad.State.Strict
 import Data.Bits (shiftR)
-import Tidepool.ArtifactBytes (ArtifactBytes, artifactDigestBytes)
+import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactDigestBytes)
 import Codec.CBOR.Write (toStrictByteString)
 import Codec.CBOR.Encoding qualified as CBOR
 import Crypto.Hash.SHA256 qualified as SHA256
@@ -145,9 +144,8 @@ import Tidepool.ExecutionIR (topBindingReferences)
 import System.Environment (lookupEnv)
 import Tidepool.Timing (readTimingEnabled, timeModuleDetailPhase, emitModuleCounts
   , ProjectionObservation, newProjectionObservation, ReuseContext, OriginalGroupWork(..), emitOriginalGroupWork)
-import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactDigestBytes, artifactLength)
 import Tidepool.ExecutionEncode
-  (ModuleProductEncoding, prepareModuleProductEncodingFromGroups, moduleProductBytes, ProjectedGroupEncoding, prepareProjectedGroupEncoding, projectedGroupEncodingInput, projectedGroupEncodingBytes, encodeTypeIdentity)
+  (ModuleProductEncoding, prepareModuleProductEncodingFromGroups, ModuleProductDonor, retainModuleProductDonor, reuseModuleProductDonor, moduleProductDonorCharge, ProjectedGroupEncoding, prepareProjectedGroupEncoding, projectedGroupEncodingInput, projectedGroupEncodingBytes, encodeTypeIdentity)
 import Tidepool.ExecutionSchema
 import Tidepool.ExecutionSchema qualified as Schema
 import Tidepool.PreparedFacts (PreparedFacts(..), extractPreparedFacts)
@@ -458,83 +456,78 @@ mergeOriginalProjectionAlternatives :: OriginalProjectionAlternatives
 mergeOriginalProjectionAlternatives earlier later =
   fst (mergeOrderedAlternatives sameOriginalProjectionKey earlier later)
 
--- The singleton is transport data, independent of the current publication's
--- authority. Only the raw owner that issued the settled groups can donate it.
-data SettledRowDonor = SettledRowDonor !(StableName RawModuleProducts)
-  !BS.ByteString !Int ![Word32] !ModuleProductEncoding !Int
+-- Workspace snapshots never own row payloads. All branches in a compiler
+-- universe can consult this optional byte store; raw authority remains local.
+type RowOwner = (Text, Text)
+data HeldRow = HeldRow !(StableName RawModuleProducts) !ModuleProductDonor !Integer
+data RowStore = RowStore !Integer !(MVar RowEntries)
+data RowEntries = RowEntries !Integer !Integer !(Map RowOwner HeldRow) !(Map Integer RowOwner)
+data OriginalProjectionCache = OriginalProjectionCache !RowStore !(MVar (Map Module OriginalProjectionAlternatives))
+data OriginalProjectionSnapshot = OriginalProjectionSnapshot !RowStore !(Map Module OriginalProjectionAlternatives)
 
-data CachedProjections = CachedProjections !OriginalProjectionAlternatives !(Maybe SettledRowDonor)
-type ProjectionOwners = Map Module CachedProjections
-
-newtype OriginalProjectionCache = OriginalProjectionCache (MVar ProjectionOwners)
-newtype OriginalProjectionSnapshot = OriginalProjectionSnapshot ProjectionOwners
-
-mergeOwnerProjections :: CachedProjections -> CachedProjections -> CachedProjections
-mergeOwnerProjections (CachedProjections first donor) (CachedProjections second next) =
-  CachedProjections (mergeOriginalProjectionAlternatives first second) (donor <|> next)
-
--- A 39-owner resident display carries about 24 MiB of singleton wire bytes,
--- and the 129-owner graph about 38 MiB. Bound optional materialized singletons
--- in each workspace; the ordinary encoder always accepts a larger valid row.
-boundedRowDonors :: ProjectionOwners -> ProjectionOwners
-boundedRowDonors = snd . Map.mapAccum charge (64 * 1024 * 1024)
-  where
-    charge remaining entry@(CachedProjections alternatives donor) = case donor of
-      Just (SettledRowDonor _ _ _ _ _ size)
-        | size > remaining -> (remaining, CachedProjections alternatives Nothing)
-        | otherwise -> (remaining - size, entry)
-      Nothing -> (remaining, entry)
-
-freezeOriginalProjectionCache :: OriginalProjectionCache -> IO OriginalProjectionSnapshot
-freezeOriginalProjectionCache (OriginalProjectionCache ref) = OriginalProjectionSnapshot <$> readMVar ref
-
-thawOriginalProjectionCache :: OriginalProjectionSnapshot -> IO OriginalProjectionCache
-thawOriginalProjectionCache (OriginalProjectionSnapshot entries) = OriginalProjectionCache <$> newMVar entries
-
-restrictOriginalProjectionSnapshot :: Set Module -> OriginalProjectionSnapshot -> OriginalProjectionSnapshot
-restrictOriginalProjectionSnapshot owners (OriginalProjectionSnapshot entries) =
-  OriginalProjectionSnapshot (Map.restrictKeys entries owners)
+-- The observed warm 39-owner inventory is 24 MiB, and the width-32 inventory
+-- about 38 MiB. This is an additional optional transport budget per compiler
+-- universe, capped by its configured input allowance; oversized rows still run.
+newOriginalProjectionCacheWithRowBudget :: Integer -> IO OriginalProjectionCache
+newOriginalProjectionCacheWithRowBudget allowance = do
+  store <- RowStore (max 0 (min allowance (64 * 1024 * 1024))) <$> newMVar (RowEntries 0 0 Map.empty Map.empty)
+  OriginalProjectionCache store <$> newMVar Map.empty
 
 newOriginalProjectionCache :: IO OriginalProjectionCache
-newOriginalProjectionCache = OriginalProjectionCache <$> newMVar Map.empty
+newOriginalProjectionCache = newOriginalProjectionCacheWithRowBudget (64 * 1024 * 1024)
+
+emptyOriginalProjectionCacheLike :: OriginalProjectionCache -> IO OriginalProjectionCache
+emptyOriginalProjectionCacheLike (OriginalProjectionCache store _) = OriginalProjectionCache store <$> newMVar Map.empty
+
+originalProjectionRowRetention :: OriginalProjectionCache -> IO (Int,Integer)
+originalProjectionRowRetention (OriginalProjectionCache (RowStore _ ref) _) = do
+  RowEntries size _ rows _ <- readMVar ref
+  pure (Map.size rows,size)
+
+freezeOriginalProjectionCache :: OriginalProjectionCache -> IO OriginalProjectionSnapshot
+freezeOriginalProjectionCache (OriginalProjectionCache store ref) = OriginalProjectionSnapshot store <$> readMVar ref
+
+thawOriginalProjectionCache :: OriginalProjectionSnapshot -> IO OriginalProjectionCache
+thawOriginalProjectionCache (OriginalProjectionSnapshot store entries) = OriginalProjectionCache store <$> newMVar entries
+
+restrictOriginalProjectionSnapshot :: Set Module -> OriginalProjectionSnapshot -> OriginalProjectionSnapshot
+restrictOriginalProjectionSnapshot owners (OriginalProjectionSnapshot store entries) =
+  OriginalProjectionSnapshot store (Map.restrictKeys entries owners)
 
 copyOriginalProjectionCache :: OriginalProjectionCache -> IO OriginalProjectionCache
 copyOriginalProjectionCache cache = freezeOriginalProjectionCache cache >>= thawOriginalProjectionCache
 
--- Earlier raw alternatives retain first-match priority. A physically different
--- donor for the same nominal module simply misses at row issuance.
+-- A merge of separately created caches keeps the first transport store without
+-- retaining donor chains. Every raw hit is still proved by the merged evidence.
 mergeOriginalProjectionCaches :: [(OriginalProjectionCache, Module -> Bool)] -> IO OriginalProjectionCache
-mergeOriginalProjectionCaches sources = do
-  selected <- mapM (\(OriginalProjectionCache ref, keep) ->
+mergeOriginalProjectionCaches [] = newOriginalProjectionCache
+mergeOriginalProjectionCaches sources@((OriginalProjectionCache store _,_):_) = do
+  selected <- mapM (\(OriginalProjectionCache _ ref, keep) ->
     Map.filterWithKey (\owner _ -> keep owner) <$> readMVar ref) sources
-  OriginalProjectionCache <$> newMVar (boundedRowDonors (Map.unionsWith mergeOwnerProjections selected))
+  OriginalProjectionCache store <$> newMVar (Map.unionsWith mergeOriginalProjectionAlternatives selected)
 
 selectOriginalProjectionCaches :: [(OriginalProjectionCache, Set Module)] -> IO OriginalProjectionCache
-selectOriginalProjectionCaches sources = do
-  selected <- mapM (\(OriginalProjectionCache ref, owners) ->
-    flip Map.restrictKeys owners <$> readMVar ref) sources
-  OriginalProjectionCache <$> newMVar (boundedRowDonors (Map.unionsWith mergeOwnerProjections selected))
+selectOriginalProjectionCaches [] = newOriginalProjectionCache
+selectOriginalProjectionCaches sources@((OriginalProjectionCache store _,_):_) = do
+  selected <- mapM (\(OriginalProjectionCache _ ref, owners) -> do
+    entries <- readMVar ref
+    pure (Map.fromAscList [(owner, alternatives) | owner <- Set.toAscList owners
+      , Just alternatives <- [Map.lookup owner entries]])) sources
+  OriginalProjectionCache store <$> newMVar (Map.unionsWith mergeOriginalProjectionAlternatives selected)
 
 inheritOriginalProjectionOwner :: OriginalProjectionCache -> OriginalProjectionCache -> Module -> IO Int
-inheritOriginalProjectionOwner (OriginalProjectionCache target) (OriginalProjectionCache source) owner
+inheritOriginalProjectionOwner (OriginalProjectionCache _ target) (OriginalProjectionCache _ source) owner
   | target == source = pure 0
   | otherwise = do
-      incoming <- Map.lookup owner <$> readMVar source
-      case incoming of
-        Nothing -> pure 0
-        Just entry -> modifyMVar target $ \current -> do
-          let existing = Map.findWithDefault (CachedProjections emptyOrderedAlternatives Nothing) owner current
-              combined = mergeOwnerProjections existing entry
-              count (CachedProjections alternatives _) = orderedAlternativeCount alternatives
-              added = count combined - count existing
-              newlyCarried = case (existing,entry) of
-                (CachedProjections _ Nothing, CachedProjections _ (Just _)) -> True
-                _ -> False
-          pure (if added == 0 && not newlyCarried then current
-                else boundedRowDonors (Map.insert owner combined current), added)
+      incoming <- Map.findWithDefault emptyOrderedAlternatives owner <$> readMVar source
+      modifyMVar target $ \current -> do
+        let existing = Map.findWithDefault emptyOrderedAlternatives owner current
+            combined = mergeOriginalProjectionAlternatives existing incoming
+            added = orderedAlternativeCount combined - orderedAlternativeCount existing
+        added `seq` pure (if added == 0 then current else Map.insert owner combined current, added)
 
 evictOriginalProjectionMatching :: OriginalProjectionCache -> (Module -> Bool) -> IO ()
-evictOriginalProjectionMatching (OriginalProjectionCache entries) stale =
+evictOriginalProjectionMatching (OriginalProjectionCache _ entries) stale =
   modifyMVar_ entries (pure . Map.filterWithKey (\owner _ -> not (stale owner)))
 
 -- The cache key and raw lowering consume one summary of the same prepared
@@ -573,7 +566,7 @@ normalizeOriginalProjectionContext names symbols tops context = context
 
 lookupCachedOriginalHomeModuleProducts :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule -> IO (Maybe RawModuleProducts)
-lookupCachedOriginalHomeModuleProducts basis (OriginalProjectionCache entries) env interfaces targetContext prepared = do
+lookupCachedOriginalHomeModuleProducts basis (OriginalProjectionCache _ entries) env interfaces targetContext prepared = do
   let context = targetContext {projectionCurrentOriginals = basisOriginalBindings basis}
   identity <- evaluate prepared >>= makeStableName
   let owner = pmModule prepared
@@ -583,13 +576,13 @@ lookupCachedOriginalHomeModuleProducts basis (OriginalProjectionCache entries) e
         identity == old && homes == oldHomes && hasInterface == oldInterface
           && (() <$ homeModuleProjectionScope basis owner) == oldEligibility
           && normalizeOriginalProjectionContext names symbols tops context == oldContext
-  CachedProjections known _ <- Map.findWithDefault (CachedProjections emptyOrderedAlternatives Nothing) owner <$> readMVar entries
+  known <- Map.findWithDefault emptyOrderedAlternatives owner <$> readMVar entries
   pure (listToMaybe [raw | entry@(OriginalProjectionEntry _ _ _ _ _ _ _ _ raw)
       <- orderedAlternativeCandidates (hashStableName identity) known, matches entry])
 
 projectCachedOriginalHomeModuleProducts :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule -> IO (Bool,RawModuleProducts)
-projectCachedOriginalHomeModuleProducts basis cache@(OriginalProjectionCache entries) env interfaces targetContext prepared = do
+projectCachedOriginalHomeModuleProducts basis cache@(OriginalProjectionCache _ entries) env interfaces targetContext prepared = do
   hit <- lookupCachedOriginalHomeModuleProducts basis cache env interfaces context prepared
   case hit of
     Just raw -> pure (True,raw)
@@ -610,9 +603,9 @@ projectCachedOriginalHomeModuleProducts basis cache@(OriginalProjectionCache ent
     observation <- newProjectionObservation enabled
     let RawModuleProducts semantics _ = projectOriginalHomeModuleInputs basis env interfaces normalized inputs
     raw <- forceRawModuleProducts (RawModuleProducts semantics observation)
-    modifyMVar_ entries (pure . Map.insertWith mergeOwnerProjections owner
-      (CachedProjections (singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops normalized homes hasInterface
-        (() <$ homeModuleProjectionScope basis owner) raw)) Nothing))
+    modifyMVar_ entries (pure . Map.insertWith mergeOriginalProjectionAlternatives owner
+      (singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops normalized homes hasInterface
+        (() <$ homeModuleProjectionScope basis owner) raw)))
     pure (False,raw)
 
 projectRawOriginalHomeModuleProducts :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
@@ -881,27 +874,47 @@ settledModuleProductRows (PreparedModuleProducts outcomes) =
     select owner origin groups = Just (SettledModuleGroups owner origin (map projectedGroupEncoding groups))
 
 encodeSettledModuleProduct :: Maybe OriginalProjectionCache -> SettledModuleGroups -> ArtifactBytes
-  -> IO (Bool, ModuleProductEncoding)
+  -> IO (Bool, ModuleProductEncoding, IO ())
 encodeSettledModuleProduct cache (SettledModuleGroups owner origin groups) interface =
   case (cache,origin) of
-    (Just (OriginalProjectionCache ref), Just raw) -> do
+    (Just (OriginalProjectionCache (RowStore limit ref) _), Just raw) | limit > 0 -> do
       token <- evaluate raw >>= makeStableName
-      current <- Map.lookup owner <$> readMVar ref
-      case current of
-        Just (CachedProjections _ (Just (SettledRowDonor previous seal len selected encoding _)))
-          | token == previous, artifactLength interface == len,
-            artifactDigestBytes interface == seal, ordinals == selected -> pure (True,encoding)
-        _ -> do
-          size <- evaluate (BS.length (moduleProductBytes fresh))
-          let donor = SettledRowDonor token (artifactDigestBytes interface) (artifactLength interface) ordinals fresh size
-          modifyMVar_ ref (pure . boundedRowDonors . Map.adjust
-            (\(CachedProjections alternatives _) -> CachedProjections alternatives (Just donor)) owner)
-          pure (False,fresh)
-    _ -> pure (False,fresh)
+      RowEntries _ _ rows _ <- readMVar ref
+      hit <- case Map.lookup key rows of
+        Just (HeldRow previous donor _) | token == previous ->
+          reuseModuleProductDonor donor unit name bytes groups
+        _ -> pure Nothing
+      case hit of
+        Just encoding -> pure (True,encoding,pure ())
+        Nothing -> do
+          let (fresh,charge,materialize) = retainModuleProductDonor unit name bytes groups
+              publish = when (charge <= limit) $ do
+                donor <- materialize
+                modifyMVar_ ref (evaluate . insertDonor limit key token donor)
+          pure (False,fresh,publish)
+    _ -> pure (False,prepareModuleProductEncodingFromGroups unit name bytes groups,pure ())
   where
-    ordinals = map (projectedOriginalOrdinal . projectedGroupEncodingInput) groups
-    fresh = prepareModuleProductEncodingFromGroups (Text.pack (unitString (moduleUnit owner)))
-      (Text.pack (moduleNameString (moduleName owner))) (artifactBytes interface) groups
+    unit = Text.pack (unitString (moduleUnit owner))
+    name = Text.pack (moduleNameString (moduleName owner))
+    key = (unit,name)
+    bytes = artifactBytes interface
+
+-- One newest selection per owner. FIFO discards only as many rows as the new
+-- admission requires. No old state is retained by an insertion or snapshot.
+insertDonor :: Integer -> RowOwner -> StableName RawModuleProducts -> ModuleProductDonor -> RowEntries -> RowEntries
+insertDonor limit key token donor (RowEntries used next rows fifo) =
+  let remove owner held@(RowEntries bytes serial table order) = case Map.lookup owner table of
+        Nothing -> held
+        Just (HeldRow _ previous seqno) -> RowEntries
+          (bytes - moduleProductDonorCharge previous) serial
+          (Map.delete owner table) (Map.delete seqno order)
+      size = moduleProductDonorCharge donor
+      fit held@(RowEntries bytes serial table order)
+        | bytes + size > limit, Just (_,oldest) <- Map.lookupMin order =
+            fit (remove oldest held)
+        | otherwise = RowEntries (bytes + size) (serial + 1)
+            (Map.insert key (HeldRow token donor serial) table) (Map.insert serial key order)
+  in fit (remove key (RowEntries used next rows fifo))
 
 preparedModuleProductOmissions :: PreparedModuleProducts
   -> [(Module, [OriginalGroupOmission])]

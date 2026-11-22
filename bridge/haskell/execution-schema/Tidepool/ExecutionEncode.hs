@@ -6,7 +6,8 @@
 module Tidepool.ExecutionEncode
   ( encodeSymbol, encodeTypeIdentity, encodeConstructorIdentity, encodeWireProgram, encodeProjectedGroup, encodeModuleProducts
   , ModuleProductEncoding, prepareModuleProductEncoding
-  , moduleProductInput, moduleProductBytes, moduleProductDigest, encodeModuleProductInventory
+  , moduleProductInput, moduleProductBytes, moduleProductDigest, moduleProductSize, encodeModuleProductInventory
+  , ModuleProductDonor, retainModuleProductDonor, reuseModuleProductDonor, moduleProductDonorCharge
   , ProjectedGroupEncoding, prepareProjectedGroupEncoding, prepareModuleProductEncodingFromGroups
   , projectedGroupEncodingInput, projectedGroupEncodingBytes, encodePackageGroup
   ) where
@@ -14,16 +15,20 @@ module Tidepool.ExecutionEncode
 import Codec.CBOR.Encoding
 import Codec.CBOR.Write (toStrictByteString)
 import Crypto.Hash.SHA256 qualified as SHA256
+import Control.Exception (evaluate)
+import System.Mem.StableName (StableName, makeStableName)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder (word64BE, toLazyByteString)
 import Data.ByteString.Lazy qualified as BL
 import Data.Foldable (fold)
-import Data.List (mapAccumL)
+import Data.List (mapAccumL, foldl')
 import Data.IntMap.Strict qualified as IntMap
 import Data.Sequence (Seq, (|>))
 import Data.Sequence qualified as Seq
 import Data.Text (Text)
+import Data.Text qualified as Text
+import Data.Text.Encoding qualified as TE
 import Tidepool.ExecutionSchema
 
 encodeWireProgram :: WireProgram -> ByteString
@@ -114,6 +119,7 @@ data ModuleProductEncoding = ModuleProductEncoding
   { moduleProductInput :: (Text, Text, ByteString, [ProjectedGroup])
   , moduleProductBytes :: ByteString
   , moduleProductDigest :: ByteString
+  , moduleProductSize :: Integer
   }
 
 -- Encoded payload and semantic group are issued together by this encoder.
@@ -134,11 +140,59 @@ prepareModuleProductEncodingFromGroups
   :: Text -> Text -> ByteString -> [ProjectedGroupEncoding] -> ModuleProductEncoding
 prepareModuleProductEncodingFromGroups unit owner interface groups =
   ModuleProductEncoding (unit,owner,interface,map projectedGroupEncodingInput groups)
-    singleton (SHA256.hash singleton)
+    singleton (SHA256.hash singleton) size
   where
     singleton = toStrictByteString (moduleProductPrefix 1 <> array
       [encodeString unit, encodeString owner, encodeBytes interface,
        list (encodeBytes . projectedGroupEncodingBytes) groups])
+
+    size = toInteger singletonPrefixLength + 1 + sized (TE.encodeUtf8 unit) + sized (TE.encodeUtf8 owner)
+      + sized interface + width (toInteger (length groups))
+      + foldl' (\n group -> n + sized (projectedGroupEncodingBytes group)) 0 groups
+    sized bytes = let len = toInteger (BS.length bytes) in width len + len
+    width len | len < 24 = 1
+              | len <= 0xff = 2
+              | len <= 0xffff = 3
+              | len <= 0xffffffff = 5
+              | otherwise = 9
+
+-- | A donor contains only wire bytes, their digests and non-owning physical
+-- group identities. A restored result uses the current semantic groups.
+data ModuleProductDonor = ModuleProductDonor !Text !Text !ByteString
+  ![StableName ProjectedGroupEncoding] !ByteString !ByteString !Integer
+
+moduleProductDonorCharge :: ModuleProductDonor -> Integer
+moduleProductDonorCharge (ModuleProductDonor _ _ _ _ _ _ charge) = charge
+
+retainModuleProductDonor :: Text -> Text -> ByteString -> [ProjectedGroupEncoding]
+  -> (ModuleProductEncoding, Integer, IO ModuleProductDonor)
+retainModuleProductDonor unit owner interface groups = (result, charge, publish)
+  where
+    result = prepareModuleProductEncodingFromGroups unit owner interface groups
+    -- Four bytes per name character cover UTF-8. Fixed and per-group
+    -- allowances cover digest, map/queue nodes and the stable-name list.
+    charge = moduleProductSize result + toInteger (BS.length interface) + 256
+      + 4 * (toInteger (Text.length unit) + toInteger (Text.length owner)) + 64 * toInteger (length groups)
+    publish = do
+      keys <- mapM (\group -> evaluate group >>= makeStableName) groups
+      evaluate (ModuleProductDonor (Text.copy unit) (Text.copy owner) (BS.copy interface)
+        keys (moduleProductBytes result) (moduleProductDigest result) charge)
+
+reuseModuleProductDonor :: ModuleProductDonor -> Text -> Text -> ByteString
+  -> [ProjectedGroupEncoding] -> IO (Maybe ModuleProductEncoding)
+reuseModuleProductDonor (ModuleProductDonor oldUnit oldOwner oldIface keys bytes digest _)
+    unit owner interface groups
+  | oldUnit /= unit || oldOwner /= owner || oldIface /= interface = pure Nothing
+  | otherwise = do
+      matched <- sameGroups keys groups
+      pure (if matched then Just (ModuleProductEncoding
+        (unit,owner,interface,map projectedGroupEncodingInput groups) bytes digest (toInteger (BS.length bytes))) else Nothing)
+  where
+    sameGroups [] [] = pure True
+    sameGroups (previous:rest) (group:more) = do
+      current <- evaluate group >>= makeStableName
+      if current == previous then sameGroups rest more else pure False
+    sameGroups _ _ = pure False
 
 prepareModuleProductEncoding :: (Text, Text, ByteString, [ProjectedGroup]) -> ModuleProductEncoding
 prepareModuleProductEncoding (unit,owner,interface,groups) =
