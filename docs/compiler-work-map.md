@@ -47,10 +47,15 @@ boundaries, not disjoint timing phases.
 `CompilerScope`'s process producer and validated service-package association;
 missing configuration refuses. [CanonicalProducerIdentity](../tidepool/toolchain/src/artifact_inventory.rs)
 is SHA-256 of stable producer bytes, distinct from endpoint identity. The current
-matched readers require TPCERT13, TPHOMEOWNERS6, World source receipt TPCWSOURCE4 and
-[worker request v29](../tidepool/extract-cmd/src/request.rs). These formats and
-the version-10 context cutover are implemented source contracts, not pending
-layout proposals or proof of a matched frozen bundle.
+matched readers accept TPCERT versions 13 and 14 and TPHOMEOWNERS versions 6
+and 7. Live World preparation uses TPCWSOURCE4 and TPCWPREP9 over
+[worker request v32](../tidepool/extract-cmd/src/request.rs). The ordered stage
+manifest identifies every selected module singleton. The request pins which
+bodies the host can supply. The compiler writes the remaining bodies into a
+separately authenticated pack. Only a fully admitted cell's final stage can
+supply a subsequent offer. Ordinary archives retain their self-contained
+TPMOD1 inventory. [World row resolution](../tidepool/repr/src/execution_schema/world_modules.rs)
+owns transfer validation and accounting.
 
 The initial request fixes external native acquisition and its inventory owner.
 Each accepted item can advance compiler source/TYPE support and retain its exact
