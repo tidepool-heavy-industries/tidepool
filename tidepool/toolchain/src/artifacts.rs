@@ -882,6 +882,7 @@ impl PreparedCellProgram {
             items,
         });
         cancellation.checkpoint()?;
+        program.world_program().publish_module_product_bodies()?;
         timing.finish(true);
         Ok(program)
     }

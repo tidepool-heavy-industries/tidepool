@@ -1277,8 +1277,9 @@ pub(crate) fn assert_refusal_latched_before_postresolution_checkpoint(
                 .expect("actual configured compiler endpoint");
             let endpoint = crate::toolchain::AdmittedCompilerEndpoint::from_bound(endpoint)
                 .expect("actual admitted compiler endpoint");
-            let request = world_native_request(&endpoint, program.reservation())?;
             let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+            let request =
+                world_native_request(&endpoint, program.reservation(), &validation.inventory)?;
             let resolver = WorldNativeDemandResolver::new(program.reservation(), &mut validation)?;
             request.bound.execute_with_native_demand(
                 &request.command,
