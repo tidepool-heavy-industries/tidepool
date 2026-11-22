@@ -6,14 +6,16 @@
 module Tidepool.ExecutionEncode
   ( encodeSymbol, encodeTypeIdentity, encodeConstructorIdentity, encodeWireProgram, encodeProjectedGroup, encodeModuleProducts
   , ModuleProductEncoding, prepareModuleProductEncoding
-  , moduleProductInput, moduleProductBytes, encodeModuleProductInventory
+  , moduleProductInput, moduleProductBytes, moduleProductDigest, encodeModuleProductInventory
   , ProjectedGroupEncoding, prepareProjectedGroupEncoding, prepareModuleProductEncodingFromGroups
   , projectedGroupEncodingInput, projectedGroupEncodingBytes, encodePackageGroup
   ) where
 
 import Codec.CBOR.Encoding
 import Codec.CBOR.Write (toStrictByteString)
+import Crypto.Hash.SHA256 qualified as SHA256
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.ByteString.Builder (word64BE, toLazyByteString)
 import Data.ByteString.Lazy qualified as BL
 import Data.Foldable (fold)
@@ -106,14 +108,12 @@ encodeProjectedGroup group = toStrictByteString $ array
 encodeModuleProducts :: [(Text, Text, ByteString, [ProjectedGroup])] -> ByteString
 encodeModuleProducts = encodeModuleProductInventory . map prepareModuleProductEncoding
 
--- | Retain canonical group bytes and the singleton document with the original
--- product owner. Fields stay lazy: inspecting owner/interface/group evidence
--- must not demand serialization, and an aggregate inventory need not demand
--- singleton documents. This value has the same lifetime as its product.
+-- | The singleton frame and its digest are lazy until a consumer asks for
+-- bytes or an identity. The semantic input remains independently inspectable.
 data ModuleProductEncoding = ModuleProductEncoding
   { moduleProductInput :: (Text, Text, ByteString, [ProjectedGroup])
-  , moduleProductGroupBytes :: [ByteString]
   , moduleProductBytes :: ByteString
+  , moduleProductDigest :: ByteString
   }
 
 -- Encoded payload and semantic group are issued together by this encoder.
@@ -132,34 +132,32 @@ projectedGroupEncodingBytes (ProjectedGroupEncoding _ bytes) = bytes
 
 prepareModuleProductEncodingFromGroups
   :: Text -> Text -> ByteString -> [ProjectedGroupEncoding] -> ModuleProductEncoding
-prepareModuleProductEncodingFromGroups unit owner interface groups = encoded
+prepareModuleProductEncodingFromGroups unit owner interface groups =
+  ModuleProductEncoding (unit,owner,interface,map projectedGroupEncodingInput groups)
+    singleton (SHA256.hash singleton)
   where
-    encoded = ModuleProductEncoding
-      (unit,owner,interface,[group | ProjectedGroupEncoding group _ <- groups])
-      [bytes | ProjectedGroupEncoding _ bytes <- groups]
-      (encodeModuleProductInventory [encoded])
+    singleton = toStrictByteString (moduleProductPrefix 1 <> array
+      [encodeString unit, encodeString owner, encodeBytes interface,
+       list (encodeBytes . projectedGroupEncodingBytes) groups])
 
 prepareModuleProductEncoding :: (Text, Text, ByteString, [ProjectedGroup]) -> ModuleProductEncoding
 prepareModuleProductEncoding (unit,owner,interface,groups) =
   prepareModuleProductEncodingFromGroups unit owner interface (map prepareProjectedGroupEncoding groups)
 
--- | Aggregate and singleton TPMOD documents share group payloads, while each
--- preserves its own module-list framing and exact interface bytes.
+-- | Each row is already framed within its canonical singleton. Change only
+-- the outer list length when several products share the same output packet.
 encodeModuleProductInventory :: [ModuleProductEncoding] -> ByteString
-encodeModuleProductInventory modules = toStrictByteString $ array
-  [ encodeString "TPMOD"
-  , encodeWord64 1
-  , list encodeModule modules
-  ]
- where
-  encodeModule encodedProduct =
-    let (unit, name, interface, _) = moduleProductInput encodedProduct
-    in array
-      [ encodeString unit
-      , encodeString name
-      , encodeBytes interface
-      , list encodeBytes (moduleProductGroupBytes encodedProduct)
-      ]
+encodeModuleProductInventory [product'] = moduleProductBytes product'
+encodeModuleProductInventory modules = BS.concat
+  (toStrictByteString (moduleProductPrefix (length modules)) :
+   [BS.drop singletonPrefixLength (moduleProductBytes product') | product' <- modules])
+
+moduleProductPrefix :: Int -> Encoding
+moduleProductPrefix count = encodeListLen 3 <> encodeString "TPMOD" <> encodeWord64 1
+  <> encodeListLen (fromIntegral count)
+
+singletonPrefixLength :: Int
+singletonPrefixLength = BS.length (toStrictByteString (moduleProductPrefix 1))
 
 array :: [Encoding] -> Encoding
 array fields = encodeListLen (fromIntegral (length fields)) <> fold fields

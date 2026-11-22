@@ -27,6 +27,7 @@ module Tidepool.ExecutionProjection
   , rawOriginalProductOwner, rawOriginalProductBinders, rawOriginalProductDemands
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
+  , settledModuleProductRows, encodeSettledModuleProduct
   , preparedModuleProductOutcomes, preparedModuleProductEncodings, preparedModuleProductOmissions, preparedModuleProductConstructors, preparedModuleProductYieldSites, preparedModuleProductGroupMetadata, preparedModuleProductReplyWork
   , closeUnavailableOriginalGroups, closeUnavailableOriginalModules
   , PreparedProjection
@@ -60,6 +61,7 @@ module Tidepool.ExecutionProjection
   ) where
 
 import Control.Exception (evaluate)
+import Control.Applicative ((<|>))
 import Control.Concurrent.MVar (MVar, newMVar, readMVar, modifyMVar, modifyMVar_)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Control.Monad.State.Strict
@@ -143,8 +145,9 @@ import Tidepool.ExecutionIR (topBindingReferences)
 import System.Environment (lookupEnv)
 import Tidepool.Timing (readTimingEnabled, timeModuleDetailPhase, emitModuleCounts
   , ProjectionObservation, newProjectionObservation, ReuseContext, OriginalGroupWork(..), emitOriginalGroupWork)
+import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactDigestBytes, artifactLength)
 import Tidepool.ExecutionEncode
-  (ProjectedGroupEncoding, prepareProjectedGroupEncoding, projectedGroupEncodingInput, projectedGroupEncodingBytes, encodeTypeIdentity)
+  (ModuleProductEncoding, prepareModuleProductEncodingFromGroups, moduleProductBytes, ProjectedGroupEncoding, prepareProjectedGroupEncoding, projectedGroupEncodingInput, projectedGroupEncodingBytes, encodeTypeIdentity)
 import Tidepool.ExecutionSchema
 import Tidepool.ExecutionSchema qualified as Schema
 import Tidepool.PreparedFacts (PreparedFacts(..), extractPreparedFacts)
@@ -361,12 +364,12 @@ projectedGroupWire :: ProjectedGroupEvidence -> ProjectedGroup
 projectedGroupWire = projectedGroupEncodingInput . projectedGroupEncoding
 
 newtype PreparedModuleProducts = PreparedModuleProducts
-  [(Module, Either ProjectionError [ProjectedGroupEvidence], [OriginalGroupOmission])]
+  [(Module, Either ProjectionError [ProjectedGroupEvidence], [OriginalGroupOmission], Maybe RawModuleProducts)]
 
 projectPreparedModuleProducts :: ProjectionContext -> [PreparedModule] -> PreparedModuleProducts
 projectPreparedModuleProducts context modules = PreparedModuleProducts
   [(pmModule prepared, traverse (\(_,_,result) -> result)
-      (projectPreparedModuleGroupResultsFor ExecutableTarget context prepared Nothing), [])
+      (projectPreparedModuleGroupResultsFor ExecutableTarget context prepared Nothing), [], Nothing)
     | prepared <- modules]
 
 -- The compiler's actual home unit, complete source coverage and current module
@@ -455,10 +458,32 @@ mergeOriginalProjectionAlternatives :: OriginalProjectionAlternatives
 mergeOriginalProjectionAlternatives earlier later =
   fst (mergeOrderedAlternatives sameOriginalProjectionKey earlier later)
 
-newtype OriginalProjectionCache = OriginalProjectionCache
-  (MVar (Map Module OriginalProjectionAlternatives))
+-- The singleton is transport data, independent of the current publication's
+-- authority. Only the raw owner that issued the settled groups can donate it.
+data SettledRowDonor = SettledRowDonor !(StableName RawModuleProducts)
+  !BS.ByteString !Int ![Word32] !ModuleProductEncoding !Int
 
-newtype OriginalProjectionSnapshot = OriginalProjectionSnapshot (Map Module OriginalProjectionAlternatives)
+data CachedProjections = CachedProjections !OriginalProjectionAlternatives !(Maybe SettledRowDonor)
+type ProjectionOwners = Map Module CachedProjections
+
+newtype OriginalProjectionCache = OriginalProjectionCache (MVar ProjectionOwners)
+newtype OriginalProjectionSnapshot = OriginalProjectionSnapshot ProjectionOwners
+
+mergeOwnerProjections :: CachedProjections -> CachedProjections -> CachedProjections
+mergeOwnerProjections (CachedProjections first donor) (CachedProjections second next) =
+  CachedProjections (mergeOriginalProjectionAlternatives first second) (donor <|> next)
+
+-- A 39-owner resident display carries about 24 MiB of singleton wire bytes,
+-- and the 129-owner graph about 38 MiB. Bound optional materialized singletons
+-- in each workspace; the ordinary encoder always accepts a larger valid row.
+boundedRowDonors :: ProjectionOwners -> ProjectionOwners
+boundedRowDonors = snd . Map.mapAccum charge (64 * 1024 * 1024)
+  where
+    charge remaining entry@(CachedProjections alternatives donor) = case donor of
+      Just (SettledRowDonor _ _ _ _ _ size)
+        | size > remaining -> (remaining, CachedProjections alternatives Nothing)
+        | otherwise -> (remaining - size, entry)
+      Nothing -> (remaining, entry)
 
 freezeOriginalProjectionCache :: OriginalProjectionCache -> IO OriginalProjectionSnapshot
 freezeOriginalProjectionCache (OriginalProjectionCache ref) = OriginalProjectionSnapshot <$> readMVar ref
@@ -474,38 +499,39 @@ newOriginalProjectionCache :: IO OriginalProjectionCache
 newOriginalProjectionCache = OriginalProjectionCache <$> newMVar Map.empty
 
 copyOriginalProjectionCache :: OriginalProjectionCache -> IO OriginalProjectionCache
-copyOriginalProjectionCache (OriginalProjectionCache entries) =
-  OriginalProjectionCache <$> (readMVar entries >>= newMVar)
+copyOriginalProjectionCache cache = freezeOriginalProjectionCache cache >>= thawOriginalProjectionCache
 
--- | Keep all selected immutable projection alternatives. Entries from earlier
--- sources precede later ones, preserving first matching-entry priority.
+-- Earlier raw alternatives retain first-match priority. A physically different
+-- donor for the same nominal module simply misses at row issuance.
 mergeOriginalProjectionCaches :: [(OriginalProjectionCache, Module -> Bool)] -> IO OriginalProjectionCache
 mergeOriginalProjectionCaches sources = do
   selected <- mapM (\(OriginalProjectionCache ref, keep) ->
     Map.filterWithKey (\owner _ -> keep owner) <$> readMVar ref) sources
-  OriginalProjectionCache <$> newMVar (Map.unionsWith mergeOriginalProjectionAlternatives selected)
+  OriginalProjectionCache <$> newMVar (boundedRowDonors (Map.unionsWith mergeOwnerProjections selected))
 
 selectOriginalProjectionCaches :: [(OriginalProjectionCache, Set Module)] -> IO OriginalProjectionCache
 selectOriginalProjectionCaches sources = do
-  selected <- mapM (\(OriginalProjectionCache ref, owners) -> do
-    entries <- readMVar ref
-    pure (Map.fromAscList [(owner, alternatives) | owner <- Set.toAscList owners
-      , Just alternatives <- [Map.lookup owner entries]])) sources
-  OriginalProjectionCache <$> newMVar (Map.unionsWith mergeOriginalProjectionAlternatives selected)
+  selected <- mapM (\(OriginalProjectionCache ref, owners) ->
+    flip Map.restrictKeys owners <$> readMVar ref) sources
+  OriginalProjectionCache <$> newMVar (boundedRowDonors (Map.unionsWith mergeOwnerProjections selected))
 
--- Import only the demanded owner's immutable alternatives. Every subsequent
--- lookup still validates its complete physical and projection key. Repeated
--- inheritance must not retain another copy of an already carried alternative.
 inheritOriginalProjectionOwner :: OriginalProjectionCache -> OriginalProjectionCache -> Module -> IO Int
 inheritOriginalProjectionOwner (OriginalProjectionCache target) (OriginalProjectionCache source) owner
   | target == source = pure 0
   | otherwise = do
-      incoming <- Map.findWithDefault emptyOrderedAlternatives owner <$> readMVar source
-      modifyMVar target $ \current -> do
-        let existing = Map.findWithDefault emptyOrderedAlternatives owner current
-            combined = mergeOriginalProjectionAlternatives existing incoming
-            added = orderedAlternativeCount combined - orderedAlternativeCount existing
-        added `seq` pure (if added == 0 then current else Map.insert owner combined current, added)
+      incoming <- Map.lookup owner <$> readMVar source
+      case incoming of
+        Nothing -> pure 0
+        Just entry -> modifyMVar target $ \current -> do
+          let existing = Map.findWithDefault (CachedProjections emptyOrderedAlternatives Nothing) owner current
+              combined = mergeOwnerProjections existing entry
+              count (CachedProjections alternatives _) = orderedAlternativeCount alternatives
+              added = count combined - count existing
+              newlyCarried = case (existing,entry) of
+                (CachedProjections _ Nothing, CachedProjections _ (Just _)) -> True
+                _ -> False
+          pure (if added == 0 && not newlyCarried then current
+                else boundedRowDonors (Map.insert owner combined current), added)
 
 evictOriginalProjectionMatching :: OriginalProjectionCache -> (Module -> Bool) -> IO ()
 evictOriginalProjectionMatching (OriginalProjectionCache entries) stale =
@@ -557,7 +583,7 @@ lookupCachedOriginalHomeModuleProducts basis (OriginalProjectionCache entries) e
         identity == old && homes == oldHomes && hasInterface == oldInterface
           && (() <$ homeModuleProjectionScope basis owner) == oldEligibility
           && normalizeOriginalProjectionContext names symbols tops context == oldContext
-  known <- Map.findWithDefault emptyOrderedAlternatives owner <$> readMVar entries
+  CachedProjections known _ <- Map.findWithDefault (CachedProjections emptyOrderedAlternatives Nothing) owner <$> readMVar entries
   pure (listToMaybe [raw | entry@(OriginalProjectionEntry _ _ _ _ _ _ _ _ raw)
       <- orderedAlternativeCandidates (hashStableName identity) known, matches entry])
 
@@ -584,9 +610,9 @@ projectCachedOriginalHomeModuleProducts basis cache@(OriginalProjectionCache ent
     observation <- newProjectionObservation enabled
     let RawModuleProducts semantics _ = projectOriginalHomeModuleInputs basis env interfaces normalized inputs
     raw <- forceRawModuleProducts (RawModuleProducts semantics observation)
-    modifyMVar_ entries (pure . Map.insertWith mergeOriginalProjectionAlternatives owner
-      (singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops normalized homes hasInterface
-        (() <$ homeModuleProjectionScope basis owner) raw)))
+    modifyMVar_ entries (pure . Map.insertWith mergeOwnerProjections owner
+      (CachedProjections (singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops normalized homes hasInterface
+        (() <$ homeModuleProjectionScope basis owner) raw)) Nothing))
     pure (False,raw)
 
 projectRawOriginalHomeModuleProducts :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
@@ -812,7 +838,13 @@ settleOriginalHomeModuleProductsWithoutOwners env externalBinders withdrawn rows
                 | (ordinal, _, Right evidence) <- outcomes, (owner, ordinal) `Set.member` blocked
                 , let projected = projectedGroupWire evidence]
           in (owner, Right retained, failed ++ dependent)
-  in (PreparedModuleProducts (map finish rows), unavailableHomeReferences)
+      withOrigin raw =
+        let (owner,outcome,omissions) = finish raw
+            origin = case rawOriginalProductGroups raw of
+              Just _ -> Just raw
+              Nothing -> Nothing
+        in (owner,outcome,omissions,origin)
+  in (PreparedModuleProducts (map withOrigin rows), unavailableHomeReferences)
 
 symbolOwner :: SymbolIdentity -> Module
 symbolOwner identity = mkModule
@@ -822,33 +854,66 @@ symbolOwner identity = mkModule
 preparedModuleProductOutcomes :: PreparedModuleProducts
   -> [(Module, Either ProjectionError [ProjectedGroup])]
 preparedModuleProductOutcomes (PreparedModuleProducts outcomes) =
-  [(owner, map projectedGroupWire <$> outcome) | (owner, outcome, _) <- outcomes]
+  [(owner, map projectedGroupWire <$> outcome) | (owner, outcome, _, _) <- outcomes]
 
 -- Compiler diagnostics can distinguish reply graph construction from replay
 -- without inferring it from the number of published reply rows.
 preparedModuleProductReplyWork :: PreparedModuleProducts
   -> [(Module, Either ProjectionError (Int, Int))]
 preparedModuleProductReplyWork (PreparedModuleProducts outcomes) =
-  [(owner, replyWorkCounts <$> outcome) | (owner, outcome, _) <- outcomes]
+  [(owner, replyWorkCounts <$> outcome) | (owner, outcome, _, _) <- outcomes]
 
 -- The exact encoding plan follows its semantic group through settlement. No
 -- caller reconstructs the pairing from owner names or original ordinals.
 preparedModuleProductEncodings :: PreparedModuleProducts
   -> [(Module, Either ProjectionError [ProjectedGroupEncoding])]
 preparedModuleProductEncodings (PreparedModuleProducts outcomes) =
-  [(owner, map projectedGroupEncoding <$> outcome) | (owner, outcome, _) <- outcomes]
+  [(owner, map projectedGroupEncoding <$> outcome) | (owner, outcome, _, _) <- outcomes]
+
+-- Constructed exclusively from the settlement that selected these groups.
+data SettledModuleGroups = SettledModuleGroups Module (Maybe RawModuleProducts) [ProjectedGroupEncoding]
+
+settledModuleProductRows :: PreparedModuleProducts -> [(Module, Either ProjectionError (Maybe SettledModuleGroups))]
+settledModuleProductRows (PreparedModuleProducts outcomes) =
+  [(owner, select owner origin <$> outcome) | (owner,outcome,_,origin) <- outcomes]
+  where
+    select _ _ [] = Nothing
+    select owner origin groups = Just (SettledModuleGroups owner origin (map projectedGroupEncoding groups))
+
+encodeSettledModuleProduct :: Maybe OriginalProjectionCache -> SettledModuleGroups -> ArtifactBytes
+  -> IO (Bool, ModuleProductEncoding)
+encodeSettledModuleProduct cache (SettledModuleGroups owner origin groups) interface =
+  case (cache,origin) of
+    (Just (OriginalProjectionCache ref), Just raw) -> do
+      token <- evaluate raw >>= makeStableName
+      current <- Map.lookup owner <$> readMVar ref
+      case current of
+        Just (CachedProjections _ (Just (SettledRowDonor previous seal len selected encoding _)))
+          | token == previous, artifactLength interface == len,
+            artifactDigestBytes interface == seal, ordinals == selected -> pure (True,encoding)
+        _ -> do
+          size <- evaluate (BS.length (moduleProductBytes fresh))
+          let donor = SettledRowDonor token (artifactDigestBytes interface) (artifactLength interface) ordinals fresh size
+          modifyMVar_ ref (pure . boundedRowDonors . Map.adjust
+            (\(CachedProjections alternatives _) -> CachedProjections alternatives (Just donor)) owner)
+          pure (False,fresh)
+    _ -> pure (False,fresh)
+  where
+    ordinals = map (projectedOriginalOrdinal . projectedGroupEncodingInput) groups
+    fresh = prepareModuleProductEncodingFromGroups (Text.pack (unitString (moduleUnit owner)))
+      (Text.pack (moduleNameString (moduleName owner))) (artifactBytes interface) groups
 
 preparedModuleProductOmissions :: PreparedModuleProducts
   -> [(Module, [OriginalGroupOmission])]
 preparedModuleProductOmissions (PreparedModuleProducts outcomes) =
-  [(owner, omissions) | (owner, _, omissions) <- outcomes]
+  [(owner, omissions) | (owner, _, omissions, _) <- outcomes]
 
 -- | Successful published groups retain the compiler constructors from their
 -- own lowering. Mismatched compiler evidence is an admission failure, including
 -- on a warm original-projection hit. Unavailable groups contribute no metadata.
 preparedModuleProductConstructors :: PreparedModuleProducts -> Either ProjectionError [IssuedConstructor]
 preparedModuleProductConstructors (PreparedModuleProducts outcomes) = do
-  selected <- fmap concat $ forM outcomes $ \(_,outcome,_) -> case outcome of
+  selected <- fmap concat $ forM outcomes $ \(_,outcome,_,_) -> case outcome of
     Left _ -> pure []
     Right groups -> fmap concat $ forM groups $ \evidence -> do
       let group = projectedGroupWire evidence
@@ -875,7 +940,7 @@ preparedModuleProductConstructors (PreparedModuleProducts outcomes) = do
 -- selected tops. Withdrawing a group withdraws both, including on cache hits.
 preparedModuleProductYieldSites :: PreparedModuleProducts -> Either ProjectionError [Effect.YieldSite]
 preparedModuleProductYieldSites (PreparedModuleProducts outcomes) = do
-  selected <- fmap concat $ forM outcomes $ \(_,outcome,_) -> case outcome of
+  selected <- fmap concat $ forM outcomes $ \(_,outcome,_,_) -> case outcome of
     Left _ -> pure []
     Right groups -> fmap concat $ forM groups $ \evidence -> do
       let rows = projectedSites (projectedBody (projectedGroupWire evidence))
@@ -901,7 +966,7 @@ preparedModuleProductGroupMetadata products@(PreparedModuleProducts outcomes) = 
     [ ((Text.pack (unitString (moduleUnit owner)), Text.pack (moduleNameString (moduleName owner)),
           fromIntegral (projectedOriginalOrdinal (projectedGroupWire evidence))),
         (projectedGroupConstructors evidence, projectedGroupYieldSites evidence))
-    | (owner, Right groups, _) <- outcomes, evidence <- groups ])
+    | (owner, Right groups, _, _) <- outcomes, evidence <- groups ])
 
 -- | Find every projected original group that transitively imports an
 -- unavailable original binder. Dependency edges are identities emitted by
