@@ -102,7 +102,7 @@ import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), PreparedModuleProducts, OriginalGroupOmission(..)
   , preparedModuleProductGroupMetadata, settledModuleProductRows, encodeSettledModuleProduct, preparedModuleProductOutcomes, preparedModuleProductOmissions, resolveTextPackageUnit
   , rawOriginalProductOwner
-  , OriginalProjectionCache, newOriginalProjectionCache, projectCachedOriginalHomeModuleProducts
+  , OriginalProjectionCache, newOriginalProjectionCache, originalProjectionRowRetention, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts
   , rawOriginalProductDemands
   , rawProjectionObservation, observeRawOriginalGroupWork
@@ -780,7 +780,7 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
               (settleOriginalHomeModuleProductsWithoutOwners environment
                 (preparedExternalBinders selectedContext) withheld raw)}
             Just _ -> selectedContext
-      (availability,products,packages) <- admitModuleProducts originalInterfaces admittedContext
+      (availability,products,packages,publishRowDonors) <- admitModuleProducts originalInterfaces admittedContext
         (finalizedLocalAdmissions finalized) (pprProductInterfaces prepared) (pprPackageImports prepared)
       reconciled <- either (ioError . userError) pure (reconcileOriginalProducts
         (compilationScope <$> preparedExactCompilation prepared)
@@ -807,6 +807,7 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
         pure ((unit,name,Nothing,ordinal),(constructors,sealedSites))
       nativeInventory <- sealAdmittedNativeInventory prepared admittedContext finalized
         products packages sealedMetadata >>= either throwIO pure
+      publishRowDonors
       let inventory = CurrentOriginalInventory
             { currentOriginalAvailability = availability
             , currentOriginalProducts = products
@@ -1823,7 +1824,7 @@ admitModuleProducts :: OriginalInterfaceArtifacts -> PreparedProductContext
   -> Map.Map ModuleName ModIface
   -> Map.Map ModuleName PackageImportEvidence
   -> IO (Map.Map (String, String) ProductAvailability,
-         [ObservedOriginalProduct], Map.Map (String,String) BS.ByteString)
+         [ObservedOriginalProduct], Map.Map (String,String) BS.ByteString, IO ())
 admitModuleProducts originalInterfaces productContext finalized interfaces packageRoots = do
   let inventory = preparedProductInventory productContext
   timing <- readTimingEnabled
@@ -1861,12 +1862,15 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
           -- prior native ownership remains in the staged certification context.
           Right Nothing -> pure (key, ProductInterfaceOnly, Nothing, Nothing)
           Right (Just groups) -> issue timing key name owner groups
-  let products = [moduleProduct | (_, _, Just moduleProduct, _) <- outcomes]
-      packageBundles =
-        [(unit, moduleName', sidecar)
-        | ((unit, moduleName'), _, Just _, Just sidecar) <- outcomes]
-  pure (Map.fromList [(key, status) | (key, status, _, _) <- outcomes], products,
-    Map.fromList [((unit,name),bytes) | (unit,name,bytes) <- packageBundles])
+  let selected = [issued | (_,_,Just issued,_) <- outcomes]
+      packages = Map.fromList [(key,sidecar) | (key,_,Just _,Just sidecar) <- outcomes]
+      publish = do
+        mapM_ snd selected
+        when timing $ forM_ (preparedRowCache productContext) $ \cache -> do
+          (owners,bytes) <- originalProjectionRowRetention cache
+          emitCount timing "original_module_row_memo_entries" (fromIntegral owners)
+          emitCount timing "original_module_row_memo_charged_bytes" bytes
+  pure (Map.fromList [(key,status) | (key,status,_,_) <- outcomes], map fst selected, packages, publish)
   where
     retained = preparedRetainedOriginals productContext
     issue timing key name owner groups = do
@@ -1895,14 +1899,14 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
           pure (artifactBytes (localFinalizedPackageBody original))
       when (BS.length sidecar > 4 * 1024 * 1024) $
         ioError (userError "direct package import witness exceeds four MiB")
-      (reused,encoded) <- encodeSettledModuleProduct (preparedRowCache productContext) groups interface
+      (reused,encoded,publish) <- encodeSettledModuleProduct (preparedRowCache productContext) groups interface
       emitCount timing (if reused then "original_module_rows_reused" else "original_module_rows_encoded") 1
       let observation = do
             raw <- preparedRawProducts productContext
             case filter ((== owner) . rawOriginalProductOwner) raw of
               [selected] -> rawProjectionObservation selected
               _ -> Nothing
-      pure (key, ProductReady, Just (ObservedOriginalProduct encoded observation), Just sidecar)
+      pure (key, ProductReady, Just (ObservedOriginalProduct encoded observation,publish), Just sidecar)
 
 -- Interface-only captures emit the same valid inventory framing with no native
 -- rows. Product absence never prevents retaining the actual finalization.
