@@ -8153,6 +8153,9 @@ mod module_product_tests {
                     panic!("cancelled compiler admission must refuse native sealing");
                 };
                 assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+                if mixed {
+                    checked.assert_cancelled_module_offer_absent();
+                }
                 continue;
             }
             let program = prepared
