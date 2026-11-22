@@ -535,6 +535,13 @@ fn only_exact_canonical_singletons_resolve_the_requested_descriptors() {
         .is_empty());
     let valid = resolve(&current, &full).unwrap();
     assert_eq!(valid.products()[0].framing(), good.body.as_slice());
+    assert_eq!(valid.full_pack_len(), full.len());
+    let mut widened_pack = full.clone();
+    assert_eq!(widened_pack[0], 0x83);
+    widened_pack.splice(..1, [0x98, 0x03]);
+    assert!(
+        matches!(resolve(&current, &widened_pack), Err(ParseError::Malformed(detail)) if detail == "noncanonical module pack framing")
+    );
     let refused = |manifest: &[u8], pack: &[u8]| {
         assert!(matches!(
             resolve(manifest, pack),
@@ -745,5 +752,62 @@ fn omitted_later_rows_charge_the_receiving_operation_in_manifest_order() {
             run(&cold, &full),
             "remaining {remaining}"
         );
+    }
+}
+
+#[test]
+fn sparse_transfer_obeys_the_full_canonical_pack_byte_ceiling() {
+    let req = requirements();
+    // The complete pack crosses the CBOR 23/24-element array head boundary.
+    let names = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
+        "S", "T", "U", "V", "W", "X",
+    ];
+    let all: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| ManifestRow::new("unit", name, &vec![i as u8; 254 + i], &[]))
+        .collect();
+    let refs: Vec<_> = all.iter().collect();
+    let complete_manifest = manifest(&refs);
+    let complete_pack = pack(&refs);
+    let full_inventory = complete_manifest.len() + complete_pack.len();
+    let partial = pack(&refs[1..]);
+    assert!(partial.len() < complete_pack.len());
+    for max_bytes in [full_inventory - 1, full_inventory] {
+        let policy = limits(max_bytes, 1024);
+        let cache = ModuleProductBodyCache::default();
+        let cold = ModuleProductOffer::default();
+        let seed = cold
+            .resolve(
+                &manifest(&refs[..1]),
+                &pack(&refs[..1]),
+                &req,
+                operation(policy),
+                FinalStage,
+            )
+            .unwrap();
+        cache.publish(&seed).unwrap();
+        let pinned = cache.offer(&req, policy, 1).unwrap();
+        let resolve = |offer: &ModuleProductOffer, pack: &[u8]| {
+            offer
+                .resolve(
+                    &complete_manifest,
+                    pack,
+                    &req,
+                    operation(policy),
+                    FinalStage,
+                )
+                .map(|result| result.full_pack_len())
+        };
+        let actual = resolve(&pinned, &partial);
+        assert_eq!(actual, resolve(&cold, &complete_pack));
+        if max_bytes < full_inventory {
+            assert!(
+                matches!(actual, Err(ParseError::InventoryByteLimit { actual, limit }) if actual == full_inventory && limit == max_bytes)
+            );
+        } else {
+            assert_eq!(actual.unwrap(), complete_pack.len());
+        }
     }
 }
