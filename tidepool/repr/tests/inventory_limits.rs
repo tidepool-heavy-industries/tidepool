@@ -1,6 +1,7 @@
 use ciborium::value::Value;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use tidepool_repr::execution_schema::ModuleOfferEligibility::FinalStage;
 use tidepool_repr::execution_schema::{
     testing, DecodeLimits, InventoryDecodeLimits, InventoryOperation, ModuleProductBodyCache,
     ModuleProductOffer, ParseError, ProgramRequirements,
@@ -301,7 +302,7 @@ fn manifest_order_and_pinned_offers_survive_branch_publication() {
     let cold = offer();
     assert_eq!(cold.offered_rows().len(), 0);
     let base = cold
-        .resolve(&manifest(&first), &pack(&first), &req, op())
+        .resolve(&manifest(&first), &pack(&first), &req, op(), FinalStage)
         .unwrap();
     assert_eq!(base.reused_groups(), 0);
     assert_eq!(offer().offered_rows().len(), 0);
@@ -318,7 +319,7 @@ fn manifest_order_and_pinned_offers_survive_branch_publication() {
     assert_eq!(capped.offered_rows().len(), 0);
     assert_eq!(
         capped
-            .resolve(&manifest(&first), &pack(&first), &req, op())
+            .resolve(&manifest(&first), &pack(&first), &req, op(), FinalStage)
             .unwrap()
             .products(),
         base.products()
@@ -329,7 +330,7 @@ fn manifest_order_and_pinned_offers_survive_branch_publication() {
     let failed = [&right, &broken];
     assert_eq!(
         pinned
-            .resolve(&manifest(&failed), &pack(&failed), &req, op())
+            .resolve(&manifest(&failed), &pack(&failed), &req, op(), FinalStage)
             .err(),
         Some(refusal)
     );
@@ -338,7 +339,7 @@ fn manifest_order_and_pinned_offers_survive_branch_publication() {
     let current = manifest(&branch);
     let mixed = pinned
         .clone()
-        .resolve(&current, &pack(&[&right]), &req, op())
+        .resolve(&current, &pack(&[&right]), &req, op(), FinalStage)
         .unwrap();
     let expected: Vec<_> = branch
         .iter()
@@ -362,7 +363,7 @@ fn manifest_order_and_pinned_offers_survive_branch_publication() {
     // The old offer still owns both rows, including the one evicted on publication.
     let previous = [&left, &stable];
     let restored = pinned
-        .resolve(&manifest(&previous), &pack(&[]), &req, op())
+        .resolve(&manifest(&previous), &pack(&[]), &req, op(), FinalStage)
         .unwrap();
     assert_eq!(restored.products()[0].framing(), left.body.as_slice());
     assert_eq!(restored.products()[1].framing(), stable.body.as_slice());
@@ -386,13 +387,13 @@ fn offered_module_bodies_obey_current_operation_work_and_group_policy() {
     let cold = ModuleProductOffer::default();
     let cold_op = operation(policy);
     let base = cold
-        .resolve(&current, &full, &req, cold_op.clone())
+        .resolve(&current, &full, &req, cold_op.clone(), FinalStage)
         .unwrap();
     cache.publish(&base).unwrap();
     let pinned = cache.offer(&req, policy, 1).unwrap();
     let warm_op = operation(policy);
     let reused = pinned
-        .resolve(&current, &empty, &req, warm_op.clone())
+        .resolve(&current, &empty, &req, warm_op.clone(), FinalStage)
         .unwrap();
     assert_eq!(reused.reused_groups(), 1);
     assert!(Arc::ptr_eq(reused.operation(), &warm_op));
@@ -408,7 +409,7 @@ fn offered_module_bodies_obey_current_operation_work_and_group_policy() {
         }
         for (offer, bytes, op) in [(&cold, &full, &cold_op), (&pinned, &empty, &warm_op)] {
             assert!(matches!(
-                offer.resolve(&current, bytes, &req, Arc::clone(op)),
+                offer.resolve(&current, bytes, &req, Arc::clone(op), FinalStage),
                 Err(ParseError::LimitExceeded("work"))
             ));
         }
@@ -422,7 +423,7 @@ fn offered_module_bodies_obey_current_operation_work_and_group_policy() {
         let op = operation(policy);
         op.charge(policy.max_work - remaining).unwrap();
         let next = pinned
-            .resolve(&current, &empty, &req, op.clone())
+            .resolve(&current, &empty, &req, op.clone(), FinalStage)
             .and_then(|ready| ready.products()[0].clone().into_product(&op));
         assert!(
             !prior_success || next.is_ok(),
@@ -435,20 +436,20 @@ fn offered_module_bodies_obey_current_operation_work_and_group_policy() {
     let mut tighter = policy;
     tighter.program.max_bytes = group_len - 1;
     assert!(matches!(
-        pinned.resolve(&current, &empty, &req, operation(tighter)),
+        pinned.resolve(&current, &empty, &req, operation(tighter), FinalStage),
         Err(ParseError::Malformed(_))
     ));
     let changed_policy = cache.offer(&req, tighter, 1).unwrap();
     assert_eq!(changed_policy.offered_rows().len(), 0);
     assert!(
-        matches!(changed_policy.resolve(&current, &full, &req, operation(tighter)),
+        matches!(changed_policy.resolve(&current, &full, &req, operation(tighter), FinalStage),
         Err(ParseError::ByteLimit { actual, limit }) if actual == group_len && limit + 1 == actual)
     );
 
     let mut foreign = req.clone();
     foreign.execution_abi_version += 1;
     assert!(matches!(
-        pinned.resolve(&current, &empty, &foreign, operation(policy)),
+        pinned.resolve(&current, &empty, &foreign, operation(policy), FinalStage),
         Err(ParseError::Malformed(_))
     ));
     let changed_abi = cache.offer(&foreign, policy, 1).unwrap();
@@ -458,7 +459,7 @@ fn offered_module_bodies_obey_current_operation_work_and_group_policy() {
         .unwrap_err();
     assert_eq!(
         changed_abi
-            .resolve(&current, &full, &foreign, operation(policy))
+            .resolve(&current, &full, &foreign, operation(policy), FinalStage)
             .err(),
         Some(refusal)
     );
@@ -476,7 +477,7 @@ fn partial_pack_still_charges_the_expanded_module_inventory() {
     let initial = cache
         .offer(&req, policy, 2)
         .unwrap()
-        .resolve(&manifest(&[&a]), &pack(&[&a]), &req, op())
+        .resolve(&manifest(&[&a]), &pack(&[&a]), &req, op(), FinalStage)
         .unwrap();
     cache.publish(&initial).unwrap();
     let pinned = cache.offer(&req, policy, 2).unwrap();
@@ -484,13 +485,15 @@ fn partial_pack_still_charges_the_expanded_module_inventory() {
     let current = manifest(&[&a, &b]);
     let partial = pack(&[&b]);
     assert!(current.len() + partial.len() < policy.max_bytes);
-    assert!(matches!(pinned.resolve(&current, &partial, &req, op()),
-        Err(ParseError::InventoryByteLimit { actual, limit }) if actual == expanded && limit == expanded - 1));
+    assert!(
+        matches!(pinned.resolve(&current, &partial, &req, op(), FinalStage),
+        Err(ParseError::InventoryByteLimit { actual, limit }) if actual == expanded && limit == expanded - 1)
+    );
     let after = cache.offer(&req, policy, 2).unwrap();
     assert_eq!(after.offered_rows().collect::<Vec<_>>(), vec![a.key()]);
     assert_eq!(
         after
-            .resolve(&manifest(&[&a]), &pack(&[]), &req, op())
+            .resolve(&manifest(&[&a]), &pack(&[]), &req, op(), FinalStage)
             .unwrap()
             .products(),
         initial.products()
@@ -508,7 +511,8 @@ fn only_exact_canonical_singletons_resolve_the_requested_descriptors() {
     let current = manifest(&[&good]);
     let full = pack(&[&good]);
     let empty = pack(&[]);
-    let resolve = |manifest: &[u8], pack: &[u8]| cold.resolve(manifest, pack, &req, op());
+    let resolve =
+        |manifest: &[u8], pack: &[u8]| cold.resolve(manifest, pack, &req, op(), FinalStage);
     assert!(resolve(&manifest(&[]), &empty)
         .unwrap()
         .products()
@@ -586,23 +590,29 @@ fn only_exact_canonical_singletons_resolve_the_requested_descriptors() {
     cache.publish(&valid).unwrap();
     let pinned = cache.offer(&req, policy, 2).unwrap();
     assert!(matches!(
-        pinned.resolve(&current, &full, &req, op()),
+        pinned.resolve(&current, &full, &req, op(), FinalStage),
         Err(ParseError::Malformed(_))
     ));
     assert_eq!(
         pinned
-            .resolve(&current, &empty, &req, op())
+            .resolve(&current, &empty, &req, op(), FinalStage)
             .unwrap()
             .products(),
         valid.products()
     );
     // A valid digest in the offer doesn't authorize a different owner label on a hit.
     assert!(matches!(
-        pinned.resolve(&manifest(&[&mislabeled]), &empty, &req, op()),
+        pinned.resolve(&manifest(&[&mislabeled]), &empty, &req, op(), FinalStage),
         Err(ParseError::Malformed(_))
     ));
     assert!(matches!(
-        pinned.resolve(&manifest(&[&good, &other]), &pack(&[&other]), &req, op()),
+        pinned.resolve(
+            &manifest(&[&good, &other]),
+            &pack(&[&other]),
+            &req,
+            op(),
+            FinalStage
+        ),
         Err(ParseError::DuplicateDefinition(_))
     ));
 }
@@ -625,6 +635,7 @@ fn shared_framing_hashes_and_owned_copies_belong_to_the_exact_row() {
             &pack(&[&record]),
             &req,
             operation(limits),
+            FinalStage,
         )
         .unwrap();
     let world = &checked.products()[0];
@@ -684,6 +695,7 @@ fn omitted_later_rows_charge_the_receiving_operation_in_manifest_order() {
             &pack(&[&later]),
             &req,
             operation(limits),
+            FinalStage,
         )
         .unwrap();
     cache.publish(&base).unwrap();
@@ -692,7 +704,7 @@ fn omitted_later_rows_charge_the_receiving_operation_in_manifest_order() {
     let full = pack(&[&first, &later]);
     let partial = pack(&[&first]);
     let complete_op = operation(limits);
-    cold.resolve(&current, &full, &req, complete_op.clone())
+    cold.resolve(&current, &full, &req, complete_op.clone(), FinalStage)
         .unwrap();
     let spent = complete_op.work_usage().unwrap().0;
     for remaining in 0..spent {
@@ -700,7 +712,7 @@ fn omitted_later_rows_charge_the_receiving_operation_in_manifest_order() {
             let op = operation(limits);
             op.charge(limits.max_work - remaining).unwrap();
             let result = offer
-                .resolve(&current, pack, &req, op.clone())
+                .resolve(&current, pack, &req, op.clone(), FinalStage)
                 .map(|ready| (*ready.manifest_sha256(), ready.products().len()));
             (result, op.work_usage().unwrap())
         };

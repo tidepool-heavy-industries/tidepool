@@ -1712,7 +1712,9 @@ impl std::ops::Deref for FramedModuleProduct {
 }
 
 mod world_modules;
-pub use world_modules::{ModuleProductBodyCache, ModuleProductOffer, WorldModuleProducts};
+pub use world_modules::{
+    ModuleOfferEligibility, ModuleProductBodyCache, ModuleProductOffer, WorldModuleProducts,
+};
 
 fn frame_module_product(
     product: RawModuleProduct,

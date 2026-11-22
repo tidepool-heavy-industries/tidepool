@@ -27,6 +27,94 @@ struct Generation {
     rows: BTreeMap<DigestBytes, Row>,
 }
 
+/// Only the terminal stage of an admitted cell can supply the next request's offer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModuleOfferEligibility {
+    IntermediateStage,
+    FinalStage,
+}
+
+enum RowIndex {
+    Validation(BTreeSet<DigestBytes>),
+    Candidate {
+        rows: BTreeMap<DigestBytes, Row>,
+        retained_work: usize,
+    },
+}
+
+impl RowIndex {
+    fn new(
+        eligibility: ModuleOfferEligibility,
+        req: &ProgramRequirements,
+        count: usize,
+        budget: &mut OperationBudget,
+    ) -> Result<Self, ParseError> {
+        match eligibility {
+            ModuleOfferEligibility::IntermediateStage => {
+                budget.reserve_index::<DigestBytes>(count)?;
+                Ok(Self::Validation(BTreeSet::new()))
+            }
+            ModuleOfferEligibility::FinalStage => {
+                budget.reserve_index::<(DigestBytes, Row)>(count)?;
+                Ok(Self::Candidate {
+                    rows: BTreeMap::new(),
+                    retained_work: retention_policy_bytes(req),
+                })
+            }
+        }
+    }
+
+    fn insert(&mut self, digest: DigestBytes, row: &Row) -> Result<(), ParseError> {
+        let fresh = match self {
+            Self::Validation(digests) => digests.insert(digest),
+            Self::Candidate {
+                rows,
+                retained_work,
+            } => {
+                // Hash, canonical size and equality each charge a pass over
+                // existing bytes without retaining another copy.
+                let resident_work = row
+                    .validation_work
+                    .saturating_sub(row.product.framing().len().saturating_mul(3));
+                *retained_work = retained_work
+                    .saturating_add(resident_work)
+                    .saturating_add(std::mem::size_of::<(DigestBytes, Row, [usize; 4])>());
+                rows.insert(digest, row.clone()).is_none()
+            }
+        };
+        if fresh {
+            Ok(())
+        } else {
+            Err(malformed("duplicate module manifest digest"))
+        }
+    }
+
+    fn pending_offer(
+        self,
+        requirements: &ProgramRequirements,
+        limits: InventoryDecodeLimits,
+        retention_limit: usize,
+    ) -> Option<ModuleProductOffer> {
+        let Self::Candidate {
+            rows,
+            retained_work,
+        } = self
+        else {
+            return None;
+        };
+        // Optional future metadata has its own cap. Current accounting carries
+        // through package and receipt validation.
+        let generation = (!rows.is_empty() && retained_work <= retention_limit).then(|| {
+            Arc::new(Generation {
+                requirements: requirements.clone(),
+                limits,
+                rows,
+            })
+        });
+        Some(ModuleProductOffer(generation))
+    }
+}
+
 /// An immutable pin on the exact bodies advertised by one request.
 #[derive(Clone, Default)]
 pub struct ModuleProductOffer(Option<Arc<Generation>>);
@@ -47,6 +135,7 @@ impl ModuleProductOffer {
         pack: &[u8],
         requirements: &ProgramRequirements,
         operation: Arc<InventoryOperation>,
+        eligibility: ModuleOfferEligibility,
     ) -> Result<WorldModuleProducts, ParseError> {
         operation.with_budget(|budget| {
             self.resolve_rows(
@@ -55,6 +144,7 @@ impl ModuleProductOffer {
                 requirements,
                 &operation,
                 budget,
+                eligibility,
                 MAX_RETAINED_MODULE_WORK,
             )
         })
@@ -67,6 +157,7 @@ impl ModuleProductOffer {
         requirements: &ProgramRequirements,
         operation: &Arc<InventoryOperation>,
         budget: &mut OperationBudget,
+        eligibility: ModuleOfferEligibility,
         retention_limit: usize,
     ) -> Result<WorldModuleProducts, ParseError> {
         let limits = operation.limits();
@@ -89,14 +180,12 @@ impl ModuleProductOffer {
             return Err(malformed("extra module pack bodies"));
         }
         budget.reserve::<FramedModuleProduct>(entries.len())?;
-        budget.reserve_index::<(DigestBytes, Row)>(entries.len())?;
+        let mut index = RowIndex::new(eligibility, requirements, entries.len(), budget)?;
         budget.reserve_index::<(&str, &str)>(entries.len())?;
         let mut owners = BTreeSet::new();
-        let mut rows = BTreeMap::new();
         let mut products = Vec::with_capacity(entries.len());
         let mut expanded_len = 0usize;
         let mut reused_groups = 0usize;
-        let mut retained_work = retention_policy_bytes(requirements);
         while let Some(entry) = entries.next(budget)? {
             let entry = ManifestRow::read(entry, limits, budget)?;
             expanded_len = expanded_len
@@ -108,9 +197,6 @@ impl ModuleProductOffer {
                     "module {}:{}",
                     entry.unit, entry.module
                 )));
-            }
-            if rows.contains_key(&entry.digest) {
-                return Err(malformed("duplicate module manifest digest"));
             }
             budget.charge(1)?; // one logical pack position, including hits
             let known = self.0.as_ref().and_then(|g| g.rows.get(&entry.digest));
@@ -141,30 +227,11 @@ impl ModuleProductOffer {
             if row.product.unit != entry.unit || row.product.module != entry.module {
                 return Err(malformed("module body owner differs from manifest"));
             }
-            // Hash, canonical size and equality each charge a pass over
-            // existing bytes without retaining another copy. The remaining
-            // validation work conservatively bounds the independent row.
-            let resident_work = row
-                .validation_work
-                .saturating_sub(entry.len.saturating_mul(3));
-            retained_work = retained_work
-                .saturating_add(resident_work)
-                .saturating_add(std::mem::size_of::<(DigestBytes, Row, [usize; 4])>());
-            products.push(row.product.clone());
-            rows.insert(entry.digest, row);
+            index.insert(entry.digest, &row)?;
+            products.push(row.product);
         }
         bodies.finish()?;
-        // The future offer's policy copy is covered by the retention cap.
-        // The current operation continues into package and receipt validation.
-        let next = if !rows.is_empty() && retained_work <= retention_limit {
-            ModuleProductOffer(Some(Arc::new(Generation {
-                requirements: requirements.clone(),
-                limits,
-                rows,
-            })))
-        } else {
-            ModuleProductOffer::default()
-        };
+        let next = Mutex::new(index.pending_offer(requirements, limits, retention_limit));
         Ok(WorldModuleProducts {
             products,
             operation: Arc::clone(operation),
@@ -348,7 +415,13 @@ impl ModuleProductBodyCache {
                 .previous
                 .lock()
                 .map_err(|_| ParseError::LimitExceeded("module body cache"))?;
-            std::mem::replace(&mut *slot, products.next.clone())
+            let mut pending = products
+                .next
+                .lock()
+                .map_err(|_| ParseError::LimitExceeded("pending module offer"))?;
+            pending
+                .take()
+                .map(|next| std::mem::replace(&mut *slot, next))
         };
         drop(previous);
         Ok(())
@@ -364,7 +437,7 @@ pub struct WorldModuleProducts {
     expanded_len: usize,
     reused_groups: usize,
     received_rows: usize,
-    next: ModuleProductOffer,
+    next: Mutex<Option<ModuleProductOffer>>,
 }
 
 impl std::fmt::Debug for WorldModuleProducts {
@@ -446,20 +519,54 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
             &packet("TPMODPACK", vec![a_body.clone(), b_body]),
             &req,
             operation(),
+            ModuleOfferEligibility::FinalStage,
         )
         .unwrap();
     let discarded_row = Arc::downgrade(&both.products()[1].0);
     cache.publish(&both).unwrap();
     let pinned = cache.offer(&req, limits, 2).unwrap();
     let manifest = packet("TPMODMAN", vec![a]);
+    let historical_generation = Arc::downgrade(pinned.0.as_ref().unwrap());
+    let intermediate = pinned
+        .resolve(
+            &manifest,
+            &packet("TPMODPACK", vec![]),
+            &req,
+            operation(),
+            ModuleOfferEligibility::IntermediateStage,
+        )
+        .unwrap();
+    assert_eq!(
+        intermediate.products()[0].framing(),
+        both.products()[0].framing()
+    );
+    assert!(intermediate.next.lock().unwrap().is_none());
+    cache.publish(&intermediate).unwrap();
+    assert_eq!(
+        cache.offer(&req, limits, 2).unwrap().offered_rows().len(),
+        2
+    );
     let one = pinned
-        .resolve(&manifest, &packet("TPMODPACK", vec![]), &req, operation())
+        .resolve(
+            &manifest,
+            &packet("TPMODPACK", vec![]),
+            &req,
+            operation(),
+            ModuleOfferEligibility::FinalStage,
+        )
         .unwrap();
     assert!(Arc::ptr_eq(&both.products()[0].0, &one.products()[0].0));
     cache.publish(&one).unwrap();
-    drop(both);
     assert!(discarded_row.upgrade().is_some());
     drop(pinned);
+    assert!(historical_generation.upgrade().is_none());
+    cache.publish(&both).unwrap();
+    assert_eq!(
+        cache.offer(&req, limits, 2).unwrap().offered_rows().len(),
+        1
+    );
+    assert_eq!(both.products()[1].module, "B");
+    drop(both);
     assert!(discarded_row.upgrade().is_none());
 
     // The stage can still be admitted when keeping its policy metadata would
@@ -474,6 +581,7 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
                 &req,
                 &op,
                 budget,
+                ModuleOfferEligibility::FinalStage,
                 4096,
             )
         })
