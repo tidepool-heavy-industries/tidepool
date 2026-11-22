@@ -633,6 +633,22 @@ fn shared_framing_hashes_and_owned_copies_belong_to_the_exact_row() {
         assert_eq!(*row.interface_sha256(), expected_interface);
     }
 
+    let raw_bytes = world.unit.len() + world.module.len() + world.interface.len();
+    let raw_budget = || {
+        operation(InventoryDecodeLimits {
+            max_work: raw_bytes,
+            ..limits
+        })
+    };
+    assert_eq!(
+        world.clone().into_product(&raw_budget()).unwrap(),
+        *world.product()
+    );
+    assert!(matches!(
+        world.clone().into_parts(&raw_budget()),
+        Err(ParseError::LimitExceeded("work"))
+    ));
+
     let empty_budget = operation(InventoryDecodeLimits {
         max_work: 0,
         ..limits
