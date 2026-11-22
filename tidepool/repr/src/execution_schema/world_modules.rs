@@ -64,9 +64,18 @@ impl RowIndex {
         }
     }
 
-    fn insert(&mut self, digest: DigestBytes, row: &Row) -> Result<(), ParseError> {
-        let fresh = match self {
-            Self::Validation(digests) => digests.insert(digest),
+    fn has_digest(&self, digest: &DigestBytes) -> bool {
+        match self {
+            Self::Validation(digests) => digests.contains(digest),
+            Self::Candidate { rows, .. } => rows.contains_key(digest),
+        }
+    }
+
+    fn insert(&mut self, digest: DigestBytes, row: &Row) {
+        match self {
+            Self::Validation(digests) => {
+                digests.insert(digest);
+            }
             Self::Candidate {
                 rows,
                 retained_work,
@@ -79,13 +88,8 @@ impl RowIndex {
                 *retained_work = retained_work
                     .saturating_add(resident_work)
                     .saturating_add(std::mem::size_of::<(DigestBytes, Row, [usize; 4])>());
-                rows.insert(digest, row.clone()).is_none()
+                rows.insert(digest, row.clone());
             }
-        };
-        if fresh {
-            Ok(())
-        } else {
-            Err(malformed("duplicate module manifest digest"))
         }
     }
 
@@ -198,6 +202,9 @@ impl ModuleProductOffer {
                     entry.unit, entry.module
                 )));
             }
+            if index.has_digest(&entry.digest) {
+                return Err(malformed("duplicate module manifest digest"));
+            }
             budget.charge(1)?; // one logical pack position, including hits
             let known = self.0.as_ref().and_then(|g| g.rows.get(&entry.digest));
             let row = if let Some(known) = known {
@@ -227,7 +234,7 @@ impl ModuleProductOffer {
             if row.product.unit != entry.unit || row.product.module != entry.module {
                 return Err(malformed("module body owner differs from manifest"));
             }
-            index.insert(entry.digest, &row)?;
+            index.insert(entry.digest, &row);
             products.push(row.product);
         }
         bodies.finish()?;

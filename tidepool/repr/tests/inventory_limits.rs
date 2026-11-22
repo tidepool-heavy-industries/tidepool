@@ -1,7 +1,7 @@
 use ciborium::value::Value;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use tidepool_repr::execution_schema::ModuleOfferEligibility::FinalStage;
+use tidepool_repr::execution_schema::ModuleOfferEligibility::{FinalStage, IntermediateStage};
 use tidepool_repr::execution_schema::{
     testing, DecodeLimits, InventoryDecodeLimits, InventoryOperation, ModuleProductBodyCache,
     ModuleProductOffer, ParseError, ProgramRequirements,
@@ -569,6 +569,14 @@ fn only_exact_canonical_singletons_resolve_the_requested_descriptors() {
         module: "Different",
         body: good.body.clone(),
     };
+    // The second descriptor repeats the first digest under another owner.
+    // Refuse before demanding or charging for a second inline body.
+    for eligibility in [FinalStage, IntermediateStage] {
+        assert!(
+            matches!(cold.resolve(&manifest(&[&good, &mislabeled]), &full, &req, op(), eligibility),
+            Err(ParseError::Malformed(detail)) if detail == "duplicate module manifest digest")
+        );
+    }
     refused(&manifest(&[&mislabeled]), &full);
     // Valid CBOR for an array of length three, spelled with a nonminimal head.
     let mut noncanonical = ManifestRow::new("unit", "First", &[0x42], &[]);
