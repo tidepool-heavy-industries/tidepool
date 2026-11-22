@@ -7358,7 +7358,7 @@ fn world_native_request(
         .transpose()?;
     let world_id = world_hex(plan.world().logical_id());
     let cwd = std::env::current_dir().map_err(|error| source_failure(error.to_string()))?;
-    tidepool_extract_cmd::WorldCellPrepareRequest::row_offer_capacity(
+    let max_rows = tidepool_extract_cmd::WorldCellPrepareRequest::row_offer_capacity(
         &world_id,
         None,
         plan.recipe(),
@@ -7379,6 +7379,15 @@ fn world_native_request(
             "world cell preparation requires its compiler scope",
         ));
     }
+    let requirements = crate::prepared_artifact::production_requirements()
+        .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+    let row_offer = plan
+        .world()
+        .restoration
+        .inputs
+        .module_bodies
+        .offer(&requirements, operation.limits(), max_rows)
+        .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
     let request = tidepool_extract_cmd::WorldCellPrepareRequest {
         world: world_id,
         realization: ensure_world(plan.world(), endpoint.identity())?,
@@ -7390,13 +7399,8 @@ fn world_native_request(
         slots: world_cell_slots(reservation),
         directory: directory.path().to_path_buf(),
         output: output.clone(),
-        row_offer: Vec::new(),
+        row_offer: row_offer.offered_rows().collect(),
     };
-    // Borrowed payload preflight preceded acquisition. Validate the complete
-    // request against those same limits before transport encoding.
-    request
-        .validate_transport()
-        .map_err(|error| source_failure(error.to_string()))?;
     let (mut command, bound) = world_command(endpoint.identity(), None)?;
     command
         .world_cell_prepare(request)
@@ -7409,6 +7413,7 @@ fn world_native_request(
         output,
         command,
         bound,
+        row_offer,
     })
 }
 
