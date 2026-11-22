@@ -24,7 +24,7 @@ module Tidepool.ExactScope
   , readExactScope, ExactScopeValidationReason(..), revalidateExactScope, revalidateExactScopesAt, validateExactScopeEnvironment, ExactScopeRequestFailure(..), validateExactScopeRequest, scopeValueInterfaces
   , scopeInterfaceBytes, scopeInterfaceToken, scopeOriginalBytes, readScopedInterfaces, readScopedInterfaceClosure, admittedInterfaceCoreBytes, admittedInterfaceCoreBody
   , extendSourceSelectedOriginals
-  , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, appendFreshOutputSeals, freshOutputSealFacts
+  , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, writeFreshOutputStream, appendFreshOutputSeals, freshOutputSealFacts
   , revalidateExactScopesAtWithOutputs
   , extendExactExecutionSources, extendExactExecutionSourcesWithinBudget
   , scopeExecutionNativeOwners
@@ -88,6 +88,7 @@ import Numeric (showHex)
 import System.Directory (doesFileExist)
 import System.FilePath (isAbsolute, normalise, hasTrailingPathSeparator, takeDirectory, splitDirectories, (</>))
 import Tidepool.BoundedRead (readFileAtMost, FileObservations, FileObservation(..), withFileObservations, observeFile, fileObservationTotals)
+import System.IO (IOMode(WriteMode), withBinaryFile)
 import System.IO.Error (isUserError)
 import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
@@ -337,6 +338,23 @@ freshOutputSealsFromWrites raw captured
     first [] = Nothing
     first (bytes:_) = Just bytes
     totalBytes = sum [toInteger (BS.length bytes) | (_,(bytes,_)) <- unique]
+
+-- The writer issues a physical seal over the chunks it actually wrote. Its
+-- caller has already budgeted the complete format, including framing.
+writeFreshOutputStream :: FilePath -> Integer -> BL.ByteString -> IO (FreshOutputSeals,BS.ByteString)
+writeFreshOutputStream path expected bytes = do
+  unless (expected > 0 && expected <= maxFreshOutputBytes) $
+    fail ("fresh output size " ++ show expected ++ " outside 1.." ++ show maxFreshOutputBytes)
+  (written,context) <- withBinaryFile path WriteMode $ \handle ->
+    foldM (\(previous,context) chunk -> do
+      let next = previous + toInteger (BS.length chunk)
+      when (next > expected) (fail "fresh output stream exceeded its measured framing")
+      BS.hPut handle chunk
+      updated <- evaluate (SHA.update context chunk)
+      pure (next,updated)) (0,SHA.init) (BL.toChunks bytes)
+  unless (written == expected) (fail "fresh output stream differed from its measured framing")
+  seal <- evaluate (SHA.finalize context)
+  pure (FreshOutputSeals [(path,hexBytes seal,Just (fromInteger written))],seal)
 
 appendFreshOutputSeals :: FreshOutputSeals -> FreshOutputSeals -> Either String FreshOutputSeals
 appendFreshOutputSeals (FreshOutputSeals left) (FreshOutputSeals right)
