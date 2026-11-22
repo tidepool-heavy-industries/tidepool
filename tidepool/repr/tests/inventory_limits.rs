@@ -766,8 +766,9 @@ fn sparse_transfer_obeys_the_full_canonical_pack_byte_ceiling() {
     let all: Vec<_> = names
         .iter()
         .enumerate()
-        .map(|(i, name)| ManifestRow::new("unit", name, &vec![i as u8; 254 + i], &[]))
+        .map(|(i, name)| ManifestRow::new("unit", name, &vec![i as u8; 235 + i], &[]))
         .collect();
+    assert_eq!((all[0].body.len(), all[1].body.len()), (255, 256));
     let refs: Vec<_> = all.iter().collect();
     let complete_manifest = manifest(&refs);
     let complete_pack = pack(&refs);
