@@ -7283,17 +7283,25 @@ worldRowBudgetChecks = withScratch $ \work -> do
       logicalLimit = 4 * 1024 * 1024 * 1024
       within = fromInteger (logicalLimit `div` moduleProductSize legal)
       unvisited = error "World row budget traversed past the offending row"
-      issue rows = writeWorldRowInventory False work Set.empty rows >> pure ()
-      refuse reason rows = do
-        result <- try (issue rows) :: IO (Either IOException ())
+      issue offer rows = writeWorldRowInventory False work offer rows >> pure ()
+      refuse offer reason rows = do
+        result <- try (issue offer rows) :: IO (Either IOException ())
         case result of
           Left err | reason `isInfixOf` show err -> pure ()
           _ -> fail ("expected World row refusal at " ++ reason)
-  issue [legal]
+  issue Set.empty [legal]
   before <- mapM (BS.readFile . (work </>)) ["module-product-manifest.cbor","module-product-pack.cbor"]
   validateWorldRowSizes (replicate within legal)
-  refuse "World module expanded singleton bytes " (replicate (within + 1) legal ++ [unvisited])
-  refuse "World module singleton bytes " [row (BS.replicate (64 * 1024 * 1024) 7),unvisited]
+  refuse Set.empty "World module expanded singleton bytes " (replicate (within + 1) legal ++ [unvisited])
+  refuse Set.empty "World module singleton bytes " [row (BS.replicate (64 * 1024 * 1024) 7),unvisited]
+  let mib = 1024 * 1024
+      framing = BS.length (moduleProductBytes legal) - mib
+      packed = row (BS.replicate (mib - framing) 42)
+      body = moduleProductBytes packed
+  unless (BS.length body == mib) (fail "boundary fixture did not issue its exact one-MiB singleton")
+  validateWorldRowSizes (replicate 4095 packed)
+  forM_ [Set.empty,Set.singleton (SHA.hash body,fromIntegral mib)] $ \offer ->
+    refuse offer "World module manifest and complete pack bytes " (replicate 4096 packed ++ [unvisited])
   after <- mapM (BS.readFile . (work </>)) ["module-product-manifest.cbor","module-product-pack.cbor"]
   unless (before == after) (fail "rejected row budget replaced a previously issued manifest or pack")
 
