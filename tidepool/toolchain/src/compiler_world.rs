@@ -8214,7 +8214,7 @@ fn link_world_prior_input(
     let interface = captured_files
         .get(&PathBuf::from(format!("item-{ordinal}/value.hi")))
         .ok_or_else(|| world_response_error(CompilerResponseRejection::ProvenanceMismatch))?;
-    if seal != interface.sha256() {
+    if executable.manifest.get(Path::new("value.hi")) != Some(seal) || seal != interface.sha256() {
         return Err(world_response_error(
             CompilerResponseRejection::ProvenanceMismatch,
         ));
@@ -8522,19 +8522,6 @@ fn admit_world_preparation_response(
             kind,
         }));
     }
-    for (path, digest) in &common_files {
-        validation
-            .inventory
-            .charge(path.as_os_str().len())
-            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-        capture_world_output(
-            &capture,
-            path.clone(),
-            *digest,
-            &mut captured_files,
-            &mut validation,
-        )?;
-    }
     let linked_inputs = decoded_stages
         .iter()
         .map(|stage| {
@@ -8548,6 +8535,19 @@ fn admit_world_preparation_response(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    for (path, digest) in &common_files {
+        validation
+            .inventory
+            .charge(path.as_os_str().len())
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        capture_world_output(
+            &capture,
+            path.clone(),
+            *digest,
+            &mut captured_files,
+            &mut validation,
+        )?;
+    }
     let requirements = crate::prepared_artifact::production_requirements()?;
     let stages = decoded_stages
         .into_iter()
@@ -8687,6 +8687,17 @@ fn decode_world_stages(
     operation: &tidepool_repr::execution_schema::InventoryOperation,
 ) -> Result<Vec<DecodedWorldCellStage>, CompileError> {
     use crate::checked_cell::CheckedPlannedCellSlot as Slot;
+    // Only an item's own completion may issue files in its namespace.
+    if manifest.keys().any(|path| {
+        path.iter()
+            .next()
+            .and_then(|part| part.to_str())
+            .is_some_and(|part| part.starts_with("item-"))
+    }) {
+        return Err(world_response_error(
+            CompilerResponseRejection::ProvenanceMismatch,
+        ));
+    }
     let ciborium::value::Value::Array(rows) = value else {
         return Err(world_response_error(CompilerResponseRejection::Malformed));
     };
@@ -10015,21 +10026,23 @@ mod answer_tests {
             &[("x".into(), tidepool_repr::SessionVarId::from_extract(71))],
         )
         .unwrap();
-        let producer = Arc::new(WorldItemOutputEvidence {
-            index: 0,
-            ordinal: 0,
-            placement: crate::checked_cell::CheckedPlannedCellSlot::Bind { value: 7 },
-            stage_index: 0,
-            kind: WorldItemProofKind::Executable(WorldExecutableItemProof {
-                entry: "entry".into(),
-                native_ordinal: 4,
-                segment_digest: "11".repeat(32),
-                symbol: symbol.clone(),
-                binders,
-                signatures: vec![],
-                manifest: BTreeMap::new(),
-            }),
-        });
+        let make_producer = |manifest| {
+            Arc::new(WorldItemOutputEvidence {
+                index: 0,
+                ordinal: 0,
+                placement: crate::checked_cell::CheckedPlannedCellSlot::Bind { value: 7 },
+                stage_index: 0,
+                kind: WorldItemProofKind::Executable(WorldExecutableItemProof {
+                    entry: "entry".into(),
+                    native_ordinal: 4,
+                    segment_digest: "11".repeat(32),
+                    symbol: symbol.clone(),
+                    binders: binders.clone(),
+                    signatures: vec![],
+                    manifest,
+                }),
+            })
+        };
         let files = BTreeMap::from([(
             PathBuf::from("item-0/value.hi"),
             WorldOutputFile {
@@ -10037,6 +10050,20 @@ mod answer_tests {
                 sha256: [5; 32],
             },
         )]);
+        let producer = make_producer(BTreeMap::from([(PathBuf::from("value.hi"), [5; 32])]));
+        let unnamed = make_producer(BTreeMap::new());
+        assert_response_rejection(
+            link_world_prior_input(
+                WorldStageInputRole::Runtime,
+                &input,
+                &unnamed,
+                &consumer,
+                &consumer,
+                900,
+                &files,
+            ),
+            CompilerResponseRejection::ProvenanceMismatch,
+        );
         assert!(link_world_prior_input(
             WorldStageInputRole::Runtime,
             &input,
@@ -10538,12 +10565,14 @@ mod answer_tests {
         assert!(checked[0].contains_output(Path::new("stage-0/dependencies.json")));
         assert!(!checked[0].contains_output(Path::new("stage-1/dependencies.json")));
         assert!(!checked[0].contains_output(Path::new("stage-01/dependencies.json")));
-        let mut physical_in_common = manifest.clone();
-        physical_in_common.insert(PathBuf::from("stage-0/module-product-pack.cbor"), [1; 32]);
-        assert_response_rejection(
-            decode(rows.clone(), &physical_in_common),
-            CompilerResponseRejection::ProvenanceMismatch,
-        );
+        for unowned in ["stage-0/module-product-pack.cbor", "item-0/value.hi"] {
+            let mut extra = manifest.clone();
+            extra.insert(unowned.into(), [1; 32]);
+            assert_response_rejection(
+                decode(rows.clone(), &extra),
+                CompilerResponseRejection::ProvenanceMismatch,
+            );
+        }
         let mut old_rows = rows.clone();
         let Value::Array(old_fields) = &mut old_rows[0] else {
             unreachable!()
