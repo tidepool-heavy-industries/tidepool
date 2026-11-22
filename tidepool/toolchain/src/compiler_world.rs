@@ -9695,7 +9695,8 @@ mod answer_tests {
     fn assert_partial_pack_from_same_stage(program: &CheckedWorldCellProgram) {
         use ciborium::value::Value;
         use tidepool_repr::execution_schema::{
-            InventoryOperation, ModuleProductBodyCache, ModuleProductOffer, ParseError,
+            InventoryOperation, ModuleOfferEligibility, ModuleProductBodyCache, ModuleProductOffer,
+            ParseError,
         };
 
         let stage = program
@@ -9728,22 +9729,35 @@ mod answer_tests {
         };
         let requirements = crate::prepared_artifact::production_requirements().unwrap();
         let limits = program.validation().inventory.limits();
-        let resolve = |offer: &ModuleProductOffer, manifest: &[u8], pack: &[u8]| {
+        let resolve = |offer: &ModuleProductOffer, manifest: &[u8], pack: &[u8], eligibility| {
             offer.resolve(
                 manifest,
                 pack,
                 &requirements,
                 Arc::new(InventoryOperation::new(limits)),
+                eligibility,
             )
         };
         let empty = ModuleProductOffer::default();
-        let seed = resolve(&empty, &slice(&manifest, true), &slice(&pack, true)).unwrap();
+        let seed = resolve(
+            &empty,
+            &slice(&manifest, true),
+            &slice(&pack, true),
+            ModuleOfferEligibility::FinalStage,
+        )
+        .unwrap();
         let cache = ModuleProductBodyCache::default();
         cache.publish(&seed).unwrap();
         let pin = cache.offer(&requirements, limits, 1).unwrap();
         assert_eq!(pin.offered_rows().len(), 1);
         let partial_pack = slice(&pack, false);
-        let partial = resolve(&pin, &manifest, &partial_pack).unwrap();
+        let partial = resolve(
+            &pin,
+            &manifest,
+            &partial_pack,
+            ModuleOfferEligibility::IntermediateStage,
+        )
+        .unwrap();
         assert_eq!(
             partial.received_rows() + 1,
             stage.module_products().products().len()
@@ -9751,14 +9765,172 @@ mod answer_tests {
         assert_eq!(partial.products(), stage.module_products().products());
         assert!(
             matches!(
-                resolve(&empty, &manifest, &partial_pack),
+                resolve(
+                    &empty,
+                    &manifest,
+                    &partial_pack,
+                    ModuleOfferEligibility::IntermediateStage
+                ),
                 Err(ParseError::Malformed(_))
             ),
             "the same omitted row requires its exact receiving offer"
         );
     }
 
+    // Reissue the same completion with a different physical representation. All
+    // semantic files, item proofs, stage dependencies, request and origin stay
+    // with the issuing completion. Each pack is read from its actual producer.
+    fn assert_literal_transport_certificate(
+        issued: CheckedWorldCellProgram,
+        donor: &CheckedWorldCellProgram,
+    ) -> CheckedWorldCellProgram {
+        use tidepool_repr::execution_schema::{ModuleOfferEligibility, ModuleProductOffer};
+        let read_table = |program: &CheckedWorldCellProgram| {
+            let bytes =
+                std::fs::read(program.directory().path().join("cell-prepared.cbor")).unwrap();
+            let mut packet = answer_cbor(&bytes).unwrap();
+            packet.as_array_mut().unwrap().pop().unwrap()
+        };
+        let mut table = read_table(&issued);
+        let donor_table = read_table(donor);
+        let stages = table.as_array_mut().unwrap();
+        assert_eq!(stages.len(), donor_table.as_array().unwrap().len());
+        for (stage, donor_stage) in stages.iter_mut().zip(donor_table.as_array().unwrap()) {
+            let stage = stage.as_array_mut().unwrap();
+            let donor_stage = donor_stage.as_array().unwrap();
+            assert_eq!(&stage[..2], &donor_stage[..2]);
+            let outputs = stage[2].as_array_mut().unwrap();
+            let donor_outputs = donor_stage[2].as_array().unwrap();
+            assert_eq!(outputs[1], donor_outputs[1], "same ordered row manifest");
+            outputs[3] = donor_outputs[3].clone();
+        }
+        let inventory = &issued.validation().inventory;
+        let stages = decode_world_stages(
+            &table,
+            &issued.reservation().slots().collect::<Vec<_>>(),
+            issued.segments(),
+            issued.common_files(),
+            inventory,
+        )
+        .unwrap();
+        let outputs: Vec<_> = issued
+            .item_proofs()
+            .iter()
+            .map(|p| Arc::clone(&p.output))
+            .collect();
+        let links: Vec<_> = stages
+            .iter()
+            .map(|s| {
+                link_world_stage_inputs(
+                    s,
+                    &stages,
+                    &outputs,
+                    issued.captured_files(),
+                    issued.reservation(),
+                    inventory,
+                )
+                .unwrap()
+            })
+            .collect();
+        let genuine_pack = WorldOutputDirectory::open(Arc::clone(donor.directory())).unwrap();
+        let sparse_pack = WorldOutputDirectory::open(Arc::clone(issued.directory())).unwrap();
+        let last = stages.last().unwrap();
+        assert_response_rejection(
+            sparse_pack.read_verified(&last.module_pack, inventory),
+            tidepool_extract_cmd::CompilerResponseRejection::ProvenanceMismatch,
+        );
+        let requirements = crate::prepared_artifact::production_requirements().unwrap();
+        let literal = ModuleProductOffer::default();
+        let witnessed = stages
+            .into_iter()
+            .zip(links)
+            .zip(issued.stages())
+            .map(|((stage, linked), original)| {
+                let manifest = &issued.captured_files()[stage.outputs.module_manifest.relative()];
+                let bytes = genuine_pack
+                    .read_verified(&stage.module_pack, inventory)
+                    .unwrap();
+                let products = literal
+                    .resolve(
+                        manifest.bytes(),
+                        &bytes,
+                        &requirements,
+                        Arc::clone(inventory),
+                        ModuleOfferEligibility::IntermediateStage,
+                    )
+                    .unwrap();
+                assert_eq!(products.products(), original.module_products().products());
+                assert_eq!(products.received_rows(), products.products().len());
+                admit_world_stage_inputs(
+                    stage,
+                    linked,
+                    Arc::clone(original.dependencies()),
+                    Arc::new(products),
+                )
+            })
+            .collect();
+        let expected = *issued.certificate_sha256();
+        let origin = issued.output.origin.clone();
+        let producer = issued.producer_identity;
+        let (original, target) = (issued.original, issued.target);
+        let mut output = issued.output;
+        let sparse_stages = std::mem::replace(&mut output.stages, witnessed);
+        let rebound = outputs
+            .into_iter()
+            .map(|item| {
+                Arc::new(WorldItemProof {
+                    stage: Arc::clone(&output.stages[item.stage_index]),
+                    output: item,
+                })
+            })
+            .collect();
+        let sparse_items = std::mem::replace(&mut output.item_proofs, rebound);
+        let replay = CheckedWorldCellProgram::admit(
+            output,
+            original.clone(),
+            target.clone(),
+            &origin,
+            producer,
+        )
+        .unwrap();
+        assert_eq!(
+            *replay.certificate_sha256(),
+            expected,
+            "pack-only change on one issued completion"
+        );
+        let mut output = replay.output;
+        output.stages = sparse_stages;
+        output.item_proofs = sparse_items;
+        let normal =
+            CheckedWorldCellProgram::admit(output, original, target, &origin, producer).unwrap();
+        assert_eq!(*normal.certificate_sha256(), expected);
+        normal
+    }
+
     impl CheckedWorldCellProgram {
+        pub(crate) fn assert_cancelled_module_offer_absent(&self) {
+            let requirements = crate::prepared_artifact::production_requirements().unwrap();
+            let cache = &self
+                .reservation()
+                .plan()
+                .world()
+                .restoration
+                .inputs
+                .module_bodies;
+            assert_eq!(
+                cache
+                    .offer(
+                        &requirements,
+                        self.validation().inventory.limits(),
+                        usize::MAX
+                    )
+                    .unwrap()
+                    .offered_rows()
+                    .len(),
+                0
+            );
+        }
+
         pub(crate) fn assert_warm_stage_transport_after_seal(&self) {
             use tidepool_extract_cmd::{
                 settle_compiler_transaction_cancellable, CompilerTransactionCancellation,
@@ -9766,6 +9938,21 @@ mod answer_tests {
             };
 
             let cold = physical_stage_rows(self);
+            let requirements = crate::prepared_artifact::production_requirements().unwrap();
+            let limits = self.validation().inventory.limits();
+            for stage in &self.stages()[..self.stages().len() - 1] {
+                let isolated = tidepool_repr::execution_schema::ModuleProductBodyCache::default();
+                isolated.publish(stage.module_products()).unwrap();
+                assert_eq!(
+                    isolated
+                        .offer(&requirements, limits, usize::MAX)
+                        .unwrap()
+                        .offered_rows()
+                        .len(),
+                    0,
+                    "intermediate stages cannot fund a future request"
+                );
+            }
             assert_partial_pack_from_same_stage(self);
             assert!(cold.iter().all(|stage| stage.manifest == stage.transferred));
             let offered: std::collections::BTreeSet<_> =
@@ -9787,7 +9974,7 @@ mod answer_tests {
                         crate::toolchain::AdmittedCompilerEndpoint::from_bound(endpoint).unwrap();
                     let origin = CompilerTransactionOrigin::current().unwrap();
                     assert_ne!(origin, self.output.origin);
-                    let checked = admit_world_cell_program(
+                    admit_world_cell_program(
                         &endpoint,
                         Arc::clone(self.reservation()),
                         self.original.clone(),
@@ -9795,12 +9982,17 @@ mod answer_tests {
                         &origin,
                     )
                     .unwrap()
-                    .unwrap();
-                    crate::artifacts::prepare_world_cell_program(checked).unwrap()
+                    .unwrap()
                 },
             );
             let admission = settled.host_admission_cancellation().unwrap().clone();
-            let program = settled.into_outcome().action.seal(&admission).unwrap();
+            assert!(settled.belongs_to(&settled.action().output.origin));
+            let checked = Arc::try_unwrap(settled.into_outcome().action).ok().unwrap();
+            let checked = assert_literal_transport_certificate(checked, self);
+            let program = crate::artifacts::prepare_world_cell_program(Arc::new(checked))
+                .unwrap()
+                .seal(&admission)
+                .unwrap();
             let hot = program.world_program();
             assert!(Arc::ptr_eq(self.reservation(), hot.reservation()));
             let warm = physical_stage_rows(hot);
@@ -9822,7 +10014,13 @@ mod answer_tests {
                 cold.last().unwrap().transferred,
                 warm.last().unwrap().transferred
             );
-            assert_eq!(self.certificate_sha256(), hot.certificate_sha256());
+            if self.common_files() != hot.common_files() {
+                assert_ne!(
+                    self.certificate_sha256(),
+                    hot.certificate_sha256(),
+                    "changing issued source evidence changes the checked certificate"
+                );
+            }
         }
     }
 
