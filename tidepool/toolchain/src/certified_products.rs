@@ -34936,9 +34936,15 @@ pub(crate) mod tests {
             } else {
                 world_module_pack(&[&bytes])
             };
+            use tidepool_repr::execution_schema::ModuleOfferEligibility;
+            let eligibility = if held {
+                ModuleOfferEligibility::IntermediateStage
+            } else {
+                ModuleOfferEligibility::FinalStage
+            };
             let rows = Arc::new(
                 offer
-                    .resolve(&manifest, &pack, &requirements, operation)
+                    .resolve(&manifest, &pack, &requirements, operation, eligibility)
                     .unwrap(),
             );
             assert_eq!(rows.reused_groups(), if held { 2 } else { 0 });
@@ -37792,6 +37798,7 @@ None,
                 &world_module_pack(&[]),
                 &crate::prepared_artifact::production_requirements().unwrap(),
                 Arc::clone(&operation),
+                tidepool_repr::execution_schema::ModuleOfferEligibility::IntermediateStage,
             )?;
             let raw = ParsedModuleProducts::from_world(&Arc::new(rows), &[])?;
             decode_receipt_packet_with_operation(
