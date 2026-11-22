@@ -1869,9 +1869,10 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
       publish = do
         mapM_ snd selected
         when timing $ forM_ (preparedRowCache productContext) $ \cache -> do
-          (owners,bytes) <- originalProjectionRowRetention cache
+          (owners,bytes,residual) <- originalProjectionRowRetention cache
           emitCount timing "original_module_row_memo_entries" (fromIntegral owners)
           emitCount timing "original_module_row_memo_charged_bytes" bytes
+          emitCount timing "original_module_row_memo_residual_budget" residual
   pure (Map.fromList [(key,status) | (key,status,_,_) <- outcomes], map fst selected, packages, publish)
   where
     retained = preparedRetainedOriginals productContext
