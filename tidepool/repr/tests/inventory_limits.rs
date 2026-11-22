@@ -349,6 +349,7 @@ fn manifest_order_and_pinned_offers_survive_branch_publication() {
         .collect();
     assert_eq!(mixed.products(), expected.as_slice());
     assert_eq!(mixed.reused_groups(), 1);
+    assert_eq!(mixed.received_rows(), 1);
     assert_eq!(
         *mixed.manifest_sha256(),
         <[u8; 32]>::from(Sha256::digest(&current))
@@ -366,6 +367,7 @@ fn manifest_order_and_pinned_offers_survive_branch_publication() {
     assert_eq!(restored.products()[0].framing(), left.body.as_slice());
     assert_eq!(restored.products()[1].framing(), stable.body.as_slice());
     assert_eq!(restored.reused_groups(), 1);
+    assert_eq!(restored.received_rows(), 0);
     assert_eq!(keys(&offer()), [stable.key(), right.key()].into());
 }
 
@@ -572,4 +574,51 @@ fn only_exact_canonical_singletons_resolve_the_requested_descriptors() {
         pinned.resolve(&manifest(&[&good, &other]), &pack(&[&other]), &req, op()),
         Err(ParseError::DuplicateDefinition(_))
     ));
+}
+
+#[test]
+fn shared_framing_hashes_and_owned_copies_belong_to_the_exact_row() {
+    let req = requirements();
+    let record = ManifestRow::new("unit", "Delta", &[12, 14, 19], &[]);
+    let limits = InventoryDecodeLimits::default();
+    let finite = operation(limits)
+        .parse_module_products_with_framing(&record.body, &req)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let expected_body = record.key().0;
+    let expected_interface = <[u8; 32]>::from(Sha256::digest([12, 14, 19]));
+    let checked = ModuleProductOffer::default()
+        .resolve(
+            &manifest(&[&record]),
+            &pack(&[&record]),
+            &req,
+            operation(limits),
+        )
+        .unwrap();
+    let world = &checked.products()[0];
+    assert_eq!(checked.received_rows(), 1);
+    assert_eq!(world, &finite);
+    for row in [world, &finite] {
+        assert_eq!(*row.framing_sha256(), expected_body);
+        assert_eq!(*row.interface_sha256(), expected_interface);
+    }
+
+    let empty_budget = operation(InventoryDecodeLimits {
+        max_work: 0,
+        ..limits
+    });
+    assert!(matches!(
+        world.clone().into_parts(&empty_budget),
+        Err(ParseError::LimitExceeded("work"))
+    ));
+    let (unshared, bytes) = finite.into_parts(&empty_budget).unwrap();
+    assert_eq!(unshared, *world.product());
+    assert_eq!(bytes, record.body);
+    let enough = operation(limits);
+    assert_eq!(
+        world.clone().into_parts(&enough).unwrap(),
+        (unshared, bytes)
+    );
+    assert!(enough.work_usage().unwrap().0 >= world.framing().len() + 3);
 }

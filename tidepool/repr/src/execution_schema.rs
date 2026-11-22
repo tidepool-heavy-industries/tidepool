@@ -1621,179 +1621,81 @@ pub fn parse_module_products_with_framing(
 /// A module and its canonical singleton framing issued by one bounded decode.
 /// The framing retains the original opaque interface and group byte strings.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FramedModuleProduct {
+pub struct FramedModuleProduct(Arc<FramedProductData>);
+
+#[derive(Clone, Debug)]
+struct FramedProductData {
     product: RawModuleProduct,
     framing: Vec<u8>,
+    framing_digest: std::sync::OnceLock<[u8; 32]>,
+    interface_digest: std::sync::OnceLock<[u8; 32]>,
 }
+
+impl PartialEq for FramedProductData {
+    fn eq(&self, other: &Self) -> bool {
+        self.product == other.product && self.framing == other.framing
+    }
+}
+impl Eq for FramedProductData {}
+
 impl FramedModuleProduct {
     pub fn product(&self) -> &RawModuleProduct {
-        &self.product
+        &self.0.product
     }
+
     pub fn framing(&self) -> &[u8] {
-        &self.framing
+        &self.0.framing
     }
-    pub fn into_parts(self) -> (RawModuleProduct, Vec<u8>) {
-        (self.product, self.framing)
+
+    pub fn framing_sha256(&self) -> &[u8; 32] {
+        use sha2::{Digest, Sha256};
+        self.0
+            .framing_digest
+            .get_or_init(|| Sha256::digest(self.framing()).into())
+    }
+
+    pub fn interface_sha256(&self) -> &[u8; 32] {
+        use sha2::{Digest, Sha256};
+        self.0
+            .interface_digest
+            .get_or_init(|| Sha256::digest(&self.product().interface).into())
+    }
+
+    pub fn into_parts(
+        self,
+        operation: &InventoryOperation,
+    ) -> Result<(RawModuleProduct, Vec<u8>), ParseError> {
+        let data = match Arc::try_unwrap(self.0) {
+            Ok(data) => data,
+            Err(shared) => {
+                operation.with_budget(|budget| {
+                    let product = &shared.product;
+                    budget.charge(product.unit.len())?;
+                    budget.charge(product.module.len())?;
+                    budget.charge(product.interface.len())?;
+                    budget.reserve::<ProjectedGroup>(product.groups.len())?;
+                    budget.charge(shared.framing.len())
+                })?;
+                shared.as_ref().clone()
+            }
+        };
+        Ok((data.product, data.framing))
     }
 }
 impl AsRef<RawModuleProduct> for FramedModuleProduct {
     fn as_ref(&self) -> &RawModuleProduct {
-        &self.product
+        self.product()
     }
 }
 impl std::ops::Deref for FramedModuleProduct {
     type Target = RawModuleProduct;
     fn deref(&self) -> &Self::Target {
-        &self.product
+        self.product()
     }
 }
 
-/// Neutral recursive-group bodies from the last bounded module inventory.
-/// Sharing these facts supplies no module version, receipt, or executable input.
-#[derive(Default)]
-pub struct ModuleProductBodyCache {
-    previous: std::sync::Mutex<Option<Arc<ValidatedModuleBodies>>>,
-}
-
-struct ValidatedModuleBodies {
-    bytes: Arc<[u8]>,
-    requirements: ProgramRequirements,
-    limits: InventoryDecodeLimits,
-    rows: Vec<ValidatedModuleRow>,
-}
-
-struct ValidatedModuleRow {
-    encoded: std::ops::Range<usize>,
-    groups: Arc<[ProjectedGroup]>,
-    work: usize,
-}
-
-struct ModuleBodyReuse<'a> {
-    previous: Option<&'a ValidatedModuleBodies>,
-    rows: Vec<ValidatedModuleRow>,
-    retained_work: usize,
-    retention_limit: usize,
-    reused_groups: usize,
-}
-
-// A warm 39-module World packet occupies 24 MiB on the wire and charges
-// about 252 MiB across decoding, framing and the toolchain's captured bytes.
-// This ceiling governs optional retention; larger packets still decode.
-const MAX_RETAINED_MODULE_WORK: usize = 256 << 20;
-
-impl ModuleProductBodyCache {
-    /// Return the current framed products and the number of reused recursive groups.
-    pub fn parse(
-        &self,
-        operation: &InventoryOperation,
-        bytes: &Arc<[u8]>,
-        requirements: &ProgramRequirements,
-    ) -> Result<(Vec<FramedModuleProduct>, usize), ParseError> {
-        self.parse_bounded(operation, bytes, requirements, MAX_RETAINED_MODULE_WORK)
-    }
-
-    fn parse_bounded(
-        &self,
-        operation: &InventoryOperation,
-        bytes: &Arc<[u8]>,
-        requirements: &ProgramRequirements,
-        retention_limit: usize,
-    ) -> Result<(Vec<FramedModuleProduct>, usize), ParseError> {
-        let previous = self
-            .previous
-            .lock()
-            .map_err(|_| ParseError::LimitExceeded("module body cache"))?
-            .clone();
-        let mut reuse = ModuleBodyReuse {
-            previous: previous.as_deref().filter(|prior| {
-                prior.requirements == *requirements && prior.limits == operation.limits
-            }),
-            rows: Vec::new(),
-            retained_work: bytes
-                .len()
-                .saturating_add(std::mem::size_of::<ValidatedModuleBodies>())
-                .saturating_add(4 * std::mem::size_of::<usize>())
-                .saturating_add(requirements.projection_profile.len())
-                .saturating_add(requirements.toolchain.len())
-                .saturating_add(requirements.target.abi.len())
-                .saturating_add(requirements.target.features.iter().fold(
-                    0usize,
-                    |sum, feature| {
-                        sum.saturating_add(std::mem::size_of::<String>())
-                            .saturating_add(feature.len())
-                    },
-                )),
-            retention_limit,
-            reused_groups: 0,
-        };
-        let products = operation.with_budget(|budget| {
-            parse_module_products_inner(
-                bytes,
-                requirements,
-                operation.limits,
-                budget,
-                Some(&mut reuse),
-                frame_module_product,
-            )
-        })?;
-        let next = (reuse.rows.len() == products.len()
-            && reuse.retained_work <= reuse.retention_limit)
-            .then(|| {
-                Arc::new(ValidatedModuleBodies {
-                    bytes: Arc::clone(bytes),
-                    requirements: requirements.clone(),
-                    limits: operation.limits,
-                    rows: reuse.rows,
-                })
-            });
-        let replaced = {
-            let mut slot = self
-                .previous
-                .lock()
-                .map_err(|_| ParseError::LimitExceeded("module body cache"))?;
-            std::mem::replace(&mut *slot, next)
-        };
-        drop(replaced);
-        Ok((products, reuse.reused_groups))
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn module_body_retention_bounds_policy_metadata_and_releases_the_previous_packet() {
-    let cache = ModuleProductBodyCache::default();
-    let op = InventoryOperation::new(Default::default());
-    let envelope = testing::envelope();
-    let mut requirements = ProgramRequirements {
-        schema_version: envelope.schema_version,
-        projection_profile: envelope.projection_profile,
-        toolchain: envelope.toolchain,
-        execution_abi_version: envelope.execution_abi_version,
-        target: envelope.target,
-    };
-    let mut encoded = Vec::new();
-    ciborium::ser::into_writer(
-        &("TPMOD", MODULE_PRODUCTS_VERSION, Vec::<u8>::new()),
-        &mut encoded,
-    )
-    .unwrap();
-    let bytes: Arc<[u8]> = encoded.into();
-    let lifetime = Arc::downgrade(&bytes);
-    let (rows, _) = cache
-        .parse_bounded(&op, &bytes, &requirements, 4096)
-        .unwrap();
-    assert!(rows.is_empty());
-    let fresh: Arc<[u8]> = Arc::from(bytes.as_ref());
-    drop(bytes);
-    assert!(lifetime.upgrade().is_some());
-    requirements.target.features.push("x".repeat(4096));
-    let (rows, _) = cache
-        .parse_bounded(&op, &fresh, &requirements, 4096)
-        .unwrap();
-    assert!(rows.is_empty());
-    assert!(lifetime.upgrade().is_none());
-    assert!(cache.previous.lock().unwrap().is_none());
-}
+mod world_modules;
+pub use world_modules::{ModuleProductBodyCache, ModuleProductOffer, WorldModuleProducts};
 
 fn frame_module_product(
     product: RawModuleProduct,
@@ -1801,10 +1703,13 @@ fn frame_module_product(
     size: usize,
     budget: &mut OperationBudget,
 ) -> Result<FramedModuleProduct, ParseError> {
-    Ok(FramedModuleProduct {
+    budget.reserve::<(FramedProductData, [usize; 2])>(1)?;
+    Ok(FramedModuleProduct(Arc::new(FramedProductData {
         product,
         framing: wire::normalized_module_bytes(row, size, budget)?,
-    })
+        framing_digest: Default::default(),
+        interface_digest: Default::default(),
+    })))
 }
 
 /// Resource policy for an inventory of independently bounded original owners.
@@ -2007,7 +1912,7 @@ fn parse_module_products_inner<T>(
     requirements: &ProgramRequirements,
     inventory: InventoryDecodeLimits,
     budget: &mut OperationBudget,
-    mut reuse: Option<&mut ModuleBodyReuse<'_>>,
+    expected_count: Option<usize>,
     mut finish: impl FnMut(
         RawModuleProduct,
         wire::Item<'_>,
@@ -2037,17 +1942,10 @@ fn parse_module_products_inner<T>(
     let mut modules = header[2]
         .array()
         .ok_or_else(|| ParseError::Malformed("module products require modules".into()))?;
-    budget.reserve::<T>(modules.len())?;
-    if let Some(reuse) = reuse.as_deref_mut() {
-        reuse.retained_work = reuse.retained_work.saturating_add(
-            modules
-                .len()
-                .saturating_mul(std::mem::size_of::<ValidatedModuleRow>()),
-        );
-        if reuse.retained_work <= reuse.retention_limit {
-            reuse.rows.reserve_exact(modules.len());
-        }
+    if expected_count.is_some_and(|count| modules.len() != count) {
+        return Err(ParseError::Malformed("expected one module product".into()));
     }
+    budget.reserve::<T>(modules.len())?;
     let mut seen_modules = std::collections::BTreeSet::new();
     let mut output = Vec::with_capacity(modules.len());
     while let Some(module) = modules.next(budget)? {
@@ -2081,47 +1979,7 @@ fn parse_module_products_inner<T>(
         }
         let normalized_size =
             wire::normalized_module_size(module, inventory.max_module_bytes, budget)?;
-        // Previous rows are positional hints only. Equality covers the complete
-        // captured module record, including owner, interface and every group.
-        let donor = reuse.as_ref().and_then(|reuse| {
-            let previous = reuse.previous?;
-            let row = previous.rows.get(output.len())?;
-            // A tight remaining budget takes the original path, including the
-            // partial charges and first failure seen by its caller.
-            (row.work <= budget.remaining()
-                && previous.bytes.get(row.encoded.clone())? == module.encoded())
-            .then_some(row)
-        });
-        let before = budget.remaining();
-        let projected = if let Some(donor) = donor {
-            // Debit the receiving operation for the original validated body work.
-            budget.charge(donor.work)?;
-            donor.groups.to_vec()
-        } else {
-            decode_module_groups(groups, unit, name, requirements, limits, budget)?
-        };
-        if let Some(reuse) = reuse.as_deref_mut() {
-            let work = before - budget.remaining();
-            reuse.retained_work = reuse
-                .retained_work
-                .saturating_add(work)
-                .saturating_add(2 * std::mem::size_of::<usize>())
-                .saturating_add(std::mem::size_of_val(projected.as_slice()));
-            if reuse.retained_work <= reuse.retention_limit {
-                let start = module.encoded().as_ptr() as usize - bytes.as_ptr() as usize;
-                reuse.rows.push(ValidatedModuleRow {
-                    encoded: start..start + module.encoded().len(),
-                    groups: donor.map_or_else(
-                        || Arc::from(projected.as_slice()),
-                        |row| Arc::clone(&row.groups),
-                    ),
-                    work,
-                });
-            }
-            if donor.is_some() {
-                reuse.reused_groups += projected.len();
-            }
-        }
+        let projected = decode_module_groups(groups, unit, name, requirements, limits, budget)?;
         let identity_bytes = unit
             .len()
             .checked_add(name.len())

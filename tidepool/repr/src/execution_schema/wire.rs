@@ -246,10 +246,6 @@ impl<'a> Array<'a> {
 }
 
 impl<'a> Item<'a> {
-    pub(super) fn encoded(self) -> &'a [u8] {
-        self.bytes
-    }
-
     pub(super) fn array(&self) -> Option<Array<'a>> {
         let h = head(self.bytes).ok()?;
         (h.major == 4).then(|| Array {
