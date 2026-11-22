@@ -32,7 +32,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import System.Environment (lookupEnv, setEnv, unsetEnv)
-import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getModificationTime, getPermissions, getTemporaryDirectory, listDirectory, makeAbsolute, removeFile, removeDirectory, setPermissions, Permissions(..))
+import System.Directory (canonicalizePath, copyFile, createDirectory, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, getModificationTime, getPermissions, getTemporaryDirectory, listDirectory, makeAbsolute, removeFile, removeDirectory, renameDirectory, setPermissions, Permissions(..))
 import System.Posix.Files (createSymbolicLink)
 import System.FilePath ((</>), takeDirectory, makeRelative, takeExtension, dropExtension, pathSeparator)
 import System.IO.Error (isDoesNotExistError)
@@ -4815,7 +4815,10 @@ checkOfferedWorldItem compiler question = do
     [] -> fail "World row-offer control needs an issued module"
   manifest <- BS.readFile manifestPath
   item <- BS.readFile itemPath
-  mapM_ removeFile [manifestPath,packPath,itemPath,worldCellPrepareOutput question]
+  -- The unoffered request has settled. Keep its whole output tree, including
+  -- the write-once typed session generations, before reusing the same paths.
+  renameDirectory directory (directory ++ "-unoffered")
+  createDirectory directory
   let key = (SHA.hash offered,fromIntegral (BS.length offered))
   args <- decodeWorldArgs [WorldCellPrepare question {worldCellPrepareRowOffer=[key]}]
   (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
