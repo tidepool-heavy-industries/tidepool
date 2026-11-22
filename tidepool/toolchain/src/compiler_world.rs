@@ -8549,6 +8549,7 @@ fn admit_world_preparation_response(
         )?;
     }
     let requirements = crate::prepared_artifact::production_requirements()?;
+    let stage_count = decoded_stages.len();
     let stages = decoded_stages
         .into_iter()
         .zip(linked_inputs)
@@ -8564,12 +8565,19 @@ fn admit_world_preparation_response(
                     world_response_error(CompilerResponseRejection::ProvenanceMismatch)
                 })?;
             let pack = capture.read_verified(&stage.module_pack, &validation.inventory)?;
+            use tidepool_repr::execution_schema::ModuleOfferEligibility;
+            let eligibility = if stage.index + 1 == stage_count {
+                ModuleOfferEligibility::FinalStage
+            } else {
+                ModuleOfferEligibility::IntermediateStage
+            };
             let products = row_offer
                 .resolve(
                     manifest.bytes(),
                     &pack,
                     &requirements,
                     Arc::clone(&validation.inventory),
+                    eligibility,
                 )
                 .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
             crate::host_work::checkpoint()?;
