@@ -5004,16 +5004,46 @@ pub(crate) fn read_bounded_with_operation(
     limit: u64,
     operation: &InventoryOperation,
 ) -> CertResult<Vec<u8>> {
+    if !path.is_absolute() {
+        return Err(CertificationError::EvidenceRead {
+            path: path.to_path_buf(),
+            failure: EvidenceReadFailure::NonAbsolutePath,
+        });
+    }
+    read_bounded_stream(
+        path,
+        limit,
+        operation,
+        || std::fs::metadata(path),
+        || std::fs::File::open(path),
+    )
+}
+
+/// Read the regular file already opened by the directory that issued the output.
+pub(crate) fn read_bounded_file_with_operation(
+    path: &Path,
+    file: std::fs::File,
+    limit: u64,
+    operation: &InventoryOperation,
+) -> CertResult<Vec<u8>> {
+    let metadata = file.metadata();
+    read_bounded_stream(path, limit, operation, || metadata, || Ok(file))
+}
+
+fn read_bounded_stream(
+    path: &Path,
+    limit: u64,
+    operation: &InventoryOperation,
+    metadata: impl FnOnce() -> std::io::Result<std::fs::Metadata>,
+    open: impl FnOnce() -> std::io::Result<std::fs::File>,
+) -> CertResult<Vec<u8>> {
     use std::io::Read;
     crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
     let failure = |failure| CertificationError::EvidenceRead {
         path: path.to_path_buf(),
         failure,
     };
-    if !path.is_absolute() {
-        return Err(failure(EvidenceReadFailure::NonAbsolutePath));
-    }
-    let metadata = std::fs::metadata(path).map_err(|error| {
+    let metadata = metadata().map_err(|error| {
         failure(EvidenceReadFailure::Io {
             operation: EvidenceReadOperation::Metadata,
             error,
@@ -5029,7 +5059,7 @@ pub(crate) fn read_bounded_with_operation(
         }));
     }
     operation.charge(metadata.len() as usize + 1)?;
-    let file = std::fs::File::open(path).map_err(|error| {
+    let file = open().map_err(|error| {
         failure(EvidenceReadFailure::Io {
             operation: EvidenceReadOperation::Open,
             error,

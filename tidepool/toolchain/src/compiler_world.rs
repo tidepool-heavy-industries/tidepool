@@ -2050,12 +2050,6 @@ struct WorldCellPosition {
 }
 
 impl CompilerWorld {
-    pub(crate) fn module_product_bodies(
-        &self,
-    ) -> &tidepool_repr::execution_schema::ModuleProductBodyCache {
-        &self.restoration.inputs.module_bodies
-    }
-
     /// Offer an exact live TYPE binding to the physical output issuer only
     /// after that issuer has finalized the canonical artifact identity. This
     /// does not select a compiler role or retain a historical value after its
@@ -6203,15 +6197,12 @@ impl WorldStageFileRef {
 #[derive(Clone, Debug)]
 pub(crate) struct WorldStageOutputs {
     source_receipt: WorldStageFileRef,
-    module_products: WorldStageFileRef,
+    module_manifest: WorldStageFileRef,
     certified_products: WorldStageFileRef,
 }
 impl WorldStageOutputs {
     pub(crate) fn source_receipt(&self) -> &WorldStageFileRef {
         &self.source_receipt
-    }
-    pub(crate) fn module_products(&self) -> &WorldStageFileRef {
-        &self.module_products
     }
     pub(crate) fn certified_products(&self) -> &WorldStageFileRef {
         &self.certified_products
@@ -6225,6 +6216,7 @@ pub(crate) struct CheckedWorldCellStage {
     identity: WorldCellStageIdentity,
     ordinals: Vec<usize>,
     outputs: WorldStageOutputs,
+    module_products: Arc<tidepool_repr::execution_schema::WorldModuleProducts>,
     compiler_inputs: Vec<WorldCellInput>,
     compiler_rows: Vec<Arc<CheckedValueArtifact>>,
     runtime_inputs: Vec<WorldCellInput>,
@@ -6244,6 +6236,11 @@ impl CheckedWorldCellStage {
     }
     pub(crate) fn outputs(&self) -> &WorldStageOutputs {
         &self.outputs
+    }
+    pub(crate) fn module_products(
+        &self,
+    ) -> &Arc<tidepool_repr::execution_schema::WorldModuleProducts> {
+        &self.module_products
     }
     pub(crate) fn contains_output(&self, path: &Path) -> bool {
         path.starts_with(format!("stage-{}", self.ordinals[0]))
@@ -6418,6 +6415,7 @@ struct DecodedWorldCellStage {
     identity: WorldCellStageIdentity,
     ordinals: Vec<usize>,
     outputs: WorldStageOutputs,
+    module_pack: WorldStageFileRef,
     compiler_inputs: Vec<WorldInputRef>,
     runtime_inputs: Vec<WorldInputRef>,
     dependency_terminals: Vec<DependencyTerminalReference>,
@@ -6788,15 +6786,26 @@ impl CheckedWorldCellProgram {
         answer_tests::assert_actual_base_world_row_refusals(self);
     }
 
+    pub(crate) fn publish_module_product_bodies(&self) -> Result<(), CompileError> {
+        if let Some(stage) = self.output.stages.last() {
+            self.reservation()
+                .plan()
+                .world()
+                .restoration
+                .inputs
+                .module_bodies
+                .publish(stage.module_products())
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        }
+        Ok(())
+    }
+
     pub fn compiler_observation(&self) -> &WorldCellCompilerObservation {
         &self.output.compiler_observation
     }
 
-    /// Decode the complete emitted packet of each actual stage, including rows
-    /// outside executable demand. Reads use captured bytes, never scratch paths.
-    /// Ordinary preparation does not pay for this additional diagnostic decode.
+    /// Report every row in each authenticated manifest, including rows outside executable demand.
     pub fn emitted_native_modules(&self) -> Result<Vec<WorldStageNativeEmission>, CompileError> {
-        let requirements = crate::prepared_artifact::production_requirements()?;
         self.output
             .validation
             .inventory
@@ -6804,30 +6813,26 @@ impl CheckedWorldCellProgram {
             .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
         let mut emissions = Vec::with_capacity(self.output.stages.len());
         for stage in &self.output.stages {
-            let reference = stage.outputs().module_products();
-            let file = self
-                .output
-                .captured_files
-                .get(reference.relative())
-                .ok_or_else(|| source_failure("World stage lost its captured native packet"))?;
-            let modules = self
-                .output
-                .validation
-                .inventory
-                .parse_module_products(file.bytes(), &requirements)
-                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            let modules = stage.module_products().products();
             self.output
                 .validation
                 .inventory
                 .reserve::<crate::declaration_join::ExactModuleIdentity>(modules.len())
                 .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            for module in modules {
+                self.output
+                    .validation
+                    .inventory
+                    .charge(module.unit.len() + module.module.len())
+                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            }
             emissions.push(WorldStageNativeEmission {
                 first_ordinal: stage.ordinals()[0],
                 owners: modules
-                    .into_iter()
+                    .iter()
                     .map(|module| crate::declaration_join::ExactModuleIdentity {
-                        unit: module.unit,
-                        module: module.module,
+                        unit: module.unit.clone(),
+                        module: module.module.clone(),
                     })
                     .collect(),
             });
@@ -7087,7 +7092,7 @@ fn world_cell_output_certificate(
         digest.update(&(bytes.len() as u64).to_le_bytes());
         digest.update(bytes);
     };
-    frame(b"TidepoolCheckedWorldCellProgram8");
+    frame(b"TidepoolCheckedWorldCellProgram9");
     frame(reservation.admission_digest());
     frame(&output.plan_receipt_sha256);
     frame(logical.logical_id());
@@ -7334,11 +7339,13 @@ struct WorldNativeRequest {
     output: PathBuf,
     command: tidepool_extract_cmd::ExtractCmd,
     bound: tidepool_extract_cmd::CompilerEndpoint,
+    row_offer: tidepool_repr::execution_schema::ModuleProductOffer,
 }
 
 fn world_native_request(
     endpoint: &crate::toolchain::AdmittedCompilerEndpoint,
     reservation: &Arc<crate::cell_plan::CompilerWorldCellReservation>,
+    operation: &tidepool_repr::execution_schema::InventoryOperation,
 ) -> Result<WorldNativeRequest, CompileError> {
     let plan = reservation.plan();
     if *plan.producer_sha256()
@@ -7421,15 +7428,17 @@ fn prepare_world_cell_outputs(
     scoped_world_action(|| {
         let origin = tidepool_extract_cmd::CompilerTransactionOrigin::current()
             .ok_or_else(|| source_failure("world cell preparation requires its compiler scope"))?;
+        let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
         let WorldNativeRequest {
             directory,
             output,
             command,
             bound,
-        } = world_native_request(endpoint, &reservation)?;
+            row_offer,
+        } = world_native_request(endpoint, &reservation, &validation.inventory)?;
+        let capture = WorldOutputDirectory::open(directory)?;
         let diagnostics =
-            crate::artifacts::CompilerDiagnosticCapture::start(directory.path(), &command);
-        let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+            crate::artifacts::CompilerDiagnosticCapture::start(capture.owner.path(), &command);
         let resolver =
             native_demand::WorldNativeDemandResolver::new(&reservation, &mut validation)?;
         let completed = bound
@@ -7441,7 +7450,7 @@ fn prepare_world_cell_outputs(
                 } = error
                 {
                     diagnostics.completed(
-                        directory.path(),
+                        capture.owner.path(),
                         &command,
                         run.success(),
                         &run.output.stderr,
@@ -7451,7 +7460,7 @@ fn prepare_world_cell_outputs(
         let (run, native_demands) = completed.into_parts();
 
         diagnostics.completed(
-            directory.path(),
+            capture.owner.path(),
             &command,
             run.success(),
             &run.output.stderr,
@@ -7461,12 +7470,10 @@ fn prepare_world_cell_outputs(
             &run.output.stdout,
             &run.output.stderr,
         )?;
-        let bytes = crate::certified_products::read_bounded_with_operation(
-            &output,
-            8 << 20,
-            &validation.inventory,
-        )
-        .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
+        let relative = output
+            .strip_prefix(capture.owner.path())
+            .map_err(world_response_decode_error)?;
+        let bytes = capture.read(relative, 8 << 20, &validation.inventory)?;
         validation
             .inventory
             .charge(run.output.stderr.len())
@@ -7475,7 +7482,8 @@ fn prepare_world_cell_outputs(
             origin,
             run.request_correlation,
             reservation,
-            directory,
+            capture,
+            row_offer,
             &bytes,
             WorldCellCompilerObservation {
                 stderr: Arc::from(run.output.stderr),
@@ -7516,6 +7524,17 @@ fn world_cell_generation(value: &ciborium::value::Value) -> Result<Option<u64>, 
     }
 }
 
+fn world_output_relative(path: &Path) -> Result<&str, CompileError> {
+    let text = relative_source_path(path).map_err(world_response_decode_error)?;
+    if text
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(world_response_error(CompilerResponseRejection::Malformed));
+    }
+    Ok(text)
+}
+
 fn world_output_manifest(
     value: &ciborium::value::Value,
     inventory: &tidepool_repr::execution_schema::InventoryOperation,
@@ -7531,7 +7550,15 @@ fn world_output_manifest(
         crate::host_work::checkpoint()?;
         let entry = answer_array(entry, 2)?;
         let path = PathBuf::from(answer_text(&entry[0])?);
-        relative_source_path(&path).map_err(world_response_decode_error)?;
+        world_output_relative(&path)?;
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("module-product-pack.cbor" | "module-products.cbor")
+        ) {
+            return Err(world_response_error(
+                CompilerResponseRejection::ProvenanceMismatch,
+            ));
+        }
         if files.insert(path, answer_hash(&entry[1])?).is_some() {
             return Err(world_response_error(CompilerResponseRejection::Malformed));
         }
@@ -8106,12 +8133,14 @@ fn admit_world_stage_inputs(
     decoded: DecodedWorldCellStage,
     linked: LinkedWorldStageInputs,
     dependencies: Arc<SealedStageDependencies>,
+    module_products: Arc<tidepool_repr::execution_schema::WorldModuleProducts>,
 ) -> Arc<CheckedWorldCellStage> {
     Arc::new(CheckedWorldCellStage {
         index: decoded.index,
         identity: decoded.identity,
         ordinals: decoded.ordinals,
         outputs: decoded.outputs,
+        module_products,
         compiler_inputs: linked.compiler.selected,
         compiler_rows: linked.compiler.rows,
         runtime_inputs: linked.runtime.selected,
@@ -8199,7 +8228,8 @@ fn admit_world_preparation_response(
     origin: tidepool_extract_cmd::CompilerTransactionOrigin,
     request_correlation: String,
     reservation: Arc<crate::cell_plan::CompilerWorldCellReservation>,
-    directory: Arc<tempfile::TempDir>,
+    capture: WorldOutputDirectory,
+    row_offer: tidepool_repr::execution_schema::ModuleProductOffer,
     bytes: &[u8],
     compiler_observation: WorldCellCompilerObservation,
     mut validation: crate::recovery_artifacts::PackageInterfaceValidation,
@@ -8220,7 +8250,7 @@ fn admit_world_preparation_response(
     let plan = reservation.plan();
     let base = plan.world().logical_id();
     let plan_digest = world_digest(plan.receipt());
-    if answer_text(&fields[0])? != "TPCWPREP8"
+    if answer_text(&fields[0])? != "TPCWPREP9"
         || answer_hash(&fields[1])? != *base
         || answer_hash(&fields[2])? != plan_digest
         || answer_hash(&fields[3])? != *reservation.admission_digest()
@@ -8313,12 +8343,7 @@ fn admit_world_preparation_response(
             ));
         }
         let item_path = PathBuf::from(format!("item-{index}/world-item.cbor"));
-        let item_bytes = crate::certified_products::read_bounded_with_operation(
-            &directory.path().join(&item_path),
-            4 << 20,
-            &validation.inventory,
-        )
-        .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
+        let item_bytes = capture.read(&item_path, 4 << 20, &validation.inventory)?;
         validation
             .inventory
             .charge(item_bytes.len())
@@ -8455,7 +8480,7 @@ fn admit_world_preparation_response(
                     .charge(path.as_os_str().len() + 32)
                     .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
                 capture_world_output(
-                    &directory,
+                    &capture,
                     PathBuf::from(format!("item-{index}")).join(path),
                     *digest,
                     &mut captured_files,
@@ -8492,6 +8517,19 @@ fn admit_world_preparation_response(
             kind,
         }));
     }
+    for (path, digest) in &common_files {
+        validation
+            .inventory
+            .charge(path.as_os_str().len())
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        capture_world_output(
+            &capture,
+            path.clone(),
+            *digest,
+            &mut captured_files,
+            &mut validation,
+        )?;
+    }
     let linked_inputs = decoded_stages
         .iter()
         .map(|stage| {
@@ -8505,6 +8543,7 @@ fn admit_world_preparation_response(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let requirements = crate::prepared_artifact::production_requirements()?;
     let stages = decoded_stages
         .into_iter()
         .zip(linked_inputs)
@@ -8513,7 +8552,46 @@ fn admit_world_preparation_response(
                 stage.ordinals[0],
                 std::mem::take(&mut stage.dependency_terminals),
             )?;
-            Ok(admit_world_stage_inputs(stage, linked, dependencies))
+            crate::host_work::checkpoint()?;
+            let manifest = captured_files
+                .get(stage.outputs.module_manifest.relative())
+                .ok_or_else(|| {
+                    world_response_error(CompilerResponseRejection::ProvenanceMismatch)
+                })?;
+            let pack = capture.read_verified(&stage.module_pack, &validation.inventory)?;
+            let products = row_offer
+                .resolve(
+                    manifest.bytes(),
+                    &pack,
+                    &requirements,
+                    Arc::clone(&validation.inventory),
+                )
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            crate::host_work::checkpoint()?;
+            let received_rows = products.received_rows();
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::WorldProjectedGroupReuse,
+                products.reused_groups() as u64,
+            );
+            tracing::debug!(
+                target: "exomonad_harness::timing",
+                compile_request = %request_correlation,
+                first_ordinal = stage.ordinals[0],
+                manifest_bytes = manifest.bytes().len(),
+                pack_bytes = pack.len(),
+                expanded_bytes = products.expanded_len(),
+                manifest_rows = products.products().len(),
+                received_rows,
+                reused_rows = products.products().len() - received_rows,
+                reused_groups = products.reused_groups(),
+                "World stage module product handoff resolved"
+            );
+            Ok(admit_world_stage_inputs(
+                stage,
+                linked,
+                dependencies,
+                Arc::new(products),
+            ))
         })
         .collect::<Result<Vec<_>, CompileError>>()?;
     let native_demands = native_demands.bind_emitted_stages(&stages)?;
@@ -8565,19 +8643,6 @@ fn admit_world_preparation_response(
         }
     }
 
-    for (path, digest) in &common_files {
-        validation
-            .inventory
-            .charge(path.as_os_str().len())
-            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-        capture_world_output(
-            &directory,
-            path.clone(),
-            *digest,
-            &mut captured_files,
-            &mut validation,
-        )?;
-    }
     validation
         .inventory
         .charge_value_copies(&fields[5], 1)
@@ -8592,7 +8657,7 @@ fn admit_world_preparation_response(
         plan_receipt_sha256: plan_digest,
         origin,
         reservation,
-        directory,
+        directory: capture.owner,
         observations: Arc::from(answer_blob(&fields[5])?),
         common_files,
         captured_files,
@@ -8700,27 +8765,42 @@ fn decode_world_stages(
                 }
             }
         }
-        let bundle = answer_array(&fields[2], 3)?;
+        let bundle = answer_array(&fields[2], 4)?;
         let namespace = PathBuf::from(format!("stage-{next}"));
         let decode_ref = |value: &ciborium::value::Value,
                           expected: &str|
          -> Result<WorldStageFileRef, CompileError> {
             let fields = answer_array(value, 2)?;
             let relative = PathBuf::from(answer_text(&fields[0])?);
-            relative_source_path(&relative).map_err(world_response_decode_error)?;
+            world_output_relative(&relative)?;
             let sha256 = answer_hash(&fields[1])?;
-            if relative != namespace.join(expected) || manifest.get(&relative) != Some(&sha256) {
+            if relative.as_os_str() != namespace.join(expected).as_os_str() {
                 return Err(world_response_error(
                     CompilerResponseRejection::ProvenanceMismatch,
                 ));
             }
             Ok(WorldStageFileRef { relative, sha256 })
         };
-        let outputs = WorldStageOutputs {
-            source_receipt: decode_ref(&bundle[0], "world-source.cbor")?,
-            module_products: decode_ref(&bundle[1], "module-products.cbor")?,
-            certified_products: decode_ref(&bundle[2], "certified-products.cbor")?,
+        let logical_ref = |value, name| {
+            let reference = decode_ref(value, name)?;
+            if manifest.get(reference.relative()) != Some(reference.sha256()) {
+                return Err(world_response_error(
+                    CompilerResponseRejection::ProvenanceMismatch,
+                ));
+            }
+            Ok(reference)
         };
+        let outputs = WorldStageOutputs {
+            source_receipt: logical_ref(&bundle[0], "world-source.cbor")?,
+            module_manifest: logical_ref(&bundle[1], "module-product-manifest.cbor")?,
+            certified_products: logical_ref(&bundle[2], "certified-products.cbor")?,
+        };
+        let module_pack = decode_ref(&bundle[3], "module-product-pack.cbor")?;
+        if manifest.contains_key(module_pack.relative()) {
+            return Err(world_response_error(
+                CompilerResponseRejection::ProvenanceMismatch,
+            ));
+        }
         let decode_inputs =
             |value: &ciborium::value::Value| -> Result<Vec<WorldInputRef>, CompileError> {
                 let ciborium::value::Value::Array(raw_inputs) = value else {
@@ -8771,6 +8851,7 @@ fn decode_world_stages(
             identity,
             ordinals,
             outputs,
+            module_pack,
             compiler_inputs,
             runtime_inputs: selected_inputs,
             dependency_terminals,
@@ -8784,46 +8865,132 @@ fn decode_world_stages(
     Ok(stages)
 }
 
+/// Pin the private output root before dispatch. Component-wise no-follow opens
+/// keep a replaced stage directory or file from redirecting any captured bytes.
+struct WorldOutputDirectory {
+    owner: Arc<tempfile::TempDir>,
+    root: std::fs::File,
+}
+
+impl WorldOutputDirectory {
+    fn open(owner: Arc<tempfile::TempDir>) -> Result<Self, CompileError> {
+        use rustix::fs::{open, Mode, OFlags};
+        let root = open(
+            owner.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| world_response_io_error(error.into()))?;
+        Ok(Self {
+            owner,
+            root: root.into(),
+        })
+    }
+
+    fn read(
+        &self,
+        relative: &Path,
+        limit: u64,
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> Result<Vec<u8>, CompileError> {
+        use rustix::fs::{openat, Mode, OFlags};
+        use std::os::fd::{AsFd, OwnedFd};
+        crate::host_work::checkpoint()?;
+        world_output_relative(relative)?;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let mut directory: Option<OwnedFd> = None;
+        let mut parts = relative.iter().peekable();
+        while let Some(part) = parts.next() {
+            let parent = directory
+                .as_ref()
+                .map(AsFd::as_fd)
+                .unwrap_or(self.root.as_fd());
+            let is_parent = parts.peek().is_some();
+            let flags = if is_parent {
+                flags | OFlags::DIRECTORY
+            } else {
+                flags
+            };
+            let file = openat(parent, part, flags, Mode::empty())
+                .map_err(|error| world_response_io_error(error.into()))?;
+            if !is_parent {
+                return crate::certified_products::read_bounded_file_with_operation(
+                    &self.owner.path().join(relative),
+                    file.into(),
+                    limit,
+                    operation,
+                )
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error)));
+            }
+            directory = Some(file);
+        }
+        Err(world_response_error(CompilerResponseRejection::Malformed))
+    }
+
+    fn read_verified(
+        &self,
+        reference: &WorldStageFileRef,
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> Result<Vec<u8>, CompileError> {
+        let bytes = self.read(
+            reference.relative(),
+            operation.limits().max_bytes as u64,
+            operation,
+        )?;
+        operation
+            .charge(bytes.len())
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        let mut digest = Sha256::new();
+        for chunk in bytes.chunks(64 << 10) {
+            crate::host_work::checkpoint()?;
+            digest.update(chunk);
+        }
+        if <[u8; 32]>::from(digest.finalize()) != *reference.sha256() {
+            return Err(world_response_error(
+                CompilerResponseRejection::ProvenanceMismatch,
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
 fn capture_world_output(
-    root: &tempfile::TempDir,
+    root: &WorldOutputDirectory,
     relative: PathBuf,
     digest: [u8; 32],
     files: &mut BTreeMap<PathBuf, WorldOutputFile>,
     validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
 ) -> Result<(), CompileError> {
-    relative_source_path(&relative).map_err(world_response_decode_error)?;
     if files.contains_key(&relative) {
         return Err(world_response_error(CompilerResponseRejection::Malformed));
     }
     validation
         .inventory
         .reserve::<(PathBuf, WorldOutputFile)>(1)
+        .and_then(|()| {
+            validation
+                .inventory
+                .charge(root.owner.path().as_os_str().len() + relative.as_os_str().len() + 1)
+        })
         .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+    let reference = WorldStageFileRef {
+        relative,
+        sha256: digest,
+    };
+    let bytes = root.read_verified(&reference, &validation.inventory)?;
     validation
         .inventory
-        .charge(root.path().as_os_str().len() + relative.as_os_str().len() + 1)
+        .charge(bytes.len())
         .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-    let path = root.path().join(&relative);
-    let bytes = crate::certified_products::read_bounded_with_operation(
-        &path,
-        validation.inventory.limits().max_bytes as u64,
-        &validation.inventory,
-    )
-    .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
+    crate::host_work::record_host_work(
+        crate::host_work::HostWorkCounter::SemanticDigestInputByte,
+        bytes.len() as u64,
+    );
     validation
-        .inventory
-        .charge(bytes.len().checked_mul(2).ok_or_else(source_size_failure)?)
-        .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-    if world_digest(&bytes) != digest {
-        return Err(world_response_error(
-            CompilerResponseRejection::ProvenanceMismatch,
-        ));
-    }
-    validation
-        .record_captured_bytes(&path, &bytes)
+        .record_captured_bytes(&root.owner.path().join(reference.relative()), &bytes)
         .map_err(|error| source_failure(error.to_string()))?;
     files.insert(
-        relative,
+        reference.relative,
         WorldOutputFile {
             bytes: bytes.into(),
             sha256: digest,
@@ -9117,7 +9284,7 @@ mod answer_tests {
             .inventory
             .decode_value(&bytes, 8 << 20)
             .expect("actual retained preparation packet");
-        let fields = answer_array(&packet, 9).expect("actual PREP6 fields");
+        let fields = answer_array(&packet, 9).expect("actual preparation fields");
         let slots = program.reservation().slots().collect::<Vec<_>>();
         let stages = decode_world_stages(
             &fields[8],
@@ -9290,14 +9457,14 @@ mod answer_tests {
         };
         replay(&bytes).expect("actual retained stage table and linked inputs");
         let packet = answer_cbor(&bytes).expect("actual preparation packet");
-        let fields = answer_array(&packet, 9).expect("actual PREP6 fields");
+        let fields = answer_array(&packet, 9).expect("actual preparation fields");
         let Value::Array(stages) = &fields[8] else {
             panic!("actual preparation stage table");
         };
         assert!(stages.len() >= 2, "requires a genuine multi-stage producer");
         let last = stages.len() - 1;
         let bundle_ref = |stage: usize, role: usize| {
-            answer_array(&answer_array(&stages[stage], 6).unwrap()[2], 3).unwrap()[role].clone()
+            answer_array(&answer_array(&stages[stage], 6).unwrap()[2], 4).unwrap()[role].clone()
         };
         let assert_refused = |mutated: Value, expected: Rejection| {
             // All correlation, reservation, manifest and item fields are the
@@ -9308,7 +9475,7 @@ mod answer_tests {
             assert_response_rejection(replay(&encoded), expected);
         };
         for stage in [0, last] {
-            for role in 0..3 {
+            for role in 0..4 {
                 let mut missing = packet.clone();
                 let Value::Array(fields) = &mut missing else {
                     unreachable!()
@@ -9395,7 +9562,7 @@ mod answer_tests {
                 },
             );
         }
-        eprintln!("actual stage decoder/link controls: 1 baseline, 12 output and 5 prior-input typed refusals");
+        eprintln!("actual stage decoder/link controls: 1 baseline, 16 output and 5 prior-input typed refusals");
     }
     fn sources(first: &[u8], second: &[u8]) -> CapturedCompilerSources {
         let root = |body: &[u8]| CapturedCompilerSourceRoot {
@@ -9581,9 +9748,10 @@ mod answer_tests {
             ordinals: vec![ordinal],
             outputs: WorldStageOutputs {
                 source_receipt: file("source"),
-                module_products: file("modules"),
+                module_manifest: file("manifest"),
                 certified_products: file("certified"),
             },
+            module_pack: file("pack"),
             compiler_inputs: vec![],
             runtime_inputs: vec![],
             dependency_terminals: vec![],
@@ -10010,13 +10178,16 @@ mod answer_tests {
             |ordinal: u64, kind: &str, module: &str, manifest: &mut BTreeMap<PathBuf, [u8; 32]>| {
                 let refs = [
                     "world-source.cbor",
-                    "module-products.cbor",
+                    "module-product-manifest.cbor",
                     "certified-products.cbor",
+                    "module-product-pack.cbor",
                 ]
                 .into_iter()
                 .map(|name| {
                     let path = format!("stage-{ordinal}/{name}");
-                    manifest.insert(PathBuf::from(&path), [ordinal as u8 + 1; 32]);
+                    if name != "module-product-pack.cbor" {
+                        manifest.insert(PathBuf::from(&path), [ordinal as u8 + 1; 32]);
+                    }
                     world_array(vec![
                         world_text(&path),
                         Value::Bytes(vec![ordinal as u8 + 1; 32]),
@@ -10124,6 +10295,12 @@ mod answer_tests {
         assert!(checked[0].contains_output(Path::new("stage-0/dependencies.json")));
         assert!(!checked[0].contains_output(Path::new("stage-1/dependencies.json")));
         assert!(!checked[0].contains_output(Path::new("stage-01/dependencies.json")));
+        let mut physical_in_common = manifest.clone();
+        physical_in_common.insert(PathBuf::from("stage-0/module-product-pack.cbor"), [1; 32]);
+        assert_response_rejection(
+            decode(rows.clone(), &physical_in_common),
+            CompilerResponseRejection::ProvenanceMismatch,
+        );
         let mut old_rows = rows.clone();
         let Value::Array(old_fields) = &mut old_rows[0] else {
             unreachable!()
@@ -10150,12 +10327,15 @@ mod answer_tests {
             CompilerResponseRejection::ProvenanceMismatch,
         );
         let mut corrupt = manifest.clone();
-        corrupt.insert(PathBuf::from("stage-0/module-products.cbor"), [99; 32]);
+        corrupt.insert(
+            PathBuf::from("stage-0/module-product-manifest.cbor"),
+            [99; 32],
+        );
         assert_response_rejection(
             decode(rows.clone(), &corrupt),
             CompilerResponseRejection::ProvenanceMismatch,
         );
-        corrupt.remove(Path::new("stage-0/module-products.cbor"));
+        corrupt.remove(Path::new("stage-0/module-product-manifest.cbor"));
         assert_response_rejection(
             decode(rows.clone(), &corrupt),
             CompilerResponseRejection::ProvenanceMismatch,
@@ -11580,9 +11760,64 @@ mod answer_tests {
     }
 
     #[test]
+    fn world_stage_pack_capture_requires_the_owned_regular_file_and_current_bytes() {
+        use std::os::unix::fs::symlink;
+        use tidepool_repr::execution_schema::InventoryOperation;
+        let owner = WorldOutputDirectory::open(Arc::new(tempfile::tempdir().unwrap())).unwrap();
+        let peer = tempfile::tempdir().unwrap();
+        let name = "module-product-pack.cbor";
+        let raw = b"bounded physical pack";
+        let op = InventoryOperation::new(Default::default());
+        let stage = owner.owner.path().join("stage-0");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join(name), raw).unwrap();
+        std::fs::write(peer.path().join(name), raw).unwrap();
+        let reference = WorldStageFileRef {
+            relative: PathBuf::from("stage-0").join(name),
+            sha256: world_digest(raw),
+        };
+        assert_eq!(owner.read_verified(&reference, &op).unwrap(), raw);
+        assert!(
+            matches!(owner.read(&reference.relative, (raw.len() - 1) as u64, &op),
+            Err(CompileError::CompilerEvidence(error)) if matches!(*error,
+                crate::certified_products::CertificationError::EvidenceRead { failure:
+                    crate::certified_products::EvidenceReadFailure::SizeLimit { actual, .. }, ..} if actual == raw.len() as u64))
+        );
+        std::fs::write(stage.join(name), b"changed physical pack").unwrap();
+        assert_response_rejection(
+            owner.read_verified(&reference, &op),
+            CompilerResponseRejection::ProvenanceMismatch,
+        );
+        std::fs::remove_file(stage.join(name)).unwrap();
+        symlink(peer.path().join(name), stage.join(name)).unwrap();
+        let refused = |res: Result<Vec<u8>, CompileError>| {
+            assert!(
+                matches!(res, Err(CompileError::CompilerEndpoint(err)) if err.response_rejection()==Some(CompilerResponseRejection::UnreadableOutput))
+            );
+        };
+        refused(owner.read_verified(&reference, &op));
+        std::fs::remove_file(stage.join(name)).unwrap();
+        std::fs::remove_dir(&stage).unwrap();
+        symlink(peer.path(), &stage).unwrap();
+        refused(owner.read_verified(&reference, &op));
+        for path in [format!("stage-0/./{name}"), format!("stage-0//{name}")] {
+            assert_response_rejection(
+                world_output_relative(Path::new(&path)),
+                CompilerResponseRejection::Malformed,
+            );
+        }
+        let stop = tidepool_extract_cmd::CompilerTransactionCancellation::new();
+        stop.cancel_host_admission();
+        assert!(
+            matches!(stop.host_admission_cancellation().run_sync(|| owner.read_verified(&reference, &op)),
+            Err(CompileError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+    }
+
+    #[test]
     fn world_output_capture_retains_authenticated_bytes_and_refuses_changed_products() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("product.cbor");
+        let directory = WorldOutputDirectory::open(Arc::new(tempfile::tempdir().unwrap())).unwrap();
+        let path = directory.owner.path().join("product.cbor");
         let original = b"actual compiler product";
         std::fs::write(&path, original).unwrap();
         let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
