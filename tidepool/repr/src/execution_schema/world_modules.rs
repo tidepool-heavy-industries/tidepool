@@ -96,8 +96,7 @@ impl ModuleProductOffer {
         let mut products = Vec::with_capacity(entries.len());
         let mut expanded_len = 0usize;
         let mut reused_groups = 0usize;
-        let policy_bytes = retention_policy_bytes(requirements);
-        let mut retained_work = policy_bytes;
+        let mut retained_work = retention_policy_bytes(requirements);
         while let Some(entry) = entries.next(budget)? {
             let entry = ManifestRow::read(entry, limits, budget)?;
             expanded_len = expanded_len
@@ -155,11 +154,9 @@ impl ModuleProductOffer {
             rows.insert(entry.digest, row);
         }
         bodies.finish()?;
-        let next = if !rows.is_empty()
-            && retained_work <= retention_limit
-            && policy_bytes <= budget.remaining()
-        {
-            budget.charge(policy_bytes)?;
+        // The future offer's policy copy is covered by the retention cap.
+        // The current operation continues into package and receipt validation.
+        let next = if !rows.is_empty() && retained_work <= retention_limit {
             ModuleProductOffer(Some(Arc::new(Generation {
                 requirements: requirements.clone(),
                 limits,

@@ -415,20 +415,22 @@ fn offered_module_bodies_obey_current_operation_work_and_group_policy() {
         assert_eq!(warm_op.work_usage().unwrap(), cold_op.work_usage().unwrap());
     }
 
-    let almost = operation(policy);
-    almost.charge(policy.max_work - (spent - 1)).unwrap();
-    let validated = pinned.resolve(&current, &empty, &req, almost).unwrap();
-    assert_eq!(validated.products(), base.products());
-    let unfunded = ModuleProductBodyCache::default();
-    unfunded.publish(&validated).unwrap();
-    assert_eq!(
-        unfunded
-            .offer(&req, policy, 1)
-            .unwrap()
-            .offered_rows()
-            .len(),
-        0
-    );
+    // Continuing on the same receiving operation must remain affordable as
+    // its available budget increases, even when a next offer can be retained.
+    let mut prior_success = false;
+    for remaining in spent.saturating_sub(1)..=spent + 256 {
+        let op = operation(policy);
+        op.charge(policy.max_work - remaining).unwrap();
+        let next = pinned
+            .resolve(&current, &empty, &req, op.clone())
+            .and_then(|ready| ready.products()[0].clone().into_product(&op));
+        assert!(
+            !prior_success || next.is_ok(),
+            "mandatory continuation lost at {remaining}"
+        );
+        prior_success = next.is_ok();
+    }
+    assert!(prior_success);
 
     let mut tighter = policy;
     tighter.program.max_bytes = group_len - 1;
