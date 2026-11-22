@@ -55,7 +55,7 @@ import Tidepool.CompilerProducts
   , CompletedWorldProducts, stageWorldProducts, pendingWorldNative, worldStageProductIdentity
   , completeWorldProducts
   , WorldStageInputs, exchangeWorldNativeDemand, bindWorldStageInputsWithNativeDemand, requireWorldStageInputs, withWorldStageBasis, worldStagePriorOriginals, withWorldStageBindings, withWorldStageCompilation, newPreparedWorldInterfaceArtifacts
-  , stagedOriginalEntryOrdinal, stagedOriginalOutputFiles, publishStagedOriginalProducts
+  , stagedOriginalEntryOrdinal, stagedOriginalOutputFiles, stagedRowPackReference, publishStagedOriginalProducts
   , certifiedOriginalProducts, certifiedFinalizedArtifacts
   , stagedOriginalBinders, stagedOriginalReference, withWorldStageInputs
   , issueDeclarationPublicationRoots, stagedDeclarationInputReferences
@@ -1390,7 +1390,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
       PlannedBind generation -> encodeWord64 generation
       PlannedExpression -> encodeNull
     writeResult outcome observations common plans stages = withCompilerTiming WorldReceipt $ \receiptTiming ->
-      writeMeasuredBytes receiptTiming (worldCellPrepareOutput question) $ toStrictByteString (encodeListLen 9 <> text "TPCWPREP8" <> encodeBytes base
+      writeMeasuredBytes receiptTiming (worldCellPrepareOutput question) $ toStrictByteString (encodeListLen 9 <> text "TPCWPREP9" <> encodeBytes base
         <> encodeBytes planDigest <> encodeBytes admission
         <> (case outcome of
           Left refusal -> encodeListLen 2 <> text "rejected" <> encodeWord64 (refusalTag refusal)
@@ -1456,7 +1456,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         correlated <- correlateWorldCellItems items artifacts (heldWorldCellStageItems issued) captures
           signaturesByItem
         products <- maybe (fail "world cell has no actual original inventory") pure context
-        pendingProducts <- measureCompilerTimingPhase stageTiming StageOriginalProducts $ stageWorldProducts originalInterfaces stageDirectory inputs products
+        pendingProducts <- measureCompilerTimingPhase stageTiming StageOriginalProducts $ stageWorldProducts (worldCellPrepareRowOffer question) originalInterfaces stageDirectory inputs products
         let staged = pendingWorldNative pendingProducts
         preparedItemsWithInputs <- forM correlated $ \correlatedItem -> do
           let item = worldCellItemTyped correlatedItem
@@ -1553,7 +1553,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         (artifacts,context) <- measureCompilerTimingPhase stageTiming Projection $ prepareArtifactsWithProjectionIntent (Just inputs) requireProjection
           interfaces stageDirectory completion [scaffoldTargetName] [] generations []
         products <- maybe (fail "world declaration has no actual original inventory") pure context
-        pendingProducts <- measureCompilerTimingPhase stageTiming StageOriginalProducts $ stageWorldProducts interfaces stageDirectory inputs products
+        pendingProducts <- measureCompilerTimingPhase stageTiming StageOriginalProducts $ stageWorldProducts (worldCellPrepareRowOffer question) interfaces stageDirectory inputs products
         let staged = pendingWorldNative pendingProducts
         certified <- measureCompilerTimingPhase stageTiming PublishStageProducts (publishStagedOriginalProducts prepared staged)
         let (unit,owner) = plannedOriginalOwner inventory
@@ -1599,13 +1599,15 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
             commonWrites = (sourcePath,sourceSha)
               : [(path,rawWorldID sha) | (path,sha) <- stagedOriginalOutputFiles staged]
         owner <- canonicalizePath directory
-        common <- forM commonWrites $ \(path,sha) -> do
-          actual <- canonicalizePath path
-          let relative = makeRelative owner actual
-          unless (not (isAbsolute relative) && not (null relative)
-              && all (`notElem` [".",".."]) (splitDirectories relative) && BS.length sha == 32)
-            (throwIO WorldCellCorrupt)
-          pure (relative,sha)
+        let relativeOutput (path,sha) = do
+              actual <- canonicalizePath path
+              let relative = makeRelative owner actual
+              unless (not (isAbsolute relative) && not (null relative)
+                  && all (`notElem` [".",".."]) (splitDirectories relative) && BS.length sha == 32)
+                (throwIO WorldCellCorrupt)
+              pure (relative,sha)
+        common <- traverse relativeOutput commonWrites
+        (packPath,packSha) <- relativeOutput (stagedRowPackReference staged)
         let sourceName = makeRelative owner sourcePath
             stageName name = makeRelative owner (stageDirectory </> name)
             fileRef name = case lookup name common of
@@ -1634,8 +1636,9 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         let receiptRef = encodeListLen 2 <> text sourceReceiptName <> encodeBytes (SHA256.hash sourceEnvelope)
             stageReceiptFields = identity
               <> encodeListLen (fromIntegral (length ordinals)) <> foldMap (encodeWord64 . fromIntegral) ordinals
-              <> encodeListLen 3 <> receiptRef
-              <> fileRef (stageName "module-products.cbor") <> fileRef (stageName "certified-products.cbor")
+              <> encodeListLen 4 <> receiptRef
+              <> fileRef (stageName "module-product-manifest.cbor") <> fileRef (stageName "certified-products.cbor")
+              <> encodeListLen 2 <> text packPath <> encodeBytes packSha
         pure PreparedWorldCellStage
           { preparedWorldStageItems = preparedItems
           , preparedWorldStageSource = rendered

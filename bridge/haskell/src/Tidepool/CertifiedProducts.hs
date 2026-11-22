@@ -101,7 +101,7 @@ import Tidepool.FinalizedModuleArtifacts
 import Tidepool.Timing (readTimingEnabled, emitCount)
 import Tidepool.BoundedRead (readFileAtMost)
 import Tidepool.RequestInputs (capturedRequestInputToken)
-import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactSha256, artifactLength, captureArtifactBytes)
+import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactSha256, artifactLength, artifactDigestBytes, captureArtifactBytes)
 
 data CertifiedProductKind = OrdinaryProductFacts | SegmentOriginalFacts
 
@@ -1334,7 +1334,8 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
               payload = case kind of
                 OrdinaryProductFacts -> array (encodeString "ordinary" :
                   list id encodedModules : list id encodedTargets : drop 1 originalFields ++ [encodedPackageLinks])
-                SegmentOriginalFacts -> array (encodeString "segment-originals" : originalFields ++ [encodedPackageLinks])
+                SegmentOriginalFacts -> array (encodeString "segment-originals-manifest"
+                  : encodeBytes (artifactDigestBytes productBody) : originalFields ++ [encodedPackageLinks])
               certificateBytes = toStrictByteString $
                 array [encodeString "TPCERT",encodeWord (if withTypedSites then 14 else 13),payload]
               priorPackages = maybe Map.empty targetModulePackages prior
