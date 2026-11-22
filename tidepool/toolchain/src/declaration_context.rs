@@ -15418,43 +15418,39 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
         validation
             .record_captured_bytes(&self.package_imports_path, &self.package_imports)
             .map_err(|error| failure(error.to_string()))?;
-        let stage_products =
-            crate::checked_cell::world_output_bytes(program, outputs.module_products().relative())?;
-        let raw = crate::certified_products::ParsedModuleProducts::decode_with_operation(
-            crate::certified_products::ModuleInventoryBytes::World(
-                stage_products,
-                program.reservation().plan().world().module_product_bodies(),
-            ),
+        let raw = crate::certified_products::ParsedModuleProducts::from_world(
+            self.binding.stage.module_products(),
             &self.package_imports,
-            validation.inventory.clone(),
         )
         .map_err(compiler_evidence_failure)?;
         timing.advance("receipt_decode");
-        let receipt = crate::certified_products::decode_world_segment_originals_with_operation(
-            crate::checked_cell::world_output_bytes(
-                program,
-                outputs.certified_products().relative(),
-            )?,
-            &stage_root,
-            &validation.inventory,
-            &prepared.prior,
-        )
-        .inspect_err(|_| {
-            tracing::warn!(
-                issuer_phase = "world_receipt_decode",
-                stage = self.binding.stage.index(),
-                first_item = ?self.binding.stage.ordinals().first(),
-                last_item = ?self.binding.stage.ordinals().last(),
-                "World segment original admission failed"
-            );
-        })
-        .map_err(compiler_evidence_failure)?;
+        let original_inputs =
+            crate::certified_products::decode_world_segment_originals_with_operation(
+                crate::checked_cell::world_output_bytes(
+                    program,
+                    outputs.certified_products().relative(),
+                )?,
+                &stage_root,
+                raw,
+                &prepared.prior,
+            )
+            .inspect_err(|_| {
+                tracing::warn!(
+                    issuer_phase = "world_receipt_decode",
+                    stage = self.binding.stage.index(),
+                    first_item = ?self.binding.stage.ordinals().first(),
+                    last_item = ?self.binding.stage.ordinals().last(),
+                    "World segment original admission failed"
+                );
+            })
+            .map_err(compiler_evidence_failure)?;
 
+        let receipt = original_inputs.receipt();
         timing.advance("package_interfaces");
         let package_interfaces =
             crate::certified_products::PackageInterfaceCustody::from_native_output(
                 &crate::artifacts::invocation_output::CapturedNativeOutput::from_world(program),
-                &receipt,
+                receipt,
                 validation,
             )
             .map_err(compiler_evidence_failure)?;
@@ -15478,7 +15474,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
                     &crate::artifacts::invocation_output::CapturedNativeOutput::from_world(program),
                     relative_prefix,
                     output,
-                    &receipt,
+                    receipt,
                     &package_interfaces,
                     validation,
                 )
@@ -15487,8 +15483,14 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
             .collect::<Result<Vec<_>, _>>()?;
         timing.advance("stage_inputs");
         let operation = program.validation().inventory.as_ref();
-        let inputs =
-            continuation.stage_inputs(&prepared, &self, &receipt, &raw, produced, validation)?;
+        let inputs = continuation.stage_inputs(
+            &prepared,
+            &self,
+            receipt,
+            original_inputs.raw(),
+            produced,
+            validation,
+        )?;
         timing.advance("source_facts");
         let selected_values = crate::artifacts::SelectedSessionValueOwners::from_checked_imports(
             &inputs.checked_values,
@@ -15536,8 +15538,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
         let originals = crate::certified_products::CertifiedSegmentOriginals::issue(
             program.reservation().plan().world(),
             inputs.stage_primary.inputs().compiler_source_support(),
-            raw,
-            receipt,
+            original_inputs,
             admission,
             &stage_root,
             program.producer_identity_bytes(),
@@ -15560,12 +15561,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
         })
         .map_err(compiler_evidence_failure)?;
         #[cfg(test)]
-        {
-            originals
-                .raw()
-                .assert_shares_stage_inventory(stage_products);
-            stage_type_anchor_tests::assert_completed_current_stage_ceiling(&inputs, &originals);
-        }
+        stage_type_anchor_tests::assert_completed_current_stage_ceiling(&inputs, &originals);
         timing.advance("assemble_segment");
         let segment = WorldProgramSegment {
             package_products: package_products.into(),

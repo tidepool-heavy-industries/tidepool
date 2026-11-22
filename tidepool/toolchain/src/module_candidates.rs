@@ -1165,7 +1165,7 @@ fn eligible_records_with_report(
     certified: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
     report: &mut impl FnMut(&RawModuleProduct, Option<usize>, PublicationDisposition),
 ) -> Result<Vec<RawModuleProduct>, crate::certified_products::CertificationError> {
-    let (inventory, products, package_imports) = parsed.into_publication_parts();
+    let (inventory, products, package_imports) = parsed.into_publication_parts()?;
     inventory.reserve::<RawModuleProduct>(products.len())?;
     macro_rules! reject_all {
         ($disposition:expr) => {{
@@ -1174,8 +1174,8 @@ fn eligible_records_with_report(
             }
             return Ok(products
                 .into_iter()
-                .map(|product| product.into_parts().0)
-                .collect());
+                .map(|product| product.into_parts(&inventory).map(|(raw, _)| raw))
+                .collect::<Result<Vec<_>, _>>()?);
         }};
     }
     let Some(include) = context_paths(include) else {
@@ -1202,7 +1202,7 @@ fn eligible_records_with_report(
     };
     let mut output = Vec::with_capacity(products.len());
     for framed in products {
-        let (product, module_bytes) = framed.into_parts();
+        let (product, module_bytes) = framed.into_parts(&inventory)?;
         output.push(product);
         let product = output.last().expect("just inserted product");
         let evidence = cohort.evidence();
