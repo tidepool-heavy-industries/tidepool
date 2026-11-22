@@ -320,7 +320,7 @@ import Tidepool.FatIface
 import Tidepool.PreparedBuiltins (nullaryWorkerConstructor)
 import Tidepool.ExecutionProjection
   ( OriginalProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
-  , OriginalProjectionCache, newOriginalProjectionCacheWithRowBudget, emptyOriginalProjectionCacheLike, mergeOriginalProjectionCaches, inheritOriginalProjectionOwner, evictOriginalProjectionMatching
+  , OriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, emptyOriginalProjectionCacheLike, mergeOriginalProjectionCaches, inheritOriginalProjectionOwner, evictOriginalProjectionMatching
   , preparedRootIdentity )
 import Tidepool.CompilerExecution
   ( CompilerExecutionGrant, serialCompilerExecutionGrant, compilerModuleJobs
@@ -2165,9 +2165,9 @@ compilerPreparedBodies (RecoveryWorkspace _ _ _ bodies _) = bodies
 compilerOriginalProjections :: RecoveryWorkspace -> OriginalProjectionCache
 compilerOriginalProjections (RecoveryWorkspace _ _ _ _ projections) = projections
 
-freshRecoveryWorkspace :: Integer -> PackagePreparationContext -> IO RecoveryWorkspace
-freshRecoveryWorkspace rowBudget packages = RecoveryWorkspace packages
-  <$> newFatIfaceCache <*> newOwnerInterfaceCache <*> newPreparedBodyCache <*> newOriginalProjectionCacheWithRowBudget rowBudget
+freshRecoveryWorkspace :: ExactInputOwner -> PackagePreparationContext -> IO RecoveryWorkspace
+freshRecoveryWorkspace inputOwner packages = RecoveryWorkspace packages
+  <$> newFatIfaceCache <*> newOwnerInterfaceCache <*> newPreparedBodyCache <*> newOriginalProjectionCacheWithRowOwner inputOwner
 
 -- Persistent owners contain immutable completed facts, not mutable loader maps.
 data RecoverySnapshot = RecoverySnapshot
@@ -2179,9 +2179,9 @@ data PackageRecoveryCheckpoint = PackageRecoveryCheckpoint !PackagePreparationCo
 
 data PackageRecoveryOwner = PackageRecoveryOwner !PackagePreparationContext !(IORef PackageRecoveryCheckpoint)
 
-newPackageRecoveryOwner :: Integer -> PackagePreparationContext -> IO PackageRecoveryOwner
-newPackageRecoveryOwner rowBudget packages = do
-  empty <- freshRecoveryWorkspace rowBudget packages >>= freezePackageRecovery
+newPackageRecoveryOwner :: ExactInputOwner -> PackagePreparationContext -> IO PackageRecoveryOwner
+newPackageRecoveryOwner inputOwner packages = do
+  empty <- freshRecoveryWorkspace inputOwner packages >>= freezePackageRecovery
   PackageRecoveryOwner packages <$> newIORef empty
 
 readPackageRecovery :: PackageRecoveryOwner -> IO PackageRecoveryCheckpoint
@@ -10250,7 +10250,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
     packagePreparation <- liftIO $ case boot of
       CompilerBootContext environment _ -> newPackagePreparationContext environment
     originalInputs <- liftIO newExactInputOwner
-    initialRecovery <- liftIO (newPackageRecoveryOwner (optionalInputByteLimit (exactInputRetentionLimits originalInputs)) packagePreparation)
+    initialRecovery <- liftIO (newPackageRecoveryOwner originalInputs packagePreparation)
     universe <- liftIO (newIORef (CompilerUniverse boot Map.empty Map.empty initialRecovery interpreter originalInputs packageAssociation emptyCompilerWorldCache worldDirectory))
     active <- liftIO (newIORef Nothing)
     availability <- liftIO (newIORef ResidentAvailable)

@@ -21,7 +21,7 @@ module Tidepool.ExecutionProjection
   , projectOriginalHomeModuleProductDemand
   , RawModuleProducts, projectRawOriginalHomeModuleProducts, forceRawModuleProducts
   , OriginalProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
-  , OriginalProjectionCache, newOriginalProjectionCache, newOriginalProjectionCacheWithRowBudget, emptyOriginalProjectionCacheLike, originalProjectionRowRetention, copyOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches
+  , OriginalProjectionCache, newOriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, emptyOriginalProjectionCacheLike, originalProjectionRowRetention, copyOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches
   , inheritOriginalProjectionOwner, evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts
   , rawOriginalProductOwner, rawOriginalProductBinders, rawOriginalProductDemands
@@ -79,7 +79,7 @@ import Data.Sequence qualified as Seq
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Tidepool.PreparedBuiltins
   ( DeferredFunction(..), deferredFunction, wiredInErrorKind, nullaryWorkerConstructor )
-import Tidepool.ExactScope (WorldOriginalReference)
+import Tidepool.ExactScope (ExactInputOwner, WorldOriginalReference, lookupModuleRowDonor, publishModuleRowDonor, moduleRowRetention)
 import Tidepool.StageNativeInventory
   ( StageNativeInputBasis, HomeModuleProjectionScope, NativeInventoryError(..), basisOriginalBindings
   , homeModuleProjectionScope, homeProjectionKeepsGroup
@@ -145,7 +145,7 @@ import System.Environment (lookupEnv)
 import Tidepool.Timing (readTimingEnabled, timeModuleDetailPhase, emitModuleCounts
   , ProjectionObservation, newProjectionObservation, ReuseContext, OriginalGroupWork(..), emitOriginalGroupWork)
 import Tidepool.ExecutionEncode
-  (ModuleProductEncoding, prepareModuleProductEncodingFromGroups, ModuleProductDonor, retainModuleProductDonor, reuseModuleProductDonor, moduleProductDonorCharge, ProjectedGroupEncoding, prepareProjectedGroupEncoding, projectedGroupEncodingInput, projectedGroupEncodingBytes, encodeTypeIdentity)
+  (ModuleProductEncoding, prepareModuleProductEncodingFromGroups, retainModuleProductDonor, reuseModuleProductDonor, ProjectedGroupEncoding, prepareProjectedGroupEncoding, projectedGroupEncodingInput, projectedGroupEncodingBytes, encodeTypeIdentity)
 import Tidepool.ExecutionSchema
 import Tidepool.ExecutionSchema qualified as Schema
 import Tidepool.PreparedFacts (PreparedFacts(..), extractPreparedFacts)
@@ -456,33 +456,23 @@ mergeOriginalProjectionAlternatives :: OriginalProjectionAlternatives
 mergeOriginalProjectionAlternatives earlier later =
   fst (mergeOrderedAlternatives sameOriginalProjectionKey earlier later)
 
--- Workspace snapshots never own row payloads. All branches in a compiler
--- universe can consult this optional byte store; raw authority remains local.
-type RowOwner = (Text, Text)
-data HeldRow = HeldRow !(StableName RawModuleProducts) !ModuleProductDonor !Integer
-data RowStore = RowStore !Integer !(MVar RowEntries)
-data RowEntries = RowEntries !Integer !Integer !(Map RowOwner HeldRow) !(Map Integer RowOwner)
-data OriginalProjectionCache = OriginalProjectionCache !RowStore !(MVar (Map Module OriginalProjectionAlternatives))
-data OriginalProjectionSnapshot = OriginalProjectionSnapshot !RowStore !(Map Module OriginalProjectionAlternatives)
+-- Only the compiler universe may offer retention. A standalone projection
+-- without that owner encodes literally. Snapshots share the owner's bounded
+-- store without nesting or retaining historical donors.
+data OriginalProjectionCache = OriginalProjectionCache !(Maybe ExactInputOwner) !(MVar (Map Module OriginalProjectionAlternatives))
+data OriginalProjectionSnapshot = OriginalProjectionSnapshot !(Maybe ExactInputOwner) !(Map Module OriginalProjectionAlternatives)
 
--- The observed warm 39-owner inventory is 24 MiB, and the width-32 inventory
--- about 38 MiB. This is an additional optional transport budget per compiler
--- universe, capped by its configured input allowance; oversized rows still run.
-newOriginalProjectionCacheWithRowBudget :: Integer -> IO OriginalProjectionCache
-newOriginalProjectionCacheWithRowBudget allowance = do
-  store <- RowStore (max 0 (min allowance (64 * 1024 * 1024))) <$> newMVar (RowEntries 0 0 Map.empty Map.empty)
-  OriginalProjectionCache store <$> newMVar Map.empty
+newOriginalProjectionCacheWithRowOwner :: ExactInputOwner -> IO OriginalProjectionCache
+newOriginalProjectionCacheWithRowOwner inputs = OriginalProjectionCache (Just inputs) <$> newMVar Map.empty
 
 newOriginalProjectionCache :: IO OriginalProjectionCache
-newOriginalProjectionCache = newOriginalProjectionCacheWithRowBudget (64 * 1024 * 1024)
+newOriginalProjectionCache = OriginalProjectionCache Nothing <$> newMVar Map.empty
 
 emptyOriginalProjectionCacheLike :: OriginalProjectionCache -> IO OriginalProjectionCache
 emptyOriginalProjectionCacheLike (OriginalProjectionCache store _) = OriginalProjectionCache store <$> newMVar Map.empty
 
-originalProjectionRowRetention :: OriginalProjectionCache -> IO (Int,Integer)
-originalProjectionRowRetention (OriginalProjectionCache (RowStore _ ref) _) = do
-  RowEntries size _ rows _ <- readMVar ref
-  pure (Map.size rows,size)
+originalProjectionRowRetention :: OriginalProjectionCache -> IO (Int,Integer,Integer)
+originalProjectionRowRetention (OriginalProjectionCache owner _) = maybe (pure (0,0,0)) moduleRowRetention owner
 
 freezeOriginalProjectionCache :: OriginalProjectionCache -> IO OriginalProjectionSnapshot
 freezeOriginalProjectionCache (OriginalProjectionCache store ref) = OriginalProjectionSnapshot store <$> readMVar ref
@@ -877,20 +867,19 @@ encodeSettledModuleProduct :: Maybe OriginalProjectionCache -> SettledModuleGrou
   -> IO (Bool, ModuleProductEncoding, IO ())
 encodeSettledModuleProduct cache (SettledModuleGroups owner origin groups) interface =
   case (cache,origin) of
-    (Just (OriginalProjectionCache (RowStore limit ref) _), Just raw) | limit > 0 -> do
+    (Just (OriginalProjectionCache (Just inputs) _), Just raw) -> do
       token <- evaluate raw >>= makeStableName
-      RowEntries _ _ rows _ <- readMVar ref
-      hit <- case Map.lookup key rows of
-        Just (HeldRow previous donor _) | token == previous ->
-          reuseModuleProductDonor donor unit name bytes groups
-        _ -> pure Nothing
+      previous <- lookupModuleRowDonor inputs key token
+      hit <- case previous of
+        Just donor -> reuseModuleProductDonor donor unit name (artifactDigestBytes interface) (BS.length bytes) groups
+        Nothing -> pure Nothing
       case hit of
         Just encoding -> pure (True,encoding,pure ())
         Nothing -> do
           let (fresh,charge,materialize) = retainModuleProductDonor unit name bytes groups
-              publish = when (charge <= limit) $ do
-                donor <- materialize
-                modifyMVar_ ref (evaluate . insertDonor limit key token donor)
+              publish = do
+                (_,_,available) <- moduleRowRetention inputs
+                when (charge <= available) $ materialize >>= publishModuleRowDonor inputs key token
           pure (False,fresh,publish)
     _ -> pure (False,prepareModuleProductEncodingFromGroups unit name bytes groups,pure ())
   where
@@ -898,23 +887,6 @@ encodeSettledModuleProduct cache (SettledModuleGroups owner origin groups) inter
     name = Text.pack (moduleNameString (moduleName owner))
     key = (unit,name)
     bytes = artifactBytes interface
-
--- One newest selection per owner. FIFO discards only as many rows as the new
--- admission requires. No old state is retained by an insertion or snapshot.
-insertDonor :: Integer -> RowOwner -> StableName RawModuleProducts -> ModuleProductDonor -> RowEntries -> RowEntries
-insertDonor limit key token donor (RowEntries used next rows fifo) =
-  let remove owner held@(RowEntries bytes serial table order) = case Map.lookup owner table of
-        Nothing -> held
-        Just (HeldRow _ previous seqno) -> RowEntries
-          (bytes - moduleProductDonorCharge previous) serial
-          (Map.delete owner table) (Map.delete seqno order)
-      size = moduleProductDonorCharge donor
-      fit held@(RowEntries bytes serial table order)
-        | bytes + size > limit, Just (_,oldest) <- Map.lookupMin order =
-            fit (remove oldest held)
-        | otherwise = RowEntries (bytes + size) (serial + 1)
-            (Map.insert key (HeldRow token donor serial) table) (Map.insert serial key order)
-  in fit (remove key (RowEntries used next rows fifo))
 
 preparedModuleProductOmissions :: PreparedModuleProducts
   -> [(Module, [OriginalGroupOmission])]

@@ -1,5 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE ExistentialQuantification #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 module Tidepool.ExactScope
@@ -18,6 +19,7 @@ module Tidepool.ExactScope
   , canonicalRequirements, canonicalOrigin, canonicalSourceImports, isSourceOriginal, normalizeInterfaceEvidence
   , canonicalProofMatchesOwner
   , scopeIncludePaths
+  , lookupModuleRowDonor, publishModuleRowDonor, moduleRowRetention
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner
   , InputRetentionLimits, optionalInputByteLimit, originalImageCountLimit
   , exactInputRetentionLimits, commitWorldInputRetention
@@ -100,6 +102,8 @@ import Tidepool.DeclarationJoin (DeclarationExport(..), decodeDeclarationExports
 import Tidepool.CheckedCell
   ( CheckedSignature(..), RequestTypeSignatures, RequestHelperRecipe(..), decodeCheckedSignature, decodeRequestTypeSignatures, encodeCheckedSignature, encodeRequestTypeSignatures
   , validateCheckedTypeWitnessBytes )
+import System.Mem.StableName (StableName, eqStableName)
+import Tidepool.ExecutionEncode (ModuleProductDonor, moduleProductDonorCharge)
 import Tidepool.ExecutionSchema
   ( SymbolIdentity(..), ProjectedGroup(..), ProjectedGroupBody(..), GlobalDecl(..) )
 import Tidepool.ModuleCandidates
@@ -458,7 +462,7 @@ data CapturedScopeInputs = CapturedScopeInputs RequestOriginalInputs RequestIfac
 -- own exact selection, allowance, paths and publication obligations.
 data ExactInputOwner = ExactInputOwner Integer (MVar RetainedOriginalInputs)
 data RetainedOriginalInputs = RetainedOriginalInputs
-  [(String,CapturedOriginalContent)] RequestIfaceDecoder DecodedOriginalFacts !Integer
+  [(String,CapturedOriginalContent)] RequestIfaceDecoder DecodedOriginalFacts !Integer !RowEntries
 
 newExactInputOwner :: IO ExactInputOwner
 newExactInputOwner = do
@@ -472,8 +476,49 @@ newExactInputOwner = do
   decoder <- newRequestIfaceDecoder
   -- Inactive acceleration is deliberately smaller than a request allowance.
   -- RSS admission/rotation continues to own total GHC residency.
-  ExactInputOwner (min allowance retention)
-    <$> newMVar (RetainedOriginalInputs [] decoder emptyDecodedOriginalFacts 0)
+  let limit = min allowance retention
+  ExactInputOwner limit <$> newMVar (RetainedOriginalInputs [] decoder emptyDecodedOriginalFacts 0
+    (RowEntries limit 0 0 Map.empty Map.empty))
+
+-- The input owner retains row bytes only in the space left by World backing
+-- and original images. Stable names do not keep their GHC referents alive.
+type RowOwner = (T.Text,T.Text)
+data HeldRow = forall a. HeldRow !(StableName a) !ModuleProductDonor !Integer
+data RowEntries = RowEntries !Integer !Integer !Integer !(Map.Map RowOwner HeldRow) !(Map.Map Integer RowOwner)
+
+moduleRowRetention :: ExactInputOwner -> IO (Int,Integer,Integer)
+moduleRowRetention (ExactInputOwner _ ref) = do
+  RetainedOriginalInputs _ _ _ _ (RowEntries available used _ rows _) <- readMVar ref
+  pure (Map.size rows,used,available)
+
+lookupModuleRowDonor :: ExactInputOwner -> RowOwner -> StableName a -> IO (Maybe ModuleProductDonor)
+lookupModuleRowDonor (ExactInputOwner _ ref) owner token = do
+  RetainedOriginalInputs _ _ _ _ (RowEntries _ _ _ rows _) <- readMVar ref
+  pure $ case Map.lookup owner rows of
+    Just (HeldRow old donor _) | eqStableName token old -> Just donor
+    _ -> Nothing
+
+removeRow :: RowOwner -> RowEntries -> RowEntries
+removeRow owner entries@(RowEntries allowance used next rows fifo) = case Map.lookup owner rows of
+  Nothing -> entries
+  Just (HeldRow _ donor age) -> RowEntries allowance (used - moduleProductDonorCharge donor) next
+    (Map.delete owner rows) (Map.delete age fifo)
+
+trimRows :: Integer -> RowEntries -> RowEntries
+trimRows allowance entries@(RowEntries _ used next rows fifo)
+  | used > allowance, Just (_,oldest) <- Map.lookupMin fifo = trimRows allowance (removeRow oldest entries)
+  | otherwise = RowEntries allowance used next rows fifo
+
+publishModuleRowDonor :: ExactInputOwner -> RowOwner -> StableName a -> ModuleProductDonor -> IO ()
+publishModuleRowDonor (ExactInputOwner _ ref) owner token donor = modifyMVarMasked ref $
+  \previous@(RetainedOriginalInputs images decoder facts world entries@(RowEntries allowance _ _ _ _)) ->
+    if charge > allowance then pure (previous,()) else do
+      let RowEntries _ used next rows fifo = trimRows (allowance-charge) (removeRow owner entries)
+          updated = RowEntries allowance (used+charge) (next+1)
+            (Map.insert owner (HeldRow token donor next) rows) (Map.insert next owner fifo)
+      nextInputs <- evaluate (RetainedOriginalInputs images decoder facts world updated)
+      pure (nextInputs,())
+  where charge = moduleProductDonorCharge donor
 
 -- Original bytes and optional world backing consume this one byte allowance.
 -- The count limit belongs only to original images, never World graph entries.
@@ -508,7 +553,7 @@ selectRetainedOriginalInputs limit worldBytes =
 commitWorldInputRetention :: ExactInputOwner -> Integer -> IO () -> IO ()
 commitWorldInputRetention (ExactInputOwner limit state) worldBytes publish =
   modifyMVarMasked state $ \(RetainedOriginalInputs retained decoder
-      (DecodedOriginalFacts certificates packages native graphs) _) -> do
+      (DecodedOriginalFacts certificates packages native graphs) _ donors) -> do
     unless (worldBytes >= 0 && worldBytes <= limit)
       (fail "optional world retention exceeds the shared input allowance")
     let settled = selectRetainedOriginalInputs limit worldBytes retained
@@ -521,6 +566,7 @@ commitWorldInputRetention (ExactInputOwner limit state) worldBytes publish =
         graphFacts = Map.restrictKeys graphs seals
         next = RetainedOriginalInputs settled decoder
           (DecodedOriginalFacts certificateFacts packageFacts nativeFacts graphFacts) worldBytes
+          (trimRows (limit - worldBytes - capturedOriginalContentBytes content) donors)
     _ <- evaluate (length settled + Set.size seals + Map.size certificateFacts
       + Map.size packageFacts + Map.size nativeFacts + Map.size graphFacts)
     _ <- evaluate (capturedOriginalContentBytes content)
@@ -1574,7 +1620,7 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
     | kind <- ["certificate","packages","census","graph"], suffix <- [".hits",".misses"]])
   timing <- readTimingEnabled
   (result,decodedCount) <- mask $ \restore ->
-    modifyMVarMasked state $ \previous@(RetainedOriginalInputs retained decoder (DecodedOriginalFacts certificates packages native graphs) worldBytes) -> do
+    modifyMVarMasked state $ \previous@(RetainedOriginalInputs retained decoder (DecodedOriginalFacts certificates packages native graphs) worldBytes donors) -> do
     captured <- try (restore $ do
       certificatesState <- newIORef certificates
       packagesState <- newIORef packages
@@ -1706,6 +1752,7 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
             (Map.size certificateFacts + Map.size packageFacts + Map.size nativeFacts + Map.size graphFacts))
           let next = RetainedOriginalInputs settled decoder
                 (DecodedOriginalFacts certificateFacts packageFacts nativeFacts graphFacts) worldBytes
+                (trimRows (retentionLimit - worldBytes - bytesRetained) donors)
               staged = (seals,complete,next)
           -- Force the candidate's retention metadata while cancellation and all
           -- acquisition/timing failures still restore the previous owner.
@@ -2767,7 +2814,7 @@ readManifestWorldTypeInputs (ExactInputOwner _ state) env facts custody contribu
     case packages of
       Left reason -> pure (Left reason)
       Right packageFacts -> do
-        RetainedOriginalInputs _ decoder _ _ <- readMVar state
+        RetainedOriginalInputs _ decoder _ _ _ <- readMVar state
         let artifacts = [artifact | ScopeInterfaceInput (artifact,_,_) _ <- Map.elems rows]
             originals = [artifact | ScopeInterfaceInput (artifact,_,_) evidence <- Map.elems rows
               , evidence /= CheckedValueEvidence]
@@ -3029,7 +3076,7 @@ admitWorldRows state producer acquisition offered = do
   -- images neither authorize types nor require access to their DATA endpoints.
   selectedParts <- mapM (selectWorldRowParts producer images) offered
   retained <- if null offered then pure [] else do
-    RetainedOriginalInputs values _ _ _ <- readMVar state
+    RetainedOriginalInputs values _ _ _ _ <- readMVar state
     pure values
   let available = foldl' (\content (_,more) -> mergeCapturedOriginalContent content more)
         emptyCapturedOriginalContent retained

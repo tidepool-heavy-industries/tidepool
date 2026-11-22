@@ -147,10 +147,11 @@ prepareModuleProductEncodingFromGroups unit owner interface groups =
        list (encodeBytes . projectedGroupEncodingBytes) groups])
 
     size = toInteger singletonPrefixLength + 1 + sized (TE.encodeUtf8 unit) + sized (TE.encodeUtf8 owner)
-      + sized interface + width (toInteger (length groups))
+      + sized interface + cborWidth (toInteger (length groups))
       + foldl' (\n group -> n + sized (projectedGroupEncodingBytes group)) 0 groups
-    sized bytes = let len = toInteger (BS.length bytes) in width len + len
-    width len | len < 24 = 1
+    sized bytes = let len = toInteger (BS.length bytes) in cborWidth len + len
+cborWidth :: Integer -> Integer
+cborWidth len | len < 24 = 1
               | len <= 0xff = 2
               | len <= 0xffff = 3
               | len <= 0xffffffff = 5
@@ -158,11 +159,11 @@ prepareModuleProductEncodingFromGroups unit owner interface groups =
 
 -- | A donor contains only wire bytes, their digests and non-owning physical
 -- group identities. A restored result uses the current semantic groups.
-data ModuleProductDonor = ModuleProductDonor !Text !Text !ByteString
+data ModuleProductDonor = ModuleProductDonor !Text !Text !ByteString !ByteString
   ![StableName ProjectedGroupEncoding] !ByteString !ByteString !Integer
 
 moduleProductDonorCharge :: ModuleProductDonor -> Integer
-moduleProductDonorCharge (ModuleProductDonor _ _ _ _ _ _ charge) = charge
+moduleProductDonorCharge (ModuleProductDonor _ _ _ _ _ _ _ charge) = charge
 
 retainModuleProductDonor :: Text -> Text -> ByteString -> [ProjectedGroupEncoding]
   -> (ModuleProductEncoding, Integer, IO ModuleProductDonor)
@@ -171,18 +172,25 @@ retainModuleProductDonor unit owner interface groups = (result, charge, publish)
     result = prepareModuleProductEncodingFromGroups unit owner interface groups
     -- Four bytes per name character cover UTF-8. Fixed and per-group
     -- allowances cover digest, map/queue nodes and the stable-name list.
-    charge = moduleProductSize result + toInteger (BS.length interface) + 256
+    charge = moduleProductSize result + 288
       + 4 * (toInteger (Text.length unit) + toInteger (Text.length owner)) + 64 * toInteger (length groups)
     publish = do
       keys <- mapM (\group -> evaluate group >>= makeStableName) groups
-      evaluate (ModuleProductDonor (Text.copy unit) (Text.copy owner) (BS.copy interface)
-        keys (moduleProductBytes result) (moduleProductDigest result) charge)
+      let bytes = moduleProductBytes result
+          -- These are the exact fields preceding the actual interface in the
+          -- singleton. Slicing here keeps one owned wire allocation.
+          prefix = toStrictByteString (moduleProductPrefix 1 <> encodeListLen 4
+            <> encodeString unit <> encodeString owner)
+          len = BS.length interface
+          iface = BS.take len (BS.drop (BS.length prefix + fromInteger (cborWidth (toInteger len))) bytes)
+      evaluate (ModuleProductDonor (Text.copy unit) (Text.copy owner) iface (SHA256.hash iface)
+        keys bytes (moduleProductDigest result) charge)
 
-reuseModuleProductDonor :: ModuleProductDonor -> Text -> Text -> ByteString
+reuseModuleProductDonor :: ModuleProductDonor -> Text -> Text -> ByteString -> Int
   -> [ProjectedGroupEncoding] -> IO (Maybe ModuleProductEncoding)
-reuseModuleProductDonor (ModuleProductDonor oldUnit oldOwner oldIface keys bytes digest _)
-    unit owner interface groups
-  | oldUnit /= unit || oldOwner /= owner || oldIface /= interface = pure Nothing
+reuseModuleProductDonor (ModuleProductDonor oldUnit oldOwner interface interfaceSeal keys bytes digest _)
+    unit owner currentSeal currentLength groups
+  | oldUnit /= unit || oldOwner /= owner || BS.length interface /= currentLength || interfaceSeal /= currentSeal = pure Nothing
   | otherwise = do
       matched <- sameGroups keys groups
       pure (if matched then Just (ModuleProductEncoding
