@@ -190,7 +190,7 @@ Standalone toolchain APIs retain their resolution contract in
 
 ## Exact-scope transport
 
-Worker requests use `TPREQ031`. Field 57 acquires one world without source
+Worker requests use `TPREQ032`. Field 57 acquires one world without source
 request fields; field 58 queries public module metadata through the same
 `CompilerRequest` executor admission. Fields 59 and 60 carry the held-world
 cell plan and preparation recipes. `TPCELLPLAN9` binds an operand semantic identity
@@ -237,12 +237,18 @@ the actual item/native-group witnesses and published declaration runtime roots.
 Those roots include all published instance dictionaries, class defaults and
 pattern implementations; an unpublished unused helper creates no runtime value
 obligation. Earlier captures retain their original scope, seal and stage
-witness. `TPCWPREP8` reports executable typed plans, closed executable/original
+witness. `TPCWPREP9` reports executable typed plans, closed executable/original
 item proofs and an ordered stage table. Each stage carries its exact compiler
 input references separately from its selected runtime references and names its
-sealed source, module and certificate outputs under
-`stage-<firstOrdinal>/`; the program-wide union is derived only for native
-preparation. A transitive reference may reuse only an exact earlier selected
+sealed source, ordered module manifest and certificate under
+`stage-<firstOrdinal>/`. A manifest row binds the unit, module, length and
+SHA-256 of its canonical singleton TPMOD product. Field 60 can offer bodies
+held by the host for this preparation. The stage writes the other bodies in
+manifest order into a separately sealed pack. Both endpoints verify the
+physical transfer. The logical stage certificate binds the ordered manifest,
+so the host obtains the same stage identity with a full or empty offer.
+Package and source evidence still belong to the current stage. The program-wide
+union of selected references is derived only for native preparation. A transitive reference may reuse only an exact earlier selected
 capture, preserving its original witness. The table grants no runtime
 value permission. The private `TPCWSOURCE4` receipt carries the same closed stage
 identity and the completion's ordered materialized root aliases as transport
