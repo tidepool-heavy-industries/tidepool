@@ -138,6 +138,7 @@ impl ModuleProductOffer {
         let mut entries = manifest_rows(manifest, limits, budget)?;
         let mut bodies = wire::ModulePack::read(pack, budget)?;
         let received_rows = bodies.len();
+        let mut full_pack_len = bodies.header_len_for(entries.len());
         if received_rows > entries.len() {
             return Err(malformed("extra module pack bodies"));
         }
@@ -157,6 +158,13 @@ impl ModuleProductOffer {
                 .checked_add(entry.len)
                 .ok_or(ParseError::LimitExceeded("inventory bytes"))?;
             check_inventory_bytes(expanded_len, limits.max_bytes)?;
+            full_pack_len = full_pack_len
+                .checked_add(wire::ModulePack::inline_len(entry.len)?)
+                .ok_or(ParseError::LimitExceeded("inventory bytes"))?;
+            check_inventory_bytes(
+                manifest.len().saturating_add(full_pack_len),
+                limits.max_bytes,
+            )?;
             if !owners.insert((entry.unit, entry.module)) {
                 return Err(ParseError::DuplicateDefinition(format!(
                     "module {}:{}",
@@ -219,6 +227,7 @@ impl ModuleProductOffer {
             operation: Arc::clone(operation),
             manifest_sha256,
             expanded_len,
+            full_pack_len,
             reused_groups,
             received_rows,
             next,
@@ -417,6 +426,7 @@ pub struct WorldModuleProducts {
     operation: Arc<InventoryOperation>,
     manifest_sha256: DigestBytes,
     expanded_len: usize,
+    full_pack_len: usize,
     reused_groups: usize,
     received_rows: usize,
     next: Mutex<Option<ModuleProductOffer>>,
@@ -446,6 +456,11 @@ impl WorldModuleProducts {
     pub fn expanded_len(&self) -> usize {
         self.expanded_len
     }
+    /// Size of the canonical TPMODPACK with every manifest row included.
+    pub fn full_pack_len(&self) -> usize {
+        self.full_pack_len
+    }
+
     pub fn received_rows(&self) -> usize {
         self.received_rows
     }

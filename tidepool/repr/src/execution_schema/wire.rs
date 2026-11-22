@@ -223,6 +223,7 @@ impl<'a> Deref for Record<'a> {
 /// A closed TPMODPACK has one flat array of opaque byte strings. Check only
 /// the header up front, then consume each inline body at its manifest position.
 pub(super) struct ModulePack<'a> {
+    prefix_len: usize,
     input: &'a [u8],
     remaining: usize,
 }
@@ -232,6 +233,7 @@ impl<'a> ModulePack<'a> {
         mut input: &'a [u8],
         budget: &mut OperationBudget,
     ) -> Result<Self, ParseError> {
+        let input_len = input.len();
         budget.charge(4)?; // envelope, tag, version, row array
         if take_head(&mut input, 4)? != 3
             || take_payload(&mut input, 3)? != b"TPMODPACK"
@@ -239,12 +241,27 @@ impl<'a> ModulePack<'a> {
         {
             return Err(ParseError::Malformed("unsupported module pack".into()));
         }
+        let prefix_len = input_len - input.len();
         let remaining = usize_arg(take_head(&mut input, 4)?)?;
-        Ok(Self { input, remaining })
+        Ok(Self {
+            input,
+            remaining,
+            prefix_len,
+        })
     }
 
     pub(super) fn len(&self) -> usize {
         self.remaining
+    }
+
+    pub(super) fn header_len_for(&self, count: usize) -> usize {
+        self.prefix_len + canonical_head_len(count as u64)
+    }
+
+    pub(super) fn inline_len(payload: usize) -> Result<usize, ParseError> {
+        payload
+            .checked_add(canonical_head_len(payload as u64))
+            .ok_or(ParseError::LimitExceeded("inventory bytes"))
     }
 
     /// The caller debits one logical visit per manifest position, including
@@ -270,8 +287,23 @@ impl<'a> ModulePack<'a> {
     }
 }
 
+fn canonical_head_len(argument: u64) -> usize {
+    match argument {
+        0..=23 => 1,
+        24..=0xff => 2,
+        0x100..=0xffff => 3,
+        0x10000..=0xffff_ffff => 5,
+        _ => 9,
+    }
+}
+
 fn take_head(input: &mut &[u8], major: u8) -> Result<u64, ParseError> {
     let h = head(input)?;
+    if h.bytes != canonical_head_len(h.argument) {
+        return Err(ParseError::Malformed(
+            "noncanonical module pack framing".into(),
+        ));
+    }
     if h.major != major {
         return Err(ParseError::Malformed("invalid module pack field".into()));
     }
