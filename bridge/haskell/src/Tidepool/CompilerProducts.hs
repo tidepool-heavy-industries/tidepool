@@ -1995,32 +1995,33 @@ writeWorldRowInventory timing directory offered encodings = do
   where
     header tag count = encodeListLen 3 <> encodeString tag <> encodeWord 1 <> encodeListLen (fromIntegral count)
     wireSize = toInteger . BS.length . toStrictByteString
-    addRow prior row = do
+    addRow WorldRowDelivery{deliveryOwners=owners,deliveryDigests=digests,manifestEntries=entries,
+        packBodies=earlierBodies,manifestEntryBytes=entryBytes,packBodyBytes=bodyBytes,packBodyCount=bodyCount} row = do
       let (unit,name,_,_) = moduleProductInput row
           owner = (unit,name)
           digest = moduleProductDigest row
           len = moduleProductSize row
           key = (digest,fromInteger len)
           missing = Set.notMember key offered
-          count = packBodyCount prior + if missing then 1 else 0
+          count = bodyCount + if missing then 1 else 0
           encodedLen = encodeWord64 (snd key)
           entry = toStrictByteString (encodeListLen 4 <> encodeString unit <> encodeString name
             <> encodedLen <> encodeBytes digest)
-          entriesSize = manifestEntryBytes prior + toInteger (BS.length entry)
+          entriesSize = entryBytes + toInteger (BS.length entry)
           -- Definite byte strings and unsigned integers have the same CBOR argument width.
-          bodiesSize = packBodyBytes prior + if missing then len + wireSize encodedLen else 0
-          total = wireSize (header "TPMODMAN" (Set.size (deliveryOwners prior) + 1)) + entriesSize
+          bodiesSize = bodyBytes + if missing then len + wireSize encodedLen else 0
+          total = wireSize (header "TPMODMAN" (Set.size owners + 1)) + entriesSize
             + wireSize (header "TPMODPACK" count) + bodiesSize
-      when (Set.member owner (deliveryOwners prior) || Set.member digest (deliveryDigests prior))
+      when (Set.member owner owners || Set.member digest digests)
         (fail "World module manifest repeats an owner or singleton")
       checkWorldRowLimit "manifest and pack bytes" total worldInventoryLimit
       bodies <- if missing then do
           let body = moduleProductBytes row
           unless (toInteger (BS.length body) == len) (fail "World singleton length differs from its encoding")
-          pure (body : packBodies prior)
-        else pure (packBodies prior)
-      pure (WorldRowDelivery (Set.insert owner (deliveryOwners prior)) (Set.insert digest (deliveryDigests prior))
-        (entry : manifestEntries prior) bodies entriesSize bodiesSize count)
+          pure (body : earlierBodies)
+        else pure earlierBodies
+      pure (WorldRowDelivery (Set.insert owner owners) (Set.insert digest digests)
+        (entry : entries) bodies entriesSize bodiesSize count)
 
 
 -- A later item can execute a quoter defined by an original retained here.
