@@ -1623,7 +1623,7 @@ pub fn parse_module_products_with_framing(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FramedModuleProduct(Arc<FramedProductData>);
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct FramedProductData {
     product: RawModuleProduct,
     framing: Vec<u8>,
@@ -1661,25 +1661,42 @@ impl FramedModuleProduct {
             .get_or_init(|| Sha256::digest(&self.product().interface).into())
     }
 
+    pub fn into_product(
+        self,
+        operation: &InventoryOperation,
+    ) -> Result<RawModuleProduct, ParseError> {
+        match Arc::try_unwrap(self.0) {
+            Ok(data) => Ok(data.product),
+            Err(shared) => {
+                operation.with_budget(|budget| shared.charge_product_copy(budget))?;
+                Ok(shared.product.clone())
+            }
+        }
+    }
+
     pub fn into_parts(
         self,
         operation: &InventoryOperation,
     ) -> Result<(RawModuleProduct, Vec<u8>), ParseError> {
-        let data = match Arc::try_unwrap(self.0) {
-            Ok(data) => data,
+        match Arc::try_unwrap(self.0) {
+            Ok(data) => Ok((data.product, data.framing)),
             Err(shared) => {
                 operation.with_budget(|budget| {
-                    let product = &shared.product;
-                    budget.charge(product.unit.len())?;
-                    budget.charge(product.module.len())?;
-                    budget.charge(product.interface.len())?;
-                    budget.reserve::<ProjectedGroup>(product.groups.len())?;
+                    shared.charge_product_copy(budget)?;
                     budget.charge(shared.framing.len())
                 })?;
-                shared.as_ref().clone()
+                Ok((shared.product.clone(), shared.framing.clone()))
             }
-        };
-        Ok((data.product, data.framing))
+        }
+    }
+}
+
+impl FramedProductData {
+    fn charge_product_copy(&self, budget: &mut OperationBudget) -> Result<(), ParseError> {
+        budget.charge(self.product.unit.len())?;
+        budget.charge(self.product.module.len())?;
+        budget.charge(self.product.interface.len())?;
+        budget.reserve::<ProjectedGroup>(self.product.groups.len())
     }
 }
 impl AsRef<RawModuleProduct> for FramedModuleProduct {
