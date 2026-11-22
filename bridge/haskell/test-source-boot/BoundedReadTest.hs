@@ -46,6 +46,10 @@ boundedReadChecks = do
 
       BS.writeFile path payload
       withFileObservations $ \observations -> do
+        largest <- observeFile observations path (Just maxBound)
+        unless (observedByteCount largest == BS.length payload)
+          (fail "the widest finite bound truncated a fresh observation")
+      withFileObservations $ \observations -> do
         original <- observeFile observations path (Just (BS.length payload))
         let expectedDigest = concatMap (\byte -> case showHex byte "" of
               [digit] -> ['0',digit]
