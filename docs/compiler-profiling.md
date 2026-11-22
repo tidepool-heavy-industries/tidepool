@@ -453,6 +453,17 @@ process CPU, allocation and GC deltas. Nested phases overlap; never add children
 to their parent. Flat phases measured through `timePhase` have a corresponding
 resource detail. GHC setup and dependency loading have explicit resource spans;
 their existing flat timings differ slightly because sampling adds overhead.
+For a live World stage, join the compiler's counts to the host event
+`World stage module product handoff resolved` by physical prepare and stage.
+`original_module_rows_reused` counts previously encoded singletons selected
+again by the compiler. `original_pack_rows` counts bodies the recipient needed.
+A new worker can encode a singleton that the recipient already holds.
+Compare `original_manifest_written_bytes` and `original_pack_written_bytes`
+with the host's authenticated `manifest_bytes` and `pack_bytes`. The host's
+`expanded_bytes` covers every selected singleton. Contextual module-version
+hashing still consumes singleton bytes. Correlate resource observations with
+successful Store publication when scoring whole displays.
+
 Per-module `typecheck` spans include parsing, classification, transformation,
 typechecking and family validation. `checked_typecheck` spans cover that work
 only when a checked candidate needs fresh typechecking; reused candidates do
