@@ -1754,13 +1754,14 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
               retainedContent = unionContent settled
               bytesRetained = capturedOriginalContentBytes retainedContent
               bytesBefore = capturedOriginalContentBytes (unionContent candidates)
+              settledDonors@(RowEntries _ donorBytes _ _ _) = trimRows (retentionLimit - worldBytes - bytesRetained) donors
           emitCount timing "original_inputs.retained_encoded_bytes" bytesRetained
           emitCount timing "original_inputs.evicted_encoded_bytes" (bytesBefore - bytesRetained)
           emitCount timing "original_inputs.live_request_encoded_bytes" (requestInputBytes originals)
           emitCount timing "original_inputs.receiving_images" (fromIntegral (length images))
           emitCount timing "original_inputs.receiving_encoded_bytes" (capturedOriginalContentBytes (unionContent additions))
           emitCount timing "original_inputs.world_reserved_bytes" worldBytes
-          emitCount timing "original_inputs.shared_optional_charged_bytes" (bytesRetained + worldBytes)
+          emitCount timing "original_inputs.shared_optional_charged_bytes" (bytesRetained + worldBytes + donorBytes)
           let seals = Set.map fst (capturedOriginalContentKeys retainedContent)
           certificateFacts <- Map.restrictKeys <$> readIORef certificatesState <*> pure seals
           packageFacts <- Map.filterWithKey (\(sha,_,_,_) _ -> sha `Set.member` seals) <$> readIORef packagesState
@@ -1770,7 +1771,7 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
             (Map.size certificateFacts + Map.size packageFacts + Map.size nativeFacts + Map.size graphFacts))
           let next = RetainedOriginalInputs settled decoder
                 (DecodedOriginalFacts certificateFacts packageFacts nativeFacts graphFacts) worldBytes
-                (trimRows (retentionLimit - worldBytes - bytesRetained) donors)
+                settledDonors
               staged = (seals,complete,next)
           -- Force the candidate's retention metadata while cancellation and all
           -- acquisition/timing failures still restore the previous owner.

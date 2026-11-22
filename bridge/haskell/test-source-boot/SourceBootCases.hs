@@ -13,6 +13,7 @@ import Tidepool.CompilerRequest
   , PreparedArtifactOutput(..), paProgram, paPackageTarget )
 import Tidepool.ExtractRequest ( AdmittedWorkerRequest, admitWorkerRequest, WorkerRequest,RequestField(..), workerArgv, workerRequestFromArgv)
 
+import Tidepool.ExactScope (newExactInputOwner, commitWorldInputRetention, optionalInputByteLimit, exactInputRetentionLimits)
 import Tidepool.ArtifactBytes (captureArtifactBytes, artifactSha256, artifactBytes)
 import Tidepool.RequestInputs (captureRequestInputTokens, transferRequestInputBodies)
 import Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..))
@@ -159,7 +160,7 @@ import Tidepool.FinalizedModuleArtifacts
   , localFinalizedCore, localFinalizedSourceSha256, revalidateLocalFinalizedAdmissionWith, encodeFinalizedModuleArtifacts )
 import Tidepool.BoundedRead (withFileObservations, observeFile)
 import Tidepool.FinalizedModule (finalizedHomeModInfo, homeInterfaceUsageOwners)
-import Tidepool.ExecutionEncode (encodeModuleProducts, encodeProjectedGroup, moduleProductInput, moduleProductBytes, projectedGroupEncodingInput, projectedGroupEncodingBytes)
+import Tidepool.ExecutionEncode (encodeModuleProducts, encodeProjectedGroup, moduleProductInput, moduleProductBytes, moduleProductDigest, projectedGroupEncodingInput, projectedGroupEncodingBytes)
 
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), projectPreparedModuleGroups, projectPreparedModuleGroupsSelected
@@ -167,6 +168,7 @@ import Tidepool.ExecutionProjection
   , ReferenceFact(..), preparedModuleReferenceFacts, preparedRootIdentity, projectPrepared, projectPreparedTarget
   , projectRawOriginalHomeModuleProducts, rawOriginalProductBinders, rawOriginalProductDemands )
 import Tidepool.ExecutionProjection (packageTargetGroups, packageTargetLocalHomeBindings, projectedPackageModule, projectedPackageInterfaceBody)
+import Tidepool.ExecutionProjection (newOriginalProjectionCacheWithRowOwner, freezeOriginalProjectionCache, thawOriginalProjectionCache, originalProjectionRowRetention, settledModuleProductRows, encodeSettledModuleProduct)
 import Tidepool.ExecutionProjection (OriginalGroupOmission(..), OriginalGroupOmissionReason(..), resolveTextPackageUnit, inheritOriginalProjectionOwner, lookupCachedOriginalHomeModuleProducts, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions, newOriginalProjectionCache)
 import Tidepool.PreparedStg
   ( filterPreparedBindings, newPreparedBodyCache, PreparedBodyReuse(..), pmIdentityResolver, pmSitedSiblings, newPreparedOriginalModuleTaskPreparer
@@ -209,7 +211,7 @@ import Tidepool.DependencyEvidence
   , captureDependencySearchPath, dependencyCandidates
   , selectedFreshHomeRequirements, encodeDependencyEvidence, validateDependencyEvidence )
 import Tidepool.ExactHydration
-  ( CheckedTemplateInterface(..), CheckedTemplateImports(..), newOriginalInterfaceArtifacts, newOriginalInterfaceArtifactsWithSessionCaptures, originalInterfaceBytes, ExactIfaceArtifact(..), freshExactState, noCheckedValueImports, CheckedValueImportAuthority, noGeneratedScaffoldImports, projectExactLexicalGraph, exactInterfaceSummary
+  ( CheckedTemplateInterface(..), CheckedTemplateImports(..), newOriginalInterfaceArtifacts, newOriginalInterfaceArtifactsWithSessionCaptures, originalInterfaceBytes, originalInterfaceBody, ExactIfaceArtifact(..), freshExactState, noCheckedValueImports, CheckedValueImportAuthority, noGeneratedScaffoldImports, projectExactLexicalGraph, exactInterfaceSummary
   , runExactInterfaceOperation, readCheckedValueImportAuthority, readExactIfaceArtifacts, hydrateExactScope
   , readVerifiedExactIfaceClosure, readVerifiedExactIfaceClosureWithCheckedValues
   , selectVerifiedExactInterfaces, selectVerifiedValueInterfaces, checkedValueImportAuthorityFromVerified
@@ -2702,6 +2704,52 @@ originalConstructorMetadataClosure effects = withTiming $ withScratch $ \work ->
   requestPrepared <- case filter ((== requestOwner) . pmModule) modules of
     [value] -> pure value
     _ -> fail "site closure control lacks its actual compiled original owner"
+  -- Each fork retains its original semantics while sharing just one worker's
+  -- optional wire allowance. A hit must survive timing-disabled lowering too.
+  inputOwner <- newExactInputOwner
+  rowCache <- newOriginalProjectionCacheWithRowOwner inputOwner
+  capturedInterfaces <- newPreparedOriginalInterfaceArtifacts produced work
+  iface <- originalInterfaceBody capturedInterfaces requestOwner >>= maybe (fail "missing actual request interface") pure
+  let issue store products body = case lookup requestOwner (settledModuleProductRows products) of
+        Just (Right (Just selection)) -> encodeSettledModuleProduct (Just store) selection body
+        _ -> fail "request owner lacks its settled groups"
+      publish store products body = do
+        (hit,encoding,save) <- issue store products body
+        save
+        pure (hit,encoding)
+      disabledProducts = settled disabled Set.empty
+  (first,old) <- publish rowCache disabledProducts iface
+  unless (not first && moduleProductDigest old == SHA.hash (moduleProductBytes old)) $
+    fail "first row publication lost its exact singleton"
+  frozen <- freezeOriginalProjectionCache rowCache
+  forks <- forM [1..20 :: Int] (const (thawOriginalProjectionCache frozen))
+  forM_ forks $ \fork -> do
+    (hit,held) <- publish fork disabledProducts iface
+    unless (hit && moduleProductInput held == moduleProductInput old && moduleProductBytes held == moduleProductBytes old) $
+      fail "a recovery fork lost its current semantic groups or shared donor"
+  (changedRaw,current) <- publish rowCache coldProducts iface
+  unless (not changedRaw && moduleProductBytes current == moduleProductBytes old) $
+    fail "independently issued raw projection donated a row by nominal identity"
+  (sameRaw,_) <- publish rowCache warmProducts iface
+  unless sameRaw (fail "matching settled projection missed its published row")
+  let changed = captureArtifactBytes (BS.snoc (artifactBytes iface) 0)
+  (changedInterface,changedRow) <- publish rowCache warmProducts changed
+  unless (not changedInterface && moduleProductBytes changedRow /= moduleProductBytes old) $
+    fail "same raw projection ignored its changed interface"
+  when (case lookup requestOwner (settledModuleProductRows (settled warm (Set.singleton requestOwner))) of
+          Just (Right (Just _)) -> True; _ -> False) $
+    fail "withdrawn owner issued a row"
+  commitWorldInputRetention inputOwner (optionalInputByteLimit (exactInputRetentionLimits inputOwner)) (pure ())
+  forM_ forks $ \fork -> do
+    retention <- originalProjectionRowRetention fork
+    (hit,_,_) <- issue fork warmProducts changed
+    unless (retention == (0,0,0) && not hit) (fail "evicted donor survived through a frozen fork")
+  unless (moduleProductDigest old == SHA.hash (moduleProductBytes old)) $
+    fail "eviction revoked an existing semantic output"
+  commitWorldInputRetention inputOwner 0 (pure ())
+  (restored,restoredRow) <- publish rowCache warmProducts iface
+  unless (not restored && moduleProductBytes restoredRow == moduleProductBytes old) $
+    fail "restoration changed the canonical singleton"
   inheritedCache <- newOriginalProjectionCache
   inheritedCount <- inheritOriginalProjectionOwner inheritedCache cache requestOwner
   repeatedCounts <- forM [1 :: Int .. 3] $ \_ ->

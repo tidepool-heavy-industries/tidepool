@@ -128,7 +128,7 @@ import Tidepool.ExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, writeFreshOutputStream
   , newExactInputOwner, readExactScopeWithOwner, scopeInterfaceBytes, readScopedInterfaces
-  , exactInputRetentionLimits, optionalInputByteLimit, commitWorldInputRetention
+  , exactInputRetentionLimits, optionalInputByteLimit, commitWorldInputRetention, publishModuleRowDonor, moduleRowRetention
   , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration
   , WorldObservationProfile(..), worldLexicalObservation, worldObservationProfile
   , worldObservationFragment, worldObservationImports, worldObservationRequestTypes, worldObservationInputType
@@ -206,7 +206,9 @@ import Tidepool.CompilerProducts (productVersionFromDigests, prepareCompilerProj
   , stagedOriginalOutputFiles, publishStagedOriginalProducts, CertifiedOriginalProducts, certifiedOriginalProducts, certifiedSourceOriginals
   , stagedOriginalReference, stagedOriginalBinders, validateStagedPriorHomeGroups, preparedProductInventory)
 import Tidepool.ExecutionProjection (ProjectionContext(..), ProjectionError(..), preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
-import Tidepool.ExecutionEncode (moduleProductInput, moduleProductSize, prepareModuleProductEncoding)
+import System.Mem.StableName (makeStableName)
+import Tidepool.ExecutionEncode (moduleProductInput, moduleProductSize, prepareModuleProductEncoding,
+  moduleProductBytes, moduleProductDigest, retainModuleProductDonor)
 import Tidepool.WorldRowInventory (validateWorldRowSizes, writeWorldRowInventory)
 import Tidepool.StageNativeInventory
   ( NativeInventoryError(..), OriginalDemandSeed(..), emptyOriginalExternalDemand
@@ -2559,6 +2561,45 @@ ownedScopeInputReuse = withTiming $ withScratch $ \work ->
       _ -> fail "genuine scope lacks continued original images"
     unless (length imageSizes == 2 && all (> 0) imageSizes)
       (fail "positive eviction fixture lacks two separately retainable images")
+
+    -- Aggregate resource test: both original images are independently selected,
+    -- World has a reservation, and a neutral row uses the exact residual.
+    case scopeInterfaces capturedProofScope of
+      [] -> fail "input retention test needs a real captured interface"
+      (iface,_,_):_ -> do
+        interface <- scopeInterfaceBytes capturedProofScope iface
+        let unit = T.pack (exactUnit iface)
+            name = T.pack (exactModule iface)
+            (encoded,charge,createDonor) = retainModuleProductDonor unit name interface []
+            limit = sum imageSizes + charge + 4096
+        donor <- createDonor
+        token <- makeStableName encoded
+        withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" (show limit) $ do
+          shared <- newExactInputOwner
+          (_,images) <- captureDiagnostics (readExactScopeWithOwner shared thirdPath >>= either fail pure)
+          let imageBytes = total "original_inputs.retained_encoded_bytes" images
+              reserved = limit - imageBytes - charge
+              publish = publishModuleRowDonor shared (unit,name) token donor
+          unless (reserved > 0 && imageBytes > 0) (fail "combined retention lacks disjoint positive owners")
+          commitWorldInputRetention shared reserved (pure ())
+          publish
+          (_,combined) <- captureDiagnostics (readExactScopeWithOwner shared thirdPath >>= either fail pure)
+          full <- moduleRowRetention shared
+          unless (full == (1,charge,charge) && total "original_inputs.shared_optional_charged_bytes" combined == limit)
+            (fail "shared image/World/row charge differs from its configured limit")
+          commitWorldInputRetention shared (reserved+1) (pure ())
+          afterWorld <- moduleRowRetention shared
+          unless (afterWorld == (0,0,charge-1)) (fail "World growth failed to evict the optional row first")
+          commitWorldInputRetention shared limit (pure ())
+          commitWorldInputRetention shared (reserved+1) (pure ())
+          publish
+          (count,_,_) <- moduleRowRetention shared
+          unless (count == 1) (fail "released image retention did not admit the row")
+          (_,reopened) <- captureDiagnostics (readExactScopeWithOwner shared thirdPath >>= either fail pure)
+          afterImages <- moduleRowRetention shared
+          unless (afterImages == (0,0,charge-1) && total "original_inputs.retained_encoded_bytes" reopened == imageBytes
+              && moduleProductDigest encoded == SHA.hash (moduleProductBytes encoded))
+            (fail "reopened images failed to displace the row while keeping the live output")
 
     let positiveLimit = maximum imageSizes
     unless (positiveLimit < sum imageSizes)
