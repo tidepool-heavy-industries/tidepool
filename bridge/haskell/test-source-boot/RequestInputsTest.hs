@@ -2,7 +2,7 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.GhcPipeline (WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
@@ -206,7 +206,8 @@ import Tidepool.CompilerProducts (productVersionFromDigests, prepareCompilerProj
   , stagedOriginalOutputFiles, publishStagedOriginalProducts, CertifiedOriginalProducts, certifiedOriginalProducts, certifiedSourceOriginals
   , stagedOriginalReference, stagedOriginalBinders, validateStagedPriorHomeGroups, preparedProductInventory)
 import Tidepool.ExecutionProjection (ProjectionContext(..), ProjectionError(..), preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
-import Tidepool.ExecutionEncode (moduleProductInput)
+import Tidepool.ExecutionEncode (moduleProductInput, moduleProductSize, prepareModuleProductEncoding)
+import Tidepool.WorldRowInventory (validateWorldRowSizes, writeWorldRowInventory)
 import Tidepool.StageNativeInventory
   ( NativeInventoryError(..), OriginalDemandSeed(..), emptyOriginalExternalDemand
   , originalExternalPackageGlobals, originalExternalPriorHomeGroups, requiredAdmittedOriginalPackageDemand )
@@ -7228,6 +7229,29 @@ requestInputBoundaries = withScratch $ \directory ->
       :: IO (Either AsyncException ((),RequestOriginalInputs))
     unless (case cancelled of Left ThreadKilled -> True; _ -> False)
       (fail "capture admission converted asynchronous cancellation")
+
+worldRowBudgetChecks :: IO ()
+worldRowBudgetChecks = withScratch $ \work -> do
+  let row bytes = prepareModuleProductEncoding ("main","Fixture",bytes,[])
+      -- Share an actual framed module shape. The aggregate test represents
+      -- four GiB of logical expansion with a single MiB of interface bytes.
+      legal = row (BS.replicate (1024 * 1024) 42)
+      logicalLimit = 4 * 1024 * 1024 * 1024
+      within = fromInteger (logicalLimit `div` moduleProductSize legal)
+      unvisited = error "World row budget traversed past the offending row"
+      issue rows = writeWorldRowInventory False work Set.empty rows >> pure ()
+      refuse reason rows = do
+        result <- try (issue rows) :: IO (Either IOException ())
+        case result of
+          Left err | reason `isInfixOf` show err -> pure ()
+          _ -> fail ("expected World row refusal at " ++ reason)
+  issue [legal]
+  before <- mapM (BS.readFile . (work </>)) ["module-product-manifest.cbor","module-product-pack.cbor"]
+  validateWorldRowSizes (replicate within legal)
+  refuse "World module expanded singleton bytes " (replicate (within + 1) legal ++ [unvisited])
+  refuse "World module singleton bytes " [row (BS.replicate (64 * 1024 * 1024) 7),unvisited]
+  after <- mapM (BS.readFile . (work </>)) ["module-product-manifest.cbor","module-product-pack.cbor"]
+  unless (before == after) (fail "rejected row budget replaced a previously issued manifest or pack")
 
 freshOutputSealSetLaws :: IO ()
 freshOutputSealSetLaws = withScratch $ \work -> do
