@@ -416,6 +416,22 @@ fn offered_module_bodies_obey_current_operation_work_and_group_policy() {
         assert_eq!(warm_op.work_usage().unwrap(), cold_op.work_usage().unwrap());
     }
 
+    let continuation = |eligibility, remaining| {
+        let op = operation(policy);
+        op.charge(policy.max_work - remaining).unwrap();
+        let next = pinned
+            .resolve(&current, &empty, &req, op.clone(), eligibility)
+            .and_then(|ready| ready.products()[0].clone().into_product(&op));
+        (next.map(|row| row.module), op.work_usage().unwrap())
+    };
+    for remaining in spent.saturating_sub(128)..=spent + 128 {
+        assert_eq!(
+            continuation(FinalStage, remaining),
+            continuation(IntermediateStage, remaining),
+            "only final stage may supply an offer; continuation budget {remaining}"
+        );
+    }
+
     // Continuing on the same receiving operation must remain affordable as
     // its available budget increases, even when a next offer can be retained.
     let mut prior_success = false;
