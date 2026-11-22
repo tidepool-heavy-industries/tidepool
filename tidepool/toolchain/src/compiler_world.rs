@@ -8564,22 +8564,20 @@ fn admit_world_preparation_response(
                 .ok_or_else(|| {
                     world_response_error(CompilerResponseRejection::ProvenanceMismatch)
                 })?;
-            let pack = capture.read_verified(&stage.module_pack, &validation.inventory)?;
             use tidepool_repr::execution_schema::ModuleOfferEligibility;
             let eligibility = if stage.index + 1 == stage_count {
                 ModuleOfferEligibility::FinalStage
             } else {
                 ModuleOfferEligibility::IntermediateStage
             };
-            let products = row_offer
-                .resolve(
-                    manifest.bytes(),
-                    &pack,
-                    &requirements,
-                    Arc::clone(&validation.inventory),
-                    eligibility,
-                )
-                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            let (products, pack_bytes) = capture.resolve_stage_modules(
+                &stage.module_pack,
+                manifest.bytes(),
+                &row_offer,
+                &requirements,
+                &validation.inventory,
+                eligibility,
+            )?;
             crate::host_work::checkpoint()?;
             let received_rows = products.received_rows();
             crate::host_work::record_host_work(
@@ -8591,7 +8589,7 @@ fn admit_world_preparation_response(
                 compile_request = %request_correlation,
                 first_ordinal = stage.ordinals[0],
                 manifest_bytes = manifest.bytes().len(),
-                pack_bytes = pack.len(),
+                pack_bytes,
                 expanded_bytes = products.expanded_len(),
                 manifest_rows = products.products().len(),
                 received_rows,
@@ -8949,6 +8947,38 @@ impl WorldOutputDirectory {
             directory = Some(file);
         }
         Err(world_response_error(CompilerResponseRejection::Malformed))
+    }
+
+    fn resolve_stage_modules(
+        &self,
+        reference: &WorldStageFileRef,
+        manifest: &[u8],
+        offer: &tidepool_repr::execution_schema::ModuleProductOffer,
+        requirements: &tidepool_repr::execution_schema::ProgramRequirements,
+        operation: &Arc<tidepool_repr::execution_schema::InventoryOperation>,
+        eligibility: tidepool_repr::execution_schema::ModuleOfferEligibility,
+    ) -> Result<(tidepool_repr::execution_schema::WorldModuleProducts, usize), CompileError> {
+        let pack = self.read_verified(reference, operation)?;
+        let physical_len = pack.len();
+        let products = offer
+            .resolve(
+                manifest,
+                &pack,
+                requirements,
+                Arc::clone(operation),
+                eligibility,
+            )
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        // read_verified accounts for the file read and its digest. A sparse
+        // transfer consumes the same logical allowance before the next issuer.
+        let omitted = products
+            .full_pack_len()
+            .checked_sub(physical_len)
+            .ok_or_else(|| world_response_error(CompilerResponseRejection::Malformed))?;
+        operation
+            .charge(omitted.checked_mul(2).ok_or_else(source_size_failure)?)
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        Ok((products, physical_len))
     }
 
     fn read_verified(
@@ -12235,6 +12265,123 @@ mod answer_tests {
         })
         .is_err());
         assert!(!reached.get());
+    }
+
+    #[test]
+    fn sparse_world_stage_capture_preserves_the_next_package_receivers_work_limit() {
+        use crate::certified_products::tests::{world_module_manifest, world_module_pack};
+        use crate::module_candidates::tests::{
+            package_bundle_with_sidecars, package_imports_with_roots, product_bytes,
+        };
+        use tidepool_repr::execution_schema::{
+            InventoryDecodeLimits, InventoryOperation, ModuleOfferEligibility::FinalStage,
+            ModuleProductBodyCache, ModuleProductOffer, ParseError,
+        };
+
+        let a = product_bytes("main", "A", &[1; 24]);
+        let b = product_bytes("main", "B", &[2; 256]);
+        let rows = [("main", "A", a.as_slice()), ("main", "B", b.as_slice())];
+        let manifest = world_module_manifest(&rows);
+        let full = world_module_pack(&[&a, &b]);
+        let partial = world_module_pack(&[&b]);
+        let empty = world_module_pack(&[]);
+        let packages = package_bundle_with_sidecars(vec![
+            (
+                "main".into(),
+                "A".into(),
+                package_imports_with_roots("main", "A", &[1; 24], vec![]),
+            ),
+            (
+                "main".into(),
+                "B".into(),
+                package_imports_with_roots("main", "B", &[2; 256], vec![]),
+            ),
+        ]);
+        let req = crate::prepared_artifact::production_requirements().unwrap();
+        let limits = InventoryDecodeLimits::default();
+        let offer = |count: usize| {
+            let seed_manifest = world_module_manifest(&rows[..count]);
+            let seed_pack =
+                world_module_pack(&rows[..count].iter().map(|r| r.2).collect::<Vec<_>>());
+            let previous = ModuleProductOffer::default()
+                .resolve(
+                    &seed_manifest,
+                    &seed_pack,
+                    &req,
+                    Arc::new(InventoryOperation::new(limits)),
+                    FinalStage,
+                )
+                .unwrap();
+            let cache = ModuleProductBodyCache::default();
+            cache.publish(&previous).unwrap();
+            let pin = cache.offer(&req, limits, 2).unwrap();
+            assert_eq!(pin.offered_rows().len(), count);
+            pin
+        };
+        let cases = [(offer(0), &full), (offer(1), &partial), (offer(2), &empty)];
+        let dir = WorldOutputDirectory::open(Arc::new(tempfile::tempdir().unwrap())).unwrap();
+        let stage = dir.owner.path().join("stage-0");
+        std::fs::create_dir(&stage).unwrap();
+        let name = Path::new("stage-0/module-product-manifest.cbor");
+        std::fs::write(dir.owner.path().join(name), &manifest).unwrap();
+        let run = |pin: &ModuleProductOffer,
+                   wire: &[u8],
+                   available: usize|
+         -> Result<(usize, usize), CompileError> {
+            let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+            let operation = Arc::clone(&validation.inventory);
+            assert_eq!(operation.limits(), limits);
+            operation.charge(limits.max_work - available)?;
+            let mut files = BTreeMap::new();
+            capture_world_output(
+                &dir,
+                name.into(),
+                world_digest(&manifest),
+                &mut files,
+                &mut validation,
+            )?;
+            let pack = WorldStageFileRef {
+                relative: "stage-0/module-product-pack.cbor".into(),
+                sha256: world_digest(wire),
+            };
+            std::fs::write(dir.owner.path().join(&pack.relative), wire)?;
+            let (rows, physical_bytes) = dir.resolve_stage_modules(
+                &pack,
+                files[name].bytes(),
+                pin,
+                &req,
+                &operation,
+                FinalStage,
+            )?;
+            assert_eq!(physical_bytes, wire.len());
+            assert_eq!(rows.full_pack_len(), full.len());
+            assert_eq!(rows.received_rows() + pin.offered_rows().len(), 2);
+            assert!(Arc::ptr_eq(rows.operation(), &operation));
+            let usage = available - operation.work_usage()?.1;
+            let paired = crate::module_candidates::split_package_imports_with_operation(
+                &packages,
+                rows.products(),
+                rows.operation(),
+            )?;
+            assert_eq!(paired.unwrap().len(), 2);
+            Ok((usage, available - operation.work_usage()?.1))
+        };
+        let (before_packages, completed) = run(&cases[0].0, &full, limits.max_work).unwrap();
+        assert!(before_packages < completed);
+        for (pin, wire) in cases {
+            assert_eq!(
+                run(&pin, wire, completed).unwrap(),
+                (before_packages, completed)
+            );
+            let err = run(&pin, wire, completed - 1).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CompileError::Prepared(ParseError::LimitExceeded("work"))
+                ),
+                "expected package receiver refusal after a verified stage, got {err:?}"
+            );
+        }
     }
 
     #[test]
