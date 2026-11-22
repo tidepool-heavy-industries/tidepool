@@ -8174,6 +8174,9 @@ mod module_product_tests {
                 std::fs::write(path, bytes).unwrap();
             }
 
+            if mixed {
+                checked.assert_warm_stage_transport_after_seal();
+            }
             if !declaration_only {
                 let mut coverage = crate::linked_native::tests::AuthenticationCoverage::default();
                 let mut targets = 0;
