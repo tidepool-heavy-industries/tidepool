@@ -94,7 +94,7 @@ import Tidepool.ExactScope
   , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, writeFreshOutputStream, appendFreshOutputSeals
   , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureCanonicalMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), canonicalCertificateBytes, canonicalCertificatePath)
 import Tidepool.ExecutionEncode
-  ( ModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductDigest
+  ( ModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductDigest, moduleProductSize
   , prepareModuleProductEncodingFromGroups, encodeModuleProductInventory, encodePackageGroup
   , projectedGroupEncodingInput )
 import Tidepool.ExecutionProjection
@@ -780,6 +780,8 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
             Just _ -> selectedContext
       (availability,products,packages) <- admitModuleProducts originalInterfaces admittedContext
         (finalizedLocalAdmissions finalized) (pprProductInterfaces prepared) (pprPackageImports prepared)
+      when (isJust (preparedStageInputs admittedContext)) $
+        validateWorldRowSizes (map originalProductEncoding products)
       reconciled <- either (ioError . userError) pure (reconcileOriginalProducts
         (compilationScope <$> preparedExactCompilation prepared)
         [(T.unpack unit, T.unpack name, map originalGroupFromProjected groups)
@@ -1935,55 +1937,90 @@ writeProductInventory delivery outDir products packageBundles = do
     BS.writeFile packagePath packageBytes
   pure ((productPath,productBody),(packagePath,packageBytes),transport)
 
--- Match the receiving InventoryDecodeLimits. Count fully expanded singletons
--- even when the receiver already holds them. The pack contains only misses.
+-- Check the receiving InventoryDecodeLimits before the native seal forces any
+-- singleton digest. Group bytes and the interface are already compiler-owned.
+worldInventoryLimit :: Integer
+worldInventoryLimit = 4 * 1024 * 1024 * 1024
+
+checkWorldRowLimit :: String -> Integer -> Integer -> IO ()
+checkWorldRowLimit field amount limit = when (amount > limit) $
+  fail ("World module " ++ field ++ " " ++ show amount ++ " exceeds " ++ show limit)
+
+validateWorldRowSizes :: [ModuleProductEncoding] -> IO ()
+validateWorldRowSizes = go 0
+  where
+    go _ [] = pure ()
+    go used (row:rest) = do
+      let (unit,name,_,_) = moduleProductInput row
+          len = moduleProductSize row
+          next = used + len
+      when (T.null unit || T.null name || len <= 0) (fail "World module row has empty owner or body")
+      forM_ [unit,name] $ \field ->
+        checkWorldRowLimit "owner name bytes" (toInteger (BS.length (TE.encodeUtf8 field))) (1024 * 1024)
+      checkWorldRowLimit "singleton bytes" len (64 * 1024 * 1024)
+      checkWorldRowLimit "expanded singleton bytes" next worldInventoryLimit
+      go next rest
+
+data WorldRowDelivery = WorldRowDelivery
+  { deliveryOwners :: !(Set.Set (T.Text,T.Text))
+  , deliveryDigests :: !(Set.Set BS.ByteString)
+  , manifestEntries :: [BS.ByteString]
+  , packBodies :: [BS.ByteString]
+  , manifestEntryBytes :: !Integer
+  , packBodyBytes :: !Integer
+  , packBodyCount :: !Int
+  }
+
 writeWorldRowInventory :: Bool -> FilePath -> Set.Set (BS.ByteString,Word64) -> [ModuleProductEncoding]
   -> IO (FilePath,ArtifactBytes,Integer,(FreshOutputSeals,(FilePath,BS.ByteString)))
 writeWorldRowInventory timing directory offered encodings = do
-  let inventoryLimit = 4 * 1024 * 1024 * 1024
-      singletonLimit = 64 * 1024 * 1024
-      nameLimit = 1024 * 1024
-      check description amount limit = when (amount > limit) $
-        fail ("World module " ++ description ++ " " ++ show amount ++ " exceeds " ++ show limit)
-      header tag count = encodeListLen 3 <> encodeString tag <> encodeWord 1 <> encodeListLen (fromIntegral count)
-      size = toInteger . BS.length
-      manifestPath = directory </> "module-product-manifest.cbor"
+  -- A caller can stage a previously admitted ordinary product. Confirm the
+  -- same limits before that route can request a manifest or a pack.
+  validateWorldRowSizes encodings
+  plan <- foldM addRow (WorldRowDelivery Set.empty Set.empty [] [] 0 0 0) encodings
+  let manifestPath = directory </> "module-product-manifest.cbor"
       packPath = directory </> "module-product-pack.cbor"
-  rows <- forM encodings $ \encoding -> do
-    let (unit,name,_,_) = moduleProductInput encoding
-        body = moduleProductBytes encoding
-        len = BS.length body
-        key = (moduleProductDigest encoding,fromIntegral len)
-        entry = toStrictByteString (encodeListLen 4 <> encodeString unit <> encodeString name
-          <> encodeWord64 (snd key) <> encodeBytes (fst key))
-    unless (not (T.null unit || T.null name || BS.null body)) (fail "World module row has empty owner or body")
-    check "singleton bytes" len singletonLimit
-    forM_ [unit,name] $ \field -> check "owner name bytes" (BS.length (TE.encodeUtf8 field)) nameLimit
-    pure ((unit,name),key,entry,body)
-  let missing = [body | (_,key,_,body) <- rows, Set.notMember key offered]
-      manifestHeader = toStrictByteString (header "TPMODMAN" (length rows))
-      manifestParts = manifestHeader : [entry | (_,_,entry,_) <- rows]
-      packHeader = header "TPMODPACK" (length missing)
-      -- Definite-length byte strings and unsigned integers use the same CBOR
-      -- argument width. Count the exact wire prefix without copying the body.
-      framedSize body = size body + size (toStrictByteString (encodeWord64 (fromIntegral (BS.length body))))
-      packSize = size (toStrictByteString packHeader) + sum (map framedSize missing)
-      manifestSize = sum (map size manifestParts)
-      physicalSize = packSize + manifestSize
-      logicalSize = sum [toInteger len | (_,(_,len),_,_) <- rows]
-  unless (Set.size (Set.fromList [owner | (owner,_,_,_) <- rows]) == length rows
-      && Set.size (Set.fromList [digest | (_, (digest,_),_,_) <- rows]) == length rows)
-    (fail "World module manifest repeats an owner or singleton")
-  check "expanded singleton bytes" logicalSize inventoryLimit
-  check "manifest and pack bytes" physicalSize inventoryLimit
-  let manifest = captureArtifactBytes (BS.concat manifestParts)
+      manifest = captureArtifactBytes (BS.concat
+        (toStrictByteString (header "TPMODMAN" (Set.size (deliveryOwners plan))) : reverse (manifestEntries plan)))
+      packHeader = header "TPMODPACK" (packBodyCount plan)
+      packSize = wireSize packHeader + packBodyBytes plan
+      manifestSize = toInteger (BS.length (artifactBytes manifest))
   BS.writeFile manifestPath (artifactBytes manifest)
   (packSeal,packDigest) <- writeFreshOutputStream packPath packSize
-    (toLazyByteString (packHeader <> foldMap encodeBytes missing))
+    (toLazyByteString (packHeader <> foldMap encodeBytes (reverse (packBodies plan))))
   emitCount timing "original_manifest_written_bytes" (fromInteger manifestSize)
   emitCount timing "original_pack_written_bytes" (fromInteger packSize)
-  emitCount timing "original_pack_rows" (fromIntegral (length missing))
-  pure (manifestPath,manifest,physicalSize,(packSeal,(packPath,packDigest)))
+  emitCount timing "original_pack_rows" (fromIntegral (packBodyCount plan))
+  pure (manifestPath,manifest,manifestSize + packSize,(packSeal,(packPath,packDigest)))
+  where
+    header tag count = encodeListLen 3 <> encodeString tag <> encodeWord 1 <> encodeListLen (fromIntegral count)
+    wireSize = toInteger . BS.length . toStrictByteString
+    addRow prior row = do
+      let (unit,name,_,_) = moduleProductInput row
+          owner = (unit,name)
+          digest = moduleProductDigest row
+          len = moduleProductSize row
+          key = (digest,fromInteger len)
+          missing = Set.notMember key offered
+          count = packBodyCount prior + if missing then 1 else 0
+          encodedLen = encodeWord64 (snd key)
+          entry = toStrictByteString (encodeListLen 4 <> encodeString unit <> encodeString name
+            <> encodedLen <> encodeBytes digest)
+          entriesSize = manifestEntryBytes prior + toInteger (BS.length entry)
+          -- Definite byte strings and unsigned integers have the same CBOR argument width.
+          bodiesSize = packBodyBytes prior + if missing then len + wireSize encodedLen else 0
+          total = wireSize (header "TPMODMAN" (Set.size (deliveryOwners prior) + 1)) + entriesSize
+            + wireSize (header "TPMODPACK" count) + bodiesSize
+      when (Set.member owner (deliveryOwners prior) || Set.member digest (deliveryDigests prior))
+        (fail "World module manifest repeats an owner or singleton")
+      checkWorldRowLimit "manifest and pack bytes" total worldInventoryLimit
+      bodies <- if missing then do
+          let body = moduleProductBytes row
+          unless (toInteger (BS.length body) == len) (fail "World singleton length differs from its encoding")
+          pure (body : packBodies prior)
+        else pure (packBodies prior)
+      pure (WorldRowDelivery (Set.insert owner (deliveryOwners prior)) (Set.insert digest (deliveryDigests prior))
+        (entry : manifestEntries prior) bodies entriesSize bodiesSize count)
 
 
 -- A later item can execute a quoter defined by an original retained here.
