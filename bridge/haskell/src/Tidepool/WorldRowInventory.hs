@@ -28,11 +28,28 @@ checkWorldRowLimit :: String -> Integer -> Integer -> IO ()
 checkWorldRowLimit field amount limit = when (amount > limit) $
   fail ("World module " ++ field ++ " " ++ show amount ++ " exceeds " ++ show limit)
 
+header :: T.Text -> Int -> Encoding
+header tag count = encodeListLen 3 <> encodeString tag <> encodeWord 1 <> encodeListLen (fromIntegral count)
+
+wireSize :: Encoding -> Integer
+wireSize = toInteger . BS.length . toStrictByteString
+
+manifestEntry :: T.Text -> T.Text -> Word64 -> BS.ByteString -> Encoding
+manifestEntry unit name len digest = encodeListLen 4 <> encodeString unit <> encodeString name
+  <> encodeWord64 len <> encodeBytes digest
+
+-- Each definite byte string has the argument width of its unsigned length.
+framedBodySize :: Word64 -> Integer
+framedBodySize len = toInteger len + wireSize (encodeWord64 len)
+
 validateWorldRowSizes :: [ModuleProductEncoding] -> IO ()
-validateWorldRowSizes = go 0
+validateWorldRowSizes = go 0 0 0
   where
-    go _ [] = pure ()
-    go used (row:rest) = do
+    -- All SHA-256 values have the same CBOR width. Sizing a row must not
+    -- force the singleton digest or bytes before its budget is admitted.
+    digestWidthWitness = BS.replicate 32 0
+    go _ _ _ [] = pure ()
+    go count used entriesAndBodies (row:rest) = do
       let (unit,name,_,_) = moduleProductInput row
           len = moduleProductSize row
           next = used + len
@@ -41,14 +58,18 @@ validateWorldRowSizes = go 0
         checkWorldRowLimit "owner name bytes" (toInteger (BS.length (TE.encodeUtf8 field))) (1024 * 1024)
       checkWorldRowLimit "singleton bytes" len (64 * 1024 * 1024)
       checkWorldRowLimit "expanded singleton bytes" next worldInventoryLimit
-      go next rest
+      let n = count + 1
+          size = fromInteger len
+          content = entriesAndBodies + wireSize (manifestEntry unit name size digestWidthWitness) + framedBodySize size
+          full = wireSize (header "TPMODMAN" n) + wireSize (header "TPMODPACK" n) + content
+      checkWorldRowLimit "manifest and complete pack bytes" full worldInventoryLimit
+      go n next content rest
 
 data WorldRowDelivery = WorldRowDelivery
   { deliveryOwners :: !(Set.Set (T.Text,T.Text))
   , deliveryDigests :: !(Set.Set BS.ByteString)
   , manifestEntries :: [BS.ByteString]
   , packBodies :: [BS.ByteString]
-  , manifestEntryBytes :: !Integer
   , packBodyBytes :: !Integer
   , packBodyCount :: !Int
   }
@@ -59,7 +80,7 @@ writeWorldRowInventory timing directory offered encodings = do
   -- A caller can stage a previously admitted ordinary product. Confirm the
   -- same limits before that route can request a manifest or a pack.
   validateWorldRowSizes encodings
-  plan <- foldM addRow (WorldRowDelivery Set.empty Set.empty [] [] 0 0 0) encodings
+  plan <- foldM addRow (WorldRowDelivery Set.empty Set.empty [] [] 0 0) encodings
   let manifestPath = directory </> "module-product-manifest.cbor"
       packPath = directory </> "module-product-pack.cbor"
       manifest = captureArtifactBytes (BS.concat
@@ -75,10 +96,8 @@ writeWorldRowInventory timing directory offered encodings = do
   emitCount timing "original_pack_rows" (fromIntegral (packBodyCount plan))
   pure (manifestPath,manifest,manifestSize + packSize,(packSeal,(packPath,packDigest)))
   where
-    header tag count = encodeListLen 3 <> encodeString tag <> encodeWord 1 <> encodeListLen (fromIntegral count)
-    wireSize = toInteger . BS.length . toStrictByteString
     addRow WorldRowDelivery{deliveryOwners=owners,deliveryDigests=digests,manifestEntries=entries,
-        packBodies=earlierBodies,manifestEntryBytes=entryBytes,packBodyBytes=bodyBytes,packBodyCount=bodyCount} row = do
+        packBodies=earlierBodies,packBodyBytes=bodyBytes,packBodyCount=bodyCount} row = do
       let (unit,name,_,_) = moduleProductInput row
           owner = (unit,name)
           digest = moduleProductDigest row
@@ -86,21 +105,14 @@ writeWorldRowInventory timing directory offered encodings = do
           key = (digest,fromInteger len)
           missing = Set.notMember key offered
           count = bodyCount + if missing then 1 else 0
-          encodedLen = encodeWord64 (snd key)
-          entry = toStrictByteString (encodeListLen 4 <> encodeString unit <> encodeString name
-            <> encodedLen <> encodeBytes digest)
-          entriesSize = entryBytes + toInteger (BS.length entry)
-          -- Definite byte strings and unsigned integers have the same CBOR argument width.
-          bodiesSize = bodyBytes + if missing then len + wireSize encodedLen else 0
-          total = wireSize (header "TPMODMAN" (Set.size owners + 1)) + entriesSize
-            + wireSize (header "TPMODPACK" count) + bodiesSize
+          entry = toStrictByteString (manifestEntry unit name (snd key) digest)
+          bodiesSize = bodyBytes + if missing then framedBodySize (snd key) else 0
       when (Set.member owner owners || Set.member digest digests)
         (fail "World module manifest repeats an owner or singleton")
-      checkWorldRowLimit "manifest and pack bytes" total worldInventoryLimit
       bodies <- if missing then do
           let body = moduleProductBytes row
           unless (toInteger (BS.length body) == len) (fail "World singleton length differs from its encoding")
           pure (body : earlierBodies)
         else pure earlierBodies
       pure (WorldRowDelivery (Set.insert owner owners) (Set.insert digest digests)
-        (entry : entries) bodies entriesSize bodiesSize count)
+        (entry : entries) bodies bodiesSize count)
