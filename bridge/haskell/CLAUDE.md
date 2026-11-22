@@ -696,12 +696,14 @@ share the native thin writer and emit no prepared products or source compilation
 
 ## Compiler-issued execution recipes
 
-`TPCERT` version 10 is a closed sum of ordinary products, segment originals,
-and segment items. `CurrentOriginalInventory` emits immutable modules, native
+`TPCERT` uses version 13 for data-only targets and version 14 for native
+targets with typed sites. The variants identify ordinary products, live segment
+originals, and segment items. A live originals receipt commits to the ordered
+module manifest even when the stage issues no new module. `CurrentOriginalInventory` emits immutable modules, native
 groups, package availability, captured finalization and execution recipes once
 at the segment root. Item receipts carry complete target global witnesses and
 only target package additions. Captured future value types remain private; exact
-checked-item selection determines their visibility. Older versions are refused.
+checked-item selection determines their visibility.
 Ordinary and segment-original variants retain one closed source-recipe result
 after their finalized-module envelope: `["ordinary"]`, `["exact-unavailable", reason]`, or
 `["exact-available", SHA]`. An available result binds the immutable
@@ -721,18 +723,15 @@ single frontend issuer. Unavailable reasons are `no-fresh-originals`,
 `incomplete-source-evidence`, `unsupported-source-recipe` and
 `unavailable-source-root`.
 
-This is a strict matched worker/frontend migration. Earlier `TPCERT` versions
-are rejected. Regenerate actual source-boot candidate receipts through their
-Haskell producers and run the structural prepared corpus; existing prepared
-wire artifacts and execution-graph versions do not change.
-
 Native product origins are `fresh`, `cached`, or `retained-core`. The last is
 exact-request-only: actual projected home globals demand complete native
 preparation from the original admitted canonical interface/Core pair. It keeps
 that original certificate, source identity, package imports and dependency
 seals; it grants neither current source selection nor a source execution recipe.
-Its module row seals the original certificate in the dependency-witness field
-and the newly emitted native aggregate in the product field. Advertised corrupt
+Its module row seals the original certificate in the dependency-witness field.
+The product field seals the ordinary aggregate or the live stage manifest
+according to the issuing variant. Each contextual module version uses the
+complete canonical singleton. Advertised corrupt
 inputs are refusals. Missing defining capability remains native unavailability.
 Fresh and retained complete originals share site elaboration and preparation;
 package body subsets retain their separate coverage and cannot issue original
