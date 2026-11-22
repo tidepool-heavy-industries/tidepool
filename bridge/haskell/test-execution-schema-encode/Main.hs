@@ -14,7 +14,7 @@ import Data.IntMap.Strict qualified as IntMap
 import Data.Word (Word32)
 import Tidepool.ExecutionEncode
   ( encodeConstructorIdentity, encodeWireProgram, encodeProjectedGroup, encodeModuleProducts
-  , prepareModuleProductEncoding, moduleProductInput, moduleProductBytes
+  , prepareModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductSize
   , encodeModuleProductInventory )
 import Tidepool.ExecutionSchema
 
@@ -191,6 +191,16 @@ moduleProductEncodingChecks = do
       firstProduct = prepareModuleProductEncoding ("m3-fixture", "Fixture", BS.pack [0, 255, 1], [firstGroup, secondGroup])
       products = firstProduct : map prepareModuleProductEncoding (drop 1 inputs)
       aggregate = encodeModuleProductInventory products
+  forM_ [0,1,23,24,255,256,65535,65536] $ \size -> do
+    let input = ("ü","λ",BS.replicate size 0,[])
+        encoding = prepareModuleProductEncoding input
+    assert (moduleProductSize encoding == toInteger (BS.length (legacyModuleProducts [input])))
+      "singleton size differed at a CBOR byte-string boundary"
+  forM_ [0,1,23,24,255,256] $ \count -> do
+    let input = ("λ","Π",BS.empty,replicate count firstGroup)
+        encoding = prepareModuleProductEncoding input
+    assert (moduleProductSize encoding == toInteger (BS.length (legacyModuleProducts [input])))
+      "singleton size differed at a CBOR group-count boundary"
   assert (aggregate == legacyModuleProducts inputs
       && aggregate == encodeModuleProducts inputs)
     "retained module inventory changed canonical aggregate bytes"
