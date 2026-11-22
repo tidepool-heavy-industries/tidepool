@@ -1174,7 +1174,7 @@ fn eligible_records_with_report(
             }
             return Ok(products
                 .into_iter()
-                .map(|product| product.into_parts(&inventory).map(|(raw, _)| raw))
+                .map(|product| product.into_product(&inventory))
                 .collect::<Result<Vec<_>, _>>()?);
         }};
     }
