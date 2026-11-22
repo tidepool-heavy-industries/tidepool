@@ -3443,7 +3443,7 @@ pub(crate) mod tests {
         sha(bytes)
     }
 
-    pub(super) fn product_bytes(unit: &str, module: &str, iface: &[u8]) -> Vec<u8> {
+    pub(crate) fn product_bytes(unit: &str, module: &str, iface: &[u8]) -> Vec<u8> {
         let value = Value::Array(vec![
             Value::Text("TPMOD".into()),
             Value::Integer(1.into()),

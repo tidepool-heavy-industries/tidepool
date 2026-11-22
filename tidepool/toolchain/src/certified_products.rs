@@ -33209,7 +33209,7 @@ pub(crate) mod tests {
         }])
     }
 
-    fn world_module_manifest(rows: &[(&str, &str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn world_module_manifest(rows: &[(&str, &str, &[u8])]) -> Vec<u8> {
         receipt_bytes(&value_array([
             value_text("TPMODMAN"),
             Value::Integer(1.into()),
@@ -33224,7 +33224,7 @@ pub(crate) mod tests {
         ]))
     }
 
-    fn world_module_pack(singletons: &[&[u8]]) -> Vec<u8> {
+    pub(crate) fn world_module_pack(singletons: &[&[u8]]) -> Vec<u8> {
         receipt_bytes(&value_array([
             value_text("TPMODPACK"),
             Value::Integer(1.into()),
