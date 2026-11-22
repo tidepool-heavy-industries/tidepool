@@ -178,6 +178,7 @@ def declare_haskell_components():
         "bytestring",
         "cborg",
         "containers",
+        "cryptohash-sha256",
         "text"
     ], [
         "-XGHC2024",
@@ -190,6 +191,7 @@ def declare_haskell_components():
         "bytestring",
         "cborg",
         "containers",
+        "cryptohash-sha256",
         "text"
     ], [
         "-Wall",
@@ -2619,6 +2621,7 @@ def declare_haskell_components():
         "bytestring",
         "cborg",
         "containers",
+        "cryptohash-sha256",
         "tasty",
         "tasty-hunit",
         "text"

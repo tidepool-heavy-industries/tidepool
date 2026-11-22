@@ -64,6 +64,7 @@ library tidepool-execution-schema
     bytestring,
     cborg,
     containers,
+    cryptohash-sha256,
     text
   default-language: GHC2024
   default-extensions: OverloadedStrings

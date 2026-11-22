@@ -46,6 +46,7 @@ import Control.Concurrent.MVar (MVar)
 import GHC.Types.Name.Cache (NameCache(nsNames,nsUniqChar), OrigNameCache)
 import Control.Monad ((>=>), foldM, forM, forM_, unless, when)
 import Data.Bits (shiftR)
+import Data.List (foldl')
 import Data.ByteString qualified as BS
 import Data.IORef (newIORef, readIORef, writeIORef, modifyIORef', atomicModifyIORef')
 import Data.Map.Strict qualified as Map
@@ -64,7 +65,7 @@ import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt)
 import GHC.Unit.Module (Module, ModuleName, moduleName, moduleNameString, moduleUnit, mkModuleName, mkModule)
 import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_iface_hash, mi_final_exts, mi_exports, mi_insts)
 import GHC.Unit.Types (unitString, unitIdString, stringToUnit, toUnitId)
-import Numeric (readHex)
+import Numeric (readHex, showHex)
 import System.Directory (canonicalizePath, doesPathExist, makeAbsolute, createDirectoryIfMissing)
 import System.FilePath (normalise, (</>), takeDirectory)
 import System.IO (hPutStrLn, stderr)
@@ -81,7 +82,7 @@ import Tidepool.OriginalProductRoots
   ( ReconciledOriginalProducts, reconcileOriginalProducts, PriorHomeGroup )
 import Tidepool.DependencyEvidence
 import Tidepool.ExactHydration
-  ( OriginalInterfaceArtifacts, ExactIfaceArtifact(..), sameExactInterfaceIdentity, originalInterfaceBytes, originalRetainedInterfaceCaptures, newOriginalInterfaceArtifactsWithReader, newOriginalInterfaceArtifactsWithLookup, exactInterfaceSummary )
+  ( OriginalInterfaceArtifacts, ExactIfaceArtifact(..), sameExactInterfaceIdentity, originalInterfaceBody, originalRetainedInterfaceCaptures, newOriginalInterfaceArtifactsWithReader, newOriginalInterfaceArtifactsWithLookup, exactInterfaceSummary )
 import Tidepool.ImportAdmission
   ( compilationScope, compilationExactImports, compilationSource
   , ExactCompilationPublication(..), writeCheckedExactCompilationWithOutputsAndPublication
@@ -93,12 +94,12 @@ import Tidepool.ExactScope
   , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts
   , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureCanonicalMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), canonicalCertificateBytes, canonicalCertificatePath)
 import Tidepool.ExecutionEncode
-  ( ModuleProductEncoding, moduleProductInput, moduleProductBytes
-  , prepareModuleProductEncodingFromGroups, encodeModuleProductInventory, encodePackageGroup
+  ( ModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductDigest
+  , encodeModuleProductInventory, encodePackageGroup
   , projectedGroupEncodingInput )
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), PreparedModuleProducts, OriginalGroupOmission(..)
-  , preparedModuleProductGroupMetadata, preparedModuleProductEncodings, preparedModuleProductOutcomes, preparedModuleProductOmissions, resolveTextPackageUnit
+  , preparedModuleProductGroupMetadata, settledModuleProductRows, encodeSettledModuleProduct, preparedModuleProductOutcomes, preparedModuleProductOmissions, resolveTextPackageUnit
   , rawOriginalProductOwner
   , OriginalProjectionCache, newOriginalProjectionCache, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts
@@ -575,6 +576,7 @@ data PreparedProductContext = PreparedProductContext
   , preparedRetainedOriginals :: Map.Map Module AdmittedFinalizedOriginal
   , preparedProductModules :: [PreparedModule]
   , preparedRawProducts :: Maybe [RawModuleProducts]
+  , preparedRowCache :: Maybe OriginalProjectionCollector
   , preparedExternalBinders :: Set.Set SymbolIdentity
   , preparedCurrentOriginalInventory :: Maybe CurrentOriginalInventory
   , preparedStageInputs :: Maybe WorldStageInputs
@@ -969,7 +971,7 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
             _ -> Nothing
       seals <- NativeInventory.EmittedModuleSeals <$> traverse (shape . Execution.parseSha256Hex) provisional
         <*> shape (Execution.parseSha256Hex (T.pack (shaHex interfaceBytes)))
-        <*> shape (Execution.parseSha256Hex (T.pack (shaHex (moduleProductBytes encoding))))
+        <*> shape (Execution.parseSha256Hex (T.pack (digestHex (moduleProductDigest encoding))))
         <*> shape (Execution.parseSha256Hex (T.pack (shaHex packages)))
       pure (NativeInventory.AdmittedEmittedModule (Execution.ModuleOwnerKey unit name)
         (if isJust retained then NativeInventory.RecoveredHomeModule else NativeInventory.CurrentHomeModule)
@@ -1373,7 +1375,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         reported <- atomicModifyIORef' reportedRef (\previous -> (True,previous))
         unless reported $ forM_ reuse $ \identity ->
           forM_ [OriginalRecovery,PreparedBody,RawProjection] (emitReuseComplete timing identity)
-        pure (modules,PreparedProductContext products basis admitted modules (Just raw) external Nothing Nothing emptyPreparedPackageOutputs)
+        pure (modules,PreparedProductContext products basis admitted modules (Just raw) (Just completedRaw) external Nothing Nothing emptyPreparedPackageOutputs)
       samePhysical left right = do
         first <- evaluate left >>= makeStableName
         second <- evaluate right >>= makeStableName
@@ -1514,7 +1516,7 @@ writeCertifiedProductsKeeping
   -> [(String, WireProgram)] -> IO CertifiedOriginalProducts
 writeCertifiedProductsKeeping includes originalInterfaces outDir prepared productContext targets =
   writeCertifiedProductsKeepingWithOriginals includes originalInterfaces outDir prepared
-    (fmap (\products -> PreparedProductContext products (pprNativeInputBasis prepared) Map.empty (pprModules prepared) Nothing Set.empty Nothing Nothing emptyPreparedPackageOutputs) productContext) targets
+    (fmap (\products -> PreparedProductContext products (pprNativeInputBasis prepared) Map.empty (pprModules prepared) Nothing Nothing Set.empty Nothing Nothing emptyPreparedPackageOutputs) productContext) targets
 
 writeCertifiedProductsKeepingWithOriginals
   :: [FilePath] -> OriginalInterfaceArtifacts -> FilePath -> PreparedPipelineResult -> Maybe PreparedProductContext
@@ -1807,7 +1809,7 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
         ++ "#" ++ show (omittedOriginalOrdinal omission) ++ " "
         ++ show (omittedOriginalBinders omission) ++ " "
         ++ show (omittedOriginalReason omission))
-  outcomes <- forM (preparedModuleProductEncodings inventory) $ \(owner, outcome) -> do
+  outcomes <- forM (settledModuleProductRows inventory) $ \(owner, outcome) -> do
     let name = moduleName owner
         key = (unitString (moduleUnit owner), moduleNameString name)
     let selectedInterface = Map.lookup owner retained >>= \original ->
@@ -1833,8 +1835,8 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
           -- A captured interface with no current groups carries metadata only.
           -- It cannot issue a native owner without a current executable group;
           -- prior native ownership remains in the staged certification context.
-          Right [] -> pure (key, ProductInterfaceOnly, Nothing, Nothing)
-          Right groups -> issue timing key name owner groups
+          Right Nothing -> pure (key, ProductInterfaceOnly, Nothing, Nothing)
+          Right (Just groups) -> issue timing key name owner groups
   let products = [moduleProduct | (_, _, Just moduleProduct, _) <- outcomes]
       packageBundles =
         [(unit, moduleName', sidecar)
@@ -1844,14 +1846,14 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
   where
     retained = preparedRetainedOriginals productContext
     issue timing key name owner groups = do
-      bytes <- timeDetailPhase timing "module_products.interfaces" (snd key) $
-        originalInterfaceBytes originalInterfaces owner
+      interface <- timeDetailPhase timing "module_products.interfaces" (snd key) $
+        originalInterfaceBody originalInterfaces owner
           >>= maybe (fail "original product interface lacks its captured artifact") pure
       sidecar <- case Map.lookup owner retained of
         Just original -> do
           let (iface,path,seal) = admittedOriginalInterface original
           captured <- canonicalProofOriginalBytes (admittedOriginalProof original) path seal
-          unless (shaHex captured == seal && shaHex bytes == exactSha256 iface)
+          unless (shaHex captured == seal && artifactSha256 interface == exactSha256 iface)
             (fail "retained original interface or package capture changed")
           pure captured
         Nothing -> do
@@ -1863,15 +1865,15 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
             (Map.lookup key finalized)
           let (iface,_,_) = localFinalizedInterface original
           unless ((exactUnit iface,exactModule iface) == key
-              && exactSha256 iface == shaHex bytes
+              && exactSha256 iface == artifactSha256 interface
               && localFinalizedPackageEvidence original == roots)
             (fail "fresh original package evidence differs from its captured finalization")
           pure (artifactBytes (localFinalizedPackageBody original))
       when (BS.length sidecar > 4 * 1024 * 1024) $
         ioError (userError "direct package import witness exceeds four MiB")
-      let encoded = prepareModuleProductEncodingFromGroups
-            (T.pack (fst key)) (T.pack (snd key)) bytes groups
-          observation = do
+      (reused,encoded) <- encodeSettledModuleProduct (preparedRowCache productContext) groups interface
+      emitCount timing (if reused then "original_module_rows_reused" else "original_module_rows_encoded") 1
+      let observation = do
             raw <- preparedRawProducts productContext
             case filter ((== owner) . rawOriginalProductOwner) raw of
               [selected] -> rawProjectionObservation selected
@@ -1995,7 +1997,7 @@ issueFreshExecutionSource includes prepared evidence fullProducts productPackage
       let nativeBytes = moduleProductBytes product'
           expected = ExecutionSourceIdentity unit owner
             (exactProgramProductVersionFromDigest scope unit owner sourceDigest interfaceBytes nativeBytes packageBytes)
-            (shaHex interfaceBytes) (shaHex nativeBytes)
+            (shaHex interfaceBytes) (digestHex (moduleProductDigest product'))
       case [ExecutionSourceIdentity unit owner (originalVersion original)
               (originalIfaceSha256 original) (originalProductSha256 original)
             | original <- scopeProducts scope
@@ -2017,13 +2019,18 @@ exactProgramProductVersionFromDigest scope = productVersionFromDigests
 
 productVersionFromDigests :: BS.ByteString -> BS.ByteString -> String -> String -> String
   -> BS.ByteString -> BS.ByteString -> BS.ByteString -> String
-productVersionFromDigests producer semantic unit owner sourceDigest iface productBytes packages = shaHex (BS.concat (map frame fields))
+productVersionFromDigests producer semantic unit owner sourceDigest iface productBytes packages = digestHex (SHA256.finalize (foldl' frame SHA256.init fields))
   where
     fields = ["tidepool-exact-source-home-v2", producer, semantic
       , TE.encodeUtf8 (T.pack unit), TE.encodeUtf8 (T.pack owner)
       , unhexDigest sourceDigest, iface, productBytes, packages]
-    frame bytes = BS.pack [fromIntegral ((fromIntegral (BS.length bytes) :: Word64) `shiftR` shift)
-      | shift <- [56,48..0]] <> bytes
+    frame context bytes = SHA256.update (SHA256.update context prefix) bytes
+      where
+        prefix = BS.pack [fromIntegral ((fromIntegral (BS.length bytes) :: Word64) `shiftR` shift)
+          | shift <- [56,48..0]]
+
+digestHex :: BS.ByteString -> String
+digestHex = concatMap (\byte -> let digits = showHex byte "" in replicate (2 - length digits) '0' ++ digits) . BS.unpack
 
 unhexDigest :: String -> BS.ByteString
 unhexDigest [] = BS.empty
