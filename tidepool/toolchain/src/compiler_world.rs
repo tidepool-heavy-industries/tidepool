@@ -9394,6 +9394,244 @@ mod answer_tests {
         }
         eprintln!("actual stage decoder/link controls: 1 baseline, 12 output and 5 prior-input typed refusals");
     }
+    #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+    struct ObservedModuleRow {
+        unit: String,
+        module: String,
+        bytes: usize,
+        sha256: [u8; 32],
+    }
+
+    struct ObservedStageRows {
+        manifest: Vec<ObservedModuleRow>,
+        transferred: Vec<ObservedModuleRow>,
+    }
+
+    // Read the producer's manifest and pack independently of the admission decoder.
+    // An admitted stage alone cannot establish which bytes actually crossed the wire.
+    fn physical_stage_rows(program: &CheckedWorldCellProgram) -> Vec<ObservedStageRows> {
+        use ciborium::value::Value;
+        let read = |path: &Path| std::fs::read(program.directory().path().join(path)).unwrap();
+        let preparation = answer_cbor(&read(Path::new("cell-prepared.cbor"))).unwrap();
+        let fields = preparation.as_array().unwrap();
+        assert_eq!(fields[0].as_text(), Some("TPCWPREP9"));
+        let stages = fields[8].as_array().unwrap();
+        assert_eq!(stages.len(), program.stages().len());
+        stages
+            .iter()
+            .zip(program.stages())
+            .map(|(stage, admitted)| {
+                let outputs = stage.as_array().unwrap()[2].as_array().unwrap();
+                let namespace = PathBuf::from(format!("stage-{}", admitted.ordinals()[0]));
+                assert_eq!(outputs.len(), 4);
+                let members = |role: usize, name: &str, magic: &str| {
+                    let relative = namespace.join(name);
+                    let reference = outputs[role].as_array().unwrap();
+                    assert_eq!(reference[0].as_text(), relative.to_str());
+                    let bytes = read(&relative);
+                    let digest = world_digest(&bytes);
+                    assert_eq!(reference[1].as_bytes().unwrap().as_slice(), digest);
+                    if role == 1 {
+                        assert_eq!(program.common_files().get(&relative), Some(&digest));
+                        assert_eq!(admitted.module_products().manifest_sha256(), &digest);
+                    } else {
+                        assert!(!program.common_files().contains_key(&relative));
+                        assert!(!program.captured_files().contains_key(&relative));
+                    }
+                    let Value::Array(mut envelope) = answer_cbor(&bytes).unwrap() else {
+                        panic!("expected a stage product envelope")
+                    };
+                    assert_eq!(envelope.len(), 3);
+                    assert_eq!(envelope[0].as_text(), Some(magic));
+                    assert_eq!(answer_u64(&envelope[1]).unwrap(), 1);
+                    let Value::Array(rows) = envelope.pop().unwrap() else {
+                        panic!("expected ordered stage product rows")
+                    };
+                    rows
+                };
+                let manifest: Vec<_> = members(1, "module-product-manifest.cbor", "TPMODMAN")
+                    .iter()
+                    .map(|row| {
+                        let row = row.as_array().unwrap();
+                        assert_eq!(row.len(), 4);
+                        ObservedModuleRow {
+                            unit: row[0].as_text().unwrap().to_owned(),
+                            module: row[1].as_text().unwrap().to_owned(),
+                            bytes: usize::try_from(answer_u64(&row[2]).unwrap()).unwrap(),
+                            sha256: answer_hash(&row[3]).unwrap(),
+                        }
+                    })
+                    .collect();
+                let resolved = admitted.module_products();
+                assert_eq!(manifest.len(), resolved.products().len());
+                for (row, product) in manifest.iter().zip(resolved.products()) {
+                    assert_eq!((&row.unit, &row.module), (&product.unit, &product.module));
+                    assert_eq!(row.bytes, product.framing().len());
+                    assert_eq!(row.sha256, world_digest(product.framing()));
+                }
+                let transferred: Vec<_> = members(3, "module-product-pack.cbor", "TPMODPACK")
+                    .iter()
+                    .map(|row| {
+                        let bytes = row.as_bytes().unwrap();
+                        let packet = answer_cbor(bytes).unwrap();
+                        let fields = answer_array(&packet, 3).unwrap();
+                        assert_eq!(fields[0].as_text(), Some("TPMOD"));
+                        assert_eq!(answer_u64(&fields[1]).unwrap(), 1);
+                        let singleton = answer_array(&fields[2], 1).unwrap();
+                        let body = answer_array(&singleton[0], 4).unwrap();
+                        ObservedModuleRow {
+                            unit: body[0].as_text().unwrap().to_owned(),
+                            module: body[1].as_text().unwrap().to_owned(),
+                            bytes: bytes.len(),
+                            sha256: world_digest(bytes),
+                        }
+                    })
+                    .collect();
+                assert_eq!(resolved.received_rows(), transferred.len());
+                ObservedStageRows {
+                    manifest,
+                    transferred,
+                }
+            })
+            .collect()
+    }
+
+    // Send an actual stage through the receiving representation with exactly one
+    // authenticated predecessor row. Hold every other byte and the decode policy fixed.
+    fn assert_partial_pack_from_same_stage(program: &CheckedWorldCellProgram) {
+        use ciborium::value::Value;
+        use tidepool_repr::execution_schema::{
+            InventoryOperation, ModuleProductBodyCache, ModuleProductOffer, ParseError,
+        };
+
+        let stage = program
+            .stages()
+            .iter()
+            .find(|s| s.module_products().products().len() > 1)
+            .expect("the mixed cell must contain a multi-module stage");
+        let directory = program
+            .directory()
+            .path()
+            .join(format!("stage-{}", stage.ordinals()[0]));
+        let manifest = std::fs::read(directory.join("module-product-manifest.cbor")).unwrap();
+        let pack = std::fs::read(directory.join("module-product-pack.cbor")).unwrap();
+        let slice = |bytes: &[u8], first: bool| {
+            let Value::Array(mut packet) = answer_cbor(bytes).unwrap() else {
+                panic!("expected envelope")
+            };
+            let Value::Array(rows) = &mut packet[2] else {
+                panic!("expected rows")
+            };
+            assert!(rows.len() > 1);
+            if first {
+                rows.truncate(1);
+            } else {
+                rows.remove(0);
+            }
+            let mut encoded = Vec::new();
+            ciborium::ser::into_writer(&Value::Array(packet), &mut encoded).unwrap();
+            encoded
+        };
+        let requirements = crate::prepared_artifact::production_requirements().unwrap();
+        let limits = program.validation().inventory.limits();
+        let resolve = |offer: &ModuleProductOffer, manifest: &[u8], pack: &[u8]| {
+            offer.resolve(
+                manifest,
+                pack,
+                &requirements,
+                Arc::new(InventoryOperation::new(limits)),
+            )
+        };
+        let empty = ModuleProductOffer::default();
+        let seed = resolve(&empty, &slice(&manifest, true), &slice(&pack, true)).unwrap();
+        let cache = ModuleProductBodyCache::default();
+        cache.publish(&seed).unwrap();
+        let pin = cache.offer(&requirements, limits, 1).unwrap();
+        assert_eq!(pin.offered_rows().len(), 1);
+        let partial_pack = slice(&pack, false);
+        let partial = resolve(&pin, &manifest, &partial_pack).unwrap();
+        assert_eq!(
+            partial.received_rows() + 1,
+            stage.module_products().products().len()
+        );
+        assert_eq!(partial.products(), stage.module_products().products());
+        assert!(
+            matches!(
+                resolve(&empty, &manifest, &partial_pack),
+                Err(ParseError::Malformed(_))
+            ),
+            "the same omitted row requires its exact receiving offer"
+        );
+    }
+
+    impl CheckedWorldCellProgram {
+        pub(crate) fn assert_warm_stage_transport_after_seal(&self) {
+            use tidepool_extract_cmd::{
+                settle_compiler_transaction_cancellable, CompilerTransactionCancellation,
+                CompilerTransactionClose, CompilerTransactionOrigin,
+            };
+
+            let cold = physical_stage_rows(self);
+            assert_partial_pack_from_same_stage(self);
+            assert!(cold.iter().all(|stage| stage.manifest == stage.transferred));
+            let offered: std::collections::BTreeSet<_> =
+                cold.last().unwrap().manifest.iter().collect();
+            assert!(
+                !offered.is_empty(),
+                "the final sealed stage supplies the next offer"
+            );
+
+            let settled = settle_compiler_transaction_cancellable(
+                CompilerTransactionCancellation::new(),
+                |close| assert!(matches!(close, CompilerTransactionClose::Clean)),
+                || {
+                    let configured =
+                        crate::toolchain::CompilerDeploymentConfiguration::from_env().unwrap();
+                    let (endpoint, _, _) =
+                        crate::toolchain::bind_admitted_extract_endpoint(&configured).unwrap();
+                    let endpoint =
+                        crate::toolchain::AdmittedCompilerEndpoint::from_bound(endpoint).unwrap();
+                    let origin = CompilerTransactionOrigin::current().unwrap();
+                    assert_ne!(origin, self.output.origin);
+                    let checked = admit_world_cell_program(
+                        &endpoint,
+                        Arc::clone(self.reservation()),
+                        self.original.clone(),
+                        self.target.clone(),
+                        &origin,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    crate::artifacts::prepare_world_cell_program(checked).unwrap()
+                },
+            );
+            let admission = settled.host_admission_cancellation().unwrap().clone();
+            let program = settled.into_outcome().action.seal(&admission).unwrap();
+            let hot = program.world_program();
+            assert!(Arc::ptr_eq(self.reservation(), hot.reservation()));
+            let warm = physical_stage_rows(hot);
+            assert_eq!(cold.len(), warm.len());
+            for (original, next) in cold.iter().zip(&warm) {
+                assert_eq!(original.manifest, next.manifest);
+                let missing: Vec<_> = original
+                    .manifest
+                    .iter()
+                    .filter(|row| !offered.contains(row))
+                    .collect();
+                assert_eq!(missing, next.transferred.iter().collect::<Vec<_>>());
+            }
+            assert!(
+                warm.last().unwrap().transferred.is_empty(),
+                "the same sealed final stage is completely offered"
+            );
+            assert_ne!(
+                cold.last().unwrap().transferred,
+                warm.last().unwrap().transferred
+            );
+            assert_eq!(self.certificate_sha256(), hot.certificate_sha256());
+        }
+    }
+
     fn sources(first: &[u8], second: &[u8]) -> CapturedCompilerSources {
         let root = |body: &[u8]| CapturedCompilerSourceRoot {
             manifest: SourceRootManifest::from_file_digests([(
