@@ -1868,13 +1868,18 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
   let selected = [issued | (_,_,Just issued,_) <- outcomes]
       packages = Map.fromList [(key,sidecar) | (key,_,Just _,Just sidecar) <- outcomes]
       publish = do
-        mapM_ snd selected
+        mapM_ (\(_,_,save) -> save) selected
+        when timing $ do
+          let reusedCount = toInteger (length [() | (_,True,_) <- selected])
+          emitCount timing "original_module_rows_reused" reusedCount
+          emitCount timing "original_module_rows_encoded" (toInteger (length selected) - reusedCount)
         when timing $ forM_ (preparedRowCache productContext) $ \cache -> do
           (owners,bytes,residual) <- originalProjectionRowRetention cache
           emitCount timing "original_module_row_memo_entries" (fromIntegral owners)
           emitCount timing "original_module_row_memo_charged_bytes" bytes
           emitCount timing "original_module_row_memo_residual_budget" residual
-  pure (Map.fromList [(key,status) | (key,status,_,_) <- outcomes], map fst selected, packages, publish)
+  pure (Map.fromList [(key,status) | (key,status,_,_) <- outcomes],
+    [product' | (product',_,_) <- selected], packages, publish)
   where
     retained = preparedRetainedOriginals productContext
     issue timing key name owner groups = do
@@ -1904,15 +1909,12 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
       when (BS.length sidecar > 4 * 1024 * 1024) $
         ioError (userError "direct package import witness exceeds four MiB")
       (reused,encoded,publish) <- encodeSettledModuleProduct (preparedRowCache productContext) groups interface
-      let recordPublication = do
-            publish
-            emitCount timing (if reused then "original_module_rows_reused" else "original_module_rows_encoded") 1
-          observation = do
+      let observation = do
             raw <- preparedRawProducts productContext
             case filter ((== owner) . rawOriginalProductOwner) raw of
               [selected] -> rawProjectionObservation selected
               _ -> Nothing
-      pure (key, ProductReady, Just (ObservedOriginalProduct encoded observation,recordPublication), Just sidecar)
+      pure (key, ProductReady, Just (ObservedOriginalProduct encoded observation,reused,publish), Just sidecar)
 
 -- Interface-only captures emit the same valid inventory framing with no native
 -- rows. Product absence never prevents retaining the actual finalization.
