@@ -7357,7 +7357,8 @@ fn world_native_request(
         .map(|operand| operand.materialize_request(&mut resources))
         .transpose()?;
     let world_id = world_hex(plan.world().logical_id());
-    tidepool_extract_cmd::WorldCellPrepareRequest::validate_borrowed(
+    let cwd = std::env::current_dir().map_err(|error| source_failure(error.to_string()))?;
+    tidepool_extract_cmd::WorldCellPrepareRequest::row_offer_capacity(
         &world_id,
         None,
         plan.recipe(),
@@ -7370,6 +7371,7 @@ fn world_native_request(
             .map(|(ordinal, item)| (ordinal as u64, item.request_slot())),
         directory.path(),
         &output,
+        &cwd,
     )
     .map_err(|error| source_failure(error.to_string()))?;
     if !tidepool_extract_cmd::retain_compiler_input_directory(Arc::clone(&directory)) {
@@ -7388,6 +7390,7 @@ fn world_native_request(
         slots: world_cell_slots(reservation),
         directory: directory.path().to_path_buf(),
         output: output.clone(),
+        row_offer: Vec::new(),
     };
     // Borrowed payload preflight preceded acquisition. Validate the complete
     // request against those same limits before transport encoding.

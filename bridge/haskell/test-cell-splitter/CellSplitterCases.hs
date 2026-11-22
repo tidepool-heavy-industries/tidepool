@@ -1236,9 +1236,9 @@ checkingSourceRequestRoundTrip = do
 
   let planning = [Input "Cell.hs", CellPlan, CellTemplate "template", CellOut "cell-out"]
   [planningFlag, planningPayload] <- pure (workerArgv planning)
-  assertEqual "cell planning retains the current launcher protocol" "--worker-request-v31" planningFlag
+  assertEqual "cell planning retains the current launcher protocol" "--worker-request-v32" planningFlag
   assertEqual "cell plan 51 and template/output 32/33 retain their wire grammar"
-    "545052455130333100010000000100000004000000010700000043656c6c2e687333200800000074656d706c617465210800000063656c6c2d6f7574"
+    "545052455130333200010000000100000004000000010700000043656c6c2e687333200800000074656d706c617465210800000063656c6c2d6f7574"
     planningPayload
   case workerRequestFromArgv [planningFlag,planningPayload] of
     Right (Just request) -> do
@@ -1248,7 +1248,7 @@ checkingSourceRequestRoundTrip = do
       assertEqual "cell planning admits its supported operation" (Right CellPlanOperation)
         (requestOperation <$> admitWorkerRequest request)
     other -> fail ("current cell planning request refused: " ++ show other)
-  case workerRequestFromArgv [planningFlag,"5450524551303331000100000001000000010000001f"] of
+  case workerRequestFromArgv [planningFlag,"5450524551303332000100000001000000010000001f"] of
     Left message | "retired field tag 31" `isInfixOf` message -> pure ()
     other -> fail ("retired finite cell field 31 was not explicitly refused: " ++ show other)
 
@@ -1257,9 +1257,9 @@ checkingSourceRequestRoundTrip = do
       resident = ExactInputsRequest world (ResidentExactInputs realization)
       exactFields = [EnsureExactInputs resident]
   [exactFlag, exactPayload] <- pure (workerArgv exactFields)
-  assertEqual "source-free launcher flag matches the independent Rust grammar" "--worker-request-v31" exactFlag
+  assertEqual "source-free launcher flag matches the independent Rust grammar" "--worker-request-v32" exactFlag
   assertEqual "source-free request matches independent Rust fixture"
-    "5450524551303331000100000001000000010000003940000000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610042000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37" exactPayload
+    "5450524551303332000100000001000000010000003940000000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610042000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37" exactPayload
   forM_ [resident
     , ExactInputsRequest world (ResidentExactInputs (replicate 64 'a' ++ ".0"))
     , ExactInputsRequest world (ResidentExactInputs (replicate 64 'a' ++ ".18446744073709551615"))
@@ -1336,7 +1336,7 @@ checkingSourceRequestRoundTrip = do
       query = WorldQueryRequest world realization (WorldPublicModuleQuery (WorldPublicInfo publicInspection)) "answer.bin"
   [_, queryPayload] <- pure (workerArgv [WorldQuery query])
   assertEqual "world public query matches the frozen field 58 byte layout"
-    "5450524551303331000100000001000000010000003a400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37000109000000446174612e4c69737401030000006d617001000000000000000c000000646973706c61792d6f6e6c790a000000616e737765722e62696e" queryPayload
+    "5450524551303332000100000001000000010000003a400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37000109000000446174612e4c69737401030000006d617001000000000000000c000000646973706c61792d6f6e6c790a000000616e737765722e62696e" queryPayload
   forM_ [WorldPublicInfo, WorldPublicType] $ \constructor -> do
     let selected = query { worldQueryQuestion = WorldPublicModuleQuery (constructor publicInspection) }
     case workerRequestFromArgv (workerArgv [WorldQuery selected]) of
@@ -1369,9 +1369,9 @@ checkingSourceRequestRoundTrip = do
   let cellRecipe = WorldCellRecipe "x <- pure 1" "{{CELL_IMPORTS}}\n{{CELL_BODY}}" [("bind","module Bind where")]
       cellPlan = WorldCellPlanRequest world realization cellRecipe Nothing "plan.cbor"
       cellPrepare = WorldCellPrepareRequest world realization cellRecipe Nothing "plan-receipt" (BS.replicate 32 98) 17
-        [(0,PlannedBind 7),(1,PlannedExpression)] "operation" "prepared.cbor"
-      cases = [(WorldCellPlan cellPlan,WorldCellPlanOperation cellPlan,"5450524551303331000100000001000000010000003b400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72")
-              ,(WorldCellPrepare cellPrepare,WorldCellPrepareOperation cellPrepare,"5450524551303331000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e64207768657265000c000000706c616e2d7265636569707462626262626262626262626262626262626262626262626262626262626262621100000000000000020000000000000000000000020700000000000000010000000000000003090000006f7065726174696f6e0d00000070726570617265642e63626f72")]
+        [(0,PlannedBind 7),(1,PlannedExpression)] "operation" "prepared.cbor" [(BS.replicate 32 42,65537),(BS.replicate 32 127,4097)]
+      cases = [(WorldCellPlan cellPlan,WorldCellPlanOperation cellPlan,"5450524551303332000100000001000000010000003b400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72")
+              ,(WorldCellPrepare cellPrepare,WorldCellPrepareOperation cellPrepare,"5450524551303332000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e64207768657265000c000000706c616e2d7265636569707462626262626262626262626262626262626262626262626262626262626262621100000000000000020000000000000000000000020700000000000000010000000000000003090000006f7065726174696f6e0d00000070726570617265642e63626f72020000002a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a01000100000000007f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f0110000000000000")]
   let operand = Just (WorldCellOperandRequest "private-input.cbor" (BS.replicate 32 7) (BS.replicate 32 8))
   forM_ [WorldCellPlan cellPlan {worldCellPlanOperand=Just (BS.replicate 32 8)}
     ,WorldCellPrepare cellPrepare {worldCellPrepareOperand=operand}] $ \field -> do
@@ -1394,6 +1394,10 @@ checkingSourceRequestRoundTrip = do
       forM_ [[field,extra],[extra,field]] $ \mixed -> case workerRequestFromArgv (workerArgv mixed) of
         Left _ -> pure ()
         _ -> fail "mixed held cell request accepted"
+  [offerFlag,emptyOffer] <- pure (workerArgv [WorldCellPrepare cellPrepare {worldCellPrepareRowOffer=[]}])
+  case workerRequestFromArgv [offerFlag,take (length emptyOffer - 8) emptyOffer ++ "ffffffff"] of
+    Left _ -> pure ()
+    _ -> fail "declared row offer exceeds remaining frame"
   let orderedVariants = [("decl","declaration"),("bind","binding"),("binddiscard","discard")
         ,("expr","effectful-expression"),("expr","pure-expression")]
       repeatedRecipe = cellRecipe {worldCellTurnTemplates=orderedVariants}
@@ -1413,7 +1417,12 @@ checkingSourceRequestRoundTrip = do
       _ -> fail "over-budget or malformed held cell recipe accepted"
   forM_ [cellPrepare {worldCellPrepareSlots=[(0,PlannedBind 7),(0,PlannedExpression)]}
         ,cellPrepare {worldCellPrepareSlots=reverse (worldCellPrepareSlots cellPrepare)}
-        ,cellPrepare {worldCellPrepareAdmission=BS.replicate 31 98}] $ \invalid ->
+        ,cellPrepare {worldCellPrepareAdmission=BS.replicate 31 98}
+        ,cellPrepare {worldCellPrepareRowOffer=[(BS.replicate 32 1,1),(BS.replicate 32 1,1)]}
+        ,cellPrepare {worldCellPrepareRowOffer=[(BS.replicate 32 1,1),(BS.replicate 32 1,2)]}
+        ,cellPrepare {worldCellPrepareRowOffer=reverse (worldCellPrepareRowOffer cellPrepare)}
+        ,cellPrepare {worldCellPrepareRowOffer=[(BS.replicate 32 1,0)]}
+        ,cellPrepare {worldCellPrepareRowOffer=[(BS.replicate 32 1,64*1024*1024+1)]}] $ \invalid ->
     case workerRequestFromArgv (workerArgv [WorldCellPrepare invalid]) of
       Left _ -> pure ()
       _ -> fail "malformed held cell reservation accepted"
