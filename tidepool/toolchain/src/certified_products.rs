@@ -13798,7 +13798,11 @@ impl ParsedModuleProducts {
         self.inventory
             .into_products(&self.operation)?
             .into_iter()
-            .map(|product| Ok(product.into_parts(&self.operation)?.0))
+            .map(|product| {
+                product
+                    .into_product(&self.operation)
+                    .map_err(CertificationError::from)
+            })
             .collect()
     }
 
@@ -35026,6 +35030,31 @@ pub(crate) mod tests {
         )
         .unwrap();
         let initial = certify_initial(&parsed, &current_source).unwrap();
+        // The World row commits to its ordered manifest, while the durable
+        // native owner keeps the independently observed singleton digest.
+        let singleton_digest = sha(&bytes);
+        assert_ne!(singleton_digest, sha(&manifest));
+        assert_eq!(
+            initial.data().recovery_products[0].owner().product_sha256,
+            singleton_digest
+        );
+        let mut crossed = packet.clone();
+        crossed.modules[0].product_sha256 = singleton_digest;
+        assert!(matches!(
+            certify_products(
+                None,
+                &crossed,
+                &parsed,
+                &current_source,
+                root.path(),
+                &producer,
+                &include,
+                None
+            ),
+            Err(CertificationError::Mismatch(
+                "product/iface/source/evidence digest"
+            ))
+        ));
         let mut prior = vec![initial.data().recovery_products[0].clone()];
         assert!(prior[0].source_admission().is_some());
         assert_eq!(
