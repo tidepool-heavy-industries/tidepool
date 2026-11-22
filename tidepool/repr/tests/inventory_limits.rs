@@ -1,7 +1,9 @@
 use ciborium::value::Value;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use tidepool_repr::execution_schema::{
-    testing, DecodeLimits, InventoryDecodeLimits, InventoryOperation, ParseError,
-    ProgramRequirements,
+    testing, DecodeLimits, InventoryDecodeLimits, InventoryOperation, ModuleProductBodyCache,
+    ModuleProductOffer, ParseError, ProgramRequirements,
 };
 
 fn requirements() -> ProgramRequirements {
@@ -225,87 +227,398 @@ fn many_real_rows_validate_and_duplicate_owners_or_group_ordinals_fail() {
     ));
 }
 
-#[test]
-fn repeated_module_bodies_still_validate_current_rows_policy_and_budget() {
-    use std::sync::Arc;
-    use tidepool_repr::execution_schema::ModuleProductBodyCache;
+struct ManifestRow {
+    unit: &'static str,
+    module: &'static str,
+    body: Vec<u8>,
+}
 
-    let requirements = requirements();
+impl ManifestRow {
+    fn new(unit: &'static str, module: &'static str, interface: &[u8], groups: &[Vec<u8>]) -> Self {
+        Self {
+            unit,
+            module,
+            body: inventory(vec![row(unit, module, interface, groups)]),
+        }
+    }
+
+    fn key(&self) -> ([u8; 32], u64) {
+        (Sha256::digest(&self.body).into(), self.body.len() as u64)
+    }
+
+    fn descriptor_fields(&self) -> Vec<Value> {
+        let (hash, len) = self.key();
+        vec![
+            Value::Text(self.unit.into()),
+            Value::Text(self.module.into()),
+            len.into(),
+            Value::Bytes(hash.to_vec()),
+        ]
+    }
+}
+
+fn packet(tag: &str, rows: Vec<Value>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    ciborium::ser::into_writer(&(tag, 1u64, rows), &mut bytes).unwrap();
+    bytes
+}
+
+fn manifest(rows: &[&ManifestRow]) -> Vec<u8> {
+    packet(
+        "TPMODMAN",
+        rows.iter()
+            .map(|row| Value::Array(row.descriptor_fields()))
+            .collect(),
+    )
+}
+
+fn pack(rows: &[&ManifestRow]) -> Vec<u8> {
+    packet(
+        "TPMODPACK",
+        rows.iter()
+            .map(|row| Value::Bytes(row.body.clone()))
+            .collect(),
+    )
+}
+
+fn operation(policy: InventoryDecodeLimits) -> Arc<InventoryOperation> {
+    Arc::new(InventoryOperation::new(policy))
+}
+
+#[test]
+fn manifest_order_and_pinned_offers_survive_branch_publication() {
+    let req = requirements();
+    let policy = InventoryDecodeLimits::default();
+    let op = || operation(policy);
+    let cache = ModuleProductBodyCache::default();
+    let offer = || cache.offer(&req, policy, 16).unwrap();
     let group = testing::projected_group(testing::wire_program(), 7).unwrap();
     let group = tidepool_test_data::prepared_encode::encode_projected_group(&group);
-    let stable = row("fixture", "Fixture", &[1], std::slice::from_ref(&group));
-    let change = |interface| row("unit", "Other", &[interface], &[]);
-    let first: Arc<[u8]> = inventory(vec![stable.clone(), change(3)]).into();
-    let second: Arc<[u8]> = inventory(vec![stable.clone(), change(4)]).into();
+    let stable = ManifestRow::new("fixture", "Fixture", &[1], &[group]);
+    let left = ManifestRow::new("unit", "Other", &[3], &[]);
+    let right = ManifestRow::new("unit", "Other", &[4], &[]);
+    let first = [&stable, &left];
+    let cold = offer();
+    assert_eq!(cold.offered_rows().len(), 0);
+    let base = cold
+        .resolve(&manifest(&first), &pack(&first), &req, op())
+        .unwrap();
+    assert_eq!(base.reused_groups(), 0);
+    assert_eq!(offer().offered_rows().len(), 0);
+    cache.publish(&base).unwrap();
+
+    let pinned = offer();
+    let keys = |offer: &ModuleProductOffer| {
+        offer
+            .offered_rows()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(keys(&pinned), [stable.key(), left.key()].into());
+    let capped = cache.offer(&req, policy, 1).unwrap();
+    assert_eq!(capped.offered_rows().len(), 0);
+    assert_eq!(
+        capped
+            .resolve(&manifest(&first), &pack(&first), &req, op())
+            .unwrap()
+            .products(),
+        base.products()
+    );
+    // The first new row validates before the second row's malformed group is read.
+    let broken = ManifestRow::new("fixture", "Fixture", &[1], &[vec![0xff]]);
+    let refusal = op().parse_module_products(&broken.body, &req).unwrap_err();
+    let failed = [&right, &broken];
+    assert_eq!(
+        pinned
+            .resolve(&manifest(&failed), &pack(&failed), &req, op())
+            .err(),
+        Some(refusal)
+    );
+    assert_eq!(keys(&offer()), keys(&pinned));
+    let branch = [&right, &stable];
+    let current = manifest(&branch);
+    let mixed = pinned
+        .clone()
+        .resolve(&current, &pack(&[&right]), &req, op())
+        .unwrap();
+    let expected: Vec<_> = branch
+        .iter()
+        .flat_map(|row| {
+            op().parse_module_products_with_framing(&row.body, &req)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(mixed.products(), expected.as_slice());
+    assert_eq!(mixed.reused_groups(), 1);
+    assert_eq!(mixed.received_rows(), 1);
+    assert_eq!(
+        *mixed.manifest_sha256(),
+        <[u8; 32]>::from(Sha256::digest(&current))
+    );
+    assert_eq!(mixed.expanded_len(), right.body.len() + stable.body.len());
+    assert_eq!(keys(&offer()), keys(&pinned));
+    cache.publish(&mixed).unwrap();
+    assert_eq!(keys(&offer()), [stable.key(), right.key()].into());
+
+    // The old offer still owns both rows, including the one evicted on publication.
+    let previous = [&left, &stable];
+    let restored = pinned
+        .resolve(&manifest(&previous), &pack(&[]), &req, op())
+        .unwrap();
+    assert_eq!(restored.products()[0].framing(), left.body.as_slice());
+    assert_eq!(restored.products()[1].framing(), stable.body.as_slice());
+    assert_eq!(restored.reused_groups(), 1);
+    assert_eq!(restored.received_rows(), 0);
+    assert_eq!(keys(&offer()), [stable.key(), right.key()].into());
+}
+
+#[test]
+fn offered_module_bodies_obey_current_operation_work_and_group_policy() {
+    let req = requirements();
+    let group = testing::projected_group(testing::wire_program(), 7).unwrap();
+    let group = tidepool_test_data::prepared_encode::encode_projected_group(&group);
+    let group_len = group.len();
+    let stable = ManifestRow::new("fixture", "Fixture", &[1], &[group]);
+    let current = manifest(&[&stable]);
+    let full = pack(&[&stable]);
+    let empty = pack(&[]);
     let policy = InventoryDecodeLimits::default();
     let cache = ModuleProductBodyCache::default();
-    let op = || InventoryOperation::new(policy);
-
-    let first_checked = cache.parse(&op(), &first, &requirements).unwrap();
-    assert_eq!(first_checked.1, 0);
-    let cold = op();
-    let expected = cold
-        .parse_module_products_with_framing(&second, &requirements)
+    let cold = ModuleProductOffer::default();
+    let cold_op = operation(policy);
+    let base = cold
+        .resolve(&current, &full, &req, cold_op.clone())
         .unwrap();
-    let warm = op();
-    let (mixed, hits) = cache.parse(&warm, &second, &requirements).unwrap();
-    assert_eq!(hits, 1);
-    assert_eq!(mixed, expected);
-    assert_eq!(warm.work_usage().unwrap(), cold.work_usage().unwrap());
+    cache.publish(&base).unwrap();
+    let pinned = cache.offer(&req, policy, 1).unwrap();
+    let warm_op = operation(policy);
+    let reused = pinned
+        .resolve(&current, &empty, &req, warm_op.clone())
+        .unwrap();
+    assert_eq!(reused.reused_groups(), 1);
+    assert!(Arc::ptr_eq(reused.operation(), &warm_op));
+    assert_eq!(reused.products(), base.products());
+    let (spent, _) = cold_op.work_usage().unwrap();
+    assert_eq!(warm_op.work_usage().unwrap(), cold_op.work_usage().unwrap());
 
-    // The same old frame cannot lend its accounting owner or validation policy.
-    let near_limit = op();
-    let (spent, _) = cold.work_usage().unwrap();
-    near_limit.charge(policy.max_work - spent + 1).unwrap();
-    assert_eq!(
-        cache.parse(&near_limit, &second, &requirements),
-        Err(ParseError::LimitExceeded("work"))
-    );
-    for remaining in [spent / 4, spent / 2, spent * 3 / 4] {
-        let cold = op();
-        let warm = op();
-        for owner in [&cold, &warm] {
-            owner.charge(policy.max_work - remaining).unwrap();
+    for left in [spent / 4, spent / 2, spent * 3 / 4, spent - 1] {
+        let cold_op = operation(policy);
+        let warm_op = operation(policy);
+        for op in [&cold_op, &warm_op] {
+            op.charge(policy.max_work - left).unwrap();
         }
-        let expected = cold
-            .parse_module_products_with_framing(&second, &requirements)
-            .unwrap_err();
-        assert_eq!(cache.parse(&warm, &second, &requirements), Err(expected));
-        assert_eq!(warm.work_usage().unwrap(), cold.work_usage().unwrap());
+        for (offer, bytes, op) in [(&cold, &full, &cold_op), (&pinned, &empty, &warm_op)] {
+            assert!(matches!(
+                offer.resolve(&current, bytes, &req, Arc::clone(op)),
+                Err(ParseError::LimitExceeded("work"))
+            ));
+        }
+        assert_eq!(warm_op.work_usage().unwrap(), cold_op.work_usage().unwrap());
     }
-    let mut other_policy = policy;
-    other_policy.program.max_bytes = group.len() - 1;
-    assert!(
-        matches!(cache.parse(&InventoryOperation::new(other_policy), &second, &requirements),
-        Err(ParseError::ByteLimit { limit, actual }) if limit + 1 == actual && actual == group.len())
-    );
-    let mut foreign = requirements.clone();
-    foreign.execution_abi_version += 1;
-    let refusal = op()
-        .parse_module_products_with_framing(&second, &foreign)
-        .unwrap_err();
-    assert_eq!(cache.parse(&op(), &second, &foreign), Err(refusal));
 
-    let duplicate: Arc<[u8]> = inventory(vec![stable.clone(), stable.clone()]).into();
-    assert!(matches!(cache.parse(&op(), &duplicate, &requirements),
-        Err(ParseError::DuplicateDefinition(label)) if label == "module fixture:Fixture"));
-    let broken: Arc<[u8]> = inventory(vec![
-        row("fixture", "Fixture", &[1], &[vec![0xff]]),
-        change(4),
-    ])
-    .into();
-    let refusal = op()
-        .parse_module_products_with_framing(&broken, &requirements)
-        .unwrap_err();
-    assert_eq!(cache.parse(&op(), &broken, &requirements), Err(refusal));
-    // Partial failures never replace the previous complete generation.
-    assert_eq!(cache.parse(&op(), &second, &requirements).unwrap().1, 1);
-    let reordered: Arc<[u8]> = inventory(vec![change(4), stable]).into();
-    let (actual, hits) = cache.parse(&op(), &reordered, &requirements).unwrap();
-    assert_eq!(hits, 0);
-    assert_eq!(
-        actual,
-        op().parse_module_products_with_framing(&reordered, &requirements)
-            .unwrap()
+    let mut tighter = policy;
+    tighter.program.max_bytes = group_len - 1;
+    assert!(matches!(
+        pinned.resolve(&current, &empty, &req, operation(tighter)),
+        Err(ParseError::Malformed(_))
+    ));
+    let changed_policy = cache.offer(&req, tighter, 1).unwrap();
+    assert_eq!(changed_policy.offered_rows().len(), 0);
+    assert!(
+        matches!(changed_policy.resolve(&current, &full, &req, operation(tighter)),
+        Err(ParseError::ByteLimit { actual, limit }) if actual == group_len && limit + 1 == actual)
     );
+
+    let mut foreign = req.clone();
+    foreign.execution_abi_version += 1;
+    assert!(matches!(
+        pinned.resolve(&current, &empty, &foreign, operation(policy)),
+        Err(ParseError::Malformed(_))
+    ));
+    let changed_abi = cache.offer(&foreign, policy, 1).unwrap();
+    assert_eq!(changed_abi.offered_rows().len(), 0);
+    let refusal = operation(policy)
+        .parse_module_products(&stable.body, &foreign)
+        .unwrap_err();
+    assert_eq!(
+        changed_abi
+            .resolve(&current, &full, &foreign, operation(policy))
+            .err(),
+        Some(refusal)
+    );
+}
+
+#[test]
+fn partial_pack_still_charges_the_expanded_module_inventory() {
+    let req = requirements();
+    let cache = ModuleProductBodyCache::default();
+    let a = ManifestRow::new("unit", "First", &[1; 1024], &[]);
+    let b = ManifestRow::new("unit", "Second", &[2; 1024], &[]);
+    let expanded = a.body.len() + b.body.len();
+    let policy = limits(expanded - 1, b.body.len().max(a.body.len()));
+    let op = || operation(policy);
+    let initial = cache
+        .offer(&req, policy, 2)
+        .unwrap()
+        .resolve(&manifest(&[&a]), &pack(&[&a]), &req, op())
+        .unwrap();
+    cache.publish(&initial).unwrap();
+    let pinned = cache.offer(&req, policy, 2).unwrap();
+    assert_eq!(pinned.offered_rows().collect::<Vec<_>>(), vec![a.key()]);
+    let current = manifest(&[&a, &b]);
+    let partial = pack(&[&b]);
+    assert!(current.len() + partial.len() < policy.max_bytes);
+    assert!(matches!(pinned.resolve(&current, &partial, &req, op()),
+        Err(ParseError::InventoryByteLimit { actual, limit }) if actual == expanded && limit == expanded - 1));
+    let after = cache.offer(&req, policy, 2).unwrap();
+    assert_eq!(after.offered_rows().collect::<Vec<_>>(), vec![a.key()]);
+    assert_eq!(
+        after
+            .resolve(&manifest(&[&a]), &pack(&[]), &req, op())
+            .unwrap()
+            .products(),
+        initial.products()
+    );
+}
+
+#[test]
+fn only_exact_canonical_singletons_resolve_the_requested_descriptors() {
+    let req = requirements();
+    let policy = InventoryDecodeLimits::default();
+    let op = || operation(policy);
+    let cold = ModuleProductOffer::default();
+    let good = ManifestRow::new("unit", "First", &[0x42], &[]);
+    let other = ManifestRow::new("unit", "First", &[0x43], &[]);
+    let current = manifest(&[&good]);
+    let full = pack(&[&good]);
+    let empty = pack(&[]);
+    let resolve = |manifest: &[u8], pack: &[u8]| cold.resolve(manifest, pack, &req, op());
+    assert!(resolve(&manifest(&[]), &empty)
+        .unwrap()
+        .products()
+        .is_empty());
+    let valid = resolve(&current, &full).unwrap();
+    assert_eq!(valid.products()[0].framing(), good.body.as_slice());
+    let refused = |manifest: &[u8], pack: &[u8]| {
+        assert!(matches!(
+            resolve(manifest, pack),
+            Err(ParseError::Malformed(_))
+        ));
+    };
+    refused(&current, &empty);
+    refused(&current, &pack(&[&good, &good]));
+    assert_eq!(good.body.len(), other.body.len());
+    refused(&current, &pack(&[&other]));
+
+    let second = ManifestRow::new("unit", "Third", &[0x42], &[]);
+    let both = manifest(&[&good, &second]);
+    assert_eq!(
+        resolve(&both, &pack(&[&good, &second]))
+            .unwrap()
+            .products()
+            .len(),
+        2
+    );
+    refused(&both, &pack(&[&second, &good]));
+
+    for (field, value) in [
+        (2, (good.key().1 + 1).into()),
+        (3, Value::Bytes(vec![0; 31])),
+    ] {
+        let mut descriptor = good.descriptor_fields();
+        descriptor[field] = value;
+        refused(&packet("TPMODMAN", vec![Value::Array(descriptor)]), &full);
+    }
+
+    let mislabeled = ManifestRow {
+        unit: good.unit,
+        module: "Different",
+        body: good.body.clone(),
+    };
+    refused(&manifest(&[&mislabeled]), &full);
+    // Valid CBOR for an array of length three, spelled with a nonminimal head.
+    let mut noncanonical = ManifestRow::new("unit", "First", &[0x42], &[]);
+    assert_eq!(noncanonical.body[0], 0x83);
+    noncanonical.body.splice(..1, [0x98, 0x03]);
+    refused(&manifest(&[&noncanonical]), &pack(&[&noncanonical]));
+
+    let pair = ManifestRow {
+        unit: "unit",
+        module: "First",
+        body: inventory(vec![
+            row("unit", "First", &[1], &[]),
+            row("unit", "Second", &[2], &[]),
+        ]),
+    };
+    refused(&manifest(&[&pair]), &pack(&[&pair]));
+
+    let cache = ModuleProductBodyCache::default();
+    cache.publish(&valid).unwrap();
+    let pinned = cache.offer(&req, policy, 2).unwrap();
+    assert!(matches!(
+        pinned.resolve(&current, &full, &req, op()),
+        Err(ParseError::Malformed(_))
+    ));
+    assert_eq!(
+        pinned
+            .resolve(&current, &empty, &req, op())
+            .unwrap()
+            .products(),
+        valid.products()
+    );
+    // A valid digest in the offer doesn't authorize a different owner label on a hit.
+    assert!(matches!(
+        pinned.resolve(&manifest(&[&mislabeled]), &empty, &req, op()),
+        Err(ParseError::Malformed(_))
+    ));
+    assert!(matches!(
+        pinned.resolve(&manifest(&[&good, &other]), &pack(&[&other]), &req, op()),
+        Err(ParseError::DuplicateDefinition(_))
+    ));
+}
+
+#[test]
+fn shared_framing_hashes_and_owned_copies_belong_to_the_exact_row() {
+    let req = requirements();
+    let record = ManifestRow::new("unit", "Delta", &[12, 14, 19], &[]);
+    let limits = InventoryDecodeLimits::default();
+    let finite = operation(limits)
+        .parse_module_products_with_framing(&record.body, &req)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let expected_body = record.key().0;
+    let expected_interface = <[u8; 32]>::from(Sha256::digest([12, 14, 19]));
+    let checked = ModuleProductOffer::default()
+        .resolve(
+            &manifest(&[&record]),
+            &pack(&[&record]),
+            &req,
+            operation(limits),
+        )
+        .unwrap();
+    let world = &checked.products()[0];
+    assert_eq!(checked.received_rows(), 1);
+    assert_eq!(world, &finite);
+    for row in [world, &finite] {
+        assert_eq!(*row.framing_sha256(), expected_body);
+        assert_eq!(*row.interface_sha256(), expected_interface);
+    }
+
+    let empty_budget = operation(InventoryDecodeLimits {
+        max_work: 0,
+        ..limits
+    });
+    assert!(matches!(
+        world.clone().into_parts(&empty_budget),
+        Err(ParseError::LimitExceeded("work"))
+    ));
+    let (unshared, bytes) = finite.into_parts(&empty_budget).unwrap();
+    assert_eq!(unshared, *world.product());
+    assert_eq!(bytes, record.body);
+    let enough = operation(limits);
+    assert_eq!(
+        world.clone().into_parts(&enough).unwrap(),
+        (unshared, bytes)
+    );
+    assert!(enough.work_usage().unwrap().0 >= world.framing().len() + 3);
 }
