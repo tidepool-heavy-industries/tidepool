@@ -151,7 +151,7 @@ import Tidepool.ExtractRequest
   , RequestField(..), workerArgv, workerRequestFromArgv )
 import Tidepool.TypedSegment (typedSegmentPlanItems, TypedItemPlan(..), TypedItemPlacement(..), TypedItemBody(..))
 import Tidepool.GhcPipeline
-  ( PipelineSelection(..), CompilePurpose(..), pprPipelineResult, prHscEnv, prWarningDiagnostics, runPipelineSessionSelected
+  ( CompilerScope, PipelineSelection(..), CompilePurpose(..), pprPipelineResult, prHscEnv, prWarningDiagnostics, runPipelineSessionSelected
   , scopedCompile, scopedEnsureWorld, scopedReadExactScope, scopedCompileWorldCell, scopedPrepareWorldCellStage, scopedValidateWorldCell
   , completedCompilerWorldStage, compilerPreparedBodies, compilerOriginalProjections, withCompiledWorldStage
   , completedCompilerResult, completedCompilerWorldCompletion, worldCompilerCompletionInputs
@@ -225,7 +225,7 @@ import Codec.CBOR.Write (toStrictByteString)
 import SourceBootCases (admitInspectionScope, counterValues)
 import CodecFixtureSupport
   ( CodecImportOwner(..), CertificateCodecFacts(..), readCertificateCodecFacts
-  , readCodecTerm, readScopeCodecFixture, scopeCodecField, scopeCodecAcquisition
+  , readCodecTerm, readUnofferedModuleProducts, readScopeCodecFixture, scopeCodecField, scopeCodecAcquisition
   , ScopeCodecField(..), ScopeCodecAcquisition(..), replaceScopeCodecAcquisition, scopeCodecTerm )
 import SourceBootFixtureSupport (withScratch, withTiming, digest, capturePreparedFixture, captureDiagnostics, captureDiagnosticsWithCounters, capturedDiagnosticCounterValues
   , CapturedDiagnosticCounters, DiagnosticCounterCaptureFailure(..), requireUserError
@@ -3226,7 +3226,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 interfaces <- newPreparedWorldInterfaceArtifacts inputs directory
                 admitted <- admitCurrentOriginalProducts interfaces directory current
                   (withWorldStageInputs (Just inputs) raw)
-                pending <- stageWorldProducts interfaces directory inputs admitted
+                pending <- stageWorldProducts [] interfaces directory inputs admitted
                 let prior = Just (pendingWorldNative pending)
                 inventory <- maybe (fail "World Original leaf demand lost its admitted inventory") pure
                   (preparedCurrentOriginalInventory admitted)
@@ -4388,15 +4388,17 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
     nativeRows names path = do
       bytes <- BS.readFile path
       case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-        Right (remaining,TList [TString "TPMOD",TInt 1,TList products]) | BL.null remaining -> do
-          rows <- forM products $ \row -> case row of
-            TList [TString "main",TString name,TBytes _,TList groups]
-              | T.unpack name `elem` names -> do
-                  unless (not (null groups)) (fail "canonical original native product has no groups")
-                  pure (Just (T.unpack name,[row]))
-            _ -> pure Nothing
-          pure (Map.fromList [entry | Just entry <- rows])
+        Right (remaining,TList [TString "TPMOD",TInt 1,TList products])
+          | BL.null remaining -> selectedRows names products
         _ -> fail "canonical original fixture lost its actual native product inventory"
+    selectedRows names products = do
+      rows <- forM products $ \row -> case row of
+        TList [TString "main",TString name,TBytes _,TList groups]
+          | T.unpack name `elem` names -> do
+              unless (not (null groups)) (fail "canonical original native product has no groups")
+              pure (Just (T.unpack name,[row]))
+        _ -> pure Nothing
+      pure (Map.fromList [entry | Just entry <- rows])
     prepare = prepareWith False
     prepareWith sequential compiler identity reference root label generation = do
       let template = unlines
@@ -4454,8 +4456,8 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                 (fail "sequential World history did not consume its prior exact native source owner")
               putStrLn "sequential native seals: retained Partial at stage1, distinct Consumer at stage2, exact prior Source edge"
             rows <- forM [0..length slots-1] $ \ordinal ->
-              nativeRows ["CanonicalPartial","CanonicalPartialConsumer","FreshCanonicalBridge"]
-                (directory </> ("stage-" ++ show ordinal) </> "module-products.cbor")
+              readUnofferedModuleProducts (directory </> ("stage-" ++ show ordinal)) >>=
+                selectedRows ["CanonicalPartial","CanonicalPartialConsumer","FreshCanonicalBridge"] . map snd
             mapM_ (commitPreparedWorldDependencies request) completed
             pure (Right (Map.unionsWith (++) rows))
 
@@ -4756,6 +4758,40 @@ assertLogicalWorldCellPlanReceipt bytes =
       | BL.null remaining -> pure ()
     _ -> fail "World parser receipt did not retain exactly its logical fields"
 
+-- Reuse the exact semantic question and stage paths. The only changed input
+-- to the producer is the receiver's transport offer.
+checkOfferedWorldItem :: CompilerScope -> WorldCellPrepareRequest -> IO ()
+checkOfferedWorldItem compiler question = do
+  let directory = worldCellPrepareDirectory question
+      stage = directory </> "stage-0"
+      manifestPath = stage </> "module-product-manifest.cbor"
+      packPath = stage </> "module-product-pack.cbor"
+      itemPath = directory </> "item-0" </> "world-item.cbor"
+  unoffered <- readUnofferedModuleProducts stage
+  (offered,missing) <- case map fst unoffered of
+    body:others -> pure (body,others)
+    [] -> fail "World row-offer control needs an issued module"
+  manifest <- BS.readFile manifestPath
+  item <- BS.readFile itemPath
+  mapM_ removeFile [manifestPath,packPath,itemPath,worldCellPrepareOutput question]
+  let key = (SHA.hash offered,fromIntegral (BS.length offered))
+  args <- decodeWorldArgs [WorldCellPrepare question {worldCellPrepareRowOffer=[key]}]
+  (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
+    completed <- prepareWorldCell request >>= either (fail . show) pure
+    unless (length completed == 1) (fail "offered World lost its issued stage")
+    mapM_ (commitPreparedWorldDependencies request) completed
+  packed <- readCodecTerm packPath
+  offeredManifest <- BS.readFile manifestPath
+  offeredItem <- BS.readFile itemPath
+  unless (packed == TList [TString "TPMODPACK",TInt 1,TList (map TBytes missing)]
+      && manifest == offeredManifest && item == offeredItem)
+    (fail "World row offer changed the item, semantic manifest or unoffered module bytes")
+  receipt <- readCodecTerm (worldCellPrepareOutput question)
+  case receipt of
+    TList [TString "TPCWPREP9",_,_,_,TList [TString "prepared",TList [TList [TInt 0,TInt 1,TBytes itemSha]]],_,_,_,_]
+      | itemSha == SHA.hash item -> pure ()
+    _ -> fail "offered World receipt differs from the unoffered item's identity"
+
 worldCellAdmissionParse :: IO ()
 worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer profile contextParcel _scopePath -> do
     let collisionModule = BS8.unlines ["module WorldObservationNames where"
@@ -4914,7 +4950,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   when exists (fail "expression emitted a value interface artifact")
               manifest <- BS.readFile (work </> "rendered-expression-names.cbor")
               case deserialiseFromBytes decodeTerm (BL.fromStrict manifest) of
-                Right (remaining,TList [TString "TPCWPREP8",_,_,_
+                Right (remaining,TList [TString "TPCWPREP9",_,_,_
                   ,TList [TString "prepared",TList rows],_,_,_,_])
                   | BL.null remaining,length rows == 3
                   , and [case row of TList [TInt actual,TNull,TBytes _] -> actual == ordinal
@@ -4998,19 +5034,20 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                     [value] -> pure value
                     _ -> fail "real world preparation did not emit exactly one compiler completion"
                   output <- BS.readFile (worldCellPrepareOutput prepareRequest)
+                  manifest <- BS.readFile (directory </> "stage-0" </> "module-product-manifest.cbor")
                   certificate <- BS.readFile (directory </> "stage-0" </> "certified-products.cbor")
                   case deserialiseFromBytes decodeTerm (BL.fromStrict certificate) of
                     Right (remaining,TList [TString "TPCERT",TInt 14,TList
-                      [TString "segment-originals",TList modules,_,_,_,TList
+                      [TString "segment-originals-manifest",TBytes manifestRoot,TList modules,_,_,_,TList
                         [TString "world-unavailable",TBytes base,TBytes domain,TString "unsupported-source-recipe"],_,TList _,_]])
-                      | BL.null remaining,base == worldInputsIdentityBytes facts
+                      | BL.null remaining,manifestRoot == SHA.hash manifest,base == worldInputsIdentityBytes facts
                       , domain == worldSourceDomainSha256 (worldInputsSources facts) -> do
                           let freshVersions = [version | TList (TString "fresh":_:_:version:_) <- modules]
                           unless (not (null freshVersions) && all (== TNull) freshVersions)
                             (fail "fresh World receipt supplied a derived backing version as an asserted version")
                     _ -> fail "World native certificate lost its actual base/source-domain recipe provenance"
                   itemSha <- case deserialiseFromBytes decodeTerm (BL.fromStrict output) of
-                    Right (remaining,TList [TString "TPCWPREP8",_,_,_
+                    Right (remaining,TList [TString "TPCWPREP9",_,_,_
                       ,TList [TString "prepared",TList [TList [TInt 0,TInt 1,TBytes sha]]]
                       ,_,TList common,TList [_]
                       ,TList [TList [identity@(TList [TString "exec",TString _]),TList [TInt 0]
@@ -5018,15 +5055,16 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                           unless (map (\entry -> case entry of
                               TList [TString name,TBytes _] -> T.unpack name
                               _ -> "") refs == map ("stage-0/" ++)
-                                ["world-source.cbor","module-products.cbor","certified-products.cbor"])
+                                ["world-source.cbor","module-product-manifest.cbor","certified-products.cbor","module-product-pack.cbor"])
                             (fail "World stage omitted its exact closed output bundle")
-                          forM_ refs $ \entry -> do
-                            unless (entry `elem` common) (fail "World stage output leaves the common manifest")
-                            case entry of
-                              TList [TString name,TBytes expected] -> do
-                                bytes <- BS.readFile (directory </> T.unpack name)
-                                unless (SHA.hash bytes == expected) (fail "World stage output seal changed")
-                              _ -> fail "World stage omitted its file reference"
+                          forM_ refs $ \entry -> case entry of
+                            TList [TString name,TBytes expected] -> do
+                              let matching = [value | value@(TList [TString other,_]) <- common, other == name]
+                              unless (matching == [entry | name /= "stage-0/module-product-pack.cbor"])
+                                (fail "World stage confused semantic and transport files")
+                              bytes <- BS.readFile (directory </> T.unpack name)
+                              unless (SHA.hash bytes == expected) (fail "World stage output seal changed")
+                            _ -> fail "World stage omitted its file reference"
                           source <- BS.readFile (directory </> "stage-0" </> "world-source.cbor")
                           case deserialiseFromBytes decodeTerm (BL.fromStrict source) of
                             Right (tailBytes,TList (TString "TPCWSOURCE4":_:_:_:actualIdentity:_))
@@ -5079,6 +5117,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                 | heldWorldCellSlots admitted /= slots ->
                     fail "admitted preparation lost its matched slot collection"
                 | otherwise -> do
+                    checkOfferedWorldItem compiler prepareRequest
                     -- These small native controls exercise the same admitted
                     -- producer and its global stage ordinals. The shipped
                     -- runtime-template tests remain the end-to-end oracle.
@@ -5179,7 +5218,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             _ -> fail "unreached predecessor effect metadata leaked into the final target"
                         bytes <- BS.readFile (worldCellPrepareOutput ownPrepare)
                         case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-                          Right (remaining,TList [TString "TPCWPREP8",_,_,_
+                          Right (remaining,TList [TString "TPCWPREP9",_,_,_
                             ,TList [TString "prepared",TList completed],_,_,TList typed,TList stages])
                               | BL.null remaining -> do
                                 let stageKind entry = case entry of
@@ -5324,7 +5363,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                 (fail "metadata selection accepted only a wrong-version predecessor")
                               unless (either (const True) (const False) (lookupStageGroupMetadata inputs coordinate))
                                 (fail "current-stage metadata was accepted as predecessor metadata")
-                              pendingProducts <- stageWorldProducts originals captureDirectory inputs admittedProducts
+                              pendingProducts <- stageWorldProducts [] originals captureDirectory inputs admittedProducts
                               let staged = pendingWorldNative pendingProducts
                                   certificates = [path | (path,_) <- stagedOriginalOutputFiles staged
                                     , ".finalized.certificate.cbor" `isSuffixOf` path]
@@ -5538,7 +5577,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                               interfaces <- newPreparedWorldInterfaceArtifacts inputs directory
                               admitted <- admitCurrentOriginalProducts interfaces directory prepared
                                 (withWorldStageInputs (Just inputs) raw)
-                              pending <- stageWorldProducts interfaces directory inputs admitted
+                              pending <- stageWorldProducts [] interfaces directory inputs admitted
                               let staged = pendingWorldNative pending
                               published <- publishStagedOriginalProducts prepared staged
                               unless (Map.member ("main","CacheEntry") (certifiedSourceOriginals published)

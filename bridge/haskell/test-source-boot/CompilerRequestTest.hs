@@ -1182,13 +1182,14 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                       | target <- packageTargets,group <- packageTargetGroups target]
                 provenance <- scopedNativeProductProvenance scope
                 stageProducts <- retainPreparedPackageTargets provenance packageTargets captures referenceProducts
-                staged <- writeCertifiedSegmentProducts [work] originalInterfaces segmentDirectory prepared stageProducts
+                staged <- writeCertifiedSegmentProducts [] [work] originalInterfaces segmentDirectory prepared stageProducts
                 void (publishStagedOriginalProducts prepared staged)
+                manifest <- BS.readFile (segmentDirectory </> "module-product-manifest.cbor")
                 stageCertificate <- BS.readFile (segmentDirectory </> "certified-products.cbor")
                 case deserialiseFromBytes decodeTerm (BL.fromStrict stageCertificate) of
                   Right (rest,TList [TString "TPCERT",TInt 14,TList
-                    [TString "segment-originals",TList modules,_,TList witnesses,_,_,_,_,_]])
-                    | BL.null rest -> do
+                    [TString "segment-originals-manifest",TBytes manifestRoot,TList modules,_,TList witnesses,_,_,_,_,_]])
+                    | BL.null rest, manifestRoot == SHA256.hash manifest -> do
                       references <- fmap (Set.fromList . concat . concat) $ forM modules $ \entry -> case entry of
                         TList [_,_,_,_,_,_,_,_,TList groups,_] -> forM groups $ \group -> case group of
                           TList [TInt _,TList globals,_] -> forM globals $ \global -> case global of

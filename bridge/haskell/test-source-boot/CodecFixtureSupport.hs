@@ -9,13 +9,14 @@ module CodecFixtureSupport
   , ScopeCodecFixture, ScopeCodecField(..), ScopeCodecAcquisition(..), readScopeCodecFixture
   , scopeCodecField, replaceScopeCodecField, scopeCodecAcquisition
   , replaceScopeCodecAcquisition, scopeCodecTerm
-  , readCodecTerm
+  , readCodecTerm, readUnofferedModuleProducts
   ) where
 
 import Codec.CBOR.Read (deserialiseFromBytes)
 import Codec.CBOR.Term (Term(..), decodeTerm, encodeTerm)
 import Codec.CBOR.Write (toStrictByteString)
-import Control.Monad (unless)
+import Control.Monad (unless, zipWithM)
+import Crypto.Hash.SHA256 qualified as SHA
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BSL
 import Data.Map.Strict qualified as Map
@@ -24,6 +25,7 @@ import Data.Text qualified as T
 import Data.Word (Word32, Word64)
 import Tidepool.Test.CandidateCodec (CandidateCodecCase(..), writeCandidateCodecFixture)
 import Tidepool.Test.FixturePacket (issueCodecFixturePacket)
+import System.FilePath ((</>))
 import System.IO (IOMode(ReadMode), withBinaryFile)
 import Tidepool.ExecutionSchema (SymbolIdentity(..))
 import Tidepool.CheckedCell (RequestHelperRecipe(..))
@@ -251,6 +253,25 @@ readCodecTerm path = do
     Right (remaining,term) | BSL.null remaining -> pure term
     Left reason -> fail ("invalid codec fixture CBOR: " ++ show reason)
     _ -> fail "codec fixture has trailing CBOR bytes"
+
+-- Independently read a complete stage and correlate each transmitted singleton
+-- with its manifest and embedded owner before comparing ordinary TPMOD rows.
+readUnofferedModuleProducts :: FilePath -> IO [(BS.ByteString, Term)]
+readUnofferedModuleProducts directory = do
+  manifest <- readCodecTerm (directory </> "module-product-manifest.cbor")
+  pack <- readCodecTerm (directory </> "module-product-pack.cbor")
+  case (manifest,pack) of
+    (TList [TString "TPMODMAN",TInt 1,TList entries],TList [TString "TPMODPACK",TInt 1,TList bodies])
+      | length entries == length bodies -> zipWithM readRow entries bodies
+    _ -> fail "unoffered stage needs its complete ordered module-product pack"
+  where
+    readRow (TList [TString unit,TString name,TInt size,TBytes digest]) (TBytes body)
+      | BS.length body == size && SHA.hash body == digest =
+          case deserialiseFromBytes decodeTerm (BSL.fromStrict body) of
+            Right (rest,TList [TString "TPMOD",TInt 1,TList [row@(TList [TString u,TString n,TBytes _,TList _])]])
+              | BSL.null rest, (unit,name) == (u,n) -> pure (body,row)
+            _ -> fail "module-product singleton differs from its issued owner"
+    readRow _ _ = fail "module-product singleton differs from its ordered length or digest"
 
 text :: String -> Term
 text = TString . T.pack
