@@ -157,6 +157,36 @@ pub struct ArtifactGraphSelection {
     pub custody_roots: Vec<ArtifactBindingNode>,
 }
 
+impl ArtifactGraphSelection {
+    fn from_closed_nodes(
+        snapshot: &ExactSelectionSnapshot,
+        nodes: &imbl::OrdSet<InventoryNodeKey>,
+        selections: Vec<Arc<ScopeProofV3>>,
+    ) -> Self {
+        let mut bindings = Vec::new();
+        let mut native_groups = Vec::new();
+        for node in nodes {
+            match node {
+                InventoryNodeKey::Artifact(binding) => bindings.push(*binding),
+                InventoryNodeKey::Group(group) => native_groups.push(*group),
+            }
+        }
+        Self {
+            selections,
+            bindings,
+            namespace: snapshot
+                .namespace
+                .values()
+                .filter(|binding| nodes.contains(&InventoryNodeKey::Artifact(**binding)))
+                .copied()
+                .collect(),
+            roots: snapshot.roots.keys().copied().collect(),
+            native_groups,
+            custody_roots: snapshot.custody_roots.keys().copied().collect(),
+        }
+    }
+}
+
 fn serialize_selection_plans<S: serde::Serializer>(
     plans: &[Arc<ScopeProofV3>],
     serializer: S,
@@ -8142,35 +8172,11 @@ impl ArtifactView {
     pub fn capture_graph_selection(&self) -> ArtifactGraphSelection {
         let state = self.lease.inventory.0.lock().expect("inventory lock");
         let nodes = &self.read_projection(&state).nodes;
-        ArtifactGraphSelection {
-            selections: self
-                .lease
-                .selection
-                .scope_proofs_for_nodes(nodes.iter().copied())
-                .expect("held selected graph retains exact scope ancestry"),
-            bindings: nodes
-                .iter()
-                .filter_map(|key| match key {
-                    InventoryNodeKey::Artifact(binding) => Some(*binding),
-                    _ => None,
-                })
-                .collect(),
-            namespace: self
-                .namespace()
-                .values()
-                .filter(|binding| nodes.contains(&InventoryNodeKey::Artifact(**binding)))
-                .copied()
-                .collect(),
-            roots: self.lease.selection.roots.keys().copied().collect(),
-            native_groups: nodes
-                .iter()
-                .filter_map(|key| match key {
-                    InventoryNodeKey::Group(group) => Some(*group),
-                    _ => None,
-                })
-                .collect(),
-            custody_roots: self.lease.selection.custody_roots.keys().copied().collect(),
-        }
+        let snapshot = &self.lease.selection;
+        let proofs = snapshot
+            .scope_proofs_for_nodes(nodes.iter().copied())
+            .expect("held selected graph retains exact scope ancestry");
+        ArtifactGraphSelection::from_closed_nodes(snapshot, nodes, proofs)
     }
     pub fn binding_dependencies(
         &self,
@@ -8893,7 +8899,7 @@ impl ArtifactView {
         let mut retained = self.inventory().empty_view();
         for (id, contribution) in contributions {
             crate::host_work::checkpoint()?;
-            let custody = Self::from_custody(Arc::clone(contribution.offer().custody_lease()));
+            let custody = contribution.offer().custody_view();
             let state = custody.lease.inventory.0.lock().expect("inventory lock");
             let owned = &custody.read_projection(&state).nodes;
             let binding = custody.resolve_binding(id, owned)?;
@@ -9291,13 +9297,18 @@ impl ArtifactView {
             if acquired.roots.contains_key(root) || acquired.custody_roots.contains_key(root) {
                 continue;
             }
-            let owned = match &implicit {
-                Some(nodes) => nodes,
-                None => implicit.insert(acquired.retained_nodes().map_err(|_| {
-                    failure("acquired compiler bindings lost their exact selection")
-                })?),
+            let (present, count) = if let Some(owned) = self.known_retained() {
+                (owned.contains(root), owned.len())
+            } else {
+                let owned = match &implicit {
+                    Some(nodes) => nodes,
+                    None => implicit.insert(acquired.retained_nodes().map_err(|_| {
+                        failure("acquired compiler bindings lost their exact selection")
+                    })?),
+                };
+                (owned.contains(root), owned.len())
             };
-            if !owned.contains(root) {
+            if !present {
                 let artifact = match root {
                     InventoryNodeKey::Artifact(binding) => binding.artifact,
                     InventoryNodeKey::Group(group) => group.binding.artifact(),
@@ -9306,7 +9317,7 @@ impl ArtifactView {
                 return Err(failure(&format!(
                     "selected compiler binding is outside its acquired view: root {root:?}, acquired namespace {:?}, retained nodes {}, caller {}:{}",
                     self.lease.selection.namespace.get(&artifact),
-                    owned.len(),
+                    count,
                     caller.file(),
                     caller.line(),
                 )));
@@ -10298,8 +10309,7 @@ impl ArtifactView {
             if !roots.insert(chosen.binding()) {
                 continue;
             }
-            let lease = chosen.contribution().offer().custody_lease();
-            let custody = Self::from_custody(Arc::clone(lease));
+            let custody = chosen.contribution().offer().custody_view();
             let demanded = custody.select_acquired_compiler_bindings(
                 &BTreeMap::new(),
                 std::iter::once(chosen.binding()),

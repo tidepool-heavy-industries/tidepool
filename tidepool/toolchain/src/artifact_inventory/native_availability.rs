@@ -1691,6 +1691,12 @@ struct NativeOfferCustody {
 }
 
 impl NativeOfferCustody {
+    // Converting issuance roots to custody roots preserves the retained
+    // closure. The executable selection remains empty on this view.
+    fn view(&self) -> ArtifactView {
+        ArtifactView::from_custody_with_nodes(Arc::clone(&self.lease), Some(self.reachable.clone()))
+    }
+
     fn from_checked_nodes(
         lease: Arc<ViewLease>,
         reachable: imbl::OrdSet<ArtifactBindingNode>,
@@ -2394,11 +2400,15 @@ impl UnissuedNativeOffer {
 
     fn certify_rows(
         &self,
+        selection: Option<&crate::certified_products::CertifiedSourceSelection>,
         inventory: &mut crate::certified_products::OriginalValidationInventory<'_>,
         validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
     ) -> Result<crate::certified_products::SelectedScopeCertification, CompileError> {
-        let view = ArtifactView::from_custody(Arc::clone(&self.custody.lease));
         let bindings = self.bindings(&validation.inventory)?;
+        if let Some(selection) = selection {
+            selection.seed_native_group_rows(&bindings, validation)?;
+        }
+        let view = self.custody.view();
         let scope = crate::artifact_inventory::SelectedOriginalGroupScope::acquired(
             &view,
             &bindings,
@@ -2446,7 +2456,7 @@ impl UnissuedNativeOffer {
                 &validation.inventory,
             )
             .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
-            self.certify_rows(&mut inventory, validation)?
+            self.certify_rows(None, &mut inventory, validation)?
         };
         Ok(self.seal(rows))
     }
@@ -2532,8 +2542,7 @@ impl CheckedNativeAvailability {
         .map_err(evidence)?;
         let mut offers = Vec::with_capacity(self.offers.len());
         for offer in self.offers {
-            selection.seed_native_group_rows(&offer.bindings(&operation)?, validation)?;
-            let rows = offer.certify_rows(&mut inventory, validation)?;
+            let rows = offer.certify_rows(Some(selection), &mut inventory, validation)?;
             offers.push(offer.seal(rows));
         }
         Ok(ValidatedFreshNativeAvailability {
@@ -2789,23 +2798,39 @@ impl IssuedNativeOffer {
             });
             let body = if roots.is_empty() {
                 NativeOfferBody::Empty
-            } else if !complete {
-                NativeOfferBody::Partial(NativeOriginalRequirement {
-                    original,
-                    selection: ExactArtifactSelection::from_snapshot(selected),
-                })
             } else {
-                NativeOfferBody::Full {
-                    proof: NativeOriginalRequirement {
-                        original,
-                        selection: ExactArtifactSelection::from_snapshot(selected),
-                    },
-                    qualification: QualifiedNativeAvailability {
-                        original,
-                        carrier,
-                        canonical,
-                        groups,
-                    },
+                // This scope starts without parents. Its only seeds are the
+                // issued groups and the metadata difference above, so the
+                // snapshot already has exactly their proof ancestry.
+                let proofs = selected
+                    .scopes
+                    .values()
+                    .map(|scope| Arc::clone(scope.proof()))
+                    .collect();
+                let graph = ArtifactGraphSelection::from_closed_nodes(&selected, &nodes, proofs);
+                if graph.namespace.len() != selected.namespace.len() {
+                    return Err(failure("native offer namespace leaves its exact closure"));
+                }
+                let proof = NativeOriginalRequirement {
+                    original,
+                    selection: ExactArtifactSelection(Arc::new(ExactArtifactSelectionFacts {
+                        snapshot: selected,
+                        graph: OnceLock::from(graph),
+                        observation: OnceLock::new(),
+                    })),
+                };
+                if complete {
+                    NativeOfferBody::Full {
+                        proof,
+                        qualification: QualifiedNativeAvailability {
+                            original,
+                            carrier,
+                            canonical,
+                            groups,
+                        },
+                    }
+                } else {
+                    NativeOfferBody::Partial(proof)
                 }
             };
             offers.push((
@@ -3244,7 +3269,7 @@ impl IssuedNativeOffer {
                 "produced publication changed its exact carrier pair",
             ));
         }
-        let snapshot = if let Some(proof) = self.proof() {
+        let selection = if let Some(proof) = self.proof() {
             if proof.selection.snapshot().namespace.get(&self.0.original) != Some(&carrier)
                 || proof.selection.snapshot().namespace.get(&self.0.interface) != Some(&canonical)
                 || proof.selection.snapshot().roots.keys().any(|root| {
@@ -3256,7 +3281,7 @@ impl IssuedNativeOffer {
                     "produced publication differs from its own offered roots",
                 ));
             }
-            Arc::clone(proof.selection.snapshot())
+            proof.selection.clone()
         } else {
             let mut snapshot = (*self.0.custody.lease.selection).clone();
             snapshot.namespace.insert(self.0.original, carrier);
@@ -3264,16 +3289,17 @@ impl IssuedNativeOffer {
             snapshot
                 .roots
                 .insert(ArtifactBindingNode::Artifact(carrier), ());
-            Arc::new(snapshot)
+            ExactArtifactSelection::from_snapshot(Arc::new(snapshot))
         };
         // Passive physical views retain offer owners without selecting their
         // groups. Reopen only this offer's actual checked custody, not a union
         // of available graphs in the physical namespace.
-        let custody = ArtifactView::from_custody(Arc::clone(&self.0.custody.lease));
-        custody.select_issued(
-            vec![self.0.original, self.0.interface],
-            &ExactArtifactSelection::from_snapshot(snapshot),
-        )
+        self.custody_view()
+            .select_issued(vec![self.0.original, self.0.interface], &selection)
+    }
+
+    pub(super) fn custody_view(&self) -> ArtifactView {
+        self.0.custody.view()
     }
 
     pub(crate) fn proof(&self) -> Option<&NativeOriginalRequirement> {
@@ -4141,6 +4167,40 @@ mod normalized_dependency_tests {
         let left = binding(parent.descriptor.id, 8);
         let right = binding(parent.descriptor.id, 11);
         let child = binding(child.descriptor.id, 13);
+        // The issuer closed both roots over their shared child. Certifying
+        // their rows and observing the graph must reuse that same closure.
+        let proof = &offer.proof().unwrap().selection;
+        let observed = crate::host_work::HostWorkObservation::new();
+        let custody = offer.custody_view();
+        let bindings = BTreeSet::from([left, right, child]);
+        let graph = observed.scope(|| {
+            SelectedOriginalGroupScope::acquired(&custody, &bindings, &validation.inventory)
+                .unwrap();
+            proof.graph_selection()
+        });
+        use crate::host_work::HostWorkCounter::{ExactSelectionWalkVisit, ScopeProofWalkVisit};
+        assert_eq!(observed.snapshot().get(ExactSelectionWalkVisit), 0);
+        assert_eq!(observed.snapshot().get(ScopeProofWalkVisit), 0);
+        assert!(custody.selected_native_groups().is_empty());
+        let recomputed = observed.scope(|| proof.snapshot().graph_selection().unwrap());
+        assert_eq!(observed.snapshot().get(ExactSelectionWalkVisit), 1);
+        assert_eq!(observed.snapshot().get(ScopeProofWalkVisit), 1);
+        assert_eq!(*graph, recomputed);
+        assert_eq!(
+            graph.native_groups.iter().copied().collect::<BTreeSet<_>>(),
+            bindings
+        );
+        let state = custody.lease.inventory.0.lock().unwrap();
+        assert_eq!(
+            custody
+                .read_projection(&state)
+                .nodes
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            custody.selection_snapshot().retained_nodes().unwrap()
+        );
+        drop(state);
         let NativeOfferSourceReceipt::Solved(receipt) = &offer.0.custody.source_receipt else {
             panic!("actual issuer missing")
         };
