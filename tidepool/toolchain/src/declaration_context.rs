@@ -13942,7 +13942,7 @@ impl WorldProgramContinuation {
         let metadata = receipt
             .modules
             .iter()
-            .flat_map(|module| &module.groups)
+            .flat_map(|module| module.groups.iter())
             .flat_map(|group| &group.globals)
             .chain(receipt.targets.values().flatten())
             .map(|global| &global.owner);
@@ -15499,6 +15499,16 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
                 stage_root,
                 raw,
                 &prepared.prior,
+                program,
+                outputs
+                    .certified_products()
+                    .relative()
+                    .parent()
+                    .ok_or_else(|| failure("missing stage namespace"))?,
+                {
+                    use sha2::Digest;
+                    sha2::Sha256::digest(&self.source.evidence_bytes).into()
+                },
             )
             .inspect_err(|_| {
                 tracing::warn!(
@@ -15602,7 +15612,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
         );
         timing.advance("issue");
         let originals = crate::certified_products::CertifiedSegmentOriginals::issue(
-            program.reservation().plan().world(),
+            program,
             inputs.stage_primary.inputs().compiler_source_support(),
             original_inputs,
             admission,
@@ -28070,7 +28080,7 @@ mod tests {
         let sources = receipt
             .modules
             .iter()
-            .flat_map(|module| &module.groups)
+            .flat_map(|module| module.groups.iter())
             .flat_map(|group| &group.globals)
             .chain(receipt.targets.values().flatten())
             .map(|global| {
@@ -28187,7 +28197,7 @@ mod tests {
                     product_sha256: [0; 32],
                     source_sha256: [0; 32],
                     dependency_witness_sha256: [0; 32],
-                    groups: vec![],
+                    groups: Default::default(),
                     interface_requirements: BTreeMap::new(),
                 }],
                 targets: BTreeMap::new(),

@@ -11,10 +11,8 @@ import GHC.Unit.Module (Module)
 import GHC.Unit.Module.ModSummary (ModSummary)
 import Tidepool.ExecutionSchema
   ( SymbolIdentity, CertifiedGroupFor, NativeInputRow, NativeGroupKey, ModuleOwnerKey
-  , GroupOrdinal, Generation, Sha256Hex, ProjectedGroup, GlobalWitnessFor )
+  , Generation, Sha256Hex, ProjectedGroup, GlobalWitnessFor )
 import Tidepool.ExecutionEncode (ModuleProductEncoding)
-import Tidepool.ConstructorIdentity (IssuedConstructor)
-import qualified Tidepool.EffectSchema as Effect
 import Tidepool.FinalizedModuleArtifacts (FinalizedModuleArtifacts)
 import Tidepool.Timing (ProjectionObservation)
 import Tidepool.ExactScope
@@ -103,7 +101,6 @@ data AdmittedEmittedModule = AdmittedEmittedModule
   , emittedModulePackageBytes :: !BS.ByteString
   , emittedModuleCanonicalProof :: !(Maybe CanonicalInterfaceProof)
   , emittedModuleObservation :: !(Maybe ProjectionObservation)
-  , emittedModuleGroupMetadata :: !(Map.Map GroupOrdinal ([IssuedConstructor], [Effect.YieldSite]))
   }
 
 data CertifiedPackageOwner = CertifiedPackageOwner
@@ -155,7 +152,6 @@ data StageNativeInventory = StageNativeInventory
   , inventoryNativeModules :: !(Set.Set ModuleOwnerKey)
   , inventoryEmittedModules :: ![AdmittedEmittedModule]
   , inventoryFinalized :: !FinalizedModuleArtifacts
-  , inventoryGroupMetadata :: !(Map.Map NativeGroupKey ([IssuedConstructor], [Effect.YieldSite]))
   }
 
 data TargetOutputRoots

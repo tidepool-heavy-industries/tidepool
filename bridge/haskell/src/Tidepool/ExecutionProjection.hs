@@ -21,13 +21,13 @@ module Tidepool.ExecutionProjection
   , projectOriginalHomeModuleProductDemand
   , RawModuleProducts, projectRawOriginalHomeModuleProducts, forceRawModuleProducts
   , OriginalProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
-  , OriginalProjectionCache, newOriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, emptyOriginalProjectionCacheLike, originalProjectionRowRetention, copyOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches
+  , OriginalProjectionCache, newOriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, emptyOriginalProjectionCacheLike, originalProjectionRowOwner, originalProjectionRowRetention, copyOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches
   , inheritOriginalProjectionOwner, evictOriginalProjectionMatching, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts
   , rawOriginalProductOwner, rawOriginalProductBinders, rawOriginalProductDemands
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
-  , settledModuleProductRows, encodeSettledModuleProduct
+  , SettledModuleGroups, settledModuleProductRows, encodeSettledModuleProduct
   , preparedModuleProductOutcomes, preparedModuleProductEncodings, preparedModuleProductOmissions, preparedModuleProductConstructors, preparedModuleProductYieldSites, preparedModuleProductGroupMetadata, preparedModuleProductReplyWork
   , closeUnavailableOriginalGroups, closeUnavailableOriginalModules
   , PreparedProjection
@@ -474,6 +474,9 @@ newOriginalProjectionCache = OriginalProjectionCache Nothing <$> newMVar Map.emp
 emptyOriginalProjectionCacheLike :: OriginalProjectionCache -> IO OriginalProjectionCache
 emptyOriginalProjectionCacheLike (OriginalProjectionCache store _) = OriginalProjectionCache store <$> newMVar Map.empty
 
+originalProjectionRowOwner :: OriginalProjectionCache -> Maybe ExactInputOwner
+originalProjectionRowOwner (OriginalProjectionCache owner _) = owner
+
 originalProjectionRowRetention :: OriginalProjectionCache -> IO (Int,Integer,Integer)
 originalProjectionRowRetention (OriginalProjectionCache owner _) = maybe (pure (0,0,0)) moduleRowRetention owner
 
@@ -772,14 +775,12 @@ settleOriginalHomeModuleProductsWithoutOwners env externalBinders withdrawn rows
       originalRows = [(rawOriginalProductOwner raw, outcomes)
         | raw <- rows, rawOriginalProductOwner raw `Set.notMember` withdrawn
         , Just outcomes <- [rawOriginalProductGroups raw]]
-      rowsByOwner = Map.fromList originalRows
       groupOwners = Map.fromList
         [(symbol, (owner, ordinal)) | (owner, outcomes) <- originalRows
           , (ordinal, symbols, _) <- outcomes, symbol <- symbols]
       failedBinders = Set.fromList
         [symbol | (_, outcomes) <- originalRows
           , (_, symbols, Left _) <- outcomes, symbol <- symbols]
-      knownBinders = Set.union externalBinders (Map.keysSet groupOwners)
       dependencies = Map.fromList
         [((owner, projectedOriginalOrdinal projected), Set.fromList
             [globalIdentity global | global <- projectedGlobals (projectedBody projected)
@@ -787,17 +788,21 @@ settleOriginalHomeModuleProductsWithoutOwners env externalBinders withdrawn rows
           | (owner, outcomes) <- originalRows, (_, _, Right evidence) <- outcomes
           , let projected = projectedGroupWire evidence]
       unavailableHomeReferences = Set.filter
-        (\identity -> isHome (symbolOwner identity) && identity `Set.notMember` knownBinders)
+        (\identity -> isHome (symbolOwner identity)
+          && identity `Set.notMember` externalBinders && Map.notMember identity groupOwners)
         (Set.unions [rawOriginalProductDemands raw | raw <- rows
           , rawOriginalProductOwner raw `Set.notMember` withdrawn])
       blockedHome = closeUnavailableOriginalGroups dependencies groupOwners unavailableHomeReferences
-      blocked = closeUnavailableOriginalGroups dependencies groupOwners
-        (Set.union failedBinders unavailableHomeReferences)
-      initialUnavailableOwners = Set.fromList
-        [owner | (owner, _) <- Set.toList blockedHome, Map.member owner rowsByOwner]
-      unavailableOwners = closeUnavailableOriginalModules dependencies groupOwners
-        (Set.fromList [(owner, ordinal) | owner <- Set.toList initialUnavailableOwners
-          , (_, (owner', ordinal)) <- Map.toList groupOwners, owner' == owner])
+      blocked
+        | Set.null failedBinders = blockedHome
+        | otherwise = closeUnavailableOriginalGroups dependencies groupOwners
+            (Set.union failedBinders unavailableHomeReferences)
+      unavailableOwners
+        | Set.null blockedHome = Set.empty
+        | otherwise =
+            let affected = Set.map fst blockedHome
+                seeds = Set.fromList [key | key@(owner,_) <- Map.elems groupOwners, Set.member owner affected]
+            in closeUnavailableOriginalModules dependencies groupOwners seeds
       finish raw | rawOriginalProductOwner raw `Set.member` withdrawn =
         (rawOriginalProductOwner raw, Left (UnavailableOriginalHomeDependencies
           (Set.toAscList (rawOriginalProductBinders raw))), [])
@@ -854,23 +859,24 @@ preparedModuleProductReplyWork (PreparedModuleProducts outcomes) =
 preparedModuleProductEncodings :: PreparedModuleProducts
   -> [(Module, Either ProjectionError [ProjectedGroupEncoding])]
 preparedModuleProductEncodings products =
-  [(owner, maybe [] encodings <$> outcome) | (owner,outcome) <- settledModuleProductRows products]
-  where
-    encodings (SettledModuleGroups _ _ groups) = groups
+  [(owner, maybe [] settledEncodings <$> outcome) | (owner,outcome) <- settledModuleProductRows products]
 
 -- Constructed exclusively from the settlement that selected these groups.
-data SettledModuleGroups = SettledModuleGroups Module (Maybe RawModuleProducts) [ProjectedGroupEncoding]
+data SettledModuleGroups = SettledModuleGroups Module (Maybe RawModuleProducts) [ProjectedGroupEvidence]
+
+settledEncodings :: SettledModuleGroups -> [ProjectedGroupEncoding]
+settledEncodings (SettledModuleGroups _ _ groups) = map projectedGroupEncoding groups
 
 settledModuleProductRows :: PreparedModuleProducts -> [(Module, Either ProjectionError (Maybe SettledModuleGroups))]
 settledModuleProductRows (PreparedModuleProducts outcomes) =
   [(owner, select owner origin <$> outcome) | (owner,outcome,_,origin) <- outcomes]
   where
     select _ _ [] = Nothing
-    select owner origin groups = Just (SettledModuleGroups owner origin (map projectedGroupEncoding groups))
+    select owner origin groups = Just (SettledModuleGroups owner origin groups)
 
 encodeSettledModuleProduct :: Maybe OriginalProjectionCache -> SettledModuleGroups -> ArtifactBytes
   -> IO (Bool, ModuleProductEncoding, IO ())
-encodeSettledModuleProduct cache (SettledModuleGroups owner origin groups) interface =
+encodeSettledModuleProduct cache selected@(SettledModuleGroups owner origin _) interface =
   case (cache,origin) of
     (Just (OriginalProjectionCache (Just inputs) _), Just raw) -> do
       token <- evaluate raw >>= makeStableName
@@ -892,6 +898,7 @@ encodeSettledModuleProduct cache (SettledModuleGroups owner origin groups) inter
     name = Text.pack (moduleNameString (moduleName owner))
     key = (unit,name)
     bytes = artifactBytes interface
+    groups = settledEncodings selected
 
 preparedModuleProductOmissions :: PreparedModuleProducts
   -> [(Module, [OriginalGroupOmission])]
@@ -946,20 +953,20 @@ preparedModuleProductYieldSites (PreparedModuleProducts outcomes) = do
   either (Left . InvalidPreparedIdentity . ("conflicting original site metadata: " <>) . Text.pack . show)
     Right (Effect.mergeYieldSites selected)
 
--- | Keep the metadata at the same original-group boundary as its executable
--- body. Aggregate validation still checks conflicts across the fresh inventory.
-preparedModuleProductGroupMetadata :: PreparedModuleProducts
-  -> Either ProjectionError (Map (Text, Text, Word) ([IssuedConstructor], [Effect.YieldSite]))
-preparedModuleProductGroupMetadata products@(PreparedModuleProducts outcomes) = do
+-- Validate all settled groups together. Only the very selections used to
+-- encode admitted module rows contribute metadata to publication.
+preparedModuleProductGroupMetadata :: PreparedModuleProducts -> [SettledModuleGroups]
+  -> Either ProjectionError [(PriorHomeGroup, ([IssuedConstructor], [Effect.YieldSite]))]
+preparedModuleProductGroupMetadata products selected = do
   _ <- preparedModuleProductConstructors products
   _ <- preparedModuleProductYieldSites products
-  pure (Map.fromList
-    [ ((unit, name, fromIntegral (projectedOriginalOrdinal (projectedGroupWire evidence))),
+  pure
+    [ ((unit, name, Nothing, fromIntegral (projectedOriginalOrdinal (projectedGroupWire evidence))),
         (projectedGroupConstructors evidence, projectedGroupYieldSites evidence))
-    | (owner, Right groups, _, _) <- outcomes
+    | SettledModuleGroups owner _ groups <- selected
     , let unit = Text.pack (unitString (moduleUnit owner))
           name = Text.pack (moduleNameString (moduleName owner))
-    , evidence <- groups ])
+    , evidence <- groups ]
 
 -- | Find every projected original group that transitively imports an
 -- unavailable original binder. Dependency edges are identities emitted by
@@ -967,47 +974,42 @@ preparedModuleProductGroupMetadata products@(PreparedModuleProducts outcomes) = 
 closeUnavailableOriginalGroups
   :: Ord key => Map key (Set SymbolIdentity) -> Map SymbolIdentity key
   -> Set SymbolIdentity -> Set key
-closeUnavailableOriginalGroups dependencies owners unavailable = go (Set.toList initial) initial
+closeUnavailableOriginalGroups dependencies owners unavailable
+  | Set.null unavailable = Set.empty
+  | otherwise = closeOriginalDependants id dependencies owners initial
   where
-    dependants = Map.fromListWith Set.union
-      [ (symbol, Set.singleton group)
-      | (group, symbols) <- Map.toList dependencies
-      , symbol <- Set.toList symbols ]
-    symbolsByGroup = Map.fromListWith Set.union
-      [(group, Set.singleton symbol) | (symbol, group) <- Map.toList owners]
     initial = Set.union
       (Set.fromList (mapMaybe (`Map.lookup` owners) (Set.toList unavailable)))
       (Set.fromList
         [group | (group, symbols) <- Map.toList dependencies
-        , not (Set.null (symbols `Set.intersection` unavailable))])
-    go [] blocked = blocked
-    go (group : pending) blocked =
-      let referenced = Map.findWithDefault Set.empty group symbolsByGroup
-          next = Set.unions
-            [Map.findWithDefault Set.empty symbol dependants | symbol <- Set.toList referenced]
-          fresh = next `Set.difference` blocked
-      in go (Set.toList fresh ++ pending) (blocked `Set.union` fresh)
+        , not (Set.disjoint symbols unavailable)])
 
 -- A module-level product is atomic. Once one of its groups makes the module
 -- unavailable, consumers of any sibling binder must also miss that owner.
 closeUnavailableOriginalModules
-  :: (Ord owner, Ord ordinal)
+  :: Ord owner
   => Map (owner, ordinal) (Set SymbolIdentity)
   -> Map SymbolIdentity (owner, ordinal)
   -> Set (owner, ordinal)
   -> Set owner
-closeUnavailableOriginalModules dependencies owners initial = go initialModules
+closeUnavailableOriginalModules dependencies owners initial =
+  closeOriginalDependants fst dependencies owners (Set.map fst initial)
+
+-- Resolve each inter-group edge once at the requested granularity. Projecting
+-- both ends to the module makes withdrawal of siblings implicit in the walk.
+closeOriginalDependants :: Ord key => (group -> key) -> Map group (Set SymbolIdentity)
+  -> Map SymbolIdentity group -> Set key -> Set key
+closeOriginalDependants project dependencies owners initial = go (Set.toList initial) initial
   where
-    initialModules = Set.fromList [owner | (owner, _) <- Set.toList initial]
-    bindersByModule = Map.fromListWith Set.union
-      [(owner, Set.singleton symbol) | (symbol, (owner, _)) <- Map.toList owners]
-    go modules =
-      let unavailable = Set.unions
-            [Map.findWithDefault Set.empty owner bindersByModule | owner <- Set.toList modules]
-          blocked = closeUnavailableOriginalGroups dependencies owners unavailable
-          dependentModules = Set.fromList [owner | (owner, _) <- Set.toList blocked]
-          expanded = modules `Set.union` dependentModules
-      in if expanded == modules then modules else go expanded
+    dependants = Map.fromListWith Set.union
+      [(project source, Set.singleton (project consumer))
+      | (consumer, symbols) <- Map.toList dependencies
+      , symbol <- Set.toList symbols
+      , Just source <- [Map.lookup symbol owners]]
+    go [] blocked = blocked
+    go (key : pending) blocked =
+      let fresh = Map.findWithDefault Set.empty key dependants `Set.difference` blocked
+      in go (Set.toList fresh ++ pending) (blocked `Set.union` fresh)
 
 projectPreparedModuleGroupsSelected :: ProjectionContext -> PreparedModule
   -> Maybe (Set Word32) -> Either ProjectionError [ProjectedGroup]

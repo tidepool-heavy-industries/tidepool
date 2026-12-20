@@ -20,6 +20,7 @@ module Tidepool.ExactScope
   , canonicalProofMatchesOwner
   , scopeIncludePaths
   , lookupModuleRowDonor, publishModuleRowDonor, moduleRowRetention
+  , SupportEncodingKey, reuseSupportEncoding
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner
   , InputRetentionLimits, optionalInputByteLimit, originalImageCountLimit
   , exactInputRetentionLimits, commitWorldInputRetention
@@ -105,6 +106,7 @@ import Tidepool.CheckedCell
   , validateCheckedTypeWitnessBytes )
 import System.Mem.StableName (StableName, eqStableName)
 import Tidepool.ExecutionEncode (ModuleProductDonor, moduleProductDonorCharge)
+import qualified Tidepool.ExecutionSchema as Schema
 import Tidepool.ExecutionSchema
   ( SymbolIdentity(..), ProjectedGroup(..), ProjectedGroupBody(..), GlobalDecl(..) )
 import Tidepool.ModuleCandidates
@@ -509,44 +511,107 @@ newExactInputOwner = do
   -- RSS admission/rotation continues to own total GHC residency.
   let limit = min allowance retention
   ExactInputOwner limit <$> newMVar (RetainedOriginalInputs [] decoder emptyDecodedOriginalFacts 0
-    (RowEntries limit 0 0 Map.empty Map.empty))
+    (RowEntries limit 0 0 Map.empty Map.empty Nothing))
 
 -- The input owner retains row bytes only in the space left by World backing
 -- and original images. Stable names do not keep their GHC referents alive.
 type RowOwner = (T.Text,T.Text)
 data HeldRow = forall a. HeldRow !(StableName a) !ModuleProductDonor !Integer
 data RowEntries = RowEntries !Integer !Integer !Integer !(Map.Map RowOwner HeldRow) !(Map.Map Integer RowOwner)
+  !(Maybe HeldSupport)
+
+-- Only the neutral encoding lives here. The worker still resolves every
+-- reference for this preparation before comparing the complete ordered key.
+type SupportEncodingKey =
+  [((T.Text,T.Text,T.Text,T.Text,[(T.Text,T.Text,T.Text)]),
+    [(Word,[Schema.GlobalWitnessFor WorldOriginalReference],Maybe BS.ByteString)])]
+data HeldSupport = HeldSupport !SupportEncodingKey !ArtifactBytes !Integer
+
+-- Charge every occurrence including repeated references, list cells, boxed
+-- coordinates and up to four UTF-8 bytes per character. Traversing each field
+-- here also detaches lazy projections from the compiler environment.
+supportKeyCharge :: SupportEncodingKey -> Maybe Integer
+supportKeyCharge = foldM chargeModule 2048
+  where
+    text value = 64 + 4 * toInteger (T.length value)
+    chargeModule total ((unit,name,source,iface,requirements),groups) =
+      let cost = foldl' (\n (u,m,s) -> n + 96 + text u + text m + text s)
+            (total + 128 + text unit + text name + text source + text iface) requirements
+      in cost `seq` foldM chargeGroup cost groups
+    chargeGroup total (ordinal,globals,metadata) =
+      let cost = total + 160 + maybe 0 (toInteger . BS.length) metadata
+      in ordinal `seq` cost `seq` foldM chargeWitness cost globals
+    chargeWitness total (Schema.NativeInputRow (SymbolIdentity u m ns ident parent) rep signature _ owner) = do
+      edge <- case owner of
+        Schema.SourceOwner unit name Nothing ordinal -> ordinal `seq` Just (text unit + text name)
+        Schema.PackageOwner unit name seal -> Just (text unit + text name + text seal)
+        _ -> Nothing
+      let cost = total + 256 + text u + text m + text ns + text ident + maybe 0 text parent
+            + edge + chargeRep rep + maybe 0 chargeSignature signature
+      cost `seq` Just cost
+    chargeSignature (Schema.Signature args result) = 96 + reps args + case result of
+      Schema.Returns results -> reps results
+      _ -> 0
+    reps = foldl' (\n rep -> n + chargeRep rep) 0
+    chargeRep rep = case rep of
+      Schema.IntRep width -> width `seq` 64
+      Schema.WordRep width -> width `seq` 64
+      Schema.FloatRep width -> width `seq` 64
+      _ -> 64
+
+reuseSupportEncoding :: Maybe ExactInputOwner -> SupportEncodingKey -> ArtifactBytes
+  -> IO (Bool,ArtifactBytes)
+reuseSupportEncoding Nothing _ fresh = pure (False,fresh)
+reuseSupportEncoding (Just (ExactInputOwner _ ref)) key fresh = do
+  RetainedOriginalInputs _ _ _ _ (RowEntries _ _ _ _ _ held) <- readMVar ref
+  case held of
+    Just (HeldSupport previous body _) | key == previous -> pure (True,body)
+    _ -> do
+      -- Never evaluate a new encoding or traverse a key under the owner lock.
+      forM_ (supportKeyCharge key) $ \keyBytes -> do
+        charge <- evaluate (keyBytes + toInteger (BS.length (artifactBytes fresh)))
+        modifyMVarMasked ref $ \current@(RetainedOriginalInputs images decoder facts world
+            (RowEntries allowance used next rows fifo old)) -> do
+          let rowBytes = used - maybe 0 (\(HeldSupport _ _ size) -> size) old
+          if rowBytes + charge > allowance then pure (current,()) else do
+            let updated = RowEntries allowance (rowBytes + charge) next rows fifo
+                  (Just (HeldSupport key fresh charge))
+            inputs <- evaluate (RetainedOriginalInputs images decoder facts world updated)
+            pure (inputs,())
+      pure (False,fresh)
 
 moduleRowRetention :: ExactInputOwner -> IO (Int,Integer,Integer)
 moduleRowRetention (ExactInputOwner _ ref) = do
-  RetainedOriginalInputs _ _ _ _ (RowEntries available used _ rows _) <- readMVar ref
+  RetainedOriginalInputs _ _ _ _ (RowEntries available used _ rows _ _) <- readMVar ref
   pure (Map.size rows,used,available)
 
 lookupModuleRowDonor :: ExactInputOwner -> RowOwner -> StableName a -> IO (Maybe ModuleProductDonor)
 lookupModuleRowDonor (ExactInputOwner _ ref) owner token = do
-  RetainedOriginalInputs _ _ _ _ (RowEntries _ _ _ rows _) <- readMVar ref
+  RetainedOriginalInputs _ _ _ _ (RowEntries _ _ _ rows _ _) <- readMVar ref
   pure $ case Map.lookup owner rows of
     Just (HeldRow old donor _) | eqStableName token old -> Just donor
     _ -> Nothing
 
 removeRow :: RowOwner -> RowEntries -> RowEntries
-removeRow owner entries@(RowEntries allowance used next rows fifo) = case Map.lookup owner rows of
+removeRow owner entries@(RowEntries allowance used next rows fifo held) = case Map.lookup owner rows of
   Nothing -> entries
   Just (HeldRow _ donor age) -> RowEntries allowance (used - moduleProductDonorCharge donor) next
-    (Map.delete owner rows) (Map.delete age fifo)
+    (Map.delete owner rows) (Map.delete age fifo) held
 
 trimRows :: Integer -> RowEntries -> RowEntries
-trimRows allowance entries@(RowEntries _ used next rows fifo)
+trimRows allowance entries@(RowEntries _ used next rows fifo held)
+  | used > allowance, Just (HeldSupport _ _ charge) <- held =
+      trimRows allowance (RowEntries allowance (used - charge) next rows fifo Nothing)
   | used > allowance, Just (_,oldest) <- Map.lookupMin fifo = trimRows allowance (removeRow oldest entries)
-  | otherwise = RowEntries allowance used next rows fifo
+  | otherwise = RowEntries allowance used next rows fifo held
 
 publishModuleRowDonor :: ExactInputOwner -> RowOwner -> StableName a -> ModuleProductDonor -> IO ()
 publishModuleRowDonor (ExactInputOwner _ ref) owner token donor = modifyMVarMasked ref $
-  \previous@(RetainedOriginalInputs images decoder facts world entries@(RowEntries allowance _ _ _ _)) ->
+  \previous@(RetainedOriginalInputs images decoder facts world entries@(RowEntries allowance _ _ _ _ _)) ->
     if charge > allowance then pure (previous,()) else do
-      let RowEntries _ used next rows fifo = trimRows (allowance-charge) (removeRow owner entries)
+      let RowEntries _ used next rows fifo held = trimRows (allowance-charge) (removeRow owner entries)
           updated = RowEntries allowance (used+charge) (next+1)
-            (Map.insert owner (HeldRow token donor next) rows) (Map.insert next owner fifo)
+            (Map.insert owner (HeldRow token donor next) rows) (Map.insert next owner fifo) held
       nextInputs <- evaluate (RetainedOriginalInputs images decoder facts world updated)
       pure (nextInputs,())
   where charge = moduleProductDonorCharge donor
@@ -1778,7 +1843,7 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
               retainedContent = unionContent settled
               bytesRetained = capturedOriginalContentBytes retainedContent
               bytesBefore = capturedOriginalContentBytes (unionContent candidates)
-              settledDonors@(RowEntries _ donorBytes _ _ _) = trimRows (retentionLimit - worldBytes - bytesRetained) donors
+              settledDonors@(RowEntries _ donorBytes _ _ _ _) = trimRows (retentionLimit - worldBytes - bytesRetained) donors
           emitCount timing "original_inputs.retained_encoded_bytes" bytesRetained
           emitCount timing "original_inputs.evicted_encoded_bytes" (bytesBefore - bytesRetained)
           emitCount timing "original_inputs.live_request_encoded_bytes" (requestInputBytes originals)

@@ -101,9 +101,9 @@ import Tidepool.ExecutionEncode
   , projectedGroupEncodingInput )
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), PreparedModuleProducts, OriginalGroupOmission(..)
-  , preparedModuleProductGroupMetadata, settledModuleProductRows, encodeSettledModuleProduct, preparedModuleProductOmissions, resolveTextPackageUnit
+  , preparedModuleProductGroupMetadata, SettledModuleGroups, settledModuleProductRows, encodeSettledModuleProduct, preparedModuleProductOmissions, resolveTextPackageUnit
   , rawOriginalProductOwner
-  , OriginalProjectionCache, newOriginalProjectionCache, originalProjectionRowRetention, projectCachedOriginalHomeModuleProducts
+  , OriginalProjectionCache, newOriginalProjectionCache, originalProjectionRowOwner, originalProjectionRowRetention, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts
   , rawOriginalProductDemands
   , rawProjectionObservation, observeRawOriginalGroupWork
@@ -788,8 +788,9 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
               (settleOriginalHomeModuleProductsWithoutOwners environment
                 (preparedExternalBinders selectedContext) withheld raw)}
             Just _ -> selectedContext
-      (availability,products,publishRowDonors) <- admitModuleProducts originalInterfaces admittedContext
+      (availability,admittedRows,publishRowDonors) <- admitModuleProducts originalInterfaces admittedContext
         (finalizedLocalAdmissions finalized) (pprProductInterfaces prepared) (pprPackageImports prepared)
+      let (products,selectedGroups) = unzip admittedRows
       when (isJust (preparedStageInputs admittedContext)) $
         validateWorldRowSizes (map originalProductEncoding products)
       reconciled <- either (ioError . userError) pure (reconcileOriginalProducts
@@ -800,23 +801,15 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
         (preparedPriorOriginalProducts productContext)
       externalNames <- mergeOriginalBindings priorNames (pprOriginalBindings prepared)
       groupMetadata <- either (fail . show) pure
-        (preparedModuleProductGroupMetadata (preparedProductInventory admittedContext))
-      let admittedGroups = Set.fromList
-            [(unit,name,fromIntegral (projectedOriginalOrdinal group))
-            | product <- products
-            , let (unit,name,_,groups) = moduleProductInput (originalProductEncoding product)
-            , group <- groups]
-      sealedMetadata <- fmap Map.fromList $ forM (Set.toAscList admittedGroups) $ \coordinate@(unit,name,ordinal) -> do
-        (constructors,sites) <- maybe
-          (fail ("admitted original group lacks its compiler metadata: " ++ show coordinate)) pure
-          (Map.lookup coordinate groupMetadata)
+        (preparedModuleProductGroupMetadata (preparedProductInventory admittedContext) selectedGroups)
+      sealedMetadata <- fmap Map.fromList $ forM groupMetadata $ \(coordinate,(constructors,sites)) -> do
         sealedSites <- forM sites $ \site -> do
           witnesses <- forM (Effect.ysInputTypeWitnesses site) $ \witness ->
             maybe (pure Nothing) (sealCheckedTypeWitness originalInterfaces) witness
           pure site { Effect.ysInputTypeWitnesses = witnesses }
-        pure ((unit,name,Nothing,ordinal),(constructors,sealedSites))
+        pure (coordinate,(constructors,sealedSites))
       nativeInventory <- sealAdmittedNativeInventory prepared admittedContext finalized
-        products sealedMetadata >>= either throwIO pure
+        products >>= either throwIO pure
       publishRowDonors
       let inventory = CurrentOriginalInventory
             { currentOriginalAvailability = availability
@@ -835,9 +828,8 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
 -- exact destination instead of passing through that index again.
 sealAdmittedNativeInventory :: PreparedPipelineResult -> PreparedProductContext -> FinalizedModuleArtifacts
   -> [ObservedOriginalProduct]
-  -> Map.Map PriorHomeGroup ([IssuedConstructor], [Effect.YieldSite])
   -> IO (Either NativeInventoryError NativeInventory.StageNativeInventory)
-sealAdmittedNativeInventory prepared context finalized products metadata = do
+sealAdmittedNativeInventory prepared context finalized products = do
   worldIdentity <- traverse worldStageProductIdentity (preparedStageInputs context)
   let identityDigests = case worldIdentity of
         Just identity -> Just (worldProductIdentityDigests identity)
@@ -929,10 +921,6 @@ sealAdmittedNativeInventory prepared context finalized products metadata = do
         Just group | identity `elem` NativeInventory.admittedGroupBinders group -> Right ()
         _ -> Left (NativeInventoryMissingGroup key)
       _ -> Right ()
-    typedMetadata <- fmap Map.fromList $ forM (Map.toAscList metadata) $ \(coordinate,value) -> do
-      key <- nativeKey coordinate
-      unless (Map.member key groups) (Left (NativeInventoryMissingGroup key))
-      pure (key,value)
     pure NativeInventory.StageNativeInventory
       { NativeInventory.inventoryInputBasis = basis
       , NativeInventory.inventoryGroups = groups
@@ -943,7 +931,6 @@ sealAdmittedNativeInventory prepared context finalized products metadata = do
           (map NativeInventory.emittedModuleOwner emitted ++ map moduleKey (Map.keys (NativeInventory.inputBasisImportedModules basis)))
       , NativeInventory.inventoryEmittedModules = emitted
       , NativeInventory.inventoryFinalized = finalized
-      , NativeInventory.inventoryGroupMetadata = typedMetadata
       }
   where
     env = prHscEnv (pprPipelineResult prepared)
@@ -965,14 +952,9 @@ sealAdmittedNativeInventory prepared context finalized products metadata = do
       <$> (Just <$> shape (Execution.parseSha256Hex version)) <*> shape (Execution.parseSha256Hex iface)
       <*> shape (Execution.parseSha256Hex native)
     emittedModule identityDigests (ObservedOriginalProduct encoding packages observation) = do
-      let (unit,name,interfaceBytes,groups) = moduleProductInput encoding
+      let (unit,name,interfaceBytes,_) = moduleProductInput encoding
           owner = mkModule (stringToUnit (T.unpack unit)) (mkModuleName (T.unpack name))
           retained = Map.lookup owner (preparedRetainedOriginals context)
-      rows <- fmap Map.fromList $ forM groups $ \group -> do
-        let ordinal = projectedOriginalOrdinal group
-        value <- maybe (Left (NativeInventoryBackingFailure "emitted group lost its sealed compiler metadata")) Right
-          (Map.lookup (unit,name,Nothing,fromIntegral ordinal) metadata)
-        pure (Execution.groupOrdinal ordinal,value)
       let dependencies = preparedFreshDependencies prepared
           readyDependencies = dependencies {dependencyModules =
             [if dependencyModuleUnit node == T.unpack unit && dependencyModuleName node == T.unpack name
@@ -989,7 +971,7 @@ sealAdmittedNativeInventory prepared context finalized products metadata = do
         <*> shape (Execution.parseSha256Hex (T.pack (shaHex packages)))
       pure (NativeInventory.AdmittedEmittedModule (Execution.ModuleOwnerKey unit name)
         (if isJust retained then NativeInventory.RecoveredHomeModule else NativeInventory.CurrentHomeModule)
-        encoding seals packages (admittedOriginalProof <$> retained) observation rows)
+        encoding seals packages (admittedOriginalProof <$> retained) observation)
     insertCurrent key known identity
       | Map.member identity known = Left (NativeInventoryBinderConflict identity)
       | otherwise = Right (Map.insert identity (NativeInventory.NativeHomeBinding key) known)
@@ -1755,7 +1737,21 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
           priorContext = case previousContext of
             Nothing -> Nothing
             Just (StagedOriginalProducts previous _ _ _ _) -> certifiedTargetContext previous
-      certified <- encodeCertifiedOriginalProductsWithPrior fileOffer outDir priorContext (Just originalInterfaces)
+      identity <- traverse worldStageProductIdentity (preparedStageInputs =<< issued)
+      let target = tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
+          targetKey = (T.pack (unitString (moduleUnit target)),T.pack (moduleNameString (moduleName target)))
+          cache = originalProjectionRowOwner =<< (preparedRowCache =<< issued)
+          issuer = fmap (\world -> (cache,targetKey,supportVersions (fst (worldProductIdentityDigests world)))) identity
+          supportVersions producer seal members =
+            let bodies = Map.fromList [((u,n),(iface,encoding,productPackages Map.! (T.unpack u,T.unpack n)))
+                  | encoding <- freshProducts, let (u,n,iface,_) = moduleProductInput encoding]
+                context = SHA256.hash (BS.concat ("Tidepool World support v1\0" : seal :
+                  concat [[moduleProductDigest body,SHA256.hash packages]
+                    | (owner,_) <- members, let (_,body,packages) = bodies Map.! owner]))
+            in Map.fromList [(key,T.pack (productVersionFromDigests producer context
+                  (T.unpack u) (T.unpack n) (T.unpack source) iface (moduleProductBytes body) packages))
+                | (key@(u,n),source) <- members, let (iface,body,packages) = bodies Map.! key]
+      certified <- encodeCertifiedOriginalProductsWithPrior issuer fileOffer outDir priorContext (Just originalInterfaces)
         [(path,artifactDigestBytes body) | (path,body) <- packageWrites]
         capturedPackages packageLinks (pprOriginalReferences prepared) kind
         (Map.fromList [((unit,name,ordinal),sites)
@@ -1832,7 +1828,7 @@ admitModuleProducts :: OriginalInterfaceArtifacts -> PreparedProductContext
   -> Map.Map ModuleName ModIface
   -> Map.Map ModuleName PackageImportEvidence
   -> IO (Map.Map (String, String) ProductAvailability,
-         [ObservedOriginalProduct], IO ())
+         [(ObservedOriginalProduct, SettledModuleGroups)], IO ())
 admitModuleProducts originalInterfaces productContext finalized interfaces packageRoots = do
   let inventory = preparedProductInventory productContext
   timing <- readTimingEnabled
@@ -1918,7 +1914,7 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
             case filter ((== owner) . rawOriginalProductOwner) raw of
               [selected] -> rawProjectionObservation selected
               _ -> Nothing
-      pure (key, ProductReady, Just (ObservedOriginalProduct encoded sidecar observation,reused,publish))
+      pure (key, ProductReady, Just ((ObservedOriginalProduct encoded sidecar observation,groups),reused,publish))
 
 -- Interface-only captures emit the same valid inventory framing with no native
 -- rows. Product absence never prevents retaining the actual finalization.

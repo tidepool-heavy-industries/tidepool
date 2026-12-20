@@ -13,7 +13,7 @@ import Tidepool.CompilerRequest
   , PreparedArtifactOutput(..), paProgram, paPackageTarget )
 import Tidepool.ExtractRequest ( AdmittedWorkerRequest, admitWorkerRequest, WorkerRequest,RequestField(..), workerArgv, workerRequestFromArgv)
 
-import Tidepool.ExactScope (newExactInputOwner, commitWorldInputRetention, optionalInputByteLimit, exactInputRetentionLimits)
+import Tidepool.ExactScope (newExactInputOwner, commitWorldInputRetention, optionalInputByteLimit, exactInputRetentionLimits, reuseSupportEncoding, moduleRowRetention)
 import Tidepool.ArtifactBytes (captureArtifactBytes, artifactSha256, artifactBytes)
 import Tidepool.RequestInputs (captureRequestInputTokens, transferRequestInputBodies)
 import Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..))
@@ -4064,6 +4064,36 @@ historicalOriginalResolutionAlternatives work = do
         other -> fail ("changed Original destination must fail artifact correspondence: " ++ show (fmap (const ()) other))
     _ -> fail "issued Original resolution changed its wire shape"
 
+-- A matching graph must avoid demanding the fresh encoding. Changes to an
+-- edge or to site metadata remain visible even under an identical interface.
+supportEncodingRetention :: IO ()
+supportEncodingRetention = do
+  owner <- newExactInputOwner
+  let hold = reuseSupportEncoding (Just owner)
+      key target sites =
+        [(("main","A","source","iface",[("main","B","seal")]),
+          [(0,[NativeInputRow (SymbolIdentity "main" "B" "value" "f" Nothing)
+              LiftedRefRep Nothing GuaranteedEvaluated (SourceOwner "main" "B" Nothing target)],sites)])]
+      initial = key 0 Nothing
+      original = captureArtifactBytes "first"
+      changed = captureArtifactBytes "later"
+      allowance = optionalInputByteLimit (exactInputRetentionLimits owner)
+      require label expected action = do
+        actual <- action
+        unless (actual == expected) (fail ("support encoding retention: " ++ label))
+  require "cold" (False,original) (hold initial original)
+  (_,charged,_) <- moduleRowRetention owner
+  unless (charged > toInteger (BS.length (artifactBytes original)) && charged <= allowance)
+    (fail "support encoding omitted key charge")
+  require "hit" (True,original) (hold initial (error "fresh encoding demanded on hit"))
+  require "changed edge" (False,changed) (hold (key 1 Nothing) changed)
+  require "changed metadata" (False,original) (hold (key 1 (Just "site")) original)
+  require "replacement" (False,original) (hold initial original)
+  commitWorldInputRetention owner allowance (pure ())
+  require "eviction" (False,changed) (hold initial changed)
+  require "zero residual" (False,changed) (hold initial changed)
+  require "released charge" (0,0,0) (moduleRowRetention owner)
+
 originalProjectionProducts :: IO ()
 originalProjectionProducts = withScratch $ \work ->
   withRootedCompilerEnvironment work $ withQuietStdout $
@@ -4078,6 +4108,7 @@ originalProjectionProducts = withScratch $ \work ->
 originalProjectionProductsWithRequest :: CompilerScope -> FilePath -> BoundCompilerRequest -> IO ()
 originalProjectionProductsWithRequest compiler work request = do
   originalGraphClosureProperties
+  supportEncodingRetention
   let identity :: String -> String -> String -> SymbolIdentity
       identity unit moduleName' occurrence =
         SymbolIdentity (T.pack unit) (T.pack moduleName') (T.pack "value") (T.pack occurrence) Nothing

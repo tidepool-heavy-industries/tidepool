@@ -702,7 +702,13 @@ share the native thin writer and emit no prepared products or source compilation
 ## Compiler-issued execution recipes
 
 `TPCERT` uses version 13 for data-only targets and version 14 for native
-targets with typed sites. The variants identify ordinary products, live segment
+targets with typed sites. Version 15 factors a closed World support table
+into a digest-named common file with independent witness indices. Its fresh rows
+leave the manifest and dependency fields empty for the receiving stage to bind.
+The stage retains the actual target and current source evidence. Both physical
+delivery and a file offer use the same certificate. See
+[compiler work and authority](../../docs/compiler-work-map.md).
+The variants identify ordinary products, live segment
 originals, and segment items. A live originals receipt commits to the ordered
 module manifest even when the stage issues no new module. `CurrentOriginalInventory` emits immutable modules, native
 groups, package availability, captured finalization and execution recipes once

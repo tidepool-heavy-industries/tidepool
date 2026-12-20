@@ -228,6 +228,26 @@ impl CertifiedRecoveryProduct {
         self
     }
 
+    /// Borrow the immutable proof only. A receiving compilation supplies its own
+    /// canonical interface and completed-source observation.
+    pub(crate) fn acquire_support_facts(
+        facts: &Arc<OriginalFacts>,
+        current: &crate::certified_products::CertifiedModuleInterface,
+        admission: crate::certified_products::OriginalSourceAdmission,
+    ) -> Option<Self> {
+        if facts.bytes.execution_source.is_some()
+            || facts.canonical() != current.facts()
+            || !admission.matches(&facts.bytes.owner, current)
+        {
+            return None;
+        }
+        Some(Self {
+            facts: Arc::clone(facts),
+            admission: OriginalAdmission::Fresh(admission),
+            module_interface: current.clone().with_facts(Arc::clone(facts.canonical())),
+        })
+    }
+
     /// The certifier supplies the actual completed observation for this owner.
     pub(crate) fn from_source_admission(
         mut product: Self,

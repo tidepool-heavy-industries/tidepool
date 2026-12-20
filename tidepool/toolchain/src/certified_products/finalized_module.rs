@@ -1729,7 +1729,7 @@ mod tests {
             skinny_iface_sha256: original.interface_sha256(),
             product_sha256: [10; 32],
             dependency_witness_sha256: sha(original.certificate_bytes()),
-            groups: vec![],
+            groups: Default::default(),
             interface_requirements: requirements.clone(),
         };
         let validate = |original: &CertifiedModuleInterface,

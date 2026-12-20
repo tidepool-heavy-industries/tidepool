@@ -47,7 +47,7 @@ boundaries, not disjoint timing phases.
 `CompilerScope`'s process producer and validated service-package association;
 missing configuration refuses. [CanonicalProducerIdentity](../tidepool/toolchain/src/artifact_inventory.rs)
 is SHA-256 of stable producer bytes, distinct from endpoint identity. The current
-matched readers accept TPCERT versions 13 and 14 and TPHOMEOWNERS versions 6
+matched readers accept TPCERT versions 13 through 15 and TPHOMEOWNERS versions 6
 and 7. Live World preparation uses TPCWSOURCE4 and TPCWPREP10 over
 [worker request v33](../tidepool/extract-cmd/src/request.rs). The ordered stage
 manifest identifies every selected module singleton. The request pins which
@@ -60,6 +60,22 @@ validation. Only a fully admitted cell's final stage can
 supply a subsequent offer. Ordinary archives retain their self-contained
 TPMOD1 inventory. [World row resolution](../tidepool/repr/src/execution_schema/world_modules.rs)
 owns transfer validation and accounting.
+
+A World stage can separate a closed set of fresh support modules from its
+single fresh target. TPCERT15 names a digest and size for a support file in
+the same stage. Its group and witness indices are local to that file. The
+receiving stage binds each support row to its current manifest and dependency
+evidence. The support version context covers the ordered support certificate,
+native singleton seals and package sidecar seals. The target retains the full
+World, plan, admission, stage and producer context. TPCERT14 remains the full
+path for ineligible stages. Transfer choices leave the logical receipt intact.
+
+Decoded tables carry no authority. After successful program admission the
+World can retain one generation of immutable Original facts. Reacquisition
+requires the current source observation, canonical interface, native edges and
+package custody. Each turn still issues its own compiler roles, executable
+selection and installation permissions. Durable records carry the existing
+self-contained products and need no live support file to reopen.
 
 The initial request fixes external native acquisition and its inventory owner.
 Each accepted item can advance compiler source/TYPE support and retain its exact

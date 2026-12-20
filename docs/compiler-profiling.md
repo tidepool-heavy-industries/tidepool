@@ -464,6 +464,18 @@ with the host's authenticated `manifest_bytes` and `pack_bytes`. The host's
 hashing still consumes singleton bytes. Correlate resource observations with
 successful Store publication when scoring whole displays.
 
+Use `python3 scripts/world-support-report.py STAGE0 STAGE1 ...` on retained
+World stage directories in execution order, starting with the cold transfer.
+The report expands local witness indices before comparing groups and computes
+the support context from the transmitted facts. Compare actual file sizes and
+logical group counts separately. On a detailed run, `world_support_groups_reused`
+counts groups that avoided encoding. In operation timings, compare
+`WorldProjectedGroupReuse` (singleton projection) with
+`WorldSupportReceiptModuleReuse` (decoded module tables),
+`WorldSupportProofModuleReuse` and `WorldSupportProofGroupReuse` (admitted
+Original facts). `OriginalNativeProductByteCopy` counts the bytes copied when
+issuing new Originals. A stable support seal alone establishes none of these hits.
+
 Per-module `typecheck` spans include parsing, classification, transformation,
 typechecking and family validation. `checked_typecheck` spans cover that work
 only when a checked candidate needs fresh typechecking; reused candidates do

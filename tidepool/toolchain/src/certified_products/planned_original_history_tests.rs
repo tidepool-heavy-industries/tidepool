@@ -307,7 +307,7 @@ pub(super) fn issue_planned_original_with_retained_child(
     let mut accepted = receipt(&bytes, &admitted, &source);
     accepted.module = module_name.clone();
     accepted.skinny_iface_sha256 = sha(&planned_interface(&module_name));
-    accepted.groups = vec![
+    accepted.groups = Arc::from([
         AcceptedGroup {
             site_metadata: None,
             original_ordinal: 7,
@@ -330,7 +330,7 @@ pub(super) fn issue_planned_original_with_retained_child(
             original_ordinal: 11,
             globals: vec![],
         },
-    ];
+    ]);
     accepted.interface_requirements.insert(
         (child.unit.clone(), child.module.clone()),
         child.skinny_iface_sha256,

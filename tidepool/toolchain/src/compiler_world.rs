@@ -1625,6 +1625,8 @@ pub struct CompilerWorldOpenInputs {
 
 #[derive(Clone)]
 struct WorldInputResources {
+    support_receipts: Arc<crate::certified_products::SupportReceipts>,
+    support_facts: Arc<crate::certified_products::SupportFacts>,
     module_bodies: Arc<tidepool_repr::execution_schema::ModuleProductBodyCache<WorldFileOffer>>,
     bindings: VisibleWorldBindings,
     sources: Arc<CapturedCompilerSources>,
@@ -1643,6 +1645,8 @@ impl CompilerWorldOpenInputs {
         Ok(Self {
             primary_context,
             resources: WorldInputResources {
+                support_receipts: Arc::default(),
+                support_facts: Arc::default(),
                 module_bodies: Arc::default(),
                 bindings,
                 sources,
@@ -6163,6 +6167,7 @@ impl WorldFileOffer {
                             | "finalized.packages.cbor"
                             | "finalized.value.hi"
                             | "finalized.value.packages.cbor"
+                            | "support.cbor"
                     )
             }
             _ => false,
@@ -6856,6 +6861,7 @@ impl WorldStageNativeEmission {
 /// per-item generations and the exact output certificate.
 // boundary: see CELL-PREPARATION-BOUNDARY.md
 pub struct CheckedWorldCellProgram {
+    pub(crate) pending_support_facts: crate::certified_products::SupportFacts,
     output: WorldCellOutputAdmission,
     original: WorldSourceSelection,
     target: WorldSourceSelection,
@@ -6887,6 +6893,26 @@ impl CheckedWorldCellProgram {
         answer_tests::assert_actual_base_world_row_refusals(self);
     }
 
+    pub(crate) fn support_receipts(&self) -> &crate::certified_products::SupportReceipts {
+        &self
+            .reservation()
+            .plan()
+            .world()
+            .restoration
+            .inputs
+            .support_receipts
+    }
+
+    pub(crate) fn support_facts(&self) -> &crate::certified_products::SupportFacts {
+        &self
+            .reservation()
+            .plan()
+            .world()
+            .restoration
+            .inputs
+            .support_facts
+    }
+
     pub(crate) fn publish_module_product_bodies(&self) -> Result<(), CompileError> {
         if let Some(stage) = self.output.stages.last() {
             self.reservation()
@@ -6906,6 +6932,7 @@ impl CheckedWorldCellProgram {
                 })
                 .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
         }
+        self.support_facts().publish(&self.pending_support_facts);
         Ok(())
     }
 
@@ -7183,6 +7210,7 @@ impl CheckedWorldCellProgram {
             items,
             checked_source,
             certificate_sha256,
+            pending_support_facts: Default::default(),
             producer_identity,
         })
     }

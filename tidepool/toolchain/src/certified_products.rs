@@ -296,7 +296,7 @@ pub struct CertifiedModuleReceipt {
     pub product_sha256: [u8; 32],
     pub source_sha256: [u8; 32],
     pub dependency_witness_sha256: [u8; 32],
-    pub groups: Vec<AcceptedGroup>,
+    pub groups: Arc<[AcceptedGroup]>,
     pub interface_requirements: BTreeMap<(String, String), [u8; 32]>,
 }
 
@@ -1887,7 +1887,7 @@ impl CertifiedSegmentOriginals {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn issue(
-        world: &crate::compiler_world::CompilerWorld,
+        program: &crate::compiler_world::CheckedWorldCellProgram,
         stage_primary: &crate::artifact_inventory::CompilerSourceSupport,
         inputs: WorldSegmentOriginalInputs,
         source: crate::declaration_context::MatchedExactProductAdmission<'_>,
@@ -1901,7 +1901,12 @@ impl CertifiedSegmentOriginals {
         package_interfaces: &PackageInterfaceCustody,
         validation: &mut PackageInterfaceValidation,
     ) -> CertResult<Self> {
-        let WorldSegmentOriginalInputs { raw, receipt } = inputs;
+        let world = program.reservation().plan().world();
+        let WorldSegmentOriginalInputs {
+            raw,
+            receipt,
+            support,
+        } = inputs;
         let compiler_inputs = source.exact().compiler_inputs();
         let source = crate::artifacts::SourceEvidenceAdmission::from_exact(source);
         if !receipt.targets.is_empty() {
@@ -1913,7 +1918,15 @@ impl CertifiedSegmentOriginals {
             "products.segment_originals",
             "certify_products",
         );
-        let mut products = certify_products_with_validation(
+        let mut products = certify_products_with_support(
+            support.map(|(seal, count)| {
+                (
+                    program.support_facts(),
+                    &program.pending_support_facts,
+                    seal,
+                    count,
+                )
+            }),
             candidates,
             &receipt,
             &raw,
@@ -3771,7 +3784,7 @@ fn decode_receipt_packet_with_operation(
     }
     let value = operation.decode_value(bytes, limit)?;
     operation.charge_value_copies(&value, 3)?;
-    decode_receipt_value_in(&value, output_dir, operation, None)
+    decode_receipt_value_in(&value, output_dir, operation, None, None)
 }
 
 fn decode_receipt_value_in(
@@ -3779,8 +3792,14 @@ fn decode_receipt_value_in(
     output_dir: Option<&Path>,
     operation: &InventoryOperation,
     prior: Option<&crate::declaration_context::PriorProgramSourceWitness<'_>>,
+    support: Option<Vec<CertifiedModuleReceipt>>,
 ) -> CertResult<DecodedReceiptPacket> {
-    let payload = product_receipt_payload(value)?;
+    // Version 15 is admitted only through the checked World stage below.
+    let payload = match &support {
+        Some(_) => &sized(&sized(value, 3)?[2], 11)?[..10],
+        None => product_receipt_payload(value)?,
+    };
+    let version = number(&array(value)?[1])?;
     let (
         kind,
         modules_value,
@@ -3794,7 +3813,7 @@ fn decode_receipt_value_in(
         package_links_value,
     ) = match payload {
         [tag, modules, targets, packages, globals, finalization, recipe, coordinates, package_products, package_links]
-            if string(tag)? == "ordinary" =>
+            if string(tag)? == "ordinary" && support.is_none() =>
         {
             (
                 CompleteProductKind::Ordinary,
@@ -3810,7 +3829,7 @@ fn decode_receipt_value_in(
             )
         }
         [tag, root, modules, packages, globals, finalization, recipe, coordinates, package_products, package_links]
-            if string(tag)? == "segment-originals-manifest" && number(&array(value)?[1])? == 14 =>
+            if string(tag)? == "segment-originals-manifest" && matches!(version, 14 | 15) =>
         {
             (
                 CompleteProductKind::WorldSegmentManifest(bytes32(root)?),
@@ -3835,11 +3854,7 @@ fn decode_receipt_value_in(
     let mut coordinates = OwnerCoordinates::decode(coordinates_value)?;
     let mut dictionary =
         GlobalDictionary::decode_with_operation(globals_value, &mut coordinates, operation)?;
-    let mut read_globals = |value: &Value| {
-        let globals = array(value)?;
-        dictionary.resolve_with_operation(globals, operation)
-    };
-    let typed_sites = number(&array(&value)?[1])? == 14;
+    let typed_sites = version >= 14;
     let modules = array(modules_value)?;
     let modules = modules
         .iter()
@@ -3851,27 +3866,8 @@ fn decode_receipt_value_in(
                 "retained-core" => ProductOrigin::RetainedCore,
                 _ => return Err(CertificationError::Receipt("product origin")),
             };
-            let groups = array(&row[8])?;
-            let groups = groups
-                .iter()
-                .map(|group| {
-                    let row = sized(group, if typed_sites { 3 } else { 2 })?;
-                    Ok(AcceptedGroup {
-                        site_metadata: if typed_sites {
-                            if origin == ProductOrigin::Cached && matches!(row[2], Value::Null) {
-                                None
-                            } else {
-                                Some(decode_site_companion(&row[2], operation)?)
-                            }
-                        } else {
-                            None
-                        },
-                        original_ordinal: u32::try_from(number(&row[0])?)
-                            .map_err(|_| CertificationError::Receipt("group ordinal"))?,
-                        globals: read_globals(&row[1])?,
-                    })
-                })
-                .collect::<CertResult<_>>()?;
+            let groups =
+                decode_receipt_groups(&row[8], typed_sites, origin, &mut dictionary, operation)?;
             Ok(CertifiedModuleReceipt {
                 origin,
                 unit: string(&row[1])?.to_owned(),
@@ -3894,18 +3890,34 @@ fn decode_receipt_value_in(
         if name.is_empty() {
             return Err(CertificationError::Receipt("empty target name"));
         }
-        if targets.insert(name, read_globals(&row[1])?).is_some() {
+        if targets
+            .insert(
+                name,
+                dictionary.resolve_with_operation(array(&row[1])?, operation)?,
+            )
+            .is_some()
+        {
             return Err(CertificationError::Receipt("duplicate target"));
         }
     }
-    if dictionary.used.len() != dictionary.rows.len() {
-        return Err(CertificationError::Receipt(
-            "unreferenced global dictionary row",
-        ));
-    }
-    if coordinates.used.len() != coordinates.rows.len() {
-        return Err(CertificationError::Receipt("unreferenced owner coordinate"));
-    }
+    ensure_dictionary_consumed(&dictionary, &coordinates)?;
+    let modules = if let Some(mut rows) = support {
+        let [delta] = modules.as_slice() else {
+            return Err(CertificationError::Receipt("World support delta count"));
+        };
+        if delta.origin != ProductOrigin::Fresh
+            || delta.module_version.is_some()
+            || rows
+                .iter()
+                .any(|row| row.unit == delta.unit && row.module == delta.module)
+        {
+            return Err(CertificationError::Receipt("World support delta owner"));
+        }
+        rows.extend(modules);
+        rows
+    } else {
+        modules
+    };
     let home_package_groups = index_home_package_groups(&modules)?;
     let package_links = decode_package_links(
         package_links_value,
@@ -4027,6 +4039,51 @@ fn decode_receipt_value_in(
     })
 }
 
+fn decode_receipt_groups(
+    value: &Value,
+    typed_sites: bool,
+    origin: ProductOrigin,
+    dictionary: &mut GlobalDictionary,
+    operation: &InventoryOperation,
+) -> CertResult<Arc<[AcceptedGroup]>> {
+    let groups = array(value)?;
+    groups
+        .iter()
+        .map(|group| {
+            let row = sized(group, if typed_sites { 3 } else { 2 })?;
+            Ok(AcceptedGroup {
+                site_metadata: if typed_sites {
+                    if origin == ProductOrigin::Cached && matches!(row[2], Value::Null) {
+                        None
+                    } else {
+                        Some(decode_site_companion(&row[2], operation)?)
+                    }
+                } else {
+                    None
+                },
+                original_ordinal: u32::try_from(number(&row[0])?)
+                    .map_err(|_| CertificationError::Receipt("group ordinal"))?,
+                globals: dictionary.resolve_with_operation(array(&row[1])?, operation)?,
+            })
+        })
+        .collect()
+}
+
+fn ensure_dictionary_consumed(
+    dictionary: &GlobalDictionary,
+    coordinates: &OwnerCoordinates,
+) -> CertResult<()> {
+    if dictionary.used.len() != dictionary.rows.len() {
+        return Err(CertificationError::Receipt(
+            "unreferenced global dictionary row",
+        ));
+    }
+    if coordinates.used.len() != coordinates.rows.len() {
+        return Err(CertificationError::Receipt("unreferenced owner coordinate"));
+    }
+    Ok(())
+}
+
 fn product_receipt_payload(value: &Value) -> CertResult<&[Value]> {
     let header = array(value)?;
     if header.len() < 2 || string(&header[0])? != "TPCERT" {
@@ -4046,9 +4103,174 @@ fn product_receipt_payload(value: &Value) -> CertResult<&[Value]> {
     array(&header[2])
 }
 
+/// Parsed support is neutral DATA. The current stage supplies both commitments,
+/// rechecks source and package evidence, and issues its own native permissions.
+struct SupportModule {
+    unit: String,
+    module: String,
+    source: [u8; 32],
+    interface: [u8; 32],
+    groups: Arc<[AcceptedGroup]>,
+    requirements: BTreeMap<(String, String), [u8; 32]>,
+}
+
+struct DecodedSupport {
+    bytes: Arc<[u8]>,
+    limits: tidepool_repr::execution_schema::InventoryDecodeLimits,
+    validation_work: usize,
+    modules: Vec<SupportModule>,
+}
+
+impl DecodedSupport {
+    fn bind(&self, manifest: [u8; 32], evidence: [u8; 32]) -> Vec<CertifiedModuleReceipt> {
+        self.modules
+            .iter()
+            .map(|row| CertifiedModuleReceipt {
+                origin: ProductOrigin::Fresh,
+                unit: row.unit.clone(),
+                module: row.module.clone(),
+                module_version: None,
+                skinny_iface_sha256: row.interface,
+                product_sha256: manifest,
+                source_sha256: row.source,
+                dependency_witness_sha256: evidence,
+                groups: row.groups.clone(),
+                interface_requirements: row.requirements.clone(),
+            })
+            .collect()
+    }
+}
+
+/// Keep at most one generation. Its identity is exact captured bytes plus
+/// decoding policy. No acquisition, previous stage or active lease is retained.
+#[derive(Default)]
+pub(crate) struct SupportReceipts(std::sync::Mutex<Option<Arc<DecodedSupport>>>);
+
+impl SupportReceipts {
+    fn resolve(
+        &self,
+        bytes: &Arc<[u8]>,
+        operation: &InventoryOperation,
+    ) -> CertResult<Arc<DecodedSupport>> {
+        let limits = operation.limits();
+        let slot = || {
+            self.0
+                .lock()
+                .map_err(|_| CertificationError::Receipt("World support receipt lock"))
+        };
+        let previous = slot()?.clone();
+        if let Some(decoded) = previous {
+            if decoded.limits == limits
+                && (Arc::ptr_eq(&decoded.bytes, bytes) || &decoded.bytes == bytes)
+            {
+                operation.charge(decoded.validation_work)?;
+                crate::host_work::record_host_work(
+                    crate::host_work::HostWorkCounter::WorldSupportReceiptModuleReuse,
+                    decoded.modules.len() as u64,
+                );
+                tracing::debug!(
+                    target: "exomonad_harness::timing",
+                    reused = true,
+                    modules = decoded.modules.len(),
+                    bytes = bytes.len(),
+                    "World support receipt resolved"
+                );
+                return Ok(decoded);
+            }
+        }
+        let start = operation.work_usage()?.0;
+        let value =
+            operation.decode_value(bytes, COMPILER_RECEIPT_BYTES_LIMIT.min(limits.max_bytes))?;
+        operation.charge_value_copies(&value, 3)?;
+        let transient = operation.work_usage()?.0 - start;
+        let fields = sized(&value, 3)?;
+        let mut coordinates = OwnerCoordinates::decode(&fields[2])?;
+        let mut dictionary =
+            GlobalDictionary::decode_with_operation(&fields[1], &mut coordinates, operation)?;
+        let rows = array(&fields[0])?;
+        if rows.is_empty() {
+            return Err(CertificationError::Receipt("empty World support receipt"));
+        }
+        let mut owners = BTreeSet::new();
+        let mut modules = Vec::with_capacity(rows.len());
+        for entry in rows {
+            let row = sized(entry, 10)?;
+            let unit = string(&row[1])?;
+            let module = string(&row[2])?;
+            if string(&row[0])? != "fresh"
+                || !matches!(row[3], Value::Null)
+                || !matches!(row[6], Value::Null)
+                || !matches!(row[7], Value::Null)
+                || unit.is_empty()
+                || module.is_empty()
+                || !owners.insert((unit, module))
+            {
+                return Err(CertificationError::Receipt("World support module header"));
+            }
+            modules.push(SupportModule {
+                unit: unit.to_owned(),
+                module: module.to_owned(),
+                source: digest(&row[4])?,
+                interface: digest(&row[5])?,
+                groups: decode_receipt_groups(
+                    &row[8],
+                    true,
+                    ProductOrigin::Fresh,
+                    &mut dictionary,
+                    operation,
+                )?,
+                requirements: decode_interface_requirements(&row[9])?,
+            });
+        }
+        ensure_dictionary_consumed(&dictionary, &coordinates)?;
+        for (global, _) in &dictionary.rows {
+            match &global.owner {
+                ReceiptImportOwner::Package { .. } => (),
+                ReceiptImportOwner::Source {
+                    unit,
+                    module,
+                    module_version: None,
+                    ..
+                } if owners.contains(&(unit.as_str(), module.as_str())) => (),
+                _ => {
+                    return Err(CertificationError::Receipt(
+                        "World support dependency outside closure",
+                    ))
+                }
+            }
+        }
+        operation.reserve::<CertifiedModuleReceipt>(modules.len())?;
+        let validation_work = operation.work_usage()?.0 - start;
+        let decoded = Arc::new(DecodedSupport {
+            bytes: Arc::clone(bytes),
+            limits,
+            validation_work,
+            modules,
+        });
+        // Match the World singleton retention ceiling. Discard the temporary
+        // CBOR tree charge, but count typed dictionary work and captured bytes.
+        let retained = (validation_work - transient).saturating_add(bytes.len());
+        let eligible = retained <= 256 << 20;
+        if eligible {
+            *slot()? = Some(Arc::clone(&decoded));
+        }
+        tracing::debug!(
+            target: "exomonad_harness::timing",
+            reused = false,
+            modules = decoded.modules.len(),
+            bytes = bytes.len(),
+            retained,
+            eligible,
+            "World support receipt resolved"
+        );
+        Ok(decoded)
+    }
+}
+
 /// The inventory and receipt have been joined to the same compiler-issued World
 /// manifest, including when the stage emitted no fresh modules.
 pub(crate) struct WorldSegmentOriginalInputs {
+    pub(crate) support: Option<([u8; 32], usize)>,
     raw: ParsedModuleProducts,
     receipt: CertifiedReceipt,
 }
@@ -4090,6 +4312,7 @@ impl DecodedReceiptPacket {
             return Err(CertificationError::Mismatch("World module row manifest"));
         }
         Ok(WorldSegmentOriginalInputs {
+            support: None,
             raw,
             receipt: self.receipt,
         })
@@ -4103,6 +4326,9 @@ pub(crate) fn decode_world_segment_originals_with_operation(
     root: &Path,
     raw: ParsedModuleProducts,
     prior: &crate::declaration_context::PriorProgramSourceWitness<'_>,
+    program: &crate::compiler_world::CheckedWorldCellProgram,
+    namespace: &Path,
+    evidence_sha256: [u8; 32],
 ) -> CertResult<WorldSegmentOriginalInputs> {
     let operation = raw.operation().as_ref();
     if !std::ptr::eq(operation, prior.operation()) {
@@ -4122,8 +4348,53 @@ pub(crate) fn decode_world_segment_originals_with_operation(
     }
     let value = operation.decode_value(bytes, limit)?;
     operation.charge_value_copies(&value, 3)?;
-    let decoded = decode_receipt_value_in(&value, Some(root), operation, Some(prior))?;
-    decoded.bind_world_inventory(raw)
+    let header = sized(&value, 3)?;
+    let support = if string(&header[0])? == "TPCERT" && number(&header[1])? == 15 {
+        let payload = sized(&header[2], 11)?;
+        if string(&payload[0])? != "segment-originals-manifest" {
+            return Err(CertificationError::Receipt("World support receipt kind"));
+        }
+        let manifest = bytes32(&payload[1])?;
+        let reference = sized(&payload[10], 2)?;
+        let seal = bytes32(&reference[0])?;
+        let path = namespace.join(format!("{}.support.cbor", hex(&seal)));
+        let file = program
+            .captured_files()
+            .get(&path)
+            .ok_or(CertificationError::Receipt("missing World support receipt"))?;
+        if program.common_files().get(&path) != Some(&seal)
+            || *file.sha256() != seal
+            || file.bytes().len() as u64 != number(&reference[1])?
+        {
+            return Err(CertificationError::Mismatch("World support receipt"));
+        }
+        let combined = bytes.len().saturating_add(file.bytes().len());
+        if combined > limit {
+            return Err(CertificationError::SizeLimit {
+                format: CertificationFormat::ProductReceipt,
+                actual: combined,
+                limit,
+            });
+        }
+        let rows = program
+            .support_receipts()
+            .resolve(file.bytes(), operation)?
+            .bind(manifest, evidence_sha256);
+        Some((seal, rows))
+    } else {
+        None
+    };
+    let summary = support.as_ref().map(|(seal, rows)| (*seal, rows.len()));
+    let decoded = decode_receipt_value_in(
+        &value,
+        Some(root),
+        operation,
+        Some(prior),
+        support.map(|(_, rows)| rows),
+    )?;
+    let mut inputs = decoded.bind_world_inventory(raw)?;
+    inputs.support = summary;
+    Ok(inputs)
 }
 
 pub(crate) fn decode_segment_item_with_operation(
@@ -4300,7 +4571,7 @@ fn index_home_package_groups(
 ) -> CertResult<BTreeMap<(String, String, u32), usize>> {
     let mut groups = BTreeMap::new();
     for module in modules {
-        for group in &module.groups {
+        for group in module.groups.iter() {
             let key = (
                 module.unit.clone(),
                 module.module.clone(),
@@ -6446,7 +6717,7 @@ impl CertifiedSourceSelection {
         for reference in receipt
             .modules
             .iter()
-            .flat_map(|module| &module.groups)
+            .flat_map(|module| module.groups.iter())
             .flat_map(|group| &group.globals)
             .chain(receipt.targets.values().flatten())
         {
@@ -14352,6 +14623,39 @@ pub(crate) fn certify_products_with_validation(
     package_interfaces: &PackageInterfaceCustody,
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<PendingProducts> {
+    certify_products_with_support(
+        None,
+        candidates,
+        receipt,
+        fresh_products,
+        source,
+        payloads,
+        endpoint_identity,
+        include,
+        authored,
+        selected_session_values,
+        produced_types,
+        package_interfaces,
+        validation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn certify_products_with_support(
+    support: Option<(&SupportFacts, &SupportFacts, [u8; 32], usize)>,
+    candidates: Option<&CandidateInventory>,
+    receipt: &CertifiedReceipt,
+    fresh_products: &ParsedModuleProducts,
+    source: &crate::artifacts::SourceEvidenceAdmission<'_>,
+    payloads: &FinalizationSource<'_>,
+    endpoint_identity: &[u8],
+    include: &[PathBuf],
+    authored: Option<&crate::declaration_join::NativeAuthoredDeclarationAdmission>,
+    selected_session_values: &crate::artifacts::SelectedSessionValueOwners,
+    produced_types: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
+    package_interfaces: &PackageInterfaceCustody,
+    validation: &mut PackageInterfaceValidation,
+) -> CertResult<PendingProducts> {
     let captured_payload_root = payloads.root();
     if !Arc::ptr_eq(&validation.inventory, fresh_products.operation())
         || !std::ptr::eq(source.inventory(), validation.inventory.as_ref())
@@ -14438,7 +14742,7 @@ pub(crate) fn certify_products_with_validation(
                 receipt
                     .modules
                     .iter()
-                    .flat_map(|module| &module.groups)
+                    .flat_map(|module| module.groups.iter())
                     .flat_map(|group| &group.globals)
                     .chain(receipt.targets.values().flatten())
                     .map(|global| &global.owner),
@@ -14539,6 +14843,39 @@ pub(crate) fn certify_products_with_validation(
         .package_imports
         .as_ref()
         .ok_or(CertificationError::Mismatch("fresh package import framing"))?;
+    // The digest binds the whole closed graph, including the singleton and
+    // package bytes for every local edge. The cell's own version still binds
+    // its reservation, plan and stage. Neither digest grants source custody.
+    let support = support
+        .map(|(prior, pending, seal, count)| -> CertResult<_> {
+            use sha2::Digest;
+            let mut digest = sha2::Sha256::new();
+            digest.update(b"Tidepool World support v1\0");
+            digest.update(seal);
+            if count == 0 || count >= receipt.modules.len() {
+                return Err(CertificationError::Mismatch("World support roster"));
+            }
+            for row in &receipt.modules[..count] {
+                let key = (row.unit.clone(), row.module.clone());
+                if !final_evidence.modules.iter().any(|m| {
+                    !m.boot
+                        && m.unit == row.unit
+                        && m.module == row.module
+                        && !m.is_generated_source()
+                }) || authored
+                    .is_some_and(|a| a.owner().unit == row.unit && a.owner().module == row.module)
+                {
+                    return Err(CertificationError::Mismatch("World support source"));
+                }
+                let body = matching_product(parsed_fresh, &key.0, &key.1)?;
+                digest.update(body.framing_sha256());
+                digest.update(sha(fresh_package_imports
+                    .get(&key)
+                    .ok_or(CertificationError::Mismatch("support package imports"))?));
+            }
+            Ok((prior, pending, <[u8; 32]>::from(digest.finalize()), count))
+        })
+        .transpose()?;
     let mut source_packages = BTreeMap::new();
     for product in parsed_fresh {
         let key = (product.unit.clone(), product.module.clone());
@@ -14621,7 +14958,7 @@ pub(crate) fn certify_products_with_validation(
     if !receipt.modules.is_empty() {
         package_interfaces.bind_witnesses(&receipt.packages, validation)?;
     }
-    for accepted in &receipt.modules {
+    for (module_index, accepted) in receipt.modules.iter().enumerate() {
         let key = (accepted.unit.clone(), accepted.module.clone());
         if !seen_modules.insert(key.clone()) {
             return Err(CertificationError::Mismatch("duplicate receipt module"));
@@ -14652,7 +14989,10 @@ pub(crate) fn certify_products_with_validation(
                 let version = if let Some(admission) = exact {
                     crate::module_candidates::exact_module_version_for_product(
                         endpoint_identity,
-                        &admission.product_context_digest(),
+                        &support
+                            .filter(|(_, _, _, n)| module_index < *n)
+                            .map(|(_, _, seal, _)| seal)
+                            .unwrap_or_else(|| admission.product_context_digest()),
                         &key.0,
                         &key.1,
                         &source_sha,
@@ -14891,7 +15231,7 @@ pub(crate) fn certify_products_with_validation(
             .reserve::<MatchedGroup<'_>>(product.groups.len())?;
         let mut groups = Vec::with_capacity(product.groups.len());
         let mut seen_ordinals = BTreeSet::new();
-        for (group, witness) in product.groups.iter().zip(&accepted.groups) {
+        for (group, witness) in product.groups.iter().zip(accepted.groups.iter()) {
             if group.original_ordinal() != witness.original_ordinal
                 || !seen_ordinals.insert(witness.original_ordinal)
                 || group.globals().len() != witness.globals.len()
@@ -15290,10 +15630,41 @@ pub(crate) fn certify_products_with_validation(
     }
     source_selection.promote(&promotion_versions)?;
     source_groups.promote(&promotion_owners, &sharing)?;
+    // A closed support receipt admits only local, unversioned Fresh edges
+    // and package edges. All current owners and binder coordinates have
+    // entered the namespace above, including duplicate checks on a hit.
+    let support_count = support.map_or(0, |(_, _, _, count)| count);
+    let mut support_reuse = Vec::new();
+    let mut support_work = 0;
+    if let Some((previous, _, context, count)) = support {
+        let rows = module_bytes
+            .get(..count)
+            .ok_or(CertificationError::Mismatch("support module count"))?;
+        if let Some(generation) = previous.lookup(&context, count, &validation.inventory) {
+            if let Some(products) = generation.acquire(
+                rows,
+                &module_interfaces,
+                &completed_source,
+                &source_groups,
+                package_interfaces,
+            )? {
+                validation.inventory.charge(generation.work)?;
+                support_reuse = products;
+            }
+        }
+    }
     let mut source_metadata = HomeSourceMetadata::default();
     let mut groups = Vec::new();
     let mut authenticated = Vec::with_capacity(module_bytes.len());
-    for mut module in module_bytes {
+    let support_start = validation.inventory.work_usage()?.0;
+    for (index, mut module) in module_bytes.into_iter().enumerate() {
+        if let Some(product) = support_reuse.get(index) {
+            let start = groups.len();
+            groups.extend(product.original_native().groups.iter().cloned());
+            module.groups.clear();
+            authenticated.push((module, start..groups.len()));
+            continue;
+        }
         let owner = &module.owner;
         let origin = module.receipt.origin;
         let native = if origin == ProductOrigin::Cached {
@@ -15352,6 +15723,9 @@ pub(crate) fn certify_products_with_validation(
             }));
         }
         authenticated.push((module, start..groups.len()));
+        if index + 1 == support_count {
+            support_work = validation.inventory.work_usage()?.0 - support_start;
+        }
     }
     let fresh_execution_owners: BTreeSet<_> = receipt
         .modules
@@ -15546,10 +15920,19 @@ pub(crate) fn certify_products_with_validation(
         &validation.inventory,
     );
     let mut issuance_work = OriginalIssuanceWork::default();
+    let issuance_start = validation.inventory.work_usage()?.0;
     let mut recovery_products: Vec<_> = authenticated
         .into_iter()
+        .enumerate()
         .map(
-            |(MatchedModule { owner, receipt: accepted, interface, product_bytes, package_bytes, .. }, range)| {
+            |(index, (MatchedModule { owner, receipt: accepted, interface, product_bytes, package_bytes, .. }, range))| {
+                if let Some(product) = support_reuse.get(index) {
+                    if execution_graph.is_some() {
+                        return Err(CertificationError::Mismatch("World support replay eligibility"));
+                    }
+                    issuance_work.inherited_reuses += 1;
+                    return Ok(product.clone());
+                }
                 let origin = accepted.origin;
                 let source_sha = accepted.source_sha256;
                 let canonical_interface = current_module_interface(&owner, origin, candidates, &module_interfaces, &inherited_module_interfaces)?;
@@ -15624,7 +16007,11 @@ pub(crate) fn certify_products_with_validation(
                     Some(graph) => product.with_execution_source_with_validation(Arc::clone(graph), validation).map_err(|_| CertificationError::Mismatch("execution source owner"))?,
                     None => product,
                 };
-                retain_authenticated_original_native(product, original, witness, package_interfaces, validation)
+                let issued = retain_authenticated_original_native(product, original, witness, package_interfaces, validation)?;
+                if index + 1 == support_count {
+                    support_work += validation.inventory.work_usage()?.0 - issuance_start;
+                }
+                Ok(issued)
             },
         )
         .collect::<CertResult<Vec<_>>>()?;
@@ -15699,6 +16086,36 @@ pub(crate) fn certify_products_with_validation(
     source_selection.bind_produced_originals(&groups)?;
     let home_contracts =
         ValidatedHomeContracts::issue(receipt, &source_selection, &groups, &validation.inventory)?;
+    crate::host_work::record_host_work(
+        crate::host_work::HostWorkCounter::OriginalNativeProductByteCopy,
+        issuance_work.copied_product_bytes,
+    );
+    if let Some((_, pending, context, count)) = support {
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::WorldSupportProofModuleReuse,
+            support_reuse.len() as u64,
+        );
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::WorldSupportProofGroupReuse,
+            support_reuse
+                .iter()
+                .map(|product| product.original_native().groups.len() as u64)
+                .sum(),
+        );
+        if support_reuse.is_empty() {
+            pending.stage(
+                context,
+                &recovery_products[..count],
+                support_work,
+                &validation.inventory,
+            );
+        }
+        tracing::debug!(target: "tidepool_toolchain::module_candidates",
+            phase = "world_support_facts", support_modules = count,
+            reused_modules = support_reuse.len(), issued_modules = issuance_work.new_issues,
+            copied_bytes = issuance_work.copied_product_bytes,
+            "World support proof acquisition");
+    }
     Ok(PendingProducts {
         data: CertifiedProducts {
             home_contracts: Some(home_contracts),
@@ -15710,6 +16127,153 @@ pub(crate) fn certify_products_with_validation(
         },
         selection: source_selection,
     })
+}
+
+/// At most one admitted generation per World. An active request holds its
+/// snapshot across concurrent publication. The stored entries have no source
+/// admission, reservation, executable selection, or reference to the World.
+#[derive(Default)]
+pub(crate) struct SupportFacts(std::sync::Mutex<Option<Arc<SupportGeneration>>>);
+
+struct SupportGeneration {
+    context: [u8; 32],
+    limits: tidepool_repr::execution_schema::InventoryDecodeLimits,
+    work: usize,
+    facts: Vec<Arc<crate::recovery_artifacts::OriginalFacts>>,
+}
+
+impl SupportFacts {
+    fn lookup(
+        &self,
+        context: &[u8; 32],
+        count: usize,
+        operation: &InventoryOperation,
+    ) -> Option<Arc<SupportGeneration>> {
+        self.0
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|entry| {
+                &entry.context == context
+                    && entry.limits == operation.limits()
+                    && entry.facts.len() == count
+            })
+            .cloned()
+    }
+
+    fn stage(
+        &self,
+        context: [u8; 32],
+        products: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
+        work: usize,
+        operation: &InventoryOperation,
+    ) {
+        // Mirror the World module donor's retention policy. Proof work already
+        // includes native bytes, group metadata and encoded HOME certificates.
+        // Include compiler and package backing held outside proof assembly.
+        let mut retained = work;
+        let mut packages = BTreeSet::new();
+        for product in products {
+            let canonical = product.module_interface();
+            for size in [
+                canonical.core_bytes().map_or(0, <[u8]>::len),
+                canonical.certificate_bytes().len(),
+                product.interface_bytes().len(),
+                product.package_imports_bytes().len(),
+            ] {
+                retained = retained.saturating_add(size);
+            }
+            for (_, token) in canonical
+                .package_interfaces()
+                .iter()
+                .chain(product.original_native().package_interfaces().iter())
+            {
+                if packages.insert(token.bytes().as_ptr()) {
+                    retained = retained.saturating_add(token.bytes().len());
+                }
+            }
+            if retained > 256 << 20 || product.execution_source().is_some() {
+                return;
+            }
+        }
+        let generation = Arc::new(SupportGeneration {
+            context,
+            limits: operation.limits(),
+            work,
+            facts: products
+                .iter()
+                .map(|product| Arc::clone(product.facts()))
+                .collect(),
+        });
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = Some(generation);
+        }
+    }
+
+    pub(crate) fn publish(&self, pending: &Self) {
+        let Some(next) = pending.0.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        if let Ok(mut slot) = self.0.lock() {
+            let previous = slot.replace(next);
+            drop(slot);
+            drop(previous);
+        }
+    }
+}
+
+impl SupportGeneration {
+    fn acquire(
+        &self,
+        rows: &[MatchedModule<'_>],
+        interfaces: &[CertifiedModuleInterface],
+        source: &Arc<crate::cache::CompletedSourceEvidence>,
+        sources: &SourceGroupMap,
+        packages: &PackageInterfaceCustody,
+    ) -> CertResult<Option<Vec<crate::recovery_artifacts::CertifiedRecoveryProduct>>> {
+        if rows.len() != self.facts.len() {
+            return Ok(None);
+        }
+        let mut acquired = Vec::with_capacity(rows.len());
+        for (row, facts) in rows.iter().zip(&self.facts) {
+            crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+            let native = facts.native();
+            let [interface, body, imports, _] = &native.anchors;
+            // Local indices, typed sites and every witness are bound to the
+            // same authenticated support bytes. Also compare the current
+            // carriers and reject package edges shadowed by a HOME owner.
+            if row.receipt.origin != ProductOrigin::Fresh
+                || row.owner != native.owner
+                || native.interface_requirements != row.receipt.interface_requirements
+                || native.groups.len() != row.groups.len()
+                || body.as_ref() != row.product_bytes
+                || interface.as_ref() != row.interface
+                || imports.as_ref() != row.package_bytes
+                || native
+                    .sources
+                    .iter()
+                    .any(|child| !rows.iter().any(|r| r.owner == *child))
+                || native.package_interfaces.iter().any(|(key, previous)| {
+                    sources.contains_module(&key.0, &key.1) || packages.get(key) != Some(previous)
+                })
+            {
+                return Ok(None);
+            }
+            let current =
+                current_module_interface(&row.owner, ProductOrigin::Fresh, None, interfaces, &[])?;
+            let admission =
+                OriginalSourceAdmission::admit(&row.owner, current, Arc::clone(source))?;
+            let Some(product) =
+                crate::recovery_artifacts::CertifiedRecoveryProduct::acquire_support_facts(
+                    facts, current, admission,
+                )
+            else {
+                return Ok(None);
+            };
+            acquired.push(product);
+        }
+        Ok(Some(acquired))
+    }
 }
 
 /// Add seals only from canonical interfaces already authenticated by fresh
@@ -16658,7 +17222,7 @@ pub(crate) mod tests {
                 let product =
                     matching_product(&products, &accepted.unit, &accepted.module).unwrap();
                 assert_eq!(product.groups.len(), accepted.groups.len());
-                for (group, accepted) in product.groups.iter().zip(&accepted.groups) {
+                for (group, accepted) in product.groups.iter().zip(accepted.groups.iter()) {
                     assert_eq!(group.original_ordinal(), accepted.original_ordinal);
                     assert_eq!(group.globals().len(), accepted.globals.len());
                     for (declaration, accepted) in group.globals().iter().zip(&accepted.globals) {
@@ -16769,7 +17333,7 @@ pub(crate) mod tests {
             let queries: Vec<_> = receipt
                 .modules
                 .iter()
-                .flat_map(|module| &module.groups)
+                .flat_map(|module| module.groups.iter())
                 .flat_map(|group| &group.globals)
                 .filter_map(|global| match &global.owner {
                     ReceiptImportOwner::Package { unit, module, .. } => Some((unit, module)),
@@ -33370,6 +33934,91 @@ pub(crate) mod tests {
         ));
     }
 
+    #[test]
+    fn support_generation_reuses_only_closed_facts_after_publication() {
+        let source = "module Fresh where";
+        let observations = evidence(source);
+        let current = Arc::new(
+            crate::cache::CompletedSourceEvidence::from_normalized(observations.clone(), source)
+                .unwrap(),
+        );
+        let product = fixture_finalized_product_with_source(
+            original_groups_fixture_in_unit_with_sites(
+                "main",
+                "Fresh",
+                vec![(7, vec![])],
+                1,
+                &BTreeMap::new(),
+                vec![0x42],
+                &BTreeMap::new(),
+                b"body",
+            ),
+            [19; 32],
+            sha(source.as_bytes()),
+        );
+        let operation = InventoryOperation::new(Default::default());
+        let prior = SupportFacts::default();
+        let pending = SupportFacts::default();
+        let context = [4; 32];
+        pending.stage(context, std::slice::from_ref(&product), 1024, &operation);
+        assert!(prior.lookup(&context, 1, &operation).is_none());
+        prior.publish(&pending);
+        assert!(pending.lookup(&context, 1, &operation).is_none());
+        assert!(prior.lookup(&context, 2, &operation).is_none());
+        assert!(prior.lookup(&[5; 32], 1, &operation).is_none());
+        let generation = prior.lookup(&context, 1, &operation).unwrap();
+        let mut accepted = receipt(product.product_bytes(), &observations, source);
+        accepted.groups = Arc::from([AcceptedGroup {
+            original_ordinal: 7,
+            globals: vec![],
+            site_metadata: None,
+        }]);
+        let mut row = MatchedModule {
+            owner: product.owner().clone(),
+            receipt: &accepted,
+            interface: product.interface_bytes(),
+            product_bytes: product.product_bytes(),
+            package_bytes: product.package_imports_bytes(),
+            groups: vec![MatchedGroup {
+                group: product.original_native().group(7).unwrap().group(),
+                witness: &accepted.groups[0],
+                imports: vec![],
+            }],
+        };
+        let acquire = |row: &MatchedModule<'_>| {
+            generation
+                .acquire(
+                    std::slice::from_ref(row),
+                    std::slice::from_ref(product.module_interface()),
+                    &current,
+                    &SourceGroupMap::new(),
+                    product.original_native().package_interfaces(),
+                )
+                .unwrap()
+        };
+        let acquired = acquire(&row).unwrap().pop().unwrap();
+        assert!(Arc::ptr_eq(product.facts(), acquired.facts()));
+        assert!(product.source_admission().is_none());
+        assert!(Arc::ptr_eq(
+            acquired.source_admission().unwrap().evidence(),
+            &current
+        ));
+        row.owner.module_version = ModuleVersion([2; 32]);
+        assert!(acquire(&row).is_none());
+        row.owner = product.owner().clone();
+        row.package_bytes = b"other sidecar";
+        assert!(acquire(&row).is_none());
+        pending.stage(
+            [5; 32],
+            std::slice::from_ref(&product),
+            usize::MAX,
+            &operation,
+        );
+        prior.publish(&pending);
+        assert!(prior.lookup(&[5; 32], 1, &operation).is_none());
+        assert!(prior.lookup(&context, 1, &operation).is_some());
+    }
+
     fn evidence(source: &str) -> DependencyEvidence {
         DependencyEvidence {
             version: 4,
@@ -33407,7 +34056,7 @@ pub(crate) mod tests {
             source_sha256: sha(source.as_bytes()),
             dependency_witness_sha256: sha(&serde_json::to_vec(evidence).unwrap()),
             interface_requirements: BTreeMap::new(),
-            groups: vec![],
+            groups: Default::default(),
         }
     }
 
@@ -33621,7 +34270,7 @@ pub(crate) mod tests {
             source_sha256: sha(source_text.as_bytes()),
             dependency_witness_sha256: sha(&serde_json::to_vec(&evidence).unwrap()),
             interface_requirements: BTreeMap::new(),
-            groups: vec![],
+            groups: Default::default(),
         };
         (
             crate::module_candidates::CandidateBundle {
@@ -35537,7 +36186,9 @@ None,
                         .any(|product| group.matches_original(product))));
             let mut duplicate = packet.clone();
             let duplicated = duplicate.modules[0].groups[0].clone();
-            duplicate.modules[0].groups.push(duplicated);
+            let mut repeated = duplicate.modules[0].groups.to_vec();
+            repeated.push(duplicated);
+            duplicate.modules[0].groups = repeated.into();
             assert!(certify_products(
                 None,
                 &duplicate,
@@ -38181,7 +38832,7 @@ None,
         .unwrap();
         let package_coordinate = 1 - source_coordinate;
         for reference in [
-            Value::Integer(1.into()),
+            Value::Integer(2.into()),
             Value::Integer((-1).into()),
             Value::Null,
             Value::Integer(package_coordinate.into()),
@@ -38648,6 +39299,94 @@ None,
         ])
     }
 
+    #[test]
+    fn support_receipts_reuse_only_closed_rows_and_rebind_current_stage() {
+        let make = |destination: &str, version: Value, product: Value, index: u64| {
+            let mut global = value_global(&dictionary_test_global());
+            global.as_array_mut().unwrap()[4] = value_array([
+                value_text("source"),
+                Value::Integer(0.into()),
+                Value::Integer(9.into()),
+            ]);
+            let group = value_array([
+                Value::Integer(9.into()),
+                value_array([Value::Integer(index.into())]),
+                Value::Bytes(vec![0x80]),
+            ]);
+            let row = value_array([
+                value_text("fresh"),
+                value_text("main"),
+                value_text("Support"),
+                Value::Null,
+                value_text(hex(&[1; 32])),
+                value_text(hex(&[2; 32])),
+                product,
+                Value::Null,
+                value_array([group]),
+                value_array([]),
+            ]);
+            let coordinate = value_array([
+                value_text("source"),
+                value_text("main"),
+                value_text(destination),
+                version,
+            ]);
+            Arc::<[u8]>::from(receipt_bytes(&value_array([
+                value_array([row]),
+                value_array([global]),
+                value_array([coordinate]),
+            ])))
+        };
+        let receipts = SupportReceipts::default();
+        let operation = InventoryOperation::new(Default::default());
+        let first = receipts
+            .resolve(&make("Support", Value::Null, Value::Null, 0), &operation)
+            .unwrap();
+        let initial_work = operation.work_usage().unwrap().0;
+        let second = receipts
+            .resolve(&make("Support", Value::Null, Value::Null, 0), &operation)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(operation.work_usage().unwrap().0, 2 * initial_work);
+        let old = first.bind([3; 32], [4; 32]);
+        let current = second.bind([5; 32], [6; 32]);
+        assert!(Arc::ptr_eq(&old[0].groups, &current[0].groups));
+        assert_eq!(current[0].product_sha256, [5; 32]);
+        assert_eq!(current[0].dependency_witness_sha256, [6; 32]);
+        for (changed, reason) in [
+            (
+                make("Foreign", Value::Null, Value::Null, 0),
+                "World support dependency outside closure",
+            ),
+            (
+                make("Support", value_text(hex(&[1; 32])), Value::Null, 0),
+                "World support dependency outside closure",
+            ),
+            (
+                make("Support", Value::Null, value_text(hex(&[3; 32])), 0),
+                "World support module header",
+            ),
+            (
+                make("Support", Value::Null, Value::Null, 1),
+                "global dictionary index",
+            ),
+        ] {
+            assert!(
+                matches!(receipts.resolve(&changed, &operation), Err(CertificationError::Receipt(found)) if found == reason)
+            );
+        }
+        let capped = InventoryOperation::new(InventoryDecodeLimits {
+            max_work: initial_work - 1,
+            ..Default::default()
+        });
+        assert!(receipts.resolve(&first.bytes, &capped).is_err());
+        let exhausted = InventoryOperation::new(Default::default());
+        exhausted
+            .charge(exhausted.limits().max_work - initial_work + 1)
+            .unwrap();
+        assert!(receipts.resolve(&first.bytes, &exhausted).is_err());
+    }
+
     fn dictionary_test_global() -> AcceptedGlobal {
         let identity = testing::identity("Support", "value");
         AcceptedGlobal {
@@ -38877,22 +39616,19 @@ None,
         header.push(value_array(
             indexed.into_values().map(|(_, coordinate)| coordinate),
         ));
-        let owner_by_identity = array(&array(full).unwrap()[5])
-            .unwrap()
-            .iter()
-            .map(|row| {
-                let row = array(row).unwrap();
-                (receipt_bytes(&row[0]), array(&row[4]).unwrap().to_vec())
-            })
-            .collect::<BTreeMap<_, _>>();
+        // Target rows already reference dictionary positions. Multiple witnesses
+        // can share a binder while selecting different owners.
+        let globals = array(&array(full).unwrap()[5]).unwrap();
         let mut occurrences = Vec::new();
         let mut target_roots = Vec::new();
         let mut products = Vec::new();
         for target in array(&array(full).unwrap()[3]).unwrap() {
             let target = array(target).unwrap();
             let mut roots = Vec::new();
-            for identity in array(&target[1]).unwrap() {
-                let owner = &owner_by_identity[&receipt_bytes(identity)];
+            for reference in array(&target[1]).unwrap() {
+                let index = usize::try_from(number(reference).unwrap()).unwrap();
+                let global = array(&globals[index]).unwrap();
+                let owner = array(&global[4]).unwrap();
                 if string(&owner[0]).unwrap() != "package" {
                     continue;
                 }
@@ -38903,7 +39639,7 @@ None,
                     Value::Bytes(envelope.to_vec()),
                     owner[1].clone(),
                     owner[2].clone(),
-                    owner[3].clone(),
+                    Value::Bytes(digest(&owner[3]).unwrap().to_vec()),
                     Value::Bytes([0x55; 32].to_vec()),
                     value_array([]),
                 ]));
@@ -39028,7 +39764,7 @@ None,
                     skinny_iface_sha256: digest(&row[5]).unwrap(),
                     product_sha256: digest(&row[6]).unwrap(),
                     dependency_witness_sha256: digest(&row[7]).unwrap(),
-                    groups: vec![],
+                    groups: Default::default(),
                     interface_requirements: BTreeMap::new(),
                 }
             })
@@ -40814,11 +41550,11 @@ None,
             product_sha256: [10; 32],
             source_sha256: [11; 32],
             dependency_witness_sha256: [12; 32],
-            groups: vec![AcceptedGroup {
+            groups: Arc::from([AcceptedGroup {
                 site_metadata: None,
                 original_ordinal: 3,
                 globals: vec![global],
-            }],
+            }]),
             interface_requirements: BTreeMap::new(),
         };
         assert_eq!(
