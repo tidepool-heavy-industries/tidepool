@@ -422,7 +422,26 @@ struct DisplayedCell {
     release: oneshot::Sender<()>,
 }
 
+enum Campaign {
+    Catalog,
+    Smoke,
+    Messages,
+    Bindings,
+    MessagesAndBindings,
+}
+
+const CONTEXT_WIDTH: usize = 128;
+
+fn history_message(index: usize) -> String {
+    format!("resident-history-{index:03} {}", "context ".repeat(128))
+}
+
+pub(super) fn transaction_gc_diagnostic() -> bool {
+    std::env::var("TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC").as_deref() == Ok("1")
+}
+
 struct WarmTransport {
+    history_messages: usize,
     warmup: usize,
     workloads: Vec<Workload>,
     clients: ClientRequests,
@@ -457,6 +476,18 @@ impl WarmTransport {
         };
         if let Some((pending, displayed, response)) = completed {
             let elapsed_ns = displayed.duration_since(pending.started).as_nanos();
+            if self.history_messages > 0 {
+                // Check the actual successor provider input after stopping the timer.
+                let retained = request
+                    .input
+                    .iter()
+                    .filter_map(|item| item.0["content"][0]["text"].as_str())
+                    .filter(|text| text.starts_with("resident-history-"));
+                assert!(
+                    retained.eq((0..self.history_messages).map(history_message)),
+                    "history was compacted, reordered or dropped"
+                );
+            }
             let (release, released) = oneshot::channel();
             self.displayed
                 .send(DisplayedCell {
@@ -470,6 +501,7 @@ impl WarmTransport {
                 .await
                 .expect("measurement checks release the next real cell");
         }
+        let mut items = Vec::new();
         let item = if self.pending.lock().is_some() {
             final_message("Waiting for the actual resident display.")
         } else {
@@ -477,6 +509,14 @@ impl WarmTransport {
             if sequence >= self.workloads.len() {
                 final_message("All actual warm-cell displays were checked.")
             } else {
+                if sequence == 0 && self.history_messages > 0 {
+                    items.extend((0..self.history_messages).map(|index| {
+                        harness::item::Item(json!({
+                            "type": "message", "role": "assistant", "phase": "commentary",
+                            "content": [{"type": "output_text", "text": history_message(index)}],
+                        }))
+                    }));
+                }
                 let workload = &self.workloads[sequence];
                 let (prefix, incarnation) = request.session_id.thread().rsplit_once(':').unwrap();
                 let (run, actor) = prefix.rsplit_once(':').unwrap();
@@ -500,9 +540,10 @@ impl WarmTransport {
                 haskell_call(&call_id, &workload.source)
             }
         };
+        items.push(item);
         Ok(ResponsesTurn {
             response_id: format!("warm-production-response-{}", uuid::Uuid::new_v4()),
-            items: vec![item],
+            items,
             usage: Usage::default(),
         })
     }
@@ -948,32 +989,59 @@ impl DaemonTrace {
 #[tokio::test]
 #[ignore = "requires exclusive owned matched daemon and retained TIDEPOOL_PERFORMANCE_COMPILER_TRACE"]
 async fn production_engine_store_warm_display_cells_50() {
-    measure_warm_display_cells(MeasurementProfile::Full, WARM_UP, MEASURED).await
+    measure_warm_display_cells(MeasurementProfile::Full, Campaign::Catalog).await
 }
 
 #[tokio::test]
 #[ignore = "requires the minimal-profile owned measurement daemon"]
 async fn production_engine_store_warm_display_cells_50_minimal() {
-    measure_warm_display_cells(MeasurementProfile::Minimal, WARM_UP, MEASURED).await
+    measure_warm_display_cells(MeasurementProfile::Minimal, Campaign::Catalog).await
 }
 
 #[tokio::test]
 #[ignore = "requires the full-profile owned measurement daemon"]
 async fn production_engine_store_display_attribution_smoke() {
-    measure_warm_display_cells(MeasurementProfile::Full, 1, 1).await
+    measure_warm_display_cells(MeasurementProfile::Full, Campaign::Smoke).await
 }
 
 #[tokio::test]
 #[ignore = "requires the minimal-profile owned measurement daemon"]
 async fn production_engine_store_display_attribution_smoke_minimal() {
-    measure_warm_display_cells(MeasurementProfile::Minimal, 1, 1).await
+    measure_warm_display_cells(MeasurementProfile::Minimal, Campaign::Smoke).await
 }
 
-async fn measure_warm_display_cells(
-    profile: MeasurementProfile,
-    warmup: usize,
-    measured_cells: usize,
-) {
+#[tokio::test]
+#[ignore = "requires the full-profile owned measurement daemon"]
+async fn production_engine_store_display_after_128_messages() {
+    measure_warm_display_cells(MeasurementProfile::Full, Campaign::Messages).await
+}
+
+#[tokio::test]
+#[ignore = "requires the full-profile owned measurement daemon"]
+async fn production_engine_store_display_after_128_bindings() {
+    measure_warm_display_cells(MeasurementProfile::Full, Campaign::Bindings).await
+}
+
+#[tokio::test]
+#[ignore = "requires the full-profile owned measurement daemon"]
+async fn production_engine_store_display_after_128_messages_and_bindings() {
+    measure_warm_display_cells(MeasurementProfile::Full, Campaign::MessagesAndBindings).await
+}
+
+async fn measure_warm_display_cells(profile: MeasurementProfile, campaign: Campaign) {
+    let (warmup, measured_cells, messages, bindings) = match campaign {
+        Campaign::Catalog => (WARM_UP, MEASURED, 0, 0),
+        Campaign::Smoke => (1, 1, 0, 0),
+        Campaign::Messages => (1, 1, CONTEXT_WIDTH, 0),
+        Campaign::Bindings => (1, 1, 0, CONTEXT_WIDTH),
+        Campaign::MessagesAndBindings => (1, 1, CONTEXT_WIDTH, CONTEXT_WIDTH),
+    };
+    let gc = transaction_gc_diagnostic();
+    let prefix = if gc || messages > 0 || bindings > 0 {
+        "resident-performance-diagnostic"
+    } else {
+        "resident-performance"
+    };
     profile.check_compiler_profile();
     let allow_preparation = preparation_opt_in();
     let trace_path = std::path::PathBuf::from(
@@ -1035,8 +1103,30 @@ async fn measure_warm_display_cells(
         MEASURED
     );
     workloads.truncate(warmup + measured_cells);
+    if bindings > 0 {
+        // One declaration group keeps the number of model turns and displays
+        // fixed. Demand every declared name before timing the unrelated cell.
+        let names: Vec<_> = (1..=bindings).map(|i| format!("historyValue{i}")).collect();
+        let declarations = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("{name} = {} :: Int", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n    ");
+        workloads[0] = Workload {
+            workload: "binding-warmup".into(),
+            source: format!(
+                "let {declarations}\n_ <- display (sum [{}] :: Int)",
+                names.join(", ")
+            ),
+            expected: (1..=bindings).sum::<usize>().to_string(),
+            // Only the measured catalog entry publishes a source digest.
+            source_digest: String::new(),
+        };
+    }
     let (displayed, mut observations) = mpsc::unbounded_channel();
     let transport = Arc::new(WarmTransport {
+        history_messages: messages,
         warmup,
         workloads,
         clients: clients.clone(),
@@ -1172,8 +1262,9 @@ async fn measure_warm_display_cells(
                     .insert(index);
             }
             eprintln!(
-                "resident-performance {}",
+                "{prefix} {}",
                 json!({
+                    "transaction_gc_diagnostic":gc, "history_messages":messages, "history_bindings":bindings,
                     "schema":1, "runner_id":"warm_cell", "composition":"engine-store", "kind":"warm_cell", "index":index,
                     "elapsed_ns":observed.elapsed_ns, "completed":true, "displayed":true,
                     "workload":workload.workload, "source":source, "source_digest":workload.source_digest,

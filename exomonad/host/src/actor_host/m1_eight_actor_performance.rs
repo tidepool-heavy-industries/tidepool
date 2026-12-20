@@ -1,8 +1,8 @@
 //! Eight real captured child actors, sequential cells within each actor.
 
 use super::warm_cell_performance::{
-    require_owned_daemon, ClientRequests, CompilerInvocation, DaemonTrace, MeasurementProfile,
-    TimingFile, Workload,
+    require_owned_daemon, transaction_gc_diagnostic, ClientRequests, CompilerInvocation,
+    DaemonTrace, MeasurementProfile, TimingFile, Workload,
 };
 use super::*;
 use harness::model::{CallId, ConversationIdentity, OperationId, RequestId};
@@ -575,9 +575,16 @@ async fn measure_eight_actors(profile: MeasurementProfile, schedule: Schedule) {
         .stop(&crate::actor_host::hosted_test_context::ScenarioOutcome::Passed)
         .await
         .expect("supervisor and all child owners acknowledge cleanup");
+    let gc = transaction_gc_diagnostic();
+    let prefix = if gc {
+        "actor-performance-diagnostic"
+    } else {
+        "actor-performance"
+    };
     for mut row in measured {
+        row["transaction_gc_diagnostic"] = json!(gc);
         row["typed_reply_confirmed"] = json!(true);
         row["owner_cleanup_confirmed"] = json!(true);
-        eprintln!("actor-performance {row}");
+        eprintln!("{prefix} {row}");
     }
 }

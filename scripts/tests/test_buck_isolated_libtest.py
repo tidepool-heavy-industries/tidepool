@@ -1246,6 +1246,50 @@ class IsolatedLibtestTests(unittest.TestCase):
                 self.assertEqual(record['compiler_diagnostics'], mode)
                 self.assertEqual(json.loads((root / 'case.json').read_text())['compiler_diagnostics'], mode)
 
+    def test_transaction_gc_diagnostic_requires_owned_retained_full_and_observed_collection(self):
+        key = 'TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC'
+        with self.assertRaises(SystemExit):
+            self.parse_arguments([str(self.binary), '--transaction-gc-diagnostic'])
+        with patch.object(runner, 'execute') as execute:
+            for compiler, profile in [('none', 'full'), ('owned-rooted', 'minimal')]:
+                with self.assertRaisesRegex(ValueError, 'transaction GC'):
+                    self.run_case(str(self.binary), 'suite::works', False, 10,
+                        compiler=compiler, artifact_root=Path(self.tmp.name) / 'invalid',
+                        trace_profile=profile, retain_artifacts=True, transaction_gc_diagnostic=True)
+            execute.assert_not_called()
+        for label, enabled, ordinal, passed in [('control', False, None, True),
+                                                ('paired', True, 1, True),
+                                                ('crossed', True, 2, False),
+                                                ('missing', True, None, False)]:
+            root = Path(self.tmp.name) / label
+            record = {}
+            def run(args, timeout, environment=None):
+                self.assertEqual(environment.get(key), '1' if enabled else None)
+                compiler = root / 'compiler'
+                compiler.mkdir()
+                write_owned_service_report(compiler)
+                if ordinal:
+                    fields = {'message': 'compiler worker RSS after transaction GC diagnostic',
+                              'worker_pid': 72, 'transaction_ordinal': ordinal, 'boundary': 'orderly_end',
+                              'worker_rss_mb': 200}
+                    (compiler / 'compiler.jsonl').write_text(json.dumps({'fields': fields}) + '\n')
+                    (compiler / 'daemon.stderr.log').write_text(
+                        'tidepool-transaction-gc-v1 worker_pid=72 transaction_ordinal=1 boundary=orderly_end '
+                        'rts=enabled gc=forced_major major_gcs_before=2 major_gcs_after=3 gc_wall_ns=456\n')
+                return completed_process(args, 0, 'test result: ok. 1 passed; 0 failed; 0 ignored;\n', '')
+            with self.subTest(label=label), patch.dict(os.environ, {key:'1'}), \
+                 patch.object(runner, 'execute', side_effect=run):
+                result = self.run_case(str(self.binary), 'suite::works', False, 10, record, compiler='owned-rooted',
+                    artifact_root=root, retain_artifacts=True, trace_profile='full',
+                    transaction_gc_diagnostic=enabled)
+                self.assertEqual(result[0], passed, result[2])
+                self.assertEqual(record['transaction_gc_diagnostic'], enabled)
+                self.assertEqual(json.loads((root / 'case.json').read_text())['transaction_gc_diagnostic'], enabled)
+                if label == 'paired':
+                    self.assertEqual(record['transaction_gc']['observed_transactions'], 1)
+                    self.assertEqual(record['transaction_gc']['gc_wall_ns'], 456)
+        self.assertIn(key, runner.DELEGATED_ENVIRONMENT)
+
     def test_compiler_diagnostic_capture_refusals_precede_execution(self):
         with patch.object(runner, 'execute') as execute:
             for mode in ('invalid', 'off'):

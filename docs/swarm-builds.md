@@ -358,6 +358,22 @@ measured operation, through the same Store and compiler checks. Each family fixe
 its compiler trace profile. The independent `--compiler-diagnostics off`
 switch uses ordinary scratch lifetimes in either family.
 
+For context sensitivity use the same full-profile warm module and compare
+`production_engine_store_display_attribution_smoke` with
+`production_engine_store_display_after_128_messages`,
+`production_engine_store_display_after_128_bindings` and
+`production_engine_store_display_after_128_messages_and_bindings`.
+All measure the same second cell. The message controls verify the scripted
+history in the provider input. The binding controls demand all declarations
+in the warmup. These single observations are diagnostic.
+
+Add `--transaction-gc-diagnostic` to a retained full run to force a major
+collection before each orderly compiler END. The runner checks the worker
+and daemon observations by process and transaction ordinal. Compare live
+bytes, RSS before and after collection, collection time and worker rotations.
+Keep these runs separate from latency baselines. Context and forced-GC rows
+use the `-diagnostic` suffix on the performance log prefix.
+
 The full cases write `operation-timings.jsonl` in the case artifact directory.
 Each row binds the measured display's complete operation and actor execution to
 the World output's exact physical request, four workbench wall-clock boundaries,

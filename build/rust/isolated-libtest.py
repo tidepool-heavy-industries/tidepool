@@ -157,7 +157,7 @@ DELEGATED_ENVIRONMENT = (
     'TIDEPOOL_EXTRACT_REQUIRED_DAEMON_ENDPOINT',
     'TIDEPOOL_EXTRACT_DAEMON_LOG', 'TIDEPOOL_KEEP_TEST_LOGS',
     'TIDEPOOL_TEST_ARTIFACT_ROOT', 'TIDEPOOL_TEST_DIAGNOSTIC_SCOPE',
-    'TIDEPOOL_TEST_COMPILER_DIAGNOSTICS',
+    'TIDEPOOL_TEST_COMPILER_DIAGNOSTICS', 'TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC',
     'TIDEPOOL_COMPILE_CACHE_DIR',
     'TIDEPOOL_HOSTED_STARTUP_DIAGNOSTIC_SECONDS', 'TIDEPOOL_TIMING', 'TIDEPOOL_MEMO_TRACE',
     'TIDEPOOL_TEST_TRACE_PROFILE', 'TIDEPOOL_TIMING_SUMMARY',
@@ -624,7 +624,11 @@ def parse_args(argv, *, require_binary=True):
                         help='compiler/campaign trace detail profile for a retained case')
     parser.add_argument('--compiler-diagnostics', choices=('capture', 'off'), default='capture',
                         help='compiler output/source retention, independent of trace detail (default: capture)')
+    parser.add_argument('--transaction-gc-diagnostic', action='store_true',
+                        help='force and verify a major GC at compiler END (owned full traces only)')
     options = parser.parse_args(argv)
+    if options.transaction_gc_diagnostic and not options.retain_artifacts:
+        parser.error('--transaction-gc-diagnostic requires --retain-artifacts')
     if options.compiler_workers is not None and options.compiler_workers <= 0:
         parser.error('--compiler-workers must be positive')
     for flag in ('foreground_jobs', 'preparation_jobs'):
@@ -723,6 +727,11 @@ def validate_family_resources(family, declared_resources, *,
             ) and requirement['compiler'] != 'owned-rooted':
         raise ValueError('compiler allowances and workers require owned-rooted execution')
     return requirement
+
+
+def validate_transaction_gc(requirement, profile, retain):
+    if requirement['compiler'] != 'owned-rooted' or family_trace_profile(requirement, profile) != 'full' or not retain:
+        raise ValueError('transaction GC diagnostic requires an owned compiler with retained full traces')
 
 
 def retained_workspace_binding(requirement, path):
@@ -1112,6 +1121,7 @@ def diagnostic_summaries(artifact_root, compiler_mode='direct'):
             result['compiler_job_queue'] = {'records': [], 'data_status': 'trace_absent', 'complete': False}
             return result
         profile_receipts, compiler_boots, summary_lines, raw_detail_lines = [], [], 0, 0
+        gc_transactions = set()
         physical, retained_bytes, total = [], 0, 0
         unknown, physical_requests, physical_jobs = 0, set(), set()
         requests_truncated = jobs_truncated = False
@@ -1132,6 +1142,13 @@ def diagnostic_summaries(artifact_root, compiler_mode='direct'):
                         profile_receipts.append(fields)
                     if fields.get('message') == 'compiler daemon ready' and len(compiler_boots) < 2:
                         compiler_boots.append(fields)
+                    if fields.get('message') == 'compiler worker RSS after transaction GC diagnostic':
+                        key = fields.get('worker_pid'), fields.get('transaction_ordinal')
+                        if (fields.get('boundary') != 'orderly_end' or type(fields.get('worker_rss_mb')) is not int
+                                or any(type(n) is not int or n <= 0 for n in key)
+                                or key in gc_transactions or len(gc_transactions) >= TRACE_IDENTITY_LIMIT):
+                            raise ValueError('invalid transaction GC observation')
+                        gc_transactions.add(key)
                     line = fields.get('line', '')
                     if fields.get('message') == 'compiler timing' and isinstance(line, str):
                         if line.startswith(('tidepool-compile-summary ', 'tidepool-validation ', 'tidepool-reuse ')):
@@ -1225,6 +1242,8 @@ def diagnostic_summaries(artifact_root, compiler_mode='direct'):
         scanned = scan.get('complete', False) and scan.get('malformed_lines', 0) == 0
         scan['complete'] = scanned
         result['compiler_trace_scan'] = scan
+        if gc_transactions:
+            result['transaction_gc_keys'] = sorted(gc_transactions)
         result['trace_capture'] = {'applied_profiles': profile_receipts, 'compiler_boots': compiler_boots,
                                    'summary_lines': summary_lines, 'raw_detail_lines': raw_detail_lines,
                                    'complete': scanned}
@@ -1585,12 +1604,43 @@ def cold_worker_observation(summaries):
     return None
 
 
+def transaction_gc_observation(compiler, summaries):
+    """Join each daemon RSS sample to one actual orderly worker collection."""
+    remaining = set(summaries.get('transaction_gc_keys', ()))
+    if not remaining or not summaries.get('compiler_trace_scan', {}).get('complete'):
+        raise ValueError('missing daemon transaction GC evidence')
+    count, elapsed = len(remaining), 0
+    path = compiler / 'daemon.stderr.log'
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('missing regular worker diagnostics')
+    with path.open('rb') as diagnostics:
+        while line := diagnostics.readline(TRACE_LINE_LIMIT + 1):
+            if len(line) > TRACE_LINE_LIMIT or not line.endswith(b'\n'):
+                raise ValueError('truncated or oversized worker diagnostics')
+            if not line.startswith(b'tidepool-transaction-gc-v1 '):
+                continue
+            fields = dict(part.split('=', 1) for part in line.decode().split()[1:])
+            key = int(fields['worker_pid']), int(fields['transaction_ordinal'])
+            wall = int(fields['gc_wall_ns'])
+            if (key not in remaining or fields['boundary'] != 'orderly_end'
+                    or fields['rts'] != 'enabled' or fields['gc'] != 'forced_major'
+                    or int(fields['major_gcs_after']) <= int(fields['major_gcs_before']) or wall < 0):
+                raise ValueError(f'unmatched worker collection {key}')
+            remaining.remove(key)
+            elapsed += wall
+    if remaining:
+        raise ValueError(f'missing {len(remaining)} worker collections')
+    return {'observed_transactions': count, 'gc_wall_ns': elapsed}
+
+
 def run_one(binary, name, ignored, timeout, record=None, execution_requirement=None,
             artifact_root=None, declared_resources=(),
             retain_artifacts=False, foreground_jobs=None, preparation_jobs=None,
             trace_profile=None, compiler_workers=None, compiler_diagnostics='capture',
-            declared_environment=()):
+            declared_environment=(), transaction_gc_diagnostic=False):
     requirement = execution_contract.validate_requirement(execution_requirement)
+    if transaction_gc_diagnostic:
+        validate_transaction_gc(requirement, trace_profile, retain_artifacts and artifact_root is not None)
     trace_profile = family_trace_profile(requirement, trace_profile)
     compiler_mode = 'owned-resident' if requirement['compiler'] == 'owned-rooted' else 'direct'
     service_slice = (requirement.get('service_slice', 'app.slice')
@@ -1608,6 +1658,7 @@ def run_one(binary, name, ignored, timeout, record=None, execution_requirement=N
     if compiler_diagnostics == 'off' and artifact_root is None:
         raise ValueError('compiler diagnostics off requires a retained case root')
     record['execution_requirement'] = requirement
+    record['transaction_gc_diagnostic'] = transaction_gc_diagnostic
     record['compiler_diagnostics'] = compiler_diagnostics if artifact_root is not None else 'not_requested'
     record['compiler_allowances'] = {
         'requested_foreground_jobs': foreground_jobs,
@@ -1627,6 +1678,8 @@ def run_one(binary, name, ignored, timeout, record=None, execution_requirement=N
     if ignored:
         args.append('--ignored')
     environment = project_family_environment(requirement, declared_resources, declared_environment)
+    if transaction_gc_diagnostic:
+        environment['TIDEPOOL_TRANSACTION_GC_DIAGNOSTIC'] = '1'
     startup_diagnostic_seconds = environment.get('TIDEPOOL_HOSTED_STARTUP_DIAGNOSTIC_SECONDS')
     if startup_diagnostic_seconds is not None:
         record['startup_diagnostic_seconds'] = startup_diagnostic_seconds
@@ -1654,6 +1707,7 @@ def run_one(binary, name, ignored, timeout, record=None, execution_requirement=N
             'compiler_allowances': record['compiler_allowances'],
             'trace_profile': trace_profile,
             'compiler_diagnostics': compiler_diagnostics,
+            'transaction_gc_diagnostic': transaction_gc_diagnostic,
         }, indent=2) + '\n')
     if compiler_mode == 'owned-resident':
         frontend = (environment or os.environ).get('TIDEPOOL_EXTRACT')
@@ -1708,6 +1762,13 @@ def run_one(binary, name, ignored, timeout, record=None, execution_requirement=N
             if problem:
                 passed = False
                 errors += f'\ncold compiler worker qualification: {problem}'
+        if transaction_gc_diagnostic:
+            try:
+                record['transaction_gc'] = transaction_gc_observation(
+                    artifact_root / 'compiler', record.get('diagnostic_summaries', {}))
+            except (OSError, ValueError, KeyError) as error:
+                passed = evidence_complete = record['diagnostic_evidence_complete'] = False
+                errors += f'\ntransaction GC diagnostic: {error}'
         record['acceptance_before_disposal'] = passed
         stderr += errors
         remove_artifacts = (passed and artifact_root is not None and evidence_complete
@@ -2079,6 +2140,8 @@ def main(argv=None):
                 foreground_jobs=options.foreground_jobs, preparation_jobs=options.preparation_jobs,
                 compiler_workers=options.compiler_workers)
             options.trace_profile = family_trace_profile(requirement, options.trace_profile)
+            if options.transaction_gc_diagnostic:
+                validate_transaction_gc(requirement, options.trace_profile, options.retain_artifacts)
             os.environ.update(retained_workspace_binding(requirement, options.retained_workspace))
             resolve_resource_environment(options.resource_env)
             selected_environment = project_family_environment(requirement, options.resource_env,
@@ -2152,6 +2215,7 @@ def main(argv=None):
                     options.retain_artifacts, options.foreground_jobs, options.preparation_jobs,
                     options.trace_profile, options.compiler_workers,
                     options.compiler_diagnostics,
+                    transaction_gc_diagnostic=options.transaction_gc_diagnostic,
                     declared_environment=execution_contract.declared_environment_names(contract),
                 )
             except RunnerInterrupted:
