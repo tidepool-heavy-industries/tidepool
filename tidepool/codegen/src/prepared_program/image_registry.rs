@@ -29,7 +29,9 @@ use tidepool_repr::execution_schema::{
     CertifiedGroup, CertifiedGroupCode, LinkedProgram, PackageGroupCode, PreparedProgram,
 };
 
-use super::CompiledProgram;
+use tidepool_repr::native_code::{NativeCodeId, NativeCodeRef};
+
+use super::{CompiledProgram, PreparedNativeCode};
 
 /// Shared by every [`super::machine::PreparedMachine`] of one run. Cheap to
 /// clone the `Arc` around; the registry itself owns a lock, not a checkout.
@@ -48,6 +50,10 @@ pub struct ImageRegistry {
 #[derive(Default)]
 struct Entries {
     images: HashMap<ImageKey, Entry>,
+    // The installed program owns this projection. A body image may be shared
+    // by many distinct links, so indexing the image itself would keep dead
+    // dependency graphs indexed as long as any sibling was live.
+    dependencies: HashMap<NativeCodeId, Weak<PreparedNativeCode>>,
     since_sweep: usize,
     sweep_interval: usize,
 }
@@ -395,8 +401,9 @@ impl Entries {
                 Entry::Ready(image) => image.image.strong_count() != 0,
                 Entry::Compiling(_) => true,
             });
+            self.dependencies.retain(|_, code| code.strong_count() != 0);
             self.since_sweep = 0;
-            self.sweep_interval = self.images.len().max(1);
+            self.sweep_interval = (self.images.len() + self.dependencies.len()).max(1);
         }
     }
 }
@@ -405,6 +412,55 @@ impl ImageRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reuse the complete immutable link (including ordered dependency edges)
+    /// while an installation or another plan still holds it. An address import
+    /// needs separate byte-storage evidence; its caller must supply that to
+    /// `PreparedNativeCode::prepare` on every use.
+    pub fn prepare_without_literal_imports(
+        &self,
+        code: &NativeCodeRef,
+    ) -> Result<Option<Arc<PreparedNativeCode>>, super::CompileError> {
+        let definitions = code.body().definitions();
+        let globals = definitions.globals();
+        if globals
+            .iter()
+            .any(|global| global.rep == tidepool_repr::execution_schema::RuntimeRep::Address)
+        {
+            return Ok(None);
+        }
+        let hit = {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let live = entries.dependencies.get(&code.id()).and_then(Weak::upgrade);
+            entries.tick();
+            live
+        };
+        if let Some(live) = hit {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(target: "tidepool_codegen::image_registry",
+                image_registry = self.identity, image_instance = live.image().image_instance_id(),
+                "native linked dependency reuse");
+            return Ok(Some(live));
+        }
+
+        // Use the same structural image election as literal-bearing links.
+        // Never wait for a flight while holding the registry lock.
+        let prepared = Arc::new(PreparedNativeCode::prepare(
+            code.clone(),
+            &vec![None; globals.len()],
+            &Default::default(),
+            &Default::default(),
+            self,
+        )?);
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = entries.dependencies.entry(code.id()).or_default();
+        let selected = slot.upgrade().unwrap_or_else(|| {
+            *slot = Arc::downgrade(&prepared);
+            prepared
+        });
+        entries.tick();
+        Ok(Some(selected))
     }
 
     /// An existing live image compiled for exactly `key`'s content and target.
@@ -710,7 +766,7 @@ impl ImageRegistry {
 mod tests {
     use super::super::{
         native_code_tests::{prepare, prepare_closed},
-        PreparedMachine, PreparedMachineOptions, PreparedNativeCode, RunOptions,
+        PreparedMachine, PreparedMachineOptions, RunOptions,
     };
     use super::*;
     use proptest::strategy::Strategy;
@@ -764,6 +820,32 @@ mod tests {
             registry,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn native_preparation_index_is_weak_and_registry_local() {
+        let registry = ImageRegistry::new();
+        let original = closed_package(1, &ImageRegistry::new());
+        let acquire = |registry: &ImageRegistry| {
+            registry
+                .prepare_without_literal_imports(original.code())
+                .unwrap()
+                .unwrap()
+        };
+        let first = acquire(&registry);
+        assert!(Arc::ptr_eq(&first, &acquire(&registry)));
+        assert!(!Arc::ptr_eq(&first, &acquire(&ImageRegistry::new())));
+        let weak = Arc::downgrade(&first);
+        let image = Arc::clone(first.image());
+        drop(first);
+        assert!(weak.upgrade().is_none());
+        let next = acquire(&registry);
+        assert!(Arc::ptr_eq(next.image(), &image));
+        drop(next);
+        for _ in 0..4 {
+            let _ = registry.lookup(&program());
+        }
+        assert!(registry.entries.lock().unwrap().dependencies.is_empty());
     }
 
     #[test]
@@ -864,6 +946,41 @@ mod tests {
                 (unit == "fixture" && module == "Bytes").then_some([7; 32])
             })
         };
+        let mut provider = testing::wire_program();
+        provider.expressions.nodes.clear();
+        provider.bindings[0] = Group::NonRecursive(TopBinding {
+            identity: literal.clone(),
+            binding: HeapBinding {
+                id: ValueId(0),
+                rhs: HeapRhs::Bytes(b"first".to_vec()),
+            },
+        });
+        let mut producer = package_owner();
+        producer.module = literal.module.clone();
+        producer.interface_sha256 = [7; 32];
+        let provider = prepare_closed(
+            NativeCodeBody::Package(
+                PackageGroupCode::admit(producer, testing::projected_group(provider, 0).unwrap())
+                    .unwrap(),
+            ),
+            &registry,
+        );
+        let consumer = prepare(
+            NativeCodeBody::Package(code.clone()),
+            vec![NativeCodePlanImport::External {
+                code: provider.code().clone(),
+                value: ValueId(0),
+            }],
+            &owner,
+            &tokens(b"first"),
+            &Default::default(),
+            &registry,
+        );
+        // An already compiled consumer still needs its literal storage proof.
+        assert!(registry
+            .prepare_without_literal_imports(consumer.code())
+            .unwrap()
+            .is_none());
         let prepare = |tokens: &std::collections::BTreeMap<_, PackageLiteral>| {
             CompiledProgram::prepare_package_group_code(
                 &code,

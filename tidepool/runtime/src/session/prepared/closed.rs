@@ -163,51 +163,36 @@ impl NativeInstantiationPlan {
         // projection may share equal code, without replacing those grant owners.
         let codes = linked
             .acquired()
-            .map(|acquired| (acquired.code().id(), acquired.code().clone()))
+            .map(|acquired| {
+                let node = acquired.code().clone();
+                let definitions = node.body().definitions();
+                // Singleton byte producers must be available to their consumers
+                // before any literal slots are resolved.
+                let producer = definitions.globals().is_empty()
+                    && matches!(definitions.bindings(), [Group::NonRecursive(top)] if matches!(top.binding.rhs, HeapRhs::Bytes(_)));
+                ((!producer, node.id()), node)
+            })
             .collect::<BTreeMap<_, _>>();
         let mut programs = BTreeMap::new();
-        for (id, node) in &codes {
-            let definitions = node.body().definitions();
-            if definitions.globals().is_empty()
-                && matches!(definitions.bindings(), [Group::NonRecursive(top)] if matches!(top.binding.rhs, HeapRhs::Bytes(_)))
+        for ((_, id), node) in codes {
+            let program = match registry
+                .prepare_without_literal_imports(&node)
+                .map_err(PreparedRuntimeError::Compile)?
             {
-                programs.insert(
-                    *id,
+                Some(program) => program,
+                None => {
+                    let (owners, packages, sources) = Self::literal_inputs(
+                        node.body().definitions().globals(),
+                        node.imports(),
+                        &programs,
+                    )?;
                     Arc::new(
-                        PreparedNativeCode::prepare(
-                            node.clone(),
-                            &[],
-                            &Default::default(),
-                            &Default::default(),
-                            registry,
-                        )
-                        .map_err(PreparedRuntimeError::Compile)?,
-                    ),
-                );
-            }
-        }
-        for (id, node) in &codes {
-            if programs.contains_key(id) {
-                continue;
-            }
-            let (owners, packages, sources) = Self::literal_inputs(
-                node.body().definitions().globals(),
-                node.imports(),
-                &programs,
-            )?;
-            programs.insert(
-                *id,
-                Arc::new(
-                    PreparedNativeCode::prepare(
-                        node.clone(),
-                        &owners,
-                        &packages,
-                        &sources,
-                        registry,
+                        PreparedNativeCode::prepare(node, &owners, &packages, &sources, registry)
+                            .map_err(PreparedRuntimeError::Compile)?,
                     )
-                    .map_err(PreparedRuntimeError::Compile)?,
-                ),
-            );
+                }
+            };
+            programs.insert(id, program);
         }
         let (owners, packages, sources) = Self::literal_inputs(
             linked.prepared().globals(),

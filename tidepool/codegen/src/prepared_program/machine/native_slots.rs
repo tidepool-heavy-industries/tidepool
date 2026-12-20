@@ -945,20 +945,16 @@ mod tests {
                 &InventoryOperation::new(Default::default()),
             )
             .unwrap();
-            Arc::new(
-                PreparedNativeCode::prepare(
-                    linked.pop().unwrap(),
-                    &[None],
-                    &Default::default(),
-                    &Default::default(),
-                    &registry,
-                )
-                .unwrap(),
-            )
+            registry
+                .prepare_without_literal_imports(&linked.pop().unwrap())
+                .unwrap()
+                .unwrap()
         };
         let first = prepare(&first_provider, false);
         let repeated = prepare(&first_provider, true);
         let changed = prepare(&next_provider, false);
+        assert!(Arc::ptr_eq(&first, &repeated));
+        assert!(!Arc::ptr_eq(&first, &changed));
         // Dependency images expose definitions, not host invocation entries.
         // Exercise the selected definition through an ordinary fresh target.
         let mut invocation = testing::wire_program();
