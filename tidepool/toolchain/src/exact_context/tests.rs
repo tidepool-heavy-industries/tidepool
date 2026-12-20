@@ -3742,3 +3742,94 @@ fn contribution_donor_faults_and_interruption_leave_both_owners_unchanged() {
     assert_contribution_receipts(&donor, &maps);
     assert!(primary.contribution_receipts.is_empty());
 }
+
+#[test]
+fn donor_offers_reuse_only_identical_selection_owners() {
+    use crate::artifact_inventory::ExactArtifactSelection;
+    let (scope, snapshots) = shared_scope_snapshots();
+    let (offers, _) = offer_reference_fixture();
+    let make_offer = |index: usize, snapshot| {
+        let mut facts = offers[index].1.clone();
+        facts.body =
+            NativeOfferSnapshotBody::Partial(ExactArtifactSelection::from_snapshot(snapshot));
+        facts
+    };
+    let mut maps = empty_native_maps();
+    let selected = make_offer(0, Arc::clone(&snapshots[0]));
+    let key = selected.identity().unwrap();
+    maps.offers.insert(key, selected);
+    let donor = PublicationNativeFacts::maintain(None, maps.clone()).unwrap();
+    let cid = lookup_map::<_, Cid, _>(&donor.receipt.frontier, &donor.receipt.offers.root, &key)
+        .unwrap()
+        .unwrap();
+    let bytes = &donor.receipt.frontier.blocks[&cid].bytes;
+    let primary = PublicationNativeFacts::maintain(None, empty_native_maps()).unwrap();
+    let warm = |maps| {
+        take_native_fact_work();
+        let facts = PublicationNativeFacts::maintain_with_contribution_donor(
+            Some(&primary),
+            maps,
+            Some(&donor),
+        )
+        .unwrap();
+        (facts, take_native_fact_work())
+    };
+    let (reused, work) = warm(maps.clone());
+    assert_eq!(work.donor_offers, 1);
+    assert!(Arc::ptr_eq(
+        bytes,
+        &reused.receipt.frontier.blocks[&cid].bytes
+    ));
+    assert_eq!(reused.commitment(), donor.commitment());
+    assert_eq!(
+        reused.receipt.frontier.blocks,
+        donor.receipt.frontier.blocks
+    );
+    assert_eq!(reused.frontier_bytes(), donor.frontier_bytes());
+
+    let mut independent = maps.clone();
+    independent
+        .offers
+        .insert(key, make_offer(0, Arc::new((*snapshots[0]).clone())));
+    let (rebuilt, rebuilt_work) = warm(independent);
+    assert_eq!(rebuilt_work.donor_offers, 0);
+    assert!(rebuilt_work.changed_entries > work.changed_entries);
+    assert!(!Arc::ptr_eq(
+        bytes,
+        &rebuilt.receipt.frontier.blocks[&cid].bytes
+    ));
+    assert_eq!(
+        rebuilt.receipt.frontier.blocks,
+        reused.receipt.frontier.blocks
+    );
+
+    let mut changed = maps.clone();
+    changed.offers.get_mut(&key).unwrap().interface = ArtifactId([99; 32]);
+    let (rebuilt, changed_work) = warm(changed.clone());
+    assert_eq!(changed_work.donor_offers, 0);
+    assert_ne!(rebuilt.commitment(), donor.commitment());
+    assert_eq!(
+        rebuilt.commitment(),
+        PublicationNativeFacts::maintain(None, changed)
+            .unwrap()
+            .commitment()
+    );
+
+    let mut contradictory = (*snapshots[1]).clone();
+    let mut proof = scope.proof().as_ref().clone();
+    proof.nodes.pop();
+    contradictory.scopes.insert(
+        proof.selection,
+        ImmutableScopeProofRef::from_issued(Arc::new(proof)),
+    );
+    let other = make_offer(1, Arc::new(contradictory));
+    maps.offers.insert(offers[1].0, other);
+    for source in [Some(donor.as_ref()), None] {
+        assert!(matches!(
+            PublicationNativeFacts::maintain_with_contribution_donor(
+                Some(&primary), maps.clone(), source
+            ),
+            Err(SnapshotError::Malformed(message)) if message == "conflicting immutable scope proof"
+        ));
+    }
+}

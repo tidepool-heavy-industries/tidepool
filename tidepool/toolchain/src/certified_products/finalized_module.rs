@@ -549,6 +549,7 @@ pub(crate) struct CanonicalFacts {
     interface: Arc<[u8]>,
     package_imports: Arc<[u8]>,
     certificate: Arc<[u8]>,
+    certificate_sha256: [u8; 32],
     core: Option<Arc<[u8]>>,
     origin: CanonicalOrigin,
     package_interfaces: PackageInterfaceCustody,
@@ -641,7 +642,7 @@ impl CertifiedModuleInterface {
             (
                 K::Certificate,
                 self.certificate.clone(),
-                sha(&self.certificate),
+                self.certificate_sha256(),
             ),
         ];
         if let Some(core) = &self.core {
@@ -769,6 +770,9 @@ impl CertifiedModuleInterface {
         )?;
         Ok(())
     }
+    pub(crate) fn certificate_sha256(&self) -> [u8; 32] {
+        self.certificate_sha256
+    }
     pub(crate) fn certificate_bytes(&self) -> &[u8] {
         &self.certificate
     }
@@ -800,7 +804,7 @@ impl CertifiedModuleInterface {
             && interface.module == self.receipt.module
             && interface.skinny_iface_sha256 == self.receipt.interface.sha256
             && interface.package_imports_sha256 == self.receipt.package_imports.sha256
-            && reference.certificate_sha256 == sha(&self.certificate)
+            && reference.certificate_sha256 == self.certificate_sha256()
             && core_matches
             && self
                 .package_interfaces
@@ -848,7 +852,7 @@ impl CertifiedModuleInterface {
             || self.receipt.source_sha256 != accepted.source_sha256
             || self.receipt.interface.sha256 != accepted.skinny_iface_sha256
             || self.receipt.interface_requirements != accepted.interface_requirements
-            || sha(&self.certificate) != accepted.dependency_witness_sha256
+            || self.certificate_sha256() != accepted.dependency_witness_sha256
             || self.interface.as_ref() != interface
             || self.package_imports.as_ref() != package_imports
             || core.len() as u64 != descriptor.bytes
@@ -1329,6 +1333,7 @@ pub(super) fn issue_interfaces(
                 home_units: Arc::clone(&home_units),
                 interface,
                 package_imports,
+                certificate_sha256: sha(&certificate),
                 certificate: certificate.into(),
                 core,
                 origin,
@@ -1466,6 +1471,7 @@ pub(super) fn recover_interface(
             home_units: Arc::new(canonical_envelope.home_units),
             interface: interface.into(),
             package_imports: package_imports.into(),
+            certificate_sha256: sha(&certificate),
             certificate: certificate.into(),
             core: core.map(Into::into),
             origin,
@@ -2229,6 +2235,10 @@ mod tests {
             &copy.package_imports
         ));
         assert!(Arc::ptr_eq(&interface.certificate, &copy.certificate));
+        assert_eq!(
+            copy.certificate_sha256(),
+            sha(interface.certificate_bytes())
+        );
         assert!(Arc::ptr_eq(
             interface.core.as_ref().unwrap(),
             copy.core.as_ref().unwrap()

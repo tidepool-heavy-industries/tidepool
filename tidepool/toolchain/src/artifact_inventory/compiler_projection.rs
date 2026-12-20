@@ -1938,36 +1938,55 @@ impl SupportDraft {
                 mut selected,
                 mut input_decisions,
             } = self;
-            let artifacts = selected
-                .values()
-                .filter_map(ResolvedCompilerRole::publication)
-                .try_fold(artifacts, |retained, publication| {
-                    retained.retain_publication_birth(publication.birth.artifacts())
-                })?;
-            let changed = selected.changed_owners.clone();
-            for owner in &changed {
-                match selected.rows.get(owner) {
-                    Some(row) => {
-                        projection.roles.insert(owner.clone(), row.assembly_role());
-                        projection
-                            .recorded_roles
-                            .insert(owner.clone(), row.recorded_row());
-                        if let Some(fact) = row.recorded_decision() {
-                            input_decisions.facts.insert(owner.clone(), fact);
-                        } else {
-                            input_decisions.facts.remove(owner);
-                        }
+            if !selected.changed_owners.is_empty() {
+                let selected = Arc::make_mut(&mut selected);
+                for owner in std::mem::take(&mut selected.changed_owners) {
+                    let row = selected.rows.get(&owner);
+                    if row.and_then(ResolvedCompilerRole::publication).is_some() {
+                        selected.publication_owners.insert(owner.clone());
+                    } else {
+                        selected.publication_owners.remove(&owner);
                     }
-                    None => {
-                        projection.roles.remove(owner);
-                        projection.recorded_roles.remove(owner);
-                        input_decisions.facts.remove(owner);
+                    if row.is_some_and(|row| {
+                        row.original().is_some()
+                            && matches!(row.native_decision(), InputNativeDecision::UnissuedPolicy)
+                    }) {
+                        selected.unresolved_original_owners.insert(owner.clone());
+                    } else {
+                        selected.unresolved_original_owners.remove(&owner);
+                    }
+                    match row {
+                        Some(row) => {
+                            projection.roles.insert(owner.clone(), row.assembly_role());
+                            projection
+                                .recorded_roles
+                                .insert(owner.clone(), row.recorded_row());
+                            if let Some(fact) = row.recorded_decision() {
+                                input_decisions.facts.insert(owner, fact);
+                            } else {
+                                input_decisions.facts.remove(&owner);
+                            }
+                        }
+                        None => {
+                            projection.roles.remove(&owner);
+                            projection.recorded_roles.remove(&owner);
+                            input_decisions.facts.remove(&owner);
+                        }
                     }
                 }
             }
-            if !changed.is_empty() {
-                Arc::make_mut(&mut selected).changed_owners.clear();
-            }
+            // Narrowing can change custody even for unchanged publications.
+            // Recheck every birth, without visiting unrelated compiler rows.
+            let artifacts =
+                selected
+                    .publication_owners
+                    .iter()
+                    .try_fold(artifacts, |retained, owner| {
+                        let publication = selected[owner]
+                            .publication()
+                            .expect("publication index follows selected row changes");
+                        retained.retain_publication_birth(publication.birth.artifacts())
+                    })?;
             timing.advance("maintain_native_facts");
             let native_fact_owner =
                 crate::exact_context::PublicationNativeFacts::maintain_with_contribution_donor(
@@ -2936,6 +2955,10 @@ pub(crate) struct SelectedCompilerRows {
     rows: imbl::OrdMap<ExactModuleIdentity, ResolvedCompilerRole>,
     home_units: Arc<imbl::OrdSet<String>>,
     changed_owners: BTreeSet<ExactModuleIdentity>,
+    // Derived with the recorded roles at close. New selections mark every
+    // owner changed, while forks carry these sets with their persistent rows.
+    publication_owners: imbl::OrdSet<ExactModuleIdentity>,
+    unresolved_original_owners: imbl::OrdSet<ExactModuleIdentity>,
 }
 
 impl SelectedCompilerRows {
@@ -2992,6 +3015,8 @@ impl SelectedCompilerRows {
         }
         Self {
             changed_owners: rows.keys().cloned().collect(),
+            publication_owners: Default::default(),
+            unresolved_original_owners: Default::default(),
             rows: rows.into_iter().collect(),
             home_units: Arc::new(home_units.into_iter().collect()),
         }
@@ -3622,8 +3647,6 @@ impl ArtifactView {
                 fixed,
             },
         });
-        // This existing cleanup also releases strong snapshot owners belonging
-        // to dead views. Its registry scan is separate from keyed role work.
         Ok(Self::from_custody(lease))
     }
 }
@@ -4023,7 +4046,7 @@ impl CompilerSourceSupport {
             "exact.compiler_support.output_fragment",
             "retain_issuance",
         );
-        let result = Self::complete_resolved(
+        let mut draft = Self::complete_resolved(
             ResolvedCompilerInputs {
                 artifacts: artifacts.clone(),
                 projection,
@@ -4035,8 +4058,13 @@ impl CompilerSourceSupport {
             selection.native_fact_base(),
             selection.acquired_native_closures(),
             &mut timing,
-        )?
-        .close();
+        )?;
+        // The current issuer has already selected every role, offer and
+        // contribution. A World support base lends only immutable encoding.
+        if let Some(base) = selection.support_encoding_base() {
+            draft.native_fact_owner = Some(Arc::clone(base));
+        }
+        let result = draft.close();
         timing.finish(result.is_ok());
         result
     }
@@ -4856,7 +4884,7 @@ impl CompilerSourceSupport {
         timing.advance("retain_issued_offer_custody");
         let mut offers = Vec::new();
         let mut native_offer_facts = prior.map(|p| p.offers.clone()).unwrap_or_default();
-        let mut kept_prior = 0usize;
+        let mut kept = BTreeSet::new();
         let mut fact_error = None;
         let retained = artifacts.retain_issued_offer_custody(
             native_offers.into_iter().filter_map(|offer| {
@@ -4866,10 +4894,10 @@ impl CompilerSourceSupport {
                 {
                     match offer.snapshot_identity() {
                         Ok(identity) => {
-                            if prior.is_some_and(|prior| prior.offers.contains_key(&identity)) {
-                                kept_prior += 1;
-                            } else {
-                                native_offer_facts.insert(identity, offer.snapshot_facts());
+                            kept.insert(identity);
+                            let current = offer.snapshot_facts();
+                            if native_offer_facts.get(&identity) != Some(&current) {
+                                native_offer_facts.insert(identity, current);
                             }
                         }
                         Err(error) => {
@@ -4887,13 +4915,7 @@ impl CompilerSourceSupport {
         if let Some(error) = fact_error {
             return Err(error);
         }
-        if prior.is_some_and(|prior| kept_prior != prior.offers.len()) {
-            // A genuine narrowing removes facts; unchanged/repeated offer owners
-            // retain the persistent root without rebuilding their facts.
-            let kept = offers
-                .iter()
-                .map(IssuedNativeOffer::snapshot_identity)
-                .collect::<Result<BTreeSet<_>, _>>()?;
+        if kept.len() != native_offer_facts.len() {
             let removed = native_offer_facts
                 .keys()
                 .filter(|id| !kept.contains(*id))
@@ -5065,10 +5087,7 @@ impl CompilerSourceSupport {
     }
 
     fn resolve_input_policy(&self) -> Result<Self, CompileError> {
-        if self.selected.values().all(|row| {
-            row.original().is_none()
-                || matches!(row.native_decision(), InputNativeDecision::IssuedChoices(_))
-        }) {
+        if self.selected.unresolved_original_owners.is_empty() {
             return Ok(self.clone());
         }
         let (artifacts, projection, decisions) = self.artifacts.merge_compiler_inputs_with_demand(
@@ -6725,6 +6744,8 @@ impl CompilerSourceSupport {
             rows: selected,
             home_units: Arc::clone(&self.selected.home_units),
             changed_owners: projection.roles.keys().cloned().collect(),
+            publication_owners: Default::default(),
+            unresolved_original_owners: Default::default(),
         });
         let (offers, native_availability) = self.native_availability.for_support_roles(
             &self.native_offers,
@@ -6921,25 +6942,19 @@ impl CompilerSourceSupport {
         {
             ValueInterfaceAdmission::Append(append) => {
                 let appended = append.issue()?;
-                let mut rows = self.selected.rows.clone();
+                // Only appended and repeated interfaces can change. Preserve
+                // the projection and publication index for all other owners.
+                let mut selected = self.selected.as_ref().clone();
                 for (owner, interface) in appended.selected {
-                    rows.insert(
+                    selected.insert_incoming(
                         owner,
                         ResolvedCompilerRole::from_issued_bindings(interface, None),
                     );
                 }
-                // The inventory appended only interface rows with checked
-                // targets. Earlier exact namespace bindings, scopes, roots and
-                // acquisitions remain owned by the same parent snapshot.
-                let changed_owners = appended.projection.roles.keys().cloned().collect();
                 let draft = SupportDraft {
                     projection: appended.projection,
                     artifacts: appended.artifacts,
-                    selected: Arc::new(SelectedCompilerRows {
-                        rows,
-                        home_units: Arc::clone(&self.selected.home_units),
-                        changed_owners,
-                    }),
+                    selected: Arc::new(selected),
                     native_offers: Arc::clone(&self.native_offers),
                     native_fact_owner: Some(Arc::clone(&self.native_fact_owner)),
                     native_offer_facts: self.native_offer_facts.clone(),
@@ -9190,6 +9205,7 @@ mod tests {
                 proptest::prop_assert!(append_work.cloned_rows <= 64);
                 proptest::prop_assert_eq!(append_work.resolved_rows, 0);
                 proptest::prop_assert_eq!(append_work.census_rows, 0);
+                proptest::prop_assert_eq!(append_work.iterated_rows, 0);
                 let mut expected_next = expected.clone();
                 expected_next.insert(owner, value.artifact_id());
                 for (owner, before) in base.selected.iter() {
@@ -10989,7 +11005,9 @@ mod tests {
             assert!(!source.input_decisions.facts.is_empty());
             let before = Arc::clone(source.native_fact_owner());
             for _ in 0..4 {
+                type_query_work::take();
                 let request = source.close_request(None, &Default::default()).unwrap();
+                assert_eq!(type_query_work::take().iterated_rows, 0);
                 assert_eq!(
                     request.input_decisions.recorded_facts(),
                     source.input_decisions.recorded_facts()
@@ -11590,7 +11608,7 @@ mod tests {
             )
             .unwrap();
             let before = inventory.metrics();
-            let registry_visits = inventory.0.lock().unwrap().views.len();
+            let registry_slots = inventory.0.lock().unwrap().views.len();
             type_query_work::take();
             crate::exact_context::take_native_fact_work();
             let (changed, owners) = source.with_type_interfaces(&[&incoming], [2; 32]).unwrap();
@@ -11672,8 +11690,8 @@ mod tests {
             assert!(owners.is_empty());
             assert!(Arc::ptr_eq(&same.selected, &changed.selected));
             assert!(Arc::ptr_eq(&same.artifacts.lease, &changed.artifacts.lease));
-            eprintln!("keyed type delta: unrelated={unrelated}, work={work:?}, native_changes={}, residual_live_view_registry={}",
-                native_work.changed_entries, registry_visits);
+            eprintln!("keyed type delta: unrelated={unrelated}, work={work:?}, native_changes={}, registered_slots_before_update={}",
+                native_work.changed_entries, registry_slots);
         }
     }
 
@@ -12361,6 +12379,7 @@ mod tests {
         .unwrap();
         let canonical = unissued.projection.snapshot_roles()[owner].interface();
         let check_unissued = |source: &CompilerSourceSupport| {
+            assert!(source.selected.unresolved_original_owners.contains(owner));
             assert!(matches!(
                 source.checked_native_input_decision(
                     entry.descriptor.id,
@@ -12375,6 +12394,7 @@ mod tests {
         let owners = BTreeSet::from([owner.clone()]);
         let types = unissued.for_source_owners(&BTreeSet::new()).unwrap();
         assert!(types.compiler_roles().original_acquisition(owner).is_none());
+        assert!(types.selected.unresolved_original_owners.is_empty());
         assert_eq!(explicit(&types), expected);
         let promoted = types
             .promote_issued_authored_originals(&issued, &owners)
@@ -12425,6 +12445,7 @@ mod tests {
             .iter()
             .all(|edge| winning.artifacts.binding_dependencies().contains(edge)));
         let closed = winning.close_request(None, &Default::default()).unwrap();
+        assert!(closed.selected.unresolved_original_owners.is_empty());
         let InputNativeDecision::IssuedChoices(groups) = closed
             .checked_native_input_decision(entry.descriptor.id, canonical, product.owner())
             .unwrap()

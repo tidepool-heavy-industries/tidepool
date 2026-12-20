@@ -487,6 +487,50 @@ pub(super) struct ClassifiedNativeCohort {
     available: BTreeSet<NativeGroupKey>,
 }
 
+impl crate::certified_products::LocalSupportClassification {
+    // complete_native_entries already required every pending producer and its
+    // canonical interface. Check the current selection once per module. The
+    // very same OriginalFacts own the full ordinal, binder and import census.
+    // Thus each previously local edge still resolves to its current owner,
+    // which takes precedence over historical candidates.
+    fn matches_current(
+        &self,
+        entries: &[Arc<ArtifactEntry>],
+        selection: &crate::certified_products::CertifiedSourceSelection,
+    ) -> Result<bool, CompileError> {
+        let mut matched = 0;
+        for entry in entries {
+            let artifact = entry.descriptor.id;
+            let Some(previous) = self.originals.get(&artifact) else {
+                continue;
+            };
+            let ArtifactPayload::Original(product) = &entry.payload else {
+                return Ok(false);
+            };
+            if !previous.ptr_eq(&Arc::downgrade(product.facts())) {
+                return Ok(false);
+            }
+            if let Some(&original_ordinal) = entry.native_group_ordinals.first() {
+                if selection
+                    .current_product(
+                        NativeGroupKey {
+                            artifact,
+                            original_ordinal,
+                        },
+                        entry,
+                    )
+                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?
+                    .is_none()
+                {
+                    return Ok(false);
+                }
+            }
+            matched += 1;
+        }
+        Ok(matched == self.originals.len())
+    }
+}
+
 impl ClassifiedNativeCohort {
     pub(super) fn classify(
         physical: &ArtifactView,
@@ -502,13 +546,64 @@ impl ClassifiedNativeCohort {
         let mut requirements = BTreeMap::new();
         let mut reverse = BTreeMap::<NativeGroupKey, BTreeSet<NativeGroupKey>>::new();
         let mut blocked = BTreeSet::new();
+        let encoding = selection.support_classification();
+        let is_support = |id| {
+            selection
+                .support_artifacts()
+                .is_some_and(|ids| ids.contains(&id))
+        };
+        let capture = encoding
+            .filter(|e| e.local.get().is_none() && selection.support_encoding_base().is_none());
+        let mut local_work = 0;
+        let reuse = match encoding.and_then(|e| e.local.get()) {
+            Some(local) if local.matches_current(&entries, selection)? => {
+                operation
+                    .charge(local.work)
+                    .map_err(|error| evidence(error.into()))?;
+                #[cfg(test)]
+                local
+                    .hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(local)
+            }
+            _ => None,
+        };
         for entry in &entries {
+            let start = if capture.is_some() && is_support(entry.descriptor.id) {
+                Some(
+                    operation
+                        .work_usage()
+                        .map_err(|error| evidence(error.into()))?
+                        .0,
+                )
+            } else {
+                None
+            };
             for &ordinal in &entry.native_group_ordinals {
                 crate::host_work::checkpoint()?;
                 let key = NativeGroupKey {
                     artifact: entry.descriptor.id,
                     original_ordinal: ordinal,
                 };
+                if let Some(children) = reuse.and_then(|local| local.rows.get(&key)) {
+                    let obligations = children
+                        .iter()
+                        .map(|&child| {
+                            let owner =
+                                metadata.artifacts[&child.artifact].descriptor.owner.clone();
+                            CohortNativeRequirement::Local {
+                                owner,
+                                edge: NativeGroupEdge {
+                                    dependent_ordinal: ordinal,
+                                    required_ordinal: child.original_ordinal,
+                                },
+                                child,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    requirements.insert(key, obligations);
+                    continue;
+                }
                 let current = selection
                     .current_product(key, entry)
                     .map_err(evidence)?
@@ -602,6 +697,57 @@ impl ClassifiedNativeCohort {
                     .reserve::<(NativeGroupKey, Vec<CohortNativeRequirement>, [usize; 4])>(1)
                     .map_err(|error| evidence(error.into()))?;
                 requirements.insert(key, obligations);
+            }
+            if let Some(start) = start {
+                let end = operation
+                    .work_usage()
+                    .map_err(|error| evidence(error.into()))?
+                    .0;
+                local_work += end - start;
+            }
+        }
+        // Only a completely local, closed support set may bypass future
+        // resolution. External and unavailable obligations always re-enter
+        // the ordinary solver, including every target obligation.
+        if let Some(encoding) =
+            capture.filter(|encoding| local_work > 0 && local_work <= encoding.remaining)
+        {
+            let mut local = crate::certified_products::LocalSupportClassification::default();
+            local.work = local_work;
+            for entry in entries.iter().filter(|e| is_support(e.descriptor.id)) {
+                if let ArtifactPayload::Original(product) = &entry.payload {
+                    local
+                        .originals
+                        .insert(entry.descriptor.id, Arc::downgrade(product.facts()));
+                }
+            }
+            let mut closed = true;
+            for (&key, obligations) in &requirements {
+                if !local.originals.contains_key(&key.artifact) {
+                    continue;
+                }
+                let mut children = Vec::with_capacity(obligations.len());
+                for obligation in obligations {
+                    match obligation {
+                        CohortNativeRequirement::Local { child, .. }
+                            if local.originals.contains_key(&child.artifact)
+                                && requirements.contains_key(child) =>
+                        {
+                            children.push(*child)
+                        }
+                        _ => {
+                            closed = false;
+                            break;
+                        }
+                    }
+                }
+                if !closed {
+                    break;
+                }
+                local.rows.insert(key, children);
+            }
+            if closed {
+                let _ = encoding.local.set(local);
             }
         }
         operation

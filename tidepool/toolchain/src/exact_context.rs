@@ -463,9 +463,9 @@ impl ReachableBlocks {
         Ok(next)
     }
 
-    /// Borrow just one immutable contribution closure. Temporary roots are
+    /// Borrow just one immutable fact closure. Temporary roots are
     /// balanced by replace_roots after the result descriptor is linked.
-    fn retain_contribution_root(
+    fn retain_donor_root(
         &mut self,
         source: &Self,
         root: Cid,
@@ -801,6 +801,8 @@ fn snapshot_links(
 /// or publication attempt requires a fresh materializer and authentication.
 pub struct Materializer<'a, BS: Blockstore> {
     base: &'a BS,
+    native_frontier: Option<&'a ReachableBlocks>,
+    borrowed_offers: std::collections::BTreeMap<[u8; 32], (&'a NativeOfferSnapshotFacts, Cid)>,
     pending: RefCell<std::collections::HashMap<Cid, Arc<[u8]>>>,
     changed_entries: u64,
     offered_bytes: Cell<u64>,
@@ -835,6 +837,8 @@ impl<'a, BS: Blockstore> Materializer<'a, BS> {
         });
         Self {
             base,
+            native_frontier: None,
+            borrowed_offers: Default::default(),
             pending: RefCell::default(),
             changed_entries: 0,
             offered_bytes: Cell::new(0),
@@ -934,6 +938,15 @@ impl<'a, BS: Blockstore> Materializer<'a, BS> {
 
     fn stage_issued(&mut self, cid: Cid, block: IssuedBlock) -> Result<(), SnapshotError> {
         add_bytes(&self.offered_bytes, block.bytes().len());
+        // The same immutable allocation is already authenticated at this CID
+        // in the closed native frontier. External stores never take this path.
+        if self
+            .native_frontier
+            .and_then(|frontier| frontier.blocks.get(&cid))
+            .is_some_and(|existing| Arc::ptr_eq(&existing.bytes, block.bytes()))
+        {
+            return Ok(());
+        }
         // The issuer verified its own bytes. An independent destination must
         // still establish the integrity of any bytes already present there.
         if let Some(existing) = self.base.get(&cid).map_err(storage_error)? {
@@ -2140,6 +2153,14 @@ pub(crate) struct NativeOfferSnapshotFacts {
     pub(crate) body: NativeOfferSnapshotBody,
 }
 impl NativeOfferSnapshotFacts {
+    fn selection_snapshot(&self) -> &Arc<ExactSelectionSnapshot> {
+        match &self.body {
+            NativeOfferSnapshotBody::Empty(selection)
+            | NativeOfferSnapshotBody::Partial(selection)
+            | NativeOfferSnapshotBody::Full(selection) => selection.snapshot(),
+        }
+    }
+
     /// Offer identity describes selected semantics. Record equality separately
     /// includes every stored proof fact so Merkle updates preserve exact bytes.
     pub(crate) fn identity(&self) -> Result<[u8; 32], crate::CompileError> {
@@ -2195,6 +2216,25 @@ struct NativeOfferWire {
 struct NativeOfferCodec;
 impl SnapshotValueCodec<[u8; 32], NativeOfferSnapshotFacts> for NativeOfferCodec {
     type Wire = Cid;
+    fn encode_with_key<BS: Blockstore>(
+        store: &mut Materializer<'_, BS>,
+        key: &[u8; 32],
+        facts: &NativeOfferSnapshotFacts,
+    ) -> Result<Cid, SnapshotError> {
+        if let Some((selected, cid)) = store.borrowed_offers.remove(key) {
+            if !std::ptr::eq(selected, facts) {
+                return Err(malformed("native offer receipt belongs to another row"));
+            }
+            // Preserve the operation-wide check against conflicting scope
+            // bodies, including scopes in newly encoded roles or offers.
+            for scope in facts.selection_snapshot().scopes.values() {
+                store.materialize_scope(scope)?;
+            }
+            return Ok(cid);
+        }
+        Self::encode(store, facts)
+    }
+
     fn encode<BS: Blockstore>(
         store: &mut Materializer<'_, BS>,
         facts: &NativeOfferSnapshotFacts,
@@ -2314,6 +2354,7 @@ struct NativeContributionWork {
 
 #[derive(Clone, Copy, Default)]
 struct NativeContributionDonorWork {
+    offers: u64,
     contributions: u64,
     block_visits: u64,
     blocks: u64,
@@ -2596,6 +2637,7 @@ pub(crate) struct NativeFactWork {
     pub(crate) contributions_reused: u64,
     pub(crate) contribution_nodes_encoded: u64,
     pub(crate) contribution_receipts_pruned: u64,
+    pub(crate) donor_offers: u64,
     pub(crate) donor_contributions: u64,
     pub(crate) donor_block_visits: u64,
     pub(crate) donor_blocks: u64,
@@ -2974,6 +3016,16 @@ impl PublicationNativeFacts {
     pub(crate) fn commitment(&self) -> Cid {
         self.receipt.root
     }
+    /// Shared descendants count once across all retained native maps.
+    pub(crate) fn frontier_bytes(&self) -> usize {
+        self.receipt
+            .frontier
+            .blocks()
+            .fold(0usize, |total, (_, bytes)| {
+                total.saturating_add(bytes.len())
+            })
+    }
+
     pub(crate) fn maintain(
         prior: Option<&Arc<Self>>,
         maps: PublicationNativeMaps,
@@ -3017,7 +3069,52 @@ impl PublicationNativeFacts {
                 .map(|p| p.receipt.frontier.clone())
                 .unwrap_or_default();
             let mut donor_work = NativeContributionDonorWork::default();
+            let mut borrowed_offers = std::collections::BTreeMap::new();
+            let empty = OrdMap::new();
             if let Some(donor) = donor {
+                let previous = prior.map_or(&empty, |p| &p.offers);
+                let mut routes = None;
+                for edit in previous.diff(&maps.offers) {
+                    let (key, facts) = match edit {
+                        DiffItem::Add(key, facts)
+                        | DiffItem::Update {
+                            new: (key, facts), ..
+                        } => (key, facts),
+                        DiffItem::Remove(..) => continue,
+                    };
+                    crate::host_work::checkpoint()?;
+                    // The observation digest omits proof details. Reuse only
+                    // the very same selection owner and identical wire fields.
+                    let Some(issued) = donor.offers.get(key) else {
+                        continue;
+                    };
+                    if !Arc::ptr_eq(issued.selection_snapshot(), facts.selection_snapshot())
+                        || issued != facts
+                    {
+                        continue;
+                    }
+                    if routes.is_none() {
+                        routes = Some(
+                            Hamt::<_, Cid>::load_with_config(
+                                donor.receipt.offers.root.cid(),
+                                &donor.receipt.frontier,
+                                HAMT_CONFIG,
+                            )
+                            .map_err(hamt_error)?,
+                        );
+                    }
+                    let cid = *routes
+                        .as_ref()
+                        .expect("loaded donor offers")
+                        .get(&BytesKey(key.encode_key()?))
+                        .map_err(hamt_error)?
+                        .ok_or_else(|| {
+                            malformed("donor native offer has no materialized receipt")
+                        })?;
+                    frontier.retain_donor_root(&donor.receipt.frontier, cid, &mut donor_work)?;
+                    borrowed_offers.insert(*key, (facts, cid));
+                    donor_work.offers += 1;
+                }
                 for key in new_contributions {
                     crate::host_work::checkpoint()?;
                     let Some(issued) = donor.contribution_receipts.get(&key) else {
@@ -3034,17 +3131,15 @@ impl PublicationNativeFacts {
                     let cid = issued.wire.ok_or_else(|| {
                         malformed("donor native contribution has no materialized receipt")
                     })?;
-                    frontier.retain_contribution_root(
-                        &donor.receipt.frontier,
-                        cid,
-                        &mut donor_work,
-                    )?;
+                    frontier.retain_donor_root(&donor.receipt.frontier, cid, &mut donor_work)?;
                     receipt.wire = Some(cid);
                     donor_work.contributions += 1;
                 }
             }
             timing.advance("prepare_materializer");
             let mut writer = Materializer::new(&frontier);
+            writer.native_frontier = Some(&frontier);
+            writer.borrowed_offers = borrowed_offers;
             writer.native_contributions = contribution_receipts;
             writer.publication_native_base = prior.cloned();
             writer.native_availability_base = prior.map(|p| p.receipt.native_availability.clone());
@@ -3080,7 +3175,7 @@ impl PublicationNativeFacts {
             timing.advance("assemble_facts");
             let metrics = staged.metrics();
             let work = frontier.work();
-            tracing::debug!(target:"exomonad_harness::timing", donor_contributions=donor_work.contributions,donor_block_visits=donor_work.block_visits,donor_blocks=donor_work.blocks,donor_bytes=donor_work.bytes,contribution_receipts_pruned=pruned_receipts,contributions_encoded=contribution_work.encoded,contributions_imported=contribution_work.imported,contributions_reused=contribution_work.reused,contribution_nodes_encoded=contribution_work.reachable_nodes_encoded,changed_entries=metrics.changed_entries,serialized_bytes=metrics.serialized_bytes,offered_bytes=metrics.offered_bytes,cid_validation_bytes=metrics.cid_validation_bytes,link_visits=work.link_visits,unlink_visits=work.unlink_visits,frontier_verified_bytes=work.verified_bytes,frontier_decoded_bytes=work.decoded_bytes,issued_scope_leaves=work.issued_scope_leaves,issued_scope_bytes=work.issued_scope_bytes,"native fact root maintained");
+            tracing::debug!(target:"exomonad_harness::timing", donor_offers=donor_work.offers,donor_contributions=donor_work.contributions,donor_block_visits=donor_work.block_visits,donor_blocks=donor_work.blocks,donor_bytes=donor_work.bytes,contribution_receipts_pruned=pruned_receipts,contributions_encoded=contribution_work.encoded,contributions_imported=contribution_work.imported,contributions_reused=contribution_work.reused,contribution_nodes_encoded=contribution_work.reachable_nodes_encoded,changed_entries=metrics.changed_entries,serialized_bytes=metrics.serialized_bytes,offered_bytes=metrics.offered_bytes,cid_validation_bytes=metrics.cid_validation_bytes,link_visits=work.link_visits,unlink_visits=work.unlink_visits,frontier_verified_bytes=work.verified_bytes,frontier_decoded_bytes=work.decoded_bytes,issued_scope_leaves=work.issued_scope_leaves,issued_scope_bytes=work.issued_scope_bytes,"native fact root maintained");
             #[cfg(test)]
             NATIVE_FACT_WORK.with(|counter| {
                 let mut total = counter.get();
@@ -3094,6 +3189,7 @@ impl PublicationNativeFacts {
                 total.contributions_imported += contribution_work.imported;
                 total.contributions_reused += contribution_work.reused;
                 total.contribution_nodes_encoded += contribution_work.reachable_nodes_encoded;
+                total.donor_offers += donor_work.offers;
                 total.donor_contributions += donor_work.contributions;
                 total.donor_block_visits += donor_work.block_visits;
                 total.donor_blocks += donor_work.blocks;

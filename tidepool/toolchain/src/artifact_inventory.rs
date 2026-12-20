@@ -1662,6 +1662,141 @@ impl ArtifactBindingNode {
         }
     }
 }
+type ProvisionalRows = BTreeMap<InventoryNodeKey, BTreeSet<(InventoryNodeKey, ArtifactDependency)>>;
+
+/// The current compiler selection supplies the exact support artifact census.
+/// Keep its complete local component separate so a new target need not change
+/// every carrier, group binding and serialized offer. This applies to both the
+/// initial carrier admission and the subsequent native group admission.
+struct CohortScopes<'a> {
+    support: Option<(&'a BTreeSet<ArtifactId>, ImmutableScopeProofRef)>,
+    remaining: Option<Arc<ScopeProofV3>>,
+}
+
+impl<'a> CohortScopes<'a> {
+    // An authenticated candidate includes empty rows. Undo exactly its local
+    // binding while preserving external scope IDs and all edge labels.
+    fn matches(
+        closed: &ProvisionalRows,
+        provisional: ArtifactSelectionId,
+        proof: &ScopeProofV3,
+    ) -> bool {
+        let local = |node: InventoryNodeKey| {
+            if node.selection() == proof.selection {
+                node.logical().bind(provisional)
+            } else {
+                node
+            }
+        };
+        if proof.nodes.len() != closed.len()
+            || !proof
+                .nodes
+                .iter()
+                .copied()
+                .map(local)
+                .eq(closed.keys().copied())
+        {
+            return false;
+        }
+        let mut edges = proof.dependencies.iter();
+        for (node, expected) in closed {
+            for _ in 0..expected.len() {
+                let Some((source, target, label)) = edges.next() else {
+                    return false;
+                };
+                if local(*source) != *node || !expected.contains(&(local(*target), label.clone())) {
+                    return false;
+                }
+            }
+        }
+        edges.next().is_none()
+    }
+
+    fn issue<'p>(
+        mut rows: ProvisionalRows,
+        provisional: ArtifactSelectionId,
+        support: Option<&'a BTreeSet<ArtifactId>>,
+        prior: impl Iterator<Item = &'p ImmutableScopeProofRef>,
+    ) -> Self {
+        let support = support.and_then(|ids| {
+            let local = |node: InventoryNodeKey| {
+                node.selection() == provisional && ids.contains(&node.artifact())
+            };
+            // Native closure alone does not guarantee TYPE closure. A local
+            // edge out of support requires one joint scope. Already bound
+            // dependencies retain their exact prior identities in either case.
+            if rows.iter().any(|(node, edges)| {
+                local(*node)
+                    && edges
+                        .iter()
+                        .any(|(target, _)| target.selection() == provisional && !local(*target))
+            }) {
+                return None;
+            }
+            let mut closed = ProvisionalRows::new();
+            rows.retain(|node, edges| {
+                if local(*node) {
+                    closed.insert(*node, std::mem::take(edges));
+                    false
+                } else {
+                    true
+                }
+            });
+            let mut seen = BTreeSet::new();
+            let proof = prior
+                .filter(|owner| seen.insert(owner.proof().selection))
+                .find(|owner| Self::matches(&closed, provisional, owner.proof()))
+                .cloned()
+                .or_else(|| {
+                    ScopeProofV3::issue(&closed, provisional)
+                        .map(Arc::new)
+                        .map(ImmutableScopeProofRef::from_issued)
+                })?;
+            for edges in rows.values_mut() {
+                if edges.iter().any(|(target, _)| local(*target)) {
+                    *edges = std::mem::take(edges)
+                        .into_iter()
+                        .map(|(target, label)| {
+                            if local(target) {
+                                (target.logical().bind(proof.proof().selection), label)
+                            } else {
+                                (target, label)
+                            }
+                        })
+                        .collect();
+                }
+            }
+            Some((ids, proof))
+        });
+        Self {
+            support,
+            remaining: ScopeProofV3::issue(&rows, provisional).map(Arc::new),
+        }
+    }
+
+    fn scope(&self, key: LogicalNodeKey) -> Option<ArtifactSelectionId> {
+        let id = match key {
+            LogicalNodeKey::Artifact(id) => id,
+            LogicalNodeKey::Group(group) => group.artifact,
+        };
+        if let Some((ids, proof)) = &self.support {
+            if ids.contains(&id) {
+                return Some(proof.proof().selection);
+            }
+        }
+        self.remaining.as_ref().map(|proof| proof.selection)
+    }
+
+    fn proofs(&self) -> impl Iterator<Item = ImmutableScopeProofRef> + '_ {
+        self.support.iter().map(|(_, proof)| proof.clone()).chain(
+            self.remaining
+                .iter()
+                .cloned()
+                .map(ImmutableScopeProofRef::from_issued),
+        )
+    }
+}
+
 impl LogicalNodeKey {
     fn bind(self, selection: ArtifactSelectionId) -> InventoryNodeKey {
         match self {
@@ -2756,7 +2891,7 @@ impl ArtifactEntry {
             interface.interface_sha256(),
             None,
             interface.package_imports_sha256(),
-            Some(digest(interface.certificate_bytes())),
+            Some(interface.certificate_sha256()),
         )
     }
 
@@ -3021,7 +3156,9 @@ impl NativeOwnerKey {
 struct InventoryState {
     payload_intern: BTreeMap<ArtifactId, Vec<Weak<ArtifactEntry>>>,
     // Observe derived caches without participating in lease uniqueness.
-    views: Vec<LiveViewObservation>,
+    views: BTreeMap<u64, LiveViewObservation>,
+    next_view: u64,
+    retired_views: Arc<Mutex<Vec<u64>>>,
     /// Immutable proof evidence lasts for this inventory's lifetime. Releasing
     /// native payload custody does not release proof-only ancestor facts.
     selection_plans: BTreeMap<ArtifactSelectionId, ImmutableScopeProofRef>,
@@ -3044,7 +3181,66 @@ struct LiveViewObservation {
     selection: Arc<ExactSelectionSnapshot>,
 }
 
+/// A read-cache allocation has one registration, even across cloned views.
+/// Its last reader may be a census already holding the inventory lock, so
+/// retirement only enqueues a key. The queue cannot retain any snapshots.
+struct ViewRegistration {
+    key: u64,
+    retired: Weak<Mutex<Vec<u64>>>,
+}
+
+impl Drop for ViewRegistration {
+    fn drop(&mut self) {
+        if let Some(retired) = self.retired.upgrade() {
+            retired
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(self.key);
+        }
+    }
+}
+
 impl InventoryState {
+    fn register_view(
+        &mut self,
+        selection: &Arc<ExactSelectionSnapshot>,
+        issued_retained: Option<imbl::OrdSet<InventoryNodeKey>>,
+    ) -> Arc<ViewReadCache> {
+        // Each registration retires at most once. Remove just those slots,
+        // leaving live readers and the bounded observational census alone.
+        let retired = std::mem::take(
+            &mut *self
+                .retired_views
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        crate::host_work::record_host_work(
+            crate::host_work::HostWorkCounter::ArtifactViewRegistryVisit,
+            retired.len() as u64,
+        );
+        for key in retired {
+            self.views.remove(&key).expect("registered read cache");
+        }
+        let key = self.next_view;
+        self.next_view = key.checked_add(1).expect("view registration overflow");
+        let reads = Arc::new(ViewReadCache {
+            issued_retained,
+            _registration: Some(ViewRegistration {
+                key,
+                retired: Arc::downgrade(&self.retired_views),
+            }),
+            ..Default::default()
+        });
+        self.views.insert(
+            key,
+            LiveViewObservation {
+                reads: Arc::downgrade(&reads),
+                selection: Arc::clone(selection),
+            },
+        );
+        reads
+    }
+
     fn interned(&self, id: &ArtifactId) -> Option<Arc<ArtifactEntry>> {
         self.payload_intern
             .get(id)
@@ -3097,7 +3293,7 @@ impl InventoryState {
     }
     fn live_nodes(&self) -> BTreeSet<InventoryNodeKey> {
         self.views
-            .iter()
+            .values()
             .filter(|view| view.reads.strong_count() > 0)
             .flat_map(|view| {
                 view.selection
@@ -5356,9 +5552,34 @@ impl ArtifactInventory {
                 ))
             })
             .collect::<Result<BTreeMap<_, _>, CompileError>>()?;
-        let witness = ScopeProofV3::issue(&provisional_plan, provisional).map(Arc::new);
-        let selection = witness.as_ref().map(|proof| proof.selection);
-        let resolve_row = |key: LogicalNodeKey| resolve_target(PlannedTarget::from(key), selection);
+        let support = match &root_intent {
+            ArtifactRootIntent::Certified(selection)
+            | ArtifactRootIntent::CurrentCohort { selection, .. } => Some(*selection),
+            _ => None,
+        };
+        let prior = support
+            .and_then(|selection| selection.support_encoding_base())
+            .into_iter()
+            .flat_map(|base| base.offers.values())
+            .flat_map(|offer| {
+                use crate::exact_context::NativeOfferSnapshotBody;
+                match &offer.body {
+                    NativeOfferSnapshotBody::Full(selection)
+                    | NativeOfferSnapshotBody::Empty(selection)
+                    | NativeOfferSnapshotBody::Partial(selection) => {
+                        selection.snapshot().scopes.values()
+                    }
+                }
+            });
+        let scopes = CohortScopes::issue(
+            provisional_plan,
+            provisional,
+            support.and_then(|selection| selection.support_artifacts()),
+            prior,
+        );
+        let resolve_target =
+            |target: PlannedTarget| resolve_target(target, scopes.scope(target.logical()));
+        let resolve_row = |key: LogicalNodeKey| resolve_target(PlannedTarget::from(key));
         let bound = planned
             .iter()
             .map(|(key, edges)| {
@@ -5367,7 +5588,7 @@ impl ArtifactInventory {
                     edges
                         .iter()
                         .map(|(target, edge)| {
-                            resolve_target(*target, selection).map(|target| (target, edge.clone()))
+                            resolve_target(*target).map(|target| (target, edge.clone()))
                         })
                         .collect::<Result<BTreeSet<_>, _>>()?,
                 ))
@@ -5469,9 +5690,7 @@ impl ArtifactInventory {
             }
         }
         for (key, (binding, cause)) in issued_causes {
-            if resolve_target(requested_target(key)?, selection)?
-                == InventoryNodeKey::Group(binding)
-            {
+            if resolve_target(requested_target(key)?)? == InventoryNodeKey::Group(binding) {
                 source_receipts.insert(NativeSourceUse::Root(binding), cause);
             }
         }
@@ -5487,7 +5706,7 @@ impl ArtifactInventory {
             );
             for dependency in dependencies {
                 let InventoryNodeKey::Group(child) =
-                    resolve_target(PlannedTarget::from(dependency.target().clone()), selection)?
+                    resolve_target(PlannedTarget::from(dependency.target().clone()))?
                 else {
                     unreachable!("source child is group");
                 };
@@ -5514,7 +5733,7 @@ impl ArtifactInventory {
                     groups
                         .iter()
                         .copied()
-                        .map(|group| resolve_target(requested_target(group)?, selection))
+                        .map(|group| resolve_target(requested_target(group)?))
                         .collect::<Result<BTreeSet<_>, _>>()?,
                 );
                 if namespace_ids.is_none() {
@@ -5569,10 +5788,7 @@ impl ArtifactInventory {
         }
         // Validate proof retention before publishing the immutable scope. No payload
         // is retained for an unselected source row in an ancestor proof.
-        let prepared_proofs = scope_proof::prepare_issued_install(
-            &state,
-            witness.map(ImmutableScopeProofRef::from_issued),
-        )?;
+        let prepared_proofs = scope_proof::prepare_issued_install(&state, scopes.proofs())?;
         validate_existing_rows(&state, &bound)?;
         scope_proof::install(&mut state, prepared_proofs);
         let parents = vec![Arc::clone(&parent.lease)];
@@ -6589,6 +6805,7 @@ fn target_selection_snapshot_for_lease(
 /// Only explicitly held views retain their derived read projections.
 #[derive(Default)]
 struct ViewReadCache {
+    _registration: Option<ViewRegistration>,
     /// Exact payload membership already computed at admission. Custody-only
     /// members must never seed the executable projection.
     issued_retained: Option<imbl::OrdSet<InventoryNodeKey>>,
@@ -7711,25 +7928,16 @@ impl ArtifactView {
         lease: Arc<ViewLease>,
         issued_retained: Option<imbl::OrdSet<InventoryNodeKey>>,
     ) -> Self {
-        let reads = Arc::new(ViewReadCache {
-            issued_retained,
-            ..Default::default()
-        });
-        let mut state = lease.inventory.0.lock().expect("inventory lock");
         crate::host_work::record_host_work(
             crate::host_work::HostWorkCounter::ArtifactViewConstruction,
             1,
         );
-        crate::host_work::record_host_work(
-            crate::host_work::HostWorkCounter::ArtifactViewRegistryVisit,
-            state.views.len() as u64,
-        );
-        state.views.retain(|view| view.reads.strong_count() > 0);
-        state.views.push(LiveViewObservation {
-            reads: Arc::downgrade(&reads),
-            selection: Arc::clone(&lease.selection),
-        });
-        drop(state);
+        let reads = lease
+            .inventory
+            .0
+            .lock()
+            .expect("inventory lock")
+            .register_view(&lease.selection, issued_retained);
         Self { lease, reads }
     }
 
@@ -11036,6 +11244,85 @@ mod tests {
             .custody_roots()
             .iter()
             .any(|node| node.artifact() == unrelated_id));
+    }
+
+    #[test]
+    fn closed_support_scope_survives_target_churn_and_refuses_reverse_edges() {
+        let provisional = ArtifactSelectionId([0; 32]);
+        let original = ArtifactId([1; 32]);
+        let ids = BTreeSet::from([original]);
+        let carrier = LogicalNodeKey::Artifact(original).bind(provisional);
+        let group = LogicalNodeKey::Group(NativeGroupKey {
+            artifact: original,
+            original_ordinal: 7,
+        })
+        .bind(provisional);
+        let rows = |target: u8, reverse: bool| {
+            let changed = LogicalNodeKey::Artifact(ArtifactId([target; 32])).bind(provisional);
+            let edge = |node| BTreeSet::from([(node, ArtifactDependency::Interface)]);
+            BTreeMap::from([
+                (
+                    carrier,
+                    if reverse {
+                        edge(changed)
+                    } else {
+                        BTreeSet::new()
+                    },
+                ),
+                (group, edge(carrier)),
+                (changed, edge(carrier)),
+            ])
+        };
+        let issue = |target, reverse| {
+            let scopes = CohortScopes::issue(
+                rows(target, reverse),
+                provisional,
+                Some(&ids),
+                std::iter::empty(),
+            );
+            let proofs = scopes
+                .proofs()
+                .map(|p| Arc::clone(p.proof()))
+                .collect::<Vec<_>>();
+            scope_proof::authenticate_custody(&proofs).unwrap();
+            scopes
+        };
+        let first = issue(2, false);
+        let next = issue(3, false);
+        assert_eq!(first.support, next.support);
+        assert_ne!(first.remaining, next.remaining);
+        let prior = &first.support.as_ref().unwrap().1;
+        let warm = CohortScopes::issue(
+            rows(3, false),
+            provisional,
+            Some(&ids),
+            std::iter::once(prior),
+        );
+        assert!(Arc::ptr_eq(
+            prior.proof(),
+            warm.support.as_ref().unwrap().1.proof()
+        ));
+        assert_eq!(warm.remaining, next.remaining);
+        let mut changed = rows(3, false);
+        changed.insert(
+            group,
+            BTreeSet::from([(group, ArtifactDependency::Interface)]),
+        );
+        let changed = CohortScopes::issue(changed, provisional, Some(&ids), std::iter::once(prior));
+        assert_ne!(first.support, changed.support);
+        let stable = first.scope(group.logical()).unwrap();
+        assert_eq!(first.scope(carrier.logical()), Some(stable));
+        assert_eq!(
+            first.remaining.as_ref().unwrap().scope_dependencies(),
+            BTreeSet::from([stable])
+        );
+        let joint = issue(3, true);
+        assert!(joint.support.is_none());
+        assert_eq!(
+            joint.remaining.as_deref(),
+            ScopeProofV3::issue(&rows(3, true), provisional).as_ref()
+        );
+        assert_ne!(joint.scope(group.logical()), Some(stable));
     }
 
     #[test]
@@ -24417,6 +24704,41 @@ mod tests {
                 if required == &missing)));
         assert_eq!(inventory.node_count(), 1);
     }
+    #[test]
+    fn view_registration_reaps_only_retired_readers() {
+        use crate::host_work::{HostWorkCounter::*, HostWorkObservation};
+        let inventory = ArtifactInventory::default();
+        let observer = HostWorkObservation::new();
+        let mut live =
+            observer.scope(|| (0..128).map(|_| inventory.empty_view()).collect::<Vec<_>>());
+        assert_eq!(observer.snapshot().get(ArtifactViewConstruction), 128);
+        assert_eq!(observer.snapshot().get(ArtifactViewRegistryVisit), 0);
+        let released = live.pop().unwrap();
+        let retained = released.clone();
+        let snapshot = Arc::downgrade(&released.lease.selection);
+        drop(released);
+        live.push(observer.scope(|| inventory.empty_view()));
+        assert_eq!(observer.snapshot().get(ArtifactViewRegistryVisit), 0);
+
+        // The census can be the final reader under the inventory lock.
+        let reader = Arc::clone(&retained.reads);
+        drop(retained);
+        let locked = inventory.0.lock().unwrap();
+        drop(reader);
+        assert_eq!(locked.views.len(), 129);
+        drop(locked);
+        assert!(snapshot.upgrade().is_some());
+        let next = observer.scope(|| inventory.empty_view());
+        assert!(snapshot.upgrade().is_none());
+        assert_eq!(observer.snapshot().get(ArtifactViewRegistryVisit), 1);
+        assert_eq!(inventory.ownership_census(1000).live_views, 129);
+        drop(live);
+        let last = observer.scope(|| inventory.empty_view());
+        assert_eq!(observer.snapshot().get(ArtifactViewRegistryVisit), 129);
+        assert_eq!(inventory.ownership_census(1000).registry_slots, 2);
+        drop((last, next));
+    }
+
     #[test]
     fn ownership_census_observes_cold_caches_shared_leases_and_release_without_walks() {
         use crate::host_work::{HostWorkCounter, HostWorkObservation};

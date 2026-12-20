@@ -1227,6 +1227,7 @@ impl CapturedCompilerStage {
             &selection,
             &issued.artifacts,
         )?);
+        selection.finish_support_encoding(&inputs)?;
         selection.seal_compiler_prefix(&inputs);
         let output = IssuedOriginalOutput {
             selection,

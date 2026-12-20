@@ -5727,6 +5727,8 @@ impl crate::declaration_context::IssuedOriginalOutput {
 /// that request's validated output rows. Full retained custody is not an offer.
 #[derive(Clone, Debug)]
 pub(crate) struct CertifiedSourceSelection {
+    // Consumed at physical issuance, before the selection enters a prefix.
+    support: Option<Arc<SupportPartition>>,
     compiler_rows: crate::artifact_inventory::CarriedCompilerSelection,
     modules: Arc<BTreeMap<(String, String), ReceiptSourceSelection>>,
     produced_types: Option<crate::checked_cell::ProducedValueTypeInterfaces>,
@@ -6961,6 +6963,106 @@ impl CertifiedSourceSelection {
         Some(self.compiler_rows.native_fact_base())
     }
 
+    pub(crate) fn support_classification(&self) -> Option<&SupportEncoding> {
+        self.support.as_ref()?.encoding.as_deref()
+    }
+
+    pub(crate) fn support_encoding_base(
+        &self,
+    ) -> Option<&Arc<crate::exact_context::PublicationNativeFacts>> {
+        self.support.as_ref()?.encoding.as_ref()?.base.get()
+    }
+
+    pub(crate) fn support_artifacts(
+        &self,
+    ) -> Option<&BTreeSet<crate::artifact_inventory::ArtifactId>> {
+        Some(&self.support.as_ref()?.artifacts)
+    }
+
+    pub(crate) fn finish_support_encoding(
+        &mut self,
+        inputs: &crate::declaration_context::OriginalCompilerInputs,
+    ) -> Result<(), CompileError> {
+        use crate::exact_context::{
+            NativeOfferSnapshotBody, PublicationNativeFacts, SnapshotError,
+        };
+
+        let Some(support) = self.support.take() else {
+            return Ok(());
+        };
+        let (Some(encoding), Some(facts)) = (&support.encoding, inputs.native_fact_base()) else {
+            return Ok(());
+        };
+        let remaining = encoding
+            .remaining
+            .saturating_sub(encoding.local.get().map_or(0, |l| l.work));
+        if encoding.base.get().is_some() || facts.frontier_bytes() > remaining {
+            return Ok(());
+        }
+        // Retain only support facts. Never pin the target, ancestry outside
+        // support, or a publication's recursive context. Removing complete
+        // rows preserves the issuer's availability and contribution cuts.
+        let ids = &support.artifacts;
+        let mut maps = crate::exact_context::PublicationNativeMaps {
+            roles: facts.roles.clone(),
+            offers: facts.offers.clone(),
+            native_availability: facts.native_availability.clone(),
+        };
+        let mut checked = BTreeMap::new();
+        for (key, offer) in &facts.offers {
+            crate::host_work::checkpoint()?;
+            let selection = match &offer.body {
+                NativeOfferSnapshotBody::Full(selection)
+                | NativeOfferSnapshotBody::Empty(selection)
+                | NativeOfferSnapshotBody::Partial(selection) => selection,
+            };
+            if !ids.contains(&offer.original)
+                || !ids.contains(&offer.interface)
+                || !selection.snapshot().scopes.iter().all(|(id, proof)| {
+                    *checked.entry(*id).or_insert_with(|| {
+                        proof
+                            .proof()
+                            .nodes
+                            .iter()
+                            .all(|node| ids.contains(&node.artifact()))
+                    })
+                })
+            {
+                maps.offers.remove(key);
+            }
+        }
+        if maps.offers.is_empty() {
+            return Ok(());
+        }
+        for (owner, role) in &facts.roles {
+            if role.publication().is_some()
+                || !ids.contains(&role.interface())
+                || role.original().is_some_and(|id| !ids.contains(&id))
+            {
+                maps.roles.remove(owner);
+            }
+        }
+        for (id, row) in &facts.native_availability {
+            if !ids.contains(id)
+                || row
+                    .contributions
+                    .values()
+                    .any(|c| !maps.offers.contains_key(&c.offer))
+            {
+                maps.native_availability.remove(id);
+            }
+        }
+        let base =
+            PublicationNativeFacts::maintain(Some(facts), maps).map_err(|error| match error {
+                SnapshotError::Checkpoint(error) => CompileError::Io(error),
+                error => CompileError::ExtractFailed(error.to_string()),
+            })?;
+        if base.frontier_bytes() <= remaining {
+            let _ = encoding.base.set(base);
+        }
+        Ok(())
+    }
+
     /// A validated output with no certified original rows carries no inherited
     /// input choice. This cannot construct a native role or availability.
     pub(crate) fn empty_product_output() -> Self {
@@ -7098,6 +7200,7 @@ impl CertifiedSourceSelection {
             input_origin: CertifiedInputOrigin::NewProducts,
             original_bindings: None,
             prior_program_products: Arc::from([]),
+            support: None,
         }
     }
 
@@ -15635,6 +15738,7 @@ fn certify_products_with_support(
     // entered the namespace above, including duplicate checks on a hit.
     let support_count = support.map_or(0, |(_, _, _, count)| count);
     let mut support_reuse = Vec::new();
+    let mut support_encoding = None;
     let mut support_work = 0;
     if let Some((previous, _, context, count)) = support {
         let rows = module_bytes
@@ -15649,6 +15753,7 @@ fn certify_products_with_support(
                 package_interfaces,
             )? {
                 validation.inventory.charge(generation.work)?;
+                support_encoding = Some(Arc::clone(&generation.encoding));
                 support_reuse = products;
             }
         }
@@ -16103,13 +16208,28 @@ fn certify_products_with_support(
                 .sum(),
         );
         if support_reuse.is_empty() {
-            pending.stage(
+            support_encoding = pending.stage(
                 context,
                 &recovery_products[..count],
                 support_work,
                 &validation.inventory,
             );
         }
+        // The split depends on certified membership, including on a cold
+        // issue or when the World declines to retain this generation.
+        let mut artifacts = BTreeSet::new();
+        for product in &recovery_products[..count] {
+            artifacts.insert(groups.originals[product.owner()]);
+            artifacts.insert(
+                crate::artifact_inventory::ArtifactEntry::canonical_artifact_id(
+                    product.module_interface(),
+                ),
+            );
+        }
+        source_selection.support = Some(Arc::new(SupportPartition {
+            artifacts,
+            encoding: support_encoding,
+        }));
         tracing::debug!(target: "tidepool_toolchain::module_candidates",
             phase = "world_support_facts", support_modules = count,
             reused_modules = support_reuse.len(), issued_modules = issuance_work.new_issues,
@@ -16135,7 +16255,38 @@ fn certify_products_with_support(
 #[derive(Default)]
 pub(crate) struct SupportFacts(std::sync::Mutex<Option<Arc<SupportGeneration>>>);
 
+#[derive(Debug)]
+struct SupportPartition {
+    artifacts: BTreeSet<crate::artifact_inventory::ArtifactId>,
+    encoding: Option<Arc<SupportEncoding>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SupportEncoding {
+    pub(crate) local: std::sync::OnceLock<LocalSupportClassification>,
+    pub(crate) remaining: usize,
+    base: std::sync::OnceLock<Arc<crate::exact_context::PublicationNativeFacts>>,
+}
+
+/// A closed set of local obligations. Weak references compare the exact
+/// authenticated facts without retaining a physical acquisition.
+#[derive(Debug, Default)]
+pub(crate) struct LocalSupportClassification {
+    pub(crate) work: usize,
+    pub(crate) originals: BTreeMap<
+        crate::artifact_inventory::ArtifactId,
+        std::sync::Weak<crate::recovery_artifacts::OriginalFacts>,
+    >,
+    pub(crate) rows: BTreeMap<
+        crate::artifact_inventory::NativeGroupKey,
+        Vec<crate::artifact_inventory::NativeGroupKey>,
+    >,
+    #[cfg(test)]
+    pub(crate) hits: std::sync::atomic::AtomicUsize,
+}
+
 struct SupportGeneration {
+    encoding: Arc<SupportEncoding>,
     context: [u8; 32],
     limits: tidepool_repr::execution_schema::InventoryDecodeLimits,
     work: usize,
@@ -16167,7 +16318,7 @@ impl SupportFacts {
         products: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
         work: usize,
         operation: &InventoryOperation,
-    ) {
+    ) -> Option<Arc<SupportEncoding>> {
         // Mirror the World module donor's retention policy. Proof work already
         // includes native bytes, group metadata and encoded HOME certificates.
         // Include compiler and package backing held outside proof assembly.
@@ -16193,10 +16344,16 @@ impl SupportFacts {
                 }
             }
             if retained > 256 << 20 || product.execution_source().is_some() {
-                return;
+                return None;
             }
         }
+        let encoding = Arc::new(SupportEncoding {
+            local: Default::default(),
+            remaining: (256usize << 20).saturating_sub(retained),
+            base: Default::default(),
+        });
         let generation = Arc::new(SupportGeneration {
+            encoding: Arc::clone(&encoding),
             context,
             limits: operation.limits(),
             work,
@@ -16205,9 +16362,8 @@ impl SupportFacts {
                 .map(|product| Arc::clone(product.facts()))
                 .collect(),
         });
-        if let Ok(mut slot) = self.0.lock() {
-            *slot = Some(generation);
-        }
+        *self.0.lock().ok()? = Some(generation);
+        Some(encoding)
     }
 
     pub(crate) fn publish(&self, pending: &Self) {
@@ -29428,7 +29584,13 @@ pub(crate) mod tests {
         );
         let products =
             recovered_witness_fixtures(&[children[0].clone(), children[1].clone(), parent]);
-        for reverse in [false, true] {
+        let encoding = Arc::new(SupportEncoding {
+            remaining: 256 << 20,
+            local: Default::default(),
+            base: Default::default(),
+        });
+        for (reverse, reuse_support) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             let root = tempfile::tempdir().unwrap();
             let context = Arc::new(
                 ExactDeclarationContext::new(&[], &[], vec![])
@@ -29523,19 +29685,49 @@ pub(crate) mod tests {
             let parent_entry = entries
                 .iter()
                 .find(|entry| entry.descriptor.owner.module == "CohortParent")
+                .cloned()
                 .unwrap();
             let inventory = output.inventory();
-            let missing_producer = inventory
-                .bind_segment(&output, vec![], &selection, &mut validation)
-                .err()
-                .expect("whole output custody cannot replace current producer acquisitions");
-            assert!(
-                matches!(missing_producer, crate::CompileError::ExtractFailed(ref detail)
-                if detail == "artifact inventory: compiler output lacks its actual canonical producer or matching carried row")
-            );
+            // An Original supplies its own canonical interface. The reverse
+            // direction would let interface custody stand in for a producer.
+            let canonical_only = produced.iter().step_by(2).cloned().collect();
+            for supplied in [vec![], canonical_only] {
+                let missing = inventory
+                    .bind_segment(&output, supplied, &selection, &mut validation)
+                    .err()
+                    .expect("whole output custody cannot replace current producer acquisitions");
+                assert!(
+                    matches!(missing, crate::CompileError::ExtractFailed(ref detail)
+                        if detail == "artifact inventory: compiler output lacks its admitted producer outcome"),
+                    "actual missing producer refusal: {missing:?}"
+                );
+            }
+            if reuse_support {
+                selection.support = Some(Arc::new(SupportPartition {
+                    artifacts: produced.iter().map(|entry| entry.descriptor.id).collect(),
+                    encoding: Some(Arc::clone(&encoding)),
+                }));
+            }
+            let expected: BTreeSet<_> = produced.iter().map(|entry| entry.descriptor.id).collect();
+            let supplied = if reverse { entries } else { produced };
             let bound = inventory
-                .bind_segment(&output, produced, &selection, &mut validation)
+                .bind_segment(&output, supplied, &selection, &mut validation)
                 .unwrap();
+            let acquired: BTreeSet<_> = bound
+                .captured_stage()
+                .producer_certificates()
+                .iter()
+                .map(|entry| entry.descriptor.id)
+                .collect();
+            assert_eq!(acquired, expected);
+            if reuse_support {
+                let local = encoding.local.get().expect("closed cohort was captured");
+                assert_eq!(local.rows.len(), 3);
+                assert_eq!(
+                    local.hits.load(std::sync::atomic::Ordering::Relaxed),
+                    usize::from(reverse)
+                );
+            }
             let observations = source_target_observations(&[(parent, 5)]);
             let prepared = prepared_target_fixture(&observations);
             let observed =
@@ -33960,13 +34152,16 @@ pub(crate) mod tests {
         let prior = SupportFacts::default();
         let pending = SupportFacts::default();
         let context = [4; 32];
-        pending.stage(context, std::slice::from_ref(&product), 1024, &operation);
+        let encoding = pending
+            .stage(context, std::slice::from_ref(&product), 1024, &operation)
+            .unwrap();
         assert!(prior.lookup(&context, 1, &operation).is_none());
         prior.publish(&pending);
         assert!(pending.lookup(&context, 1, &operation).is_none());
         assert!(prior.lookup(&context, 2, &operation).is_none());
         assert!(prior.lookup(&[5; 32], 1, &operation).is_none());
         let generation = prior.lookup(&context, 1, &operation).unwrap();
+        assert!(Arc::ptr_eq(&encoding, &generation.encoding));
         let mut accepted = receipt(product.product_bytes(), &observations, source);
         accepted.groups = Arc::from([AcceptedGroup {
             original_ordinal: 7,
@@ -34008,12 +34203,14 @@ pub(crate) mod tests {
         row.owner = product.owner().clone();
         row.package_bytes = b"other sidecar";
         assert!(acquire(&row).is_none());
-        pending.stage(
-            [5; 32],
-            std::slice::from_ref(&product),
-            usize::MAX,
-            &operation,
-        );
+        assert!(pending
+            .stage(
+                [5; 32],
+                std::slice::from_ref(&product),
+                usize::MAX,
+                &operation,
+            )
+            .is_none());
         prior.publish(&pending);
         assert!(prior.lookup(&[5; 32], 1, &operation).is_none());
         assert!(prior.lookup(&context, 1, &operation).is_some());

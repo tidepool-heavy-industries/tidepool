@@ -135,7 +135,7 @@ impl ArtifactInventory {
         census.registry_slots = state.views.len();
         census.proof_table_entries = state.selection_plans.len();
         let mut snapshots = BTreeSet::new();
-        for registered in &state.views {
+        for registered in state.views.values() {
             if !census.row() {
                 return;
             }
