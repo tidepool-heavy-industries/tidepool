@@ -3,10 +3,13 @@
 module Tidepool.ArtifactBytes
   ( ArtifactBytes, captureArtifactBytes, artifactBytes, artifactSha256
   , artifactDigestBytes, artifactLength, artifactContentKey, checkArtifactSeal
+  , FileOffer, DeliveredArtifact, deliverArtifact, writtenArtifact, deliveredBody, deliveredByHost
   ) where
 
 import qualified Crypto.Hash.SHA256 as SHA
 import qualified Data.ByteString as BS
+import qualified Data.Set as Set
+import Data.Word (Word64)
 import Numeric (showHex)
 
 data ArtifactBytes = ArtifactBytes !BS.ByteString !BS.ByteString !String
@@ -45,3 +48,25 @@ checkArtifactSeal :: String -> ArtifactBytes -> Either String ()
 checkArtifactSeal expected body
   | expected == artifactSha256 body = Right ()
   | otherwise = Left "artifact bytes differ from the expected seal"
+
+-- File offers are transport hints, separate from module row offers. Only
+-- producer-owned bytes may establish that an output matches a pinned body.
+type FileOffer = Set.Set (BS.ByteString,Word64)
+
+data DeliveredArtifact = Written !ArtifactBytes | HostHeld !ArtifactBytes
+
+deliverArtifact :: FileOffer -> ArtifactBytes -> IO () -> IO DeliveredArtifact
+deliverArtifact offered body write
+  | Set.member (artifactDigestBytes body,fromIntegral (artifactLength body)) offered = pure (HostHeld body)
+  | otherwise = write >> pure (Written body)
+
+writtenArtifact :: ArtifactBytes -> DeliveredArtifact
+writtenArtifact = Written
+
+deliveredBody :: DeliveredArtifact -> ArtifactBytes
+deliveredBody (Written body) = body
+deliveredBody (HostHeld body) = body
+
+deliveredByHost :: DeliveredArtifact -> Bool
+deliveredByHost (Written _) = False
+deliveredByHost (HostHeld _) = True

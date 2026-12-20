@@ -3,8 +3,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(crate) const WORKER_REQUEST_FLAG: &str = "--worker-request-v32";
-const MAGIC: &[u8; 8] = b"TPREQ032";
+pub(crate) const WORKER_REQUEST_FLAG: &str = "--worker-request-v33";
+const MAGIC: &[u8; 8] = b"TPREQ033";
 
 /// A probe flag deliberately outside the versioned request grammar above: it
 /// asks a worker binary to print the request flag it was built against and
@@ -427,8 +427,6 @@ impl PlannedCellSlot {
 }
 
 const ROW_OFFER_ENTRY_BYTES: usize = 32 + 8;
-// A singleton prepared module cannot exceed the production inventory's module byte allowance.
-const MAX_OFFERED_MODULE_BYTES: u64 = 64 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldCellPrepareRequest {
@@ -444,9 +442,15 @@ pub struct WorldCellPrepareRequest {
     pub output: PathBuf,
     /// Prior verified module bodies the receiver has pinned for this request.
     pub row_offer: Vec<([u8; 32], u64)>,
+    /// Finalized or package bytes pinned separately from typed module rows.
+    pub file_offer: Vec<([u8; 32], u64)>,
 }
 
 impl WorldCellPrepareRequest {
+    /// Worker references use the production singleton module allowance.
+    /// Larger companion files remain eligible for ordinary physical transfer.
+    pub const MAX_OFFERED_BODY_BYTES: u64 = 64 << 20;
+
     fn valid(&self) -> bool {
         self.validate_transport().is_ok()
     }
@@ -463,19 +467,22 @@ impl WorldCellPrepareRequest {
             &self.output,
             Path::new(""),
         )?;
-        if self.row_offer.len() > max_rows
-            || self
-                .row_offer
-                .iter()
-                .any(|(_, len)| !(1..=MAX_OFFERED_MODULE_BYTES).contains(len))
-            || self.row_offer.windows(2).any(|rows| rows[0].0 >= rows[1].0)
+        if self.row_offer.len().saturating_add(self.file_offer.len()) > max_rows
+            || [&self.row_offer, &self.file_offer]
+                .into_iter()
+                .any(|offer| {
+                    offer
+                        .iter()
+                        .any(|(_, len)| !(1..=Self::MAX_OFFERED_BODY_BYTES).contains(len))
+                        || offer.windows(2).any(|rows| rows[0].0 >= rows[1].0)
+                })
         {
             return Err(ProtocolError::InvalidWorldCell);
         }
         Ok(())
     }
 
-    /// Validate the mandatory fields and bound the optional row count before taking a pin.
+    /// Validate the mandatory fields and bound the combined optional row and file counts before taking a pin.
     /// The physical envelope charges the cwd, request flag and hex expansion of every row.
     pub fn row_offer_capacity(
         world: &str,
@@ -540,7 +547,7 @@ impl WorldCellPrepareRequest {
             + directory.as_os_str().len()
             + 4
             + output.as_os_str().len()
-            + 4; // number of offered rows
+            + 8; // separate counts of offered module rows and file bodies
         Ok(
             remaining_worker_frame_bytes(binary_bytes, cwd.as_os_str().len())?
                 / (2 * ROW_OFFER_ENTRY_BYTES),
@@ -1304,11 +1311,14 @@ impl ExtractRequest {
                     }
                     let directory = PathBuf::from(decoder.cell_string(65536)?);
                     let output = PathBuf::from(decoder.cell_string(65536)?);
-                    let count = decoder.count(ROW_OFFER_ENTRY_BYTES)?;
-                    let mut row_offer = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        row_offer.push((decoder.fixed()?, decoder.u64()?));
-                    }
+                    let mut read_offer = || -> Result<_, ProtocolError> {
+                        let count = decoder.count(ROW_OFFER_ENTRY_BYTES)?;
+                        let mut offer = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            offer.push((decoder.fixed()?, decoder.u64()?));
+                        }
+                        Ok(offer)
+                    };
                     Field::WorldCellPrepare(WorldCellPrepareRequest {
                         world,
                         realization,
@@ -1320,7 +1330,8 @@ impl ExtractRequest {
                         slots,
                         directory,
                         output,
-                        row_offer,
+                        row_offer: read_offer()?,
+                        file_offer: read_offer()?,
                     })
                 }
                 45 => return Err(ProtocolError::RetiredFieldTag(45)),
@@ -2272,10 +2283,12 @@ fn encode_field(out: &mut Vec<u8>, field: &Field) {
             }
             push_frame(out, request.directory.as_os_str());
             push_frame(out, request.output.as_os_str());
-            push_u32(out, request.row_offer.len());
-            for (digest, bytes) in &request.row_offer {
-                out.extend_from_slice(digest);
-                out.extend_from_slice(&bytes.to_le_bytes());
+            for offer in [&request.row_offer, &request.file_offer] {
+                push_u32(out, offer.len());
+                for (digest, bytes) in offer {
+                    out.extend_from_slice(digest);
+                    out.extend_from_slice(&bytes.to_le_bytes());
+                }
             }
         }
         Field::WorldQuery(request) => {
@@ -3001,6 +3014,7 @@ mod tests {
             "--worker-request-v26",
             "--worker-request-v27",
             "--worker-request-v28",
+            "--worker-request-v32",
         ] {
             assert_eq!(
                 ExtractRequest::decode_worker_argv(&[flag.into(), payload.clone()]).unwrap_err(),
@@ -3035,6 +3049,7 @@ mod tests {
             b"TPREQ026",
             b"TPREQ027",
             b"TPREQ031",
+            b"TPREQ032",
             b"TPREQ028",
             b"TPREQ022",
             b"TPREQ023",
@@ -3391,7 +3406,7 @@ mod tests {
         };
         let mut request = ExtractRequest::default();
         request.world_query(query.clone());
-        let bytes = unhex("5450524551303332000100000001000000010000003a400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37000109000000446174612e4c69737401030000006d617001000000000000000c000000646973706c61792d6f6e6c790a000000616e737765722e62696e").unwrap();
+        let bytes = unhex("5450524551303333000100000001000000010000003a400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37000109000000446174612e4c69737401030000006d617001000000000000000c000000646973706c61792d6f6e6c790a000000616e737765722e62696e").unwrap();
         assert_eq!(request.encode(), bytes);
         let WorldQueryQuestion::PublicInfo(public) = &query.question else {
             panic!("public fixture")
@@ -3506,11 +3521,12 @@ mod tests {
             directory: "operation".into(),
             output: "prepared.cbor".into(),
             row_offer: vec![([0x2a; 32], 65537), ([0x7f; 32], 4097)],
+            file_offer: vec![([0x87; 32], 1617)],
         };
         assert!(Arc::ptr_eq(&plan.recipe, &prepare.recipe));
         assert!(Arc::ptr_eq(&plan.recipe, &plan.clone().recipe));
-        let plan_bytes = unhex("5450524551303332000100000001000000010000003b400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72").unwrap();
-        let prepare_bytes = unhex("5450524551303332000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e64207768657265000c000000706c616e2d7265636569707462626262626262626262626262626262626262626262626262626262626262621300000000000000020000000000000000000000020700000000000000010000000000000003090000006f7065726174696f6e0d00000070726570617265642e63626f72020000002a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a01000100000000007f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f0110000000000000").unwrap();
+        let plan_bytes = unhex("5450524551303333000100000001000000010000003b400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e642077686572650009000000706c616e2e63626f72").unwrap();
+        let prepare_bytes = unhex("5450524551303333000100000001000000010000003c400000006161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616142000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e370b00000078203c2d207075726520311e0000007b7b43454c4c5f494d504f5254537d7d0a7b7b43454c4c5f424f44597d7d010000000400000062696e64110000006d6f64756c652042696e64207768657265000c000000706c616e2d7265636569707462626262626262626262626262626262626262626262626262626262626262621300000000000000020000000000000000000000020700000000000000010000000000000003090000006f7065726174696f6e0d00000070726570617265642e63626f72020000002a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a01000100000000007f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f01100000000000000100000087878787878787878787878787878787878787878787878787878787878787875106000000000000").unwrap();
         let mut plan_request = ExtractRequest::default();
         plan_request.world_cell_plan(plan.clone()).unwrap();
         let mut prepare_request = ExtractRequest::default();
@@ -3626,20 +3642,27 @@ mod tests {
             vec![([1; 32], 1), ([1; 32], 2)],
             vec![([2; 32], 1), ([1; 32], 1)],
             vec![([1; 32], 0)],
-            vec![([1; 32], MAX_OFFERED_MODULE_BYTES + 1)],
+            vec![([1; 32], WorldCellPrepareRequest::MAX_OFFERED_BODY_BYTES + 1)],
         ] {
-            let mut invalid = prepare.clone();
-            invalid.row_offer = rows;
-            let mut request = ExtractRequest::default();
-            assert!(request.world_cell_prepare(invalid.clone()).is_err());
-            request.fields.push(Field::WorldCellPrepare(invalid));
-            assert_eq!(
-                ExtractRequest::decode(&request.encode()).unwrap_err(),
-                ProtocolError::InvalidWorldCell
-            );
+            for file in [false, true] {
+                let mut invalid = prepare.clone();
+                if file {
+                    invalid.file_offer = rows.clone();
+                } else {
+                    invalid.row_offer = rows.clone();
+                }
+                let mut request = ExtractRequest::default();
+                assert!(request.world_cell_prepare(invalid.clone()).is_err());
+                request.fields.push(Field::WorldCellPrepare(invalid));
+                assert_eq!(
+                    ExtractRequest::decode(&request.encode()).unwrap_err(),
+                    ProtocolError::InvalidWorldCell
+                );
+            }
         }
         let mut empty = prepare.clone();
         empty.row_offer.clear();
+        empty.file_offer.clear();
         let mut empty_request = ExtractRequest::default();
         empty_request.world_cell_prepare(empty.clone()).unwrap();
         let argv_bytes: usize = empty_request
@@ -3670,13 +3693,17 @@ mod tests {
         impossible_count
             .world_cell_prepare(prepare.clone())
             .unwrap();
-        let mut malformed = impossible_count.encode();
-        let count_offset = malformed.len() - (4 + 2 * ROW_OFFER_ENTRY_BYTES);
-        malformed[count_offset..count_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(matches!(
-            ExtractRequest::decode(&malformed),
-            Err(ProtocolError::Truncated)
-        ));
+        let end = impossible_count.encode().len();
+        let files = end - (4 + prepare.file_offer.len() * ROW_OFFER_ENTRY_BYTES);
+        let rows = files - (4 + prepare.row_offer.len() * ROW_OFFER_ENTRY_BYTES);
+        for offset in [rows, files] {
+            let mut malformed = impossible_count.encode();
+            malformed[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(matches!(
+                ExtractRequest::decode(&malformed),
+                Err(ProtocolError::Truncated)
+            ));
+        }
         let mut overlapping = prepare.clone();
         overlapping.slots = vec![
             (0, PlannedCellSlot::Declaration(1)),
@@ -3838,6 +3865,7 @@ mod tests {
             directory: "operation".into(),
             output: "prepared.cbor".into(),
             row_offer: Vec::new(),
+            file_offer: Vec::new(),
         }) {
             Err(failure) => failure,
             Ok(_) => panic!("over-budget plan receipt was appended"),
@@ -3863,7 +3891,7 @@ mod tests {
         };
         let request = make(resident.clone());
         // Independent fixed bytes also checked by the maintained Haskell codec case.
-        let bytes = unhex("5450524551303332000100000001000000010000003940000000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610042000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37").unwrap();
+        let bytes = unhex("5450524551303333000100000001000000010000003940000000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610042000000313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131312e37").unwrap();
         assert_eq!(request.encode(), bytes);
         assert_eq!(
             ExtractRequest::decode(&bytes).unwrap().mode(),

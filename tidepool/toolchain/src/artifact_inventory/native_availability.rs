@@ -2667,6 +2667,7 @@ impl IssuedNativeOffer {
                 }
             }
         }
+        let mut metadata = NativeMetadata::new(&issuing_view, &state);
         for &original in originals {
             let outcome = supplied.get(&original).ok_or_else(|| {
                 failure("native availability lacks its supplied artifact outcome")
@@ -2728,24 +2729,21 @@ impl IssuedNativeOffer {
                     .map(ArtifactBindingNode::Group)
                     .collect()
             };
-            let executable_nodes = admitted_closure(&state, selected_roots.iter().copied())
-                .into_iter()
-                .collect::<BTreeSet<_>>();
-            let owned = &issuing_view.read_projection(&state).nodes;
-            let metadata_nodes =
-                issuing_view.native_payload_custody_nodes(&state, owned, &executable_nodes)?;
+            let executable = AdmittedClosure::empty(&state).extend(selected_roots.iter().copied());
+            let executable_nodes = executable.nodes.clone();
+            let metadata_nodes = metadata.additional(&executable_nodes)?;
             // Nominal body references retain their exact carrier and TYPE
             // dependencies as custody. Close those metadata seeds before
             // creating a lease whose snapshot can traverse their edges.
-            let nodes = admitted_closure(&state, metadata_nodes.iter().copied());
-            if nodes.iter().any(|node| !owned.contains(node)) {
+            let nodes = executable.extend(metadata_nodes).nodes;
+            if nodes.iter().any(|node| !metadata.owned.contains(node)) {
                 return Err(failure(
                     "native offer metadata closure leaves its issuing custody",
                 ));
             }
             let metadata = nodes
                 .iter()
-                .filter(|node| !executable_nodes.contains(node))
+                .filter(|node| !executable_nodes.contains(*node))
                 .copied()
                 .collect::<Vec<_>>();
             let selected = selection_snapshot_for_lease(
@@ -3178,7 +3176,6 @@ impl IssuedNativeOffer {
         }
         let lease = ViewLease::from_issued_draft(
             ViewDraft {
-                roots: vec![],
                 selection: Arc::new(custody_selection),
                 inventory: source.inventory().clone(),
                 parents: vec![recovered.lease],

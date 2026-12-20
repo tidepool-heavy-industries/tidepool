@@ -3397,9 +3397,9 @@ impl CheckedValueInterfaceAppend {
         let selection = selection_snapshot_for_lease(&state, &namespace, &roots, &[], &parents);
         drop(state);
         let introduced = self.dependencies.keys().copied().collect();
-        let lease = ViewLease::from_issued_draft(
+        let lease = ViewLease::from_admission(
+            roots,
             ViewDraft {
-                roots,
                 selection,
                 inventory,
                 parents,
@@ -3921,7 +3921,6 @@ impl ArtifactInventory {
         );
         drop(state);
         ArtifactView::new(ViewDraft {
-            roots: roots,
             selection,
 
             inventory: self.clone(),
@@ -4190,7 +4189,7 @@ impl ArtifactInventory {
             .copied()
             .map(InventoryNodeKey::Group)
             .collect::<Vec<_>>();
-        if let Some(cursor) = cursor {
+        let selected = if let Some(cursor) = cursor {
             let (reached, _) = admitted_closure_with_operation(
                 &state,
                 exact_roots.iter().copied(),
@@ -4242,7 +4241,10 @@ impl ArtifactInventory {
                     return Err(failure("target reaches a future value interface"));
                 }
             }
-        }
+            Some(reached)
+        } else {
+            None
+        };
         let mut parents = vec![Arc::clone(&physical.lease)];
         if let Some(cursor) = cursor {
             if !Arc::ptr_eq(&physical.lease, &cursor.lease) {
@@ -4252,15 +4254,27 @@ impl ArtifactInventory {
         let snapshot =
             target_selection_snapshot_for_lease(&state, &namespace, &exact_roots, &parents);
         drop(state);
-        let mut artifacts = ArtifactView::new(ViewDraft {
-            roots: exact_roots,
+        let draft = ViewDraft {
             selection: snapshot,
             inventory: self.clone(),
             parents,
             issuing_payloads: incoming,
             materialization_parents: Vec::new(),
             materialization: Mutex::new(BTreeMap::new()),
-        });
+        };
+        let mut artifacts = if let Some(selected) = selected {
+            // All displaced roots remain in the parent ledgers. Only the new
+            // executable closure can introduce payloads in this successor.
+            let lease = ViewLease::from_issued_draft(draft, artifact_ids(&selected));
+            let view = ArtifactView::from_custody(lease);
+            view.reads
+                .selected_nodes
+                .set(selected)
+                .expect("fresh target");
+            view
+        } else {
+            ArtifactView::new(draft)
+        };
         let mut materializations = Vec::new();
         for offer in offers {
             offer
@@ -5541,9 +5555,9 @@ impl ArtifactInventory {
                 .custody_lease()
                 .collect_materializations(&mut demanded_materializations, &mut BTreeSet::new())?;
         }
-        let mut lease = ViewLease::from_issued_draft(
+        let mut lease = ViewLease::from_admission(
+            roots,
             ViewDraft {
-                roots,
                 selection: snapshot,
 
                 inventory: self.clone(),
@@ -5718,9 +5732,9 @@ impl ArtifactInventory {
         drop(state);
         let introduced = entries.keys().copied().collect();
         let retained_entries = entries.clone();
-        let lease = ViewLease::from_issued_draft(
+        let lease = ViewLease::from_admission(
+            roots,
             ViewDraft {
-                roots,
                 selection: snapshot,
                 inventory: self.clone(),
                 parents: vec![Arc::clone(&parent.lease)],
@@ -6407,7 +6421,6 @@ impl<'a> MaterializationCollection<'a> {
 /// Operation-local inputs are folded into persistent maps at publication.
 /// Neither parent leases nor a duplicate root list survives in the live owner.
 struct ViewDraft {
-    roots: Vec<InventoryNodeKey>,
     selection: Arc<ExactSelectionSnapshot>,
     inventory: ArtifactInventory,
     parents: Vec<Arc<ViewLease>>,
@@ -6546,6 +6559,9 @@ fn target_selection_snapshot_for_lease(
 /// Only explicitly held views retain their derived read projections.
 #[derive(Default)]
 struct ViewReadCache {
+    /// Exact payload membership already computed at admission. Custody-only
+    /// members must never seed the executable projection.
+    issued_retained: Option<imbl::OrdSet<InventoryNodeKey>>,
     canonical_roots: OnceLock<Vec<InventoryNodeKey>>,
     canonical_custody_roots: OnceLock<Vec<ArtifactBindingNode>>,
     read_projection: OnceLock<ViewReadProjection>,
@@ -6744,6 +6760,16 @@ impl ViewLease {
     /// Retain payload and acquisition owners after the admission solver has
     /// authenticated these exact bindings. No derived view closure is needed.
     fn from_issued_draft(lease: ViewDraft, introduced: BTreeSet<ArtifactId>) -> Arc<Self> {
+        Self::from_admission(Vec::new(), lease, introduced)
+    }
+
+    /// Only the issuing solver and checked recovery have an admission frontier.
+    /// Target selection, merging and replay consume prior group choices.
+    fn from_admission(
+        admission_roots: Vec<InventoryNodeKey>,
+        lease: ViewDraft,
+        introduced: BTreeSet<ArtifactId>,
+    ) -> Arc<Self> {
         let mut payloads = lease
             .parents
             .first()
@@ -6827,7 +6853,7 @@ impl ViewLease {
                 .insert(parent.materialization.id(), parent.materialization.clone());
         }
         let lease = Arc::new(ViewLease {
-            admission_roots: lease.roots.into_iter().collect(),
+            admission_roots: admission_roots.into_iter().collect(),
             selection: lease.selection,
             payloads,
             acquired_owner_counts,
@@ -7035,9 +7061,7 @@ fn admitted_closure(
     state: &InventoryState,
     roots: impl Iterator<Item = InventoryNodeKey>,
 ) -> imbl::OrdSet<InventoryNodeKey> {
-    admitted_closure_with_operation(state, roots, None)
-        .expect("unbudgeted admitted graph walk cannot refuse")
-        .0
+    AdmittedClosure::empty(state).extend(roots).nodes
 }
 
 fn admitted_closure_with_operation(
@@ -7052,64 +7076,102 @@ fn admitted_closure_observing(
     state: &InventoryState,
     roots: impl Iterator<Item = InventoryNodeKey>,
     operation: Option<&tidepool_repr::execution_schema::InventoryOperation>,
-    mut observe: impl FnMut(
+    observe: impl FnMut(
         InventoryNodeKey,
         InventoryNodeKey,
         &ArtifactDependency,
     ) -> Result<(), CompileError>,
 ) -> Result<(imbl::OrdSet<InventoryNodeKey>, NativeClosureWork), CompileError> {
-    let reserve_pending = || -> Result<(), CompileError> {
-        if let Some(operation) = operation {
-            // Two slots cover Vec capacity growth before each push.
-            operation
-                .reserve::<(InventoryNodeKey, InventoryNodeKey)>(1)
-                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+    AdmittedClosure::empty(state)
+        .walk(roots, operation, observe)
+        .map(|(closure, work)| (closure.nodes, work))
+}
+
+/// Closed under the exact edges of one locked inventory. Only completed
+/// traversals can be extended. Observers and budgeted walks always start empty.
+struct AdmittedClosure<'a> {
+    state: &'a InventoryState,
+    nodes: imbl::OrdSet<InventoryNodeKey>,
+}
+
+impl<'a> AdmittedClosure<'a> {
+    fn empty(state: &'a InventoryState) -> Self {
+        Self {
+            state,
+            nodes: imbl::OrdSet::new(),
         }
-        Ok(())
-    };
-    let mut pending = Vec::new();
-    let mut work = NativeClosureWork::default();
-    for root in roots {
-        if operation.is_some() {
-            crate::host_work::checkpoint()?;
-        }
-        reserve_pending()?;
-        pending.push(root);
-        work.queued += 1;
     }
-    let mut seen = imbl::OrdSet::new();
-    while let Some(id) = pending.pop() {
-        if operation.is_some() {
-            crate::host_work::checkpoint()?;
-        }
-        // Planned seeds are validated by the admission solver, not represented
-        // as retained vertices until its complete atomic plan is committed.
-        if !state.contains_node(&id) || seen.contains(&id) {
-            continue;
-        }
-        if let Some(operation) = operation {
-            operation
-                .reserve::<(InventoryNodeKey, [usize; 8])>(1)
-                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-        }
-        seen.insert(id);
-        work.nodes += 1;
-        state.graph_visits.fetch_add(1, Ordering::Relaxed);
-        for (target, label) in state.outgoing(id) {
-            observe(id, target, label)?;
+
+    fn extend(self, roots: impl IntoIterator<Item = InventoryNodeKey>) -> Self {
+        self.walk(roots.into_iter(), None, |_, _, _| Ok(()))
+            .expect("unbudgeted admitted graph walk cannot refuse")
+            .0
+    }
+
+    fn walk(
+        mut self,
+        roots: impl Iterator<Item = InventoryNodeKey>,
+        operation: Option<&tidepool_repr::execution_schema::InventoryOperation>,
+        mut observe: impl FnMut(
+            InventoryNodeKey,
+            InventoryNodeKey,
+            &ArtifactDependency,
+        ) -> Result<(), CompileError>,
+    ) -> Result<(Self, NativeClosureWork), CompileError> {
+        let state = self.state;
+        let reserve_pending = || -> Result<(), CompileError> {
             if let Some(operation) = operation {
-                crate::host_work::checkpoint()?;
+                // Two slots cover Vec capacity growth before each push.
                 operation
-                    .charge(1)
+                    .reserve::<(InventoryNodeKey, InventoryNodeKey)>(1)
                     .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
             }
+            Ok(())
+        };
+        let mut pending = Vec::new();
+        let mut work = NativeClosureWork::default();
+        for root in roots {
+            if operation.is_some() {
+                crate::host_work::checkpoint()?;
+            }
             reserve_pending()?;
-            pending.push(target);
-            work.edges += 1;
+            pending.push(root);
             work.queued += 1;
         }
+        let seen = &mut self.nodes;
+        while let Some(id) = pending.pop() {
+            if operation.is_some() {
+                crate::host_work::checkpoint()?;
+            }
+            // Planned seeds are validated by the admission solver, not represented
+            // as retained vertices until its complete atomic plan is committed.
+            if seen.contains(&id) || !state.contains_node(&id) {
+                continue;
+            }
+            if let Some(operation) = operation {
+                operation
+                    .reserve::<(InventoryNodeKey, [usize; 8])>(1)
+                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            }
+            seen.insert(id);
+            work.nodes += 1;
+            state.graph_visits.fetch_add(1, Ordering::Relaxed);
+            for (target, label) in state.outgoing(id) {
+                observe(id, target, label)?;
+                if let Some(operation) = operation {
+                    crate::host_work::checkpoint()?;
+                    operation
+                        .charge(1)
+                        .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+                }
+                reserve_pending()?;
+                pending.push(target);
+                work.edges += 1;
+                work.queued += 1;
+            }
+        }
+        Ok((self, work))
     }
-    Ok((seen, work))
 }
 
 #[track_caller]
@@ -7117,7 +7179,7 @@ fn validate_issued_selection(
     state: &InventoryState,
     owned: &imbl::OrdSet<InventoryNodeKey>,
     graph: &ArtifactGraphSelection,
-) -> Result<(), CompileError> {
+) -> Result<imbl::OrdSet<InventoryNodeKey>, CompileError> {
     let expected = graph
         .bindings
         .iter()
@@ -7191,7 +7253,7 @@ fn validate_issued_selection(
             "issued selection differs from exact retained bindings",
         ));
     }
-    Ok(())
+    Ok(expected)
 }
 fn artifact_ids(nodes: &imbl::OrdSet<InventoryNodeKey>) -> BTreeSet<ArtifactId> {
     nodes
@@ -7433,6 +7495,135 @@ impl std::fmt::Debug for ArtifactView {
             .finish()
     }
 }
+/// One issuance can project many originals with overlapping dependencies.
+/// Metadata checks depend on the exact acquired view and locked graph. Only
+/// the resulting edges are shared; each projection starts with its own roots.
+struct NativeMetadata<'a> {
+    view: &'a ArtifactView,
+    state: &'a InventoryState,
+    owned: &'a imbl::OrdSet<InventoryNodeKey>,
+    native_owners: BTreeMap<NativeOwnerKey, Vec<InventoryNodeKey>>,
+    edges: BTreeMap<ArtifactId, BTreeSet<InventoryNodeKey>>,
+}
+
+impl<'a> NativeMetadata<'a> {
+    fn new(view: &'a ArtifactView, state: &'a InventoryState) -> Self {
+        let owned = &view.read_projection(state).nodes;
+        let mut native_owners = BTreeMap::<NativeOwnerKey, Vec<InventoryNodeKey>>::new();
+        for node in owned {
+            let InventoryNodeKey::Artifact(binding) = node else {
+                continue;
+            };
+            let ArtifactPayload::Original(product) =
+                &view.lease.payloads[&binding.artifact].payload
+            else {
+                continue;
+            };
+            native_owners
+                .entry(NativeOwnerKey::from_owner(product.owner()))
+                .or_default()
+                .push(*node);
+        }
+        Self {
+            view,
+            state,
+            owned,
+            native_owners,
+            edges: BTreeMap::new(),
+        }
+    }
+
+    fn additional(
+        &mut self,
+        initial: &imbl::OrdSet<InventoryNodeKey>,
+    ) -> Result<BTreeSet<InventoryNodeKey>, CompileError> {
+        let mut retained = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        let mut pending = initial
+            .iter()
+            .map(|node| node.artifact())
+            .collect::<Vec<_>>();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            if !self.edges.contains_key(&id) {
+                let edges = self.check_edges(id)?;
+                self.edges.insert(id, edges);
+            }
+            for &child in &self.edges[&id] {
+                if !initial.contains(&child) && retained.insert(child) {
+                    pending.push(child.artifact());
+                }
+            }
+        }
+        Ok(retained)
+    }
+
+    fn check_edges(&self, id: ArtifactId) -> Result<BTreeSet<InventoryNodeKey>, CompileError> {
+        let entry = &self.view.lease.payloads[&id];
+        let mut children = BTreeSet::new();
+        for ordinal in &entry.native_group_ordinals {
+            for requirement in entry.native_requirement_refs_for(*ordinal)? {
+                let NativeRequirementRef::Original { reference } = requirement else {
+                    continue;
+                };
+                let crate::certified_products::ReceiptImportOwner::OriginalBinding {
+                    interface,
+                    original,
+                    ..
+                } = reference
+                else {
+                    unreachable!("nominal Original requirement");
+                };
+                for binding in [*interface, *original] {
+                    if !self.owned.contains(&InventoryNodeKey::Artifact(binding)) {
+                        return Err(failure(
+                            "nominal Original metadata lacks its exact acquired binding",
+                        ));
+                    }
+                }
+                let canonical = self
+                    .view
+                    .lease
+                    .payloads
+                    .get(&interface.artifact)
+                    .ok_or_else(|| failure("nominal Original canonical payload missing"))?;
+                let code = self
+                    .view
+                    .lease
+                    .payloads
+                    .get(&original.artifact)
+                    .ok_or_else(|| failure("nominal Original code payload missing"))?;
+                crate::certified_products::original_reference_payload_member(
+                    reference, canonical, code, None,
+                )
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
+                let mut carriers = self
+                    .state
+                    .outgoing(InventoryNodeKey::Artifact(*original))
+                    .filter(|(_, edge)| **edge == ArtifactDependency::Interface);
+                if carriers.next().map(|(node, _)| node)
+                    != Some(InventoryNodeKey::Artifact(*interface))
+                    || carriers.next().is_some()
+                {
+                    return Err(failure("nominal Original exact canonical pair changed"));
+                }
+                for binding in [*interface, *original] {
+                    let required_node = InventoryNodeKey::Artifact(binding);
+                    children.insert(required_node);
+                }
+            }
+        }
+        for required in entry.native_owners.values() {
+            for &required_node in self.native_owners.get(required).into_iter().flatten() {
+                children.insert(required_node);
+            }
+        }
+        Ok(children)
+    }
+}
+
 impl ArtifactView {
     /// Narrow byte/proof lifetime to exact acquired HOME rows. This creates no
     /// compiler role or executable root selection.
@@ -7483,7 +7674,17 @@ impl ArtifactView {
     }
 
     fn from_custody(lease: Arc<ViewLease>) -> Self {
-        let reads = Arc::new(ViewReadCache::default());
+        Self::from_custody_with_nodes(lease, None)
+    }
+
+    fn from_custody_with_nodes(
+        lease: Arc<ViewLease>,
+        issued_retained: Option<imbl::OrdSet<InventoryNodeKey>>,
+    ) -> Self {
+        let reads = Arc::new(ViewReadCache {
+            issued_retained,
+            ..Default::default()
+        });
         let mut state = lease.inventory.0.lock().expect("inventory lock");
         crate::host_work::record_host_work(
             crate::host_work::HostWorkCounter::ArtifactViewConstruction,
@@ -7502,14 +7703,23 @@ impl ArtifactView {
         Self { lease, reads }
     }
 
+    fn known_retained(&self) -> Option<&imbl::OrdSet<InventoryNodeKey>> {
+        self.reads.issued_retained.as_ref().or_else(|| {
+            self.reads
+                .read_projection
+                .get()
+                .map(|projection| &projection.nodes)
+        })
+    }
+
     // Closure and dependency initializers receive an already locked inventory. Nothing
     // initialized under either OnceLock acquires that mutex, so concurrent first
     // reads and admission always take inventory -> projection in that order.
     fn selected_nodes(&self, state: &InventoryState) -> &imbl::OrdSet<InventoryNodeKey> {
         self.reads.selected_nodes.get_or_init(|| {
             if self.custody_roots().is_empty() {
-                if let Some(projection) = self.reads.read_projection.get() {
-                    return projection.nodes.clone();
+                if let Some(nodes) = self.known_retained() {
+                    return nodes.clone();
                 }
             }
             let nodes = self
@@ -7532,14 +7742,16 @@ impl ArtifactView {
             // every custody seed belongs to it. Never infer the converse.
             let nodes = self
                 .reads
-                .selected_nodes
-                .get()
-                .filter(|selected| {
-                    self.lease
-                        .selection
-                        .custody_roots
-                        .keys()
-                        .all(|seed| selected.contains(seed))
+                .issued_retained
+                .as_ref()
+                .or_else(|| {
+                    self.reads.selected_nodes.get().filter(|selected| {
+                        self.lease
+                            .selection
+                            .custody_roots
+                            .keys()
+                            .all(|seed| selected.contains(seed))
+                    })
                 })
                 .cloned()
                 .unwrap_or_else(|| {
@@ -8224,100 +8436,6 @@ impl ArtifactView {
         )
     }
 
-    /// Retain matching owned payloads without choosing a compiler role or group.
-    /// Native owner equality omits producer and certificate identity, so several
-    /// independently issued artifacts can provide the same dependency bytes.
-    fn native_payload_custody_nodes(
-        &self,
-        state: &InventoryState,
-        owned: &imbl::OrdSet<InventoryNodeKey>,
-        initial: &BTreeSet<InventoryNodeKey>,
-    ) -> Result<BTreeSet<InventoryNodeKey>, CompileError> {
-        let mut native_owners = BTreeMap::<NativeOwnerKey, Vec<InventoryNodeKey>>::new();
-        for node in owned {
-            let InventoryNodeKey::Artifact(binding) = node else {
-                continue;
-            };
-            let ArtifactPayload::Original(product) =
-                &self.lease.payloads[&binding.artifact].payload
-            else {
-                continue;
-            };
-            native_owners
-                .entry(NativeOwnerKey::from_owner(product.owner()))
-                .or_default()
-                .push(*node);
-        }
-        let mut retained = initial.clone();
-        let mut visited = BTreeSet::new();
-        let mut pending = initial.iter().copied().collect::<Vec<_>>();
-        while let Some(node) = pending.pop() {
-            if !visited.insert(node.artifact()) {
-                continue;
-            }
-            let entry = &self.lease.payloads[&node.artifact()];
-            for ordinal in &entry.native_group_ordinals {
-                for requirement in entry.native_requirement_refs_for(*ordinal)? {
-                    let NativeRequirementRef::Original { reference } = requirement else {
-                        continue;
-                    };
-                    let crate::certified_products::ReceiptImportOwner::OriginalBinding {
-                        interface,
-                        original,
-                        ..
-                    } = reference
-                    else {
-                        unreachable!("nominal Original requirement");
-                    };
-                    for binding in [*interface, *original] {
-                        if !owned.contains(&InventoryNodeKey::Artifact(binding)) {
-                            return Err(failure(
-                                "nominal Original metadata lacks its exact acquired binding",
-                            ));
-                        }
-                    }
-                    let canonical = self
-                        .lease
-                        .payloads
-                        .get(&interface.artifact)
-                        .ok_or_else(|| failure("nominal Original canonical payload missing"))?;
-                    let code = self
-                        .lease
-                        .payloads
-                        .get(&original.artifact)
-                        .ok_or_else(|| failure("nominal Original code payload missing"))?;
-                    crate::certified_products::original_reference_payload_member(
-                        reference, canonical, code, None,
-                    )
-                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
-                    let mut carriers = state
-                        .outgoing(InventoryNodeKey::Artifact(*original))
-                        .filter(|(_, edge)| **edge == ArtifactDependency::Interface);
-                    if carriers.next().map(|(node, _)| node)
-                        != Some(InventoryNodeKey::Artifact(*interface))
-                        || carriers.next().is_some()
-                    {
-                        return Err(failure("nominal Original exact canonical pair changed"));
-                    }
-                    for binding in [*interface, *original] {
-                        let required_node = InventoryNodeKey::Artifact(binding);
-                        if retained.insert(required_node) {
-                            pending.push(required_node);
-                        }
-                    }
-                }
-            }
-            for required in self.lease.payloads[&node.artifact()].native_owners.values() {
-                for &required_node in native_owners.get(required).into_iter().flatten() {
-                    if retained.insert(required_node) {
-                        pending.push(required_node);
-                    }
-                }
-            }
-        }
-        Ok(retained)
-    }
-
     pub(crate) fn select_publication_roots(
         &self,
         original: ArtifactId,
@@ -8342,19 +8460,17 @@ impl ArtifactView {
             InventoryNodeKey::Group(group) if group.binding.artifact() == original)
         }));
         let state = self.lease.inventory.0.lock().expect("inventory lock");
-        let owned = &self.read_projection(&state).nodes;
-        let initial = admitted_closure(&state, selected.iter().copied())
-            .into_iter()
-            .collect::<BTreeSet<_>>();
-        let retained = self.native_payload_custody_nodes(&state, owned, &initial)?;
-        let mut custody = retained.difference(&initial).copied().collect::<Vec<_>>();
+        let initial = admitted_closure(&state, selected.iter().copied());
+        let mut metadata = NativeMetadata::new(self, &state);
+        let retained = metadata.additional(&initial)?;
+        let mut custody = retained.into_iter().collect::<Vec<_>>();
         custody.extend(self.roots().iter().copied().filter(|node| matches!(node,
             InventoryNodeKey::Group(group) if group.binding.artifact() != original && ids.contains(&group.binding.artifact()))));
         if !selected.iter().any(|node| {
             matches!(node,
             InventoryNodeKey::Group(group) if group.binding.artifact() == original)
         }) {
-            custody.extend(owned.iter().copied().filter(|node| {
+            custody.extend(metadata.owned.iter().copied().filter(|node| {
                 matches!(node,
                 InventoryNodeKey::Group(group) if group.binding.artifact() == original)
             }));
@@ -8443,7 +8559,6 @@ impl ArtifactView {
         drop(state);
         let lease = ViewLease::from_issued_draft(
             ViewDraft {
-                roots: vec![],
                 selection: Arc::clone(snapshot),
                 inventory: self.lease.inventory.clone(),
                 parents: vec![Arc::clone(&self.lease)],
@@ -8639,7 +8754,7 @@ impl ArtifactView {
         // issued body proof already owned for its retained original carriers.
         // These groups remain custody only; no census is inferred from bytes.
         let selected_nodes = selected.iter().copied().collect::<BTreeSet<_>>();
-        let interface_nodes = admitted_closure(&state, selected.iter().copied());
+        let interfaces = AdmittedClosure::empty(&state).extend(selected.iter().copied());
         // Keep an already issued original carrier only when its recorded
         // canonical edge points into the selected interface closure. Artifact
         // bytes alone do not qualify a carrier or provide missing Group nodes.
@@ -8679,7 +8794,7 @@ impl ArtifactView {
                                 *dependency == ArtifactDependency::Interface
                                     && matches!(target, InventoryNodeKey::Artifact(binding)
                                         if binding.artifact == canonical)
-                                    && interface_nodes.contains(&target)
+                                    && interfaces.nodes.contains(&target)
                             })
                             .then_some(carrier_node)
                     })
@@ -8689,18 +8804,15 @@ impl ArtifactView {
         // Qualify exact original carriers before traversing their complete
         // native dependency custody. Canonical roots retain these carriers
         // privately, without selecting their bodies for execution.
-        let initial = admitted_closure(&state, selected.iter().chain(carriers.iter()).copied())
-            .into_iter()
-            .collect::<BTreeSet<_>>();
-        let retained = self.native_payload_custody_nodes(&state, owned, &initial)?;
+        let initial = interfaces.extend(carriers.iter().copied());
+        let retained = NativeMetadata::new(self, &state).additional(&initial.nodes)?;
         let mut custody_roots = carriers
             .into_iter()
             .filter(|node| !selected_nodes.contains(node))
             .collect::<Vec<_>>();
         // These exact nodes retain bytes without selecting compiler roles or groups.
-        custody_roots.extend(retained.difference(&initial).copied());
-        let retained_nodes =
-            admitted_closure(&state, selected.iter().chain(custody_roots.iter()).copied());
+        let retained_nodes = initial.extend(retained.iter().copied()).nodes;
+        custody_roots.extend(retained);
         custody_roots.extend(owned.iter().copied().filter(|node| {
             let InventoryNodeKey::Group(group) = node else {
                 return false;
@@ -9307,7 +9419,6 @@ impl ArtifactView {
         }
         drop(state);
         let draft = ViewDraft {
-            roots,
             selection: Arc::new(selection),
             inventory: self.lease.inventory.clone(),
             parents: Vec::new(),
@@ -9367,7 +9478,34 @@ impl ArtifactView {
         if roots.iter().any(|id| !namespace.contains_key(id)) {
             return Err(failure("issued root lacks exact namespace binding"));
         }
-        for (scope, requested) in &selection.snapshot().scopes {
+        // An ambient inventory may know a scope omitted by a decoded packet.
+        // Prove closure from its own seeds and direct ancestors before reuse.
+        let scopes = &selection.snapshot().scopes;
+        if graph
+            .selections
+            .iter()
+            .map(|proof| proof.selection)
+            .collect::<BTreeSet<_>>()
+            .len()
+            != graph.selections.len()
+            || graph
+                .roots
+                .iter()
+                .chain(&graph.custody_roots)
+                .any(|seed| !scopes.contains_key(&seed.selection()))
+        {
+            return Err(failure(
+                "issued selection has duplicate or missing root scope proof",
+            ));
+        }
+        for (scope, requested) in scopes {
+            if requested
+                .direct_ancestors()
+                .iter()
+                .any(|id| !scopes.contains_key(id))
+            {
+                return Err(failure("issued selection lacks scope ancestry"));
+            }
             let acquired =
                 self.lease.selection.scopes.get(scope).ok_or_else(|| {
                     failure("issued selection scope is outside acquisition custody")
@@ -9378,26 +9516,24 @@ impl ArtifactView {
                 ));
             }
         }
-        validate_issued_selection(&state, owned, graph)?;
+        let nodes = validate_issued_selection(&state, owned, graph)?;
         drop(state);
         // The issuer can retain proof-only scopes for recorded native offers.
         // Graph reachability grants payload custody but cannot recreate those facts.
-        let retained = Self::new(ViewDraft {
-            roots: graph.roots.clone(),
+        let draft = ViewDraft {
             selection: Arc::clone(selection.snapshot()),
             inventory: self.lease.inventory.clone(),
             parents: Vec::new(),
-            issuing_payloads: BTreeMap::new(),
+            issuing_payloads: ids
+                .iter()
+                .map(|id| (*id, Arc::clone(&self.lease.payloads[id])))
+                .collect(),
             materialization_parents: Vec::new(),
             materialization: Mutex::new(BTreeMap::new()),
-        });
-        let mut retained = self.retain_projected_materializations(retained)?;
-        // Materialization projection can infer a namespace for an empty view.
-        // Reopening preserves the issuer's exact choice, including an empty one.
-        Arc::get_mut(&mut retained.lease)
-            .expect("new issued selection lease")
-            .selection = Arc::clone(selection.snapshot());
-        Ok(retained)
+        };
+        let retained =
+            Self::from_custody_with_nodes(ViewLease::from_issued_draft(draft, ids), Some(nodes));
+        self.retain_materializations_preserving_custody(retained)
     }
 
     /// Transfer physical file owners only for this exact selected closure.
@@ -9526,7 +9662,6 @@ impl ArtifactView {
         let selection = selection_snapshot_for_lease(&state, &namespace, &[], &[], &parents);
         drop(state);
         Ok(std::borrow::Cow::Owned(ArtifactView::new(ViewDraft {
-            roots: vec![],
             selection,
 
             inventory: self.lease.inventory.clone(),
@@ -10214,7 +10349,7 @@ impl ArtifactView {
             .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
         let state = self.lease.inventory.0.lock().expect("inventory lock");
         let owned = &initial.read_projection(&state).nodes;
-        let mut custody = BTreeSet::new();
+        let mut custody = imbl::OrdSet::new();
         for reference in references {
             crate::host_work::checkpoint()?;
             let crate::certified_products::ReceiptImportOwner::OriginalBinding {
@@ -10235,7 +10370,8 @@ impl ArtifactView {
                 custody.insert(node);
             }
         }
-        let custody = initial.native_payload_custody_nodes(&state, owned, &custody)?;
+        let extra = NativeMetadata::new(initial, &state).additional(&custody)?;
+        custody.extend(extra);
         drop(state);
         let retained = initial.lease.inventory.retain(
             Vec::new(),
@@ -10260,7 +10396,6 @@ impl ArtifactView {
         let selection = selection_snapshot_for_lease(&state, &namespace, &[], &[], &parents);
         drop(state);
         Ok(ArtifactView::new(ViewDraft {
-            roots: vec![],
             selection,
             inventory: self.lease.inventory.clone(),
             parents,
@@ -10348,12 +10483,25 @@ impl ArtifactView {
         // Namespace bindings were resolved in the operands' retained closures.
         // Preserving both seed frontiers keeps every binding in this final closure.
         let selection = selection_snapshot_for_lease(&state, namespace, &roots, &custody, &[]);
-        let ids = selection
-            .retained_nodes()
-            .expect("issued merged selection")
-            .into_iter()
-            .map(InventoryNodeKey::artifact)
-            .collect::<BTreeSet<_>>();
+        let nodes = match (self.known_retained(), other.known_retained()) {
+            (Some(left), Some(right))
+                if roots
+                    .iter()
+                    .all(|node| left.contains(node) || right.contains(node)) =>
+            {
+                if left.ptr_eq(right) {
+                    left.clone()
+                } else {
+                    left.clone().union(right.clone())
+                }
+            }
+            _ => selection
+                .retained_nodes()
+                .expect("issued merged selection")
+                .into_iter()
+                .collect(),
+        };
+        let ids = artifact_ids(&nodes);
         drop(state);
         let payloads = ids
             .iter()
@@ -10368,7 +10516,6 @@ impl ArtifactView {
             .collect();
         let lease = ViewLease::from_issued_draft(
             ViewDraft {
-                roots,
                 selection,
                 inventory: self.lease.inventory.clone(),
                 parents: vec![],
@@ -10378,7 +10525,7 @@ impl ArtifactView {
             },
             ids,
         );
-        Ok(Self::from_custody(lease))
+        Ok(Self::from_custody_with_nodes(lease, Some(nodes)))
     }
 
     /// Retain issued private offers in order. A validated prefix can defer a
@@ -10444,7 +10591,6 @@ impl ArtifactView {
         // of becoming another selected-view closure to expand on every read.
         let lease = ViewLease::from_issued_draft(
             ViewDraft {
-                roots: vec![],
                 selection,
                 inventory: self.lease.inventory.clone(),
                 parents,
@@ -11541,7 +11687,6 @@ mod tests {
         // parents and an exact acquisition replacement. Graph authority is unchanged.
         ACQUIRED_OWNER_INDEX_UPDATES.with(|count| count.set(0));
         let replaced = ArtifactView::new(ViewDraft {
-            roots: first.roots().to_vec(),
             selection: Arc::clone(&first.lease.selection),
             inventory: inventory.clone(),
             parents: vec![Arc::clone(&first.lease), Arc::clone(&second.lease)],
@@ -13410,6 +13555,22 @@ mod tests {
                 target.artifacts().selected_native_groups(),
                 prefix.selected_native_groups()
             );
+            let combined = target
+                .artifacts()
+                .retain_custody(&inventory.empty_view())
+                .unwrap();
+            assert!(combined.lease.admission_roots.is_empty());
+            assert_eq!(
+                combined.selected_native_groups(),
+                prefix.selected_native_groups()
+            );
+            let recorded = ExactArtifactSelection::capture(&combined);
+            let replayed = combined.select_issued(Vec::new(), &recorded).unwrap();
+            assert!(replayed.lease.admission_roots.is_empty());
+            assert_eq!(
+                replayed.selected_native_groups(),
+                prefix.selected_native_groups()
+            );
             assert_eq!(inventory.metrics().issued_scope_nodes, before);
             prefix = target.artifacts().clone();
         }
@@ -15084,6 +15245,36 @@ mod tests {
     }
 
     #[test]
+    fn admitted_closure_extension_only_visits_the_changed_frontier() {
+        let inventory = ArtifactInventory::default();
+        let view = inventory
+            .admit(
+                &inventory.empty_view(),
+                vec![
+                    entry("Root", &["Left", "Right"]),
+                    entry("Left", &["Common"]),
+                    entry("Right", &["Common"]),
+                    entry("Common", &[]),
+                    entry("Hidden", &[]),
+                ],
+            )
+            .unwrap();
+        let namespace = view.namespace();
+        let left = InventoryNodeKey::Artifact(namespace[&entry("Left", &["Common"]).descriptor.id]);
+        let root =
+            InventoryNodeKey::Artifact(namespace[&entry("Root", &["Left", "Right"]).descriptor.id]);
+        let state = inventory.0.lock().unwrap();
+        let expected = admitted_closure(&state, [root].into_iter());
+        assert_eq!(expected.len(), 4);
+        let base = AdmittedClosure::empty(&state).extend([left]);
+        assert_eq!(base.nodes.len(), 2);
+        let before = state.graph_visits.load(Ordering::Relaxed);
+        let extended = base.extend([root, left, root]);
+        assert_eq!(extended.nodes, expected);
+        assert_eq!(state.graph_visits.load(Ordering::Relaxed) - before, 2);
+    }
+
+    #[test]
     fn admitted_closure_never_adds_unknown_artifact_or_group_seeds() {
         let inventory = ArtifactInventory::default();
         let original =
@@ -16497,8 +16688,9 @@ mod tests {
         };
         let inventory = left.inventory().clone();
         let before = inventory.metrics();
-        let (actual, roles, _) = left
-            .merge_compiler_inputs_with_demand(
+        let observation = crate::host_work::HostWorkObservation::new();
+        let (actual, roles, _) = observation.scope(|| {
+            left.merge_compiler_inputs_with_demand(
                 &left_roles,
                 &right,
                 &right_roles,
@@ -16509,7 +16701,16 @@ mod tests {
                 },
                 CompilerInputValidation::Closed,
             )
-            .unwrap();
+            .unwrap()
+        });
+        observation.scope(|| actual.capture_graph_selection());
+        assert_eq!(
+            observation
+                .snapshot()
+                .get(crate::host_work::HostWorkCounter::ExactSelectionWalkVisit),
+            0,
+            "warm compiler merge and first read must reuse closed operands"
+        );
         let actual_work = inventory.metrics().graph_visits - before.graph_visits;
         let before = inventory.metrics();
         let expected =
@@ -22298,13 +22499,33 @@ mod tests {
         ])
         .unwrap();
         let grown = original.merge_selected(&new, &projection).unwrap();
-        let reopened = grown
-            .select_issued(vec![root.descriptor.id], &facts)
-            .unwrap();
+        let expected = facts.graph_selection();
+        grown.entries();
+        let before = inventory.metrics().graph_visits;
+        let observation = crate::host_work::HostWorkObservation::new();
+        let reopened = observation.scope(|| {
+            grown
+                .select_issued(vec![root.descriptor.id], &facts)
+                .unwrap()
+        });
         assert_eq!(
-            reopened.capture_graph_selection(),
-            original.capture_graph_selection()
+            &observation.scope(|| reopened.capture_graph_selection()),
+            expected
         );
+        assert_eq!(
+            inventory.metrics().graph_visits - before,
+            (expected.bindings.len() + expected.native_groups.len()) as u64,
+            "only validation visits the closure"
+        );
+        assert_eq!(
+            observation
+                .snapshot()
+                .get(crate::host_work::HostWorkCounter::ExactSelectionWalkVisit),
+            0
+        );
+        for (id, entry) in &reopened.lease.payloads {
+            assert!(Arc::ptr_eq(entry, &grown.lease.payloads[id]));
+        }
         let ambiguous = original
             .merge_selected(&new, &CompilerInputProjection::default())
             .unwrap();
@@ -22322,6 +22543,36 @@ mod tests {
         drop(reopened);
         drop(ambiguous);
         assert_eq!(inventory.node_count(), 0);
+    }
+
+    #[test]
+    fn issued_selection_requires_the_ancestor_proof_even_with_a_live_parent() {
+        let inventory = ArtifactInventory::default();
+        let child = inventory
+            .admit(&inventory.empty_view(), vec![entry("Child", &[])])
+            .unwrap();
+        let root = entry("Root", &["Child"]);
+        let id = root.descriptor.id;
+        let view = inventory
+            .admit(&child, vec![root])
+            .unwrap()
+            .select_roots(vec![id])
+            .unwrap();
+        let mut graph = view.capture_graph_selection();
+        let issued = ExactArtifactSelection::capture(&view);
+        view.select_issued(vec![id], &issued).unwrap();
+        let seeds = graph
+            .roots
+            .iter()
+            .chain(&graph.custody_roots)
+            .map(|node| node.selection())
+            .collect::<BTreeSet<_>>();
+        assert!(graph.selections.len() > seeds.len());
+        graph
+            .selections
+            .retain(|proof| seeds.contains(&proof.selection));
+        let partial = ExactArtifactSelection::from_recovered_graph_selection(graph);
+        assert!(view.select_issued(vec![id], &partial).is_err());
     }
 
     #[test]
@@ -22348,6 +22599,16 @@ mod tests {
             reopened.capture_graph_selection(),
             view.capture_graph_selection()
         );
+        for duplicate in [false, true] {
+            let mut graph = view.capture_graph_selection();
+            if duplicate {
+                graph.selections.push(Arc::clone(&graph.selections[0]));
+            } else {
+                graph.selections.clear();
+            }
+            let malformed = ExactArtifactSelection::from_recovered_graph_selection(graph);
+            assert!(view.select_issued(view.artifact_ids(), &malformed).is_err());
+        }
         for mutation in 0..3 {
             let mut graph = view.capture_graph_selection();
             let mut edges = view.binding_dependencies();

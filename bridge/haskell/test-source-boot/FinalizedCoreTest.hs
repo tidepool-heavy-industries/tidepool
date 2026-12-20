@@ -73,7 +73,7 @@ import Tidepool.FinalizedModule (FinalizedModule, newFinalizedModule, finalizedH
 import Tidepool.ExactScope
   ( CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), admittedInterfaceCore
   , ExactScope, scopeManifestPath, scopeInterfaces, readExactScope, scopeModuleInterfaceProofs
-  , canonicalCertificatePath, canonicalCertificateSha256, readScopedInterfaces, revalidateExactScope, captureCanonicalProofs, captureCanonicalMetadata, CanonicalInterfaceUse(..)
+  , canonicalCertificatePath, canonicalCertificateSha256, readScopedInterfaces, revalidateExactScope, captureCanonicalProofs, captureCanonicalMetadata, captureRecompiledMetadata, CanonicalInterfaceUse(..)
   , validateCanonicalInterfaceProof, admittedInterfaceCoreBytes, admittedInterfaceCoreBody, canonicalProofOriginalBytes, extendExactScopeInputs, ExactInterfaceEvidence(..) )
 import Tidepool.FinalizedModuleArtifacts (FinalizedPayloadKind(..), chargeFinalizedPayload, emptyFinalizedPayloadUsage, localFinalizedRequirements, localFinalizedSourceSha256, captureFinalizedModuleArtifacts, captureFinalizedModuleTypeInterfaces, emptyFinalizedModuleArtifacts, finalizedTypeInterfaces, materializeFinalizedModuleArtifactsWithOutputs, finalizedLocalAdmissions, materializeFinalizedModuleArtifacts, localFinalizedInterface, localFinalizedCore, localFinalizedCoreBody, localFinalizedInterfaceBody, localFinalizedPackageBody, localFinalizedPackageEvidence, matchesCapturedFinalization, revalidateLocalFinalizedAdmission, FinalizedModuleArtifacts, FinalizedArtifactFailure(..))
 import Tidepool.HomeProducts (AdmittedFinalizedOriginal, admitCompiledCanonicalOriginal, admittedOriginalModule, admittedOriginalProof, CandidateCoreFailure(..))
@@ -340,7 +340,7 @@ finalizedCoreChecks = bracket scratch removeDirectoryRecursive $ \work -> do
       (pprPackageImports prepared) (preparedFreshDependencies prepared) heldDirectory
     capturedFiles <- listDirectory heldDirectory
     assert (null capturedFiles) "held capture wrote finalized packet destination files"
-    materializeFinalizedModuleArtifactsWithOutputs heldDirectory held
+    materializeFinalizedModuleArtifactsWithOutputs mempty heldDirectory held
   packetFiles <- listDirectory heldDirectory
   assert (not (null issuedOutputs) && length packetFiles == length issuedOutputs
       && captureCount "finalized_payload_materializations" publicationCounts == fromIntegral (length packetFiles))
@@ -362,7 +362,7 @@ finalizedCoreChecks = bracket scratch removeDirectoryRecursive $ \work -> do
   assert (Map.null (finalizedLocalAdmissions typeOnly)
       && Map.size (finalizedTypeInterfaces typeOnly) == Map.size (pprFinalizedModules prepared))
     "TYPE-only capture issued an original admission or lost its interface custody"
-  (_,typeOutputs) <- materializeFinalizedModuleArtifactsWithOutputs (work </> "type-only") typeOnly
+  (_,typeOutputs) <- materializeFinalizedModuleArtifactsWithOutputs mempty (work </> "type-only") typeOnly
   assert (null typeOutputs) "TYPE-only custody materialized original/native output payloads"
   assert (captureCount "finalized_package_encoding_attempts" publicationCounts == fromIntegral (Map.size admissions)
       && captureCount "finalized_package_encoding_completions" publicationCounts == fromIntegral (Map.size admissions)
@@ -1122,7 +1122,15 @@ promotionScopeChecks env work scope proof finalized roots = do
     assert (either (const True) (const False) exceeded)
       "canonical proof inputs bypassed request capture budget"
     setEnv config (show promotionBudget)
-    promoted <- captureCanonicalProofs Nothing [(descriptor,ExecutableInterfaceUse),(descriptor,ExecutableInterfaceUse)]
+    promoted@(firstPromoted:_) <- captureCanonicalProofs Nothing [(descriptor,ExecutableInterfaceUse),(descriptor,ExecutableInterfaceUse)]
+    setEnv config (show (sum (map BS.length originalFiles)))
+    metadata <- captureRecompiledMetadata firstPromoted
+    _ <- admitCompiledCanonicalOriginal env metadata finalized roots
+    executable <- try (captureCanonicalProofs Nothing [(firstPromoted,ExecutableInterfaceUse)])
+      :: IO (Either IOException [CanonicalInterfaceProof])
+    assert (either (const True) (const False) executable)
+      "executable promotion omitted retained Core from its receiving budget"
+    setEnv config (show promotionBudget)
     emptyPath <- writeGenuineEmptyMetadataScope work
     metadataBytes <- mapM BS.readFile
       [emptyPath,exactPath iface,packages,canonicalCertificatePath proof]

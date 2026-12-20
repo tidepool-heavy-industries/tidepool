@@ -220,7 +220,7 @@ worldRequestSlotBoundaries = do
   let recipe = WorldCellRecipe "(this must not parse" "module CellCheck where" []
       cellPrepare = WorldCellPrepareRequest (replicate 64 'a') (replicate 64 '1' ++ ".7")
         recipe Nothing "untrusted-receipt" (BS.replicate 32 1) 17
-        [] "/unavailable/cell-operation" "/unavailable/cell-prepared.cbor" []
+        [] "/unavailable/cell-operation" "/unavailable/cell-prepared.cbor" [] []
   let decodeSlots slots = workerRequestFromArgv (workerArgv
         [WorldCellPrepare cellPrepare {worldCellPrepareSlots=slots}])
   forM_ [[(0,PlannedDeclaration 1),(1,PlannedBind 1)]
@@ -273,7 +273,7 @@ worldRequestBoundaries = do
   let recipe = WorldCellRecipe "(this must not parse" "module CellCheck where" []
       cellPlan = WorldCellPlanRequest root foreignReference recipe Nothing "/unavailable/cell-plan.cbor"
       cellPrepare = WorldCellPrepareRequest root foreignReference recipe Nothing "untrusted-receipt" (BS.replicate 32 1) 17
-        [] "/unavailable/cell-operation" "/unavailable/cell-prepared.cbor" []
+        [] "/unavailable/cell-operation" "/unavailable/cell-prepared.cbor" [] []
       decode fields = case workerRequestFromArgv (workerArgv fields) of
         Right (Just request) -> pure request
         other -> fail ("invalid held cell fixture: " ++ show other)
@@ -1182,7 +1182,7 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                       | target <- packageTargets,group <- packageTargetGroups target]
                 provenance <- scopedNativeProductProvenance scope
                 stageProducts <- retainPreparedPackageTargets provenance packageTargets captures referenceProducts
-                staged <- writeCertifiedSegmentProducts [] [work] originalInterfaces segmentDirectory prepared stageProducts
+                staged <- writeCertifiedSegmentProducts [] mempty [work] originalInterfaces segmentDirectory prepared stageProducts
                 void (publishStagedOriginalProducts prepared staged)
                 manifest <- BS.readFile (segmentDirectory </> "module-product-manifest.cbor")
                 stageCertificate <- BS.readFile (segmentDirectory </> "certified-products.cbor")
@@ -1242,7 +1242,7 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                     token = Map.singleton owner (sourceCopy,body)
                 BS.writeFile sourceCopy (artifactBytes body)
                 removeFile sourceCopy
-                retained <- captureSelectedPackageWitnesses (work </> "retained-package-check") token
+                retained <- captureSelectedPackageWitnesses mempty (work </> "retained-package-check") token
                   (selected ++ [(unit,name,work </> "same-captured-interface.hi",seal)])
                   >>= either fail pure
                 unless (Map.size (fst retained) == 1 && length (snd retained) == 1)
@@ -1250,13 +1250,13 @@ nativePackageOutputChecks = forM_ cases $ \(name,sourceLines,names,wantsCode) ->
                 let refuse label result = case result of
                       Left _ -> pure ()
                       Right _ -> fail (label ++ " accepted invalid selected package custody")
-                captureSelectedPackageWitnesses (work </> "missing-package-check") Map.empty selected
+                captureSelectedPackageWitnesses mempty (work </> "missing-package-check") Map.empty selected
                   >>= refuse "missing interface"
                 BS.writeFile sourceCopy (artifactBytes body)
-                captureSelectedPackageWitnesses (work </> "forged-package-check") Map.empty
+                captureSelectedPackageWitnesses mempty (work </> "forged-package-check") Map.empty
                   [(unit,name,sourceCopy,Text.replicate 64 "0")]
                   >>= refuse "forged seal"
-                captureSelectedPackageWitnesses (work </> "conflicting-package-check") token
+                captureSelectedPackageWitnesses mempty (work </> "conflicting-package-check") token
                   (selected ++ [(unit,name,sourceCopy,Text.replicate 64 "0")])
                   >>= refuse "conflicting owner"
               [] -> fail "native output omitted all selected package witnesses"

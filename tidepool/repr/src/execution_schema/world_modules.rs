@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 // The observed 39-module World uses 24 MiB of singleton bytes. The ceiling
-// includes decoded group work, retained framing, owner/index and policy storage.
+// includes decoded groups, framing, indexes, policy storage and any companion files.
 const MAX_RETAINED_MODULE_WORK: usize = 256 << 20;
 type DigestBytes = [u8; 32];
 
@@ -24,6 +24,7 @@ struct Row {
 struct Generation {
     requirements: ProgramRequirements,
     limits: InventoryDecodeLimits,
+    remaining: usize,
     rows: BTreeMap<DigestBytes, Row>,
 }
 
@@ -217,6 +218,7 @@ impl ModuleProductOffer {
                     Arc::new(Generation {
                         requirements: requirements.clone(),
                         limits,
+                        remaining: candidate.remaining,
                         rows: candidate.rows,
                     })
                 }))
@@ -373,8 +375,8 @@ fn malformed(message: &str) -> ParseError {
 /// One preceding successful preparation. A concurrent replacement cannot
 /// invalidate an issued offer or keep an older aggregate alive through a row.
 #[derive(Default)]
-pub struct ModuleProductBodyCache {
-    previous: Mutex<ModuleProductOffer>,
+pub struct ModuleProductBodyCache<Files = ()> {
+    previous: Mutex<(ModuleProductOffer, Files)>,
 }
 
 impl ModuleProductBodyCache {
@@ -384,35 +386,67 @@ impl ModuleProductBodyCache {
         limits: InventoryDecodeLimits,
         max_rows: usize,
     ) -> Result<ModuleProductOffer, ParseError> {
+        self.offer_with_files(requirements, limits, max_rows)
+            .map(|(offer, ())| offer)
+    }
+
+    pub fn publish(&self, products: &WorldModuleProducts) -> Result<(), ParseError> {
+        self.publish_with_files(products, |_| ())
+    }
+}
+
+impl<Files: Clone + Default> ModuleProductBodyCache<Files> {
+    /// The host owns the companion file index. Keep its pin and publication
+    /// atomic with the row generation, including policy misses and eviction.
+    pub fn offer_with_files(
+        &self,
+        requirements: &ProgramRequirements,
+        limits: InventoryDecodeLimits,
+        max_rows: usize,
+    ) -> Result<(ModuleProductOffer, Files), ParseError> {
         let previous = self
             .previous
             .lock()
             .map_err(|_| ParseError::LimitExceeded("module body cache"))?;
-        Ok(match &previous.0 {
+        let (rows, files) = &*previous;
+        Ok(match &rows.0 {
             Some(g)
                 if g.requirements == *requirements
                     && g.limits == limits
                     && g.rows.len() <= max_rows =>
             {
-                previous.clone()
+                (rows.clone(), files.clone())
             }
-            _ => ModuleProductOffer::default(),
+            _ => Default::default(),
         })
     }
 
-    pub fn publish(&self, products: &WorldModuleProducts) -> Result<(), ParseError> {
+    /// Share the existing retention allowance. An ineligible stage never
+    /// allocates the companion index or displaces a preceding offer.
+    pub fn publish_with_files(
+        &self,
+        products: &WorldModuleProducts,
+        index: impl FnOnce(usize) -> Files,
+    ) -> Result<(), ParseError> {
+        let Some(next) = products
+            .next
+            .lock()
+            .map_err(|_| ParseError::LimitExceeded("pending module offer"))?
+            .take()
+        else {
+            return Ok(());
+        };
+        let files = next
+            .0
+            .as_ref()
+            .map(|g| index(g.remaining))
+            .unwrap_or_default();
         let previous = {
             let mut slot = self
                 .previous
                 .lock()
                 .map_err(|_| ParseError::LimitExceeded("module body cache"))?;
-            let mut pending = products
-                .next
-                .lock()
-                .map_err(|_| ParseError::LimitExceeded("pending module offer"))?;
-            pending
-                .take()
-                .map(|next| std::mem::replace(&mut *slot, next))
+            std::mem::replace(&mut *slot, (next, files))
         };
         drop(previous);
         Ok(())
@@ -507,7 +541,7 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
     let limits = InventoryDecodeLimits::default();
     let operation = || Arc::new(InventoryOperation::new(limits));
     let cold = ModuleProductOffer::default();
-    let cache = ModuleProductBodyCache::default();
+    let cache = ModuleProductBodyCache::<Arc<Vec<u8>>>::default();
     let (a, a_body) = row("A");
     let (b, b_body) = row("B");
     let both = cold
@@ -520,8 +554,18 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
         )
         .unwrap();
     let discarded_row = Arc::downgrade(&both.products()[1].0);
-    cache.publish(&both).unwrap();
-    let pinned = cache.offer(&req, limits, 2).unwrap();
+    cache
+        .publish_with_files(&both, |remaining| {
+            assert!(remaining > 0 && remaining < MAX_RETAINED_MODULE_WORK);
+            Arc::new(vec![1])
+        })
+        .unwrap();
+    let (pinned, files) = cache.offer_with_files(&req, limits, 2).unwrap();
+    let historical_files = Arc::downgrade(&files);
+    assert_eq!(files.as_slice(), &[1]);
+    let (too_small, absent) = cache.offer_with_files(&req, limits, 1).unwrap();
+    assert!(absent.is_empty());
+    assert_eq!(too_small.offered_rows().len(), 0);
     let manifest = packet("TPMODMAN", vec![a]);
     let historical_generation = Arc::downgrade(pinned.0.as_ref().unwrap());
     let intermediate = pinned
@@ -538,11 +582,13 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
         both.products()[0].framing()
     );
     assert!(intermediate.next.lock().unwrap().is_none());
-    cache.publish(&intermediate).unwrap();
-    assert_eq!(
-        cache.offer(&req, limits, 2).unwrap().offered_rows().len(),
-        2
-    );
+    cache
+        .publish_with_files(&intermediate, |_| panic!("intermediate file pin"))
+        .unwrap();
+    let (current, companion) = cache.offer_with_files(&req, limits, 2).unwrap();
+    assert_eq!(current.offered_rows().len(), 2);
+    assert!(Arc::ptr_eq(&files, &companion));
+    drop((current, companion));
     let one = pinned
         .resolve(
             &manifest,
@@ -553,15 +599,21 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
         )
         .unwrap();
     assert!(Arc::ptr_eq(&both.products()[0].0, &one.products()[0].0));
-    cache.publish(&one).unwrap();
+    cache
+        .publish_with_files(&one, |_| Arc::new(vec![2]))
+        .unwrap();
+    assert_eq!(files.as_slice(), &[1]);
+    drop(files);
+    assert!(historical_files.upgrade().is_none());
     assert!(discarded_row.upgrade().is_some());
     drop(pinned);
     assert!(historical_generation.upgrade().is_none());
-    cache.publish(&both).unwrap();
-    assert_eq!(
-        cache.offer(&req, limits, 2).unwrap().offered_rows().len(),
-        1
-    );
+    cache
+        .publish_with_files(&both, |_| panic!("repeated file pin"))
+        .unwrap();
+    let (current, companion) = cache.offer_with_files(&req, limits, 2).unwrap();
+    assert_eq!(current.offered_rows().len(), 1);
+    assert_eq!(companion.as_slice(), &[2]);
     assert_eq!(both.products()[1].module, "B");
     drop(both);
     assert!(discarded_row.upgrade().is_none());
@@ -584,9 +636,10 @@ fn replacing_a_generation_releases_unselected_rows_and_bounds_policy_retention()
         })
         .unwrap();
     assert_eq!(large_policy.products()[0].module, "A");
-    cache.publish(&large_policy).unwrap();
-    assert_eq!(
-        cache.offer(&req, limits, 10).unwrap().offered_rows().len(),
-        0
-    );
+    cache
+        .publish_with_files(&large_policy, |_| panic!("pin exceeds policy"))
+        .unwrap();
+    let (current, companion) = cache.offer_with_files(&req, limits, 10).unwrap();
+    assert_eq!(current.offered_rows().len(), 0);
+    assert!(companion.is_empty());
 }

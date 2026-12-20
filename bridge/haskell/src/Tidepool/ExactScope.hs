@@ -10,7 +10,7 @@ module Tidepool.ExactScope
   , ExactInterfaceEvidence(..), CanonicalOrigin(..), CanonicalInterfaceProof, CanonicalSourceImport, bindCanonicalProofInputs, CanonicalCoreArtifact
   , CanonicalInterfaceAdmission(ModuleInterfaceAdmission, LocalInterfaceAdmission), scopeCanonicalInterfaces, scopeSourceOriginalInterfaces, scopeModuleInterfaceProofs
   , admittedInterfaceHomeUnits, admittedInterfaceSourceSha256, resolveShippedHomeModule, resolveShippedHomeModuleWithEvidence, ShippedHomeModuleRefusal(..), ShippedHomeModuleOrigin(..), CanonicalAdmissionKind(..)
-  , admittedInterfaceRequirements, admittedInterfaceCore, captureCanonicalProofs, CanonicalInterfaceUse(..), CapturedCanonicalMetadata, captureCanonicalMetadata, capturedCanonicalMetadataProof, canonicalProofInterfaceBytes, canonicalProofInterfaceBody, canonicalProofOriginalBytes, canonicalProofOriginalBody, relocateCanonicalInterfaceProof, revalidateCanonicalProofInputs
+  , admittedInterfaceRequirements, admittedInterfaceCore, captureCanonicalProofs, CanonicalInterfaceUse(..), CapturedCanonicalMetadata, captureCanonicalMetadata, captureRecompiledMetadata, capturedCanonicalMetadataProof, canonicalProofInterfaceBytes, canonicalProofInterfaceBody, canonicalProofOriginalBytes, canonicalProofOriginalBody, relocateCanonicalInterfaceProof, revalidateCanonicalProofInputs
   , captureSourceOriginals, originalSourceImports
   , validateCanonicalInterfaceProof, validateCandidateCanonicalInterfaceProof
   , validateCandidateNativeCensus, CandidateNativeCensusFailure(..)
@@ -96,7 +96,7 @@ import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
 import Tidepool.ExactHydration (ExactIfaceArtifact(..), checkedValueOwner, CheckedTemplateInterface(..), RequestIfaceDecoder, newRequestIfaceDecoder, pruneRequestIfaceDecoder, CapturedInterfaceInputs, readCapturedExactIfaceArtifacts, readCapturedExactIfaceClosureWithCheckedValues, selectVerifiedExactInterfaceProducts, VerifiedExactInterface, verifiedExactInterface, verifiedExactInterfaceBody, capturedInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, admitCheckedValueInterface, admitCheckedValueInputs, HydratedInterfaceClosure, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior)
 import GHC.Unit.Module.ModIface (ModIface)
-import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactSha256, checkArtifactSeal)
+import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, DeliveredArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactSha256, checkArtifactSeal)
 import Tidepool.RequestInputs (RequestOriginalInputs, RequestInputReader, RequestInputTokenReader, withCapturedRequestInputTokens, capturedRequestInputToken, requestInputRetained, requestInputCount, retainRequestEncodedBytes, captureRequestInputs, captureRequestInputTokens, mergeRequestInputs, aliasRequestInputs, capturedRequestInput, CapturedOriginalContent, emptyCapturedOriginalContent, OriginalInputReference(..), continueRequestInputs, selectedOriginalContent, capturedOriginalContentBytes, capturedOriginalContentKeys, mergeCapturedOriginalContent, requestCaptureByteLimit, requestInputBytes, requestInputBodies, transferRequestInputBodies, editDirectRequestInputBodies)
 import Tidepool.Session (Generation(..), SessionModule(..), SessionModuleKind(..), parseSessionModule, isReservedSessionModuleName, sessionModuleString)
 import Tidepool.DeclarationJoin (DeclarationExport(..), decodeDeclarationExports, interfaceExports, normalizeDeclarationExports)
@@ -302,7 +302,13 @@ data CanonicalInterfaceProof = CanonicalInterfaceProof
 -- Opaque terminal evidence issued alongside files by their materialization
 -- owner. Paths and expected bytes come from that same writer; callers cannot
 -- silently reconstruct a fresh-output set from the final scope inventory.
-newtype FreshOutputSeals = FreshOutputSeals [(FilePath,String,Maybe Int)]
+newtype FreshOutputSeals = FreshOutputSeals [(FilePath,String,OutputLocation)]
+
+data OutputLocation = Physical !Int | ReceiverHeld !Int deriving Eq
+
+outputLength :: OutputLocation -> Int
+outputLength (Physical size) = size
+outputLength (ReceiverHeld size) = size
 
 -- Bound distinct filesystem entries and therefore validation I/O at final
 -- publication. Each original may issue several payloads and a certificate;
@@ -318,30 +324,37 @@ maxFreshOutputBytes = 4 * 1024 * 1024 * 1024
 emptyFreshOutputSeals :: FreshOutputSeals
 emptyFreshOutputSeals = FreshOutputSeals []
 
-freshOutputSealFacts :: FreshOutputSeals -> [(FilePath,String)]
-freshOutputSealFacts (FreshOutputSeals outputs) = [(path,sha) | (path,sha,_) <- outputs]
+freshOutputSealFacts :: FreshOutputSeals -> [(FilePath,(String,Maybe Word64))]
+freshOutputSealFacts (FreshOutputSeals outputs) =
+  [(path,(sha,heldSize location)) | (path,sha,location) <- outputs]
+  where
+    heldSize (Physical _) = Nothing
+    heldSize (ReceiverHeld size) = Just (fromIntegral size)
 
 -- An immutable capture already owns its digest. Raw outputs are hashed only
 -- after the set passes the same path, size and byte-equality checks.
 freshOutputSealsFromWrites
-  :: [(FilePath,BS.ByteString)] -> [(FilePath,ArtifactBytes)] -> Either String FreshOutputSeals
+  :: [(FilePath,BS.ByteString)] -> [(FilePath,DeliveredArtifact)] -> Either String FreshOutputSeals
 freshOutputSealsFromWrites raw captured
   | any (not . allEqual) (Map.elems grouped) =
       Left "fresh output writer issued conflicting bytes for one path"
   | length unique > maxFreshOutputEntries = Left "fresh output inventory exceeds its entry bound"
   | totalBytes > maxFreshOutputBytes = Left "fresh output inventory exceeds its byte bound"
-  | any (BS.null . fst . snd) unique = Left "fresh output inventory contains an empty artifact"
-  | otherwise = Right (FreshOutputSeals [(path,sha,Just (BS.length bytes)) | (path,(bytes,sha)) <- unique])
+  | any (\(_, (bytes,_,_)) -> BS.null bytes) unique = Left "fresh output inventory contains an empty artifact"
+  | otherwise = Right (FreshOutputSeals [(path,sha,location) | (path,(_,sha,location)) <- unique])
   where
     grouped = Map.fromListWith (++)
-      ([(path,[(bytes,digest bytes)]) | (path,bytes) <- raw]
-      ++ [(path,[(artifactBytes body,artifactSha256 body)]) | (path,body) <- captured])
+      ([(path,[(bytes,digest bytes,Physical (BS.length bytes))]) | (path,bytes) <- raw]
+      ++ [(path,[(bytes,artifactSha256 body,location)]) | (path,delivery) <- captured
+         , let body = deliveredBody delivery
+               bytes = artifactBytes body
+               location = (if deliveredByHost delivery then ReceiverHeld else Physical) (BS.length bytes)])
     allEqual [] = True
-    allEqual ((bytes,_):rest) = all ((== bytes) . fst) rest
+    allEqual ((bytes,_,at):rest) = all (\(other,_,there) -> there == at && other == bytes) rest
     unique = Map.toAscList (Map.mapMaybe first grouped)
     first [] = Nothing
     first (bytes:_) = Just bytes
-    totalBytes = sum [toInteger (BS.length bytes) | (_,(bytes,_)) <- unique]
+    totalBytes = sum [toInteger (outputLength location) | (_,(_,_,location)) <- unique]
 
 -- The writer issues a physical seal over the chunks it actually wrote. Its
 -- caller has already budgeted the complete format, including framing.
@@ -358,7 +371,7 @@ writeFreshOutputStream path expected bytes = do
       pure (next,updated)) (0,SHA.init) (BL.toChunks bytes)
   unless (written == expected) (fail "fresh output stream differed from its measured framing")
   seal <- evaluate (SHA.finalize context)
-  pure (FreshOutputSeals [(path,hexBytes seal,Just (fromInteger written))],seal)
+  pure (FreshOutputSeals [(path,hexBytes seal,Physical (fromInteger written))],seal)
 
 appendFreshOutputSeals :: FreshOutputSeals -> FreshOutputSeals -> Either String FreshOutputSeals
 appendFreshOutputSeals (FreshOutputSeals left) (FreshOutputSeals right)
@@ -375,7 +388,7 @@ appendFreshOutputSeals (FreshOutputSeals left) (FreshOutputSeals right)
     joined = [(path,sha,bound) | (path,records) <- Map.toAscList grouped
       , Just (sha,bound) <- [consistent records]]
     conflicts = any (isNothing . consistent) (Map.elems grouped)
-    totalBytes = sum [toInteger size | (_,_,Just size) <- joined]
+    totalBytes = sum [toInteger (outputLength location) | (_,_,location) <- joined]
 
 -- Metadata validation grants no executable bytes. Promotion and exact-scope
 -- admission bind a proof to the single budgeted request input owner.
@@ -1244,6 +1257,17 @@ captureCanonicalMetadata scope proof = do
   _ <- canonicalProofOriginalBody captured packages packageSha
   pure (CapturedCanonicalMetadata captured)
 
+-- The current compiler supplies the Core body. Keep its expected seal, but
+-- reserve only metadata in the receiving request. Other projections may still
+-- promote the unmodified proof for execution after its files have gone away.
+captureRecompiledMetadata :: CanonicalInterfaceProof -> IO CapturedCanonicalMetadata
+captureRecompiledMetadata proof = captureCanonicalMetadata Nothing metadata
+  where
+    metadata = case (proofInputCustody proof, canonicalCoreArtifact proof) of
+      (CapturedCanonicalInputs bodies, Just core) ->
+        proof {proofInputCustody = CapturedCanonicalInputs (Map.delete (canonicalCorePath core) bodies)}
+      _ -> proof
+
 -- Optional metadata validation retains no payload. Promotion captures every
 -- selected original input in one owner; only executable use requires Core.
 captureCanonicalProofs :: Maybe ExactScope -> [(CanonicalInterfaceProof,CanonicalInterfaceUse)]
@@ -1899,7 +1923,7 @@ captureSourceOriginals producer inherited additional inputSeals exactImports tar
                  && exactRequirements oldIface == exactRequirements iface
                  && oldPackage == package -> pure selected
       _ -> fail "captured source original conflicts with an admitted interface") inherited rows
-  descriptors <- forM (Map.toAscList admissions) $ \(key,admission) -> do
+  issued <- forM (Map.toAscList admissions) $ \(key,admission) -> do
     either fail pure =<< revalidateLocalFinalizedAdmission admission
     unless (not (isReservedSessionModuleName (snd key)))
       (fail "source original capture uses a reserved native/session owner")
@@ -1913,19 +1937,41 @@ captureSourceOriginals producer inherited additional inputSeals exactImports tar
         == [localFinalizedSourceSha256 admission])
       (fail "captured source original import receipt differs from its consumed source")
     imports <- either fail pure (originalSourceImports exactImports evidence key)
-    let (iface,_,packageSha) = localFinalizedInterface admission
+    let (iface,packages,packageSha) = localFinalizedInterface admission
         core = localFinalizedCore admission
         certificate = CanonicalModuleCertificate
           producer (localFinalizedHomeUnits admission) key
           (localFinalizedSourceSha256 admission) (exactSha256 iface) packageSha (snd <$> core)
           (localFinalizedRequirements admission) (SourceOriginal imports)
-        bytes = toStrictByteString (encodeCanonicalModuleCertificate certificate)
-        seal = digest bytes
+        body = captureArtifactBytes (toStrictByteString (encodeCanonicalModuleCertificate certificate))
+        seal = artifactSha256 body
         path = takeDirectory (exactPath iface) </> seal ++ ".finalized.certificate.cbor"
-    BS.writeFile path bytes
-    pure (key,CanonicalInterfaceDescriptor path seal
-      (uncurry CanonicalCoreArtifact <$> core) (ScopeInterface SourceOriginalRole))
-  validateCanonicalInterfacesWithValueSeals producer interfaces inputSeals descriptors
+        descriptor = CanonicalInterfaceDescriptor path seal
+          (uncurry CanonicalCoreArtifact <$> core) (ScopeInterface SourceOriginalRole)
+        captures = [(path,body),(exactPath iface,localFinalizedInterfaceBody admission)
+          ,(packages,localFinalizedPackageBody admission)]
+          ++ [(corePath,token) | Just (corePath,_) <- [core], Just token <- [localFinalizedCoreBody admission]]
+    BS.writeFile path (artifactBytes body)
+    pure ((key,descriptor),captures)
+  -- A World stage may transfer finalized payloads by reference. Authenticate
+  -- the compiler captures here and carry them into later stages. Physical
+  -- outputs still have their independent seal check before publication.
+  let bodies = Map.fromList (concatMap snd issued)
+      verified path bound expected = case Map.lookup path bodies of
+        Nothing -> verifyInputWith readBoundedFile path bound expected
+        Just body -> do
+          unless (artifactSha256 body == expected && BS.length (artifactBytes body) <= bound)
+            (fail "source original differs from its captured payload")
+          pure (artifactBytes body)
+      readCertificate descriptor = verified (descriptorCertificatePath descriptor)
+        (4*1024*1024) (descriptorCertificateSha256 descriptor) >>= decodeCertificateBytes
+      retain proof = let (iface,packages,_) = canonicalInterfaceInput proof
+        in if Map.member (exactPath iface) bodies && Map.member packages bodies
+          then bindCanonicalBodies bodies proof
+          else proof
+  proofs <- validateCanonicalInterfacesUsing readBoundedFile verified readCertificate
+    producer interfaces inputSeals (map fst issued)
+  pure (Map.map retain proofs)
 
 originalSourceImports
   :: [((String,String,Bool),[(DependencyQualifier,String,Bool,String)])]
@@ -2347,8 +2393,9 @@ revalidateExactScopesAtWithOutputs reason env scopes (FreshOutputSeals outputs) 
               (fromIntegral (observedByteCount manifest))
             pure ())
             :: IO (Either IOException ())
-          outputOutcome <- try (forM_ outputs $ \(path,sha,bound) ->
-            observeSeal observations path bound sha "fresh exact output changed before publication")
+          outputOutcome <- try (forM_ outputs $ \(path,sha,location) -> case location of
+            Physical bound -> observeSeal observations path (Just bound) sha "fresh exact output changed before publication"
+            ReceiverHeld _ -> pure ())
             :: IO (Either IOException ())
           observed <- fileObservationTotals observations
           writeIORef totals (Just observed)

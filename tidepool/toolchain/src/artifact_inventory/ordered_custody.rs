@@ -326,10 +326,8 @@ impl OrderedCustodyAssembly {
         };
         crate::host_work::record_host_work(HostWorkCounter::OrderedCustodyFinish, 1);
         let ids = prefix.payloads.keys().copied().collect();
-        let roots = prefix.selection.roots.keys().copied().collect();
         let lease = ViewLease::from_issued_draft(
             ViewDraft {
-                roots,
                 selection: Arc::new(prefix.selection),
                 inventory: self.receiver.lease.inventory.clone(),
                 parents: vec![],

@@ -29,7 +29,7 @@ import qualified Crypto.Hash.SHA256 as SHA256
 import qualified Data.ByteString as BS
 import Data.Foldable (fold)
 import Data.Bits (shiftR)
-import Data.List (find, foldl', intercalate, mapAccumL)
+import Data.List (find, foldl', intercalate)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes)
 import qualified Data.Set as Set
@@ -101,7 +101,7 @@ import Tidepool.FinalizedModuleArtifacts
 import Tidepool.Timing (readTimingEnabled, emitCount)
 import Tidepool.BoundedRead (readFileAtMost)
 import Tidepool.RequestInputs (capturedRequestInputToken)
-import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactSha256, artifactLength, artifactDigestBytes, captureArtifactBytes)
+import Tidepool.ArtifactBytes (ArtifactBytes, FileOffer, DeliveredArtifact, deliverArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactSha256, artifactLength, artifactDigestBytes, captureArtifactBytes)
 
 data CertifiedProductKind = OrdinaryProductFacts | SegmentOriginalFacts
 
@@ -308,6 +308,7 @@ data TargetCertificationContext = TargetCertificationContext
   { targetNativeStore :: !CertifiedStageNativeStore
   , targetHomeModules :: Set.Set (T.Text,T.Text)
   , targetModulePackages :: Map.Map (T.Text,T.Text) (FilePath,T.Text)
+  , targetHeldPackagePaths :: !(Set.Set FilePath)
   , targetBinderAvailability :: Set.Set SymbolIdentity
   , targetInterfaceSeals :: Map.Map (T.Text,T.Text) T.Text
   , targetPackageLinkIndex :: PackageLinkIndex
@@ -915,13 +916,13 @@ encodeCertifiedProducts env sourceRecipe interfaces finalized cached exact fresh
           case sequence candidates of
             Left reason -> pure (Left reason)
             Right captured -> fmap (fmap (\(bytes,_,(),_) -> bytes)) $
-              encodeCertifiedOriginalProductsWithCapture Nothing Nothing Nothing [] Map.empty issued Map.empty OrdinaryProductFacts Map.empty Map.empty Map.empty reconciled env sourceRecipe
+              encodeCertifiedOriginalProductsWithCapture mempty Nothing Nothing Nothing [] Map.empty issued Map.empty OrdinaryProductFacts Map.empty Map.empty Map.empty reconciled env sourceRecipe
                 interfaces finalized exact fresh targets (DataOnlyTargets captured) evidence (captureArtifactBytes productBytes) evidenceBytes
 
 -- Prior facts come from this same issuer's completed stage. They add imported
 -- group coordinates and retained type seals, never newly emitted module rows.
 encodeCertifiedOriginalProductsWithPrior
-  :: FilePath -> Maybe TargetCertificationContext -> Maybe OriginalInterfaceArtifacts
+  :: FileOffer -> FilePath -> Maybe TargetCertificationContext -> Maybe OriginalInterfaceArtifacts
   -> [(FilePath,BS.ByteString)] -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
   -> PackageLinkIndex
   -> Map.Map SymbolIdentity WorldOriginalReference -> CertifiedProductKind
@@ -933,9 +934,9 @@ encodeCertifiedOriginalProductsWithPrior
   -> [(T.Text, T.Text, BS.ByteString, [ProjectedGroup])]
   -> [(String, WireProgram)] -> [PreparedPackageTarget]
   -> DependencyEvidence -> ArtifactBytes -> BS.ByteString
-  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, TargetCertificationContext, [(FilePath,ArtifactBytes)]))
-encodeCertifiedOriginalProductsWithPrior outDir prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact fresh targets validationTargets =
-  encodeCertifiedOriginalProductsWithCapture (Just outDir) prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact fresh targets (NativeTargets cached validationTargets)
+  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, TargetCertificationContext, [(FilePath,DeliveredArtifact)]))
+encodeCertifiedOriginalProductsWithPrior offered outDir prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized cached exact fresh targets validationTargets =
+  encodeCertifiedOriginalProductsWithCapture offered (Just outDir) prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact fresh targets (NativeTargets cached validationTargets)
 
 -- Only the standalone DATA wrapper can select this mode. Native certification
 -- always retains the opaque final package targets, independent of output paths.
@@ -944,7 +945,7 @@ data TargetValidation result where
   NativeTargets :: [AdmittedSourceCandidate] -> [PreparedPackageTarget] -> TargetValidation TargetCertificationContext
 
 encodeCertifiedOriginalProductsWithCapture
-  :: forall result. Maybe FilePath -> Maybe TargetCertificationContext -> Maybe OriginalInterfaceArtifacts
+  :: forall result. FileOffer -> Maybe FilePath -> Maybe TargetCertificationContext -> Maybe OriginalInterfaceArtifacts
   -> [(FilePath,BS.ByteString)] -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
   -> PackageLinkIndex
   -> Map.Map SymbolIdentity WorldOriginalReference -> CertifiedProductKind
@@ -956,8 +957,8 @@ encodeCertifiedOriginalProductsWithCapture
   -> [(T.Text, T.Text, BS.ByteString, [ProjectedGroup])]
   -> [(String, WireProgram)] -> TargetValidation result
   -> DependencyEvidence -> ArtifactBytes -> BS.ByteString
-  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, result, [(FilePath,ArtifactBytes)]))
-encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact fresh targets validation evidence productBody evidenceBytes = do
+  -> IO (Either String (BS.ByteString, Map.Map (String,String) String, result, [(FilePath,DeliveredArtifact)]))
+encodeCertifiedOriginalProductsWithCapture offered outputRoot prior originalInterfaces packageProducts capturedPackages packageLinks currentReferences kind typedMetadata retained emittedSeals reconciled env sourceRecipe interfaces finalized exact fresh targets validation evidence productBody evidenceBytes = do
   let withTypedSites = case validation of
         DataOnlyTargets _ -> False
         NativeTargets _ _ -> True
@@ -1097,14 +1098,16 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
         [ (product, group) | product <- products, group <- productGroups product ]
       emptyFreshGroups = Set.fromList [(unit,name,fromIntegral (projectedOriginalOrdinal group))
         | (unit,name,_,groups) <- fresh, group <- groups, null (projectedSites (projectedBody group))]
+      emptySites = toStrictByteString (encodeAsks [])
       siteMetadata product ordinal | not withTypedSites = Right Nothing
       siteMetadata product ordinal = case productOrigin product of
         CachedProduct admission -> Right (Native.nativeCensusGroupSiteMetadata
           (admittedCandidateNativeCensus admission) ordinal)
         _ -> case Map.lookup (productUnit product,productModule product,ordinal) typedMetadata of
+          Just [] -> Right (Just emptySites)
           Just sites -> Right (Just (toStrictByteString (encodeAsks sites)))
           Nothing | Set.member (productUnit product,productModule product,ordinal) emptyFreshGroups ->
-              Right (Just (toStrictByteString (encodeAsks [])))
+              Right (Just emptySites)
           _ -> Left "fresh original group lacks producer-sealed typed-site metadata"
       moduleSiteMetadata = sequence
         [ (\bytes -> ((productUnit product,productModule product,candidateGroupOrdinal group),bytes)) <$>
@@ -1199,7 +1202,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
         Just root -> fmap (fmap (\(captures,writes) ->
           ([(unit,name,path,T.pack (artifactSha256 body))
             | ((unit,name),(path,body)) <- Map.toAscList captures],writes))) $
-          captureSelectedPackageWitnesses root capturedPackages selectedPackages
+          captureSelectedPackageWitnesses offered root capturedPackages selectedPackages
       let (packageWitnesses,packageInterfaceWrites) = either (const ([],[])) id owned
           packages = Map.fromListWith Set.union
             [ ((unit, name), Set.singleton (path, sha))
@@ -1226,7 +1229,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
       emitCount timing "certified_package_revalidation_bytes" (sum [size | (_, size, _) <- validated])
       emitCount timing "certified_package_reference_bytes" (sum [size | (_, _, size) <- validated])
       emitCount timing "certified_package_captured_interface_bytes"
-        (sum [fromIntegral (artifactLength body) | (_,body) <- packageInterfaceWrites])
+        (sum [fromIntegral (artifactLength (deliveredBody output)) | (_,output) <- packageInterfaceWrites])
       let failures = either (:[]) (const []) moduleSiteMetadata
             ++ either (:[]) (const []) owned
             ++ [reason | Left reason <- retainedPackages]
@@ -1261,23 +1264,17 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
           let moduleRows =
                 [(product, group, witnesses)
                 | (product, group, Right witnesses) <- modules]
-              allWitnessRows = map third moduleRows ++ map snd targetRowsReady
-              (witnessIndices, referenceRows) = mapAccumL
-                (mapAccumL internWitness) Map.empty allWitnessRows
-              orderedWitnesses = Map.toAscList witnessIndices
-              globalWitnesses = map fst orderedWitnesses
+              -- The ordered witness table defines the wire indices. Occurrence
+              -- order and multiplicity are local to each group and target.
+              witnessTable = Set.fromList
+                (concat [ws | (_,_,ws) <- moduleRows] ++ concatMap snd targetRowsReady)
+              globalWitnesses = Set.toAscList witnessTable
               coordinates = Set.toAscList (Set.fromList
                 [coordinate | NativeInputRow _ _ _ _ owner <- globalWitnesses
                 , Just coordinate <- [ownerCoordinate owner]])
-              coordinateIndices = Map.fromList (zip coordinates [0 ..])
-              canonicalIndices = Map.fromList
-                [(provisional, fromIntegral index)
-                | (index, (_, provisional)) <- zip [0 :: Int ..] orderedWitnesses]
-              encodeReference provisional = encodeWord
-                (canonicalIndices Map.! provisional)
-              (moduleReferenceRows, targetReferenceRows) =
-                splitAt (length moduleRows) referenceRows
-          moduleRowsWithMetadata <- forM (zip moduleRows moduleReferenceRows) $ \((product,group,_),references) -> do
+              coordinateIndices = Map.fromDistinctAscList (zip coordinates [0 ..])
+              encodeReference witness = encodeWord (fromIntegral (Set.findIndex witness witnessTable))
+          moduleRowsWithMetadata <- forM moduleRows $ \(product,group,references) -> do
             let key = (productUnit product,productModule product,candidateGroupOrdinal group)
             metadata <- maybe (fail "original group metadata census is incomplete") pure (Map.lookup key metadataIndex)
             pure ((productUnit product,productModule product),
@@ -1288,8 +1285,8 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                     (productUnit product, productModule product) byModule)
                 | product <- products ]
               encodedTargets =
-                [ array [encodeString (T.pack target), list encodeReference referenceIndices]
-                | ((target, _), referenceIndices) <- zip targetRowsReady targetReferenceRows ]
+                [ array [encodeString (T.pack target), list encodeReference witnesses]
+                | (target, witnesses) <- targetRowsReady ]
               encodedPackages =
                 [ array [encodeString unit, encodeString name
                   , encodeString (T.pack path), encodeString sha]
@@ -1348,6 +1345,8 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
                   (Set.union nativeOwners (maybe Set.empty targetNativeOwners prior)))
                 homeModules
                 (Map.union currentPackages priorPackages)
+                (Set.union (maybe Set.empty targetHeldPackagePaths prior)
+                  (Set.fromList [path | (path,delivery) <- packageInterfaceWrites, deliveredByHost delivery]))
                 (Set.unions [Map.keysSet originalReferences,Set.fromList (map fst binders),maybe Set.empty targetBinderAvailability prior])
                 (Map.union borrowedSeals (Map.union (Map.map Set.findMin interfaceSeals) previousSeals))
                 packageLinks
@@ -1466,15 +1465,6 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
               then Left "fresh HOME package roots were not consumed exactly"
               else Right ()
             Right (certificateBytes,versions,context,packageInterfaceWrites)
-  where
-    internWitness :: Map.Map GlobalWitness Word -> GlobalWitness
-      -> (Map.Map GlobalWitness Word, Word)
-    internWitness indices witness = case Map.lookup witness indices of
-      Just index -> (indices, index)
-      Nothing ->
-        let index = fromIntegral (Map.size indices)
-        in (Map.insert witness index indices, index)
-    third (_, _, value) = value
 
 -- Selection consumes the same witnesses that issue the item certificate.
 -- Compiler-only names outside this executable closure create no value demand.
@@ -1537,6 +1527,9 @@ certifyItemProducts env context selection = do
     (\(unit,name,path,seal) -> ((unit,name),Set.singleton (path,seal))) <$> readIORef packageRef
   validated <- forM (Map.toAscList packages) $ \(owner,choices) ->
     case Set.toAscList choices of
+      [(path,seal)]
+        | Set.member path (targetHeldPackagePaths context)
+        , Map.lookup owner (targetModulePackages context) == Just (path,seal) -> pure (Right Nothing)
       [(path,seal)] -> do
         captured <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
         pure $ do
@@ -1838,10 +1831,10 @@ capturedPackagePath seal = "package-interfaces" </> T.unpack seal ++ ".hi"
 -- tokens already own their bytes; digest-keyed sharing avoids rereading or
 -- copying the same interface for multiple module references.
 captureSelectedPackageWitnesses
-  :: FilePath -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
+  :: FileOffer -> FilePath -> Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes)
   -> [PackageWitness]
-  -> IO (Either String (Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes),[(FilePath,ArtifactBytes)]))
-captureSelectedPackageWitnesses outDir captured witnesses = do
+  -> IO (Either String (Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes),[(FilePath,DeliveredArtifact)]))
+captureSelectedPackageWitnesses offered outDir captured witnesses = do
   let selected = Map.fromListWith Set.union
         [((unit,name),Set.singleton (path,seal)) | (unit,name,path,seal) <- witnesses]
       initial = Map.fromList [(T.pack (artifactSha256 body),body) | (_,body) <- Map.elems captured]
@@ -1858,8 +1851,10 @@ captureSelectedPackageWitnesses outDir captured witnesses = do
               used = Map.restrictKeys bodies (Set.fromList (Map.elems rows))
               writes = [(path seal,body) | (seal,body) <- Map.toAscList used]
           when (not (null writes)) $ createDirectoryIfMissing True (outDir </> "package-interfaces")
-          forM_ writes $ \(destination,body) -> BS.writeFile destination (artifactBytes body)
-          pure (Right (Map.map (\seal -> (path seal,bodies Map.! seal)) rows,writes))
+          delivered <- forM writes $ \(destination,body) -> do
+            output <- deliverArtifact offered body (BS.writeFile destination (artifactBytes body))
+            pure (destination,output)
+          pure (Right (Map.map (\seal -> (path seal,bodies Map.! seal)) rows,delivered))
   where
     capture failure@(Left _) _ = pure failure
     capture (Right (rows,bodies)) (owner,options) = do

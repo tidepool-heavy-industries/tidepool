@@ -73,7 +73,7 @@ import System.FilePath (normalise, (</>), takeDirectory)
 import System.IO (hPutStrLn, stderr)
 import System.Info qualified as SystemInfo
 import System.Mem.StableName (StableName, makeStableName)
-import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactSha256, artifactDigestBytes, captureArtifactBytes)
+import Tidepool.ArtifactBytes (ArtifactBytes, FileOffer, deliverArtifact, writtenArtifact, artifactBytes, artifactSha256, artifactDigestBytes, captureArtifactBytes)
 import qualified Crypto.Hash.SHA256 as SHA256
 import Tidepool.CertifiedProducts
   ( CertifiedProductKind(..), TargetCertificationContext, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalReference, validatePriorHomeGroups
@@ -94,7 +94,7 @@ import Tidepool.ExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations
   , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals
-  , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureCanonicalMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), canonicalCertificateBytes, canonicalCertificatePath)
+  , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), canonicalCertificateBytes, canonicalCertificatePath)
 import Tidepool.ExecutionEncode
   ( ModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductDigest
   , encodeModuleProductInventory, encodePackageGroup
@@ -153,7 +153,7 @@ import Tidepool.PreparedJson (JsonAuthority, JsonSourceOrigins, resolveJsonAutho
 import Tidepool.PreparedTime (resolveTimeAuthority)
 import Tidepool.DependencyPlan
   ( requireUnambiguousDependencySymbols, FinalizedSourceDependencies, finalizeSourceDependencies
-  , finalizedSourceTerminals, FrozenDependencyBasis, DependencyTerminal, terminalBinding, NativeOriginalUse, NativeDependencyQuery
+  , finalizedSourceTerminals, hasSourceTerminals, FrozenDependencyBasis, DependencyTerminal, terminalBinding, NativeOriginalUse, NativeDependencyQuery
   , NativeDependencyReply, exchangeNativeDependencies )
 import Tidepool.WorkerServer (NativeDemandExchange, requireNativeDemandOwner)
 import Tidepool.PreparedStg
@@ -284,7 +284,8 @@ mergeOriginalBindings initial additions = foldM insertBinding initial (Map.toAsc
   where
     insertBinding known (name,identity) = case Map.lookup name known of
       Just previous | previous /= identity -> throwIO (CertifiedNameConflict previous identity)
-      _ -> pure (Map.insert name identity known)
+      Just _ -> pure known
+      Nothing -> pure (Map.insert name identity known)
 
 
 certifiedSourceOriginals :: CertifiedOriginalProducts -> Map.Map (String,String) CanonicalInterfaceProof
@@ -310,14 +311,14 @@ completedWorldNative (CompletedWorldProducts _ native _ _) = native
 completedWorldPredecessor :: CompletedWorldProducts -> WorldCompilerCompletion
 completedWorldPredecessor (CompletedWorldProducts completion _ _ _) = completion
 
-stageWorldProducts :: [(BS.ByteString,Word64)] -> OriginalInterfaceArtifacts -> FilePath -> WorldStageInputs
+stageWorldProducts :: [(BS.ByteString,Word64)] -> FileOffer -> OriginalInterfaceArtifacts -> FilePath -> WorldStageInputs
   -> PreparedProductContext -> IO PendingWorldProducts
-stageWorldProducts offered interfaces directory inputs@(WorldStageInputs stage _ _ _ _ _ _) products =
+stageWorldProducts offered files interfaces directory inputs@(WorldStageInputs stage _ _ _ _ _ _) products =
   withPreparedWorldStageInputs inputs $ \prepared _ _ -> do
     case preparedStageInputs products of
       Just (WorldStageInputs issued _ _ _ _ _ _) -> requireSameCompiledWorldStage stage issued
       Nothing -> fail "World certification lacks its bound stage inputs"
-    staged <- writeCertifiedSegmentProducts offered
+    staged <- writeCertifiedSegmentProducts offered files
       (importPaths (hsc_dflags (prHscEnv (pprPipelineResult prepared)))) interfaces directory prepared products
     let versions = [version | owner <- Map.keys (preparedRetainedOriginals products)
           , Just input <- [lookupStageCanonical inputs owner]
@@ -348,10 +349,17 @@ stagedSourceDependencyOutputs prepared staged@(StagedOriginalProducts originals 
   let CertifiedNameBindings _ _ names = certifiedNameBindings originals
   context <- maybe (fail "World output lacks its native certification context") pure
     (certifiedTargetContext originals)
-  Map.traverseWithKey (\_ identity -> do
+  -- The current names already intersect certified availability. Without
+  -- source terminals, validate the union of their reachable edges once. Keep
+  -- every name so an empty selection still shadows an earlier binding.
+  if maybe False hasSourceTerminals basis
+    then forM names $ \identity -> do
       needed <- either fail pure (certifiedBinderInputClosure context (Set.singleton identity))
-      finalizeSourceDependencies basis needed)
-    (Map.filter (`Set.member` certifiedContextBinders context) names)
+      finalizeSourceDependencies basis needed
+    else do
+      _ <- either fail pure (certifiedBinderInputClosure context (Set.fromList (Map.elems names)))
+      empty <- finalizeSourceDependencies basis Set.empty
+      pure (empty <$ names)
 
 -- Segment facts remain in memory until the segment's terminal proof succeeds.
 -- Item products may borrow the target context without publishing this authority.
@@ -542,11 +550,11 @@ validateStagedPriorHomeGroups prior reached
         (certifiedTargetContext previous)
       validatePriorHomeGroups previousContext reached
 
--- File identities come from actual emitter writes, including the staged
--- terminal certificate. Callers do not inventory an output directory.
-stagedOriginalOutputFiles :: StagedOriginalProducts -> [(FilePath,String)]
+-- The emitter records each logical member and its delivery. Only the
+-- receiver-held bodies carry an explicit length in the common manifest.
+stagedOriginalOutputFiles :: StagedOriginalProducts -> [(FilePath,(String,Maybe Word64))]
 stagedOriginalOutputFiles (StagedOriginalProducts _ certificate bytes outputs _) =
-  (certificate,shaHex bytes) : freshOutputSealFacts (stagedSemanticSeals outputs)
+  (certificate,(shaHex bytes,Nothing)) : freshOutputSealFacts (stagedSemanticSeals outputs)
 
 stagedRowPackReference :: StagedOriginalProducts -> (FilePath,BS.ByteString)
 stagedRowPackReference (StagedOriginalProducts _ _ _ outputs _) = stagedPackReference outputs
@@ -597,7 +605,7 @@ data PreparedProductContext = PreparedProductContext
   }
 
 data PreparedPackageOutputs = PreparedPackageOutputs
-  ![(FilePath,BS.ByteString)] !(Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes))
+  ![(FilePath,ArtifactBytes)] !(Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes))
   !PackageLinkIndex ![PreparedPackageTarget]
 
 emptyPreparedPackageOutputs :: PreparedPackageOutputs
@@ -632,7 +640,7 @@ retainPreparedPackageTargets provenance targets captures context = do
       let provenance' = PackageCodeOwner
             (T.pack (unitString (moduleUnit owner))) (T.pack (moduleNameString (moduleName owner)))
             producer profile (projectedPackageInterfaceSha256 group) (projectedPackageDefiningVersion group)
-          bytes = encodePackageGroup provenance' (projectedPackageEncoding group)
+          bytes = captureArtifactBytes (encodePackageGroup provenance' (projectedPackageEncoding group))
       pure (name, group, bytes)
     ownersByTarget <- Map.fromList <$> forM targets (\target -> do
       owners <- foldM insertOwner Map.empty
@@ -649,7 +657,7 @@ retainPreparedPackageTargets provenance targets captures context = do
             (projectedGroupEncodingInput (projectedPackageEncoding group))) ]
         (resolveOwner ownersByTarget name)
       pure
-        ( SHA256.hash bytes
+        ( artifactDigestBytes bytes
         , T.pack (unitString (moduleUnit (projectedPackageModule group)))
         , T.pack (moduleNameString (moduleName (projectedPackageModule group)))
         , projectedPackageInterfaceSha256 group
@@ -686,18 +694,17 @@ retainPreparedPackageTargets provenance targets captures context = do
           pure (identity,occurrence)
         pure ((packageTargetName target,reference,binder),links))
     let packageWrites = Map.toAscList (Map.fromList
-          [("package-products" </> shaHex bytes ++ ".cbor",bytes)
+          [("package-products" </> artifactSha256 bytes ++ ".cbor",bytes)
           | (_,_,bytes) <- encodings])
-        products = [(path, SHA256.hash bytes) | (path,bytes) <- packageWrites]
+        products = [(path, artifactDigestBytes body) | (path,body) <- packageWrites]
         interfaces = Map.fromList
           [((T.pack (unitString (moduleUnit owner)),T.pack (moduleNameString (moduleName owner))),
             ("package-interfaces" </> artifactSha256 body ++ ".hi",body))
           | (owner,body) <- Map.toAscList captures]
-        writes = packageWrites
     links <- either fail pure
       (issuePackageLinkIndex occurrenceFacts ownersByTarget targetRoots
         homeRoots expectedHomeRoots priorHomeGroups originalRoots products)
-    pure context {preparedPackageOutputs=PreparedPackageOutputs writes interfaces links targets}
+    pure context {preparedPackageOutputs=PreparedPackageOutputs packageWrites interfaces links targets}
   where
     insertOwner owners (binder,occurrence)
       | Map.member binder owners = fail ("package target repeats an exported binder: " ++ show binder)
@@ -740,7 +747,6 @@ data CurrentOriginalInventory = CurrentOriginalInventory
     -- package demand and certification consume this same reconciliation.
   , currentReconciledOriginalProducts :: ReconciledOriginalProducts
   , currentOriginalMetadata :: Map.Map PriorHomeGroup ([IssuedConstructor], [Effect.YieldSite])
-  , currentOriginalNames :: Map.Map Name SymbolIdentity
     -- Already admitted native originals are imports, never fresh emitted groups.
   , currentOriginalExternalNames :: Map.Map Name SymbolIdentity
   , currentNativeInventory :: !NativeInventory.StageNativeInventory
@@ -818,7 +824,6 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
             , currentOriginalFinalized = finalized
             , currentReconciledOriginalProducts = reconciled
             , currentOriginalMetadata = sealedMetadata
-            , currentOriginalNames = preparedTopIdentityBindings (preparedProductModules productContext)
             , currentOriginalExternalNames = Map.filter (`Set.member` preparedExternalBinders productContext)
                 externalNames
             , currentNativeInventory = nativeInventory
@@ -1238,7 +1243,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
               Just (SourceOriginalCapture proof capture) -> do
                 acquired <- acquireWorldSourceOriginal prepared owner capture
                 traverse (\original -> do
-                  captured <- captureCanonicalMetadata Nothing proof
+                  captured <- captureRecompiledMetadata proof
                   admitCompiledCanonicalOriginal env captured
                     (worldSourceOriginalFinalization original) (worldSourceOriginalPackages original)) acquired
         case local of
@@ -1535,13 +1540,13 @@ writeCertifiedProductsKeepingWithOriginals includes originals directory prepared
   pure certified
 
 writeCertifiedSegmentProducts
-  :: [(BS.ByteString,Word64)] -> [FilePath] -> OriginalInterfaceArtifacts -> FilePath -> PreparedPipelineResult
+  :: [(BS.ByteString,Word64)] -> FileOffer -> [FilePath] -> OriginalInterfaceArtifacts -> FilePath -> PreparedPipelineResult
   -> PreparedProductContext -> IO StagedOriginalProducts
-writeCertifiedSegmentProducts offered includes originals directory prepared rawContext = do
+writeCertifiedSegmentProducts offered files includes originals directory prepared rawContext = do
   context <- admitCurrentOriginalProducts originals directory prepared rawContext
   inventory <- maybe (fail "World stage lacks its admitted current original inventory") pure
     (preparedCurrentOriginalInventory context)
-  (certified,bytes,outputs,(packSeal,pack)) <- writeCertifiedProducts (WorldRowInventory (Set.fromList offered))
+  (certified,bytes,outputs,(packSeal,pack)) <- writeCertifiedProducts (WorldRowInventory (Set.fromList offered) files)
     includes originals directory prepared (Just context) []
   let current = finalizedTypeInterfaces (certifiedFinalizedArtifacts certified)
       prior = case preparedStageInputs context of Just (WorldStageInputs _ previous _ _ _ _ _) -> previous; Nothing -> Nothing
@@ -1647,7 +1652,7 @@ publishStagedOriginalProducts prepared (StagedOriginalProducts certified path by
 
 data ProductInventory output where
   ArchiveInventory :: ProductInventory ()
-  WorldRowInventory :: Set.Set (BS.ByteString,Word64) -> ProductInventory (FreshOutputSeals,(FilePath,BS.ByteString))
+  WorldRowInventory :: Set.Set (BS.ByteString,Word64) -> FileOffer -> ProductInventory (FreshOutputSeals,(FilePath,BS.ByteString))
 
 writeCertifiedProducts
   :: ProductInventory output
@@ -1658,23 +1663,29 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
         kind :: CertifiedProductKind
         kind = case delivery of
           ArchiveInventory -> OrdinaryProductFacts
-          WorldRowInventory _ -> SegmentOriginalFacts
+          WorldRowInventory _ _ -> SegmentOriginalFacts
+        fileOffer :: FileOffer
+        fileOffer = case delivery of
+          ArchiveInventory -> mempty
+          WorldRowInventory _ files -> files
     timing <- readTimingEnabled
     issued <- traverse (admitCurrentOriginalProducts originalInterfaces outDir prepared) productContext
     let PreparedPackageOutputs packageWrites packageInterfaces packageLinks validationTargets =
           maybe emptyPreparedPackageOutputs preparedPackageOutputs issued
         capturedPackages = Map.map (\(path,body) -> (outDir </> path,body)) packageInterfaces
-    forM_ packageWrites $ \(relative,bytes) -> do
+    packageOutputs <- forM packageWrites $ \(relative,body) -> do
       let path = outDir </> relative
-      createDirectoryIfMissing True (takeDirectory path)
-      BS.writeFile path bytes
+      output <- deliverArtifact fileOffer body $ do
+        createDirectoryIfMissing True (takeDirectory path)
+        BS.writeFile path (artifactBytes body)
+      pure (path,output)
     let dependencies = preparedFreshDependencies prepared
     capturedFinalization <- case issued >>= preparedCurrentOriginalInventory of
       Just inventory -> pure (currentOriginalFinalized inventory)
       Nothing -> timeDetailPhase timing "module_products" "capture_finalization" $
         capturePreparedFinalization originalInterfaces outDir prepared
           (freshSourceOwners dependencies)
-    (finalized,finalizedOutputs) <- materializeFinalizedModuleArtifactsWithOutputs outDir capturedFinalization
+    (finalized,finalizedOutputs) <- materializeFinalizedModuleArtifactsWithOutputs fileOffer outDir capturedFinalization
     let retained = maybe Map.empty preparedRetainedOriginals issued
         retainedProofs = Map.fromList
           [((unitString (moduleUnit owner),moduleNameString (moduleName owner)),admittedOriginalProof original)
@@ -1744,8 +1755,8 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
           priorContext = case previousContext of
             Nothing -> Nothing
             Just (StagedOriginalProducts previous _ _ _ _) -> certifiedTargetContext previous
-      certified <- encodeCertifiedOriginalProductsWithPrior outDir priorContext (Just originalInterfaces)
-        [(path,SHA256.hash bytes) | (path,bytes) <- packageWrites, takeDirectory path == "package-products"]
+      certified <- encodeCertifiedOriginalProductsWithPrior fileOffer outDir priorContext (Just originalInterfaces)
+        [(path,artifactDigestBytes body) | (path,body) <- packageWrites]
         capturedPackages packageLinks (pprOriginalReferences prepared) kind
         (Map.fromList [((unit,name,ordinal),sites)
           | ((unit,name,_,ordinal),(_,sites)) <- Map.toAscList
@@ -1765,7 +1776,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
           Just (StagedOriginalProducts previous _ _ _ _) ->
             let CertifiedNameBindings _ bindings _ = certifiedNameBindings previous in bindings
           Nothing -> Map.empty
-        currentNames = maybe Map.empty currentOriginalNames inventory
+        currentNames = maybe Map.empty (NativeInventory.inventoryCurrentNames . currentNativeInventory) inventory
         externalNames = maybe Map.empty currentOriginalExternalNames inventory
     knownNames <- mergeOriginalBindings previousNames externalNames >>= (`mergeOriginalBindings` currentNames)
     let nativeNames = Map.filter (\identity -> identity `Set.member` maybe Set.empty certifiedContextBinders targetContext) knownNames
@@ -1794,12 +1805,11 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
           pure known) previousCaptures (Map.toAscList sourceOriginals)
     outputSeals <- either fail pure $ freshOutputSealsFromWrites
       ([packageInventoryOutput]
-        ++ [(outDir </> path,bytes) | (path,bytes) <- packageWrites]
         ++ [(outDir </> "dependencies.json",dependencyBytes)]
         ++ executionOutput
         ++ [(canonicalCertificatePath proof,canonicalCertificateBytes proof)
             | proof <- Map.elems sourceOriginals])
-      (productOutput : finalizedOutputs ++ packageInterfaceWrites)
+      ((fst productOutput,writtenArtifact (snd productOutput)) : finalizedOutputs ++ packageOutputs ++ packageInterfaceWrites)
     case kind of
       SegmentOriginalFacts -> pure ()
       OrdinaryProductFacts -> do
@@ -1930,7 +1940,7 @@ writeProductInventory delivery outDir products packageBundles = do
             body = captureArtifactBytes (encodeModuleProductInventory encodings)
         BS.writeFile path (artifactBytes body)
         pure (path,body,toInteger (BS.length (artifactBytes body)),())
-      writeInventory (WorldRowInventory offered) = writeWorldRowInventory timing outDir offered encodings
+      writeInventory (WorldRowInventory offered _) = writeWorldRowInventory timing outDir offered encodings
   (productPath,productBody,physicalBytes,transport) <- timeDetailPhase timing "module_products" "encode_products"
     (writeInventory delivery)
   when timing $ forM_ products $ \product -> do

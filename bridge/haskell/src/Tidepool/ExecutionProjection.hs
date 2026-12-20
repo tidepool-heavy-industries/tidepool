@@ -924,7 +924,8 @@ preparedModuleProductConstructors (PreparedModuleProducts outcomes) = do
     in case Map.lookup hostId known of
       Just previous | previous /= identity ->
         Left (InvalidPreparedIdentity "distinct original constructor identities share one runtime host id")
-      _ -> Right (Map.insert hostId identity known)
+      Just _ -> Right known
+      Nothing -> Right (Map.insert hostId identity known)
 
 -- | Native site metadata and the wire site/type graph come from the same
 -- selected tops. Withdrawing a group withdraws both, including on cache hits.
@@ -953,10 +954,12 @@ preparedModuleProductGroupMetadata products@(PreparedModuleProducts outcomes) = 
   _ <- preparedModuleProductConstructors products
   _ <- preparedModuleProductYieldSites products
   pure (Map.fromList
-    [ ((Text.pack (unitString (moduleUnit owner)), Text.pack (moduleNameString (moduleName owner)),
-          fromIntegral (projectedOriginalOrdinal (projectedGroupWire evidence))),
+    [ ((unit, name, fromIntegral (projectedOriginalOrdinal (projectedGroupWire evidence))),
         (projectedGroupConstructors evidence, projectedGroupYieldSites evidence))
-    | (owner, Right groups, _, _) <- outcomes, evidence <- groups ])
+    | (owner, Right groups, _, _) <- outcomes
+    , let unit = Text.pack (unitString (moduleUnit owner))
+          name = Text.pack (moduleNameString (moduleName owner))
+    , evidence <- groups ])
 
 -- | Find every projected original group that transitively imports an
 -- unavailable original binder. Dependency edges are identities emitted by

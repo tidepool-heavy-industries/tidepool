@@ -4322,7 +4322,7 @@ originalProjectionProductsWithRequest compiler work request = do
       (encodeTerm (TList [TString "TPPKGBUNDLES",TInt 1,TList packageRows]))) $
     fail "native package publication changed original package codec bytes"
   let segmentDirectory = captureDirectory </> "segment-originals"
-  sharedCertificate <- writeCertifiedSegmentProducts [] [work] currentInterfaces segmentDirectory paired issuedContext
+  sharedCertificate <- writeCertifiedSegmentProducts [] mempty [work] currentInterfaces segmentDirectory paired issuedContext
   packageful <- findBinder ownerModule "packageful"
   packagefree <- findBinder ownerModule "packagefree"
   let currentDemand = requiredAdmittedOriginalPackageDemand (currentNativeInventory issued)
@@ -4452,7 +4452,7 @@ originalProjectionProductsWithRequest compiler work request = do
           (otherDigest,otherLength) = offer second
           offers = sort [offer first,(otherDigest,otherLength + 1)]
           offeredDirectory = captureDirectory </> "partial-row-offer"
-      offeredStage <- writeCertifiedSegmentProducts offers [work] currentInterfaces offeredDirectory paired issuedContext
+      offeredStage <- writeCertifiedSegmentProducts offers mempty [work] currentInterfaces offeredDirectory paired issuedContext
       _ <- publishStagedOriginalProducts paired offeredStage
       offeredManifest <- BS.readFile (offeredDirectory </> "module-product-manifest.cbor")
       offeredPack <- readCodecTerm (offeredDirectory </> "module-product-pack.cbor")
@@ -5062,7 +5062,7 @@ candidateSourceExactOriginal = withTiming $ withScratch $ \work -> do
           (compilationScope <$> preparedExactCompilation prepared) (pprProductInterfaces prepared)
           context (Set.fromList (Map.elems (pprOriginalBindings prepared))) (pprModules prepared)
         admitted <- admitCurrentOriginalProducts originals output prepared products
-        staged <- writeCertifiedSegmentProducts [] [work] originals output prepared admitted
+        staged <- writeCertifiedSegmentProducts [] mempty [work] originals output prepared admitted
         validateStagedNativeInputs staged (pprNativeInputBasis prepared)
         _ <- publishStagedOriginalProducts prepared staged
         facts <- readCertificateCodecFacts work (output </> "certified-products.cbor")
@@ -5209,7 +5209,7 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
     (compilationScope <$> preparedExactCompilation original) (pprProductInterfaces original)
     sourceContext Set.empty (pprModules original)
   sourceAdmitted <- admitCurrentOriginalProducts sourceInterfaces sourceDirectory original sourceProducts
-  sourcePrior <- writeCertifiedSegmentProducts [] [work] sourceInterfaces
+  sourcePrior <- writeCertifiedSegmentProducts [] mempty [work] sourceInterfaces
     (sourceDirectory </> "staged") original sourceAdmitted
   nativeScopePath <- writeGenuineExecutionScope ["MetadataQuoteSupport"] ["MetadataQuoteSupport"] work originalFixture
   exactPrepared <- runPipelineSessionSelected (PreparedProducts Nothing) Set.empty GeneralCompile
@@ -5384,7 +5384,7 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
             context supported (pprModules reused)
           issuedProducts <- admitCurrentOriginalProducts originals output reused products
           when (expected == 42) $ do
-            candidatePrior <- writeCertifiedSegmentProducts [] [work] originals (output </> "staged") reused issuedProducts
+            candidatePrior <- writeCertifiedSegmentProducts [] mempty [work] originals (output </> "staged") reused issuedProducts
             let overlap = Set.fromList (Map.elems actual) `Set.intersection` stagedOriginalBinders candidatePrior
                 crossedOverlap = overlap `Set.intersection` stagedOriginalBinders sourcePrior
             unless (not (Set.null overlap) && not (Set.null crossedOverlap)) $
@@ -8177,7 +8177,7 @@ verifyChangedPackageInterface producer identity encodeIn global = withScratch $ 
       encode = encodeIn environment [global identity Nothing, global identity Nothing]
       witness root = (T.pack (packageUnit root), T.pack (packageModule root),
         packagePath root, T.pack (packageSha256 root))
-      capture output known root = captureSelectedPackageWitnesses (work </> output) known [witness root]
+      capture output known root = captureSelectedPackageWitnesses mempty (work </> output) known [witness root]
       requireBytes (captured,writes) = do
         unless (length writes == 1 && Map.size captured == 1)
           (fail "one actual package owner must capture one immutable interface")

@@ -48,11 +48,15 @@ boundaries, not disjoint timing phases.
 missing configuration refuses. [CanonicalProducerIdentity](../tidepool/toolchain/src/artifact_inventory.rs)
 is SHA-256 of stable producer bytes, distinct from endpoint identity. The current
 matched readers accept TPCERT versions 13 and 14 and TPHOMEOWNERS versions 6
-and 7. Live World preparation uses TPCWSOURCE4 and TPCWPREP9 over
-[worker request v32](../tidepool/extract-cmd/src/request.rs). The ordered stage
+and 7. Live World preparation uses TPCWSOURCE4 and TPCWPREP10 over
+[worker request v33](../tidepool/extract-cmd/src/request.rs). The ordered stage
 manifest identifies every selected module singleton. The request pins which
 bodies the host can supply. The compiler writes the remaining bodies into a
-separately authenticated pack. Only a fully admitted cell's final stage can
+separately authenticated pack. A second offer pins finalized and package
+payloads by digest and size. A common output receipt identifies physical files
+by path and digest, adding the offered length when the receiver supplies the
+bytes. Both routes charge the logical file size and enter the same artifact
+validation. Only a fully admitted cell's final stage can
 supply a subsequent offer. Ordinary archives retain their self-contained
 TPMOD1 inventory. [World row resolution](../tidepool/repr/src/execution_schema/world_modules.rs)
 owns transfer validation and accounting.

@@ -12,7 +12,7 @@ module Tidepool.DependencyPlan
   , RetainedOccurrence, DependencyTerminal, terminalBinding
   , CompilerDependencyBasis, FrozenDependencyBasis
   , newCompilerDependencyBasis, captureSourceDependencies, freezeDependencyBasis
-  , frozenDependencyGenerations, selectDependencyTerminals
+  , frozenDependencyGenerations, hasSourceTerminals, selectDependencyTerminals
   , FinalizedSourceDependencies, finalizeSourceDependencies, finalizedSourceTerminals, finalizedSourceUses
   , requireUnambiguousDependencySymbols
   , nativeDependencyTerminals, encodeDependencyTerminal
@@ -128,6 +128,9 @@ freezeDependencyBasis (CompilerDependencyBasis _ state) = withMVar state $ \know
         [(identity,Set.singleton (binding,generation))
           | DependencyTerminal _ _ (RetainedOccurrence _ _ binding identity generation) <- terminals]
   pure (FrozenDependencyBasis terminals choices)
+
+hasSourceTerminals :: FrozenDependencyBasis -> Bool
+hasSourceTerminals (FrozenDependencyBasis terminals _) = not (null terminals)
 
 frozenDependencyGenerations :: FrozenDependencyBasis -> IO (Map.Map SymbolIdentity Word64)
 frozenDependencyGenerations basis@(FrozenDependencyBasis _ choices) = pure (Map.fromList

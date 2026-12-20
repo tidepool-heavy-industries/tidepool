@@ -164,6 +164,7 @@ data WorldCellPrepareRequest = WorldCellPrepareRequest
   , worldCellPrepareDirectory :: FilePath
   , worldCellPrepareOutput :: FilePath
   , worldCellPrepareRowOffer :: [(BS.ByteString,Word64)]
+  , worldCellPrepareFileOffer :: [(BS.ByteString,Word64)]
   } deriving (Eq, Show)
 
 validWorldCellRecipe :: WorldCellRecipe -> Bool
@@ -204,10 +205,11 @@ validWorldCellPrepareRequest request = validWorldIdentity (worldCellPrepareIdent
   && all validSlot (map snd slots)
   && Set.size (Set.fromList owners) == length owners
   && all validWorldCellPath [worldCellPrepareDirectory request,worldCellPrepareOutput request]
-  && all (\(digest,bytes) -> BS.length digest == 32 && bytes > 0 && bytes <= 64 * 1024 * 1024) rowOffer
-  && and (zipWith (\a b -> fst a < fst b) rowOffer (drop 1 rowOffer))
+  && validOffer (worldCellPrepareRowOffer request)
+  && validOffer (worldCellPrepareFileOffer request)
   where
-    rowOffer = worldCellPrepareRowOffer request
+    validOffer entries = all (\(digest,bytes) -> BS.length digest == 32 && bytes > 0 && bytes <= 64 * 1024 * 1024) entries
+      && and (zipWith (\a b -> fst a < fst b) entries (drop 1 entries))
     slots = worldCellPrepareSlots request
     owners = concatMap (owner . snd) slots
     owner slot = case slot of
@@ -915,7 +917,7 @@ workerRequestFlag = "--worker-request-v" ++ show workerRequestVersion
 
 -- The launcher flag and byte framing describe the same grammar version.
 workerRequestVersion :: Int
-workerRequestVersion = 32
+workerRequestVersion = 33
 
 -- The daemon bounds the cwd and all argv payload bytes before reading their frames.
 maxWorkerArgvBytes :: Int
@@ -1067,8 +1069,8 @@ encodeField field = case field of
     <> worldCellPrepareAdmission request <> putU64 (worldCellPrepareDefiningScope request)
     <> putU32 (length (worldCellPrepareSlots request)) <> foldMap encodeWorldCellSlot (worldCellPrepareSlots request)
     <> textFrame (worldCellPrepareDirectory request) <> textFrame (worldCellPrepareOutput request)
-    <> putU32 (length (worldCellPrepareRowOffer request))
-    <> BS.concat [digest <> putU64 bytes | (digest,bytes) <- worldCellPrepareRowOffer request]
+    <> foldMap (\offer -> putU32 (length offer) <> BS.concat [digest <> putU64 bytes | (digest,bytes) <- offer])
+         [worldCellPrepareRowOffer request,worldCellPrepareFileOffer request]
   WorldQuery request -> BS.singleton 58
     <> textFrame (worldQueryIdentity request) <> textFrame (worldQueryRealization request)
     <> encodeWorldQueryQuestion (worldQueryQuestion request) <> textFrame (worldQueryOutput request)
@@ -1332,8 +1334,10 @@ pField bytes = do
       (slots,f) <- pCellList 10000 9 pWorldCellSlot afterScope
       (directory,g) <- pCellText 65536 f
       (output,h) <- pCellText 65536 g
-      (rowOffer,remaining) <- pCellList (maxWorkerArgvBytes `div` (2 * 40)) 40 pRowOfferEntry h
-      let request = WorldCellPrepareRequest root reference recipe operand plan admission definingScope slots directory output rowOffer
+      let parseOffer = pCellList (maxWorkerArgvBytes `div` (2 * 40)) 40 pOfferEntry
+      (rowOffer,afterRows) <- parseOffer h
+      (fileOffer,remaining) <- parseOffer afterRows
+      let request = WorldCellPrepareRequest root reference recipe operand plan admission definingScope slots directory output rowOffer fileOffer
       if validWorldCellPrepareRequest request then Right (WorldCellPrepare request,remaining)
         else Left "worker request: invalid held world cell preparation"
     45 -> retired tag
@@ -1375,8 +1379,8 @@ pWorldCellRecipe bytes = do
     Right ((kind,body),rest)) b
   Right (WorldCellRecipe source template templates,c)
 
-pRowOfferEntry :: Parser (BS.ByteString,Word64)
-pRowOfferEntry bytes = do
+pOfferEntry :: Parser (BS.ByteString,Word64)
+pOfferEntry bytes = do
   let (digest,afterDigest) = BS.splitAt 32 bytes
   (size,remaining) <- pWord64 afterDigest
   pure ((digest,size),remaining)

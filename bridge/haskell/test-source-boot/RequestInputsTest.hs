@@ -3268,7 +3268,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 interfaces <- newPreparedWorldInterfaceArtifacts inputs directory
                 admitted <- admitCurrentOriginalProducts interfaces directory current
                   (withWorldStageInputs (Just inputs) raw)
-                pending <- stageWorldProducts [] interfaces directory inputs admitted
+                pending <- stageWorldProducts [] mempty interfaces directory inputs admitted
                 let prior = Just (pendingWorldNative pending)
                 inventory <- maybe (fail "World Original leaf demand lost its admitted inventory") pure
                   (preparedCurrentOriginalInventory admitted)
@@ -3389,7 +3389,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 let slots = (if null imports then [] else [(0,PlannedPrologue 161)])
                       ++ [(fromIntegral (ordinal-1),PlannedDeclaration 162),(fromIntegral ordinal,PlannedExpression)]
                     question = WorldCellPrepareRequest (worldInputsIdentity selectedFacts) reference recipe (Just repackedOperand)
-                      plan (BS.replicate 32 25) 161 slots directory (directory </> "prepared.cbor") []
+                      plan (BS.replicate 32 25) 161 slots directory (directory </> "prepared.cbor") [] []
                 when (label == "plain" && alias == "input") $ do
                   let refuseOperand selected expected = do
                         rejectedArgs <- decodeWorldArgs [WorldCellPrepare question
@@ -3500,7 +3500,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 >=> finishCompletion) runBoundWorldCellPlan
               let question = WorldCellPrepareRequest (worldInputsIdentity memoFacts) memoReference recipe Nothing plan
                     (BS.replicate 32 24) 141 [(0,PlannedPrologue 141),(1,PlannedDeclaration 142),(2,PlannedBind 143)]
-                    directory (directory </> "prepared.cbor") []
+                    directory (directory </> "prepared.cbor") [] []
               args <- decodeWorldArgs [WorldCellPrepare question]
               selectedPrefix <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
                 (completed,counters,diagnostics) <- captureDiagnosticsWithCounters
@@ -4049,7 +4049,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
               else PlannedDeclaration (generation+fromIntegral ordinal))
             else fail "nominal TYPE probe unexpectedly contains an executable item"
       let question = WorldCellPrepareRequest (worldInputsIdentity facts) reference recipe operand plan
-            (BS.replicate 32 23) generation slots directory (directory </> "prepared.cbor") []
+            (BS.replicate 32 23) generation slots directory (directory </> "prepared.cbor") [] []
       args <- decodeWorldArgs [WorldCellPrepare question]
       (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
         admitted <- boundWorldCellPreparation request >>= either throwIO pure
@@ -4345,7 +4345,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         (WorldCellPlanRequest identity reference recipe Nothing (directory </> "plan.cbor"))]
       plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
       let question = WorldCellPrepareRequest identity reference recipe Nothing plan (BS.replicate 32 31)
-            901 [(0,PlannedPrologue 901),(1,PlannedDeclaration 902)] directory (directory </> "prepared.cbor") []
+            901 [(0,PlannedPrologue 901),(1,PlannedDeclaration 902)] directory (directory </> "prepared.cbor") [] []
           frontend = "world.cell.source_frontends.main:SourceCoordinateFamily"
           dependentFrontend = "world.cell.source_frontends.main:SourceCoordinateDependent"
           startupCounters = ["world.startup_candidates.available","world.startup_candidates.selected"
@@ -4467,7 +4467,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
               ,(2,PlannedDeclaration (generation+2)),(3,PlannedBind (generation+3))]
             else [(0,PlannedPrologue generation),(1,PlannedDeclaration (generation+1)),(2,PlannedBind (generation+2))]
           question = WorldCellPrepareRequest identity reference recipe Nothing plan (BS.replicate 32 29)
-            generation slots directory (directory </> "prepared.cbor") []
+            generation slots directory (directory </> "prepared.cbor") [] []
       args <- decodeWorldArgs [WorldCellPrepare question]
       (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
         completions <- prepareWorldCell request
@@ -4711,7 +4711,7 @@ worldTransportRelease = withCapturedWorldContext $ \handles work producer profil
             >=> finishCompletion) runBoundWorldCellPlan
           let question = WorldCellPrepareRequest identity reference recipe Nothing plan
                 (BS.replicate 32 48) 18 [(0,PlannedDeclaration 148)]
-                (work </> "released") (work </> "released.cbor") []
+                (work </> "released") (work </> "released.cbor") [] []
           args <- decodeWorldArgs [WorldCellPrepare question]
           (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
             >=> finishCompletion) $ \request -> do
@@ -4771,7 +4771,7 @@ worldCellPlanReacquisition = withCapturedWorldContext $ \handles work producer p
         unless (reference /= oldReference) (fail "reacquisition reused the old physical realization")
         let question = WorldCellPrepareRequest identity reference recipe Nothing plan
               (BS.replicate 32 47) 17 [(0,PlannedDeclaration 147)]
-              (work </> "reacquired") (work </> "reacquired.cbor") []
+              (work </> "reacquired") (work </> "reacquired.cbor") [] []
         grant <- either fail pure (compilerExecutionGrant 2)
         (withCompilerExecutor (const (pure ())) grant >=> finishCompletion) $ \executor -> do
           let refuse expected changed = do
@@ -4815,12 +4815,27 @@ checkOfferedWorldItem compiler question = do
     [] -> fail "World row-offer control needs an issued module"
   manifest <- BS.readFile manifestPath
   item <- BS.readFile itemPath
+  certificate <- BS.readFile (stage </> "certified-products.cbor")
+  initial <- readCodecTerm (worldCellPrepareOutput question)
+  held <- case initial of
+    TList [TString "TPCWPREP10",_,_,_,_,_,TList common,_,_] -> do
+      let payload path = any (\suffix -> T.isSuffixOf suffix path)
+            [".finalized.hi",".finalized.core",".finalized.packages.cbor",".finalized.value.hi",".finalized.value.packages.cbor"]
+            || any (\prefix -> T.isPrefixOf prefix path)
+              ["stage-0/package-interfaces/","stage-0/package-products/"]
+      forM [(path,sha) | TList [TString path,TBytes sha] <- common, payload path] $ \(path,sha) -> do
+        bytes <- BS.readFile (directory </> T.unpack path)
+        unless (SHA.hash bytes == sha) (fail "unoffered World file digest differs from materialized bytes")
+        pure (path,sha,BS.length bytes)
+    _ -> fail "World offer control lacks its cold file manifest"
+  when (null held) (fail "World offer control lacks a finalized or package payload")
   -- The unoffered request has settled. Keep its whole output tree, including
   -- the write-once typed session generations, before reusing the same paths.
   renameDirectory directory (directory ++ "-unoffered")
   createDirectory directory
   let key = (SHA.hash offered,fromIntegral (BS.length offered))
-  args <- decodeWorldArgs [WorldCellPrepare question {worldCellPrepareRowOffer=[key]}]
+      files = Set.toAscList (Set.fromList [(sha,fromIntegral size) | (_,sha,size) <- held])
+  args <- decodeWorldArgs [WorldCellPrepare question {worldCellPrepareRowOffer=[key],worldCellPrepareFileOffer=files}]
   (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
     completed <- prepareWorldCell request >>= either (fail . show) pure
     unless (length completed == 1) (fail "offered World lost its issued stage")
@@ -4828,13 +4843,19 @@ checkOfferedWorldItem compiler question = do
   packed <- readCodecTerm packPath
   offeredManifest <- BS.readFile manifestPath
   offeredItem <- BS.readFile itemPath
-  unless (packed == TList [TString "TPMODPACK",TInt 1,TList (map TBytes missing)]
+  offeredCertificate <- BS.readFile (stage </> "certified-products.cbor")
+  unless (certificate == offeredCertificate && packed == TList [TString "TPMODPACK",TInt 1,TList (map TBytes missing)]
       && manifest == offeredManifest && item == offeredItem)
     (fail "World row offer changed the item, semantic manifest or unoffered module bytes")
   receipt <- readCodecTerm (worldCellPrepareOutput question)
   case receipt of
-    TList [TString "TPCWPREP9",_,_,_,TList [TString "prepared",TList [TList [TInt 0,TInt 1,TBytes itemSha]]],_,_,_,_]
-      | itemSha == SHA.hash item -> pure ()
+    TList [TString "TPCWPREP10",_,_,_,TList [TString "prepared",TList [TList [TInt 0,TInt 1,TBytes itemSha]]],_,TList common,_,_]
+      | itemSha == SHA.hash item -> do
+          let actual = [(path,sha,size) | TList [TString path,TBytes sha,TInt size] <- common]
+          unless (actual == held) (fail "World file offer changed names, seals, sizes or order")
+          forM_ held $ \(path,_,_) -> do
+            exists <- doesFileExist (directory </> T.unpack path)
+            when exists (fail "World re-materialized a receiver-held file")
     _ -> fail "offered World receipt differs from the unoffered item's identity"
 
 worldCellAdmissionParse :: IO ()
@@ -4905,7 +4926,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
             let nameSlots = [(0,PlannedPrologue 91),(1,PlannedExpression)
                   ,(2,PlannedBind 93),(3,PlannedExpression)]
                 namesPrepare = WorldCellPrepareRequest identity reference nameRecipe Nothing namesBytes
-                  (BS.replicate 32 8) 17 nameSlots (work </> "expression-names") (work </> "expression-names.cbor") []
+                  (BS.replicate 32 8) 17 nameSlots (work </> "expression-names") (work </> "expression-names.cbor") [] []
             grant <- either fail pure (compilerExecutionGrant 2)
             (withCompilerExecutor (const (pure ())) grant >=> finishCompletion) $ \executor -> do
               let wrong = namesPrepare {worldCellPrepareSlots=[(ordinal,case slot of
@@ -4965,7 +4986,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
             let renderedPrepare = WorldCellPrepareRequest identity reference renderedRecipe Nothing renderedBytes
                   (BS.replicate 32 10) 17
                   [(ordinal,PlannedExpression) | ordinal <- [0..2]]
-                  (work </> "rendered-expression-names") (work </> "rendered-expression-names.cbor") []
+                  (work </> "rendered-expression-names") (work </> "rendered-expression-names.cbor") [] []
             renderedPrepareArgs <- decodeWorldArgs [WorldCellPrepare renderedPrepare]
             (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest renderedPrepareArgs) >=> finishCompletion) $ \request -> do
               admitted <- boundWorldCellPreparation request >>= either (fail . show) pure
@@ -4995,7 +5016,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   when exists (fail "expression emitted a value interface artifact")
               manifest <- BS.readFile (work </> "rendered-expression-names.cbor")
               case deserialiseFromBytes decodeTerm (BL.fromStrict manifest) of
-                Right (remaining,TList [TString "TPCWPREP9",_,_,_
+                Right (remaining,TList [TString "TPCWPREP10",_,_,_
                   ,TList [TString "prepared",TList rows],_,_,_,_])
                   | BL.null remaining,length rows == 3
                   , and [case row of TList [TInt actual,TNull,TBytes _] -> actual == ordinal
@@ -5018,7 +5039,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
               liftIO (pure [(0, PlannedBind 1)])
             let directory = work </> "cell-admission"
                 prepareRequest = WorldCellPrepareRequest identity reference recipe Nothing planBytes
-                  (BS.replicate 32 7) 17 slots directory (directory </> "prepared.cbor") []
+                  (BS.replicate 32 7) 17 slots directory (directory </> "prepared.cbor") [] []
             createDirectoryIfMissing True directory
             prepareArgs <- decodeWorldArgs [WorldCellPrepare prepareRequest]
             (validated,displacedLog) <- captureDiagnostics $
@@ -5092,7 +5113,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             (fail "fresh World receipt supplied a derived backing version as an asserted version")
                     _ -> fail "World native certificate lost its actual base/source-domain recipe provenance"
                   itemSha <- case deserialiseFromBytes decodeTerm (BL.fromStrict output) of
-                    Right (remaining,TList [TString "TPCWPREP9",_,_,_
+                    Right (remaining,TList [TString "TPCWPREP10",_,_,_
                       ,TList [TString "prepared",TList [TList [TInt 0,TInt 1,TBytes sha]]]
                       ,_,TList common,TList [_]
                       ,TList [TList [identity@(TList [TString "exec",TString _]),TList [TInt 0]
@@ -5238,7 +5259,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                       ownPlanBytes <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest ownPlanArgs) >=> finishCompletion)
                         runBoundWorldCellPlan
                       let ownPrepare = WorldCellPrepareRequest identity reference ownRecipe Nothing ownPlanBytes
-                            (BS.replicate 32 9) 17 caseSlots ownDirectory (ownDirectory </> "prepared.cbor") []
+                            (BS.replicate 32 9) 17 caseSlots ownDirectory (ownDirectory </> "prepared.cbor") [] []
                       ownArgs <- decodeWorldArgs [WorldCellPrepare ownPrepare]
                       (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest ownArgs) >=> finishCompletion) $ \request -> do
                         completions <- prepareWorldCell request >>= either
@@ -5263,7 +5284,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             _ -> fail "unreached predecessor effect metadata leaked into the final target"
                         bytes <- BS.readFile (worldCellPrepareOutput ownPrepare)
                         case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
-                          Right (remaining,TList [TString "TPCWPREP9",_,_,_
+                          Right (remaining,TList [TString "TPCWPREP10",_,_,_
                             ,TList [TString "prepared",TList completed],_,_,TList typed,TList stages])
                               | BL.null remaining -> do
                                 let stageKind entry = case entry of
@@ -5408,7 +5429,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                 (fail "metadata selection accepted only a wrong-version predecessor")
                               unless (either (const True) (const False) (lookupStageGroupMetadata inputs coordinate))
                                 (fail "current-stage metadata was accepted as predecessor metadata")
-                              pendingProducts <- stageWorldProducts [] originals captureDirectory inputs admittedProducts
+                              pendingProducts <- stageWorldProducts [] mempty originals captureDirectory inputs admittedProducts
                               let staged = pendingWorldNative pendingProducts
                                   certificates = [path | (path,_) <- stagedOriginalOutputFiles staged
                                     , ".finalized.certificate.cbor" `isSuffixOf` path]
@@ -5568,7 +5589,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                               publishedBytes <- BS.readFile (captureDirectory </> "certified-products.cbor")
                               unless (not (null (certifiedOriginalProducts published))
                                   && lookup (captureDirectory </> "certified-products.cbor")
-                                    (stagedOriginalOutputFiles staged) == Just (digest publishedBytes))
+                                    (stagedOriginalOutputFiles staged) == Just (digest publishedBytes,Nothing))
                                 (fail "restored World stage did not publish its genuine original certificate")
                               stale <- try (withCompiledWorldStage stage (\_ _ -> pure ()))
                                 :: IO (Either InputRejection ())
@@ -5622,7 +5643,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                               interfaces <- newPreparedWorldInterfaceArtifacts inputs directory
                               admitted <- admitCurrentOriginalProducts interfaces directory prepared
                                 (withWorldStageInputs (Just inputs) raw)
-                              pending <- stageWorldProducts [] interfaces directory inputs admitted
+                              pending <- stageWorldProducts [] mempty interfaces directory inputs admitted
                               let staged = pendingWorldNative pending
                               published <- publishStagedOriginalProducts prepared staged
                               unless (Map.member ("main","CacheEntry") (certifiedSourceOriginals published)
@@ -5689,7 +5710,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
             args <- decodeWorldArgs [WorldCellPrepare (WorldCellPrepareRequest identity acrossReference
               acrossRecipe Nothing acrossBytes (BS.replicate 32 44) 17
               [(0,PlannedPrologue 143),(1,PlannedExpression)]
-              (work </> "across-end") (work </> "across-end.cbor") [])]
+              (work </> "across-end") (work </> "across-end.cbor") [] [])]
             (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
               >=> finishCompletion) $ \request ->
                 boundWorldCellPreparation request >>= either (fail . show) (const (pure ()))
@@ -5716,7 +5737,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   >=> finishCompletion) runBoundWorldCellPlan
                 prepareArgs <- decodeWorldArgs [WorldCellPrepare (WorldCellPrepareRequest identity reference
                   cancellationRecipe Nothing bytes (BS.replicate 32 45) 17 [(0,PlannedBind 145)]
-                  (work </> "cancellation-native") (work </> "cancellation-native.cbor") [])]
+                  (work </> "cancellation-native") (work </> "cancellation-native.cbor") [] [])]
                 (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest prepareArgs)
                   >=> finishCompletion) $ \request -> do
                     completed <- prepareWorldCell request >>= either (fail . show) pure
@@ -6917,7 +6938,7 @@ retainedCompilationPublication = withTiming $ withScratch $ \work -> do
   let freshOutput = work </> "fresh-retained-output.cbor"
       publicationMarker = work </> "retained-publication-marker"
       freshOutputBytes = BS.pack [12,34,56,78]
-      outputSeal = either error id (freshOutputSealsFromWrites [] [(freshOutput,captureArtifactBytes freshOutputBytes)])
+      outputSeal = either error id (freshOutputSealsFromWrites [] [(freshOutput,writtenArtifact (captureArtifactBytes freshOutputBytes))])
       publishWithOutput = writeRetainedExactCompilationWithOutputsAndPublication
         environment retained compilation evidence outputSeal
         (PublishCertificate publicationMarker (BS.pack [9,8,7]))
@@ -7329,7 +7350,17 @@ freshOutputSealSetLaws = withScratch $ \work -> do
   second <- either fail pure (seal [(secondPath,secondBytes)])
   duplicateFirst <- either fail pure (seal [(firstPath,firstBytes),(firstPath,firstBytes)])
   conflict <- either fail pure (seal [(firstPath,conflictingBytes)])
-  let captured = [(firstPath,captureArtifactBytes firstBytes)]
+  let captured = [(firstPath,writtenArtifact (captureArtifactBytes firstBytes))]
+  let offeredBody = captureArtifactBytes firstBytes
+      pin = (artifactDigestBytes offeredBody,fromIntegral (BS.length firstBytes))
+  held <- deliverArtifact (Set.singleton pin) offeredBody (fail "offered output wrote bytes")
+  refused <- deliverArtifact (Set.singleton (fst pin,snd pin + 1)) offeredBody (pure ())
+  unless (deliveredByHost held && not (deliveredByHost refused))
+    (fail "file offer did not require both the digest and length")
+  sparse <- either fail pure (freshOutputSealsFromWrites [] [(firstPath,held)])
+  case appendFreshOutputSeals first sparse of
+    Left _ -> pure ()
+    Right _ -> fail "physical and receiver-held outputs claimed the same path"
   mixed <- either fail pure (freshOutputSealsFromWrites [(firstPath,firstBytes)] captured)
   unless (freshOutputSealFacts mixed == freshOutputSealFacts first)
     (fail "raw and captured writes issued different identities for identical bytes")

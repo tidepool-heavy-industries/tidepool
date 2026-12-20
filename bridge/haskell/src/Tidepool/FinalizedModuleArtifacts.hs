@@ -309,17 +309,16 @@ captureFinalizedModuleTypeInterfaces originals env selected artifacts@(Finalized
   usage <- readIORef budget
   pure (FinalizedModuleArtifacts units captured values allTypes usage)
 
--- Each packet owns every relative payload it encodes, even when projection
--- reuses a finalization captured for another packet in the same transaction.
--- Destination-local exclusive publication preserves the captured bytes and
--- compiler-object identity without requiring the capture filesystem to match.
+-- Ordinary archives are self-contained. World stages may instead reference
+-- exact payloads pinned by the receiver. Both use the same captured bytes,
+-- logical budget and destination-relative names.
 materializeFinalizedModuleArtifacts :: FilePath -> FinalizedModuleArtifacts -> IO FinalizedModuleArtifacts
 materializeFinalizedModuleArtifacts directory artifacts =
-  fst <$> materializeFinalizedModuleArtifactsWithOutputs directory artifacts
+  fst <$> materializeFinalizedModuleArtifactsWithOutputs mempty directory artifacts
 
-materializeFinalizedModuleArtifactsWithOutputs :: FilePath -> FinalizedModuleArtifacts
-  -> IO (FinalizedModuleArtifacts,[(FilePath,ArtifactBytes)])
-materializeFinalizedModuleArtifactsWithOutputs directory artifacts@(FinalizedModuleArtifacts units captured values types usage) =
+materializeFinalizedModuleArtifactsWithOutputs :: FileOffer -> FilePath -> FinalizedModuleArtifacts
+  -> IO (FinalizedModuleArtifacts,[(FilePath,DeliveredArtifact)])
+materializeFinalizedModuleArtifactsWithOutputs offered directory artifacts@(FinalizedModuleArtifacts units captured values types usage) =
   case captured of
     Nothing -> pure (artifacts,[])
     Just (CapturedModules _ rows) -> do
@@ -338,34 +337,35 @@ materializeFinalizedModuleArtifactsWithOutputs directory artifacts@(FinalizedMod
             count = artifactLength body
         when (count <= 0 || count > limit) $
           throwIO (CapturedFinalizedPayloadChanged output)
-        linked <- bracket (openBinaryTempFile destination "finalized-payload.tmp")
-          (\(temporary,handle) -> do
-            closed <- hIsClosed handle
-            unless closed (hClose handle)
-            removeFile temporary)
-          (\(temporary,handle) -> do
-            BS.hPut handle bytes
-            hClose handle
-            emitCount timing "finalized_payload_materializations" 1
-            emitCount timing "finalized_payload_materialized_bytes" (fromIntegral count)
-            try (createLink temporary output) :: IO (Either IOException ()))
-        case linked of
-          Left failure | not (isAlreadyExistsError failure) -> throwIO failure
-          _ -> pure ()
-        outputStatus <- getSymbolicLinkStatus output
-        unless (isRegularFile outputStatus) $
-          throwIO (CapturedFinalizedPayloadChanged output)
-        -- A successful link installs the exact file just closed. Only a
-        -- collision introduces unknown bytes. Publication independently
-        -- verifies all output seals after the complete packet is staged.
-        case linked of
-          Right () -> pure ()
-          Left _ -> do
-            owned <- readFileAtMost output (count + 1)
-            emitCount timing "finalized_payload_validation_bytes" (fromIntegral (BS.length owned))
-            unless (owned == bytes) $
-              throwIO (CapturedFinalizedPayloadChanged output)
-        pure (output,body)
+        delivery <- deliverArtifact offered body $ do
+          linked <- bracket (openBinaryTempFile destination "finalized-payload.tmp")
+            (\(temporary,handle) -> do
+              closed <- hIsClosed handle
+              unless closed (hClose handle)
+              removeFile temporary)
+            (\(temporary,handle) -> do
+              BS.hPut handle bytes
+              hClose handle
+              emitCount timing "finalized_payload_materializations" 1
+              emitCount timing "finalized_payload_materialized_bytes" (fromIntegral count)
+              try (createLink temporary output) :: IO (Either IOException ()))
+          case linked of
+            Left failure | not (isAlreadyExistsError failure) -> throwIO failure
+            _ -> pure ()
+          outputStatus <- getSymbolicLinkStatus output
+          unless (isRegularFile outputStatus) $
+            throwIO (CapturedFinalizedPayloadChanged output)
+          -- A successful link installs the exact file just closed. Only a
+          -- collision introduces unknown bytes. Publication independently
+          -- verifies all output seals after the complete packet is staged.
+          case linked of
+            Right () -> pure ()
+            Left _ -> do
+              owned <- readFileAtMost output (count + 1)
+              emitCount timing "finalized_payload_validation_bytes" (fromIntegral (BS.length owned))
+              unless (owned == bytes) $
+                throwIO (CapturedFinalizedPayloadChanged output)
+        pure (output,delivery)
       pure (FinalizedModuleArtifacts units (Just (CapturedModules destination rows)) values types usage,outputs)
 
 payloadPath :: FilePath -> String -> ArtifactBytes -> FilePath

@@ -10378,7 +10378,6 @@ mod tests {
         // acquisition map, exactly as the production draft owner does. This
         // changes no roots, namespace, proof, or binding authority.
         let narrowed = ArtifactView::new(ViewDraft {
-            roots: vec![],
             selection: Arc::clone(&narrowed.lease.selection),
             inventory: inventory.clone(),
             parents: vec![Arc::clone(&full.lease)],
