@@ -738,8 +738,9 @@ impl ExtractCmd {
         self.bin_source
     }
 
-    /// Prefer this currently idle daemon instance before lazy BEGIN. Busy or
-    /// stale placement falls back to ordinary admission; active scopes stay pinned.
+    /// Prefer this daemon instance before lazy BEGIN. Eligible idle workers
+    /// come first. A pending foreground job may follow a matching foreground
+    /// worker. Stale hints are ignored and active scopes stay pinned.
     pub fn set_worker_affinity_hint(&mut self, hint: Option<CompilerWorkerLocation>) {
         self.worker_affinity_hint = hint;
     }

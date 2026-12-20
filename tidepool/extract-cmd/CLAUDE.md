@@ -114,10 +114,12 @@ timeout settle through the endpoint's existing child termination/reap owner.
 A persistent daemon runs the existing pool of pinned GHC workers. One accept
 owner checks epoch/deployment fences and routes through bounded per-slot queues.
 The lowest live slot retains the foreground reserve; preparation never occupies it.
-Foreground defaults to that slot and may spill to an idle additional slot. An
-issued optional location may prefer its matching idle worker before lazy BEGIN;
-busy, stale, retired or workload-ineligible placement immediately uses the same
-ordinary admission policy. Affinity is private execution placement, excluded from
+Foreground defaults to that slot and may spill to an idle additional slot.
+Before lazy BEGIN, a matching worker location takes priority among eligible
+idle slots. When all slots are occupied, pending foreground work may prefer
+its matching worker if it holds a foreground grant. Foreground never queues
+behind preparation. Stale, retired and ineligible hints fall back to ordinary
+admission. Affinity is private execution placement, excluded from
 compiler request semantics, correlation and artifact identity. Active and already
 accepted transactions never reroute. At most
 one foreground job waits beyond occupied workers. Every accepted connection holds

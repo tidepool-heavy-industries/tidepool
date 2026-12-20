@@ -2759,6 +2759,13 @@ impl Drop for AdmissionPermit {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotOccupancy {
+    Idle,
+    Held(CompileWorkload),
+    ForegroundWithPending,
+}
+
 /// Allocation is held from before ACCEPTED through transaction cleanup. The
 /// existing worker pool owns its release, including failed acceptance and panic.
 #[derive(Default)]
@@ -2768,7 +2775,7 @@ struct ResourceUsage {
     foreground: usize,
     cpus: usize,
     preparation_cpus: usize,
-    slots: Vec<usize>,
+    slots: Vec<SlotOccupancy>,
     instances: Vec<Option<[u8; 32]>>,
 }
 
@@ -2794,7 +2801,15 @@ impl Drop for ResourcePermit {
     fn drop(&mut self) {
         let mut usage = self.owner.usage.lock().unwrap_or_else(|p| p.into_inner());
         usage.jobs -= 1;
-        usage.slots[self.slot] -= 1;
+        // A cancelled pending send and a finished predecessor both leave
+        // exactly one foreground grant in the slot.
+        usage.slots[self.slot] = match usage.slots[self.slot] {
+            SlotOccupancy::ForegroundWithPending => {
+                SlotOccupancy::Held(CompileWorkload::Foreground)
+            }
+            SlotOccupancy::Held(_) => SlotOccupancy::Idle,
+            SlotOccupancy::Idle => unreachable!("released an idle compiler slot"),
+        };
         usage.cpus -= self.grant.capabilities as usize;
         match self.workload {
             CompileWorkload::Foreground => usage.foreground -= 1,
@@ -2838,7 +2853,7 @@ impl ResourceAdmission {
     ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             usage: Mutex::new(ResourceUsage {
-                slots: vec![0; workers],
+                slots: vec![SlotOccupancy::Idle; workers],
                 instances: vec![None; workers],
                 ..ResourceUsage::default()
             }),
@@ -2922,35 +2937,38 @@ impl ResourceAdmission {
         if usage.jobs >= live_workers + 1 {
             return None;
         }
+        let eligible =
+            |slot| live(slot) && (workload == CompileWorkload::Foreground || slot != reserved_slot);
         let preferred = hint.and_then(|hint| {
             usize::try_from(hint.slot()).ok().filter(|&slot| {
                 slot < workers
-                    && live(slot)
-                    && usage.slots[slot] == 0
+                    && eligible(slot)
                     && usage.instances[slot].as_ref() == Some(hint.instance())
-                    && (workload == CompileWorkload::Foreground || slot != reserved_slot)
             })
         });
-        let slot = if let Some(slot) = preferred {
-            slot
+        let choose = |occupancy| {
+            preferred
+                .filter(|&slot| usage.slots[slot] == occupancy)
+                .or_else(|| {
+                    (0..workers).find(|&slot| eligible(slot) && usage.slots[slot] == occupancy)
+                })
+        };
+        // Never wait while an eligible worker is idle. Under saturation the
+        // single pending foreground grant may follow its warm worker, but
+        // cannot put foreground work behind a preparation transaction.
+        // Retirement can change the live count during selection, so check
+        // for an outstanding queue grant under the same lock as issuance.
+        let (slot, occupancy) = if let Some(slot) = choose(SlotOccupancy::Idle) {
+            (slot, SlotOccupancy::Held(workload))
+        } else if workload == CompileWorkload::Foreground
+            && !usage.slots.contains(&SlotOccupancy::ForegroundWithPending)
+        {
+            (
+                choose(SlotOccupancy::Held(CompileWorkload::Foreground))?,
+                SlotOccupancy::ForegroundWithPending,
+            )
         } else {
-            match workload {
-                CompileWorkload::Foreground => {
-                    if usage.slots[reserved_slot] == 0 {
-                        reserved_slot
-                    } else if let Some(slot) = (0..workers)
-                        .find(|&slot| live(slot) && slot != reserved_slot && usage.slots[slot] == 0)
-                    {
-                        slot
-                    } else if usage.slots[reserved_slot] == 1 {
-                        reserved_slot
-                    } else {
-                        return None;
-                    }
-                }
-                CompileWorkload::Preparation => (0..workers)
-                    .find(|&slot| live(slot) && slot != reserved_slot && usage.slots[slot] == 0)?,
-            }
+            return None;
         };
         let resident: u64 = self
             .worker_rss
@@ -2996,7 +3014,7 @@ impl ResourceAdmission {
             capabilities: cpus as u32,
         };
         usage.jobs += 1;
-        usage.slots[slot] += 1;
+        usage.slots[slot] = occupancy;
         usage.cpus += cpus;
         match workload {
             CompileWorkload::Foreground => usage.foreground += 1,
@@ -3284,9 +3302,8 @@ fn serve_workers(
     let consumed_worker = prepared.consumed_worker_identity();
     listener.set_nonblocking(true).map_err(FrontendError::Io)?;
     // The accept owner routes to the existing pool's bounded slot queues.
-    // The lowest live slot retains the foreground reserve. Idle affinity may
-    // select another eligible slot; preparation never consumes that reserve.
-    // Resource permits allow at most one pending foreground job globally.
+    // Preparation never consumes the lowest live slot. Resource permits
+    // allow at most one pending foreground job across all slot queues.
     let (job_txs, job_rxs): (Vec<_>, Vec<_>) = (0..worker_count)
         .map(|_| std::sync::mpsc::sync_channel::<PendingJob>(1))
         .unzip();
@@ -5770,7 +5787,7 @@ mod tests {
     }
 
     #[test]
-    fn affinity_prefers_only_matching_idle_eligible_instances() {
+    fn affinity_prefers_matching_idle_workers_before_queueing() {
         let resources = ResourceAdmission::with_limits(3, 10 * WARM_WORKER_MB, 2, 4);
         let capacity = admission_capacity(16, 10 * WARM_WORKER_MB);
         for (slot, instance) in [[1; 32], [2; 32], [3; 32]].into_iter().enumerate() {
@@ -5816,6 +5833,53 @@ mod tests {
             .unwrap();
         assert_eq!(foreground.slot, 0);
         assert_eq!(foreground.grant.jobs, 2);
+    }
+
+    #[test]
+    fn pending_affinity_requires_a_live_foreground_instance_and_one_global_grant() {
+        let resources = ResourceAdmission::new(3, 3 * WARM_WORKER_MB);
+        let capacity = admission_capacity(16, 3 * WARM_WORKER_MB);
+        for slot in 0..3 {
+            resources.observe_worker(slot, [slot as u8; 32]);
+        }
+        let first = resources
+            .acquire_with_capacity(CompileWorkload::Foreground, capacity)
+            .unwrap();
+        let spill = resources
+            .acquire_with_capacity(CompileWorkload::Foreground, capacity)
+            .unwrap();
+        let preparation = resources
+            .acquire_with_capacity(CompileWorkload::Preparation, capacity)
+            .unwrap();
+        assert_eq!((first.slot, spill.slot, preparation.slot), (0, 1, 2));
+        let queued = |slot, instance| {
+            let hint = crate::CompilerWorkerLocation::started([7; 32], slot, [instance; 32]);
+            resources.acquire_with_affinity(CompileWorkload::Foreground, capacity, Some(&hint))
+        };
+        assert_eq!(queued(1, 99).unwrap().slot, 0, "stale instance");
+        assert_eq!(
+            queued(2, 2).unwrap().slot,
+            0,
+            "never wait behind preparation"
+        );
+        let pending = queued(1, 1).unwrap();
+        assert_eq!(pending.slot, 1);
+        assert_eq!(pending.grant, spill.grant);
+        assert!(queued(0, 0).is_none(), "one pending grant across all slots");
+        drop(first);
+        let available = queued(1, 1).unwrap();
+        assert_eq!(
+            available.slot, 0,
+            "the pending job cannot strand an idle worker"
+        );
+        drop(spill);
+        assert_eq!(
+            queued(1, 1).unwrap().slot,
+            1,
+            "predecessor release restores queue capacity"
+        );
+        drop((pending, preparation, available));
+        assert_eq!(resources.usage.lock().unwrap().jobs, 0);
     }
 
     #[test]
@@ -6014,13 +6078,18 @@ mod tests {
             // preserves explicit acquisition/release operations and logical handles.
             let resources = ResourceAdmission::with_limits(workers, workers as u64 * WARM_WORKER_MB, foreground_jobs, preparation_jobs);
             let capacity = admission_capacity(cpus, workers as u64 * WARM_WORKER_MB);
+            for slot in 0..workers {
+                resources.observe_worker(slot, [slot as u8; 32]);
+            }
             let mut held: Vec<ResourcePermit> = Vec::new();
             for (operation, index) in history {
                 match operation {
                     0 if !held.is_empty() => { held.remove(index % held.len()); },
                     1 | 2 => {
                         let workload = if operation == 1 { CompileWorkload::Foreground } else { CompileWorkload::Preparation };
-                        if let Some(permit) = resources.acquire_with_capacity(workload, capacity) { held.push(permit); }
+                        let slot = index % workers;
+                        let hint = (index < 6).then(|| crate::CompilerWorkerLocation::started([7; 32], slot as u32, [slot as u8; 32]));
+                        if let Some(permit) = resources.acquire_with_affinity(workload, capacity, hint.as_ref()) { held.push(permit); }
                     }
                     _ => {},
                 }
@@ -6045,8 +6114,15 @@ mod tests {
                     proptest::prop_assert_eq!(foreground.grant.capabilities as usize, cpus.min(foreground_jobs));
                     drop(foreground);
                 }
-                let mut slots = vec![0; workers];
-                for permit in &held { slots[permit.slot] += 1; }
+                let mut slots = vec![Vec::new(); workers];
+                for permit in &held { slots[permit.slot].push(permit.workload); }
+                proptest::prop_assert!(slots.iter().filter(|slot| slot.len() > 1).count() <= 1);
+                let slots: Vec<_> = slots.iter().map(|slot| match slot.as_slice() {
+                    [] => SlotOccupancy::Idle,
+                    [workload] => SlotOccupancy::Held(*workload),
+                    [CompileWorkload::Foreground, CompileWorkload::Foreground] => SlotOccupancy::ForegroundWithPending,
+                    _ => panic!("invalid compiler slot occupancy: {slot:?}"),
+                }).collect();
                 let actual = resources.usage.lock().unwrap();
                 proptest::prop_assert_eq!(actual.cpus, used);
                 proptest::prop_assert_eq!(actual.preparation_cpus, preparation_cpus);
@@ -6058,7 +6134,7 @@ mod tests {
             drop(held);
             let actual = resources.usage.lock().unwrap();
             proptest::prop_assert_eq!((actual.cpus, actual.preparation_cpus, actual.jobs), (0, 0, 0));
-            proptest::prop_assert!(actual.slots.iter().all(|used| *used == 0));
+            proptest::prop_assert!(actual.slots.iter().all(|used| *used == SlotOccupancy::Idle));
         }
     }
 
@@ -6115,7 +6191,7 @@ mod tests {
             {
                 let usage = resources.usage.lock().unwrap();
                 assert_eq!((usage.jobs, usage.cpus, usage.preparation_cpus), (0, 0, 0));
-                assert!(usage.slots.iter().all(|used| *used == 0));
+                assert!(usage.slots.iter().all(|used| *used == SlotOccupancy::Idle));
             }
             let foreground = resources
                 .acquire_with_capacity(CompileWorkload::Foreground, capacity)
@@ -7150,7 +7226,7 @@ mod tests {
                 drop(receivers);
                 let usage = resources.usage.lock().unwrap();
                 assert_eq!((usage.jobs, usage.foreground, usage.cpus), (0, 0, 0));
-                assert!(usage.slots.iter().all(|held| *held == 0));
+                assert!(usage.slots.iter().all(|held| *held == SlotOccupancy::Idle));
             });
             let events = trace
                 .text()
@@ -10791,49 +10867,45 @@ fn main() {{
             );
             let spill_location = spill.worker_location().unwrap().clone();
             assert_eq!((first_location.slot(), spill_location.slot()), (0, 1));
+            let mut queued = begin_transaction_for_workload_with_hint(
+                &socket,
+                &binding.epoch,
+                CompileWorkload::Foreground,
+                None,
+                Some(&spill_location),
+            )
+            .unwrap();
+            let accepted = queued.admission_id;
+            assert!(queued.worker_location().is_none());
+            end_transaction(&mut first).unwrap();
+            await_release(first.admission_id);
+            // Slot 0 is now idle. The previously accepted job still belongs
+            // to the hinted slot and retains its original CPU grant.
+            queued.stream.set_nonblocking(true).unwrap();
+            assert_eq!(
+                queued.stream.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            queued.stream.set_nonblocking(false).unwrap();
+            end_transaction(&mut spill).unwrap();
+            await_release(spill.admission_id);
+            assert!(
+                execute_test_transaction_request(&mut queued, dir.path(), &argv)
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            assert_eq!(queued.admission_id, accepted);
+            let actual = queued.worker_location().unwrap();
+            assert_eq!(actual.slot(), spill_location.slot());
+            assert_eq!(
+                actual.instance() != spill_location.instance(),
+                rotate,
+                "queued execution reports the instance that actually started"
+            );
+            end_transaction(&mut queued).unwrap();
+            await_release(queued.admission_id);
             if rotate {
-                let mut queued = begin_transaction_for_workload_with_hint(
-                    &socket,
-                    &binding.epoch,
-                    CompileWorkload::Foreground,
-                    None,
-                    Some(&spill_location),
-                )
-                .unwrap();
-                let accepted = queued.admission_id;
-                assert!(queued.worker_location().is_none());
-                end_transaction(&mut spill).unwrap();
-                await_release(spill.admission_id);
-                // Slot 1 becomes idle while this already accepted transaction
-                // retains the original slot-0 queue and its fixed CPU grant.
-                queued.stream.set_nonblocking(true).unwrap();
-                assert_eq!(
-                    queued.stream.read(&mut [0]).unwrap_err().kind(),
-                    io::ErrorKind::WouldBlock
-                );
-                queued.stream.set_nonblocking(false).unwrap();
-                end_transaction(&mut first).unwrap();
-                await_release(first.admission_id);
-                assert!(
-                    execute_test_transaction_request(&mut queued, dir.path(), &argv)
-                        .unwrap()
-                        .status
-                        .success()
-                );
-                assert_eq!(queued.admission_id, accepted);
-                let actual = queued.worker_location().unwrap();
-                assert_eq!(
-                    actual.slot(),
-                    0,
-                    "accepted work cannot reroute to the now idle hinted slot"
-                );
-                assert_ne!(
-                    actual.instance(),
-                    first_location.instance(),
-                    "queued execution observes the replacement instance after rotation"
-                );
-                end_transaction(&mut queued).unwrap();
-                await_release(queued.admission_id);
                 let mut stale = begin_transaction_for_workload_with_hint(
                     &socket,
                     &binding.epoch,
@@ -10855,10 +10927,6 @@ fn main() {{
                 );
                 end_transaction(&mut stale).unwrap();
             } else {
-                end_transaction(&mut spill).unwrap();
-                await_release(spill.admission_id);
-                end_transaction(&mut first).unwrap();
-                await_release(first.admission_id);
                 let mut preferred = begin_transaction_for_workload_with_hint(
                     &socket,
                     &binding.epoch,
