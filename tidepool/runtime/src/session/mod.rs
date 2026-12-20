@@ -839,7 +839,7 @@ pub struct PublicManifestBase {
     write_ids: Vec<SessionVarId>,
     source_keys: Vec<SourceLeaseKey>,
     final_bindings: Vec<(String, SessionVarId)>,
-    final_source_instances: Vec<recovery::RecoveryPublicSourceInstance>,
+    final_source_instances: recovery::RecoverySourceInstances,
 }
 
 #[derive(Clone)]
@@ -867,12 +867,14 @@ impl CertifiedPublication {
         }
     }
     pub fn stage(self) -> Result<StagedPublicManifest, SessionError> {
-        let mut ticket = match &self {
-            Self::Bindings(base) => base.clone().stage_materialized(None, &[])?,
-            Self::Declarations(accepted) => accepted.stage_materialized()?,
-        };
-        ticket.certified = self;
-        Ok(ticket)
+        match self {
+            Self::Bindings(base) => base.stage_materialized(None, &[]),
+            Self::Declarations(accepted) => {
+                let mut ticket = accepted.stage_materialized()?;
+                ticket.certified = Self::Declarations(accepted);
+                Ok(ticket)
+            }
+        }
     }
 }
 
@@ -1535,7 +1537,7 @@ impl SessionLib {
         write_ids: Vec<SessionVarId>,
         source_keys: Vec<SourceLeaseKey>,
         final_bindings: Vec<(String, SessionVarId)>,
-        final_source_instances: Vec<recovery::RecoveryPublicSourceInstance>,
+        final_source_instances: recovery::RecoverySourceInstances,
     ) -> Result<PublicManifestBase, SessionError> {
         let state = self
             .durable_graph

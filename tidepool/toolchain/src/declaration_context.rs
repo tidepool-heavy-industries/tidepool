@@ -3612,6 +3612,9 @@ enum NativeRootDemand<'a> {
 
 #[derive(Clone)]
 struct SelectedNativeInputs {
+    /// A preview can render through one historical body while the retained
+    /// inventory still owns competing bodies for future requests.
+    preview_originals: Option<Arc<BTreeSet<ArtifactId>>>,
     availability: RequestNativeAvailability,
     advertised: AdvertisedNativeOriginals,
     /// Exact recorded dependency groups that supply no direct compiler binding.
@@ -5077,6 +5080,7 @@ impl RequestCompilerInputs {
             cold: Arc::clone(self),
             demand,
             native_selection: SelectedNativeInputs {
+                preview_originals: None,
                 availability,
                 advertised: AdvertisedNativeOriginals(Arc::new(advertised.into_iter().collect())),
                 historical: RequestNativeAvailability::default(),
@@ -5681,9 +5685,29 @@ impl NativeCompilerTransport {
                 availability = reachable;
             }
         }
+        // A selected group can require its exact carrier without exposing
+        // that carrier as a direct Original in the compiler namespace.
+        let preview_originals = preview.then(|| {
+            Arc::new(
+                availability
+                    .0
+                    .keys()
+                    .copied()
+                    .chain(
+                        compiler
+                            .metadata
+                            .retained
+                            .selected_native_groups
+                            .iter()
+                            .map(|key| key.artifact),
+                    )
+                    .collect(),
+            )
+        });
         Ok(Self {
             inputs,
             selected_native: SelectedNativeInputs {
+                preview_originals,
                 availability,
                 advertised,
                 historical,
@@ -11053,6 +11077,7 @@ pub(crate) struct OriginalSourceMembershipBasis(OriginalSourceMembershipOwner);
 
 #[derive(Clone)]
 enum OriginalSourceMembershipOwner {
+    Preview(std::sync::Weak<BTreeSet<ArtifactId>>),
     Exact(std::sync::Weak<crate::artifact_inventory::RetainedArtifactMetadata>),
     World(std::sync::Weak<imbl::OrdMap<ArtifactId, Arc<NativeTransportAvailability>>>),
 }
@@ -11060,6 +11085,10 @@ enum OriginalSourceMembershipOwner {
 impl OriginalSourceMembershipBasis {
     pub(crate) fn same_owner(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
+            (
+                OriginalSourceMembershipOwner::Preview(left),
+                OriginalSourceMembershipOwner::Preview(right),
+            ) => std::sync::Weak::ptr_eq(left, right),
             (
                 OriginalSourceMembershipOwner::Exact(left),
                 OriginalSourceMembershipOwner::Exact(right),
@@ -11183,7 +11212,49 @@ impl ProductNativeInputs<'_> {
     }
 }
 
+/// The membership index and its reuse key must describe the same census.
+/// Narrowing Original carriers does not remove TYPE or package evidence.
+#[derive(Clone, Copy)]
+struct ExactOriginalMembership<'a> {
+    metadata: &'a CompilerArtifactMetadata,
+    preview: Option<&'a Arc<BTreeSet<ArtifactId>>>,
+}
+
+impl<'a> ExactOriginalMembership<'a> {
+    fn entries(self) -> impl Iterator<Item = &'a Arc<ArtifactEntry>> {
+        self.metadata
+            .retained
+            .artifacts
+            .values()
+            .filter(move |entry| {
+                self.preview.is_none_or(|ids| {
+                    !matches!(&entry.payload, ArtifactPayload::Original(_))
+                        || ids.contains(&entry.descriptor.id)
+                })
+            })
+    }
+
+    fn basis(self) -> OriginalSourceMembershipBasis {
+        match self.preview {
+            Some(ids) => OriginalSourceMembershipBasis(OriginalSourceMembershipOwner::Preview(
+                Arc::downgrade(ids),
+            )),
+            None => self.metadata.original_source_membership_basis(),
+        }
+    }
+}
+
 impl<'a> ProductCompilerInputs<'a> {
+    fn exact_original_membership(&self) -> ExactOriginalMembership<'a> {
+        ExactOriginalMembership {
+            metadata: self.metadata,
+            preview: match self.native_selection {
+                ProductNativeInputs::Selected(selected) => selected.preview_originals.as_ref(),
+                ProductNativeInputs::Candidates(_) => None,
+            },
+        }
+    }
+
     pub(crate) fn from_exact(inputs: &'a RequestCompilerInputs) -> Self {
         Self {
             source_support: Arc::clone(&inputs.source_support),
@@ -11960,7 +12031,7 @@ impl<'a> ExactProductAdmission<'a> {
     pub(crate) fn retained_product_entries(&self) -> impl Iterator<Item = &Arc<ArtifactEntry>> {
         let exact = match self.compilation_binding {
             ProductCompilationBinding::Exact(_) => {
-                Some(self.facts.compiler.metadata.retained.artifacts.values())
+                Some(self.facts.compiler.exact_original_membership().entries())
             }
             ProductCompilationBinding::World(_) => None,
         };
@@ -12008,9 +12079,7 @@ impl<'a> ExactProductAdmission<'a> {
     > {
         let compiler = &self.facts.compiler;
         let basis = match self.compilation_binding {
-            ProductCompilationBinding::Exact(_) => {
-                compiler.metadata.original_source_membership_basis()
-            }
+            ProductCompilationBinding::Exact(_) => compiler.exact_original_membership().basis(),
             ProductCompilationBinding::World(_) => {
                 OriginalSourceMembershipBasis(OriginalSourceMembershipOwner::World(Arc::downgrade(
                     &compiler.native_selection.availability().0,
@@ -15408,13 +15477,10 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
             continuation.prepare_stage_inputs(program, &self.binding.stage, validation)?;
         timing.advance("products_decode");
         let outputs = self.binding.stage.outputs();
-        let stage_root = program.directory().path().join(
-            outputs
-                .source_receipt()
-                .relative()
-                .parent()
-                .ok_or_else(|| failure("World stage source output has no namespace"))?,
-        );
+        let payloads =
+            crate::certified_products::FinalizationSource::world(program, &self.binding.stage)
+                .map_err(compiler_evidence_failure)?;
+        let stage_root = payloads.root();
         validation
             .record_captured_bytes(&self.package_imports_path, &self.package_imports)
             .map_err(|error| failure(error.to_string()))?;
@@ -15430,7 +15496,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
                     program,
                     outputs.certified_products().relative(),
                 )?,
-                &stage_root,
+                stage_root,
                 raw,
                 &prepared.prior,
             )
@@ -15540,7 +15606,7 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
             inputs.stage_primary.inputs().compiler_source_support(),
             original_inputs,
             admission,
-            &stage_root,
+            &payloads,
             program.producer_identity_bytes(),
             &self.aliases,
             authored.as_ref(),
@@ -15710,7 +15776,7 @@ fn world_source_digest(value: &Value) -> Result<[u8; 32], CompileError> {
     }
 }
 
-fn captured_world_source_file(
+pub(crate) fn captured_world_source_file(
     name: &str,
     digest: [u8; 32],
     common_files: &BTreeMap<PathBuf, [u8; 32]>,

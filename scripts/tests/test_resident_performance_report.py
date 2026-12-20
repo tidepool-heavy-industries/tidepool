@@ -16,6 +16,8 @@ SPEC = importlib.util.spec_from_file_location(
 )
 WORKLOAD_PATH = Path(__file__).resolve().parents[2] / "exomonad/host/src/actor_host/m1_warm_cell_workloads.json"
 WORKLOADS = json.loads(WORKLOAD_PATH.read_bytes())
+DISTINCT_PATH = WORKLOAD_PATH.with_name("m1_distinct_actor_workloads.json")
+DISTINCT_CELLS = json.loads(DISTINCT_PATH.read_bytes())
 REPORT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(REPORT)
 
@@ -66,6 +68,7 @@ class ResidentPerformanceReport(unittest.TestCase):
             'bridge/haskell/src/Tidepool/Support.hs': b'module Tidepool.Support where\nsupport = pure ()\n',
             'build/testing/ghc_source_options.py': helper_bytes,
             REPORT.WORKLOAD_PATH: WORKLOAD_PATH.read_bytes(),
+            DISTINCT_PATH.relative_to(Path(__file__).resolve().parents[2]).as_posix(): DISTINCT_PATH.read_bytes(),
         }
         source_entries = []
         with tarfile.open(archive, 'w') as retained:
@@ -1037,6 +1040,43 @@ class ResidentPerformanceReport(unittest.TestCase):
         self.assertEqual(REPORT.analyze_actors(rows, events, manifest)["status"], "measured")
         self.assertEqual(REPORT.analyze_actors(rows[:-1], events, manifest)["status"], "invalid")
         rows[-1]["operation_id"]["origin"] = rows[0]["operation_id"]["origin"]
+        self.assertEqual(REPORT.analyze_actors(rows, events, manifest)["status"], "invalid")
+
+    def test_eight_distinct_actor_waves_bind_sources_and_elapsed_time(self):
+        rows, events, manifest = self.actor_fixture()
+        waves = [DISTINCT_CELLS[i:i + 8] for i in range(0, len(DISTINCT_CELLS), 8)]
+        self.assertEqual(len(waves), 11)
+        self.assertEqual(len({c["source"] for c in DISTINCT_CELLS}), 88)
+        for wave in waves:
+            self.assertEqual(len({c["expected"] for c in wave}), 8)
+        for row in rows:
+            cell = waves[1 + row["sequence"]][row["actor_index"]]
+            row.update({k: cell[k] for k in ("workload", "source", "source_digest")})
+            row.update(composition="engine-store-eight-actor-distinct",
+                       wave_elapsed_ns=(row["sequence"] + 1) * 1_000_000)
+        result = REPORT.analyze_actors(rows[::-1], events, manifest)
+        self.assertEqual(result["status"], "measured", result["evidence_problems"])
+        self.assertEqual(result["wave_total_ms"], 55)
+        self.assertEqual(result["wave_p95_ms"], 10)
+        for alteration in ({"wave_elapsed_ns": None}, {"wave_elapsed_ns": 1_000_001},
+                           {"composition": "engine-store-eight-actor"},
+                           {k: rows[10][k] for k in ("workload", "source", "source_digest")}):
+            with self.subTest(alteration=alteration):
+                changed = [dict(rows[0], **alteration), *rows[1:]]
+                self.assertEqual(REPORT.analyze_actors(changed, events, manifest)["status"], "invalid")
+        for row in rows:
+            del row["wave_elapsed_ns"]
+        self.assertEqual(REPORT.analyze_actors(rows, events, manifest)["status"], "invalid")
+
+    def test_actor_wave_clock_covers_every_operation_or_is_absent_from_legacy_runs(self):
+        rows, events, manifest = self.actor_fixture()
+        legacy = REPORT.analyze_actors(rows, events, manifest)
+        self.assertEqual(legacy["status"], "measured")
+        self.assertIsNone(legacy["wave_total_ms"])
+        rows[1]["wave_elapsed_ns"] = 100
+        self.assertEqual(REPORT.analyze_actors(rows, events, manifest)["status"], "invalid")
+        for row in rows:
+            row["wave_elapsed_ns"] = 99
         self.assertEqual(REPORT.analyze_actors(rows, events, manifest)["status"], "invalid")
 
     def test_heap_gauges_distinguish_no_collection_from_zero_live_bytes(self):

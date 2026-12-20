@@ -2943,7 +2943,7 @@ fn seal_turn_outputs_with_validation(
         ordinary_receipt,
         fresh_products,
         &source_admission,
-        output_dir,
+        &certified_products::FinalizationSource::directory(output_dir),
         &offer.producer,
         &offer.include,
         None,
@@ -4721,7 +4721,7 @@ fn compile_invocation_inner(
                 &receipt,
                 &fresh_products,
                 &source_admission,
-                output_owner.path(),
+                &certified_products::FinalizationSource::directory(output_owner.path()),
                 &producer,
                 inv.include,
                 authored,
@@ -8019,6 +8019,22 @@ mod module_product_tests {
                             );
                         assert!(contributions >= 2,
                             "real mixed World must exercise multiple native contributions: {contributions}");
+                    }
+                    if !mixed && !declaration_only && !cancel_after_end {
+                        // Once the response is captured, finalization must not
+                        // depend on the scratch paths remaining readable.
+                        let mut removed = 0;
+                        for path in checked.common_files().keys() {
+                            if path
+                                .to_str()
+                                .is_some_and(|name| name.ends_with(".finalized.core"))
+                            {
+                                std::fs::remove_file(checked.directory().path().join(path))
+                                    .unwrap();
+                                removed += 1;
+                            }
+                        }
+                        assert!(removed > 0, "requires a genuine finalized Core output");
                     }
                     let prepared = prepare_world_cell_program(Arc::clone(&checked))?;
                     Ok::<_, CompileError>((prepared, checked, origin))

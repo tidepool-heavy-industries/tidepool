@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use cid::Cid;
-use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
+use fvm_ipld_blockstore::Blockstore;
+#[cfg(test)]
+use fvm_ipld_blockstore::MemoryBlockstore;
 use fvm_ipld_encoding::DAG_CBOR;
 use fvm_ipld_hamt::{BytesKey, Config, Hamt};
 use imbl::{ordmap::DiffItem, OrdMap};
@@ -323,6 +325,15 @@ impl IssuedBlock {
 }
 
 impl StagedBlocks {
+    // Materializer::finish sorts once. Every frontier can borrow this index
+    // without rebuilding a map of all staged blocks, including unreachable ones.
+    fn bytes(&self, cid: &Cid) -> Result<&Arc<[u8]>, SnapshotError> {
+        self.blocks
+            .binary_search_by(|(key, _)| key.cmp(cid))
+            .map(|index| &self.blocks[index].1)
+            .map_err(|_| SnapshotError::MissingBlock(*cid))
+    }
+
     fn issued_children(
         &self,
         cid: &Cid,
@@ -440,15 +451,10 @@ impl ReachableBlocks {
             unchanged.work = FrontierWork::default();
             return Ok(unchanged);
         }
-        let pending = staged
-            .blocks
-            .iter()
-            .map(|(cid, bytes)| (*cid, bytes))
-            .collect::<std::collections::BTreeMap<_, _>>();
         let mut next = self.clone();
         next.work = FrontierWork::default();
         for root in &roots {
-            next.retain(*root, &pending, staged)?;
+            next.retain(*root, staged)?;
         }
         for root in &self.roots {
             next.release(*root)?;
@@ -562,13 +568,7 @@ impl ReachableBlocks {
                 work.reused_bytes += block.bytes.len() as u64;
                 (Arc::clone(&block.bytes), Arc::clone(&block.children))
             } else {
-                // Staged packets are sorted by Materializer::finish. A keyed
-                // search avoids constructing a census of unrelated staged blocks.
-                let index = staged
-                    .blocks
-                    .binary_search_by_key(&cid, |(key, _)| *key)
-                    .map_err(|_| SnapshotError::MissingBlock(cid))?;
-                let bytes = &staged.blocks[index].1;
+                let bytes = staged.bytes(&cid)?;
                 if bytes.len() > operation.limits().max_bytes {
                     return Err(tidepool_repr::execution_schema::ParseError::ByteLimit {
                         limit: operation.limits().max_bytes,
@@ -614,12 +614,7 @@ impl ReachableBlocks {
         Ok((next, work))
     }
 
-    fn retain(
-        &mut self,
-        cid: Cid,
-        staged: &std::collections::BTreeMap<Cid, &Arc<[u8]>>,
-        packet: &StagedBlocks,
-    ) -> Result<(), SnapshotError> {
+    fn retain(&mut self, cid: Cid, packet: &StagedBlocks) -> Result<(), SnapshotError> {
         self.work.link_visits = self.work.link_visits.saturating_add(1);
         if let Some(block) = self.blocks.get_mut(&cid) {
             block.incoming = block
@@ -628,22 +623,18 @@ impl ReachableBlocks {
                 .ok_or_else(|| malformed("snapshot block reference overflow"))?;
             return Ok(());
         }
-        let bytes = staged.get(&cid).ok_or(SnapshotError::MissingBlock(cid))?;
+        let bytes = packet.bytes(&cid)?;
         let children = if let Some(children) = packet.issued_children(&cid, bytes, &mut self.work) {
             children
         } else {
             self.work.record_verify(bytes.len());
             verify_block(&cid, bytes)?;
             self.work.record_decode(bytes.len());
-            let value: ciborium::value::Value =
-                ciborium::de::from_reader(&bytes[..]).map_err(malformed)?;
-            let mut children = Vec::new();
-            snapshot_links(&value, &mut children)?;
-            children.into()
+            SnapshotLinks::decode(bytes)?.into()
         };
         // Preserve edge multiplicity, including identical child CIDs.
         for child in children.iter() {
-            self.retain(*child, staged, packet)?;
+            self.retain(*child, packet)?;
         }
         self.blocks.insert(
             cid,
@@ -684,6 +675,95 @@ impl Blockstore for ReachableBlocks {
     }
 }
 
+/// New HAMT blocks only need their ordered outgoing links. Drive the DAG-CBOR
+/// decoder directly so scalar keys and inline values never form a second tree.
+/// Budgeted projections still use InventoryOperation::decode_value.
+#[derive(Default)]
+struct SnapshotLinks(Vec<Cid>);
+
+impl SnapshotLinks {
+    fn decode(bytes: &[u8]) -> Result<Vec<Cid>, SnapshotError> {
+        if let Ok(links) = fvm_ipld_encoding::from_slice::<Self>(bytes) {
+            return Ok(links.0);
+        }
+        // Preserve the existing CBOR reader's acceptance and errors for older
+        // encodings outside the DAG-CBOR decoder's subset.
+        let value = ciborium::de::from_reader(bytes).map_err(malformed)?;
+        let mut links = Vec::new();
+        snapshot_links(&value, &mut links)?;
+        Ok(links)
+    }
+}
+
+impl<'de> Deserialize<'de> for SnapshotLinks {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        let mut links = Self::default();
+        decoder.deserialize_any(&mut links)?;
+        Ok(links)
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for &mut SnapshotLinks {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
+        decoder.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for &mut SnapshotLinks {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a DAG-CBOR snapshot block")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(&mut *self)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_key_seed(&mut *self)?.is_some() {
+            map.next_value_seed(&mut *self)?;
+        }
+        Ok(())
+    }
+
+    fn visit_newtype_struct<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
+        // In DAG-CBOR only tag 42 enters this method. The decoder requires
+        // a byte string with the identity prefix and strips that prefix.
+        self.0
+            .push(decoder.deserialize_bytes(cid::serde::BytesToCidVisitor)?);
+        Ok(())
+    }
+
+    fn visit_bytes<E>(self, _: &[u8]) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i128<E>(self, _: i128) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+}
+
 fn snapshot_links(
     value: &ciborium::value::Value,
     links: &mut Vec<Cid>,
@@ -721,7 +801,7 @@ fn snapshot_links(
 /// or publication attempt requires a fresh materializer and authentication.
 pub struct Materializer<'a, BS: Blockstore> {
     base: &'a BS,
-    pending: MemoryBlockstore,
+    pending: RefCell<std::collections::HashMap<Cid, Arc<[u8]>>>,
     changed_entries: u64,
     offered_bytes: Cell<u64>,
     serialized_bytes: Cell<u64>,
@@ -755,7 +835,7 @@ impl<'a, BS: Blockstore> Materializer<'a, BS> {
         });
         Self {
             base,
-            pending: MemoryBlockstore::new(),
+            pending: RefCell::default(),
             changed_entries: 0,
             offered_bytes: Cell::new(0),
             serialized_bytes: Cell::new(0),
@@ -876,27 +956,13 @@ impl<'a, BS: Blockstore> Materializer<'a, BS> {
     }
 
     pub fn finish(self) -> Result<StagedBlocks, SnapshotError> {
-        struct Collector<'a> {
-            blocks: RefCell<Vec<(Cid, Arc<[u8]>)>>,
-            issued_blocks: &'a std::collections::BTreeMap<Cid, IssuedBlock>,
-        }
-        impl Blockstore for Collector<'_> {
-            fn get(&self, _: &Cid) -> anyhow::Result<Option<Vec<u8>>> {
-                Ok(None)
-            }
-            fn put_keyed(&self, cid: &Cid, bytes: &[u8]) -> anyhow::Result<()> {
-                if !self.issued_blocks.contains_key(cid) {
-                    self.blocks.borrow_mut().push((*cid, Arc::from(bytes)));
-                }
-                Ok(())
-            }
-        }
-        let collected = Collector {
-            blocks: RefCell::new(Vec::new()),
-            issued_blocks: &self.issued_blocks,
-        };
-        self.pending.copy_to(&collected).map_err(storage_error)?;
-        let mut blocks = collected.blocks.into_inner();
+        // Keep the same allocation from put_keyed through frontier publication.
+        let mut blocks = self
+            .pending
+            .into_inner()
+            .into_iter()
+            .filter(|(cid, _)| !self.issued_blocks.contains_key(cid))
+            .collect::<Vec<_>>();
         blocks.extend(
             self.issued_blocks
                 .iter()
@@ -924,8 +990,8 @@ impl<BS: Blockstore> Blockstore for Materializer<'_, BS> {
         if let Some(block) = self.issued_blocks.get(cid) {
             return Ok(Some(block.bytes().to_vec()));
         }
-        match self.pending.get(cid)? {
-            Some(bytes) => Ok(Some(bytes)),
+        match self.pending.borrow().get(cid) {
+            Some(bytes) => Ok(Some(bytes.to_vec())),
             None => {
                 let bytes = self
                     .base
@@ -948,7 +1014,7 @@ impl<BS: Blockstore> Blockstore for Materializer<'_, BS> {
             verify_block(cid, &existing)?;
             return Ok(());
         }
-        self.pending.put_keyed(cid, bytes).map_err(storage_error)?;
+        self.pending.borrow_mut().insert(*cid, Arc::from(bytes));
         Ok(())
     }
 }
@@ -3779,6 +3845,48 @@ mod projection_tests {
     use super::*;
     use std::collections::BTreeMap;
     use tidepool_repr::execution_schema::{InventoryDecodeLimits, InventoryOperation};
+
+    #[test]
+    fn staged_frontier_borrows_bytes_and_streams_ordered_links() {
+        let empty = ReachableBlocks::default();
+        let mut writer = Materializer::new(&empty);
+        let a = writer.materialize_value(&1u64).unwrap();
+        let b = writer.materialize_value(&2u64).unwrap();
+        // An opaque HAMT key containing a complete encoded link is not an edge.
+        let opaque = BytesKey(fvm_ipld_encoding::to_vec(&b).unwrap());
+        let root = writer
+            .materialize_value(&(
+                opaque,
+                BTreeMap::from([("row", [a, b, a])]),
+                None::<bool>,
+                -2i64,
+            ))
+            .unwrap();
+        let bytes = Arc::clone(&writer.pending.borrow()[&root]);
+        let mut expected = Vec::new();
+        snapshot_links(
+            &ciborium::de::from_reader(&bytes[..]).unwrap(),
+            &mut expected,
+        )
+        .unwrap();
+        assert_eq!(expected, [a, b, a]);
+        assert_eq!(
+            fvm_ipld_encoding::from_slice::<SnapshotLinks>(&bytes)
+                .unwrap()
+                .0,
+            expected
+        );
+        let packet = writer.finish().unwrap();
+        let frontier = empty.replace_roots(&packet, vec![root]).unwrap();
+        assert!(Arc::ptr_eq(&frontier.blocks[&root].bytes, &bytes));
+        assert_eq!(frontier.blocks[&a].incoming, 2);
+        assert_eq!(frontier.blocks[&b].incoming, 1);
+        assert!(frontier
+            .replace_roots(&StagedBlocks::default(), vec![])
+            .unwrap()
+            .blocks
+            .is_empty());
+    }
 
     #[test]
     fn scope_encoding_observation_never_initializes_and_preserves_shared_bytes() {

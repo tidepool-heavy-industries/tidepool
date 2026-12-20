@@ -41,7 +41,7 @@ module Tidepool.ExecutionProjection
   , preparedTopIdentities, preparedTopIdentityBindings
   , preparedTargetReferences
   , ReferenceFact(..)
-  , preparedModuleRecoveryFacts, preparedModuleReferenceFacts
+  , preparedModuleRecoveryFacts, preparedUnitRecoveryFacts, preparedModuleReferenceFacts
   , combinePreparedTargetReferences
   , preparedModuleReachFacts
   , preparedSeedUniques
@@ -148,14 +148,17 @@ import Tidepool.ExecutionEncode
   (ModuleProductEncoding, prepareModuleProductEncodingFromGroups, retainModuleProductDonor, reuseModuleProductDonor, ProjectedGroupEncoding, prepareProjectedGroupEncoding, projectedGroupEncodingInput, projectedGroupEncodingBytes, encodeTypeIdentity)
 import Tidepool.ExecutionSchema
 import Tidepool.ExecutionSchema qualified as Schema
-import Tidepool.PreparedFacts (PreparedFacts(..), extractPreparedFacts)
-import Tidepool.Identity (nameSymbolIdentity)
+import Tidepool.PreparedFacts
+  ( PreparedFacts(..), extractPreparedFacts, ReferenceFact(..), individualTops
+  , PreparedReferenceGroups, preparedReferenceGroups )
+import Tidepool.Identity (nameSymbolWithFallback)
 import Tidepool.ConstructorIdentity (ResolverCensus(..), censusIssuedResolvers, IdentityResolver, unionIdentityResolvers, resolveTypeIdentity, ResolvedTypeIdentity, resolvedTypeIdentity, resolveTypeIdentityEvidence, TypeIdentityFailure, IssuedConstructor, issuedDataCon, issuedConstructorIdentity, issuedConstructorHostId, issuedIdentityResolver, issueConstructorWithFamily)
 import Tidepool.FatIface (fatOriginalOwner, fatOriginalFingerprints)
 import Tidepool.PreparedStg
   ( PreparedModule, PreparedCoverage(..), pmModule, pmCoverage, pmBindings
   , pmIdentityResolver, pmTypeGraph, pmPreparedSites, pmSiteRejections, pmRequestSiteTyCon, pmStableTopSpellings, pmOriginalTopNames
   , preparedBindingGroups, filterPreparedBindings, preparedRejectsIntrinsic, preparedExpectedEntry
+  , PreparedUnit, preparedUnitReferences
   , PreparedComponents, preparedComponentModules, preparedComponentVersion, preparedComponentInterfaceBody )
 import Tidepool.PreparedSites (SiteRejection(..))
 import Tidepool.PreparedSites (PreparedSite(..), requestReplyIndex)
@@ -1555,39 +1558,31 @@ projectSelectedCandidateWithHostBindings :: [HostBindingRepresentation] -> Prepa
 projectSelectedCandidateWithHostBindings bindings (PreparedProjection context selected identities) =
   projectPreparedCandidateWithHostBindings bindings context selected identities
 
--- A group's external references and each top's reachability edges come from
--- the same STG variable uses. Keep the group boundary for external recovery
--- and apply replacements and retained-generation cuts to each recursive member.
 preparedModuleRecoveryFacts :: ProjectionContext -> PreparedModule
   -> (Map Word64 [ReferenceFact], [(Id, [Unique])])
-preparedModuleRecoveryFacts context prepared =
-  (Map.fromList [(getKey (varUnique first), external members)
-                | members@((first,_) : _) <- groups],
-   [(binder, map varUnique uses) | members <- groups, (binder, uses) <- members])
+preparedModuleRecoveryFacts context prepared = recoveryFacts context
+  (preparedReferenceGroups (pmModule prepared) (map fst (pmBindings prepared)))
+
+preparedUnitRecoveryFacts :: ProjectionContext -> PreparedUnit
+  -> (Map Word64 [ReferenceFact], [(Id, [Unique])])
+preparedUnitRecoveryFacts context = recoveryFacts context . preparedUnitReferences
+
+-- A retained first member still names its recursive group. Only its own
+-- outgoing edges disappear; the other members keep their dependencies.
+recoveryFacts :: ProjectionContext -> PreparedReferenceGroups
+  -> (Map Word64 [ReferenceFact], [(Id, [Unique])])
+recoveryFacts context raw =
+  (Map.fromList [(getKey (varUnique first), concat [refs | (_,_,refs) <- members])
+                | members@((first,_,_) : _) <- groups],
+   [(binder,edges) | members <- groups, (binder,edges,_) <- members])
   where
-    groups = [[(binder, if skippedFromRecovery context binder then [] else
-                 preparedReferencedIds (extractPreparedFacts (pmModule prepared) [single]))
-              | (binder, single) <- individualTops binding]
-             | (binding, _) <- pmBindings prepared]
-    external members =
-      [ReferenceFact binder (idSymbol "value" binder) | (_, uses) <- members, binder <- uses,
-        isExternalName (varName binder), isNothing (nullaryWorkerConstructor binder)]
+    groups = map (map select) raw
+    select member@(binder,_,_)
+      | skippedFromRecovery context binder = (binder,[],[])
+      | otherwise = member
 
 preparedModuleReferenceFacts :: ProjectionContext -> PreparedModule -> Map Word64 [ReferenceFact]
 preparedModuleReferenceFacts context = fst . preparedModuleRecoveryFacts context
-
--- | One candidate external reference contributed by a binding group, together
--- with the identity it is retained and deduplicated by.
---
--- Both fields are functions of the 'Id' alone, so they are round-invariant in
--- the same sense the rest of 'preparedModuleReferenceFacts' is. The identity
--- stays lazy: a recovery round only forces it for the references that survive
--- the closure's own @defined@ filter, and the memoized fact then holds the
--- forced identity for every later round instead of rebuilding it.
-data ReferenceFact = ReferenceFact
-  { referenceBinder :: !Id
-  , referenceSymbol :: SymbolIdentity
-  }
 
 -- Compiler surface definitions are placeholders. Only the elaborator's
 -- admitted sites may execute; a surviving surface Name is never ordinary code.
@@ -1654,12 +1649,16 @@ admitPreparedReferenceUnits units initial = foldl' addUnit initial units
       first:rest ->
         let key = getKey (varUnique first)
             tops = map varUnique (first:rest)
-        in known
-          { referenceGroupOf = foldl' (\index top -> Map.insert top key index)
+        -- Empty groups still contribute their definitions to reachability.
+        -- No future root can make them emit an external reference.
+        in case Map.lookup key facts of
+          Just body@(_:_) -> known
+            { referenceGroupOf = foldl' (\index top -> Map.insert top key index)
               (referenceGroupOf known) (map getKey tops)
-          , referenceGroupTops = Map.insert key tops (referenceGroupTops known)
-          , referenceGroupBodies = Map.insert key (Map.findWithDefault [] key facts) (referenceGroupBodies known)
-          , referenceNewGroups = Set.insert key (referenceNewGroups known) }
+            , referenceGroupTops = Map.insert key tops (referenceGroupTops known)
+            , referenceGroupBodies = Map.insert key body (referenceGroupBodies known)
+            , referenceNewGroups = Set.insert key (referenceNewGroups known) }
+          _ -> known
 
 -- The complete reached set is carried by the reachability owner. This frontier
 -- retains no source or compiler authority and never supplies definitions.
@@ -1852,8 +1851,8 @@ retainedGenerationOf context binder =
 
 skippedFromRecovery :: ProjectionContext -> Id -> Bool
 skippedFromRecovery context binder =
-  registeredReplacement context binder || isJust (retainedGenerationOf context binder)
-    || Map.member (varName binder) (projectionCurrentOriginals context)
+  Map.member (varName binder) (projectionCurrentOriginals context)
+    || isJust (retainedGenerationOf context binder) || registeredReplacement context binder
 
 formattingSpec :: ProjectionContext -> Id -> Either ProjectionError (Maybe FormattingSpec)
 formattingSpec context binder = case projectionFormattingAuthority context of
@@ -1958,14 +1957,6 @@ selectPreparedTarget context modules =
 
     orElse (Just value) _ = value
     orElse Nothing fallback = fallback
-
-individualTops :: CgStgTopBinding -> [(Id, CgStgTopBinding)]
-individualTops (StgTopStringLit binder bytes) =
-  [(binder, StgTopStringLit binder bytes)]
-individualTops (StgTopLifted (StgNonRec binder rhs)) =
-  [(binder, StgTopLifted (StgNonRec binder rhs))]
-individualTops (StgTopLifted (StgRec pairs)) =
-  [(binder, StgTopLifted (StgNonRec binder rhs)) | (binder, rhs) <- pairs]
 
 topBinders :: CgStgTopBinding -> [Id]
 topBinders (StgTopStringLit binder _) = [binder]
@@ -4197,16 +4188,6 @@ nameSymbol namespace = nameSymbolWithFallback Nothing namespace
 
 nameSymbolFor :: Module -> Text -> Name -> SymbolIdentity
 nameSymbolFor fallback namespace = nameSymbolWithFallback (Just fallback) namespace
-
-nameSymbolWithFallback :: Maybe Module -> Text -> Name -> SymbolIdentity
-nameSymbolWithFallback fallback namespace name = case nameSymbolIdentity namespace name of
-  Just identity -> identity
-  Nothing -> case fallback of
-    Just modul -> SymbolIdentity (Text.pack (unitString (moduleUnit modul)))
-      (Text.pack (moduleNameString (moduleName modul))) namespace
-      (Text.pack (occNameString (nameOccName name))) Nothing
-    Nothing -> SymbolIdentity "<interactive>" "<local>" namespace
-      (Text.pack (occNameString (nameOccName name))) Nothing
 
 symbolText :: SymbolIdentity -> Text
 symbolText symbol = case symbolRecordParent symbol of

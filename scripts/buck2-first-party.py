@@ -1129,6 +1129,7 @@ def unit_families(package, target):
         latency_cases = [
             "actor_host::m1_host_tests::warm_cell_performance::production_engine_store_display_attribution_smoke_minimal",
             "actor_host::m1_host_tests::warm_cell_performance::production_engine_store_warm_display_cells_50_minimal",
+            "actor_host::m1_host_tests::eight_actor_performance::production_engine_store_eight_actors_distinct_cells_minimal",
             "actor_host::m1_host_tests::eight_actor_performance::production_engine_store_eight_actors_sequential_cells_minimal",
         ]
         latency_inputs = host_inputs()

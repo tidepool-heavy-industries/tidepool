@@ -795,9 +795,15 @@ verifyPrivateClosure (PrivateOriginalFixture fixture (PrivateNames fatIdentityNa
   reverseRoots <- lookupFatIfaceBodies hsc cache privateOwner
     [fatIdentityName, privateCallerName, privateCallerName]
   case (forward, reverseRoots) of
-    (FatIfaceFound{}, FatIfaceFound{}) -> assert (foundNames forward == foundNames reverseRoots)
-      "root permutation/duplication changed original group membership or defining order"
+    (FatIfaceFound{}, FatIfaceFound{}) -> do
+      assert (foundNames forward == foundNames reverseRoots)
+        "root permutation/duplication changed original group membership or defining order"
+      let expected = Set.fromList (foundNames privateResult ++ foundNames fatIdentityResult)
+      assert (Set.fromList (foundNames forward) == expected && length (foundNames forward) == Set.size expected)
+        "aggregate roots omitted or duplicated an original group"
     _ -> fail "aggregate private-scope roots lost their defining bodies"
+  mixed <- lookupFatIfaceBodies hsc cache privateOwner [privateCallerName, missingNameIn fatIdentityName]
+  assert (isBindingAbsent mixed) "partial original lookup admitted an incomplete closure"
   recAResult <- lookupFatIfaceExact hsc cache recAName
   recBResult <- lookupFatIfaceExact hsc cache recBName
   assertRecGroup ["recA", "recB"] recAResult

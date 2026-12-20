@@ -29,7 +29,7 @@ import qualified Crypto.Hash.SHA256 as SHA256
 import qualified Data.ByteString as BS
 import Data.Foldable (fold)
 import Data.Bits (shiftR)
-import Data.List (find, intercalate, mapAccumL)
+import Data.List (find, foldl', intercalate, mapAccumL)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes)
 import qualified Data.Set as Set
@@ -524,10 +524,9 @@ candidateNativeGlobalWitness global = do
 
 candidateCensusGroup :: AdmittedSourceCandidate -> Word -> Either String Native.NativeGroupObservation
 candidateCensusGroup admission ordinal = case
-    [group | group <- Native.nativeCensusGroupObservations (admittedCandidateNativeCensus admission)
-      ,Native.nativeGroupOrdinal group == ordinal] of
-  [group] -> Right group
-  _ -> Left "admitted candidate lost its unique native census group"
+    Native.nativeCensusGroupAt (admittedCandidateNativeCensus admission) ordinal of
+  Just group -> Right group
+  Nothing -> Left "admitted candidate lost its unique native census group"
 
 -- Package occurrences still observe the receiving byte custody. They must
 -- agree with the recorded defining owner. Admitted sidecar roots separately
@@ -972,11 +971,11 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
       cachedWithPackages = [(candidate,packages) | (_,candidate,packages) <- cachedInputs]
   packageRef <- newIORef []
   timing <- readTimingEnabled
-  (resolveGlobal, resolutionCounts) <- newPackageGlobalResolver timing env
+  (resolveWitness, resolutionCounts) <- newPackageWitnessResolver timing env
   let resolvePackage identity = case Map.lookup (symbolUnit identity,symbolModule identity) capturedPackages of
         Just (path,body) -> pure (Right (PackageImportRoot
           (T.unpack (symbolUnit identity)) (T.unpack (symbolModule identity)) path (artifactSha256 body)))
-        Nothing -> fmap (fmap snd) (resolveGlobal identity)
+        Nothing -> resolveWitness identity
   let cached = map fst cachedWithPackages
       freshEvidenceSha = digest evidenceBytes
       freshProductSha = T.pack (artifactSha256 productBody)
@@ -1205,7 +1204,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
           packages = Map.fromListWith Set.union
             [ ((unit, name), Set.singleton (path, sha))
             | (unit, name, path, sha) <- packageWitnesses ]
-      (requests, loads, catalogs) <- resolutionCounts
+      (requests, resolutions, loads, catalogs) <- resolutionCounts
       let references = Map.fromListWith (+)
             [((path, sha), 1) | (_, _, path, sha) <- packageWitnesses]
       validated <- case outputRoot of
@@ -1220,6 +1219,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
               in (digest bytes == sha, size, size * count)
       let packagesValid = and [valid | (valid, _, _) <- validated]
       emitCount timing "certified_package_global_requests" requests
+      emitCount timing "certified_package_global_resolutions" resolutions
       emitCount timing "certified_package_owner_loads" loads
       emitCount timing "certified_package_catalog_builds" catalogs
       emitCount timing "certified_package_owner_revalidations" (fromIntegral (Map.size references))
@@ -1354,7 +1354,7 @@ encodeCertifiedOriginalProductsWithCapture outputRoot prior originalInterfaces p
           pure $ do
             sourceSeals <- renderNativeSourceSealResult $ admittedNativeSourceSeals exact cached
               >>= mergeNativeSourceSeals (maybe Map.empty targetNativeSourceSeals prior)
-            versions <- retainedNativeVersions sourceSeals emittedSeals packages products moduleRows
+            versions <- retainedNativeVersions outputRoot sourceSeals emittedSeals packages products moduleRows
             finalizedSeals <- renderNativeSourceSealResult (finalizeNativeSourceSeals sourceSeals emittedSeals versions)
             let observedRows =
                   [((productUnit product,productModule product,productVersion product,candidateGroupOrdinal group),
@@ -1521,11 +1521,11 @@ certifyItemProducts env context selection = do
   let program = itemSelectionProgram selection
   packageRef <- newIORef []
   timing <- readTimingEnabled
-  (resolveGlobal,_) <- newPackageGlobalResolver timing env
+  (resolveWitness,_) <- newPackageWitnessResolver timing env
   let resolvePackage identity = case Map.lookup (symbolUnit identity,symbolModule identity) (targetModulePackages context) of
         Just (path,seal) -> pure (Right (PackageImportRoot
           (T.unpack (symbolUnit identity)) (T.unpack (symbolModule identity)) path (T.unpack seal)))
-        Nothing -> fmap (fmap snd) (resolveGlobal identity)
+        Nothing -> resolveWitness identity
   globals <- forM (programGlobals program) $ \global ->
     encodeGlobalWitness env resolvePackage packageRef (targetOriginalReferences context) (targetBinderOwners context)
       (targetHomeModules context) (globalIdentity global) (globalRep global)
@@ -1643,21 +1643,27 @@ finalizeNativeSourceSeals inherited emitted versions = foldM step inherited (Map
 -- Native identity binds the finite retained graph. Local promoted edges name
 -- nodes rather than recursively derived versions, so cycles remain finite.
 retainedNativeVersions
-  :: NativeSourceSeals
+  :: Maybe FilePath -> NativeSourceSeals
   -> Map.Map (T.Text,T.Text) (T.Text,T.Text,T.Text,T.Text)
   -> Map.Map (T.Text,T.Text) (Set.Set (FilePath,T.Text))
   -> [Product] -> [(Product,CandidateGroup,[GlobalWitness])]
   -> Either String (Map.Map (String,String) String)
-retainedNativeVersions inherited emitted packages products rows = do
+retainedNativeVersions outputRoot inherited emitted packages products rows = do
+  -- Local edges carry coordinates, so even recursive components can reuse
+  -- their exact encoded nodes across all roots in this settlement.
+  encoded <- Map.traverseWithKey encodeNode promoted
   versions <- forM (Map.keys promoted) $ \root -> do
     reachable <- closure Set.empty [root]
-    nodes <- traverse encodeNode (Set.toAscList reachable)
-    let graph = toStrictByteString (list id nodes)
+    let nodes = map (encoded Map.!) (Set.toAscList reachable)
+        header = toStrictByteString (encodeListLen (fromIntegral (Set.size reachable)))
         (unit,name) = root
-        framed bytes = BS.pack [fromIntegral ((fromIntegral (BS.length bytes) :: Word64) `shiftR` shift)
-          | shift <- [56,48..0]] <> bytes
-        version = digest (BS.concat (map framed
-          ["retained-core-home-v1",TE.encodeUtf8 unit,TE.encodeUtf8 name,graph]))
+        prefix len = BS.pack [fromIntegral ((fromIntegral len :: Word64) `shiftR` shift)
+          | shift <- [56,48..0]]
+        frame ctx bytes = SHA256.update (SHA256.update ctx (prefix (BS.length bytes))) bytes
+        base = foldl' frame SHA256.init ["retained-core-home-v1",TE.encodeUtf8 unit,TE.encodeUtf8 name]
+        size = foldl' (\total bytes -> total + BS.length bytes) (BS.length header) nodes
+        graph = SHA256.update (SHA256.update base (prefix size)) header
+        version = renderDigest (SHA256.finalize (foldl' SHA256.update graph nodes))
     pure ((T.unpack unit,T.unpack name),T.unpack version)
   pure (Map.fromList versions)
   where
@@ -1674,24 +1680,25 @@ retainedNativeVersions inherited emitted packages products rows = do
             _ -> Map.empty
       seals <- mergeNativeSourceSeals inherited current
       lookupNativeSourceSeal seals coordinate
+    children = Map.map (Set.fromList . dependencies) groups
+    dependencies owned =
+      [dependency | witnesses <- Map.elems owned,NativeInputRow _ _ _ _ (SourceOwner unit name Nothing _) <- witnesses
+      , let dependency = (unit,name),Map.member dependency promoted]
     closure visited [] = Right visited
     closure visited (owner:pending)
       | owner `Set.member` visited = closure visited pending
-      | otherwise = case Map.lookup owner groups of
+      | otherwise = case Map.lookup owner children of
           Nothing -> Left "native demand graph lacks a promoted group inventory"
-          Just owned -> closure (Set.insert owner visited)
-            ([dependency | witnesses <- Map.elems owned,NativeInputRow _ _ _ _ (SourceOwner unit name Nothing _) <- witnesses
-              , let dependency = (unit,name),Map.member dependency promoted] ++ pending)
-    encodeNode owner@(unit,name) = do
-      product <- maybe (Left "native demand graph lacks a promoted canonical proof") Right (Map.lookup owner promoted)
+          Just deps -> closure (Set.insert owner visited) (Set.toList deps ++ pending)
+    encodeNode owner@(unit,name) product = do
       (_,_,nativeSha,packageSha) <- maybe
         (Left ("native demand graph lacks emitted promoted seals at " ++ show owner)) Right (Map.lookup owner emitted)
       owned <- maybe (Left "native demand graph lacks retained groups") Right (Map.lookup owner groups)
       encodedGroups <- forM (Map.toAscList owned) $ \(ordinal,witnesses) -> do
         edges <- traverse encodeEdge witnesses
         pure (array [encodeWord ordinal,list id edges])
-      pure (array [encodeString unit,encodeString name,encodeString (productEvidenceSha product),
-        encodeString nativeSha,encodeString packageSha,list id encodedGroups])
+      pure (toStrictByteString (array [encodeString unit,encodeString name,encodeString (productEvidenceSha product),
+        encodeString nativeSha,encodeString packageSha,list id encodedGroups]))
     encodeEdge (NativeInputRow identity _ _ _ owner) = case owner of
       SourceOwner unit name version ordinal
         | version == Nothing && Map.member (unit,name) promoted -> Right (array
@@ -1708,8 +1715,12 @@ retainedNativeVersions inherited emitted packages products rows = do
         path <- case Map.lookup (unit,name) packages of
           Just options | [(selected,selectedSha)] <- Set.toAscList options,selectedSha == sha -> Right selected
           _ -> Left "native demand graph lacks an exact package path seal"
+        let relative = capturedPackagePath sha
+            sealedPath = case outputRoot of
+              Just root | path == root </> relative -> relative
+              _ -> path
         pure (array [encodeString "package",encodeString unit,encodeString name,
-          encodeString sha,encodeReceiptIdentity identity,encodeString (T.pack path)])
+          encodeString sha,encodeReceiptIdentity identity,encodeString (T.pack sealedPath)])
 
 -- A locally emitted package value may have no incoming global edge. Its exact
 -- defining interface must still be retained before it is offered to later
@@ -1818,6 +1829,11 @@ packageOwner resolvePackage packageRef identity = do
       pure (Right (PackageOwner
         (symbolUnit identity) (symbolModule identity) sha))
 
+-- Receipt paths stay absolute. The native graph binds this exact output member
+-- independently of the temporary directory used for the current transaction.
+capturedPackagePath :: T.Text -> FilePath
+capturedPackagePath seal = "package-interfaces" </> T.unpack seal ++ ".hi"
+
 -- Capture only witnesses actually selected by this certification. Existing
 -- tokens already own their bytes; digest-keyed sharing avoids rereading or
 -- copying the same interface for multiple module references.
@@ -1838,7 +1854,7 @@ captureSelectedPackageWitnesses outDir captured witnesses = do
       case result of
         Left reason -> pure (Left reason)
         Right (rows,bodies) -> do
-          let path seal = outDir </> "package-interfaces" </> T.unpack seal ++ ".hi"
+          let path seal = outDir </> capturedPackagePath seal
               used = Map.restrictKeys bodies (Set.fromList (Map.elems rows))
               writes = [(path seal,body) | (seal,body) <- Map.toAscList used]
           when (not (null writes)) $ createDirectoryIfMissing True (outDir </> "package-interfaces")
@@ -1937,15 +1953,18 @@ packageWiredGlobals owner iface =
 
 type PackageGlobalLookup = OccName -> IO (MaybeErr () TyThing)
 
--- This capture belongs to one certification. A module's defining interface is
--- checked around its read; each demanded symbol is still resolved separately.
--- Successful witnesses are checked again before publication, and nothing is
--- retained across requests or changes to the compiler environment.
-newPackageGlobalResolver :: Bool -> HscEnv -> IO (PackageGlobalResolver, IO (Integer, Integer, Integer))
-newPackageGlobalResolver timing env = do
-  state <- newIORef (0, Map.empty)
+-- One certification uses one environment and checks each defining interface
+-- around its read. Only a successful lookup of the full symbol can witness
+-- another use. Each use still contributes its own row and publication check.
+newPackageWitnessResolver :: Bool -> HscEnv
+  -> IO (PackageWitnessResolver, IO (Integer, Integer, Integer, Integer))
+newPackageWitnessResolver timing env = do
+  catalogs <- newIORef Map.empty
+  witnesses <- newIORef Map.empty
+  requests <- newIORef 0
+  resolutions <- newIORef 0
   let load owner = do
-        (_, interfaces) <- readIORef state
+        interfaces <- readIORef catalogs
         case Map.lookup owner interfaces of
           Just value -> pure value
           Nothing -> do
@@ -1956,16 +1975,25 @@ newPackageGlobalResolver timing env = do
                 unchanged <- validatePackageImportRoot env witness
                 let catalog = packageDeclarationCatalog owner iface
                 pure ((canonicalPackageGlobal env catalog, witness) <$ unchanged)
-            modifyIORef' state (\(requests, selected) ->
-              (requests, Map.insert owner value selected))
+            modifyIORef' catalogs (Map.insert owner value)
             pure value
       resolve identity = do
-        when timing $ modifyIORef' state (\(requests, interfaces) ->
-          let next = requests + 1 in next `seq` (next, interfaces))
-        resolvePackageGlobalUsing load identity
+        when timing $ modifyIORef' requests (+ 1)
+        known <- readIORef witnesses
+        case Map.lookup identity known of
+          Just witness -> pure (Right witness)
+          Nothing -> do
+            when timing $ modifyIORef' resolutions (+ 1)
+            resolvePackageGlobalUsing load identity >>= \case
+              Left reason -> pure (Left reason)
+              Right (_, witness) -> do
+                modifyIORef' witnesses (Map.insert identity witness)
+                pure (Right witness)
       counts = do
-        (requests, interfaces) <- readIORef state
-        pure (requests, fromIntegral (Map.size interfaces),
+        interfaces <- readIORef catalogs
+        requested <- readIORef requests
+        resolved <- readIORef resolutions
+        pure (requested, resolved, fromIntegral (Map.size interfaces),
           fromIntegral (length [() | Right _ <- Map.elems interfaces]))
   pure (resolve, counts)
 
@@ -2118,6 +2146,9 @@ list :: (a -> Encoding) -> [a] -> Encoding
 list encode values = encodeListLen (fromIntegral (length values)) <> foldMap encode values
 
 digest :: BS.ByteString -> T.Text
-digest bytes = T.pack (concatMap byteHex (BS.unpack (SHA256.hash bytes)))
+digest = renderDigest . SHA256.hash
+
+renderDigest :: BS.ByteString -> T.Text
+renderDigest bytes = T.pack (concatMap byteHex (BS.unpack bytes))
   where byteHex byte = let rendered = showHex byte "" in
           replicate (2 - length rendered) '0' ++ rendered

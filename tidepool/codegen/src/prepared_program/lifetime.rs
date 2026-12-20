@@ -65,7 +65,7 @@ pub(super) fn emit_touch(
 pub(super) fn emit(
     builder: &mut FunctionBuilder<'_>,
     pipeline: &mut crate::pipeline::CodegenPipeline,
-    dispatchers: &super::apply::Dispatchers,
+    dispatcher: cranelift_module::FuncId,
     vmctx: Value,
     retained: Value,
     callback: Value,
@@ -73,9 +73,6 @@ pub(super) fn emit(
 ) -> Result<Option<Vec<Value>>, super::CompileError> {
     builder.declare_value_needs_stack_map(retained);
     builder.declare_value_needs_stack_map(callback);
-    let dispatcher = dispatchers
-        .find(signature)
-        .ok_or_else(|| super::CompileError::MissingKeepAliveDispatcher(signature.clone()))?;
     let dispatcher = pipeline
         .module
         .declare_func_in_func(dispatcher, builder.func);

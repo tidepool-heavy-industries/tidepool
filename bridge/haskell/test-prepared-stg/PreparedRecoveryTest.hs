@@ -97,7 +97,7 @@ import Tidepool.FatIface
   , selectOwnerInterfaceCaches, evictOwnerInterfaceMatching, sameOwnerInterfaceContext
   , freezeOwnerInterfaceCache, restrictOwnerInterfaceSnapshot, thawOwnerInterfaceCache )
 import Tidepool.PreparedRecovery
-  ( RecoveryFailure(..), RecoveredClosure(..), insertGroup
+  ( RecoveryFailure(..), RecoveredClosure(..), extendRecoveryDemand
   , RecoveryPublicationFailure(..), requirePreparedRecoveryPublication
   , recoverPreparedClosure, newPreparedRecovery, newPreparedRecoveryWithPackageRoots, newPreparedRecoveryWithDemand
   , preparedRecoveryClosure, growPreparedRecovery )
@@ -109,6 +109,7 @@ import Tidepool.PreparedStg
   , newPackagePreparationContext, newPreparedComponentUnitsPreparerWithPackages, PackagePreparationFailure(..)
   , prepareModule, acquirePreparedModule, runPreparedModuleTask
   , prepareRecoveredBodies, newPreparedComponentUnitsPreparer, runPreparedComponentTask, preparedComponentModules
+  , preparedComponentUnitRows, preparedUnitReferences, preparedUnitModule
   , preparedExpectedEntry, capturePreparedPackageInterfaces )
 import Tidepool.PreparedSites (SiteRejection(..))
 import Tidepool.Timing (timeSection)
@@ -125,8 +126,8 @@ tests = testGroup "test-prepared-stg"
   , entryScopeTests
   , testCase "indexed home seeds agree with full-scan and graph histories" seedIndexProperty
   , testCase "component histories agree with complete reachability recomputation" reachHistoryProperty
-  , testCase "overlapping structural groups retain every sibling" assertOverlapMerge
-  , testCase "subset lookup preserves authoritative full group" assertSubsetPreservesFullGroup
+  , testCase "overlapping recovery demand retains every sibling" assertOverlapDemand
+  , testCase "duplicate and subset recovery demand do not invalidate selection" assertRepeatedDemand
   , testCase "resolver census observes demanded physical maps without forcing wired-in custody" resolverCensusRegression
   , testCase "declaration ABI identities survive source edits and retained interfaces" declarationAbiIdentityRegression
   , testCase "prepared identity resolver stays with acquisition across a later compile" preparedIdentityResolverCaptureRegression
@@ -1734,6 +1735,39 @@ scenario = do
         ("hidden defining module retained a finder residual: "
           ++ show finderResiduals)
 
+      -- A fresh recovery factory cannot use the previous target's fact memo.
+      -- Thawing the component cache must preserve the actual STG edges, and
+      -- selecting a retained binder must cut only this consumer's outgoing edges.
+      frozen <- freezePreparedBodyCache bodyCache
+      restored <- thawPreparedBodyCache frozen
+      replay <- recoverPreparedClosure hsc cache ownerCache restored hiddenContext [hidden]
+      let units = Map.unions . map preparedComponentUnitRows . closureComponentSelections
+          candidates =
+            [ (before,after,binder)
+            | (key,before) <- Map.toAscList (units closure)
+            , Just after <- [Map.lookup key (units replay)]
+            , (binder,_:_) <- snd (Projection.preparedUnitRecoveryFacts hiddenContext before) ]
+      (before,after,binder) <- case candidates of
+        sample : _ -> pure sample
+        [] -> fail "missing a recovered package unit with actual outgoing edges"
+      old <- evaluate (preparedUnitReferences before) >>= makeStableName
+      new <- evaluate (preparedUnitReferences after) >>= makeStableName
+      assert (old == new) "thawing a completed package unit rebuilt its raw STG references"
+      let identity = preparedRootIdentity binder
+          retained = hiddenContext { projectionRetainedGenerations = Map.singleton identity 11 }
+          original = hiddenContext { projectionCurrentOriginals = Map.singleton (varName binder) identity }
+          observe (references,edges) = (Map.map (map Projection.referenceSymbol) references,
+            [(varName top,map getKey outgoing) | (top,outgoing) <- edges])
+      forM_ [hiddenContext,retained,original,hiddenContext] $ \selected -> do
+        let cached = Projection.preparedUnitRecoveryFacts selected after
+            recomputed = Projection.preparedModuleRecoveryFacts selected (preparedUnitModule after)
+        assert (observe cached == observe recomputed)
+          "retained package references differed from recomputing the selected body"
+        case lookup binder (snd cached) of
+          Nothing -> fail "package recovery lost the selected binder"
+          Just edges -> assert (null edges == (Map.member identity (projectionRetainedGenerations selected)
+            || Map.member (varName binder) (projectionCurrentOriginals selected)))
+            "a consumer's dependency cut escaped into the shared package body"
       pure closure
 
     growing_original_packages hsc context home hidden hiddenClosure callerClosure = do
@@ -2139,8 +2173,8 @@ verifyRecoveryPublication env context modules original = do
         , MissingHomeImplementation (varName root) ]}
   requirePreparedRecoveryPublication "caller" semantic
 
-assertOverlapMerge :: IO ()
-assertOverlapMerge = do
+assertOverlapDemand :: IO ()
+assertOverlapDemand = do
   let a = mkVanillaGlobal (mkSystemName (mkUnique 'b' 991001) (mkVarOcc "a")) intTy
       b = mkVanillaGlobal (mkSystemName (mkUnique 'b' 991002) (mkVarOcc "b")) intTy
       c = mkVanillaGlobal (mkSystemName (mkUnique 'b' 991003) (mkVarOcc "c")) intTy
@@ -2149,27 +2183,25 @@ assertOverlapMerge = do
       previous = [ Rec [(a, Var b), (b, Var a)]
                  , Rec [(c, Var d), (d, Var c)] ]
       incoming = Rec [(a, Var c), (c, Var a), (e, Var e)]
-      merged = insertGroup incoming previous
-  case merged of
-    [Rec pairs] -> assert (all (`elem` map (occNameString . nameOccName . varName . fst) pairs)
-      ["a", "b", "c", "d", "e"])
-      ("overlapping merge dropped a sibling: " ++ show (map (occNameString . nameOccName . varName . fst) pairs))
-    other -> ioError (userError ("overlapping groups were not merged: " ++ show (length other)))
+      expected = Set.fromList (map varName [a,b,c,d,e])
+      grown = extendRecoveryDemand Set.empty previous >>= \known ->
+        extendRecoveryDemand known [incoming]
+  assert (grown == Just expected) "bridging demand dropped a recursive sibling"
+  assert (extendRecoveryDemand expected (incoming : previous) == Nothing)
+    "reordered overlapping groups invalidated a complete selection"
 
-assertSubsetPreservesFullGroup :: IO ()
-assertSubsetPreservesFullGroup = do
+assertRepeatedDemand :: IO ()
+assertRepeatedDemand = do
   let a = mkVanillaGlobal (mkSystemName (mkUnique 'b' 992001) (mkVarOcc "a")) intTy
       b = mkVanillaGlobal (mkSystemName (mkUnique 'b' 992002) (mkVarOcc "b")) intTy
       c = mkVanillaGlobal (mkSystemName (mkUnique 'b' 992003) (mkVarOcc "c")) intTy
       existing = [Rec [(a, Var b), (b, Var a)]]
-      incoming = NonRec a (Var c)
-  case insertGroup incoming existing of
-    [Rec pairs] -> do
-      assert (map (occNameString . nameOccName . varName . fst) pairs == ["a", "b"])
-        "subset lookup dropped a sibling from the full Rec group"
-      case [rhs | (binder, rhs) <- pairs, varName binder == varName a] of
-        [Var reference] -> assert (varName reference == varName b)
-          "subset lookup replaced the authoritative full-group body"
-        _ -> ioError (userError "subset lookup did not retain an a body")
-    other -> ioError (userError
-      ("subset lookup changed the full Rec group shape: " ++ show (length other)))
+      known = Set.fromList (map varName [a,b])
+  assert (extendRecoveryDemand Set.empty existing == Just known)
+    "initial demand omitted a recursive sibling"
+  assert (extendRecoveryDemand known existing == Nothing)
+    "duplicate demand invalidated the selection"
+  assert (extendRecoveryDemand known [NonRec a (Var c)] == Nothing)
+    "a subset lookup or RHS reference invalidated the selection"
+  assert (extendRecoveryDemand known [NonRec c (Var a)] == Just (Set.insert (varName c) known))
+    "a new singleton binder failed to grow demand"

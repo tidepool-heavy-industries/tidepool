@@ -207,7 +207,7 @@ pub(crate) struct RecoveryPublicSurface {
     pub context_root: Option<ContextRoot>,
     pub initial_facades: Option<Vec<tidepool_toolchain::declaration_join::SelectedFacadeReference>>,
     pub bindings: OrdMap<String, RecoveryBindingId>,
-    pub source_instances: OrdMap<RecoveryPublicSourceInstance, ()>,
+    pub source_instances: RecoverySourceInstances,
     binding_receipt: Option<MaterializedMap<String, RecoveryBindingId>>,
     source_receipt: Option<MaterializedMap<RecoveryPublicSourceInstance, ()>>,
 }
@@ -233,7 +233,7 @@ impl RecoveryPublicSurface {
         session: SessionId,
         bindings: &[(String, SessionVarId)],
         declared_names: &[String],
-        sources: impl IntoIterator<Item = RecoveryPublicSourceInstance>,
+        sources: RecoverySourceInstances,
     ) {
         let next: BTreeMap<_, _> = bindings.iter().map(|(name, id)| (name, id)).collect();
         let removed = self
@@ -257,21 +257,7 @@ impl RecoveryPublicSurface {
         for name in declared_names {
             self.bindings.remove(name);
         }
-        let next: std::collections::BTreeSet<_> = sources.into_iter().collect();
-        let removed = self
-            .source_instances
-            .keys()
-            .filter(|source| !next.contains(*source))
-            .cloned()
-            .collect::<Vec<_>>();
-        for source in removed {
-            self.source_instances.remove(&source);
-        }
-        for source in next {
-            if !self.source_instances.contains_key(&source) {
-                self.source_instances.insert(source, ());
-            }
-        }
+        self.source_instances = sources;
     }
 }
 
@@ -796,23 +782,30 @@ impl RecoveryGraph {
             })
             .collect()
     }
+    /// Only borrow already acquired facts while a machine is checked out.
+    /// Missing facts can be rebuilt from the live leases without a storage read.
+    pub(crate) fn resident_surface(
+        &self,
+        owner: &RecoveryPublicOwner,
+    ) -> Option<Arc<RecoveryPublicSurface>> {
+        let header = self.owner_roots.get(owner)?;
+        self.acquired
+            .lock()
+            .surfaces
+            .get(&(owner.clone(), header.epoch, *header.surface_root.cid()))
+            .cloned()
+    }
     pub(crate) fn surface(
         &self,
         owner: &RecoveryPublicOwner,
     ) -> Result<Option<Arc<RecoveryPublicSurface>>, RecoveryError> {
         self.store.ensure_ready()?;
+        if let Some(surface) = self.resident_surface(owner) {
+            return Ok(Some(surface));
+        }
         let Some(header) = self.owner_roots.get(owner) else {
             return Ok(None);
         };
-        if let Some(surface) = self
-            .acquired
-            .lock()
-            .surfaces
-            .get(&(owner.clone(), header.epoch, *header.surface_root.cid()))
-            .cloned()
-        {
-            return Ok(Some(surface));
-        }
         let snapshot: SurfaceSnapshot = read_value(self, header.surface_root.cid())?;
         if snapshot.version != SURFACE_SNAPSHOT_VERSION
             || snapshot

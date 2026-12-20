@@ -338,7 +338,7 @@ materializeFinalizedModuleArtifactsWithOutputs directory artifacts@(FinalizedMod
             count = artifactLength body
         when (count <= 0 || count > limit) $
           throwIO (CapturedFinalizedPayloadChanged output)
-        bracket (openBinaryTempFile destination "finalized-payload.tmp")
+        linked <- bracket (openBinaryTempFile destination "finalized-payload.tmp")
           (\(temporary,handle) -> do
             closed <- hIsClosed handle
             unless closed (hClose handle)
@@ -348,18 +348,23 @@ materializeFinalizedModuleArtifactsWithOutputs directory artifacts@(FinalizedMod
             hClose handle
             emitCount timing "finalized_payload_materializations" 1
             emitCount timing "finalized_payload_materialized_bytes" (fromIntegral count)
-            linked <- try (createLink temporary output) :: IO (Either IOException ())
-            case linked of
-              Left failure | isAlreadyExistsError failure -> pure ()
-                           | otherwise -> throwIO failure
-              Right () -> pure ())
+            try (createLink temporary output) :: IO (Either IOException ()))
+        case linked of
+          Left failure | not (isAlreadyExistsError failure) -> throwIO failure
+          _ -> pure ()
         outputStatus <- getSymbolicLinkStatus output
         unless (isRegularFile outputStatus) $
           throwIO (CapturedFinalizedPayloadChanged output)
-        owned <- readFileAtMost output (count + 1)
-        emitCount timing "finalized_payload_validation_bytes" (fromIntegral (BS.length owned))
-        unless (owned == bytes) $
-          throwIO (CapturedFinalizedPayloadChanged output)
+        -- A successful link installs the exact file just closed. Only a
+        -- collision introduces unknown bytes. Publication independently
+        -- verifies all output seals after the complete packet is staged.
+        case linked of
+          Right () -> pure ()
+          Left _ -> do
+            owned <- readFileAtMost output (count + 1)
+            emitCount timing "finalized_payload_validation_bytes" (fromIntegral (BS.length owned))
+            unless (owned == bytes) $
+              throwIO (CapturedFinalizedPayloadChanged output)
         pure (output,body)
       pure (FinalizedModuleArtifacts units (Just (CapturedModules destination rows)) values types usage,outputs)
 

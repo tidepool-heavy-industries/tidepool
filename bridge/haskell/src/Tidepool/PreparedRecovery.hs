@@ -7,7 +7,7 @@ module Tidepool.PreparedRecovery
   , newPreparedRecovery, newPreparedRecoveryWithPackageRoots, newPreparedRecoveryWithExecutor, newPreparedRecoveryWithDemand
   , newPreparedRecoveryWithDemandAndReuse
   , PreparedRecovery, preparedRecoveryClosure, growPreparedRecovery
-  , insertGroup
+  , extendRecoveryDemand
   ) where
 
 import Control.Exception (Exception, evaluate, throwIO)
@@ -20,7 +20,7 @@ import Data.Word (Word64)
 import GHC.Types.Unique.Set (elementOfUniqSet, nonDetEltsUniqSet, addListToUniqSet)
 import GHC.Types.Unique (Unique, getKey)
 import System.Environment (lookupEnv)
-import GHC.Core (CoreBind, Bind(..))
+import GHC.Core (CoreBind, bindersOfBinds)
 import GHC.Driver.Env (HscEnv, hsc_home_unit)
 import GHC.Unit.Home (isHomeUnit)
 import GHC.Types.Id (idType)
@@ -35,7 +35,7 @@ import Tidepool.ExecutionProjection
   ( PreparedReachability(..), ProjectionContext(..), PreparedReachUpdate(..), updatePreparedReachability, preparedReachabilityAfter
   , PreparedReferenceWorklist, emptyPreparedReferenceWorklist, discoverPreparedReferences
   , ReferenceFact, emptyPreparedReachability
-  , preparedModuleRecoveryFacts, prepareHomeSeedIndex, indexedPreparedSeedUniques
+  , preparedModuleRecoveryFacts, preparedUnitRecoveryFacts, prepareHomeSeedIndex, indexedPreparedSeedUniques
   , preparedTargetReferences, preparedRootIdentity, topBinders )
 import Tidepool.ExecutionSchema (SymbolIdentity)
 import Tidepool.FatIface
@@ -232,7 +232,7 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
     Just fixed -> newPreparedComponentUnitsPreparerWithPackages fixed env ownerCache bodyCache
   pure $ \entry -> do
     let homeOwners = Set.fromList (map pmModule home)
-        run roots carriedAttempts carriedGroups carriedModules carriedFailures carriedReach = do
+        run roots carriedAttempts carriedDemand carriedModules carriedFailures carriedReach = do
           rootState <- newIORef roots
           let contextFor selectedRoots = baseContext
                 { projectionEntry = entry
@@ -244,12 +244,12 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
           spent <- newIORef (Spent 0 0 0 0 0 0 0)
           state <- newIORef RecoveryState
             { recoveryAttempted = carriedAttempts
-            , recoveryGroups = carriedGroups
+            , recoveryDemand = carriedDemand
             , recoveryPrepared = carriedModules
             , recoveryFailures = carriedFailures
             , recoveryReach = carriedReach
             , recoveryDirty = Set.empty
-            , recoveryVersions = Map.map (const 0) carriedGroups
+            , recoveryVersions = Map.map (const 0) carriedDemand
             , recoveryRunning = Set.empty
             , recoveryNewUnits = homeFacts
             , recoveryRebuild = not (Map.null carriedModules)
@@ -262,7 +262,7 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
                 case Map.lookup key memo of
                   Just (previous,hit) | samePreparedUnit previous unit -> pure (hit, True)
                   _ -> do
-                    let fresh = factsOf (preparedUnitModule unit)
+                    let fresh = preparedUnitRecoveryFacts baseContext unit
                     atomicModifyIORef' factsMemo (\known ->
                       (Map.insert key (unit,fresh) known, ()))
                     pure (fresh, False)
@@ -273,14 +273,14 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
               charge update = modifyIORef' spent update
               recordLookup found = modifyIORef' state $ \current -> case found of
                 ExactBody owner bodies ->
-                  let previous = Map.findWithDefault [] owner (recoveryGroups current)
-                      next = foldl (flip insertGroup) previous bodies
-                      names = Set.fromList . concatMap (map varName . binders)
-                  in if names next == names previous then current else current
-                    { recoveryGroups = Map.insert owner next (recoveryGroups current)
-                    , recoveryDirty = Set.insert owner (recoveryDirty current)
-                    , recoveryVersions = Map.insertWith (+) owner 1 (recoveryVersions current)
-                    }
+                  let previous = Map.findWithDefault Set.empty owner (recoveryDemand current)
+                  in case extendRecoveryDemand previous bodies of
+                    Nothing -> current
+                    Just next -> current
+                      { recoveryDemand = Map.insert owner next (recoveryDemand current)
+                      , recoveryDirty = Set.insert owner (recoveryDirty current)
+                      , recoveryVersions = Map.insertWith (+) owner 1 (recoveryVersions current)
+                      }
                 MissingExactBody name reason -> addFailure current (MissingImplementation name reason)
                 BodyInterfaceFailure owner reason -> addFailure current (InterfaceLoadingFailure owner reason)
                 BodyTypeMismatch _ name requested candidate detail -> addFailure current
@@ -302,7 +302,7 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
               acquireOwner current owner = do
                 let version = Map.findWithDefault 0 owner (recoveryVersions current)
                 selected <- lookupFatIfaceComponents (definingEnvironment owner) cache owner
-                  (concatMap (map varName . binders) (Map.findWithDefault [] owner (recoveryGroups current)))
+                  (Set.toAscList (Map.findWithDefault Set.empty owner (recoveryDemand current)))
                 task <- case selected of
                   FatIfaceComponents components -> acquireBodies (Map.lookup owner (recoveryPrepared current)) components
                   FatIfaceComponentsMissing reason -> pure (Left
@@ -502,7 +502,7 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
           pure (PreparedRecovery (closureOf settled hits)
             (\extra -> run (Map.elems (Map.fromList
                 [(preparedRootIdentity root, root) | root <- finalRoots ++ extra]))
-              (recoveryAttempted settled) (recoveryGroups settled)
+              (recoveryAttempted settled) (recoveryDemand settled)
               (recoveryPrepared settled) (recoveryFailures settled) (recoveryReach settled)))
     run initialRoots Set.empty Map.empty Map.empty [] emptyPreparedReachability
 
@@ -513,7 +513,7 @@ type LiveRecoveryUnit = (PreparedUnit, (Map.Map Word64 [ReferenceFact], [(Id,[Un
 
 data RecoveryState = RecoveryState
   { recoveryAttempted :: Set.Set Name
-  , recoveryGroups :: Map.Map Module [CoreBind]
+  , recoveryDemand :: Map.Map Module (Set.Set Name)
   , recoveryPrepared :: Map.Map Module PreparedComponents
   , recoveryFailures :: [RecoveryFailure]
   , recoveryReach :: PreparedReachability
@@ -547,38 +547,10 @@ recoveredFailureOwner failure = case failure of
   RecoveredModuleInterfaceFailure owner _ -> owner
   RecoveredModulePreparationFailure owner _ -> owner
 
--- Full recursive groups supersede overlapping singleton groups. When a
--- newly discovered group bridges two previously disjoint groups, retain every
--- member from all of them; dropping the non-overlapping siblings would leave
--- references in the merged group unbound.
-insertGroup :: CoreBind -> [CoreBind] -> [CoreBind]
-insertGroup incoming previous =
-  let names = Set.fromList (map varName (binders incoming))
-      overlaps group = any ((`Set.member` names) . varName) (binders group)
-      existing = filter overlaps previous
-      existingNames group = Set.fromList (map varName (binders group))
-      merged = Rec (mergePairs (concatMap pairsOf existing) (pairsOf incoming))
-  in case existing of
-       [] -> previous ++ [incoming]
-       -- A full fat-interface Rec group is authoritative for the complete
-       -- sibling set. Rediscovering a subset must not discard those siblings.
-       -- Only a partial
-       -- overlap needs a merge; in that case incoming pairs deterministically
-       -- replace duplicate binders while retaining every sibling.
-       [group] | names `Set.isSubsetOf` existingNames group -> previous
-       _ -> filter (not . overlaps) previous ++ [merged]
-  where
-    pairsOf (NonRec binder body) = [(binder, body)]
-    pairsOf (Rec pairs) = pairs
-
-    -- When a partial overlap bridges groups, prefer the incoming body for a
-    -- duplicate binder while retaining all siblings from every group.
-    mergePairs existingPairs incomingPairs =
-      foldl replace existingPairs incomingPairs
-
-    replace pairs incomingPair@(binder, _) =
-      filter ((/= varName binder) . varName . fst) pairs ++ [incomingPair]
-
-binders :: CoreBind -> [Id]
-binders (NonRec binder _) = [binder]
-binders (Rec pairs) = map fst pairs
+-- Each exact lookup has checked the requested type and its full Core groups.
+-- Keep every sibling as demand. The defining interface owns the bodies and
+-- restores canonical component order when we acquire the selected names.
+extendRecoveryDemand :: Set.Set Name -> [CoreBind] -> Maybe (Set.Set Name)
+extendRecoveryDemand previous bodies =
+  let next = Set.union previous (Set.fromList (map varName (bindersOfBinds bodies)))
+  in if Set.size next == Set.size previous then Nothing else Just next

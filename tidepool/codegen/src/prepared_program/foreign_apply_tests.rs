@@ -209,6 +209,22 @@ fn definitions_only_foreign_pap_survives_gc_without_a_source_host_entry() {
     foreign_pap_history(HostEntries::DefinitionsOnly);
 }
 
+#[test]
+fn definitions_only_constructor_adds_storage_without_executable_code() {
+    let mut wire = owner(ResultContract::Returns(vec![RuntimeRep::LiftedRef]));
+    let with_token = compile_source_owner(wire.clone(), HostEntries::DefinitionsOnly);
+    wire.bindings.pop().unwrap();
+    let without_token = compile_source_owner(wire, HostEntries::DefinitionsOnly);
+    assert_eq!(
+        with_token.root_block_words(),
+        without_token.root_block_words() + 1
+    );
+    assert_eq!(
+        with_token.pipeline.functions_defined(),
+        without_token.pipeline.functions_defined()
+    );
+}
+
 fn foreign_pap_history(host_entries: HostEntries) {
     for reps in [
         vec![RuntimeRep::LiftedRef],

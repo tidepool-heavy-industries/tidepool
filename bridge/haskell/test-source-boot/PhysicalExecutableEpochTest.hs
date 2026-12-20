@@ -51,7 +51,7 @@ import Tidepool.ExactHydration
   , serializeOriginalInterface, readExactIfaceArtifacts, hydrateExactScope, exactInterfaceSummary
   , captureCompletedInterfaceInputs, emptyHydratedInterfaceClosure, retainInstalledInterfaceInputs
   , readVerifiedExactIfaceClosure, hydrateInterfaceInputs, hydratedExactEnvironment
-  , hydratedInterfaceProduct, bindHydratedInterfacePhase, hydratedClosureAsCapturedInputs, hydratedExactInterfaces
+  , hydratedInterfaceProduct, bindHydratedInterfacePhase, bindAndMergeHydratedInterfacePhases, hydratedClosureAsCapturedInputs, hydratedExactInterfaces
   , HydratedExactInterfaces
   , InterfaceInputFailure(..), PhaseHomeConflictReason(..), PhaseHomeOperation(..) )
 import Tidepool.DeclarationJoin
@@ -63,8 +63,17 @@ ordinaryPhaseAllocationBoundaries :: IO ()
 ordinaryPhaseAllocationBoundaries = withOrdinaryPhaseAllocations $ \selected original replacement receiving -> do
   _ <- bindHydratedInterfacePhase selected original
   _ <- bindHydratedInterfacePhase replacement receiving
+  (target,phase) <- bindAndMergeHydratedInterfacePhases original selected [selected]
+  _ <- bindHydratedInterfacePhase target original
+  _ <- bindHydratedInterfacePhase phase original
   refused <- try (bindHydratedInterfacePhase selected receiving)
   requireOrdinaryAllocationRefusal refused
+  -- A valid target cannot authorize an incompatible support allocation or
+  -- vice versa, even when both carry the same owner and interface hash.
+  try (fst <$> bindAndMergeHydratedInterfacePhases receiving selected [replacement])
+    >>= requireOrdinaryAllocationRefusal
+  try (snd <$> bindAndMergeHydratedInterfacePhases receiving replacement [selected])
+    >>= requireOrdinaryAllocationRefusal
   _ <- bindHydratedInterfacePhase selected original
   _ <- bindHydratedInterfacePhase replacement receiving
   putStrLn "ordinary phase allocation: original and fresh issuer selections bind; same-bytes same-NameCache crossing refuses without mutation"

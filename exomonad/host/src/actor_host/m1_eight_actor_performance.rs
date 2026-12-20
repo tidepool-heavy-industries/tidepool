@@ -13,6 +13,54 @@ use tracing_subscriber::prelude::*;
 const ACTORS: usize = 8;
 const PER_ACTOR: usize = 10;
 
+#[derive(Clone, Copy)]
+enum Schedule {
+    Shared,
+    Distinct,
+}
+
+impl Schedule {
+    fn composition(self) -> &'static str {
+        match self {
+            Self::Shared => "engine-store-eight-actor",
+            Self::Distinct => "engine-store-eight-actor-distinct",
+        }
+    }
+
+    fn workloads(self) -> Vec<Workload> {
+        match self {
+            Self::Shared => {
+                serde_json::from_str(include_str!("m1_warm_cell_workloads.json")).unwrap()
+            }
+            Self::Distinct => {
+                // Each child binds the same name to a different value during
+                // warmup. Every measured display must use its own binding.
+                let cells: Vec<Workload> =
+                    serde_json::from_str(include_str!("m1_distinct_actor_workloads.json")).unwrap();
+                assert_eq!(cells.len(), ACTORS * (PER_ACTOR + 1));
+                assert_eq!(
+                    cells
+                        .iter()
+                        .map(|c| &c.source)
+                        .collect::<HashSet<_>>()
+                        .len(),
+                    cells.len()
+                );
+                for wave in cells.chunks_exact(ACTORS) {
+                    assert_eq!(
+                        wave.iter()
+                            .map(|c| &c.expected)
+                            .collect::<HashSet<_>>()
+                            .len(),
+                        ACTORS
+                    );
+                }
+                cells
+            }
+        }
+    }
+}
+
 struct ActorCell {
     actor: usize,
     sequence: usize,
@@ -22,7 +70,7 @@ struct ActorCell {
 struct Display {
     cell: ActorCell,
     response: Value,
-    elapsed_ns: u128,
+    displayed: Instant,
     release: tokio::sync::oneshot::Sender<()>,
 }
 #[derive(Default)]
@@ -39,6 +87,7 @@ enum RootStep {
 }
 struct EightActorTransport {
     clients: ClientRequests,
+    schedule: Schedule,
     workloads: Vec<Workload>,
     children: Mutex<HashMap<ConversationIdentity, ChildState>>,
     ready: watch::Sender<bool>,
@@ -62,6 +111,13 @@ fn display_response(request: &ResponsesRequest, call_id: &str) -> Value {
 }
 
 impl EightActorTransport {
+    fn workload(&self, actor: usize, sequence: usize) -> &Workload {
+        &self.workloads[match self.schedule {
+            Schedule::Shared => sequence,
+            Schedule::Distinct => sequence * ACTORS + actor,
+        }]
+    }
+
     async fn turn(&self, request_id: &RequestId, request: ResponsesRequest) -> ResponsesTurn {
         let (prefix, incarnation) = request.session_id.thread().rsplit_once(':').unwrap();
         let (run, path) = prefix.rsplit_once(':').unwrap();
@@ -127,19 +183,18 @@ impl EightActorTransport {
                 assert!(child.ordinal < ACTORS, "only eight measured child actors");
                 if let Some(cell) = child.pending.take() {
                     let response = display_response(&request, &cell.operation.call.0);
-                    let elapsed_ns = cell.started.elapsed().as_nanos();
-                    Some((cell, response, elapsed_ns))
+                    Some((cell, response, Instant::now()))
                 } else {
                     None
                 }
             };
-            if let Some((cell, response, elapsed_ns)) = display {
+            if let Some((cell, response, displayed)) = display {
                 let (release, released) = tokio::sync::oneshot::channel();
                 self.displays
                     .send(Display {
                         cell,
                         response,
-                        elapsed_ns,
+                        displayed,
                         release,
                     })
                     .unwrap();
@@ -172,7 +227,7 @@ impl EightActorTransport {
                     operation,
                     started: Instant::now(),
                 });
-                haskell_call(&call, &self.workloads[sequence].source)
+                haskell_call(&call, &self.workload(child.ordinal, sequence).source)
             } else if sequence == PER_ACTOR + 1 {
                 self.clients.issue(&operation("eight-actor-reply"));
                 haskell_call("eight-actor-reply", "respond (42 :: Int)")
@@ -238,16 +293,28 @@ impl ResponsesTransport for EightActorTransport {
 #[tokio::test]
 #[ignore = "requires exclusive owned matched measurement daemon"]
 async fn production_engine_store_eight_actors_sequential_cells() {
-    measure_eight_actors(MeasurementProfile::Full).await
+    measure_eight_actors(MeasurementProfile::Full, Schedule::Shared).await
 }
 
 #[tokio::test]
 #[ignore = "requires the minimal-profile owned measurement daemon"]
 async fn production_engine_store_eight_actors_sequential_cells_minimal() {
-    measure_eight_actors(MeasurementProfile::Minimal).await
+    measure_eight_actors(MeasurementProfile::Minimal, Schedule::Shared).await
 }
 
-async fn measure_eight_actors(profile: MeasurementProfile) {
+#[tokio::test]
+#[ignore = "requires exclusive owned matched measurement daemon"]
+async fn production_engine_store_eight_actors_distinct_cells() {
+    measure_eight_actors(MeasurementProfile::Full, Schedule::Distinct).await
+}
+
+#[tokio::test]
+#[ignore = "requires the minimal-profile owned measurement daemon"]
+async fn production_engine_store_eight_actors_distinct_cells_minimal() {
+    measure_eight_actors(MeasurementProfile::Minimal, Schedule::Distinct).await
+}
+
+async fn measure_eight_actors(profile: MeasurementProfile, schedule: Schedule) {
     profile.check_compiler_profile();
     let trace_path = std::path::PathBuf::from(
         std::env::var_os("TIDEPOOL_PERFORMANCE_COMPILER_TRACE").expect("owned daemon trace"),
@@ -277,7 +344,8 @@ async fn measure_eight_actors(profile: MeasurementProfile) {
     let (ready, _) = watch::channel(false);
     let transport = Arc::new(EightActorTransport {
         clients: clients.clone(),
-        workloads: serde_json::from_str(include_str!("m1_warm_cell_workloads.json")).unwrap(),
+        schedule,
+        workloads: schedule.workloads(),
         children: Mutex::new(HashMap::new()),
         ready,
         root_step: Mutex::new(RootStep::Setup),
@@ -361,6 +429,7 @@ async fn measure_eight_actors(profile: MeasurementProfile) {
     let mut timings = TimingFile::open(profile);
     let mut measured = Vec::new();
     let mut next = [0; ACTORS];
+    let mut released_at: Option<Instant> = None;
     for sequence in 0..=PER_ACTOR {
         let mut wave = Vec::new();
         let mut actors = HashSet::new();
@@ -373,6 +442,15 @@ async fn measure_eight_actors(profile: MeasurementProfile) {
             assert!(actors.insert(observed.cell.actor));
             wave.push(observed);
         }
+        // Start at the first release and stop at the last provider observation.
+        // Verification and snapshots between waves stay outside both timers.
+        let wave_elapsed_ns = released_at.map(|start| {
+            wave.iter()
+                .map(|d| d.displayed.duration_since(start))
+                .max()
+                .unwrap()
+                .as_nanos()
+        });
         // All children are held at their actual provider display boundary.
         // Snapshot gauges belong to the exact machine owner, never a global delta.
         let nodes = fixture.context.forest.inspect_host_graph().await.unwrap();
@@ -404,7 +482,7 @@ async fn measure_eight_actors(profile: MeasurementProfile) {
                 "measured display must be the projection of this actor's exact operation"
             );
             let child = actor_output_origin(fixture.runtime.run_identity(), actor);
-            let workload = &transport.workloads[observed.cell.sequence];
+            let workload = transport.workload(observed.cell.actor, observed.cell.sequence);
             let source = workload.retained_source(&store, operation);
             assert_eq!(
                 retained_committed_display_text(&store, &child, &observed.response),
@@ -429,10 +507,21 @@ async fn measure_eight_actors(profile: MeasurementProfile) {
                 timings.retain(&clients, operation);
                 let correlations = clients.requests(operation);
                 assert!(!correlations.is_empty());
-                measured.push(json!({"schema":2,"composition":"engine-store-eight-actor","runner_id":"actor_workload","actor_index":observed.cell.actor,"sequence":observed.cell.sequence - 1,"operation_id":operation,"elapsed_ns":observed.elapsed_ns,"completed":true,"displayed":true,"workload":workload.workload,"source":source,"source_digest":workload.source_digest,"daemon_epoch":epoch,"compiler_requests":correlations,"machine_owner":{"actor":actor,"session":session.0},"machine":machine,"counter_scope":"exact-session-gauges-at-display-wave"}));
+                measured.push(json!({
+                    "schema": 2, "composition": schedule.composition(), "runner_id": "actor_workload",
+                    "actor_index": observed.cell.actor, "sequence": observed.cell.sequence - 1,
+                    "operation_id": operation,
+                    "elapsed_ns": observed.displayed.duration_since(observed.cell.started).as_nanos(),
+                    "wave_elapsed_ns": wave_elapsed_ns.expect("measured waves follow warmup"),
+                    "completed": true, "displayed": true, "workload": workload.workload,
+                    "source": source, "source_digest": workload.source_digest, "daemon_epoch": epoch,
+                    "compiler_requests": correlations, "machine_owner": {"actor":actor,"session":session.0},
+                    "machine": machine, "counter_scope": "exact-session-gauges-at-display-wave"
+                }));
             }
             releases.push(observed.release);
         }
+        released_at = Some(Instant::now());
         for release in releases {
             release.send(()).unwrap();
         }

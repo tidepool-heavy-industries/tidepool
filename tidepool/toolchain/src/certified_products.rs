@@ -40,6 +40,7 @@ pub(crate) fn capture_independent_package_interfaces(
 pub(crate) mod native_demand;
 pub(crate) use native_demand::NativeDemandPacket;
 mod finalized_module;
+pub(crate) use finalized_module::FinalizationSource;
 mod retained_core;
 pub(crate) use finalized_module::{
     CanonicalFacts, CanonicalOrigin, CanonicalSourceImport, CertifiedModuleInterface,
@@ -1890,7 +1891,7 @@ impl CertifiedSegmentOriginals {
         stage_primary: &crate::artifact_inventory::CompilerSourceSupport,
         inputs: WorldSegmentOriginalInputs,
         source: crate::declaration_context::MatchedExactProductAdmission<'_>,
-        root: &Path,
+        root: &FinalizationSource<'_>,
         producer: &[u8],
         include: &[PathBuf],
         authored: Option<&crate::declaration_join::NativeAuthoredDeclarationAdmission>,
@@ -9624,10 +9625,31 @@ fn append_original_selection(
 /// recovery can authenticate that declaration without loading every original
 /// it names; exact binder and group membership are checked when a context
 /// admits the selected originals together.
+// Ordinals can be sparse. Keep the original physical order for the witness
+// zipper and index only local source references, never another owner's rows.
+struct RecoveryModuleGroups<'a> {
+    by_ordinal: BTreeMap<u32, &'a ProjectedGroup>,
+}
+
+impl<'a> RecoveryModuleGroups<'a> {
+    fn index(product: &'a RawModuleProduct, operation: &InventoryOperation) -> CertResult<Self> {
+        operation.reserve::<(u32, &ProjectedGroup, [usize; 4])>(product.groups.len())?;
+        let mut by_ordinal = BTreeMap::new();
+        for group in &product.groups {
+            if by_ordinal.insert(group.original_ordinal(), group).is_some() {
+                return Err(CertificationError::Mismatch(
+                    "duplicate recovery group ordinal",
+                ));
+            }
+        }
+        Ok(Self { by_ordinal })
+    }
+}
+
 fn resolve_cold_recovery_source(
     import: ReceiptImportOwner,
     witness: &HomeCertification,
-    product: &RawModuleProduct,
+    groups: &RecoveryModuleGroups<'_>,
 ) -> CertResult<PendingImportOwner> {
     let ReceiptImportOwner::Source {
         unit,
@@ -9651,9 +9673,10 @@ fn resolve_cold_recovery_source(
             .ok_or(CertificationError::Mismatch("home source witness"))?
     };
     if owner == &witness.owner
-        && !product.groups.iter().any(|group| {
-            group.original_ordinal() == original_ordinal && group.binders().contains(&binder)
-        })
+        && !groups
+            .by_ordinal
+            .get(&original_ordinal)
+            .is_some_and(|group| group.binders().contains(&binder))
     {
         return Err(source_closure_mismatch(
             "recovery_self_source",
@@ -9764,6 +9787,16 @@ fn check_direct_package_agreement_with_custody(
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<()> {
     custody.bind_witnesses(packages, validation)?;
+    check_direct_package_roots(sidecar, owner, packages, sidecar_custody, validation)
+}
+
+fn check_direct_package_roots(
+    sidecar: &[u8],
+    owner: &CachedHomeOwner,
+    packages: &BTreeMap<(String, String), PackageInterfaceWitness>,
+    sidecar_custody: &PackageInterfaceCustody,
+    validation: &mut PackageInterfaceValidation,
+) -> CertResult<()> {
     let obligations = crate::recovery_artifacts::decode_package_import_obligations(
         sidecar,
         &owner.unit,
@@ -13437,6 +13470,7 @@ fn authenticate_original_imports(
             ));
         }
     }
+    let index = RecoveryModuleGroups::index(product, &validation.inventory)?;
     let mut group_imports = Vec::with_capacity(product.groups.len());
     for (group, (_, _, globals)) in product.groups.iter().zip(&witness.groups) {
         let mut imports = Vec::with_capacity(globals.len());
@@ -13456,7 +13490,7 @@ fn authenticate_original_imports(
                 // executable binding is required only for selected groups.
                 ReceiptImportOwner::OriginalBinding { .. } => {}
                 source @ ReceiptImportOwner::Source { .. } => {
-                    resolve_cold_recovery_source(source, witness, product)?;
+                    resolve_cold_recovery_source(source, witness, &index)?;
                 }
                 other => {
                     resolve_receipt_owner_with_validation(
@@ -13519,7 +13553,7 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
 ) -> CertResult<Vec<PendingCertifiedGroup>> {
     let mut sources = certified_source_map(current_groups)?;
     let mut homes = BTreeMap::new();
-    let mut shared = BTreeSet::new();
+    let mut shared = BTreeMap::new();
     let mut inherited_seen = BTreeSet::new();
     for current in current_groups {
         let owner = current.owner();
@@ -13547,28 +13581,38 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
                     "ambiguous inherited/current home module",
                 ));
             }
-            let current: Vec<_> = current_groups
-                .iter()
-                .filter(|group| group.owner() == owner)
-                .collect();
-            if current.len() != product.groups.len()
-                || product
-                    .groups
-                    .iter()
-                    .any(|original| !current.iter().any(|group| group.group() == original))
+            let mut by_ordinal = BTreeMap::new();
+            for row in current_groups.iter().filter(|group| group.owner() == owner) {
+                validation
+                    .inventory
+                    .reserve::<(u32, &PendingCertifiedGroup, [usize; 4])>(1)?;
+                if by_ordinal
+                    .insert(row.group().original_ordinal(), row)
+                    .is_some()
+                {
+                    return Err(CertificationError::Mismatch("shared original home groups"));
+                }
+            }
+            if by_ordinal.len() != product.groups.len()
+                || product.groups.iter().any(|group| {
+                    by_ordinal
+                        .get(&group.original_ordinal())
+                        .map(|row| row.group())
+                        != Some(group)
+                })
             {
                 return Err(CertificationError::Mismatch("shared original home groups"));
             }
-            shared.insert(key);
+            shared.insert(key.clone(), by_ordinal);
         } else {
-            homes.insert(key, owner.clone());
+            homes.insert(key.clone(), owner.clone());
         }
         validate_inherited_group_headers(product, witness)?;
+        if shared.contains_key(&key) {
+            continue;
+        }
         for (group, (ordinal, _, _)) in product.groups.iter().zip(&witness.groups) {
             for binder in group.binders() {
-                if shared.contains(&(owner.unit.clone(), owner.module.clone())) {
-                    continue;
-                }
                 sources.insert_unique(
                     (owner.clone(), *ordinal, binder.clone()),
                     (owner.clone(), ProductOrigin::Cached),
@@ -13587,12 +13631,10 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
                 ));
             }
         }
-        for group in product.groups.iter().cloned() {
-            let (_, _, globals) = witness
-                .groups
-                .iter()
-                .find(|(ordinal, _, _)| *ordinal == group.original_ordinal())
-                .ok_or(CertificationError::Mismatch("inherited group witness"))?;
+        let shared_rows = shared.get(&(witness.owner.unit.clone(), witness.owner.module.clone()));
+        let index = RecoveryModuleGroups::index(&product, &validation.inventory)?;
+        // validate_inherited_group_headers already checked the complete ordered pair.
+        for (group, (_, _, globals)) in product.groups.iter().cloned().zip(&witness.groups) {
             let imports = group
                 .globals()
                 .iter()
@@ -13612,7 +13654,7 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
                     )?;
                     match import {
                         source @ ReceiptImportOwner::Source { .. } => {
-                            let resolved = resolve_cold_recovery_source(source, witness, &product)?;
+                            let resolved = resolve_cold_recovery_source(source, witness, &index)?;
                             let PendingImportOwner::Source {
                                 owner,
                                 original_ordinal,
@@ -13647,10 +13689,9 @@ fn certify_inherited_inventory_with_validation<W: Borrow<HomeCertification>>(
                     }
                 })
                 .collect::<CertResult<Vec<_>>>()?;
-            if shared.contains(&(witness.owner.unit.clone(), witness.owner.module.clone())) {
-                let current = current_groups
-                    .iter()
-                    .find(|current| current.owner() == &witness.owner && current.group() == &group)
+            if let Some(rows) = shared_rows {
+                let current = rows
+                    .get(&group.original_ordinal())
                     .ok_or(CertificationError::Mismatch("shared original home groups"))?;
                 if current.imports() != imports
                     || current.site_metadata.as_ref()
@@ -14261,7 +14302,7 @@ pub(crate) fn certify_products(
         receipt,
         fresh_products,
         source,
-        captured_payload_root,
+        &FinalizationSource::directory(captured_payload_root),
         endpoint_identity,
         include,
         authored,
@@ -14280,12 +14321,29 @@ struct OriginalIssuanceWork {
     encoded_certificate_bytes: u64,
 }
 
+// Preserve the receipt join through promotion. A module owns its group rows
+// and the one mutable version being derived for all of them.
+struct MatchedModule<'a> {
+    owner: CachedHomeOwner,
+    receipt: &'a CertifiedModuleReceipt,
+    interface: &'a [u8],
+    product_bytes: &'a [u8],
+    package_bytes: &'a [u8],
+    groups: Vec<MatchedGroup<'a>>,
+}
+
+struct MatchedGroup<'a> {
+    group: &'a ProjectedGroup,
+    witness: &'a AcceptedGroup,
+    imports: Vec<ReceiptImportOwner>,
+}
+
 pub(crate) fn certify_products_with_validation(
     candidates: Option<&CandidateInventory>,
     receipt: &CertifiedReceipt,
     fresh_products: &ParsedModuleProducts,
     source: &crate::artifacts::SourceEvidenceAdmission<'_>,
-    captured_payload_root: &Path,
+    payloads: &FinalizationSource<'_>,
     endpoint_identity: &[u8],
     include: &[PathBuf],
     authored: Option<&crate::declaration_join::NativeAuthoredDeclarationAdmission>,
@@ -14294,6 +14352,7 @@ pub(crate) fn certify_products_with_validation(
     package_interfaces: &PackageInterfaceCustody,
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<PendingProducts> {
+    let captured_payload_root = payloads.root();
     if !Arc::ptr_eq(&validation.inventory, fresh_products.operation())
         || !std::ptr::eq(source.inventory(), validation.inventory.as_ref())
     {
@@ -14527,15 +14586,9 @@ pub(crate) fn certify_products_with_validation(
     let mut origin_counts = [[0_u64; 3]; 3];
     let mut version_hash_singleton_bytes = 0_u64;
     let mut fresh_modules = BTreeSet::new();
-    let mut groups = Vec::new();
-    validation.inventory.reserve::<(
-        CachedHomeOwner,
-        [u8; 32],
-        &[u8],
-        &[u8],
-        &[u8],
-        ProductOrigin,
-    )>(receipt.modules.len())?;
+    validation
+        .inventory
+        .reserve::<MatchedModule<'_>>(receipt.modules.len())?;
     let mut module_bytes = Vec::with_capacity(receipt.modules.len());
     // Fresh and retained-Core rows bind one inventory commitment. Individual
     // native owners always bind their own normalized singleton bytes.
@@ -14563,6 +14616,11 @@ pub(crate) fn certify_products_with_validation(
         });
     let mut candidate_evidence_validation =
         crate::module_candidates::shared_evidence::ValidationStage::publication();
+    // The receipt owns a single package selection shared by every module.
+    // Each sidecar still checks its own direct imports against that selection.
+    if !receipt.modules.is_empty() {
+        package_interfaces.bind_witnesses(&receipt.packages, validation)?;
+    }
     for accepted in &receipt.modules {
         let key = (accepted.unit.clone(), accepted.module.clone());
         if !seen_modules.insert(key.clone()) {
@@ -14805,11 +14863,10 @@ pub(crate) fn certify_products_with_validation(
                 "product/iface/source/evidence digest",
             ));
         }
-        check_direct_package_agreement_with_custody(
+        check_direct_package_roots(
             package_bytes,
             &owner,
             &receipt.packages,
-            package_interfaces,
             package_interfaces,
             validation,
         )?;
@@ -14829,14 +14886,10 @@ pub(crate) fn certify_products_with_validation(
         // package imports already belong to the validated canonical carrier.
         validation.inventory.charge(owner.unit.len())?;
         validation.inventory.charge(owner.module.len())?;
-        module_bytes.push((
-            owner.clone(),
-            source_sha,
-            product.interface.as_slice(),
-            product_bytes,
-            package_bytes,
-            accepted.origin,
-        ));
+        validation
+            .inventory
+            .reserve::<MatchedGroup<'_>>(product.groups.len())?;
+        let mut groups = Vec::with_capacity(product.groups.len());
         let mut seen_ordinals = BTreeSet::new();
         for (group, witness) in product.groups.iter().zip(&accepted.groups) {
             if group.original_ordinal() != witness.original_ordinal
@@ -14857,16 +14910,25 @@ pub(crate) fn certify_products_with_validation(
                     selected,
                 )?);
             }
-            validation.inventory.reserve::<(
-                ProductOrigin,
-                CachedHomeOwner,
-                ProjectedGroup,
-                Vec<ReceiptImportOwner>,
-            )>(2)?;
+            validation
+                .inventory
+                .reserve::<AuthenticatedOriginalGroup>(1)?;
             validation.inventory.charge(owner.unit.len())?;
             validation.inventory.charge(owner.module.len())?;
-            groups.push((accepted.origin, owner.clone(), group.clone(), imports));
+            groups.push(MatchedGroup {
+                group,
+                witness,
+                imports,
+            });
         }
+        module_bytes.push(MatchedModule {
+            owner,
+            receipt: accepted,
+            interface: &product.interface,
+            product_bytes,
+            package_bytes,
+            groups,
+        });
     }
     for product in parsed_fresh {
         if !fresh_modules.contains(&(product.unit.clone(), product.module.clone())) {
@@ -14878,8 +14940,9 @@ pub(crate) fn certify_products_with_validation(
     // carrier supplies type authority to this transaction's fresh interfaces.
     let selected_cached_interfaces = module_bytes
         .iter()
-        .filter(|row| row.5 == ProductOrigin::Cached)
-        .map(|(owner, source_sha, _, _, _, _)| {
+        .filter(|row| row.receipt.origin == ProductOrigin::Cached)
+        .map(|MatchedModule { owner, receipt, .. }| {
+            let source_sha = &receipt.source_sha256;
             let interface = &candidates
                 .and_then(|set| {
                     set.by_owner
@@ -14928,7 +14991,7 @@ pub(crate) fn certify_products_with_validation(
     }
     let value_interfaces = finalized_module::issue_value_interfaces(
         &receipt.finalization,
-        captured_payload_root,
+        payloads,
         producer_sha256,
         selected_session_values.as_slice(),
         produced_types,
@@ -14938,7 +15001,7 @@ pub(crate) fn certify_products_with_validation(
     #[cfg(test)]
     finalized_module::assert_omitted_value_selection_refuses(
         &receipt.finalization,
-        captured_payload_root,
+        payloads,
         producer_sha256,
         selected_session_values.as_slice(),
         produced_types,
@@ -14960,7 +15023,7 @@ pub(crate) fn certify_products_with_validation(
     }
     let module_interfaces = finalized_module::issue_interfaces(
         &receipt.finalization,
-        captured_payload_root,
+        payloads,
         producer_sha256,
         final_evidence,
         &inherited_seals,
@@ -15048,7 +15111,13 @@ pub(crate) fn certify_products_with_validation(
             &validation.inventory,
         )?;
     }
-    for (owner, _, _, _, _, origin) in &module_bytes {
+    for MatchedModule {
+        owner,
+        receipt: accepted,
+        ..
+    } in &module_bytes
+    {
+        let origin = &accepted.origin;
         let canonical = current_module_interface(
             owner,
             *origin,
@@ -15065,100 +15134,97 @@ pub(crate) fn certify_products_with_validation(
             .overlay(admission.groups(), &validation.inventory)?,
         None => SourceGroupMap::new(),
     };
-    for (origin, owner, group, _) in &groups {
-        for binder in group.binders() {
-            let key = (owner.clone(), group.original_ordinal(), binder.clone());
-            if let Some((_, existing_origin)) = source_groups.get(&key) {
-                if *origin != ProductOrigin::Cached {
-                    return Err(duplicate_source_binder(
-                        SourceBinderPhase::CurrentReceipt,
-                        &key,
-                        *existing_origin,
-                        *origin,
-                    ));
+    for module in &module_bytes {
+        let owner = &module.owner;
+        let origin = &module.receipt.origin;
+        for MatchedGroup { group, .. } in &module.groups {
+            for binder in group.binders() {
+                let key = (owner.clone(), group.original_ordinal(), binder.clone());
+                if let Some((_, existing_origin)) = source_groups.get(&key) {
+                    if *origin != ProductOrigin::Cached {
+                        return Err(duplicate_source_binder(
+                            SourceBinderPhase::CurrentReceipt,
+                            &key,
+                            *existing_origin,
+                            *origin,
+                        ));
+                    }
+                    // The complete body and imports are checked against the original
+                    // below, after every current source owner has entered the map.
+                } else {
+                    source_groups.insert(key, (owner.clone(), *origin));
                 }
-                // The complete body and imports are checked against the original
-                // below, after every current source owner has entered the map.
-            } else {
-                source_groups.insert(key, (owner.clone(), *origin));
             }
         }
     }
     let mut promoted = BTreeMap::new();
-    for (owner, _, _, _, package_bytes, origin) in &module_bytes {
-        if *origin != ProductOrigin::RetainedCore {
+    for module in &module_bytes {
+        let owner = &module.owner;
+        if module.receipt.origin != ProductOrigin::RetainedCore {
             continue;
         }
         let canonical = inherited_module_interfaces
             .iter()
             .find(|interface| interface.unit() == owner.unit && interface.module() == owner.module)
             .ok_or(CertificationError::Mismatch("retained canonical identity"))?;
+        let mut groups = BTreeMap::new();
+        for MatchedGroup { group, imports, .. } in &module.groups {
+            let imports = imports
+                .iter()
+                .cloned()
+                .map(|import| {
+                    retained_core::NominalImportOwner::authenticate(
+                        import,
+                        &source_groups,
+                        &source_selection,
+                        &receipt.packages,
+                        validation,
+                    )
+                })
+                .collect::<CertResult<Vec<_>>>()?;
+            groups.insert(group.original_ordinal(), imports);
+        }
         promoted.insert(
             (owner.unit.clone(), owner.module.clone()),
             retained_core::PromotedModule {
                 canonical_sha256: sha(canonical.certificate_bytes()),
                 product_sha256: owner.product_sha256,
-                package_sha256: sha(package_bytes),
-                groups: BTreeMap::new(),
+                package_sha256: sha(module.package_bytes),
+                groups,
             },
         );
     }
-    for (origin, owner, group, imports) in &groups {
-        if *origin != ProductOrigin::RetainedCore {
-            continue;
-        }
-        let imports = imports
-            .iter()
-            .cloned()
-            .map(|import| {
-                retained_core::NominalImportOwner::authenticate(
-                    import,
-                    &source_groups,
-                    &source_selection,
-                    &receipt.packages,
-                    validation,
-                )
-            })
-            .collect::<CertResult<Vec<_>>>()?;
-        promoted
-            .get_mut(&(owner.unit.clone(), owner.module.clone()))
-            .ok_or(CertificationError::Mismatch("retained staged owner"))?
-            .groups
-            .insert(group.original_ordinal(), imports);
-    }
-    let promotion_versions = retained_core::module_versions(&promoted, &receipt.packages)?;
-    let promotion_owners = module_bytes
-        .iter()
-        .filter(|(_, _, _, _, _, origin)| *origin == ProductOrigin::RetainedCore)
-        .map(|(owner, _, _, _, _, _)| {
+    let promotion_versions = retained_core::module_versions_in_output(
+        &promoted,
+        &receipt.packages,
+        captured_payload_root,
+    )?;
+    let mut promotion_owners = BTreeMap::new();
+    for module in &mut module_bytes {
+        if module.receipt.origin == ProductOrigin::RetainedCore {
+            let owner = &mut module.owner;
             let version = promotion_versions
                 .get(&(owner.unit.clone(), owner.module.clone()))
                 .ok_or(CertificationError::Mismatch("retained derived identity"))?;
-            Ok((owner.clone(), version.clone()))
-        })
-        .collect::<CertResult<BTreeMap<_, _>>>()?;
-    for (owner, _, _, _, _, origin) in &mut module_bytes {
-        if *origin == ProductOrigin::RetainedCore {
-            owner.module_version = promotion_versions
-                .get(&(owner.unit.clone(), owner.module.clone()))
-                .ok_or(CertificationError::Mismatch("retained derived identity"))?
-                .clone();
-        }
-    }
-    for (origin, owner, _, _) in &mut groups {
-        if *origin == ProductOrigin::RetainedCore {
-            owner.module_version = promotion_versions
-                .get(&(owner.unit.clone(), owner.module.clone()))
-                .ok_or(CertificationError::Mismatch("retained derived identity"))?
-                .clone();
+            promotion_owners.insert(owner.clone(), version.clone());
+            owner.module_version = version.clone();
         }
     }
     // A stable derived owner can already be present in full custody even when
     // only its canonical/Core carrier was offered to this compiler request.
     // Prove complete equality before merging those two membership paths.
     let mut sharing = ValidatedPromotionSharing::default();
-    for (owner, source_sha, interface, product_bytes, package_bytes, origin) in &module_bytes {
-        if *origin != ProductOrigin::RetainedCore {
+    for MatchedModule {
+        owner,
+        receipt: accepted,
+        interface,
+        product_bytes,
+        package_bytes,
+        groups,
+    } in &module_bytes
+    {
+        let source_sha = &accepted.source_sha256;
+        if accepted.origin != ProductOrigin::RetainedCore {
             continue;
         }
         let Some(original) = available_originals
@@ -15184,8 +15250,16 @@ pub(crate) fn certify_products_with_validation(
         let resolved = &promoted[&(owner.unit.clone(), owner.module.clone())].groups;
         let current = groups
             .iter()
-            .filter(|(_, current, _, _)| current == owner)
-            .map(|(_, _, group, _)| {
+            .map(|MatchedGroup { group, witness, .. }| {
+                if native
+                    .group(group.original_ordinal())
+                    .and_then(|row| row.site_metadata.as_ref())
+                    != witness.site_metadata.as_ref()
+                {
+                    return Err(CertificationError::Mismatch(
+                        "promoted original typed-site metadata",
+                    ));
+                }
                 let imports = resolved[&group.original_ordinal()]
                     .iter()
                     .map(|import| match import {
@@ -15208,40 +15282,35 @@ pub(crate) fn certify_products_with_validation(
                         _ => import.receipt(),
                     })
                     .collect::<Vec<_>>();
-                (group, imports)
+                Ok((*group, imports))
             })
-            .collect::<Vec<_>>();
-        for (group, _) in &current {
-            let metadata = receipt
-                .modules
-                .iter()
-                .find(|module| module.unit == owner.unit && module.module == owner.module)
-                .and_then(|module| {
-                    module
-                        .groups
-                        .iter()
-                        .find(|row| row.original_ordinal == group.original_ordinal())
-                })
-                .and_then(|row| row.site_metadata.as_ref());
-            if native
-                .group(group.original_ordinal())
-                .and_then(|group| group.site_metadata.as_ref())
-                != metadata
-            {
-                return Err(CertificationError::Mismatch(
-                    "promoted original typed-site metadata",
-                ));
-            }
-        }
+            .collect::<CertResult<Vec<_>>>()?;
         native.validate_promoted_nominal_groups(&current)?;
         sharing.0.insert(owner.clone());
     }
     source_selection.promote(&promotion_versions)?;
     source_groups.promote(&promotion_owners, &sharing)?;
     let mut source_metadata = HomeSourceMetadata::default();
-    let groups: Vec<Arc<AuthenticatedOriginalGroup>> = groups
-        .into_iter()
-        .map(|(origin, owner, group, imports)| {
+    let mut groups = Vec::new();
+    let mut authenticated = Vec::with_capacity(module_bytes.len());
+    for mut module in module_bytes {
+        let owner = &module.owner;
+        let origin = module.receipt.origin;
+        let native = if origin == ProductOrigin::Cached {
+            available_originals
+                .iter()
+                .find(|product| product.owner() == owner)
+                .map(|product| product.original_native())
+        } else {
+            None
+        };
+        let start = groups.len();
+        for MatchedGroup {
+            group,
+            witness,
+            imports,
+        } in std::mem::take(&mut module.groups)
+        {
             let imports = imports
                 .into_iter()
                 .map(|import| {
@@ -15255,49 +15324,35 @@ pub(crate) fn certify_products_with_validation(
                     )
                 })
                 .collect::<CertResult<Vec<_>>>()?;
-            let site_metadata = receipt
-                .modules
-                .iter()
-                .find(|module| module.unit == owner.unit && module.module == owner.module)
-                .and_then(|module| {
-                    module
-                        .groups
-                        .iter()
-                        .find(|row| row.original_ordinal == group.original_ordinal())
-                })
-                .and_then(|row| row.site_metadata.clone());
-            if let Some(metadata) = &site_metadata {
-                metadata.validate_for(&group)?;
+            let site_metadata = &witness.site_metadata;
+            if let Some(metadata) = site_metadata {
+                metadata.validate_for(group)?;
             }
-            if origin == ProductOrigin::Cached {
-                if let Some(native) = available_originals
-                    .iter()
-                    .find(|product| product.owner() == &owner)
-                    .map(|product| product.original_native())
+            if let Some(native) = native {
+                let original = native
+                    .group(group.original_ordinal())
+                    .ok_or(CertificationError::Mismatch("shared original home groups"))?;
+                if original.group() != group
+                    || original.imports() != imports.as_slice()
+                    || &original.site_metadata != site_metadata
                 {
-                    let original = native
-                        .group(group.original_ordinal())
-                        .ok_or(CertificationError::Mismatch("shared original home groups"))?;
-                    if original.group() != &group
-                        || original.imports() != imports.as_slice()
-                        || original.site_metadata != site_metadata
-                    {
-                        return Err(CertificationError::Mismatch("shared original home groups"));
-                    }
-                    return Ok(Arc::clone(
-                        &native.groups[native.group_positions[&group.original_ordinal()]],
-                    ));
+                    return Err(CertificationError::Mismatch("shared original home groups"));
                 }
+                groups.push(Arc::clone(
+                    &native.groups[native.group_positions[&group.original_ordinal()]],
+                ));
+                continue;
             }
-            Ok(Arc::new(AuthenticatedOriginalGroup {
-                site_metadata,
+            groups.push(Arc::new(AuthenticatedOriginalGroup {
+                site_metadata: site_metadata.clone(),
                 origin,
-                owner,
-                group: Arc::new(group),
+                owner: owner.clone(),
+                group: Arc::new(group.clone()),
                 imports: imports.into(),
-            }))
-        })
-        .collect::<CertResult<_>>()?;
+            }));
+        }
+        authenticated.push((module, start..groups.len()));
+    }
     let fresh_execution_owners: BTreeSet<_> = receipt
         .modules
         .iter()
@@ -15373,8 +15428,16 @@ pub(crate) fn certify_products_with_validation(
             })
             .collect();
         if let Some(candidates) = candidates {
-            for (owner, _, _, _, _, origin) in &module_bytes {
-                if *origin != ProductOrigin::Cached {
+            for (
+                MatchedModule {
+                    owner,
+                    receipt: accepted,
+                    ..
+                },
+                _,
+            ) in &authenticated
+            {
+                if accepted.origin != ProductOrigin::Cached {
                     continue;
                 }
                 if let Some(proof) = candidates
@@ -15483,10 +15546,12 @@ pub(crate) fn certify_products_with_validation(
         &validation.inventory,
     );
     let mut issuance_work = OriginalIssuanceWork::default();
-    let mut recovery_products: Vec<_> = module_bytes
+    let mut recovery_products: Vec<_> = authenticated
         .into_iter()
         .map(
-            |(owner, source_sha, interface, product_bytes, package_bytes, origin)| {
+            |(MatchedModule { owner, receipt: accepted, interface, product_bytes, package_bytes, .. }, range)| {
+                let origin = accepted.origin;
+                let source_sha = accepted.source_sha256;
                 let canonical_interface = current_module_interface(&owner, origin, candidates, &module_interfaces, &inherited_module_interfaces)?;
                 if canonical_interface.producer_sha256() != producer_sha256
                     || canonical_interface.source_sha256() != source_sha {
@@ -15512,18 +15577,7 @@ pub(crate) fn certify_products_with_validation(
                             .map_err(|_| CertificationError::Mismatch("shared original current source"));
                     }
                 }
-                let original: Vec<_> = groups
-                    .iter()
-                    .filter(|group| group.owner() == &owner)
-                    .cloned()
-                    .collect();
-                let accepted = receipt
-                    .modules
-                    .iter()
-                    .find(|module| module.unit == owner.unit && module.module == owner.module)
-                    .ok_or(CertificationError::Mismatch(
-                        "original interface owner receipt",
-                    ))?;
+                let original = groups[range].to_vec();
                 let execution_source = match origin {
                     ProductOrigin::Fresh => execution_graph
                         .as_ref()

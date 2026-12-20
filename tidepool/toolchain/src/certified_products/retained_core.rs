@@ -168,92 +168,118 @@ pub(super) struct PromotedModule {
     pub(super) groups: BTreeMap<u32, Vec<NominalImportOwner>>,
 }
 
-pub(super) fn module_versions(
+#[cfg(test)]
+fn module_versions(
     promoted: &BTreeMap<OwnerKey, PromotedModule>,
     packages: &BTreeMap<OwnerKey, PackageInterfaceWitness>,
 ) -> CertResult<BTreeMap<OwnerKey, ModuleVersion>> {
-    promoted
-        .keys()
-        .map(|root| {
-            let graph = graph_value(root, promoted, packages)?;
-            let mut bytes = Vec::new();
-            ciborium::ser::into_writer(&graph, &mut bytes)
-                .map_err(|_| CertificationError::Mismatch("retained identity graph encoding"))?;
-            let mut digest = Sha256::new();
-            for field in [
-                b"retained-core-home-v1".as_slice(),
-                root.0.as_bytes(),
-                root.1.as_bytes(),
-                bytes.as_slice(),
-            ] {
-                digest.update((field.len() as u64).to_be_bytes());
-                digest.update(field);
-            }
-            Ok((root.clone(), ModuleVersion(digest.finalize().into())))
-        })
-        .collect()
+    module_versions_in_output(promoted, packages, Path::new(""))
 }
 
-fn graph_value(
-    root: &OwnerKey,
+pub(super) fn module_versions_in_output(
     promoted: &BTreeMap<OwnerKey, PromotedModule>,
     packages: &BTreeMap<OwnerKey, PackageInterfaceWitness>,
-) -> CertResult<Value> {
-    let mut pending = vec![root.clone()];
-    let mut reached = BTreeSet::new();
-    while let Some(key) = pending.pop() {
-        if !reached.insert(key.clone()) {
-            continue;
-        }
-        let node = promoted
-            .get(&key)
-            .ok_or(CertificationError::Mismatch("retained graph owner"))?;
+    output: &Path,
+) -> CertResult<BTreeMap<OwnerKey, ModuleVersion>> {
+    // Every promoted owner is a root. Encode each node once even when many
+    // roots reach the same large module, including through a cycle.
+    let mut nodes = BTreeMap::new();
+    for (key, node) in promoted {
+        let mut children = BTreeSet::new();
         for import in node.groups.values().flatten() {
             if let NominalImportOwner::Source { owner, .. } = import {
-                let selected = (owner.unit.clone(), owner.module.clone());
-                if promoted.contains_key(&selected) {
-                    pending.push(selected);
+                let child = (owner.unit.clone(), owner.module.clone());
+                if let Some((child, _)) = promoted.get_key_value(&child) {
+                    children.insert(child);
                 }
             }
         }
+        let value = node_value(key, node, promoted, packages, output)?;
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&value, &mut bytes)
+            .map_err(|_| CertificationError::Mismatch("retained identity graph encoding"))?;
+        nodes.insert(key, (children, bytes));
     }
-    Ok(value_array(
-        reached
-            .into_iter()
-            .map(|key| {
-                let node = &promoted[&key];
-                Ok(value_array([
-                    value_text(key.0),
-                    value_text(key.1),
-                    value_text(hex(&node.canonical_sha256)),
-                    value_text(hex(&node.product_sha256)),
-                    value_text(hex(&node.package_sha256)),
-                    value_array(
-                        node.groups
-                            .iter()
-                            .map(|(ordinal, imports)| {
-                                Ok(value_array([
-                                    Value::Integer((*ordinal).into()),
-                                    value_array(
-                                        imports
-                                            .iter()
-                                            .map(|import| edge_value(import, promoted, packages))
-                                            .collect::<CertResult<Vec<_>>>()?,
-                                    ),
-                                ]))
-                            })
-                            .collect::<CertResult<Vec<_>>>()?,
-                    ),
-                ]))
-            })
-            .collect::<CertResult<Vec<_>>>()?,
-    ))
+    let mut versions = BTreeMap::new();
+    for root in promoted.keys() {
+        let mut pending = vec![root];
+        let mut reached = BTreeSet::new();
+        while let Some(key) = pending.pop() {
+            if reached.insert(key) {
+                pending.extend(nodes[key].0.iter().copied());
+            }
+        }
+        // Preserve the original definite-length CBOR array byte for byte.
+        let header = array_header(reached.len() as u64);
+        let size = reached
+            .iter()
+            .fold(header.len() as u64, |n, key| n + nodes[*key].1.len() as u64);
+        let mut digest = Sha256::new();
+        for field in [
+            b"retained-core-home-v1".as_slice(),
+            root.0.as_bytes(),
+            root.1.as_bytes(),
+        ] {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field);
+        }
+        digest.update(size.to_be_bytes());
+        digest.update(header);
+        for key in reached {
+            digest.update(&nodes[key].1);
+        }
+        versions.insert(root.clone(), ModuleVersion(digest.finalize().into()));
+    }
+    Ok(versions)
+}
+
+fn array_header(len: u64) -> Vec<u8> {
+    match len {
+        0..=23 => vec![0x80 | len as u8],
+        24..=255 => vec![0x98, len as u8],
+        256..=65535 => [vec![0x99], (len as u16).to_be_bytes().to_vec()].concat(),
+        65536..=4294967295 => [vec![0x9a], (len as u32).to_be_bytes().to_vec()].concat(),
+        _ => [vec![0x9b], len.to_be_bytes().to_vec()].concat(),
+    }
+}
+
+fn node_value(
+    key: &OwnerKey,
+    node: &PromotedModule,
+    promoted: &BTreeMap<OwnerKey, PromotedModule>,
+    packages: &BTreeMap<OwnerKey, PackageInterfaceWitness>,
+    output: &Path,
+) -> CertResult<Value> {
+    Ok(value_array([
+        value_text(&key.0),
+        value_text(&key.1),
+        value_text(hex(&node.canonical_sha256)),
+        value_text(hex(&node.product_sha256)),
+        value_text(hex(&node.package_sha256)),
+        value_array(
+            node.groups
+                .iter()
+                .map(|(ordinal, imports)| {
+                    Ok(value_array([
+                        Value::Integer((*ordinal).into()),
+                        value_array(
+                            imports
+                                .iter()
+                                .map(|import| edge_value(import, promoted, packages, output))
+                                .collect::<CertResult<Vec<_>>>()?,
+                        ),
+                    ]))
+                })
+                .collect::<CertResult<Vec<_>>>()?,
+        ),
+    ]))
 }
 
 fn edge_value(
     import: &NominalImportOwner,
     promoted: &BTreeMap<OwnerKey, PromotedModule>,
     packages: &BTreeMap<OwnerKey, PackageInterfaceWitness>,
+    output: &Path,
 ) -> CertResult<Value> {
     let package_path = |unit: &str, module: &str, seal: &[u8; 32]| -> CertResult<Value> {
         let package = packages
@@ -262,7 +288,19 @@ fn edge_value(
             .ok_or(CertificationError::Mismatch(
                 "retained identity package witness",
             ))?;
-        Ok(value_text(package.selected_path.to_str().ok_or(
+        // Only the producer's captured, seal-named interface is relocatable.
+        // Receipt and custody validation still use the full physical path.
+        let selected = &package.selected_path;
+        let stable = selected
+            .strip_prefix(output)
+            .ok()
+            .filter(|path| {
+                output.is_absolute()
+                    && path.parent() == Some(Path::new("package-interfaces"))
+                    && path.file_name() == Some(std::ffi::OsStr::new(&format!("{}.hi", hex(seal))))
+            })
+            .unwrap_or(selected);
+        Ok(value_text(stable.to_str().ok_or(
             CertificationError::Mismatch("package witness path"),
         )?))
     };
@@ -535,7 +573,13 @@ mod tests {
             ]),
         ]);
         assert_eq!(
-            edge_value(&reference, &BTreeMap::new(), &BTreeMap::new()).unwrap(),
+            edge_value(
+                &reference,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                Path::new("")
+            )
+            .unwrap(),
             expected
         );
         let original = version(&BTreeMap::from([(key("A"), node(vec![reference.clone()]))]));
@@ -586,6 +630,48 @@ mod tests {
         assert_eq!(module_versions(&nodes, &BTreeMap::new()).unwrap().len(), 1);
         nodes.get_mut(&key("A")).unwrap().canonical_sha256 = [9; 32];
         assert_ne!(version(&nodes), original);
+    }
+
+    #[test]
+    fn promotion_graph_framing_matches_ciborium() {
+        for n in [0, 1, 23, 24, 255, 256, 65535, 65536] {
+            let mut bytes = Vec::new();
+            ciborium::ser::into_writer(&vec![(); n], &mut bytes).unwrap();
+            assert_eq!(&bytes[..bytes.len() - n], array_header(n as u64));
+        }
+    }
+
+    #[test]
+    fn promotion_identity_ignores_only_the_issuing_capture_directory() {
+        let seal = [8; 32];
+        let nodes = BTreeMap::from([(
+            key("A"),
+            node(vec![NominalImportOwner::Package {
+                unit: "pkg".into(),
+                module: "Package".into(),
+                binder: binder("pkg", "Package", "value"),
+                interface_digest: seal,
+            }]),
+        )]);
+        let version = |root: &str, path: PathBuf| {
+            let packages = BTreeMap::from([(
+                ("pkg".into(), "Package".into()),
+                PackageInterfaceWitness {
+                    selected_path: path,
+                    sha256: seal,
+                },
+            )]);
+            module_versions_in_output(&nodes, &packages, Path::new(root)).unwrap()[&key("A")]
+                .clone()
+        };
+        let relative = format!("package-interfaces/{}.hi", hex(&seal));
+        let first = version("/a", Path::new("/a").join(&relative));
+        assert_eq!(first, version("/b", Path::new("/b").join(&relative)));
+        assert_ne!(first, version("/a", Path::new("/b").join(&relative)));
+        assert_ne!(
+            first,
+            version("/a", "/a/package-interfaces/wrong.hi".into())
+        );
     }
 
     #[test]

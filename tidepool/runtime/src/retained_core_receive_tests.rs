@@ -2,12 +2,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::session::turn::{run_turn, TemplateSelector, TurnRequest, TurnResult, TurnTemplate};
 use fvm_ipld_blockstore::{Blockstore, MemoryBlockstore};
 use tidepool_repr::execution_schema::Group;
 use tidepool_toolchain::artifact_inventory::{ArtifactDescriptor, ArtifactKind};
-use tidepool_toolchain::artifacts::{
-    prepare_frozen_production_entry, CompileInvocation, FrozenEntrySources,
-};
+use tidepool_toolchain::artifacts::CompileInvocation;
 use tidepool_toolchain::certified_products::ProductOrigin;
 use tidepool_toolchain::declaration_join::{
     ExactModuleIdentity, RecoveredArtifactAcquisition, RecoveryInventoryError,
@@ -51,40 +50,39 @@ fn retained_core_typed_receive_executes_after_original_sources_are_removed() {
         unit: "main".into(),
         module: "RetainedReceiveSupport".into(),
     };
-    let probe_source = work.path().join("RetainedReceiveProbe.hs");
-    std::fs::write(
-        &probe_source,
-        format!(
-            "{}\n__prepared :: Int\n__prepared = result\n",
-            include_str!("../tests/fixtures/RetainedReceiveProbe.hs")
-        ),
-    )
-    .unwrap();
-    let frozen = FrozenEntrySources::capture(&include, &probe_source).unwrap();
-    let retained = tidepool_toolchain::artifacts::compiler_scratch_directory().unwrap();
-    let original = tidepool_testing::with_settlement(|settlement| {
-        prepare_frozen_production_entry(
-            &frozen,
-            retained.path(),
-            &retained.path().join("entry"),
+    // Ordinary turns lower only reachable bodies. A frozen production entry
+    // explicitly certifies every home and cannot exercise Core-only recovery.
+    let session_root = tidepool_toolchain::artifacts::compiler_scratch_directory().unwrap();
+    let TurnResult::Expr {
+        compiled: original, ..
+    } = tidepool_testing::with_settlement(|settlement| {
+        run_turn(
+            TurnRequest {
+                exact_context: None,
+                session_id: None,
+                turn_text: "42 :: Int",
+                templates: &[TurnTemplate {
+                    kind: TemplateSelector::Expr,
+                    source: include_str!("../tests/fixtures/RetainedReceiveProbe.hs").into(),
+                }],
+                include: &include
+                    .iter()
+                    .map(|path| path.as_path())
+                    .collect::<Vec<_>>(),
+                session_root: session_root.path(),
+                inject_modules: &[],
+                gen: 1,
+                verdict: None,
+                retained_imports: &[],
+            },
             settlement,
         )
     })
-    .expect("production entry issuer seals the original consumed homes");
-    let products = original.products();
-    let execution = products
-        .original_compile_input
-        .as_ref()
-        .expect("original entry retains its consumed input proof")
-        .original_execution_context(
-            &original.target_owned(),
-            &products.certified_groups,
-            products.pending_imports(),
-            &products.package_interfaces,
-            original.table(),
-            original.yield_sites(),
-        )
-        .unwrap();
+    .expect("ordinary expression seals the original consumed homes")
+    else {
+        panic!("expected an expression probe");
+    };
+    let execution = original.original_execution_context().unwrap();
     let original_producer = execution.toolchain_identity_sha256();
     assert_ne!(original_producer, [0; 32]);
 
@@ -254,8 +252,7 @@ fn retained_core_typed_receive_executes_after_original_sources_are_removed() {
 
     drop(original);
     drop(execution);
-    drop(frozen);
-    retained.close().unwrap();
+    session_root.close().unwrap();
     std::fs::remove_file(&owner_source).unwrap();
     std::fs::remove_file(&support_source).unwrap();
     assert!(!owner_source.exists() && !support_source.exists());

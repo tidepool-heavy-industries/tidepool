@@ -56,7 +56,7 @@ fn partial_wire(exact: bool) -> WireProgram {
     ];
     wire.constructors = vec![constructor(0), constructor(1)];
     // Function 1 returns its second argument. The entry first makes a PAP
-    // and, for the exact case, enters it through the same dispatcher.
+    // and, for the exact case, dynamically applies the resulting value.
     wire.expressions.nodes = vec![
         ExprFrame::Return(vec![ref_atom(101)]),
         ExprFrame::Call {
@@ -141,7 +141,30 @@ fn partial_wire(exact: bool) -> WireProgram {
 fn pap_undersaturation_allocates() {
     // The adapter receives the allocated PAP; observation bridges it as the
     // closure sentinel, as Core does, rather than refusing it.
-    let result = compile(partial_wire(false))
+    let wire = partial_wire(false);
+    let partial = wire.signatures[2].clone();
+    let lift = wire.signatures[0].clone();
+    let program = compile(wire);
+    assert!(program._dispatchers.find(&partial).is_none());
+    let mut lift_adapters = program.callables.iter().filter(|offer| {
+        offer.signature == lift
+            && matches!(
+                program.descriptor_registry[&offer.header].meaning,
+                super::DescriptorMeaning::Callable {
+                    binding: ValueId(1)
+                } | super::DescriptorMeaning::Pap
+            )
+    });
+    let first = lift_adapters
+        .next()
+        .expect("lift export for function or PAP");
+    let second = lift_adapters
+        .next()
+        .expect("lift export for the other header");
+    assert_ne!(first.header, second.header);
+    assert_eq!(first.function, second.function);
+    assert!(lift_adapters.next().is_none());
+    let result = program
         .run_entry(
             ValueId(0),
             &[],
@@ -149,6 +172,30 @@ fn pap_undersaturation_allocates() {
             Arc::new(AtomicBool::new(false)),
         )
         .expect("the adapter must receive the allocated PAP");
+    assert!(matches!(
+        result.values.as_slice(),
+        [tidepool_bridge::HaskellValue::Con(id, fields)]
+            if *id == crate::observation::CLOSURE_SENTINEL && fields.is_empty()
+    ));
+}
+
+#[test]
+fn dynamic_zero_argument_call_can_return_a_local_pap() {
+    let mut wire = partial_wire(true);
+    wire.expressions.nodes[2] = ExprFrame::Call {
+        callee: ref_atom(12),
+        signature: SignatureId(0),
+        arguments: vec![],
+    };
+    let program = compile(wire);
+    let result = program
+        .run_entry(
+            ValueId(0),
+            &[],
+            &RunOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("the local PAP must retain its zero-argument offer");
     assert!(matches!(
         result.values.as_slice(),
         [tidepool_bridge::HaskellValue::Con(id, fields)]
@@ -193,7 +240,12 @@ fn pap_allocation_cancellation_publishes_no_result() {
 
 #[test]
 fn pap_exact_application_calls() {
-    let result = compile(partial_wire(true))
+    let wire = partial_wire(true);
+    let partial = wire.signatures[2].clone();
+    let program = compile(wire);
+    // The same signature now has both a direct site and a dynamic PAP call.
+    assert!(program._dispatchers.find(&partial).is_some());
+    let result = program
         .run_entry(
             ValueId(0),
             &[],

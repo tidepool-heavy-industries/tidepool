@@ -9,18 +9,24 @@ module Tidepool.PreparedFacts
   , PreparedRepresentation(..)
   , PreparedSupport(..)
   , extractPreparedFacts
+  , ReferenceFact(..), PreparedReferenceGroups, preparedReferenceGroups, individualTops
   ) where
 
+import Data.Maybe (isNothing)
 import GHC.Core (AltCon(..))
 import GHC.Core.DataCon (DataCon, dataConRepArgTys)
 import GHC.Core.TyCo.Rep (Scaled(..), Type)
 import GHC.Stg.Syntax
 import GHC.Types.Literal (Literal(..), literalType)
-import GHC.Types.Name (nameModule_maybe)
+import GHC.Types.Name (isExternalName, nameModule_maybe)
 import GHC.Types.RepType (PrimRep, typePrimRep_maybe)
-import GHC.Types.Var (Id, varName, varType)
+import GHC.Types.Unique (Unique)
+import GHC.Types.Var (Id, varName, varType, varUnique)
 import GHC.Types.Var.Set (dVarSetElems)
 import GHC.Unit.Types (Module)
+import Tidepool.ExecutionSchema (SymbolIdentity)
+import Tidepool.Identity (nameSymbolWithFallback)
+import Tidepool.PreparedBuiltins (nullaryWorkerConstructor)
 
 data PreparedRepresentation
   = PreparedKnownReps [PrimRep]
@@ -66,6 +72,33 @@ extractPreparedFacts thisModule bindings = collected
   isImport binder = case nameModule_maybe (varName binder) of
     Just definingModule -> definingModule /= thisModule
     Nothing -> False
+
+individualTops :: CgStgTopBinding -> [(Id, CgStgTopBinding)]
+individualTops (StgTopStringLit binder bytes) =
+  [(binder, StgTopStringLit binder bytes)]
+individualTops (StgTopLifted (StgNonRec binder rhs)) =
+  [(binder, StgTopLifted (StgNonRec binder rhs))]
+individualTops (StgTopLifted (StgRec pairs)) =
+  [(binder, StgTopLifted (StgNonRec binder rhs)) | (binder, rhs) <- pairs]
+
+-- Each completed unit owns its raw STG edges. The projection applies its
+-- own cuts to individual recursive members before combining external uses.
+-- Symbols stay lazy until an external reference actually needs resolution.
+data ReferenceFact = ReferenceFact
+  { referenceBinder :: !Id
+  , referenceSymbol :: SymbolIdentity
+  }
+
+type PreparedReferenceGroups = [[(Id, [Unique], [ReferenceFact])]]
+
+preparedReferenceGroups :: Module -> [CgStgTopBinding] -> PreparedReferenceGroups
+preparedReferenceGroups owner = map (map member . individualTops)
+  where
+    member (binder,single) =
+      let uses = preparedReferencedIds (extractPreparedFacts owner [single])
+      in (binder, map varUnique uses,
+          [ReferenceFact ref (nameSymbolWithFallback Nothing "value" (varName ref))
+          | ref <- uses, isExternalName (varName ref), isNothing (nullaryWorkerConstructor ref)])
 
 walkTop :: CgStgTopBinding -> PreparedFacts
 walkTop (StgTopStringLit _ bytes) = literalFact (LitString bytes)

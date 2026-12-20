@@ -574,8 +574,8 @@ impl CertifiedJoinedInterface {
             producer,
             unit,
             module,
-            interface_bytes,
-            package_imports_bytes,
+            interface_bytes.into(),
+            package_imports_bytes.into(),
             &mut PackageInterfaceValidation::default(),
         )
     }
@@ -584,8 +584,8 @@ impl CertifiedJoinedInterface {
         producer: [u8; 32],
         unit: String,
         module: String,
-        interface_bytes: Vec<u8>,
-        package_imports_bytes: Vec<u8>,
+        interface_bytes: Arc<[u8]>,
+        package_imports_bytes: Arc<[u8]>,
         validation: &mut PackageInterfaceValidation,
     ) -> Result<Self, RecoveryArtifactError> {
         if producer == [0; 32] || unit.is_empty() || module.is_empty() {
@@ -622,8 +622,8 @@ impl CertifiedJoinedInterface {
                 toolchain_identity_sha256: producer,
                 unit,
                 module,
-                interface_bytes: interface_bytes.into(),
-                package_imports_bytes: package_imports_bytes.into(),
+                interface_bytes,
+                package_imports_bytes,
                 lexical_descriptor,
                 value_descriptor,
             }),
@@ -1504,7 +1504,8 @@ impl PackageInterfaceValidation {
         }
         if let Some(previous) = self.captured.get(logical_path) {
             if previous.sha256 != *interface.sha256()
-                || previous._bytes.as_ref() != interface.bytes().as_ref()
+                || (!Arc::ptr_eq(&previous._bytes, interface.bytes())
+                    && previous._bytes.as_ref() != interface.bytes().as_ref())
             {
                 return Err(RecoveryArtifactError::DigestMismatch(
                     logical_path.to_path_buf(),

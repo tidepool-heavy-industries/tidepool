@@ -2998,6 +2998,9 @@ fn resident_capture_cells(count: usize, durable: bool) {
         "resident-performance-warmup {}",
         serde_json::json!({
             "schema": 1, "composition": "private-session", "kind": "warmup_cell",
+            "counters": counters(&resident, &images),
+            "source_instances": resident.public_visibility_snapshot_in(public).unwrap().source_instances.len(),
+            "heap_live_bytes": resident.heap_stats().map(|stats| stats.live_bytes),
             "index": warm_capture.index, "label": warm_capture.label,
             "elapsed_ns": warm_elapsed.as_nanos(), "completed": true, "captured": true,
             "workload": "guarded-integer-capture", "expected_result": 42,
@@ -3045,6 +3048,9 @@ fn resident_capture_cells(count: usize, durable: bool) {
             "resident-performance {}",
             serde_json::json!({
                 "schema": 1, "composition": "private-session", "kind": "warm_cell",
+                "counters": counters(&resident, &images),
+                "source_instances": resident.public_visibility_snapshot_in(public).unwrap().source_instances.len(),
+                "heap_live_bytes": resident.heap_stats().map(|stats| stats.live_bytes),
                 "index": index, "label": captured.label,
                 "elapsed_ns": elapsed.as_nanos(), "completed": true, "captured": true,
                 "workload": "guarded-integer-addition-capture", "expected_result": 42,
@@ -4389,6 +4395,35 @@ fn demand_missing_retained(
     (identity, generation)
 }
 
+struct BodyDemandFixture {
+    _support: tempfile::TempDir,
+    recipe: crate::session::world_cell_test_support::InputRecipe,
+    imports: SourceImports,
+}
+
+impl BodyDemandFixture {
+    fn new(effects: &TestEffectSurface) -> Self {
+        let support = tempfile::tempdir().unwrap();
+        std::fs::write(
+            support.path().join("SessionBodyDemandSupport.hs"),
+            include_str!("fixtures/session-body-demand-support.hs"),
+        )
+        .unwrap();
+        let mut roots = effects.include_paths().to_vec();
+        roots.push(support.path().to_owned());
+        let recipe = crate::session::world_cell_test_support::InputRecipe::capture(
+            effects.preamble().to_owned(),
+            effects.row().to_owned(),
+            roots,
+        );
+        Self {
+            _support: support,
+            recipe,
+            imports: SourceImports::from_specs(["qualified SessionBodyDemandSupport"]),
+        }
+    }
+}
+
 /// Bind and declaration consumers select the same retained seed and reuse the
 /// source version finalized by its cold World preparation.
 #[test]
@@ -4416,19 +4451,7 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
-    let support = tempfile::tempdir().unwrap();
-    std::fs::write(
-        support.path().join("SessionBodyDemandSupport.hs"),
-        include_str!("fixtures/session-body-demand-support.hs"),
-    )
-    .unwrap();
-    let mut roots = effects.include_paths().to_vec();
-    roots.push(support.path().to_owned());
-    let recipe = crate::session::world_cell_test_support::InputRecipe::capture(
-        effects.preamble().to_owned(),
-        effects.row().to_owned(),
-        roots,
-    );
+    let fixture = BodyDemandFixture::new(&effects);
     let execute = |resident: &mut ScaleSession,
                    label: &str,
                    source: &str,
@@ -4438,7 +4461,7 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
         try_execute_cell_with_recipe_observed(
             resident,
             public,
-            &recipe,
+            &fixture.recipe,
             &images,
             (0, 0),
             label,
@@ -4453,7 +4476,6 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
         .unwrap();
     };
     let cold_version = std::cell::OnceCell::new();
-    let imports = SourceImports::from_specs(["qualified SessionBodyDemandSupport"]);
     let cold_probe = |_: &tidepool_toolchain::checked_cell::CellProgram, ledger: &str| {
         cold_version
             .set(assert_dependency_work(
@@ -4470,7 +4492,7 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
         "memoSeed <- pure (SessionBodyDemandSupport.retainedFunction (40 :: Int))",
         0,
         AuthorityChecks::CompilerWork(&cold_probe),
-        &imports,
+        &fixture.imports,
     );
     let seed = resident.current_binding_in(public, "memoSeed").unwrap().0;
     let warm_probe = |program: &tidepool_toolchain::checked_cell::CellProgram, ledger: &str| {
@@ -4495,7 +4517,7 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
     };
     execute(&mut resident, "memo_policy_native",
         "memoChecked <- if SessionBodyDemandSupport.retainedFunction memoSeed == 42 then pure () else error \"checked/native value mismatch\"",
-        0, AuthorityChecks::CompilerWork(&warm_probe), &imports);
+        0, AuthorityChecks::CompilerWork(&warm_probe), &fixture.imports);
     assert!(resident.current_binding_in(public, "memoChecked").is_some());
     execute(
         &mut resident,
@@ -4503,7 +4525,7 @@ fn checked_cell_retained_policy_reuses_finalized_dependencies() {
         "memoDeclared :: Int\nmemoDeclared = SessionBodyDemandSupport.retainedFunction memoSeed",
         1,
         AuthorityChecks::CompilerWork(&warm_probe),
-        &imports,
+        &fixture.imports,
     );
     execute(&mut resident, "memo_policy_declaration_value",
         "memoDeclarationChecked <- if memoDeclared == 42 then pure () else error \"retained declaration value mismatch\"",
@@ -4575,67 +4597,65 @@ fn checked_cell_retained_imports_preserve_value_callable_and_generation() {
     let _public_source = persistent.adopt_initial_notebook_scope(public).unwrap();
     let mut resident =
         ResidentSession::from_persistent_for_test(frunk::HNil, QuietOutput, persistent);
-    std::fs::write(
-        root.path().join("SessionBodyDemandSupport.hs"),
-        include_str!("fixtures/session-body-demand-support.hs"),
-    )
-    .unwrap();
-    let support_import = SourceImports::from_specs(["qualified SessionBodyDemandSupport"]);
-    try_execute_cell_with_template_imports(
+    let fixture = BodyDemandFixture::new(&effects);
+    let execute = |resident: &mut ScaleSession,
+                   label: &str,
+                   source: &str,
+                   declarations,
+                   imports: &SourceImports| {
+        try_execute_cell_with_recipe_observed(
+            resident,
+            public,
+            &fixture.recipe,
+            &images,
+            (0, 0),
+            label,
+            source,
+            CellDeclarationExpectation::Total(declarations),
+            &ScalePublication::Ephemeral,
+            AuthorityChecks::Configured,
+            imports,
+            None,
+            |_| {},
+        )
+    };
+    execute(
         &mut resident,
-        public,
-        &effects,
-        &images,
-        (0, 0),
         "session_body_demand_unused_import",
         "pure (0 :: Int)",
         0,
-        &ScalePublication::Ephemeral,
-        AuthorityChecks::Configured,
-        &support_import,
+        &fixture.imports,
     )
     .expect("an unused selected source owner still typechecks");
-    try_execute_cell_with_template_imports(
+    execute(
         &mut resident,
-        public,
-        &effects,
-        &images,
-        (0, 0),
         "session_body_demand_later_call",
         "if SessionBodyDemandSupport.retainedFunction 41 == 42 then pure () else error \"later source body returned the wrong value\"",
         0,
-        &ScalePublication::Ephemeral,
-        AuthorityChecks::Configured,
-        &support_import,
+        &fixture.imports,
     )
     .expect("a later checked cell prepares and executes the previously unused source body");
-    execute_cell(
+    execute(
         &mut resident,
-        public,
-        &effects,
-        &images,
-        (0, 0),
         "retained_producer",
         include_str!("fixtures/retained-import-producer.hs"),
         0,
-        &ScalePublication::Ephemeral,
-    );
+        &SourceImports::new(),
+    )
+    .unwrap();
     let value_owner = resident
         .current_binding_in(public, "producerValue")
         .unwrap();
     let callable_owner = resident.current_binding_in(public, "producerFn").unwrap();
     assert_ne!(value_owner.0, callable_owner.0);
-    execute_cell(
+    execute(
         &mut resident,
-        public,
-        &effects,
-        &images,
-        (0, 0),
         "retained_consumer_declaration",
         include_str!("fixtures/retained-import-consumer.hs"),
         1,
-        &ScalePublication::Ephemeral,
-    );
+        &SourceImports::new(),
+    )
+    .unwrap();
 
     // The producer fixture returns this exact list. Its callable adds the
     // list length, so applying it to that length yields 3 + 3.
@@ -4644,21 +4664,14 @@ fn checked_cell_retained_imports_preserve_value_callable_and_generation() {
     let check_original = format!(
         "if consumerValue == {expected_value:?} && consumerResult == {expected_result} then pure () else error \"retained import oracle mismatch\""
     );
-    let (_, targets) = try_execute_cell_with_template_imports(
+    execute(
         &mut resident,
-        public,
-        &effects,
-        &images,
-        (0, 0),
         "retained_original_consumer",
         &check_original,
         0,
-        &ScalePublication::Ephemeral,
-        AuthorityChecks::Configured,
         &SourceImports::new(),
     )
     .unwrap();
-    assert_authentic_retained_link_rejects_wrong_generation(&targets);
 
     let retained = resident.prepared_retained();
     for owner in [&value_owner, &callable_owner] {
@@ -4666,17 +4679,14 @@ fn checked_cell_retained_imports_preserve_value_callable_and_generation() {
             == owner.1.module_name()
             && *generation == owner.1.gen().0));
     }
-    execute_cell(
+    execute(
         &mut resident,
-        public,
-        &effects,
-        &images,
-        (0, 0),
         "retained_replacement",
         include_str!("fixtures/retained-import-replacement.hs"),
         0,
-        &ScalePublication::Ephemeral,
-    );
+        &SourceImports::new(),
+    )
+    .unwrap();
     assert_ne!(
         resident
             .current_binding_in(public, "producerValue")
@@ -4687,28 +4697,24 @@ fn checked_cell_retained_imports_preserve_value_callable_and_generation() {
         resident.current_binding_in(public, "producerFn").unwrap(),
         callable_owner
     );
-    execute_cell(
+    execute(
         &mut resident,
-        public,
-        &effects,
-        &images,
-        (0, 0),
         "retained_original_after_rebind",
         &check_original,
         0,
-        &ScalePublication::Ephemeral,
-    );
-    execute_cell(
+        &SourceImports::new(),
+    )
+    .unwrap();
+    // This expression imports live bindings directly. The earlier expression
+    // imports a compiled declaration whose own inputs carry the generations.
+    let (_, targets) = execute(
         &mut resident,
-        public,
-        &effects,
-        &images,
-        (0, 0),
         "retained_current_after_rebind",
         "if producerValue == [10,20] && producerFn (length producerValue) == 102 then pure () else error \"current import mismatch\"",
         0,
-        &ScalePublication::Ephemeral,
-    );
+        &SourceImports::new(),
+    ).unwrap();
+    assert_authentic_retained_link_rejects_wrong_generation(&targets);
     let roots_before = resident.persistent_roots_count();
     let retirement = resident.retire_scope(public);
     assert!(retirement.bindings_retired >= 4);

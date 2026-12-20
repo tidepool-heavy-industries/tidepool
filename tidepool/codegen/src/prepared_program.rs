@@ -217,8 +217,6 @@ pub enum Unsupported {
 pub enum CompileError {
     #[error("application demand has no declared dispatcher: {0:?}")]
     MissingDemand(Signature),
-    #[error("checked keepAlive call lacks dispatcher for {0:?}")]
-    MissingKeepAliveDispatcher(Signature),
     #[error(transparent)]
     Unsupported(#[from] Unsupported),
     #[error(transparent)]
@@ -1272,17 +1270,21 @@ impl CompiledProgram {
         for (&id, thunk) in &plan.thunks {
             signatures.insert(id, thunk.signature.clone());
         }
-        for (&id, binding) in &plan.top_bindings {
-            signatures.entry(id).or_insert_with(|| Signature {
-                arguments: vec![],
-                results: ResultContract::Returns(vec![match &binding.rhs {
-                    HeapRhs::Bytes(_) => RuntimeRep::Address,
-                    HeapRhs::Constructor { constructor, .. } => {
-                        plan.program.constructors()[constructor.0 as usize].result_rep
-                    }
-                    _ => RuntimeRep::LiftedRef,
-                }]),
-            });
+        // Constructors and byte strings already live in installation slots.
+        // Their return-only functions are reachable solely via host adapters.
+        if host_entries == HostEntries::All {
+            for (&id, binding) in &plan.top_bindings {
+                signatures.entry(id).or_insert_with(|| Signature {
+                    arguments: vec![],
+                    results: ResultContract::Returns(vec![match &binding.rhs {
+                        HeapRhs::Bytes(_) => RuntimeRep::Address,
+                        HeapRhs::Constructor { constructor, .. } => {
+                            plan.program.constructors()[constructor.0 as usize].result_rep
+                        }
+                        _ => RuntimeRep::LiftedRef,
+                    }]),
+                });
+            }
         }
         let mut thunk_bodies = BTreeMap::new();
         let thunk_native_signature = entry::signature();
@@ -1340,35 +1342,9 @@ impl CompiledProgram {
                 }
             }
         }
-        let dispatchers = apply::declare_dispatchers(&plan, &profile, &mut pipeline)?;
+        let mut dispatchers = apply::Dispatchers::default();
         phases.declare = clock.lap();
         let mut category_start = compile_phases::NativeCounts::read(&pipeline);
-        let mut callables = apply::emit_dispatchers(
-            &plan,
-            &dispatchers,
-            &functions,
-            &profile,
-            prepared_gc,
-            prepared_poll,
-            prepared_stack_overflow,
-            prepared_enter,
-            prepared_bad_state,
-            prepared_resolve_call,
-            prepared_unresolved_call,
-            &mut pipeline,
-        )?;
-        for (index, callable) in callables.iter_mut().enumerate() {
-            callable.function = adapter::emit_dynamic_adapter(
-                &mut pipeline,
-                &format!("prepared_dynamic_adapter_{index}"),
-                callable.function,
-                &callable.signature,
-                &profile,
-            )?;
-        }
-        native_metrics.category("dispatchers", category_start, &pipeline);
-        phases.emit_dispatchers = clock.lap();
-        category_start = compile_phases::NativeCounts::read(&pipeline);
         // Every function address has been declared, including recursive peers.
         for (&id, instances) in &functions {
             if plan.thunks.contains_key(&id) {
@@ -1382,7 +1358,7 @@ impl CompiledProgram {
                     output,
                     results,
                     &functions,
-                    &dispatchers,
+                    &mut dispatchers,
                     prepared_gc,
                     prepared_poll,
                     prepared_stack_overflow,
@@ -1403,7 +1379,7 @@ impl CompiledProgram {
                 id,
                 body,
                 &functions,
-                &dispatchers,
+                &mut dispatchers,
                 prepared_gc,
                 prepared_poll,
                 prepared_stack_overflow,
@@ -1415,6 +1391,25 @@ impl CompiledProgram {
         }
         native_metrics.category("thunks", category_start, &pipeline);
         phases.emit_thunks = clock.lap();
+        category_start = compile_phases::NativeCounts::read(&pipeline);
+        // The emitted functions and thunks establish the complete set of
+        // dynamic calls, including callbacks and concrete result instances.
+        let callables = apply::emit_dispatchers(
+            &plan,
+            &dispatchers,
+            &functions,
+            &profile,
+            prepared_gc,
+            prepared_poll,
+            prepared_stack_overflow,
+            prepared_enter,
+            prepared_bad_state,
+            prepared_resolve_call,
+            prepared_unresolved_call,
+            &mut pipeline,
+        )?;
+        native_metrics.category("dispatchers", category_start, &pipeline);
+        phases.emit_dispatchers = clock.lap();
         category_start = compile_phases::NativeCounts::read(&pipeline);
         let thunk_metadata = plan
             .thunks
@@ -1478,14 +1473,14 @@ impl CompiledProgram {
         let mut entries = BTreeMap::new();
         let mut host_entry_adapters = 0;
         for (&id, &slot) in &plan.top_slots {
-            let signature = &signatures[&id];
-            if signature.results.is_caller_result() {
-                continue;
-            }
             if slot >= plan.root_words {
                 return Err(CompileError::MissingRepresentation(id));
             }
             if host_entries == HostEntries::DefinitionsOnly {
+                continue;
+            }
+            let signature = &signatures[&id];
+            if signature.results.is_caller_result() {
                 continue;
             }
             let key = (id, signature.results.clone());

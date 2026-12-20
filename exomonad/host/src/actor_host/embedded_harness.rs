@@ -1283,6 +1283,21 @@ pub(super) fn embedded_invocation_context(
     })
 }
 
+/// Dispatch needs only the checkpoint head. Transfer the full prefix lease to
+/// the context editor, or drop it before a read-only invocation can park.
+struct DispatchContext {
+    call: CallContext,
+    head: Option<harness::model::RequestId>,
+}
+
+impl DispatchContext {
+    fn split(mut call: CallContext) -> (Self, Option<harness::context::ContextSnapshot>) {
+        let snapshot = call.context.take();
+        let head = snapshot.as_ref().map(|snapshot| snapshot.head.clone());
+        (Self { call, head }, snapshot)
+    }
+}
+
 impl EmbeddedDispatcher {
     fn context(&self, operation: &OperationId) -> Result<ToolInvocationContext, ProviderError> {
         embedded_invocation_context(&self.identity, operation)
@@ -1292,9 +1307,10 @@ impl EmbeddedDispatcher {
         &self,
         name: &str,
         arguments: ToolArguments,
-        context: CallContext,
+        dispatch: DispatchContext,
         context_binding: Option<Arc<dyn exomonad_actor::HostedContextBinding>>,
     ) -> Result<Value, ProviderError> {
+        let context = dispatch.call;
         let operation = context.operation.as_ref().ok_or_else(|| {
             ProviderError::Tool("embedded dispatch requires an exact operation".into())
         })?;
@@ -1311,10 +1327,7 @@ impl EmbeddedDispatcher {
                 identity: self.identity.clone(),
                 issuer: self.issuer,
                 operation: operation.clone(),
-                context_head: context
-                    .context
-                    .as_ref()
-                    .map(|snapshot| snapshot.head.clone()),
+                context_head: dispatch.head,
             }) as Arc<dyn HostedCheckpointCapture>
         });
         self.snapshot
@@ -1953,9 +1966,14 @@ impl Provider for EmbeddedDispatcher {
                 "ContextReadWrite requires an exact synchronous context snapshot".into(),
             )));
         }
+        let (dispatch, snapshot) = DispatchContext::split(context);
+        let context = &dispatch.call;
         let binding = match snapshot.filter(|_| context_read_write) {
             Some(snapshot) => {
-                let operation = &snapshot.operation;
+                let operation = context
+                    .operation
+                    .as_ref()
+                    .expect("checked snapshot operation");
                 let invocation = match self.context(operation) {
                     Ok(invocation) => invocation,
                     Err(error) => {
@@ -2110,7 +2128,7 @@ impl Provider for EmbeddedDispatcher {
         let cancellation_handle = context.handle.clone();
         let operation = context.operation.clone();
         let result = self
-            .dispatch(name, arguments, context, authority)
+            .dispatch(name, arguments, dispatch, authority)
             .await
             .map_err(ProviderError::into_tool_failure);
         let invocation = operation.as_ref().map(|operation| self.context(operation));
@@ -2192,7 +2210,8 @@ impl Provider for EmbeddedDispatcher {
         arguments: Value,
         context: CallContext,
     ) -> Result<Value, ProviderError> {
-        self.dispatch(name, ToolArguments::Structured(arguments), context, None)
+        let (dispatch, _) = DispatchContext::split(context);
+        self.dispatch(name, ToolArguments::Structured(arguments), dispatch, None)
             .await
     }
 }
@@ -2529,9 +2548,20 @@ mod round_control_tests {
         ));
         context.operation.as_mut().unwrap().request.0 = "foreign-request".into();
         assert!(checked_context_snapshot(&context).is_err());
-        context.operation = Some(operation);
+        context.operation = Some(operation.clone());
         context.operation.as_mut().unwrap().call.0 = "foreign-call".into();
         assert!(checked_context_snapshot(&context).is_err());
+
+        context.operation = Some(operation);
+        let snapshot = checked_context_snapshot(&context).unwrap().unwrap();
+        let head = snapshot.head.clone();
+        let prefix = &snapshot.document.blocks;
+        assert!(!prefix.is_empty());
+        let allocation = prefix.as_ptr();
+        let (dispatch, lease) = DispatchContext::split(context);
+        assert_eq!(dispatch.head, Some(head));
+        assert!(dispatch.call.context.is_none());
+        assert_eq!(lease.unwrap().document.blocks.as_ptr(), allocation);
     }
 
     #[test]

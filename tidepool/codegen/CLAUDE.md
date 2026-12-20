@@ -34,8 +34,8 @@ changing descriptor admission.
 defining-module counts, blocks, emitted bytes, and native compilation time to
 the `tidepool_codegen::prepared_compile` trace. Category and definition rows
 carry distinct `metric_scope` fields and are emitted only for successful
-compiles. It also reports dispatcher demands before and after expansion and
-actual offers.
+compiles. It also reports emitted dynamic dispatchers and callable offers.
+Direct calls and inlined partial applications do not demand dispatchers.
 
 `TIDEPOOL_MEMORY_DETAIL=1` reports cumulative lifetime permanent-literal
 storage and the physical-storage delta admitted by each installation. It also

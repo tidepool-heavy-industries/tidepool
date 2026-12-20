@@ -8,8 +8,8 @@ module Tidepool.NativeOriginalCensus
   , nativeCensusOwner, nativeCensusSourceOwners, nativeCensusSourceRequirements
   , ExactOriginalGroup(..), nativeCensusExactGroups, selectNativeCensusGroups, nativeCensusSelectionMatches
   , NativeGroupObservation, NativeGlobalObservation, NativeImportObservation(..)
-  , nativeCensusGroupObservations, selectNativeCensusGroupObservations
-  , nativeGroupOrdinal, nativeGroupBinders, nativeGroupGlobals
+  , nativeCensusGroupObservations, nativeCensusGroupAt, selectNativeCensusGroupObservations
+  , nativeGroupExact, nativeGroupOrdinal, nativeGroupBinders, nativeGroupGlobals
   , nativeGlobalIdentity, nativeGlobalRep, nativeGlobalSignature, nativeGlobalEvaluated, nativeGlobalImport
   , nativeCensusRequirements
   , nativeCensusCanonicalCertificate, nativeCensusGroupSiteMetadata
@@ -34,8 +34,7 @@ import Tidepool.ExecutionSchema
 
 data OriginalNativeCensus = OriginalNativeCensus
   { censusOwner :: !(String, String, String, String, String)
-  , censusExactGroups :: ![ExactOriginalGroup]
-  , censusOrdinalIndex :: !(Map.Map Word ExactOriginalGroup)
+  , censusGroups :: ![NativeGroupObservation]
   , censusObservedGroups :: !(Map.Map Word NativeGroupObservation)
   , censusRequirements :: !(Map.Map (String, String) String)
   , censusCanonicalCertificate :: !(Maybe String)
@@ -71,25 +70,20 @@ data ExactOriginalGroup = ExactOriginalGroup
   } deriving (Eq, Show)
 
 nativeCensusExactGroups :: OriginalNativeCensus -> [ExactOriginalGroup]
-nativeCensusExactGroups = censusExactGroups
+nativeCensusExactGroups = map nativeGroupExact . censusGroups
 
 selectNativeCensusGroups :: OriginalNativeCensus -> [Word] -> Either String [ExactOriginalGroup]
-selectNativeCensusGroups census ordinals
-  | length ordinals > 65536 = Left "selected native ordinal count exceeds bound"
-  | Set.size (Set.fromList ordinals) /= length ordinals = Left "duplicate selected native ordinal"
-  | otherwise = mapM find ordinals
-  where
-    find ordinal = maybe (Left "selected native ordinal is absent from its authenticated census")
-      Right (Map.lookup ordinal (censusOrdinalIndex census))
+selectNativeCensusGroups census ordinals =
+  map nativeGroupExact <$> selectNativeCensusGroupObservations census ordinals
 
 nativeCensusSelectionMatches :: OriginalNativeCensus -> [ExactOriginalGroup] -> Bool
 nativeCensusSelectionMatches census groups =
   Set.size (Set.fromList (map originalOrdinal groups)) == length groups
-    && all (\group -> Map.lookup (originalOrdinal group) (censusOrdinalIndex census) == Just group) groups
+    && all (\group -> (nativeGroupExact <$> nativeCensusGroupAt census (originalOrdinal group)) == Just group) groups
 
 -- Full observations remain with the authenticated census. The outline used by
 -- recovery is a projection, not a replacement for exact executable imports.
-data NativeGroupObservation = NativeGroupObservation !Word ![SymbolIdentity] ![NativeGlobal]
+data NativeGroupObservation = NativeGroupObservation !ExactOriginalGroup ![NativeGlobal]
   deriving (Eq, Show)
 
 type NativeGlobalObservation = NativeGlobal
@@ -101,14 +95,17 @@ data NativeImportObservation
   | NativeOriginalBindingImport String String (BS.ByteString,BS.ByteString) (BS.ByteString,BS.ByteString)
   deriving (Eq, Show)
 
+nativeGroupExact :: NativeGroupObservation -> ExactOriginalGroup
+nativeGroupExact (NativeGroupObservation group _) = group
+
 nativeGroupOrdinal :: NativeGroupObservation -> Word
-nativeGroupOrdinal (NativeGroupObservation ordinal _ _) = ordinal
+nativeGroupOrdinal = originalOrdinal . nativeGroupExact
 
 nativeGroupBinders :: NativeGroupObservation -> [SymbolIdentity]
-nativeGroupBinders (NativeGroupObservation _ binders _) = binders
+nativeGroupBinders = originalBinders . nativeGroupExact
 
 nativeGroupGlobals :: NativeGroupObservation -> [NativeGlobalObservation]
-nativeGroupGlobals (NativeGroupObservation _ _ globals) = globals
+nativeGroupGlobals (NativeGroupObservation _ globals) = globals
 
 nativeGlobalIdentity :: NativeGlobalObservation -> SymbolIdentity
 nativeGlobalIdentity = nativeIdentity
@@ -130,14 +127,20 @@ nativeGlobalImport global = case nativeImportOwner global of
   OriginalBindingImport unit name interface original -> NativeOriginalBindingImport unit name interface original
 
 nativeCensusGroupObservations :: OriginalNativeCensus -> [NativeGroupObservation]
-nativeCensusGroupObservations census =
-  [censusObservedGroups census Map.! originalOrdinal group | group <- censusExactGroups census]
+nativeCensusGroupObservations = censusGroups
+
+nativeCensusGroupAt :: OriginalNativeCensus -> Word -> Maybe NativeGroupObservation
+nativeCensusGroupAt census ordinal = Map.lookup ordinal (censusObservedGroups census)
 
 selectNativeCensusGroupObservations :: OriginalNativeCensus -> [Word]
   -> Either String [NativeGroupObservation]
-selectNativeCensusGroupObservations census ordinals = do
-  groups <- selectNativeCensusGroups census ordinals
-  pure [censusObservedGroups census Map.! originalOrdinal group | group <- groups]
+selectNativeCensusGroupObservations census ordinals
+  | length ordinals > 65536 = Left "selected native ordinal count exceeds bound"
+  | Set.size (Set.fromList ordinals) /= length ordinals = Left "duplicate selected native ordinal"
+  | otherwise = mapM find ordinals
+  where
+    find ordinal = maybe (Left "selected native ordinal is absent from its authenticated census")
+      Right (nativeCensusGroupAt census ordinal)
 
 nativeCensusOwner :: OriginalNativeCensus -> (String, String, String, String, String)
 nativeCensusOwner = censusOwner
@@ -404,17 +407,14 @@ validateGlobal sources packages global = case nativeImportOwner global of
 project :: ParsedCensus -> OriginalNativeCensus
 project parsed =
   let groups =
-        [ExactOriginalGroup ordinal binders
-          [(nativeIdentity global, requiresDefinition global) | global <- globals]
+        [NativeGroupObservation (ExactOriginalGroup ordinal binders
+          [(nativeIdentity global, requiresDefinition global) | global <- globals]) globals
         | (ordinal, binders, globals) <- parsedGroups parsed]
   in OriginalNativeCensus
   { censusSiteMetadata = parsedSiteMetadata parsed
   , censusOwner = parsedOwner parsed
-  , censusExactGroups = groups
-  , censusOrdinalIndex = Map.fromList [(originalOrdinal group,group) | group <- groups]
-  , censusObservedGroups = Map.fromList
-      [(ordinal, NativeGroupObservation ordinal binders globals)
-      | (ordinal, binders, globals) <- parsedGroups parsed]
+  , censusGroups = groups
+  , censusObservedGroups = Map.fromList [(nativeGroupOrdinal group,group) | group <- groups]
   , censusRequirements = Map.fromList (parsedRequirements parsed)
   , censusCanonicalCertificate = parsedCanonicalCertificate parsed
   , censusSourceOwners = parsedSources parsed

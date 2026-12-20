@@ -5257,7 +5257,7 @@ impl ExactCompilationRequest {
     }
 }
 
-fn assert_preview_preserves_parent_source_dependency() {
+fn assert_preview_preserves_parent_source_dependency(select_alternative: bool) {
     use crate::certified_products::CertificationError;
 
     let producer = CanonicalProducerIdentity::from_producer_bytes(PRODUCER).sha256();
@@ -5314,6 +5314,19 @@ fn assert_preview_preserves_parent_source_dependency() {
     let alternative = support(std::slice::from_ref(&second))
         .for_source_owners(&BTreeSet::new())
         .unwrap();
+    let alternative = if select_alternative {
+        alternative
+    } else {
+        // Keep the same available implementation, but select only its TYPE
+        // binding. This exercises custody without an executable group root.
+        alternative
+            .selected_interfaces()
+            .unwrap()
+            .type_interfaces_for_owners(vec![child_owner.clone()])
+            .unwrap()
+            .retain_normalized_availability(alternative.native_availability())
+            .unwrap()
+    };
     let both = fixed.merge(&alternative).unwrap();
     let context = ExactDeclarationContext::new(&[], &[], vec![])
         .unwrap()
@@ -5382,6 +5395,48 @@ fn assert_preview_preserves_parent_source_dependency() {
     let operation = Arc::new(tidepool_repr::execution_schema::InventoryOperation::new(
         Default::default(),
     ));
+    let receipt = request.receipt_admission();
+    let facts = ProductInputFacts::from_exact(
+        receipt.physical,
+        receipt.inputs,
+        receipt.program,
+        receipt.groups,
+    );
+    let membership = facts.compiler.exact_original_membership();
+    let admitted = membership
+        .entries()
+        .map(|entry| entry.descriptor.id)
+        .collect::<BTreeSet<_>>();
+    assert!(admitted.contains(&historical_ids[0]));
+    assert!(facts
+        .compiler
+        .metadata
+        .retained
+        .artifacts
+        .contains_key(&historical_ids[1]));
+    assert!(!request
+        .selected_native
+        .availability
+        .0
+        .contains_key(&historical_ids[1]));
+    assert_eq!(
+        receipt
+            .groups
+            .selected
+            .keys()
+            .any(|key| key.binding.artifact() == historical_ids[1]),
+        select_alternative,
+        "the fixture must distinguish selected groups from custody",
+    );
+    assert_eq!(admitted.contains(&historical_ids[1]), select_alternative);
+    assert!(receipt
+        .groups
+        .selected
+        .keys()
+        .all(|key| admitted.contains(&key.binding.artifact())));
+    assert!(!membership
+        .basis()
+        .same_owner(&facts.compiler.metadata.original_source_membership_basis()));
     let selection = request.fixture_physical_source_selection(&operation);
     slots.assert_preview_imports(
         &selection,
@@ -5400,7 +5455,9 @@ fn assert_preview_preserves_parent_source_dependency() {
 
 #[test]
 fn private_full_candidates_survive_receive_and_refuse_ambiguous_selection() {
-    assert_preview_preserves_parent_source_dependency();
+    for selected in [true, false] {
+        assert_preview_preserves_parent_source_dependency(selected);
+    }
     let preview_transport = |context: &ExactDeclarationContext| {
         let context = Arc::new(context.clone());
         let compiler = context.fixture_compiler_inputs().unwrap();

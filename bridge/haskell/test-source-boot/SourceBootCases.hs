@@ -3692,6 +3692,14 @@ originalNativeCensusRoundTripChecks environment scope owner available = do
   let groups = nativeCensusExactGroups indexed
       ordinals = map originalOrdinal groups
       absent = 1 + maximum (0:ordinals)
+  forM_ (Native.nativeCensusGroupObservations indexed) $ \observation -> do
+    let group = Native.nativeGroupExact observation
+        requirement global = case Native.nativeGlobalImport global of
+          Native.NativeRetainedImport{} -> False
+          _ -> True
+    unless (originalGlobals group == [(Native.nativeGlobalIdentity global, requirement global)
+              | global <- Native.nativeGroupGlobals observation])
+      (fail "native census outline differs from its full import observations")
   property <- quickCheckWithResult stdArgs {maxSuccess=128} $ forAll (sublistOf groups) $ \selection ->
     let requested = map originalOrdinal selection
     in classify (null selection) "zero selected groups"
@@ -3699,6 +3707,9 @@ originalNativeCensusRoundTripChecks environment scope owner available = do
       $ conjoin
         [ counterexample "ordinal projection differs from independently selected original facts"
             (selectNativeCensusGroups indexed requested == Right selection)
+        , counterexample "observations lost the authenticated groups in caller order"
+            (fmap (map Native.nativeGroupExact) (Native.selectNativeCensusGroupObservations indexed (reverse requested))
+              == Right (reverse selection))
         , counterexample "ordinal projection changed caller order"
             (selectNativeCensusGroups indexed (reverse requested) == Right (reverse selection))
         , counterexample "absent ordinal acquired native authority"
@@ -7994,6 +8005,7 @@ verifyPackageAndRetainedWitnesses prepared = withScratch $ \component -> do
       _ -> fail "repeated package witnesses lost canonical deduplication or reference indices"
     forM_ [firstLog, secondLog] $ \diagnostics -> do
       unless (count "certified_package_global_requests" diagnostics == 1001
+          && count "certified_package_global_resolutions" diagnostics == 2
           && count "certified_package_owner_loads" diagnostics == 1
           && count "certified_package_catalog_builds" diagnostics == 1
           && count "certified_package_owner_revalidations" diagnostics == 1) $
@@ -8081,6 +8093,7 @@ verifyPackageAndRetainedWitnesses prepared = withScratch $ \component -> do
       fail "package lookup order changed canonical global seals, witnesses or reference order"
     forM_ [forwardLog, backwardLog] $ \diagnostics ->
       unless (count "certified_package_global_requests" diagnostics == 37
+          && count "certified_package_global_resolutions" diagnostics == 5
           && count "certified_package_owner_loads" diagnostics == 3
           && count "certified_package_catalog_builds" diagnostics == 3
           && count "certified_package_owner_revalidations" diagnostics == 3) $
@@ -8090,6 +8103,7 @@ verifyPackageAndRetainedWitnesses prepared = withScratch $ \component -> do
       (encode (map (`global` Nothing) identities) >>= either fail pure)
     retainDiagnosticOracle "five-package-identities" diagnostics
     unless (count "certified_package_global_requests" diagnostics == 5
+        && count "certified_package_global_resolutions" diagnostics == 5
         && count "certified_package_owner_loads" diagnostics == 3
         && count "certified_package_catalog_builds" diagnostics == 3
         && count "certified_package_owner_revalidations" diagnostics == 3) $

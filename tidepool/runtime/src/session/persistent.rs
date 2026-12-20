@@ -136,6 +136,67 @@ impl ResolvedNativeTurn {
     }
 }
 
+impl super::recovery::RecoveryPublicSourceInstance {
+    // The leading fields in the durable key sort like the live SourceLeaseKey
+    // within a machine. Multiple binding claims at one coordinate are compared
+    // independently, so a stale claim never hides the actual live binding.
+    fn coordinate(&self) -> (u64, u32, u32) {
+        (self.machine_incarnation, self.instance, self.value)
+    }
+}
+
+impl super::recovery::RecoveryNativeBinding {
+    fn matches_lease(&self, lease: &NativeInstanceLease) -> bool {
+        let (code_id, binder) = match (self, lease) {
+            (
+                Self::Home {
+                    code_id,
+                    original_ordinal,
+                    module_version,
+                    binder,
+                },
+                NativeInstanceLease::Home(home),
+            ) if *original_ordinal == home.original_ordinal()
+                && *module_version == home.binder().version.0 =>
+            {
+                (code_id, binder)
+            }
+            (Self::Package { code_id, binder }, NativeInstanceLease::Package(_)) => {
+                (code_id, binder)
+            }
+            _ => return false,
+        };
+        let identity = lease.export();
+        code_id == lease.binding_key().as_bytes()
+            && binder.unit == identity.unit
+            && binder.module == identity.module
+            && binder.namespace == identity.namespace
+            && binder.occurrence == identity.occurrence
+            && binder.record_parent == identity.record_parent
+    }
+
+    fn from_lease(lease: &NativeInstanceLease) -> Self {
+        let identity = lease.export();
+        let binder = super::recovery::RecoverySourceIdentity {
+            unit: identity.unit.clone(),
+            module: identity.module.clone(),
+            namespace: identity.namespace.clone(),
+            occurrence: identity.occurrence.clone(),
+            record_parent: identity.record_parent.clone(),
+        };
+        let code_id = *lease.binding_key().as_bytes();
+        match lease {
+            NativeInstanceLease::Home(home) => Self::Home {
+                code_id,
+                original_ordinal: home.original_ordinal(),
+                module_version: home.binder().version.0,
+                binder,
+            },
+            NativeInstanceLease::Package(_) => Self::Package { code_id, binder },
+        }
+    }
+}
+
 impl PersistentSession {
     pub(super) fn binding_runtime_origin(
         &self,
@@ -3357,59 +3418,70 @@ impl PersistentSession {
         })
     }
 
+    /// Merge the two sorted custody sets against the resident facts. Only
+    /// changed rows need owned binder strings. Every physical lease is still
+    /// observed from the machine, including rows present in the prior map.
     pub(super) fn recovery_source_instances(
         &self,
-        keys: impl IntoIterator<Item = SourceLeaseKey>,
-    ) -> Result<Vec<super::recovery::RecoveryPublicSourceInstance>, SessionError> {
-        keys.into_iter()
-            .map(|key| {
-                let incarnation =
-                    self.machine_incarnation
-                        .ok_or_else(|| SessionError::RecoveryManifest {
-                            path: self.lib().root.clone(),
-                            detail: "native source lease has no owning machine incarnation".into(),
-                        })?;
-                let lease = self.bindings.native_instance(&key).ok_or_else(|| {
-                    SessionError::RecoveryManifest {
+        previous: Option<&super::recovery::RecoveryPublicSurface>,
+        public: &[SourceLeaseKey],
+        promoted: &[SourceLeaseKey],
+    ) -> Result<super::recovery::RecoverySourceInstances, SessionError> {
+        use super::recovery::RecoveryPublicSourceInstance;
+        let baseline = previous
+            .map(|surface| surface.source_instances.clone())
+            .unwrap_or_default();
+        let mut next = baseline.clone();
+        let mut old = baseline.keys().peekable();
+        let mut public = public.iter().peekable();
+        let mut promoted = promoted.iter().peekable();
+        let keys = std::iter::from_fn(|| match (public.peek(), promoted.peek()) {
+            (Some(a), Some(b)) if a == b => {
+                promoted.next();
+                public.next()
+            }
+            (Some(a), Some(b)) if a > b => promoted.next(),
+            (Some(_), _) => public.next(),
+            (None, _) => promoted.next(),
+        });
+        for key in keys {
+            let incarnation =
+                self.machine_incarnation
+                    .ok_or_else(|| SessionError::RecoveryManifest {
                         path: self.lib().root.clone(),
-                        detail: "native instance observation lost its physical custody owner"
-                            .into(),
-                    }
-                })?;
-                let identity = lease.export();
-                let binder = super::recovery::RecoverySourceIdentity {
-                    unit: identity.unit.clone(),
-                    module: identity.module.clone(),
-                    namespace: identity.namespace.clone(),
-                    occurrence: identity.occurrence.clone(),
-                    record_parent: identity.record_parent.clone(),
-                };
-                let binding = match lease {
-                    NativeInstanceLease::Home(home) => {
-                        let key = home.binding();
-                        super::recovery::RecoveryNativeBinding::Home {
-                            code_id: *key.as_bytes(),
-                            original_ordinal: home.original_ordinal(),
-                            module_version: home.binder().version.0,
-                            binder,
-                        }
-                    }
-                    NativeInstanceLease::Package(package) => {
-                        let key = package.binding();
-                        super::recovery::RecoveryNativeBinding::Package {
-                            code_id: *key.as_bytes(),
-                            binder,
-                        }
-                    }
-                };
-                Ok(super::recovery::RecoveryPublicSourceInstance {
-                    machine_incarnation: incarnation.0,
-                    instance: key.instance.raw(),
-                    value: key.value.0,
-                    binding,
-                })
-            })
-            .collect()
+                        detail: "native source lease has no owning machine incarnation".into(),
+                    })?;
+            let lease = self.bindings.native_instance(key).ok_or_else(|| {
+                SessionError::RecoveryManifest {
+                    path: self.lib().root.clone(),
+                    detail: "native instance observation lost its physical custody owner".into(),
+                }
+            })?;
+            let coordinate = (incarnation.0, key.instance.raw(), key.value.0);
+            let mut matched = false;
+            while let Some(row) = old.next_if(|row| row.coordinate() <= coordinate) {
+                if row.coordinate() == coordinate && row.binding.matches_lease(lease) {
+                    matched = true;
+                } else {
+                    next.remove(row);
+                }
+            }
+            if !matched {
+                next.insert(
+                    RecoveryPublicSourceInstance {
+                        machine_incarnation: incarnation.0,
+                        instance: key.instance.raw(),
+                        value: key.value.0,
+                        binding: super::recovery::RecoveryNativeBinding::from_lease(lease),
+                    },
+                    (),
+                );
+            }
+        }
+        for row in old {
+            next.remove(row);
+        }
+        Ok(next)
     }
 
     /// Admit one exact actor incarnation as the durable public owner of a
@@ -3741,7 +3813,8 @@ impl PersistentSession {
         let installing_context = context
             .as_ref()
             .map(|context| super::recovery::ScopedCompilerContext::new(context.exact().clone()));
-        let sources = self.recovery_source_instances(snapshot.source_instances.iter().cloned())?;
+        let sources =
+            self.recovery_source_instances(previous.as_deref(), &snapshot.source_instances, &[])?;
         let mut surface = previous
             .as_ref()
             .map(|s| (**s).clone())
@@ -4156,7 +4229,7 @@ impl PersistentSession {
             lib.id,
             &current.bindings,
             &[],
-            self.recovery_source_instances(current.source_instances.iter().cloned())?,
+            self.recovery_source_instances(Some(&surface), &current.source_instances, &[])?,
         );
         let mut candidate = graph.candidate();
         candidate
@@ -4255,7 +4328,7 @@ impl PersistentSession {
         public_scope: ScopeId,
         private_scope: ScopeId,
         write_ids: Vec<SessionVarId>,
-        source_keys: Vec<SourceLeaseKey>,
+        mut source_keys: Vec<SourceLeaseKey>,
         world: Option<&super::paired_publication::WorldExecutionIntent>,
     ) -> Result<PublicManifestBase, SessionError> {
         if !self.scopes.is_live(public_scope) {
@@ -4279,16 +4352,21 @@ impl PersistentSession {
         let expected_private = self
             .public_visibility_snapshot_in(private_scope)
             .ok_or(SessionError::MissingDeclarationLibrary)?;
-        let final_source_keys: std::collections::BTreeSet<_> = expected_public
-            .source_instances
-            .iter()
-            .chain(source_keys.iter())
-            .cloned()
-            .collect();
-        let final_source_instances = if owner.is_some() {
-            self.recovery_source_instances(final_source_keys)?
+        let final_source_instances = if let Some(owner) = &owner {
+            let previous = self
+                .lib()
+                .durable_graph
+                .as_ref()
+                .and_then(|state| state.graph.resident_surface(owner));
+            source_keys.sort_unstable();
+            source_keys.dedup();
+            self.recovery_source_instances(
+                previous.as_deref(),
+                &expected_public.source_instances,
+                &source_keys,
+            )?
         } else {
-            Vec::new()
+            Default::default()
         };
         let mut final_by_name: BTreeMap<String, SessionVarId> =
             expected_public.bindings.iter().cloned().collect();
@@ -6896,6 +6974,17 @@ pub(super) mod checkpoint_scope_tests {
         assert_eq!(session.retire_scope(external).roots_released, 0);
         let capture_a = session.mint_detached_scope(a).unwrap();
         let capture_b = session.mint_detached_scope(b).unwrap();
+        // A detached view inherits the donor's source admission. The two
+        // captures that will execute after retirement need independent issuers
+        // while both donors are still live.
+        let _issuer_a = session
+            .adopt_initial_notebook_scope_with_source(capture_a, None)
+            .unwrap();
+        let _issuer_b = session
+            .adopt_initial_notebook_scope_with_source(capture_b, None)
+            .unwrap();
+        let borrowed = session.mint_detached_scope(a).unwrap();
+        let borrowed_lease = session.prepared_lexical_scope_lease(borrowed).unwrap();
         for (scope, keys) in [(a, &keys_a), (b, &keys_b)] {
             let staged = session
                 .snapshot_publication(owner.clone(), public, scope, vec![], keys.to_vec())
@@ -6918,11 +7007,71 @@ pub(super) mod checkpoint_scope_tests {
             combined
         );
         assert!(selected_sources(&session, public).is_empty());
+        let prior = session
+            .lib()
+            .durable_graph
+            .as_ref()
+            .unwrap()
+            .graph
+            .resident_surface(&owner)
+            .unwrap();
+        assert_eq!(prior.source_instances.len(), combined);
+        let mut overlapping = keys_a.to_vec();
+        overlapping.reverse();
+        overlapping.extend_from_slice(&keys_a);
+        let unchanged = session
+            .snapshot_publication(owner.clone(), public, a, vec![], overlapping)
+            .unwrap();
+        assert!(
+            prior
+                .source_instances
+                .ptr_eq(&unchanged.final_source_instances),
+            "overlapping promotions must reuse the unchanged source map"
+        );
+        let staged = unchanged.stage().unwrap();
+        assert_eq!(staged.recovery_work().changed_entries, 0);
+
+        // A stale claim at the same coordinate, another machine's row and
+        // absent keys must all be repaired from the current native leases.
+        let mut stale = (*prior).clone();
+        let mut first = prior.source_instances.keys().next().unwrap().clone();
+        stale.source_instances.remove(&first);
+        let mut foreign = first.clone();
+        foreign.machine_incarnation ^= 1;
+        stale.source_instances.insert(foreign, ());
+        match &mut first.binding {
+            super::super::recovery::RecoveryNativeBinding::Home { binder, .. }
+            | super::super::recovery::RecoveryNativeBinding::Package { binder, .. } => {
+                binder.occurrence.push_str("_stale")
+            }
+        }
+        stale.source_instances.insert(first, ());
+        let live = session
+            .public_visibility_snapshot_in(public)
+            .unwrap()
+            .source_instances;
+        let repaired = session
+            .recovery_source_instances(Some(&stale), &live, &[])
+            .unwrap();
+        assert_eq!(repaired, prior.source_instances);
+        let reduced = session
+            .recovery_source_instances(Some(&prior), &live[1..], &[])
+            .unwrap();
+        let rebuilt = session
+            .recovery_source_instances(None, &live[1..], &[])
+            .unwrap();
+        assert_eq!(reduced, rebuilt);
+        assert_eq!(reduced.len(), combined - 1);
         let _public_placement = assert_unrelated_certified_turn_admitted(&mut session, public);
         assert!(session.prepared_mut().unwrap().unpin(target_a));
         assert!(session.prepared_mut().unwrap().unpin(target_b));
         assert_eq!(session.retire_scope(a).roots_released, 0);
         assert_eq!(session.retire_scope(b).roots_released, 0);
+        assert!(matches!(
+            borrowed_lease.validate_lexical_issuer(),
+            Err(super::super::SourceAdmissionError::StaleSourceLease)
+        ));
+        assert_eq!(session.retire_scope(borrowed).roots_released, 0);
         let mut capture_placements = Vec::new();
         for (capture, original) in [(capture_a, &keys_a), (capture_b, &keys_b)] {
             let (reused, added, placement) = install(&mut session, capture);

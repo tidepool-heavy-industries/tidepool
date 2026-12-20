@@ -5,7 +5,7 @@
 -- canonicalized closed program.
 module Tidepool.Identity
   ( varId
-  , nameSymbolIdentity
+  , nameSymbolIdentity, nameSymbolWithFallback
   , stableVarId
   , fieldParentDisamb
   , normalizeMod
@@ -28,7 +28,7 @@ import GHC.Types.Name (Name, isExternalName, nameModule_maybe, nameOccName)
 import GHC.Types.Name.Occurrence (fieldOcc_maybe, occNameString)
 import GHC.Types.Unique (getKey)
 import GHC.Types.Var (Var, varName, varUnique)
-import GHC.Unit.Module (moduleName, moduleNameString, moduleUnit)
+import GHC.Unit.Module (Module, moduleName, moduleNameString, moduleUnit)
 import GHC.Unit.Types (unitString)
 import Tidepool.ExecutionSchema (SymbolIdentity(..))
 import GHC.Utils.Fingerprint (Fingerprint(..), fingerprintString)
@@ -45,6 +45,16 @@ nameSymbolIdentity namespace name = do
     (if isExternalName name
        then T.pack . unpackFS <$> fieldOcc_maybe (nameOccName name)
        else Nothing))
+
+nameSymbolWithFallback :: Maybe Module -> Text -> Name -> SymbolIdentity
+nameSymbolWithFallback fallback namespace name = case nameSymbolIdentity namespace name of
+  Just identity -> identity
+  Nothing -> case fallback of
+    Just modul -> SymbolIdentity (T.pack (unitString (moduleUnit modul)))
+      (T.pack (moduleNameString (moduleName modul))) namespace
+      (T.pack (occNameString (nameOccName name))) Nothing
+    Nothing -> SymbolIdentity "<interactive>" "<local>" namespace
+      (T.pack (occNameString (nameOccName name))) Nothing
 
 varId :: Var -> Word64
 varId value = case isDataConId_maybe value of

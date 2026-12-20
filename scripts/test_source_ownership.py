@@ -241,6 +241,7 @@ TEST_ONLY_FIXTURES = _ownership_table("fixtures", (
         'exomonad/host/src/actor_host/fixtures/shared_worker_survivor.hs',
         'exomonad/host/src/actor_host/fixtures/unconstrained_spec_later_helper.hs',
         'exomonad/host/src/actor_host/m1_cancel_cell.hs',
+        'exomonad/host/src/actor_host/m1_distinct_actor_workloads.json',
         'exomonad/host/src/actor_host/m1_eight_actor_launch.hs',
         'exomonad/host/src/actor_host/m1_warm_cell_workloads.json',
         'exomonad/host/src/actor_host/notebook_explicit_display_budget_failure.hs',

@@ -66,7 +66,7 @@ pub(super) fn emit_function(
     output: FuncId,
     results: &ResultContract,
     functions: &BTreeMap<ValueId, BTreeMap<ResultContract, FuncId>>,
-    dispatchers: &super::apply::Dispatchers,
+    dispatchers: &mut super::apply::Dispatchers,
     prepared_gc: FuncId,
     prepared_poll: FuncId,
     prepared_stack_overflow: FuncId,
@@ -99,7 +99,7 @@ pub(super) fn emit_thunk_body(
     id: ValueId,
     output: FuncId,
     functions: &BTreeMap<ValueId, BTreeMap<ResultContract, FuncId>>,
-    dispatchers: &super::apply::Dispatchers,
+    dispatchers: &mut super::apply::Dispatchers,
     prepared_gc: FuncId,
     prepared_poll: FuncId,
     prepared_stack_overflow: FuncId,
@@ -133,7 +133,7 @@ fn emit_function_at(
     output: FuncId,
     results: Option<&ResultContract>,
     functions: &BTreeMap<ValueId, BTreeMap<ResultContract, FuncId>>,
-    dispatchers: &super::apply::Dispatchers,
+    dispatchers: &mut super::apply::Dispatchers,
     prepared_gc: FuncId,
     prepared_poll: FuncId,
     prepared_stack_overflow: FuncId,
@@ -444,10 +444,12 @@ fn emit_function_at(
                             let [retained, callback] = physical_arguments.as_slice() else {
                                 return Err(unsupported(id, node));
                             };
+                            let dispatcher =
+                                dispatchers.demand(&callback_signature, &profile, pipeline)?;
                             if let Some(output) = super::lifetime::emit(
                                 &mut builder,
                                 pipeline,
-                                dispatchers,
+                                dispatcher,
                                 vmctx,
                                 *retained,
                                 *callback,
@@ -539,6 +541,7 @@ fn emit_function_at(
                             vmctx,
                             pipeline,
                             &destination.results,
+                            &profile,
                             functions,
                             dispatchers,
                             prepared_gc,
@@ -1490,8 +1493,9 @@ fn emit_exact_call(
     vmctx: Value,
     pipeline: &mut CodegenPipeline,
     caller_results: &ResultContract,
+    profile: &NativeAbiProfile,
     functions: &BTreeMap<ValueId, BTreeMap<ResultContract, FuncId>>,
-    dispatchers: &super::apply::Dispatchers,
+    dispatchers: &mut super::apply::Dispatchers,
     prepared_gc: FuncId,
     values: &BTreeMap<ValueId, Value>,
     callee: &Atom,
@@ -1598,9 +1602,7 @@ fn emit_exact_call(
             }
         }
     }
-    let callee_ref = dispatchers
-        .find(&signature)
-        .ok_or_else(|| CompileError::MissingDemand(signature.clone()))?;
+    let callee_ref = dispatchers.demand(&signature, profile, pipeline)?;
     let callee_ref = pipeline
         .module
         .declare_func_in_func(callee_ref, builder.func);

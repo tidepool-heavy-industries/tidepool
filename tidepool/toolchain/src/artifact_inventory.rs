@@ -7528,26 +7528,33 @@ impl ArtifactView {
 
     fn read_projection(&self, state: &InventoryState) -> &ViewReadProjection {
         self.reads.read_projection.get_or_init(|| {
-            // Selected and retained closures coincide only without custody-only
-            // roots. Reuse an already observed closure without promoting custody.
-            let nodes = if self.custody_roots().is_empty() {
-                self.reads.selected_nodes.get().cloned()
-            } else {
-                None
-            }
-            .unwrap_or_else(|| {
-                let nodes = self
-                    .lease
-                    .selection
-                    .retained_nodes()
-                    .expect("issued retained roots")
-                    .into_iter()
-                    .collect::<imbl::OrdSet<_>>();
-                state
-                    .graph_visits
-                    .fetch_add(nodes.len() as u64, Ordering::Relaxed);
-                nodes
-            });
+            // An already closed selection also covers retained custody iff
+            // every custody seed belongs to it. Never infer the converse.
+            let nodes = self
+                .reads
+                .selected_nodes
+                .get()
+                .filter(|selected| {
+                    self.lease
+                        .selection
+                        .custody_roots
+                        .keys()
+                        .all(|seed| selected.contains(seed))
+                })
+                .cloned()
+                .unwrap_or_else(|| {
+                    let nodes = self
+                        .lease
+                        .selection
+                        .retained_nodes()
+                        .expect("issued retained roots")
+                        .into_iter()
+                        .collect::<imbl::OrdSet<_>>();
+                    state
+                        .graph_visits
+                        .fetch_add(nodes.len() as u64, Ordering::Relaxed);
+                    nodes
+                });
             let ids = artifact_ids(&nodes);
             let mut entries = ids
                 .iter()
@@ -9157,15 +9164,11 @@ impl ArtifactView {
             .map(InventoryNodeKey::Artifact)
             .chain(groups.map(InventoryNodeKey::Group))
             .collect::<Vec<_>>();
-        // Membership comes from this owner's acquired bindings and their
-        // retained closure, never from a separately captured cold read
-        // projection. A fresh acquisition must still support demand from its
-        // own roots and custody.
-        let owned = self
-            .lease
-            .selection
-            .retained_nodes()
-            .map_err(|_| failure("acquired compiler bindings lost their exact selection"))?;
+        // An issued seed proves its own membership. Only an implicit
+        // dependency needs the retained closure, and only once per demand.
+        // Neither the payload ledger nor proof-only scope rows grant custody.
+        let acquired = &self.lease.selection;
+        let mut implicit = None;
         for root in &roots {
             crate::host_work::checkpoint()?;
             budget(operation.charge(1))?;
@@ -9173,6 +9176,15 @@ impl ArtifactView {
                 crate::host_work::HostWorkCounter::InputProjectionBindingVisit,
                 1,
             );
+            if acquired.roots.contains_key(root) || acquired.custody_roots.contains_key(root) {
+                continue;
+            }
+            let owned = match &implicit {
+                Some(nodes) => nodes,
+                None => implicit.insert(acquired.retained_nodes().map_err(|_| {
+                    failure("acquired compiler bindings lost their exact selection")
+                })?),
+            };
             if !owned.contains(root) {
                 let artifact = match root {
                     InventoryNodeKey::Artifact(binding) => binding.artifact,
@@ -9264,7 +9276,7 @@ impl ArtifactView {
         }
         let mut payloads = BTreeMap::new();
         let mut introduced = BTreeSet::new();
-        for node in nodes {
+        for node in &nodes {
             crate::host_work::checkpoint()?;
             budget(operation.charge(1))?;
             let id = node.artifact();
@@ -9303,12 +9315,30 @@ impl ArtifactView {
             materialization_parents: Vec::new(),
             materialization: Mutex::new(BTreeMap::new()),
         };
-        // Transfer physical payload and materialization custody for exactly
-        // these demanded nodes, as `select_issued` does for an issued graph.
-        // Cold-only custody is filtered out by the retained closure.
+        // The budgeted walk already produced the exact selected closure.
+        // Custody seeds above are a subset of it. Keep the narrow payload
+        // ledger instead of copying the source ledger and pruning it again.
         let mut retained = Self::from_custody(ViewLease::from_issued_draft(draft, introduced));
-        retained = self.retain_projected_materializations(retained)?;
-        Ok(retained)
+        if namespace.is_empty() {
+            let inherited = nodes
+                .iter()
+                .filter_map(|node| match node {
+                    InventoryNodeKey::Artifact(binding)
+                        if acquired.namespace.get(&binding.artifact) == Some(binding) =>
+                    {
+                        Some((binding.artifact, *binding))
+                    }
+                    _ => None,
+                })
+                .collect();
+            retained.replace_namespace(&inherited);
+        }
+        retained
+            .reads
+            .selected_nodes
+            .set(nodes)
+            .expect("fresh demanded view");
+        self.retain_materializations_preserving_custody(retained)
     }
 
     /// Reopen an issuer's immutable selection inside subsequently grown custody.
@@ -10761,6 +10791,7 @@ mod tests {
         let groups = BTreeSet::new();
         let operation = InventoryOperation::new(Default::default());
         let observation = HostWorkObservation::new();
+        let before = inventory.metrics().graph_visits;
         let selected = observation
             .scope(|| {
                 cold.select_acquired_compiler_bindings(
@@ -10821,6 +10852,14 @@ mod tests {
         );
         assert!(counts.get(HostWorkCounter::InputProjectionProofVisit) >= 1);
         assert_eq!(nodes.len(), 2, "the demanded closure is Seed + Required");
+
+        assert_eq!(counts.get(HostWorkCounter::ExactSelectionWalkVisit), 0);
+        // The measured selection, its first projection read, and the
+        // independent closure walk above should total just two closures.
+        assert_eq!(
+            inventory.metrics().graph_visits - before,
+            2 * closure.nodes as u64
+        );
 
         // R6: the demanded closure owns payloads, while cold-only payloads and
         // closure-only artifacts stay out of the executable roots.

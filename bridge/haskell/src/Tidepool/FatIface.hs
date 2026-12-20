@@ -158,16 +158,22 @@ lookupFatIfaceBodies hscEnv cache owner requested = do
     FatIfaceBindings _ groups names dependencies _ _ _ -> case traverse (`Map.lookup` names) requested of
       Nothing -> FatIfaceMissing BindingAbsent
       Just roots ->
-        let selected = close Set.empty roots
-            close seen [] = seen
-            close seen (ordinal : pending)
-              | ordinal `Set.member` seen = close seen pending
-              | otherwise = close (Set.insert ordinal seen)
-                  (IntMap.findWithDefault [] ordinal dependencies ++ pending)
-        in FatIfaceFound [binding | (ordinal, binding) <- IntMap.toAscList groups
-             , ordinal `Set.member` selected]
+        -- The ordinal index already defines original order. Visit only the
+        -- selected closure, even for a singleton in a large package module.
+        case traverse (`IntMap.lookup` groups) (IntSet.toAscList (originalClosure dependencies roots)) of
+          Just bodies -> FatIfaceFound bodies
+          Nothing -> FatIfaceLoadFailure owner "selected ordinal missing from original binding index"
     FatIfaceNoExtraDeclarations -> FatIfaceMissing NoExtraDeclarations
     FatIfaceLoadFailureOutcome reason -> FatIfaceLoadFailure owner reason
+
+originalClosure :: IntMap.IntMap [Int] -> [Int] -> IntSet.IntSet
+originalClosure dependencies = close IntSet.empty
+  where
+    close seen [] = seen
+    close seen (ordinal : pending)
+      | ordinal `IntSet.member` seen = close seen pending
+      | otherwise = close (IntSet.insert ordinal seen)
+          (IntMap.findWithDefault [] ordinal dependencies ++ pending)
 
 -- | Resolve requested roots and retain each root's full canonical private
 -- dependency component. The demand count follows actual local Id references;
@@ -181,23 +187,18 @@ lookupFatIfaceComponents hscEnv cache owner requested = do
       case traverse (`Map.lookup` names) requested of
         Nothing -> FatIfaceComponentsMissing BindingAbsent
         Just roots ->
-          let demanded = close Set.empty roots
-              close seen [] = seen
-              close seen (ordinal : pending)
-                | ordinal `Set.member` seen = close seen pending
-                | otherwise = close (Set.insert ordinal seen)
-                    (IntMap.findWithDefault [] ordinal privateDependencies ++ pending)
-              selectedComponentOrdinals = Set.fromList
+          let demanded = originalClosure privateDependencies roots
+              selectedComponentOrdinals = IntSet.fromList
                 [ componentOrdinal
                 | ordinal <- roots
                 , Just componentOrdinal <- [IntMap.lookup ordinal componentOf] ]
               selectedComponents =
                 [ component
-                | componentOrdinal <- Set.toAscList selectedComponentOrdinals
+                | componentOrdinal <- IntSet.toAscList selectedComponentOrdinals
                 , Just component <- [IntMap.lookup componentOrdinal components] ]
               preparedCount = sum (map (length . fatComponentOrdinals) selectedComponents)
           in FatIfaceComponents (FatIfaceSelection version selectedComponents
-               (Set.size demanded) preparedCount)
+               (IntSet.size demanded) preparedCount)
     FatIfaceNoExtraDeclarations -> FatIfaceComponentsMissing NoExtraDeclarations
     FatIfaceLoadFailureOutcome reason -> FatIfaceComponentsLoadFailure owner reason
 

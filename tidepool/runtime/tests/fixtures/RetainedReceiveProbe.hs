@@ -2,5 +2,5 @@ module RetainedReceiveProbe where
 
 import RetainedReceiveOwner ()
 
-result :: Int
-result = 42
+__result = {{TURN}}
+__prepared = __result

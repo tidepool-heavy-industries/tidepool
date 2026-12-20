@@ -78,6 +78,8 @@ pub(crate) struct RecoverySourceIdentity {
     pub record_parent: Option<String>,
 }
 
+pub(crate) type RecoverySourceInstances = imbl::OrdMap<RecoveryPublicSourceInstance, ()>;
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecoveryPublicSourceInstance {

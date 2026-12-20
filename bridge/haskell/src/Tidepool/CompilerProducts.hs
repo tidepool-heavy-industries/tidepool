@@ -101,7 +101,7 @@ import Tidepool.ExecutionEncode
   , projectedGroupEncodingInput )
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), PreparedModuleProducts, OriginalGroupOmission(..)
-  , preparedModuleProductGroupMetadata, settledModuleProductRows, encodeSettledModuleProduct, preparedModuleProductOutcomes, preparedModuleProductOmissions, resolveTextPackageUnit
+  , preparedModuleProductGroupMetadata, settledModuleProductRows, encodeSettledModuleProduct, preparedModuleProductOmissions, resolveTextPackageUnit
   , rawOriginalProductOwner
   , OriginalProjectionCache, newOriginalProjectionCache, originalProjectionRowRetention, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts
@@ -724,16 +724,17 @@ preparedPriorOriginalProducts context = preparedStageInputs context >>= worldSta
 -- This owner issues the batch only after original Core, exact interface bytes,
 -- and package witnesses have passed the publication checks. The writer consumes
 -- these same immutable encodings rather than making a second availability choice.
+-- The only issuer encodes SettledModuleGroups together with the corresponding
+-- captured interface. A reused donor also returns the current settled groups.
 data ObservedOriginalProduct = ObservedOriginalProduct
-  ModuleProductEncoding (Maybe ProjectionObservation)
-
-originalProductEncoding :: ObservedOriginalProduct -> ModuleProductEncoding
-originalProductEncoding (ObservedOriginalProduct encoding _) = encoding
+  { originalProductEncoding :: ModuleProductEncoding
+  , originalPackageSidecar :: BS.ByteString
+  , originalObservation :: Maybe ProjectionObservation
+  }
 
 data CurrentOriginalInventory = CurrentOriginalInventory
   { currentOriginalAvailability :: Map.Map (String,String) ProductAvailability
   , currentOriginalProducts :: [ObservedOriginalProduct]
-  , currentOriginalPackages :: Map.Map (String,String) BS.ByteString
   , currentOriginalFinalized :: FinalizedModuleArtifacts
     -- Kept with these immutable products through item output selection; both
     -- package demand and certification consume this same reconciliation.
@@ -781,7 +782,7 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
               (settleOriginalHomeModuleProductsWithoutOwners environment
                 (preparedExternalBinders selectedContext) withheld raw)}
             Just _ -> selectedContext
-      (availability,products,packages,publishRowDonors) <- admitModuleProducts originalInterfaces admittedContext
+      (availability,products,publishRowDonors) <- admitModuleProducts originalInterfaces admittedContext
         (finalizedLocalAdmissions finalized) (pprProductInterfaces prepared) (pprPackageImports prepared)
       when (isJust (preparedStageInputs admittedContext)) $
         validateWorldRowSizes (map originalProductEncoding products)
@@ -809,12 +810,11 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
           pure site { Effect.ysInputTypeWitnesses = witnesses }
         pure ((unit,name,Nothing,ordinal),(constructors,sealedSites))
       nativeInventory <- sealAdmittedNativeInventory prepared admittedContext finalized
-        products packages sealedMetadata >>= either throwIO pure
+        products sealedMetadata >>= either throwIO pure
       publishRowDonors
       let inventory = CurrentOriginalInventory
             { currentOriginalAvailability = availability
             , currentOriginalProducts = products
-            , currentOriginalPackages = packages
             , currentOriginalFinalized = finalized
             , currentReconciledOriginalProducts = reconciled
             , currentOriginalMetadata = sealedMetadata
@@ -829,10 +829,10 @@ admitCurrentOriginalProducts originalInterfaces outDir prepared productContext =
 -- namespace index resolves fresh inputs; recorded historical edges keep their
 -- exact destination instead of passing through that index again.
 sealAdmittedNativeInventory :: PreparedPipelineResult -> PreparedProductContext -> FinalizedModuleArtifacts
-  -> [ObservedOriginalProduct] -> Map.Map (String,String) BS.ByteString
+  -> [ObservedOriginalProduct]
   -> Map.Map PriorHomeGroup ([IssuedConstructor], [Effect.YieldSite])
   -> IO (Either NativeInventoryError NativeInventory.StageNativeInventory)
-sealAdmittedNativeInventory prepared context finalized products packageBytes metadata = do
+sealAdmittedNativeInventory prepared context finalized products metadata = do
   worldIdentity <- traverse worldStageProductIdentity (preparedStageInputs context)
   let identityDigests = case worldIdentity of
         Just identity -> Just (worldProductIdentityDigests identity)
@@ -868,9 +868,7 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
       groups <- maybe (Left (NativeInventoryBackingFailure "exact observation lost its admitted product")) Right
         (lookup product observed)
       forM groups $ \observedGroup -> do
-        group <- case filter ((== Native.nativeGroupOrdinal observedGroup) . originalOrdinal) (originalGroups product) of
-          [selected] | originalBinders selected == Native.nativeGroupBinders observedGroup -> Right selected
-          _ -> Left (NativeInventoryBackingFailure "exact group observation differs from its issued census")
+        let group = Native.nativeGroupExact observedGroup
         key <- nativeKey (T.pack (originalUnit product),T.pack (originalModule product),
           Just (T.pack (originalVersion product)),originalOrdinal group)
         rows <- backingResult $ forM (zip [0..] (Native.nativeGroupGlobals observedGroup)) $ \(index,global) ->
@@ -961,15 +959,10 @@ sealAdmittedNativeInventory prepared context finalized products packageBytes met
     borrowedIdentity key version iface native = NativeInventory.BorrowedBackingIdentity key
       <$> (Just <$> shape (Execution.parseSha256Hex version)) <*> shape (Execution.parseSha256Hex iface)
       <*> shape (Execution.parseSha256Hex native)
-    emittedModule identityDigests (ObservedOriginalProduct encoding observation) = do
+    emittedModule identityDigests (ObservedOriginalProduct encoding packages observation) = do
       let (unit,name,interfaceBytes,groups) = moduleProductInput encoding
           owner = mkModule (stringToUnit (T.unpack unit)) (mkModuleName (T.unpack name))
           retained = Map.lookup owner (preparedRetainedOriginals context)
-      case lookup owner (preparedModuleProductOutcomes (preparedProductInventory context)) of
-        Just (Right observed) | observed == groups -> Right ()
-        _ -> Left (NativeInventoryBackingFailure "emitted payload differs from its prepared group evidence")
-      packages <- maybe (Left (NativeInventoryBackingFailure "emitted module lost its package sidecar")) Right
-        (Map.lookup (T.unpack unit,T.unpack name) packageBytes)
       rows <- fmap Map.fromList $ forM groups $ \group -> do
         let ordinal = projectedOriginalOrdinal group
         value <- maybe (Left (NativeInventoryBackingFailure "emitted group lost its sealed compiler metadata")) Right
@@ -1695,7 +1688,9 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
         availability = maybe Map.empty currentOriginalAvailability inventory
         freshEncodings = maybe [] currentOriginalProducts inventory
         freshProducts = map originalProductEncoding freshEncodings
-        productPackages = maybe Map.empty currentOriginalPackages inventory
+        productPackages = Map.fromList
+          [((T.unpack unit,T.unpack name), originalPackageSidecar product)
+          | product <- freshEncodings, let (unit,name,_,_) = moduleProductInput (originalProductEncoding product)]
     (productOutput,packageInventoryOutput,transport) <- timeDetailPhase timing "module_products" "write_products" $
       writeProductInventory delivery outDir freshEncodings
         [(unit,name,bytes) | ((unit,name),bytes) <- Map.toAscList productPackages]
@@ -1827,7 +1822,7 @@ admitModuleProducts :: OriginalInterfaceArtifacts -> PreparedProductContext
   -> Map.Map ModuleName ModIface
   -> Map.Map ModuleName PackageImportEvidence
   -> IO (Map.Map (String, String) ProductAvailability,
-         [ObservedOriginalProduct], Map.Map (String,String) BS.ByteString, IO ())
+         [ObservedOriginalProduct], IO ())
 admitModuleProducts originalInterfaces productContext finalized interfaces packageRoots = do
   let inventory = preparedProductInventory productContext
   timing <- readTimingEnabled
@@ -1846,7 +1841,7 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
         if mi_module interface == owner then Just interface else Nothing of
       Nothing -> do
         hPutStrLn stderr ("module product unavailable: no interface for " ++ moduleNameString name)
-        pure (key, ProductMissingInterface, Nothing, Nothing)
+        pure (key, ProductMissingInterface, Nothing)
       Just _ -> do
         canIssue <- if Map.member owner retained then pure True else case Map.lookup key finalized of
           Nothing -> throwIO (CandidateOriginalAuthorityMissing (fst key) (snd key))
@@ -1854,19 +1849,18 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
         if not canIssue then do
           hPutStrLn stderr ("module product unavailable: " ++ moduleNameString name
             ++ ": finalized Core cannot issue an immutable native original")
-          pure (key, ProductInterfaceOnly, Nothing, Nothing)
+          pure (key, ProductInterfaceOnly, Nothing)
         else case outcome of
           Left reason -> do
             hPutStrLn stderr ("module product unavailable: " ++ moduleNameString name
               ++ ": " ++ show reason)
-            pure (key, ProductProjectionRejected, Nothing, Nothing)
+            pure (key, ProductProjectionRejected, Nothing)
           -- A captured interface with no current groups carries metadata only.
           -- It cannot issue a native owner without a current executable group;
           -- prior native ownership remains in the staged certification context.
-          Right Nothing -> pure (key, ProductInterfaceOnly, Nothing, Nothing)
+          Right Nothing -> pure (key, ProductInterfaceOnly, Nothing)
           Right (Just groups) -> issue timing key name owner groups
-  let selected = [issued | (_,_,Just issued,_) <- outcomes]
-      packages = Map.fromList [(key,sidecar) | (key,_,Just _,Just sidecar) <- outcomes]
+  let selected = [issued | (_,_,Just issued) <- outcomes]
       publish = do
         mapM_ (\(_,_,save) -> save) selected
         when timing $ do
@@ -1878,8 +1872,8 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
           emitCount timing "original_module_row_memo_entries" (fromIntegral owners)
           emitCount timing "original_module_row_memo_charged_bytes" bytes
           emitCount timing "original_module_row_memo_residual_budget" residual
-  pure (Map.fromList [(key,status) | (key,status,_,_) <- outcomes],
-    [product' | (product',_,_) <- selected], packages, publish)
+  pure (Map.fromList [(key,status) | (key,status,_) <- outcomes],
+    [product' | (product',_,_) <- selected], publish)
   where
     retained = preparedRetainedOriginals productContext
     issue timing key name owner groups = do
@@ -1914,7 +1908,7 @@ admitModuleProducts originalInterfaces productContext finalized interfaces packa
             case filter ((== owner) . rawOriginalProductOwner) raw of
               [selected] -> rawProjectionObservation selected
               _ -> Nothing
-      pure (key, ProductReady, Just (ObservedOriginalProduct encoded observation,reused,publish), Just sidecar)
+      pure (key, ProductReady, Just (ObservedOriginalProduct encoded sidecar observation,reused,publish))
 
 -- Interface-only captures emit the same valid inventory framing with no native
 -- rows. Product absence never prevents retaining the actual finalization.
@@ -1939,10 +1933,10 @@ writeProductInventory delivery outDir products packageBundles = do
       writeInventory (WorldRowInventory offered) = writeWorldRowInventory timing outDir offered encodings
   (productPath,productBody,physicalBytes,transport) <- timeDetailPhase timing "module_products" "encode_products"
     (writeInventory delivery)
-  when timing $ forM_ products $ \(ObservedOriginalProduct encoding observation) -> do
-    let (unit,owner,_,groups) = moduleProductInput encoding
+  when timing $ forM_ products $ \product -> do
+    let (unit,owner,_,groups) = moduleProductInput (originalProductEncoding product)
     emitOriginalGroupWork timing Nothing AcceptedOriginalOutput (T.unpack unit) (T.unpack owner)
-      observation (map projectedOriginalOrdinal groups) []
+      (originalObservation product) (map projectedOriginalOrdinal groups) []
       (Just productPath) Nothing
   emitCount timing "original_inventory_written_bytes" (fromInteger physicalBytes)
   timeDetailPhase timing "module_products" "encode_package_bundles" $

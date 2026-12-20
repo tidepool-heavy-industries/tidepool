@@ -19,7 +19,7 @@ module Tidepool.ExactHydration
   , hydrateExactScope, hydrateOriginalInterfaces, exactInterfaceSummary
   , HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, selectHydratedInterfaceInputs, hydratedInterfaceProducts, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, admitCheckedValueInterface, admitCheckedValueInputs, closureSelectionInputs
   , PhaseHomeAuthority, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase
-  , installCompletedInterfaceInputsForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, mergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs
+  , installCompletedInterfaceInputsForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, bindAndMergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs
   , advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase
   , HydratedExactInterfaces, hydrateInterfaceInputs, retainInstalledInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct
   , exactHomeInstancesFor, withExactHomeInstances
@@ -2212,9 +2212,12 @@ bindHydratedInterfacePhase previous@HydratedExactInterfaces {heiClosure=closure@
 -- Compose only already-issued selections in one settled environment. Custody
 -- aliases merge through their existing authenticator; selection comes from the
 -- bound handles rather than a fresh projection from the HPT.
-mergeHydratedInterfacePhases :: HasCallStack => HscEnv -> [HydratedExactInterfaces] -> IO HydratedExactInterfaces
-mergeHydratedInterfacePhases environment selections = do
-  bound <- mapM (`bindHydratedInterfacePhase` environment) selections
+-- The target's alias resolver consumes the same binding as the merged phase.
+bindAndMergeHydratedInterfacePhases :: HasCallStack => HscEnv -> HydratedExactInterfaces
+  -> [HydratedExactInterfaces] -> IO (HydratedExactInterfaces,HydratedExactInterfaces)
+bindAndMergeHydratedInterfacePhases environment target support = do
+  selectedTarget <- bindHydratedInterfacePhase target environment
+  bound <- (selectedTarget :) <$> mapM (`bindHydratedInterfacePhase` environment) support
   closure@(HydratedInterfaceClosure rows) <- either throwIO pure
     (mergeHydratedInterfaceClosures (map hydratedExactInputs bound))
   -- Every shared row now names the same actual installed allocation.
@@ -2222,7 +2225,7 @@ mergeHydratedInterfacePhases environment selections = do
   homes <- Map.traverseWithKey (\key (VerifiedHydratedInterface artifact _ _ _,_) -> do
     (_,state) <- maybe (throwIO (InterfaceHydratedHomeMissing key)) pure (Map.lookup key selected)
     pure (artifact,state)) rows
-  pure HydratedExactInterfaces {heiEnvironment=environment,heiClosure=closure,heiPhaseHomes=homes}
+  pure (selectedTarget,HydratedExactInterfaces {heiEnvironment=environment,heiClosure=closure,heiPhaseHomes=homes})
 
 -- Imported products retain their actual selected phase allocation. Newly
 -- completed rows still pass the strict installed-allocation owner, so this
@@ -2339,6 +2342,15 @@ admitInjectedSessionPhase authority environment captures = do
 requirePreservedPhaseHomes :: Set.Set ModuleName -> HscEnv -> HscEnv -> IO ()
 requirePreservedPhaseHomes added original next = do
   requireSameHydrationIssuer original next
+  -- Graph and plugin updates share the immutable HPT. Its identity proves
+  -- membership and every HMI allocation together. A different root, even
+  -- with identical interface fingerprints, still requires the full check.
+  prior <- evaluate (hsc_HPT original) >>= makeStableName
+  current <- evaluate (hsc_HPT next) >>= makeStableName
+  unless (prior == current) (comparePhaseHomes added original next)
+
+comparePhaseHomes :: Set.Set ModuleName -> HscEnv -> HscEnv -> IO ()
+comparePhaseHomes added original next = do
   let before = Map.fromList [(moduleName (mi_module (hm_iface home)),home) | home <- eltsHpt (hsc_HPT original)]
       after = Map.fromList [(moduleName (mi_module (hm_iface home)),home) | home <- eltsHpt (hsc_HPT next)]
   let previousNames = Map.keysSet before `Set.difference` added
@@ -2485,11 +2497,14 @@ hydrateOriginalInterfacesWithReuse :: HscEnv -> [(ModIface,InterfaceDetailsReuse
 hydrateOriginalInterfacesWithReuse env loaded = do
   timing <- readTimingEnabled
   timeDetailPhase timing "exact_scope" "hydrate" $ do
-    details <- fixIO $ \recursiveDetails -> do
-      let knotted = withDetails recursiveDetails
-      forM pending $ \(iface,_) ->
-        initIfaceCheck (text "tidepool exact hydration") knotted (typecheckIface iface)
-    pure (withDetails details)
+    case pending of
+      [] -> pure env
+      _ -> do
+        details <- fixIO $ \recursiveDetails -> do
+          let knotted = withDetails recursiveDetails
+          forM pending $ \(iface,_) ->
+            initIfaceCheck (text "tidepool exact hydration") knotted (typecheckIface iface)
+        pure (withDetails details)
   where
     pending = [(iface,reuse) | (iface,reuse) <- loaded
       , reuse == FreshInterfaceDetails || not (alreadyHydrated iface)]

@@ -57,7 +57,7 @@ import GHC.ForeignSrcLang (ForeignSrcLang(..))
 import Numeric (showHex)
 import Data.List (isInfixOf, isPrefixOf, stripPrefix, intercalate)
 import System.Directory
-  ( copyFile, createDirectory, createDirectoryIfMissing, doesFileExist, getTemporaryDirectory
+  ( copyFile, createDirectory, createDirectoryIfMissing, createFileLink, doesFileExist, getTemporaryDirectory
   , removeDirectoryRecursive, removeFile, listDirectory )
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>), takeDirectory)
@@ -345,6 +345,8 @@ finalizedCoreChecks = bracket scratch removeDirectoryRecursive $ \work -> do
   assert (not (null issuedOutputs) && length packetFiles == length issuedOutputs
       && captureCount "finalized_payload_materializations" publicationCounts == fromIntegral (length packetFiles))
     "first publication materialized a finalized packet payload more than once"
+  assert (captureCount "finalized_payload_validation_bytes" publicationCounts == 0)
+    "freshly installed output was reread before packet validation"
   let admissions = finalizedLocalAdmissions held
       packageMap = pprPackageImports prepared
       packageBytes = sum (map (BS.length . artifactBytes . localFinalizedPackageBody) (Map.elems admissions))
@@ -516,10 +518,20 @@ finalizedCoreChecks = bracket scratch removeDirectoryRecursive $ \work -> do
   BS.readFile nextCore >>= \actual -> assert (actual == bytes) "rematerialization reopened deleted old Core"
   heldCore <- maybe (fail "local admission did not hold Core") pure (localFinalizedCoreBody firstAdmission)
   assert (artifactBytes heldCore == bytes) "materialization changed held Core identity"
+  let refuseCollision = do
+        collision <- try (materializeFinalizedModuleArtifacts nextDirectory firstArtifacts)
+          :: IO (Either FinalizedArtifactFailure FinalizedModuleArtifacts)
+        case collision of
+          Left (CapturedFinalizedPayloadChanged path) | path == nextCore -> pure ()
+          _ -> fail "expected a conflict at the existing finalized Core path"
   BS.writeFile nextCore "conflicting fresh output"
-  collision <- try (materializeFinalizedModuleArtifacts nextDirectory firstArtifacts)
-    :: IO (Either SomeException FinalizedModuleArtifacts)
-  assert (case collision of Left _ -> True; Right _ -> False) "fresh materialization accepted conflicting output bytes"
+  refuseCollision
+  removeFile nextCore
+  let identical = work </> "identical-core"
+  BS.writeFile identical bytes
+  createFileLink identical nextCore
+  refuseCollision
+  removeFile nextCore
   removeFile source
   exists <- doesFileExist source
   assert (not exists) "source-free roundtrip kept its source"

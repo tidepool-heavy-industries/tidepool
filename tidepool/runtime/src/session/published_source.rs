@@ -457,7 +457,11 @@ impl PersistentSession {
                 lib.id,
                 &pending.admitted.bindings,
                 &[],
-                self.recovery_source_instances(pending.admitted.source_instances.iter().cloned())?,
+                self.recovery_source_instances(
+                    Some(&surface),
+                    &pending.admitted.source_instances,
+                    &[],
+                )?,
             );
             let mut candidate = graph.candidate();
             candidate

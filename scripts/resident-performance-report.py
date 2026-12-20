@@ -34,6 +34,7 @@ PREFIX = "resident-performance "
 LIMITS_MS = {"warm_cell": 1000, "cold_start": 10000, "cancel_ack": 250}
 MIN_COUNTS = {"warm_cell": 50, "cold_start": 5, "cancel_ack": 50}
 WORKLOAD_PATH = "exomonad/host/src/actor_host/m1_warm_cell_workloads.json"
+DISTINCT_WORKLOAD_PATH = "exomonad/host/src/actor_host/m1_distinct_actor_workloads.json"
 MAX_BUILD_JSON = 16 * 1024 * 1024
 CURRENT_RECOVERY_SCHEMA = "paired-public-v6"
 RECOVERY_SCHEMA_VERSIONS = {"paired-public-v4": 4, "paired-public-v5": 5, CURRENT_RECOVERY_SCHEMA: 6}
@@ -178,29 +179,37 @@ def runner_evidence(manifest, kind, problems):
     return runner, packet
 
 
-def captured_workloads(packet, problems):
+def captured_workloads(packet, problems, *, distinct=False):
     if packet is None:
         return []
     try:
+        path = DISTINCT_WORKLOAD_PATH if distinct else WORKLOAD_PATH
         before = build_json(build_reference(packet["source_before"]))
-        entries = [entry for entry in before["source"]["entries"] if entry["path"] == WORKLOAD_PATH]
+        entries = [entry for entry in before["source"]["entries"] if entry["path"] == path]
         if len(entries) != 1 or entries[0].get("kind") != "file":
             raise ValueError("expected one captured workload file")
         with tarfile.open(packet["source_archive"]["path"], "r:") as archive:
-            members = [member for member in archive if member.name == WORKLOAD_PATH]
+            members = [member for member in archive if member.name == path]
             if len(members) != 1 or not members[0].isfile() or members[0].size > MAX_BUILD_JSON:
                 raise ValueError("expected one bounded regular workload file in the source archive")
             contents = archive.extractfile(members[0]).read()
         if len(contents) != entries[0]["bytes"] or hashlib.sha256(contents).hexdigest() != entries[0]["sha256"]:
             raise ValueError("archived workload bytes differ from the source capture")
         workloads = json.loads(contents)
-        if not isinstance(workloads, list) or len(workloads) != 60:
-            raise ValueError("expected the sixty-cell workload")
+        expected_count = 88 if distinct else 60
+        if not isinstance(workloads, list) or len(workloads) != expected_count:
+            raise ValueError(f"expected {expected_count} workload cells")
         for cell in workloads:
             if (not isinstance(cell, dict) or not isinstance(cell.get("workload"), str)
                     or not isinstance(cell.get("source"), str)
                     or hashlib.sha256(cell["source"].encode()).hexdigest() != cell.get("source_digest")):
                 raise ValueError("workload has an invalid source or digest")
+        if distinct:
+            if len({cell["source"] for cell in workloads}) != expected_count:
+                raise ValueError("expected independent actor sources")
+            for start in range(0, expected_count, 8):
+                if len({cell["expected"] for cell in workloads[start:start + 8]}) != 8:
+                    raise ValueError("expected distinct results in each actor wave")
         return workloads
     except (KeyError, OSError, ValueError, TypeError, tarfile.TarError) as error:
         problems.append(f"captured measurement workload: {error}")
@@ -543,8 +552,15 @@ def analyze_actors(rows, events, manifest):
         return {"status": "unmeasured", "count": 0, "evidence_problems": []}
     problems = []
     _, actor_build = runner_evidence(manifest, "actor_workload", problems)
-    # Each child first warms on cell zero, then measures the next ten cells.
-    actor_workloads = captured_workloads(actor_build, problems)[1:11]
+    composition = rows[0].get("composition")
+    distinct = composition == "engine-store-eight-actor-distinct"
+    if not distinct and composition != "engine-store-eight-actor":
+        problems.append("unsupported eight-actor composition")
+    # Both catalogs start with one unmeasured wave. A distinct wave has
+    # one entry per actor, in actor-index order, regardless of arrival order.
+    actor_workloads = captured_workloads(actor_build, problems, distinct=distinct)
+    timed = distinct or any("wave_elapsed_ns" in row for row in rows)
+    wave_elapsed = {}
     ready, request_starts, request_terminals, admissions = {}, {}, {}, {}
     for event in events:
         row = fields(event)
@@ -562,11 +578,12 @@ def analyze_actors(rows, events, manifest):
     cells, operations, correlations, actors, workers = set(), set(), set(), {}, {}
     gauge_fields = ("native_functions", "native_code_bytes", "current_old_bytes", "major_collections", "programs", "block_words", "persistent_roots", "handles", "parked", "static_regions", "descriptor_rows", "callable_rows", "enter_rows")
     for row in rows:
-        if row.get("schema") != 2 or row.get("composition") != "engine-store-eight-actor" or row.get("runner_id") != "actor_workload":
+        if row.get("schema") != 2 or row.get("composition") != composition or row.get("runner_id") != "actor_workload":
             problems.append("unsupported eight-actor sample or runner")
         actor, sequence = row.get("actor_index"), row.get("sequence")
         if type(actor) is not int or type(sequence) is not int or actor not in range(8) or sequence not in range(10):
             problems.append("eight-actor sample is outside the finite workload")
+            continue
         key = (actor, sequence)
         if key in cells:
             problems.append(f"duplicate actor cell {key}")
@@ -582,7 +599,13 @@ def analyze_actors(rows, events, manifest):
             problems.append(f"actor cell {key} lacks actual display/reply/owner cleanup")
         if type(row.get("elapsed_ns")) is not int or row["elapsed_ns"] < 0:
             problems.append(f"actor cell {key} has invalid latency")
-        if not matches_workload(row, actor_workloads, sequence):
+        if timed:
+            duration = row.get("wave_elapsed_ns")
+            if (type(duration) is not int or duration < 0 or type(row.get("elapsed_ns")) is not int
+                    or duration < row["elapsed_ns"] or wave_elapsed.setdefault(sequence, duration) != duration):
+                problems.append(f"actor cell {key} has missing or inconsistent wave latency")
+        position = (sequence + 1) * 8 + actor if distinct else sequence + 1
+        if not matches_workload(row, actor_workloads, position):
             problems.append(f"actor cell {key} differs from its captured workload")
         machine, owner = row.get("machine"), row.get("machine_owner")
         if row.get("counter_scope") != "exact-session-gauges-at-display-wave" or not isinstance(owner, dict) or not owner.get("session") or not owner.get("actor"):
@@ -635,7 +658,11 @@ def analyze_actors(rows, events, manifest):
     if len(actors) != 8 or any(len(origins) != 1 for origins in actors.values()) or len({origin for origins in actors.values() for origin in origins}) != 8:
         problems.append("eight-actor workload requires eight distinct exact actor incarnations")
     values = [row["elapsed_ns"] / 1_000_000 for row in rows if type(row.get("elapsed_ns")) is int and row["elapsed_ns"] >= 0]
-    return {"status": "invalid" if problems else "measured", "count": len(rows), "actor_count": len(actors), "p50_ms": percentile(values, .5), "p95_ms": percentile(values, .95), "max_ms": max(values) if values else None, "limit_ms": None, "evidence_problems": sorted(set(problems)), "counter_note": "Native counters are exact session gauges at held display waves; shared inventory deltas are not attributed to actor operations."}
+    waves = [ns / 1_000_000 for ns in wave_elapsed.values()] if timed and not problems else []
+    return {"status": "invalid" if problems else "measured", "count": len(rows), "actor_count": len(actors),
+            "composition": composition, "wave_total_ms": sum(waves) if waves else None,
+            "wave_p50_ms": percentile(waves, .5), "wave_p95_ms": percentile(waves, .95),
+            "p50_ms": percentile(values, .5), "p95_ms": percentile(values, .95), "max_ms": max(values) if values else None, "limit_ms": None, "evidence_problems": sorted(set(problems)), "counter_note": "Native counters are exact session gauges at held display waves; shared inventory deltas are not attributed to actor operations."}
 
 
 def analyze_durable(rows):

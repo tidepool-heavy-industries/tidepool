@@ -5,8 +5,8 @@ use exomonad_actor::{CellExit, ContextReq, HostedContextBinding};
 use exomonad_tool::ToolInvocationContext;
 use harness::{
     context::{
-        ContextDraft, ContextPatch, ContextProblem, ContextProblemCode, ContextReference,
-        ContextSnapshot, ContextTextAuthorship, ContextTextSelector, ContextTransaction,
+        ContextDraft, ContextInspection, ContextPatch, ContextProblem, ContextProblemCode,
+        ContextReference, ContextSnapshot, ContextTextSelector, ContextTransaction,
         ContextTransactionDraft, ContextTransactionStatus,
     },
     model::Effort,
@@ -74,10 +74,12 @@ struct EmbeddedRequestReply {
 
 struct DraftState {
     lifecycle: DraftLifecycle,
-    draft: ContextDraft,
-    changed: bool,
+    // Staging a patch records a transaction. Its document stays at the
+    // invocation's Store-issued cut until publication.
+    inspection: ContextInspection,
+    next_model: Option<String>,
+    next_effort: Option<Effort>,
     staged: Option<(ContextPatch, ContextTransaction)>,
-    authorship: Vec<ContextTextAuthorship>,
 }
 
 enum DraftLifecycle {
@@ -104,7 +106,7 @@ enum DraftEligibility {
 impl EmbeddedContextBinding {
     pub(super) fn new(
         invocation: ToolInvocationContext,
-        snapshot: &ContextSnapshot,
+        snapshot: ContextSnapshot,
         model: ModelResolver,
         reasoning: ReasoningResolver,
         inference_selection: InferenceSelectionObserver,
@@ -112,9 +114,10 @@ impl EmbeddedContextBinding {
         store: Arc<harness::store::Store>,
     ) -> Result<Self, String> {
         let inspection = store
-            .inspect_context(snapshot)
+            .inspect_context(&snapshot)
             .map_err(|error| error.to_string())?;
-        let issuing_snapshot = Arc::new(snapshot.clone());
+        let identity = snapshot.operation.origin.clone();
+        let issuing_snapshot = Arc::new(snapshot);
         let original_snapshot = issuing_snapshot.clone();
         let issuing_store = store.clone();
         let transaction_issuer = Arc::new(move |patch: &ContextPatch| {
@@ -122,7 +125,6 @@ impl EmbeddedContextBinding {
                 .context_transaction(&issuing_snapshot, patch)
                 .map_err(|error| error.to_string())
         });
-        let identity = snapshot.operation.origin.clone();
         let observing_store = store.clone();
         let transaction_observer = Arc::new(move |transaction: &ContextTransaction| {
             observing_store
@@ -156,14 +158,10 @@ impl EmbeddedContextBinding {
             request_reply: None,
             state: Arc::new(Mutex::new(DraftState {
                 lifecycle: DraftLifecycle::Waiting,
-                draft: ContextDraft {
-                    document: inspection.document,
-                    next_model: None,
-                    next_effort: None,
-                },
-                changed: false,
+                inspection,
+                next_model: None,
+                next_effort: None,
                 staged: None,
-                authorship: inspection.authorship,
             })),
         })
     }
@@ -229,16 +227,23 @@ impl InvocationCompletionSource for EmbeddedContextBinding {
         let context = if let Some((patch, _)) = &state.staged {
             let transaction = ContextTransactionDraft {
                 patch: patch.clone(),
-                next_model: state.draft.next_model.clone(),
-                next_effort: state.draft.next_effort,
+                next_model: state.next_model.clone(),
+                next_effort: state.next_effort,
             };
             if full_success && matches!(draft, DraftEligibility::Retained) {
                 ContextDisposition::Transaction(transaction)
             } else {
                 ContextDisposition::Discarded(transaction)
             }
-        } else if full_success && state.changed && matches!(draft, DraftEligibility::Retained) {
-            ContextDisposition::Draft(state.draft.clone())
+        } else if full_success
+            && (state.next_model.is_some() || state.next_effort.is_some())
+            && matches!(draft, DraftEligibility::Retained)
+        {
+            ContextDisposition::Draft(ContextDraft {
+                document: state.inspection.document.clone(),
+                next_model: state.next_model.clone(),
+                next_effort: state.next_effort,
+            })
         } else {
             ContextDisposition::Unedited
         };
@@ -367,13 +372,9 @@ impl HostedContextBinding for EmbeddedContextBinding {
                 ContextReq::GetInitialContextWith => initial_context()
                     .map(Response::new)
                     .map_err(EffectError::Handler),
-                ContextReq::GetContextWith => {
-                    let mut inspection = harness::context::inspect_context(&state.draft.document);
-                    inspection.authorship.clone_from(&state.authorship);
-                    Ok(Response::new(super::context_wire::inspection_to_wire(
-                        &inspection,
-                    )))
-                }
+                ContextReq::GetContextWith => Ok(Response::new(
+                    super::context_wire::inspection_to_wire(&state.inspection),
+                )),
                 ContextReq::StageContextWith(patch) => {
                     let patch = match super::context_wire::patch_from_wire(patch) {
                         Ok(patch) => patch,
@@ -400,7 +401,7 @@ impl HostedContextBinding for EmbeddedContextBinding {
                         }));
                     }
                     if let Err(problems) =
-                        harness::context::check_context_patch(&state.draft.document, &patch)
+                        harness::context::check_context_patch(&state.inspection.document, &patch)
                     {
                         return Ok(Response::new(super::context_wire::stage_refused(problems)));
                     }
@@ -472,14 +473,11 @@ impl HostedContextBinding for EmbeddedContextBinding {
                     if resolved.trim().is_empty() {
                         return Err(EffectError::Handler("next model must be nonempty".into()));
                     }
-                    state.draft.next_model = Some(resolved);
-                    state.changed = true;
+                    state.next_model = Some(resolved);
                     Ok(Response::new(()))
                 }
                 ContextReq::SetNextReasoningWith(selection) => {
-                    state.draft.next_effort =
-                        Some(reasoning(&selection).map_err(EffectError::Handler)?);
-                    state.changed = true;
+                    state.next_effort = Some(reasoning(&selection).map_err(EffectError::Handler)?);
                     Ok(Response::new(()))
                 }
             }
@@ -576,14 +574,12 @@ mod tests {
             }),
             state: Arc::new(Mutex::new(DraftState {
                 lifecycle: DraftLifecycle::Waiting,
-                draft: ContextDraft {
-                    document: harness::context::ContextDocument { blocks: Vec::new() },
-                    next_model: Some("staged-model".into()),
-                    next_effort: None,
-                },
-                changed: true,
+                inspection: harness::context::inspect_context(&harness::context::ContextDocument {
+                    blocks: Vec::new(),
+                }),
+                next_model: Some("staged-model".into()),
+                next_effort: None,
                 staged: None,
-                authorship: vec![],
             })),
         }
     }
@@ -803,7 +799,7 @@ mod tests {
             counted.fetch_add(1, Ordering::SeqCst);
             Ok(tidepool_bridge_effects::InitialContextObservation::InitialContextAbsent)
         });
-        binding.state.lock().changed = false;
+        binding.state.lock().next_model = None;
         let execution = WorkbenchExecutionId::from_digest([13; 16]);
         let principal = PrincipalId::new(1, 1);
         assert!(prepare_result(&binding, ContextReq::GetInitialContextWith, principal).is_err());

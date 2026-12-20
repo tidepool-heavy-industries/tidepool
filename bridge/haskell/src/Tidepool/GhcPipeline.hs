@@ -344,7 +344,7 @@ import Tidepool.DependencyEvidence
   , renderDependencyQualifier, sourceEvidenceWithFingerprint, selectedFreshHomeRequirements, revalidateDependencyEvidence )
 import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ExactHydration
-  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, mergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), phaseHomeMetadata, CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
+  ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, bindAndMergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), phaseHomeMetadata, CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
   , ExactInterfaceOperations, exactInterfaceOperations
   , readVerifiedExactIfaceClosureWithCheckedValuesReader, selectVerifiedExactInterfaces, selectVerifiedValueInterfaces
   , CheckedValueImportAuthority, noCheckedValueImports, checkedValueImportAuthorityFromVerified
@@ -3841,8 +3841,14 @@ worldCellPrefixLexicalOwners environment prefix@(WorldCellPrefix _ prefixHomes _
 restoreWorldCellPrefixHomes :: HscEnv -> WorldCellPrefix -> IO HscEnv
 restoreWorldCellPrefixHomes environment (WorldCellPrefix _ prefixHomes _ _ _ _ _ _) = do
   let homes = prefixHomeTable prefixHomes
-  ready <- foldM restore environment (eltsHpt homes)
-  pure ready
+  case prefixHomes of
+    EmptyPrefixHomes -> pure environment
+    CompletedPrefixHomes selected _ _
+      | null (eltsHpt (hsc_HPT environment))
+      , homeUnitAsUnit (hsc_home_unit environment)
+          == homeUnitAsUnit (hsc_home_unit (hydratedExactEnvironment selected)) ->
+          pure (hscUpdateHPT (const homes) environment)
+      | otherwise -> foldM restore environment (eltsHpt homes)
   where
     restore current home = do
       let owner = mi_module (hm_iface home)
@@ -3946,7 +3952,7 @@ restoreWorldCellPrefixForPhase :: CycleInterfaceViews -> SourceGraphObservation 
 restoreWorldCellPrefixForPhase views observation basis summary prefix@(WorldCellPrefix _ prefixHomes _ _ _ _ _ _) authority = do
   support <- case prefixHomes of
     EmptyPrefixHomes -> restoreCompletedInterfaceInputsForPhase authority emptyHydratedInterfaceClosure
-    CompletedPrefixHomes selected _ -> restoreHydratedInterfacePhase authority selected
+    CompletedPrefixHomes selected _ _ -> restoreHydratedInterfacePhase authority selected
   advanced <- advancePhaseHomeAuthority authority support
   demand <- worldCellPrefixLexicalDemand observation basis summary (phaEnvironment advanced) prefix
   case demand of
@@ -4020,7 +4026,15 @@ retainWorldCellOriginal prepared completion certified previousHomes graph planne
   installed <- retainPhaseSelectedInterfaceInputs environment
     (worldCellSelectedInterfaces (worldCompilerCompletionInputs completion)) selectedClosure
   sources <- capturePrefixBashQuoteSources certified captured
-  pure (CompletedPrefixHomes installed sources,mkModuleGraph (mgModSummaries' graph ++ added))
+  -- Keep exactly the selected HMI allocations. The successful compiler's
+  -- entire HPT may contain private homes outside this prefix.
+  let selectedHomes = map snd (hydratedExactInterfaces installed)
+  forM_ selectedHomes $ \home ->
+    unless (moduleUnit (mi_module (hm_iface home)) == homeUnitAsUnit (hsc_home_unit environment))
+      (throwIO WorldCellCorrupt)
+  let table = foldr (\home hpt -> addToHpt hpt (moduleName (mi_module (hm_iface home))) home)
+        emptyHomePackageTable selectedHomes
+  pure (CompletedPrefixHomes installed sources table,mkModuleGraph (mgModSummaries' graph ++ added))
   where
     environment = prHscEnv (pprPipelineResult prepared)
     homes = prefixHomeTable previousHomes
@@ -5323,8 +5337,7 @@ resolveWorldModuleInputs plan authority support admitted = do
     (CheckedValueLexicalInputs (wmpObservation plan) (hsc_mod_graph (phaEnvironment selectedAuthority)) artifacts)
     >>= either (throwIO . InterfaceCapturedSelectionFailure) pure
   settled <- advancePhaseAuthorityEnvironment selectedAuthority (installedLexicalEnvironment installed)
-  bound <- bindHydratedInterfacePhase selected (phaEnvironment settled)
-  phase <- mergeHydratedInterfacePhases (phaEnvironment settled) (bound:support)
+  (bound,phase) <- bindAndMergeHydratedInterfacePhases (phaEnvironment settled) selected support
   resolved <- resolveWorldTargetAliases acquired bound phase
   writeIORef acquiredRef (Just (worldResolvedAcquired resolved))
   writeIORef resolvedRef (Just resolved)
@@ -5375,7 +5388,7 @@ worldModuleQuoteInputs operation parsedDemand importBasis accumulated admitted
             pure (Map.insert key proof known)) admitted (worldImportEntries importBasis)
       captured <- readIORef accumulated >>= either throwIO pure . hydratedClosureAsCapturedInputs
       let prefix = case operation of
-            WorldCellSource _ _ (WorldCellPrefix _ (CompletedPrefixHomes _ sources) _ _ _ _ _ _) _ _ _ -> sources
+            WorldCellSource _ _ (WorldCellPrefix _ (CompletedPrefixHomes _ sources _) _ _ _ _ _ _) _ _ _ -> sources
             _ -> Map.empty
       pure (Map.union selected prefix,captured)
 
@@ -7219,7 +7232,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               (generateFreshByteCode native (ms_mod_name summary) (mkCgInteractiveGuts guts) (ms_location summary)))
             pure home {hm_linkable=justBytecode bytecode}
           else pure home
-        setSession (hscUpdateHPT (\table -> addToHpt table (ms_mod_name summary) refreshed) current)
+        -- A same-epoch hit without new bytecode already has this exact HMI.
+        when (needsBytecode || not sameEpoch) $
+          setSession (hscUpdateHPT (\table -> addToHpt table (ms_mod_name summary) refreshed) current)
         -- Make publishes empty linkables for metadata-only loads. This
         -- selected complete owner retains the exact current executable
         -- capacity, including across code-to-metadata-to-code transitions.
@@ -7521,7 +7536,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         issuePhaseHomeAuthority completed phase environment = do
           completedPrefix <- case pepRegime plan of
             WorldPhaseEnvironment world -> case wmpOperation world of
-              WorldCellSource _ _ (WorldCellPrefix _ (CompletedPrefixHomes selected _) _ _ _ _ _ _) _ _ _ ->
+              WorldCellSource _ _ (WorldCellPrefix _ (CompletedPrefixHomes selected _ _) _ _ _ _ _ _) _ _ _ ->
                 hydratedOrdinaryInterfaces environment selected
               _ -> pure []
             _ -> pure []
@@ -9730,17 +9745,15 @@ data HeldWorldCellAdmission = HeldWorldCellAdmission (IORef CompilerPhase)
 -- Private compiler facts from successfully completed earlier stages. They grant
 -- neither runtime values nor permission to publish a partial cell.
 data PrefixHomeInterfaces = EmptyPrefixHomes
-  | CompletedPrefixHomes HydratedExactInterfaces !(Map.Map (String,String) CanonicalInterfaceAdmission)
+  | CompletedPrefixHomes HydratedExactInterfaces !(Map.Map (String,String) CanonicalInterfaceAdmission) !HomePackageTable
 
 prefixHydratedInputs :: PrefixHomeInterfaces -> HydratedInterfaceClosure
 prefixHydratedInputs EmptyPrefixHomes = emptyHydratedInterfaceClosure
-prefixHydratedInputs (CompletedPrefixHomes selected _) = hydratedExactInputs selected
+prefixHydratedInputs (CompletedPrefixHomes selected _ _) = hydratedExactInputs selected
 
 prefixHomeTable :: PrefixHomeInterfaces -> HomePackageTable
 prefixHomeTable EmptyPrefixHomes = emptyHomePackageTable
-prefixHomeTable (CompletedPrefixHomes selected _) = foldr
-  (\(_,home) table -> addToHpt table (moduleName (mi_module (hm_iface home))) home)
-  emptyHomePackageTable (hydratedExactInterfaces selected)
+prefixHomeTable (CompletedPrefixHomes _ _ table) = table
 
 data WorldCellPrefix = WorldCellPrefix !Int PrefixHomeInterfaces ModuleGraph
   (Maybe WorldPrivateCompletion) [PlannedDeclarationInventory] (SegmentDemandScope WorldDemandBinding) [LocatedImport] WorldCellStageState

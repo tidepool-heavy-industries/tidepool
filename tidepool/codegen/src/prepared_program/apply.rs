@@ -3,8 +3,8 @@
 //! its supplied prefix, never another PAP. Their pinned descriptor determines
 //! both the prefix signature and exact tracing layout.
 //!
-//! Generate one Tail-ABI worker per directly demanded call signature (and
-//! demanded oversaturation suffix). A worker enters the callee once, resolves
+//! Generate a Tail-ABI worker only when an emitted call actually needs dynamic
+//! resolution. A worker enters the callee once, resolves
 //! its immutable owner record, and crosses through the shared slot-buffer ABI.
 //! Owner-specific adapters implement the canonical application classification;
 //! no worker contains a compatible-callee comparison chain. Exact calls use the
@@ -30,21 +30,17 @@ use tidepool_repr::execution_schema::{
     RuntimeRep, Signature, StorageLayout, TargetDescriptor, ValueId,
 };
 
-/// Worker entries and pinned resolver-probe metadata share one signature map.
+/// Calls that lower directly never create a worker. Resolver calls embed the
+/// address of their signature, so keep each key pinned through finalization
+/// and the entire lifetime of the executable image.
+#[derive(Default)]
 pub(super) struct Dispatchers {
-    // Boxed keys pin the metadata addresses embedded in generated code.
-    entries: BTreeMap<Box<Signature>, Option<FuncId>>,
+    entries: BTreeMap<Box<Signature>, FuncId>,
 }
 
 impl Dispatchers {
     pub(super) fn find(&self, signature: &Signature) -> Option<FuncId> {
-        self.entries.get(signature).copied().flatten()
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (&Signature, FuncId)> {
-        self.entries.iter().filter_map(|(signature, function)| {
-            function.map(|function| (signature.as_ref(), function))
-        })
+        self.entries.get(signature).copied()
     }
 
     fn demand_address(&self, signature: &Signature) -> Result<i64, super::CompileError> {
@@ -54,11 +50,24 @@ impl Dispatchers {
             .ok_or_else(|| super::CompileError::MissingDemand(signature.clone()))
     }
 
-    fn function_count(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|function| function.is_some())
-            .count()
+    pub(super) fn demand(
+        &mut self,
+        signature: &Signature,
+        profile: &NativeAbiProfile,
+        pipeline: &mut CodegenPipeline,
+    ) -> Result<FuncId, super::CompileError> {
+        if let Some(function) = self.find(signature) {
+            return Ok(function);
+        }
+        let abi = EntryAbi::lower_internal(profile, signature, EnvironmentMode::Captured)?;
+        let native = abi.cranelift_signature(profile, CallConv::Tail)?;
+        let function = pipeline.declare_function_with_signature(
+            &format!("prepared_apply_{}", self.entries.len()),
+            Linkage::Local,
+            &native,
+        )?;
+        self.entries.insert(Box::new(signature.clone()), function);
+        Ok(function)
     }
 }
 
@@ -66,10 +75,8 @@ impl Dispatchers {
 /// or PAP with at least one remaining argument returns the entered callee
 /// unchanged, which is exactly what `prepared_enter` returns for an evaluated
 /// callee. When the two native signatures agree, owners offer that demand
-/// through `prepared_enter` instead of generating a dispatcher whose header
-/// chain spans every function and PAP layout. A program that itself demands
-/// the shape (a zero-argument source call, or an exact offer of a
-/// zero-argument function) still generates the dispatcher.
+/// through a shared adapter to `prepared_enter`. Exact zero-argument
+/// functions still have their own callable entries.
 fn zero_argument_lift() -> Signature {
     Signature {
         arguments: Vec::new(),
@@ -226,77 +233,6 @@ fn owner_offers_at(
         });
     }
     offers
-}
-
-/// Declare one native Tail-ABI dispatcher for each demanded call signature.
-/// The callee occupies the same ABI position as a captured environment; this
-/// keeps dynamic calls compatible with ordinary generated entries without a
-/// Rust-side function-pointer cast.
-pub(super) fn declare_dispatchers(
-    plan: &ProgramPlan<'_>,
-    profile: &NativeAbiProfile,
-    pipeline: &mut CodegenPipeline,
-) -> Result<Dispatchers, super::CompileError> {
-    let result_instances = super::plan::result_instances(&plan.program);
-    let mut workers = std::collections::BTreeSet::new();
-    let mut metadata = std::collections::BTreeSet::new();
-    for declaration in plan.program.operations() {
-        let signature = &plan.program.signatures()[declaration.signature.0 as usize];
-        if let Some(callback) = super::lifetime::callback_signature(declaration, signature) {
-            if workers.insert(callback.clone()) {
-                metadata.insert(callback.clone());
-            }
-        }
-    }
-    for frame in &plan.program.expressions().nodes {
-        let tidepool_repr::execution_schema::ExprFrame::Call { signature, .. } = frame else {
-            continue;
-        };
-        let semantic = plan
-            .program
-            .signatures()
-            .get(signature.0 as usize)
-            .ok_or(super::CompileError::MissingRepresentation(ValueId(
-                signature.0,
-            )))?
-            .clone();
-        let results = if semantic.results.is_caller_result() {
-            result_instances.iter().cloned().collect::<Vec<_>>()
-        } else {
-            vec![semantic.results.clone()]
-        };
-        for results in results {
-            let concrete = Signature {
-                arguments: semantic.arguments.clone(),
-                results,
-            };
-            if workers.insert(concrete.clone()) {
-                metadata.insert(concrete.clone());
-            }
-        }
-    }
-    let call_demands = workers.len();
-    if std::env::var("TIDEPOOL_CODEGEN_DETAIL").as_deref() == Ok("1") {
-        tracing::info!(target: "tidepool_codegen::prepared_compile", call_demands,
-            worker_demands = workers.len(), pinned_demands = metadata.len(),
-            "dispatcher demand expansion");
-    }
-    let mut entries = BTreeMap::new();
-    for (index, semantic) in metadata.into_iter().enumerate() {
-        let function = if workers.contains(&semantic) {
-            let abi = EntryAbi::lower_internal(profile, &semantic, EnvironmentMode::Captured)?;
-            let native = abi.cranelift_signature(profile, CallConv::Tail)?;
-            Some(pipeline.declare_function_with_signature(
-                &format!("prepared_apply_{index}"),
-                Linkage::Local,
-                &native,
-            )?)
-        } else {
-            None
-        };
-        entries.insert(Box::new(semantic), function);
-    }
-    Ok(Dispatchers { entries })
 }
 
 #[expect(
@@ -836,7 +772,7 @@ pub(super) fn emit_dispatchers(
             });
         }
     }
-    for (signature, output) in dispatchers.iter() {
+    for (signature, &output) in &dispatchers.entries {
         let abi = EntryAbi::lower_internal(profile, signature, EnvironmentMode::Captured)?;
         let mut context = cranelift_codegen::Context::new();
         context.func.signature = abi.cranelift_signature(profile, CallConv::Tail)?;
@@ -879,9 +815,22 @@ pub(super) fn emit_dispatchers(
             code_bytes += compiled.code_buffer().len();
         }
     }
+    for (index, callable) in exports.iter_mut().enumerate() {
+        callable.function = super::adapter::emit_dynamic_adapter(
+            pipeline,
+            &format!("prepared_dynamic_adapter_{index}"),
+            callable.function,
+            &callable.signature,
+            profile,
+        )?;
+    }
     let lift = zero_argument_lift();
-    if dispatchers.find(&lift).is_none() && enter_serves_zero_argument_lift(profile)? {
-        let headers = plan
+    // A local dynamic call can itself demand this signature. Its dispatcher
+    // consumes the owner's offer, so it cannot substitute for that offer.
+    if enter_lifts {
+        // Every header uses the same Tail entry and ABI. The adapter reads
+        // the actual callee from the argument area, never from the header.
+        let mut headers = plan
             .functions
             .values()
             .filter(|function| !function.signature.arguments.is_empty())
@@ -890,24 +839,32 @@ pub(super) fn emit_dispatchers(
                 plan.pap_layouts
                     .values()
                     .map(|layout| layout.descriptor.initial_header_word()),
-            );
-        for header in headers {
-            exports.push(resolve::CallableExport {
+            )
+            .peekable();
+        if headers.peek().is_some() {
+            let function = super::adapter::emit_dynamic_adapter(
+                pipeline,
+                "prepared_dynamic_enter",
+                prepared_enter,
+                &lift,
+                profile,
+            )?;
+            exports.extend(headers.map(|header| resolve::CallableExport {
                 header,
-                function: prepared_enter,
+                function,
                 signature: lift.clone(),
-            });
+            }));
         }
     }
     if std::env::var("TIDEPOOL_CODEGEN_DETAIL").as_deref() == Ok("1") {
         tracing::info!(target: "tidepool_codegen::prepared_compile",
-            dispatchers = dispatchers.function_count(), pinned_demands = dispatchers.entries.len(),
+            dispatchers = dispatchers.entries.len(), pinned_demands = dispatchers.entries.len(),
             offers = exports.len(),
             blocks = pipeline.blocks_emitted() - blocks_before, code_bytes,
             "dispatcher output");
     }
     tracing::debug!(target: "tidepool::prepared_apply",
-        dispatchers = dispatchers.function_count(), pinned_demands = dispatchers.entries.len(), code_bytes,
+        dispatchers = dispatchers.entries.len(), pinned_demands = dispatchers.entries.len(), code_bytes,
         offers = exports.len(),
         elapsed_ms = started.elapsed().as_millis() as u64,
         "compiled application dispatchers");

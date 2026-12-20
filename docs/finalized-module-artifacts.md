@@ -62,7 +62,11 @@ reachable graph of actual retained groups. Each node binds the original canonica
 certificate, singleton native product and package sidecar digests. Local promoted
 edges name nodes and original ordinals; external native edges bind complete
 resolved owners, while retained and package edges bind their generations and
-exact selected interface seals. Sorted node traversal handles cycles and excludes
+exact selected interface seals. Both producers bind a captured package interface
+under its issuing stage as `package-interfaces/<seal>.hi`. The absolute receipt
+path still authenticates the physical capture. Independent package selections
+keep their full path. Existing stored versions remain distinct and reopen with
+their original certificates. Sorted node traversal handles cycles and excludes
 unrelated request context. Haskell and Rust derive this identity independently
 from existing validated witnesses; it creates no additional authority store.
 
@@ -77,6 +81,13 @@ kind, observed bytes and limit on refusal. The receipt decoder separately
 bounds packet bytes and decoding work, validates every home owner and dependency,
 and enforces bounds on materialized artifacts. A durable canonical certificate
 has its own 4 MiB metadata limit.
+
+For a World cell the host acquires the common outputs once. The stage's
+source receipt selects the namespace. Finalization checks each name and seal
+against that manifest, checks length and budget, and shares the captured bytes
+with the issued interface. A missing member refuses the operation. Subsequent
+changes to the scratch directory cannot affect the result. Ordinary compilation
+and cold recovery keep their independent bounded file acquisition.
 
 The profile names the matched compiler's canonical frontend rules. The Rust
 issuer pins that profile and binds its configured endpoint producer SHA; the

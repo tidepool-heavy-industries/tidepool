@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tidepool_codegen::binding_table::{PreparedWorldExecutionSelection, SourceLeaseKey};
+use tidepool_codegen::binding_table::PreparedWorldExecutionSelection;
 use tidepool_codegen::scope::ScopeId;
 use tidepool_repr::{Generation, SessionModule, SessionVarId};
 use tidepool_toolchain::compiler_world::CompletedPrivateCompilerProgress;
@@ -62,7 +62,6 @@ pub struct FrozenWorldExecution {
     private_base: Option<DeclarationTip>,
     declarations: FrozenDeclarations,
     write_ids: Vec<SessionVarId>,
-    source_keys: Vec<SourceLeaseKey>,
     head_replacements: Vec<DeclarationHeadReplacement>,
     _completed_values: Vec<super::admission::CertifiedPrivateValueProof>,
     world: WorldExecutionIntent,
@@ -711,7 +710,6 @@ impl PersistentSession {
         };
         write_ids.sort_by_key(|id| id.raw());
         write_ids.dedup();
-        let source_keys = private_visibility.source_instances.clone();
         if let Some(intent) = admission.frozen_intent() {
             if intent.private != private_visibility
                 || !intent.private_view_is_current(self)?
@@ -858,11 +856,6 @@ impl PersistentSession {
                 "a final value write overlaps a retained declaration without certified private Value ownership or an exact retraction",
             ));
         }
-        let source_keys = source_keys
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
         let head_replacements = write_ids
             .iter()
             .map(|id| {
@@ -882,7 +875,7 @@ impl PersistentSession {
                 private_scope,
                 admitted.scope,
                 &write_ids,
-                &source_keys,
+                &private.source_instances,
             )
             .map_err(SessionError::InvalidPublicBindingPromotion)?;
         let intent = Arc::new(FrozenWorldExecution {
@@ -921,7 +914,6 @@ impl PersistentSession {
                     .collect(),
             },
             write_ids,
-            source_keys,
             head_replacements,
             world,
             binding_policy,
@@ -1001,7 +993,7 @@ impl PersistentSession {
             intent.admitted.scope,
             intent.private.scope,
             intent.write_ids.clone(),
-            intent.source_keys.clone(),
+            intent.private.source_instances.clone(),
             Some(intent.world()),
         )?;
         public.intent = super::PublicationIntent::Final(intent.clone());

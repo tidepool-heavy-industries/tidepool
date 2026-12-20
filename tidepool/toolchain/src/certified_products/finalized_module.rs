@@ -874,21 +874,96 @@ impl CertifiedModuleInterface {
     }
 }
 
+/// World output has already crossed the no-follow read and digest boundary.
+/// Keep the selected stage tied to that operation. Missing members must never
+/// fall through to a subsequent filesystem observation.
+pub(crate) struct FinalizationSource<'a> {
+    root: std::borrow::Cow<'a, Path>,
+    world: Option<(&'a crate::compiler_world::CheckedWorldCellProgram, &'a Path)>,
+}
+
+impl<'a> FinalizationSource<'a> {
+    pub(crate) fn directory(root: &'a Path) -> Self {
+        Self {
+            root: std::borrow::Cow::Borrowed(root),
+            world: None,
+        }
+    }
+
+    pub(crate) fn world(
+        program: &'a crate::compiler_world::CheckedWorldCellProgram,
+        stage: &'a crate::compiler_world::CheckedWorldCellStage,
+    ) -> CertResult<Self> {
+        if !program
+            .stages()
+            .get(stage.index())
+            .is_some_and(|owned| std::ptr::eq(owned.as_ref(), stage))
+        {
+            return Err(CertificationError::Mismatch("finalization stage owner"));
+        }
+        let namespace = stage
+            .outputs()
+            .source_receipt()
+            .relative()
+            .parent()
+            .ok_or(CertificationError::Mismatch("finalization stage namespace"))?;
+        Ok(Self {
+            root: std::borrow::Cow::Owned(program.directory().path().join(namespace)),
+            world: Some((program, namespace)),
+        })
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
 fn capture(
-    root: &Path,
+    source: &FinalizationSource<'_>,
     descriptor: &CapturedArtifactDescriptor,
     limit: u64,
     validation: &mut PackageInterfaceValidation,
-) -> CertResult<Vec<u8>> {
-    crate::recovery_artifacts::capture_module_payload(
-        root,
-        &descriptor.relative_path,
-        &descriptor.sha256,
-        Some(descriptor.bytes),
-        limit,
-        validation,
-    )
-    .map_err(CertificationError::CapturedModulePayload)
+) -> CertResult<Arc<[u8]>> {
+    match source.world {
+        None => crate::recovery_artifacts::capture_module_payload(
+            source.root(),
+            &descriptor.relative_path,
+            &descriptor.sha256,
+            Some(descriptor.bytes),
+            limit,
+            validation,
+        )
+        .map(Into::into)
+        .map_err(CertificationError::CapturedModulePayload),
+        Some((program, namespace)) => {
+            crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+            if !Arc::ptr_eq(&program.validation().inventory, &validation.inventory) {
+                return Err(CertificationError::Mismatch("finalization inventory owner"));
+            }
+            if descriptor.relative_path.is_absolute() {
+                return Err(CertificationError::Mismatch("finalization stage member"));
+            }
+            let path = namespace.join(&descriptor.relative_path);
+            let bytes = crate::declaration_context::captured_world_source_file(
+                path.to_str()
+                    .ok_or(CertificationError::Mismatch("finalization stage member"))?,
+                descriptor.sha256,
+                program.common_files(),
+                program.captured_files(),
+            )
+            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
+            if descriptor.bytes == 0
+                || descriptor.bytes > limit
+                || bytes.len() as u64 != descriptor.bytes
+            {
+                return Err(CertificationError::Mismatch(
+                    "finalization payload seal or size",
+                ));
+            }
+            validation.inventory.charge(bytes.len() + 1)?;
+            Ok(bytes)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -978,7 +1053,7 @@ fn canonical_certificate_with_operation(
 
 pub(super) fn issue_value_interfaces(
     envelope: &FinalizationEnvelope,
-    root: &Path,
+    root: &FinalizationSource<'_>,
     producer: [u8; 32],
     selected: &[tidepool_repr::SessionModule],
     produced: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,
@@ -1056,8 +1131,8 @@ pub(super) fn issue_value_interfaces(
                 .collect::<BTreeSet<_>>();
             if selected.contains(&owner)
                 || expected.toolchain_identity_sha256() != producer
-                || bytes.as_slice() != expected.interface_bytes()
-                || packages.as_slice() != expected.package_imports_bytes()
+                || bytes.as_ref() != expected.interface_bytes()
+                || packages.as_ref() != expected.package_imports_bytes()
                 || value
                     .interface_requirements
                     .keys()
@@ -1094,7 +1169,7 @@ pub(super) fn issue_value_interfaces(
 
 pub(super) fn issue_interfaces(
     envelope: &FinalizationEnvelope,
-    root: &Path,
+    root: &FinalizationSource<'_>,
     producer: [u8; 32],
     evidence: &DependencyEvidence,
     inherited: &BTreeMap<(String, String), [u8; 32]>,
@@ -1252,10 +1327,10 @@ pub(super) fn issue_interfaces(
                 producer_sha256: producer,
                 receipt: Arc::new(module.clone()),
                 home_units: Arc::clone(&home_units),
-                interface: interface.into(),
-                package_imports: package_imports.into(),
+                interface,
+                package_imports,
                 certificate: certificate.into(),
-                core: core.map(Into::into),
+                core,
                 origin,
                 package_interfaces: selected_packages,
             }),
@@ -1817,7 +1892,7 @@ mod tests {
         let path = root.path().join(&descriptor.relative_path);
         let mut validation = PackageInterfaceValidation::default();
         assert!(matches!(
-            capture(root.path(), descriptor, 1024, &mut validation),
+            capture(&FinalizationSource::directory(root.path()), descriptor, 1024, &mut validation),
             Err(CertificationError::CapturedModulePayload(
                 RecoveryArtifactError::Unavailable(missing)
             )) if missing == path
@@ -1826,14 +1901,21 @@ mod tests {
         modified[0] ^= 1;
         std::fs::write(&path, modified).unwrap();
         assert!(matches!(
-            capture(root.path(), descriptor, 1024, &mut validation),
+            capture(&FinalizationSource::directory(root.path()), descriptor, 1024, &mut validation),
             Err(CertificationError::CapturedModulePayload(
                 RecoveryArtifactError::DigestMismatch(changed)
             )) if changed == path
         ));
         std::fs::write(&path, fixture.interface_bytes()).unwrap();
         assert_eq!(
-            capture(root.path(), descriptor, 1024, &mut validation).unwrap(),
+            capture(
+                &FinalizationSource::directory(root.path()),
+                descriptor,
+                1024,
+                &mut validation
+            )
+            .unwrap()
+            .as_ref(),
             fixture.interface_bytes()
         );
     }
@@ -1896,7 +1978,7 @@ mod tests {
         )]);
         let issued = issue_interfaces(
             &envelope,
-            root.path(),
+            &FinalizationSource::directory(root.path()),
             [7; 32],
             &evidence,
             &BTreeMap::new(),
@@ -1924,7 +2006,7 @@ mod tests {
         assert!(matches!(
             issue_interfaces(
                 &envelope,
-                root.path(),
+                &FinalizationSource::directory(root.path()),
                 [7; 32],
                 &missing_interface,
                 &BTreeMap::new(),
@@ -1942,7 +2024,7 @@ mod tests {
         assert!(matches!(
             issue_interfaces(
                 &envelope,
-                root.path(),
+                &FinalizationSource::directory(root.path()),
                 [7; 32],
                 &changed_source,
                 &BTreeMap::new(),
@@ -1958,7 +2040,7 @@ mod tests {
         assert!(matches!(
             issue_interfaces(
                 &envelope,
-                root.path(),
+                &FinalizationSource::directory(root.path()),
                 [0; 32],
                 &evidence,
                 &BTreeMap::new(),
@@ -1976,7 +2058,7 @@ mod tests {
         assert!(matches!(
             issue_interfaces(
                 &changed_profile,
-                root.path(),
+                &FinalizationSource::directory(root.path()),
                 [7; 32],
                 &evidence,
                 &BTreeMap::new(),
@@ -2265,7 +2347,7 @@ mod tests {
                      inherited: &BTreeMap<_, _>| {
             issue_value_interfaces(
                 value,
-                root.path(),
+                &FinalizationSource::directory(root.path()),
                 nominal.producer_sha256(),
                 selected,
                 None,
@@ -2397,7 +2479,7 @@ pub(crate) fn omitted_value_selection_control_count() -> usize {
 #[cfg(test)]
 pub(super) fn assert_omitted_value_selection_refuses(
     envelope: &FinalizationEnvelope,
-    root: &Path,
+    root: &FinalizationSource<'_>,
     producer: [u8; 32],
     selected: &[tidepool_repr::SessionModule],
     produced: Option<&crate::checked_cell::ProducedValueTypeInterfaces>,

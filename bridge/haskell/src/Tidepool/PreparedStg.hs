@@ -26,7 +26,7 @@ module Tidepool.PreparedStg
   , runPreparedUnitTaskWithTiming
   , preparedUnitTaskKey, preparedComponentTaskKnown, preparedComponentTaskPending
   , runPreparedUnitTask, finishPreparedComponentTask, preparedComponentUnitRows
-  , PreparedUnit, preparedUnitModule, samePreparedUnit
+  , PreparedUnit, preparedUnitModule, preparedUnitReferences, samePreparedUnit
   , preparedComponentModules, preparedComponentVersion, preparedComponentInterfaceBody, capturePreparedPackageInterfaces, validatePreparedComponents
   ) where
 
@@ -104,6 +104,7 @@ import Tidepool.PreparedSites
   , resolvePreparedSiblings, PreparedSiteEnvironment, PreparedSiteDependencies
   , resolvePreparedSiteEnvironment, acquirePreparedSitesWithDependencies, completePreparedSites )
 import Tidepool.PreparedSites qualified as Sites
+import Tidepool.PreparedFacts (PreparedReferenceGroups, preparedReferenceGroups)
 import Tidepool.PreparedStg.Internal
 import Tidepool.FinalizedModule (FinalizedModule, finalizedTidyGuts, finalizedHomeModInfo)
 import Tidepool.ConstructorIdentity (IdentityResolver, captureIdentityResolver)
@@ -433,10 +434,10 @@ packagePreparationEnvironment (PackagePreparationContext _ environment) = enviro
 samePackagePreparationContext :: PackagePreparationContext -> PackagePreparationContext -> Bool
 samePackagePreparationContext (PackagePreparationContext first _) (PackagePreparationContext second _) = first == second
 
-data CompletedFatComponent = CompletedFatComponent (Maybe Unique) PreparedModule
+data CompletedFatComponent = CompletedFatComponent (Maybe Unique) PreparedUnit
 
-completedFatComponentBody :: CompletedFatComponent -> PreparedModule
-completedFatComponentBody (CompletedFatComponent _ prepared) = prepared
+completedFatUnit :: CompletedFatComponent -> PreparedUnit
+completedFatUnit (CompletedFatComponent _ unit) = unit
 
 data PreparedBodyCache = PreparedBodyCache
   { cachedExactBodies :: MVar (Map Module (Map PreparedBodyKey PreparedVariants))
@@ -475,8 +476,8 @@ packagePreparedBodySnapshot (PackagePreparationContext universe environment) own
   PreparedBodySnapshot Map.empty Map.empty (Map.mapWithKey select
     (Map.filterWithKey (\owner _ -> not (isHomeUnit (hsc_home_unit environment) (moduleUnit owner))) components))
   where
-    select owner = Shared.selectCompletedLoads (\(version,issuer,_) (CompletedFatComponent origin prepared) ->
-      origin == Just universe && not (preparedUsesSiteAuthority prepared)
+    select owner = Shared.selectCompletedLoads (\(version,issuer,_) (CompletedFatComponent origin unit) ->
+      origin == Just universe && not (preparedUsesSiteAuthority (preparedUnitModule unit))
         && case lookupOwnerInterfaceSnapshot owners owner of
           Just context -> Shared.ownerInterfaceIdentity context == issuer
             && ownerInterfaceMatchesOriginal context version
@@ -730,13 +731,18 @@ data PreparedUnitKey = PreparedUnitKey FatOriginalVersion Unique FatPreparationU
 -- compares only these ephemeral objects; it grants no compiler authority and
 -- never enters a durable identity. A false miss only recomputes derived facts.
 data PreparedUnit = PreparedUnit PreparedUnitKey PreparedModule
-  (StableName PreparedModule) PreparedModule
+  (StableName PreparedModule) PreparedModule PreparedReferenceGroups
 
 preparedUnitModule :: PreparedUnit -> PreparedModule
-preparedUnitModule (PreparedUnit _ _ _ view) = view
+preparedUnitModule (PreparedUnit _ _ _ view _) = view
+
+-- The cache evicts these facts with their exact body. No request, projected
+-- reachability, retained-generation map or consuming entry is captured.
+preparedUnitReferences :: PreparedUnit -> PreparedReferenceGroups
+preparedUnitReferences (PreparedUnit _ _ _ _ groups) = groups
 
 samePreparedUnit :: PreparedUnit -> PreparedUnit -> Bool
-samePreparedUnit (PreparedUnit key _ identity _) (PreparedUnit key' _ identity' _) =
+samePreparedUnit (PreparedUnit key _ identity _ _) (PreparedUnit key' _ identity' _ _) =
   key == key' && identity == identity'
 
 issuePreparedUnit :: PreparedUnitKey -> (PreparedModule -> PreparedModule)
@@ -744,7 +750,9 @@ issuePreparedUnit :: PreparedUnitKey -> (PreparedModule -> PreparedModule)
 issuePreparedUnit key view raw = do
   completed <- evaluate raw
   identity <- makeStableName completed
-  pure (PreparedUnit key completed identity (view completed))
+  let issued = view completed
+      groups = preparedReferenceGroups (pmModule issued) (map fst (pmBindings issued))
+  pure (PreparedUnit key completed identity issued groups)
 
 data PreparedUnitTask = PreparedUnitTask PreparedUnitKey
   (IO (Either RecoveredModuleFailure PreparedUnit))
@@ -877,7 +885,7 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
             classify component = do
               let ordinal = fatComponentOrdinal component
                   retained = preparedUnitModule <$> Map.lookup (key (OriginalComponent ordinal)) reusable
-              cached <- fmap completedFatComponentBody <$> Shared.lookupCompletedLoadCache bucket (cacheKey (OriginalComponent ordinal))
+              cached <- fmap (preparedUnitModule . completedFatUnit) <$> Shared.lookupCompletedLoadCache bucket (cacheKey (OriginalComponent ordinal))
               pure $ case retained `orElse` cached of
                 Just prepared -> not (preparedUsesSiteAuthority prepared)
                 Nothing -> intrinsicFree (censusPreparedIntrinsics (ownerInterfaceTyCons context)
@@ -886,13 +894,11 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
               outcome <- trySynchronous action
               pure (either (Left . RecoveredModulePreparationFailure owner) Right outcome)
             acquireCached unit bindings workers = do
-              cached <- fmap completedFatComponentBody <$> Shared.lookupCompletedLoadCache bucket (cacheKey unit)
+              cached <- fmap completedFatUnit <$> Shared.lookupCompletedLoadCache bucket (cacheKey unit)
               case Map.lookup (key unit) reusable of
                 Just prepared | not disabled -> pure (Right (Left (key unit,prepared)))
                 _ -> case cached of
-                  Just prepared | not disabled -> do
-                    issued <- issuePreparedUnit (key unit) id prepared
-                    pure (Right (Left (key unit,issued)))
+                  Just prepared | not disabled -> pure (Right (Left (key unit,prepared)))
                   _ -> do
                     acquired <- acquireRecoveredWithWorkers workers (Just environment) definingEnvironment owner context bindings
                     pure $ fmap (\task -> Right (wrap unit $ do
@@ -907,11 +913,11 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
                                 whenDisabled cached component
                                 pure (issueComponentSpellings component output)
                               ConstructorWorkers -> pure output
-                      raw <- if disabled then lower else completedFatComponentBody <$> Shared.lookupLoadCache bucket (cacheKey unit)
+                          issue = lower >>= issuePreparedUnit (key unit) id
+                      if disabled then issue else completedFatUnit <$> Shared.lookupLoadCache bucket (cacheKey unit)
                         (CompletedFatComponent (case packageContext of
                           Just (PackagePreparationContext identity _) -> Just identity
-                          Nothing -> Nothing) <$> lower)
-                      issuePreparedUnit (key unit) id raw)) acquired
+                          Nothing -> Nothing) <$> issue))) acquired
             acquireSite component = do
               let unit = OriginalComponent (fatComponentOrdinal component)
               case Map.lookup (key unit) reusable of
