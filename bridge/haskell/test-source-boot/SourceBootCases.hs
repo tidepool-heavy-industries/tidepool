@@ -4353,7 +4353,17 @@ originalProjectionProductsWithRequest compiler work request = do
       (encodeTerm (TList [TString "TPPKGBUNDLES",TInt 1,TList packageRows]))) $
     fail "native package publication changed original package codec bytes"
   let segmentDirectory = captureDirectory </> "segment-originals"
-  sharedCertificate <- writeCertifiedSegmentProducts [] mempty [work] currentInterfaces segmentDirectory paired issuedContext
+  let projectedInputs = Map.fromList
+        [ ((T.unpack unit,T.unpack name,projectedOriginalOrdinal group)
+          , map globalIdentity (projectedGlobals (projectedBody group)))
+        | encoding <- certifiedOriginalProducts requestCertificate
+        , let (unit,name,_,groups) = moduleProductInput encoding, group <- groups]
+      emittedInputs = sum (map (toInteger . length) (Map.elems projectedInputs))
+      inputCount = "certified_admitted_inputs"
+  (sharedCertificate,observedInputs,_) <- withTiming $ captureDiagnosticsWithCounters [(inputCount,1)] $
+    writeCertifiedSegmentProducts [] mempty [work] currentInterfaces segmentDirectory paired issuedContext
+  unless (emittedInputs > 0 && capturedDiagnosticCounterValues observedInputs inputCount == Just [emittedInputs]) $
+    fail "segment certification did not consume every admitted native input occurrence"
   packageful <- findBinder ownerModule "packageful"
   packagefree <- findBinder ownerModule "packagefree"
   let currentDemand = requiredAdmittedOriginalPackageDemand (currentNativeInventory issued)
@@ -4467,6 +4477,16 @@ originalProjectionProductsWithRequest compiler work request = do
     BS.writeFile path owned
   _ <- publishStagedOriginalProducts paired sharedCertificate
   sharedFacts <- readCertificateCodecFacts work (segmentDirectory </> "certified-products.cbor")
+  let witnessIdentity = \case
+        CodecSourceOwner _ _ _ _ binder -> binder
+        CodecRetainedOwner binder _ -> binder
+        CodecPackageOwner _ _ _ binder -> binder
+      witnessTable = Map.fromList (zip [0..] (map witnessIdentity (codecCertificateOwners sharedFacts)))
+      issuedInputs = Map.fromList
+        [ ((unit,name,ordinal),traverse (`Map.lookup` witnessTable) references)
+        | (unit,name,groups) <- codecCertificateModuleReferences sharedFacts, (ordinal,references) <- groups ]
+  unless (issuedInputs == Map.map Just projectedInputs) $
+    fail "published segment witnesses changed the projected input identities or occurrence order"
   receiptsAfterCompletion <- doesDirectoryExist receiptDirectory >>= \exists ->
     if exists then listDirectory receiptDirectory else pure []
   let expectedReceiptCount = length receiptsBefore + case preparedExactCompilation paired of

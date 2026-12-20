@@ -9,6 +9,7 @@ module Tidepool.ExecutionProjection
   , projectPreparedTargetWithConstructors
   , ProjectedGroup(..), ProjectedGroupBody(..)
   , projectPreparedModuleGroups, projectPreparedModuleGroupsSelected
+  , PreparedPackageProjector, preparePackageProjector
   , PreparedPackageTarget, PreparedPackageProjection, projectPreparedPackageProjection
   , packageProjectionGlobals, packageProjectionDemandSeeds, attachPreparedPackageDemand
   , packageTargetName, packageTargetProgram, packageTargetConstructors, packageTargetGroups
@@ -127,7 +128,7 @@ import GHC.Types.RepType
 import GHC.Types.Unique.Set (UniqSet, addListToUniqSet, addOneToUniqSet, elementOfUniqSet, emptyUniqSet, mkUniqSet, nonDetEltsUniqSet, unionUniqSets)
 import GHC.Types.Unique (Unique, getKey)
 import GHC.Types.Unique.FM
-  (UniqFM, addToUFM, emptyUFM, listToUFM, lookupUFM, nonDetEltsUFM)
+  (UniqFM, addToUFM, emptyUFM, listToUFM, lookupUFM)
 import GHC.Types.Var (Id, varName, varType, varUnique)
 import GHC.Types.Var.Env (VarEnv, emptyVarEnv, extendVarEnv, lookupVarEnv)
 import GHC.Types.Var.Set (dVarSetElems, isEmptyVarSet)
@@ -230,11 +231,12 @@ data EntryContractAdmission = FinalEntryContracts | DeferredEntryContracts
 -- Whole-program projection retains its selected current originals; an original
 -- group keeps its complete local binder set and imports other resolved tops.
 data PreparedTopScope
-  = WholeProgramScope (Set SymbolIdentity)
+  = WholeProgramScope (Set SymbolIdentity) (Set SymbolIdentity)
   | OriginalGroupScope (Set SymbolIdentity)
 
 importsResolvedTop :: PreparedTopScope -> SymbolIdentity -> Bool
-importsResolvedTop (WholeProgramScope originals) symbol = symbol `Set.member` originals
+importsResolvedTop (WholeProgramScope originals packages) symbol =
+  symbol `Set.member` originals || symbol `Set.member` packages
 importsResolvedTop (OriginalGroupScope local) symbol = symbol `Set.notMember` local
 
 data PState = PState
@@ -311,7 +313,7 @@ projectLiteralAtomForTest :: TargetDescriptor -> Literal -> Either ProjectionErr
 projectLiteralAtomForTest machine literal = evalStateT (projectLiteralAtom literal)
   (PState 0 0 emptyVarEnv emptyVarEnv emptyVarEnv emptyVarEnv Map.empty [] Map.empty
     0 0 0 0 emptyVarEnv Seq.empty (unionIdentityResolvers []) Map.empty Seq.empty Seq.empty Map.empty Map.empty Map.empty Seq.empty Seq.empty Map.empty
-    machine Map.empty Set.empty Nothing Nothing Nothing Nothing (WholeProgramScope Set.empty) ExecutableTarget FinalEntryContracts [])
+    machine Map.empty Set.empty Nothing Nothing Nothing Nothing (WholeProgramScope Set.empty Set.empty) ExecutableTarget FinalEntryContracts [])
 
 projectPrepared :: ProjectionContext -> [PreparedModule] -> Either ProjectionError WireProgram
 projectPrepared _ [] = Left (UnsupportedPreparedShape "execution program has no modules")
@@ -1239,12 +1241,25 @@ attachPreparedPackageDemand (PreparedPackageProjection candidate _ attach) deman
   finalized <- finalizePreparedCandidate candidate
   attach finalized demand originals
 
+-- All targets of a native request share one admitted selection. Keep its
+-- inverse index with the context that issued it. Recovered package exports
+-- vary by target and round, so they remain separate in WholeProgramScope.
+data PreparedPackageProjector = PreparedPackageProjector ProjectionContext !(Set SymbolIdentity)
+
+preparePackageProjector :: ProjectionContext -> PreparedPackageProjector
+preparePackageProjector context = PreparedPackageProjector context (originalImportSymbols context)
+
+originalImportSymbols :: ProjectionContext -> Set SymbolIdentity
+originalImportSymbols = Set.fromList . Map.elems . projectionCurrentOriginals
+
 projectPreparedPackageProjection :: HscEnv -> [HostBindingRepresentation] -> Text
-  -> ProjectionContext
+  -> PreparedPackageProjector
   -> [PreparedModule] -> [PreparedComponents] -> PreparedReachability
   -> Either ProjectionError PreparedPackageProjection
-projectPreparedPackageProjection env hostBindings targetName context home components reach = do
-  let packageModules = concatMap preparedComponentModules components
+projectPreparedPackageProjection env hostBindings targetName
+    (PreparedPackageProjector basis originalIdentities) home components reach = do
+  let context = basis {projectionEntry = (projectionEntry basis) {symbolOccurrence = targetName}}
+      packageModules = concatMap preparedComponentModules components
       modules = home ++ packageModules
       identities = buildTopIdentityMap modules
       packageOwners = Set.fromList (map pmModule packageModules)
@@ -1258,7 +1273,6 @@ projectPreparedPackageProjection env hostBindings targetName context home compon
         [ (Text.pack (unitString (moduleUnit (pmModule prepared)))
           , Text.pack (moduleNameString (moduleName (pmModule prepared))))
         | prepared <- home ]
-      originalIdentities = Set.fromList (Map.elems (projectionCurrentOriginals context))
       isPackageImportIdentity identity =
         identity `Set.notMember` originalIdentities
           && (symbolUnit identity, symbolModule identity) `Set.notMember` homeModulePairs
@@ -1275,7 +1289,7 @@ projectPreparedPackageProjection env hostBindings targetName context home compon
     (Left (InvalidPreparedRepresentation "package products repeat an exported binder"))
   PreparedProjection checkedContext selected checkedIdentities <-
     finishProjection context modules identities selectedHome
-  candidate <- projectPreparedCandidateWithImports imported hostBindings
+  candidate <- projectPreparedCandidateWithImports (WholeProgramScope originalIdentities imported) hostBindings
     checkedContext selected checkedIdentities
   let localHomeBindings = Set.fromList
         [identity | identity <- candidateBindingIdentities candidate, isHomeUnit (symbolOwner identity)]
@@ -1342,12 +1356,14 @@ finalizePreparedCandidate (PreparedCandidate program constructors failures _) = 
 
 projectPreparedCandidateWithHostBindings :: [HostBindingRepresentation] -> ProjectionContext
   -> [PreparedModule] -> VarEnv SymbolIdentity -> Either ProjectionError PreparedCandidate
-projectPreparedCandidateWithHostBindings = projectPreparedCandidateWithImports Set.empty
+projectPreparedCandidateWithHostBindings bindings context =
+  projectPreparedCandidateWithImports (WholeProgramScope (originalImportSymbols context) Set.empty)
+    bindings context
 
-projectPreparedCandidateWithImports :: Set SymbolIdentity -> [HostBindingRepresentation]
+projectPreparedCandidateWithImports :: PreparedTopScope -> [HostBindingRepresentation]
   -> ProjectionContext -> [PreparedModule] -> VarEnv SymbolIdentity
   -> Either ProjectionError PreparedCandidate
-projectPreparedCandidateWithImports packageExports hostBindings context modules topIdentityMap = do
+projectPreparedCandidateWithImports scope hostBindings context modules topIdentityMap = do
   boundJsonAuthority <- foldM admitJsonAuthority (projectionJsonAuthority context)
     (mapMaybe hostBindingRepresentationJsonAuthority hostBindings)
   let initial = PState 0 0 emptyVarEnv emptyVarEnv emptyVarEnv topIdentityMap Map.empty [] Map.empty
@@ -1359,8 +1375,7 @@ projectPreparedCandidateWithImports packageExports hostBindings context modules 
         (projectionFormattingAuthority context) (projectionTimeAuthority context)
         boundJsonAuthority
         (projectionTextUnit context)
-        (WholeProgramScope (Set.union packageExports
-          (Set.fromList (Map.elems (projectionCurrentOriginals context)))))
+        scope
         ExecutableTarget DeferredEntryContracts []
       -- An executable import's own top-level definition is never walked:
       -- 'homeModules'/'topIdentityMap' above still see the real, unfiltered
@@ -1536,10 +1551,9 @@ finishProjection :: ProjectionContext -> [PreparedModule] -> VarEnv SymbolIdenti
   -> [PreparedModule] -> Either ProjectionError PreparedProjection
 finishProjection context modules identities selected =
   let bindingCount = sum [length (pmBindings prepared) | prepared <- selected]
-      identityCount = length (nonDetEltsUFM identities)
       reachable = mkUniqSet [ varUnique binder | prepared <- selected
         , (binding, _) <- pmBindings prepared, binder <- topBinders binding ]
-  in bindingCount `seq` identityCount `seq` case [ srMessage rejection | prepared <- modules
+  in bindingCount `seq` identities `seq` case [ srMessage rejection | prepared <- modules
             , rejection <- pmSiteRejections prepared
             , elementOfUniqSet (varUnique (srBinder rejection)) reachable
             , not (skippedFromRecovery context (srBinder rejection)) ] of
@@ -1990,7 +2004,7 @@ keepPreparedTop context binding =
 -- preparation also issues reserved internal spellings from its complete owner
 -- census; those remain fixed as independently prepared components accumulate.
 buildTopIdentityMap :: [PreparedModule] -> VarEnv SymbolIdentity
-buildTopIdentityMap modules = foldl insert emptyVarEnv (zip binders assigned)
+buildTopIdentityMap modules = foldl' insert emptyVarEnv (zip binders assigned)
   where
     binders =
       [ (pmModule prepared, binder)

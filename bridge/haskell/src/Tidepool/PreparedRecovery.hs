@@ -238,8 +238,8 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
                 { projectionEntry = entry
                 , projectionAuxiliaryRoots = projectionAuxiliaryRoots baseContext
                     ++ map preparedRootIdentity selectedRoots }
-              seedsFor selectedRoots = nonDetEltsUniqSet (addListToUniqSet
-                (indexedPreparedSeedUniques (contextFor selectedRoots) homeSeedIndex) (map varUnique selectedRoots))
+              seedsFor context selectedRoots = nonDetEltsUniqSet (addListToUniqSet
+                (indexedPreparedSeedUniques context homeSeedIndex) (map varUnique selectedRoots))
           factHits <- newIORef (0 :: Int)
           spent <- newIORef (Spent 0 0 0 0 0 0 0)
           state <- newIORef RecoveryState
@@ -266,10 +266,12 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
                     atomicModifyIORef' factsMemo (\known ->
                       (Map.insert key (unit,fresh) known, ()))
                     pure (fresh, False)
+              -- Both reference producers already exclude admitted tops.
               includeRoots selectedRoots reach references = Map.elems (Map.fromList
-                [(varName binder, binder)
-                | binder <- references ++ selectedRoots
-                , not (elementOfUniqSet (varUnique binder) (admittedTops reach))])
+                [(varName binder, binder) | binder <- references ++ missingRoots])
+                where
+                  missingRoots = [binder | binder <- selectedRoots
+                    , not (elementOfUniqSet (varUnique binder) (admittedTops reach))]
               charge update = modifyIORef' spent update
               recordLookup found = modifyIORef' state $ \current -> case found of
                 ExactBody owner bodies ->
@@ -314,11 +316,16 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
               -- Recompute target demand immediately on module completion. Other
               -- queued/running jobs remain on the same allowance; recursive
               -- demand never creates a second pool or a visited-owner shortcut.
-              expand = do
+              expand change = do
                 current <- readIORef state
                 selectedRoots <- readIORef rootState
                 let context = contextFor selectedRoots
-                    seedList = seedsFor selectedRoots
+                    -- Incremental admission re-expands newly defined tops
+                    -- already in the closure, including bare root references.
+                    -- Only a replacement or a change to roots needs seeding.
+                    seedList = case change of
+                      UnitsChanged | not (recoveryRebuild current) -> []
+                      _ -> seedsFor context selectedRoots
                     entries = homeFacts ++
                       [(preparedUnitModule unit,facts) | units <- Map.elems (recoveryLiveUnits current)
                         , (unit,facts) <- Map.elems units]
@@ -338,8 +345,9 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
                   _ <- evaluate (length refs)
                   when checking $ do
                     let expected = includeRoots selectedRoots reach (preparedTargetReferences context modules)
+                        found = Set.fromList (map varName refs)
                     unless (all (\binder -> varName binder `Set.member` recoveryAttempted current
-                        || varName binder `Set.member` Set.fromList (map varName refs)
+                        || varName binder `Set.member` found
                         || typePrimRep_maybe (idType binder) == Just []) expected) $
                       throwIO (userError ("recovery reachability diverged from identity selection: "
                         ++ show (length refs) ++ " vs " ++ show (length expected) ++ " references"))
@@ -359,7 +367,7 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
                 -- Interface/finder hydration is a compiler-context operation,
                 -- not an independently acquired lowering input. Keep it on the
                 -- coordinator while other immutable STG tasks may continue.
-                (_, lookupMs) <- timeSection $ mapM (\binder -> do
+                (_, lookupMs) <- timeSection $ mapM_ (\binder -> do
                   found <- lookupNeeded binder
                   maybe (pure ()) recordLookup found) pending
                 charge (\cost -> cost { spentLookup = spentLookup cost + lookupMs })
@@ -375,7 +383,7 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
                 -- Cached newly selected units issue facts immediately. Continue
                 -- coordinator demand before waiting for any unrelated task.
                 after <- readIORef state
-                additional <- if not (null (recoveryNewUnits after)) then expand
+                additional <- if not (null (recoveryNewUnits after)) then expand UnitsChanged
                   else if Set.null (recoveryRunning after) && Set.null (recoveryDirty after)
                     then requestPackageDemand else pure []
                 pure (jobs ++ additional)
@@ -390,11 +398,11 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
                 discovered <- demand entry selectedRoots (closureOf current hits)
                 let rootsByName = Map.fromList [(varName binder,binder) | binder <- selectedRoots]
                     extended = Map.union rootsByName (Map.fromList [(varName binder,binder) | binder <- discovered])
-                if Map.keysSet rootsByName == Map.keysSet extended then pure [] else do
+                if Map.size rootsByName == Map.size extended then pure [] else do
                   modifyIORef' rootState (const (Map.elems extended))
                   emitCount timing "prepared_recover_package_root_additions"
                     (fromIntegral (Map.size extended - Map.size rootsByName))
-                  expand
+                  expand RootsChanged
               admitUnit owner key unit = do
                 current <- readIORef state
                 let previous = Map.findWithDefault Map.empty owner (recoveryLiveUnits current)
@@ -482,10 +490,10 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
                       { recoverySelections=Map.insert owner next (recoverySelections latest) })
                   _ -> pure ()
                 settleSelection owner
-                expand
+                expand UnitsChanged
           forM_ (Map.toAscList carriedModules) $ \(owner,selected) ->
             forM_ (Map.toAscList (preparedComponentUnitRows selected)) $ \(key,prepared) -> admitUnit owner key prepared
-          initialJobs <- expand
+          initialJobs <- expand RootsChanged
           _ <- runJobs
             (\attempt (_,_,task) -> timeSection (runPreparedUnitTaskWithTiming reuse attempt task)) started complete initialJobs
           settled <- readIORef state
@@ -510,6 +518,8 @@ newPreparedRecoveryUsing packages checkDependency reuse executor demand env cach
 -- versions fence late completions when another task grows an owner's body set.
 type RecoveryUnitFacts = (PreparedModule, (Map.Map Word64 [ReferenceFact], [(Id,[Unique])]))
 type LiveRecoveryUnit = (PreparedUnit, (Map.Map Word64 [ReferenceFact], [(Id,[Unique])]))
+
+data RecoveryChange = RootsChanged | UnitsChanged
 
 data RecoveryState = RecoveryState
   { recoveryAttempted :: Set.Set Name

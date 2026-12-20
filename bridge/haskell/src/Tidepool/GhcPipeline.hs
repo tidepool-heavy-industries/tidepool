@@ -83,6 +83,7 @@ import GHC.Driver.Pipeline.Execute (runPhase)
 import GHC.Driver.Pipeline.Phases (TPhase(..), PhaseHook(..))
 import GHC.Driver.Hooks (Hooks, hscCompileCoreExprHook, hscFrontendHook, runPhaseHook, runMetaHook)
 import GHC.Data.StringBuffer (stringToStringBuffer, hGetStringBuffer)
+import qualified GHC.Data.StringBuffer as Buffer
 import qualified GHC.Data.Maybe as MaybeErr
 import GHC.Driver.Backend (backendGeneratesCode, backendWritesFiles, backendCanReuseLoadedCode)
 import GHC.Driver.Env (hscUpdateFlags, hscUpdateHPT, hsc_HPT, hsc_home_unit, runHsc')
@@ -122,6 +123,7 @@ import GHC.Types.SourceFile (HscSource(..))
 import GHC.Types.Error (MessageClass(..), mkLocMessage, getMessages, mkMessages, errMsgDiagnostic, errMsgSeverity, unionMessages)
 import GHC.Types.SourceError (SourceError, srcErrorMessages, throwErrors)
 import GHC.Parser.Header (getImports)
+import GHC.Parser.Lexer (pExtsBitmap)
 import GHC.Driver.Config.Parser (initParserOpts)
 import GHC.Driver.Errors.Types (GhcMessage(..))
 import GHC.Tc.Errors.Types
@@ -167,6 +169,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Internal as BSI
 import qualified Data.ByteString.Char8 as BS8
 import qualified Crypto.Hash.SHA256 as SHA256
 import Data.Char (digitToInt, ord)
@@ -223,7 +226,7 @@ import Tidepool.Metadata (BindingFacts, bindingGroupCount, bindingHasIO, binding
 import Control.Concurrent (myThreadId)
 import Control.Exception
   ( Exception, SomeException, SomeAsyncException, fromException, finally, onException, bracket, mask, mask_, try, catch, throw, throwIO, IOException, evaluate )
-import Data.Maybe (fromMaybe, isJust, isNothing, catMaybes, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, catMaybes, mapMaybe, listToMaybe)
 import Data.Bits ((.|.))
 import Data.List (find, isInfixOf, isPrefixOf, nub, nubBy, sort, sortOn, intercalate, foldl')
 import Data.Containers.ListUtils (nubOrd)
@@ -311,7 +314,7 @@ import Tidepool.Timing
 import Tidepool.PreparedJson (JsonSourceOrigins, captureCompletedJsonSourceOrigins)
 import Tidepool.PreparedStg (PackagePreparationContext, newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext,
   PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot, PreparedModule, PreparedModuleTask, pmModule, preparedUsesSiteAuthority, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent, acquirePreparedModuleWithSiteEnvironment, runPreparedModuleTask
-  , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
+  , newPreparedCanonicalModuleTaskPreparer, PreparedBodyReuse(..), PreparedBodyCache, newPreparedBodyCache, mergePreparedBodyCaches, inheritPreparedBodyOwner, inheritPureOriginalVersion, preparedBodyHasOriginalVersion, evictPreparedBodyMatching)
 import Tidepool.FatIface
   ( FatIfaceSnapshot, freezeFatIfaceCache, thawFatIfaceCache, selectFatIfaceSnapshot, restrictFatIfaceSnapshot
   , OwnerInterfaceSnapshot, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot
@@ -376,7 +379,7 @@ import Tidepool.ExactScope
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner, validateExactScopeRequest
   , exactInputRetentionLimits, optionalInputByteLimit, originalImageCountLimit, commitWorldInputRetention
   , WorldInputFacts, WorldBinding, CapturedWorldSources, readWorldInputsWithOwner, readWorldSuccessorWithOwner, WorldSuccessorInputs, worldSuccessorFacts, worldSuccessorChangedAliases, worldInputsIdentity, worldInputsIdentityBytes, worldInputsProducer, worldInputsProfile
-  , worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsSources, worldSourceRoots, worldSourceFiles, worldSourceDomainSha256, worldInputsSourceModuleHints, worldInputsSamePrimary, worldInputsRetainedCharge, worldInputsBindings, worldInputsBindingScope
+  , worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsSources, worldSourceRoots, worldSourceFiles, worldSourceDomainSha256, worldInputsSourceModuleHints, worldInputsSamePrimary, worldInputsRetainedCharge, worldInputCharges, WorldInputCharges(..), worldInputsBindings, worldInputsBindingScope
   , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration, worldDeclarationInterface
   , worldLexicalObservation, WorldObservationScaffold, worldObservationRequestTypes, worldObservationInputType
   , worldObservationFragment, worldObservationImports
@@ -1456,6 +1459,7 @@ data PipelineVariant = PipelineVariant
 data WorldSourceInputBasis = WorldSourceInputBasis
   { wsibOwner :: ExactInputOwner
   , wsibFacts :: WorldInputFacts
+  , wsibSourceHeaders :: WorldSourceHeaders
   , wsibReceipt :: IORef (Maybe (WorldSourceSelection, CompletedWorldImportAdmission))
   , wsibDemand :: ParsedModuleDemand
   , wsibAccumulated :: IORef HydratedInterfaceClosure
@@ -2301,8 +2305,19 @@ data HeldCompilerWorld = HeldCompilerWorld WorldInputFacts IssuedWorldRealizatio
 data HeldWorldQueryBinding = HeldWorldQueryBinding !String !IssuedWorldRealization
 
 data WorldHomeSource = WorldHomeSource Int FilePath FilePath BS.ByteString
+
+-- One raw logical header per selected physical file, scoped to its backing.
+-- Never retain a ModSummary, output paths, a resolved package or an HscEnv.
+-- Physical path and owner determine the logical filename. The lexer bitmap
+-- and implicit Prelude bit determine the grammar under this worker's compiler.
+data WorldHeaderInput = WorldHeaderInput !Module !Word64 !Bool deriving Eq
+data WorldSourceHeader = WorldSourceHeader !WorldHeaderInput
+  ![(RawPkgQual, Located ModuleName)] ![(RawPkgQual, Located ModuleName)]
+type WorldHeaderTable = IORef (Map.Map FilePath WorldSourceHeader)
+data WorldSourceHeaders = WorldSourceHeaders !(Map.Map FilePath WorldHomeSource) !WorldHeaderTable
+
 data WorldMaterialization = WorldMaterialization FilePath FilePath [FilePath]
-  (Map.Map ModuleName WorldHomeSource) (Map.Map FilePath WorldHomeSource) (Set.Set String) !Integer !Int WorldBackingLease
+  (Map.Map ModuleName WorldHomeSource) (Map.Map FilePath WorldHomeSource) (Set.Set String) !Integer !Int WorldBackingLease !WorldHeaderTable
 data WorldPreparedModules = WorldPreparedModules HomePackageTable (Map.Map Module WorldHomeSource)
   (Maybe WorldCompletedDependencies) (Maybe (SegmentDemandScope WorldDemandBinding))
 
@@ -2322,19 +2337,40 @@ mergeWorldCanonicalRecovery :: WorldCanonicalRecovery -> WorldCanonicalRecovery 
 mergeWorldCanonicalRecovery (WorldCanonicalRecovery additions) (WorldCanonicalRecovery previous) =
   WorldCanonicalRecovery (Map.union additions previous)
 
+-- The local selection owns publication. The newest other resident World
+-- can offer committed canonical originals without scanning a long history.
+-- A miss, incompatible policy or eviction simply leaves the offer empty.
+data WorldCanonicalCandidates = WorldCanonicalCandidates !WorldCanonicalRecovery !WorldCanonicalRecovery
+
+noWorldCanonicalCandidates :: WorldCanonicalCandidates
+noWorldCanonicalCandidates = WorldCanonicalCandidates emptyWorldCanonicalRecovery emptyWorldCanonicalRecovery
+
+committedCanonicalSibling :: CompilerWorldCache -> WorldDependencyPolicy -> IssuedWorldRealization
+  -> IO WorldCanonicalRecovery
+committedCanonicalSibling cache policy current = case
+    [prepared | (_,root) <- take 2 (Map.toDescList (cachedCompilerWorldOrder cache))
+    , Just (HeldCompilerWorld _ issued _ prepared) <- [lookupCompilerWorld root cache]
+    , issued /= current] of
+  [] -> pure emptyWorldCanonicalRecovery
+  prepared:_ -> do
+    WorldPreparedModules _ _ completed _ <- readIORef prepared
+    case completed of
+      Just (WorldCompletedDependencies donor _ recovery) | donor == policy -> pure recovery
+      _ -> pure emptyWorldCanonicalRecovery
+
 data WorldCompletedDependencies = WorldCompletedDependencies WorldDependencyPolicy WorldModuleVersions !WorldCanonicalRecovery
 
 data WorldDependencyAdditions = WorldDependencyAdditions !WorldModuleVersions !WorldCanonicalRecovery
 
 data WorldDependencyAttempt = WorldDependencyAttempt
   String IssuedWorldRealization WorldDependencyPolicy (Map.Map FilePath WorldHomeSource)
-  WorldModuleVersions !WorldCanonicalRecovery ModIfaceCache (IORef GutsMemo) (IORef RecoveryWorkspace)
+  WorldModuleVersions !WorldCanonicalCandidates ModIfaceCache (IORef GutsMemo) (IORef RecoveryWorkspace)
   (IORef CompilerInterpreterState) !PackageRecoveryOwner !PackageRecoveryCheckpoint
 
 -- No held world, mutable attempt, source tree or backing lease escapes in this
 -- pending result. The scope resolves the actual held owner again at commit.
 data PendingWorldDependencies = PendingWorldDependencies CompilerExecutor String IssuedWorldRealization WorldDependencyPolicy
-  !WorldCanonicalRecovery !RecoveryWorkspace !PackageRecoveryOwner (IORef (Maybe WorldDependencyAdditions))
+  !WorldCanonicalCandidates !RecoveryWorkspace !PackageRecoveryOwner (IORef (Maybe WorldDependencyAdditions))
 
 -- Immutable private versions remain paired with the actual pending completion
 -- that issued them. Borrowing is not publication or a second attempt owner.
@@ -2361,7 +2397,7 @@ heldWorldCellFlags baseEnv directory roots = foldl' gopt_unset ((hsc_dflags base
 
 beginHeldWorldDependencyAttempt :: Bool -> CompilerUniverse -> HeldCompilerWorld -> Maybe WorldPrivateCompletion -> IO WorldDependencyAttempt
 beginHeldWorldDependencyAttempt timing universe
-    (HeldCompilerWorld facts reference (WorldMaterialization _ _ _ _ paths _ _ _ _) preparedRef) private = do
+    (HeldCompilerWorld facts reference (WorldMaterialization _ _ _ _ paths _ _ _ _ _) preparedRef) private = do
   policy <- worldDependencyPolicy universe facts
   WorldPreparedModules _ _ completed _ <- readIORef preparedRef
   committed <- case completed of
@@ -2385,7 +2421,9 @@ beginHeldWorldDependencyAttempt timing universe
   unless (samePackagePreparationContext expectedPackages actualPackages) (throwIO WorldCellCorrupt)
   recovery <- selectCompilerRecoveryFromCheckpoint timing checkpoint []
   recoveryRef <- newIORef recovery
-  pure (WorldDependencyAttempt (worldInputsIdentity facts) reference policy paths versions canonicalRecovery cache memo recoveryRef (universeInterpreter universe) (universeRecovery universe) checkpoint)
+  sibling <- committedCanonicalSibling (universeWorlds universe) policy reference
+  let candidates = WorldCanonicalCandidates canonicalRecovery sibling
+  pure (WorldDependencyAttempt (worldInputsIdentity facts) reference policy paths versions candidates cache memo recoveryRef (universeInterpreter universe) (universeRecovery universe) checkpoint)
 
 worldDependencyCycle :: Bool -> WorldDependencyAttempt -> CompilerUniverse -> IORef InterpreterAttemptState -> CycleState
 worldDependencyCycle timing (WorldDependencyAttempt _ _ _ _ versions canonicalRecovery cache memo recoveryRef _ _ checkpoint) universe attempt =
@@ -2488,18 +2526,29 @@ sealWorldCanonicalRecovery (PendingWorldDependencies _ _ _ _ _ recovery _ pendin
   let WorldDependencyAdditions sources known = actual
   writeIORef pending (Just (WorldDependencyAdditions sources (mergeWorldCanonicalRecovery additions known)))
 
-inheritWorldCanonicalRecovery :: WorldCanonicalRecovery -> RecoveryWorkspace -> OriginalVersion -> IO ()
-inheritWorldCanonicalRecovery (WorldCanonicalRecovery roots) current version =
-  forM_ (Map.lookup version roots) $ \source -> do
-    let HomeRecoverySlice owner packages snapshot = source
-    unless (owner == originalVersionOwner version && samePackagePreparationContext packages (compilerPackagePreparation current)) (throwIO WorldCellCorrupt)
-    inherited <- thawRecoverySnapshot packages snapshot
-    inheritPreparedBodyOwner (compilerPreparedBodies current) (compilerPreparedBodies inherited) owner
-    added <- inheritOriginalProjectionOwner
-      (compilerOriginalProjections current) (compilerOriginalProjections inherited) owner
-    timing <- readTimingEnabled
-    emitCount timing "world.cell.inherited_raw_projection_alternatives" (fromIntegral added)
-
+inheritWorldCanonicalRecovery :: HscEnv -> WorldCanonicalCandidates -> RecoveryWorkspace -> OriginalVersion -> IO ()
+inheritWorldCanonicalRecovery env (WorldCanonicalCandidates (WorldCanonicalRecovery roots) (WorldCanonicalRecovery sibling)) current version =
+  case Map.lookup version roots of
+    Just local -> do
+      HomeRecoverySlice owner packages snapshot <- validate local
+      inherited <- thawRecoverySnapshot packages snapshot
+      inheritPreparedBodyOwner bodies (compilerPreparedBodies inherited) owner
+      added <- inheritOriginalProjectionOwner
+        (compilerOriginalProjections current) (compilerOriginalProjections inherited) owner
+      timing <- readTimingEnabled
+      emitCount timing "world.cell.inherited_raw_projection_alternatives" (fromIntegral added)
+    Nothing -> forM_ (Map.lookup version sibling) $ \candidate -> do
+      HomeRecoverySlice _ _ (RecoverySnapshot _ _ prepared _) <- validate candidate
+      inherited <- inheritPureOriginalVersion env bodies prepared version
+      when inherited $ do
+        timing <- readTimingEnabled
+        emitCount timing "world.cell.sibling_canonical_bodies" 1
+  where
+    bodies = compilerPreparedBodies current
+    validate slice@(HomeRecoverySlice owner packages _) = do
+      unless (owner == originalVersionOwner version && samePackagePreparationContext packages (compilerPackagePreparation current))
+        (throwIO WorldCellCorrupt)
+      pure slice
 
 mergeWorldModuleVersions :: WorldModuleVersions -> WorldModuleVersions -> WorldModuleVersions
 mergeWorldModuleVersions = Map.unionWith (Map.unionWith (Map.unionWith preferModuleVersion))
@@ -2540,8 +2589,13 @@ data WorldBackingState
   = WorldBackingLive !Int | WorldBackingRemoving | WorldBackingDeleted
   | WorldBackingQuarantined
 newtype WorldBackingLease = WorldBackingLease (IORef WorldBackingState)
-data WorldBackingAccounting = WorldBackingAccounting !Int !Int !Integer !Int
--- live realized owners, optional indexed owners, physical bytes and nodes
+-- Live owners and indexed owners have different release boundaries. Only the
+-- indexed budget includes both the capture and its materialized directory.
+data WorldBackingAccounting = WorldBackingAccounting !Int !Int !WorldBackingSize
+data WorldBackingSize = WorldBackingSize !Integer !Int !Integer !Int deriving Eq
+
+indexedBackingCharge :: WorldBackingSize -> (Integer,Int)
+indexedBackingCharge (WorldBackingSize bytes nodes captured files) = (bytes+captured,nodes+files)
 
 -- Each logical World reserves its encoded input basis conservatively. Equal
 -- payloads are not proof of physical sharing; only the existing backing lease
@@ -2586,34 +2640,36 @@ worldAdmissionResidency limit world
   where required = fst (compilerWorldCharge world)
 
 worldMaterializationCharge :: WorldMaterialization -> (Integer,Int)
-worldMaterializationCharge (WorldMaterialization _ _ _ _ _ _ copies nodes _) = (copies,nodes)
+worldMaterializationCharge (WorldMaterialization _ _ _ _ _ _ copies nodes _ _) = (copies,nodes)
 
 worldMaterializationKey :: WorldMaterialization -> FilePath
-worldMaterializationKey (WorldMaterialization directory _ _ _ _ _ _ _ _) = directory
+worldMaterializationKey (WorldMaterialization directory _ _ _ _ _ _ _ _ _) = directory
 
-registerWorldBacking :: WorldMaterialization -> CompilerWorldCache -> CompilerWorldCache
-registerWorldBacking materialized cache = case Map.lookup key (compilerWorldBackingAccounts cache) of
+registerWorldBacking :: HeldCompilerWorld -> CompilerWorldCache -> CompilerWorldCache
+registerWorldBacking (HeldCompilerWorld facts _ materialized _) cache = case Map.lookup key (compilerWorldBackingAccounts cache) of
   Nothing -> cache
-    {compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting 1 0 bytes nodes) (compilerWorldBackingAccounts cache)
+    {compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting 1 0 size) (compilerWorldBackingAccounts cache)
     ,compilerWorldLiveBackingBytes=compilerWorldLiveBackingBytes cache+bytes
     ,compilerWorldLiveBackingNodes=compilerWorldLiveBackingNodes cache+nodes}
-  Just (WorldBackingAccounting live resident charge entries)
-    | (charge,entries) == (bytes,nodes) -> cache
-        {compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting (live+1) resident bytes nodes)
+  Just (WorldBackingAccounting live resident previous)
+    | previous == size -> cache
+        {compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting (live+1) resident size)
           (compilerWorldBackingAccounts cache)}
     | otherwise -> throw WorldQueryCorrupt
   where
     key = worldMaterializationKey materialized
     (bytes,nodes) = worldMaterializationCharge materialized
+    (captured,files) = capturedSourceCharge (worldInputCharges facts)
+    size = WorldBackingSize bytes nodes captured files
 
 -- Called only after one actual lease hold has been released successfully. An
 -- index removal never calls this and cannot report physical backing released.
 releaseWorldBackingAccounting :: WorldMaterialization -> Bool -> CompilerWorldCache -> CompilerWorldCache
 releaseWorldBackingAccounting materialized removed cache =
   case Map.lookup key (compilerWorldBackingAccounts cache) of
-    Just (WorldBackingAccounting live resident bytes nodes)
+    Just (WorldBackingAccounting live resident size@(WorldBackingSize bytes nodes _ _))
       | live > 1 && not removed -> cache
-          {compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting (live-1) resident bytes nodes)
+          {compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting (live-1) resident size)
             (compilerWorldBackingAccounts cache)}
       | live == 1 && resident == 0 && removed -> cache
           {compilerWorldBackingAccounts=Map.delete key (compilerWorldBackingAccounts cache)
@@ -2627,12 +2683,14 @@ removeCompilerWorld root cache = case Map.lookup root (cachedCompilerWorlds cach
   Nothing -> cache
   Just (CachedCompilerWorld ticket charge entries (HeldCompilerWorld _ _ materialized _)) ->
     case Map.lookup key (compilerWorldBackingAccounts cache) of
-      Just (WorldBackingAccounting live resident bytes nodes) | resident > 0 -> cache
+      Just (WorldBackingAccounting live resident size) | resident > 0 ->
+        let (bytes,nodes) = if resident == 1 then indexedBackingCharge size else (0,0)
+        in cache
         {cachedCompilerWorlds=Map.delete root (cachedCompilerWorlds cache)
         ,cachedCompilerWorldOrder=Map.delete ticket (cachedCompilerWorldOrder cache)
-        ,compilerWorldRetainedBytes=compilerWorldRetainedBytes cache-charge-(if resident == 1 then bytes else 0)
-        ,compilerWorldRetainedNodes=compilerWorldRetainedNodes cache-entries-(if resident == 1 then nodes else 0)
-        ,compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting live (resident-1) bytes nodes)
+        ,compilerWorldRetainedBytes=compilerWorldRetainedBytes cache-charge-bytes
+        ,compilerWorldRetainedNodes=compilerWorldRetainedNodes cache-entries-nodes
+        ,compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting live (resident-1) size)
           (compilerWorldBackingAccounts cache)}
       _ -> throw WorldQueryCorrupt
     where key = worldMaterializationKey materialized
@@ -2643,24 +2701,22 @@ admitCompilerWorld byteLimit root world@(HeldCompilerWorld facts _ materialized 
   | WorldActiveOnly _ <- worldAdmissionResidency byteLimit world = (cache,[])
   | Map.member root (cachedCompilerWorlds cache) = throw WorldQueryCorrupt
   | otherwise = case Map.lookup key (compilerWorldBackingAccounts cache) of
-      Just (WorldBackingAccounting live resident bytes nodes) -> trim [] cache
+      Just (WorldBackingAccounting live resident size) ->
+        let (backingBytes,backingNodes) = if resident == 0 then indexedBackingCharge size else (0,0)
+        in trim [] cache
         {cachedCompilerWorlds=Map.insert root (CachedCompilerWorld ticket charge entries world) (cachedCompilerWorlds cache)
         ,cachedCompilerWorldOrder=Map.insert ticket root (cachedCompilerWorldOrder cache)
         ,nextCompilerWorldTicket=ticket+1
         ,compilerWorldRetainedBytes=compilerWorldRetainedBytes cache+charge+backingBytes
         ,compilerWorldRetainedNodes=compilerWorldRetainedNodes cache+entries+backingNodes
-        ,compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting live (resident+1) bytes nodes)
+        ,compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting live (resident+1) size)
           (compilerWorldBackingAccounts cache)}
       Nothing -> throw WorldQueryCorrupt
   where
     ticket = nextCompilerWorldTicket cache
     key = worldMaterializationKey materialized
-    (raw,rawEntries) = worldInputsRetainedCharge facts
+    (raw,rawEntries) = realizationCharge (worldInputCharges facts)
     (charge,entries) = (raw,rawEntries+1)
-    (backingBytes,backingNodes) = case Map.lookup key (compilerWorldBackingAccounts cache) of
-      Just (WorldBackingAccounting _ resident bytes nodes) | resident == 0 -> (bytes,nodes)
-      Just _ -> (0,0)
-      Nothing -> throw WorldQueryCorrupt
     trim evicted selected
       | compilerWorldRetainedBytes selected <= byteLimit = (selected,reverse evicted)
       | otherwise = case Map.lookupMin (cachedCompilerWorldOrder selected) of
@@ -2670,14 +2726,14 @@ admitCompilerWorld byteLimit root world@(HeldCompilerWorld facts _ materialized 
           Nothing -> throw WorldQueryCorrupt
 
 retainWorldMaterialization :: WorldMaterialization -> IO ()
-retainWorldMaterialization (WorldMaterialization _ _ _ _ _ _ _ _ (WorldBackingLease lease)) = mask $ \_ -> do
+retainWorldMaterialization (WorldMaterialization _ _ _ _ _ _ _ _ (WorldBackingLease lease) _) = mask $ \_ -> do
   state <- readIORef lease
   case state of
     WorldBackingLive count | count > 0 -> writeIORef lease (WorldBackingLive (count+1))
     _ -> throwIO WorldCellCorrupt
 
 worldMaterializationOwners :: WorldMaterialization -> IO (Maybe Int)
-worldMaterializationOwners (WorldMaterialization _ _ _ _ _ _ _ _ (WorldBackingLease lease)) = do
+worldMaterializationOwners (WorldMaterialization _ _ _ _ _ _ _ _ (WorldBackingLease lease) _) = do
   state <- readIORef lease
   pure $ case state of
     WorldBackingLive count -> Just count
@@ -2685,7 +2741,7 @@ worldMaterializationOwners (WorldMaterialization _ _ _ _ _ _ _ _ (WorldBackingLe
     _ -> Nothing
 
 releaseWorldMaterialization :: WorldMaterialization -> IO Bool
-releaseWorldMaterialization (WorldMaterialization directory _ _ _ _ _ _ _ (WorldBackingLease lease)) = mask $ \restore -> do
+releaseWorldMaterialization (WorldMaterialization directory _ _ _ _ _ _ _ (WorldBackingLease lease) _) = mask $ \restore -> do
   state <- readIORef lease
   case state of
     WorldBackingLive count | count > 1 -> writeIORef lease (WorldBackingLive (count-1)) >> pure False
@@ -2717,11 +2773,11 @@ retainHeldWorldSuccessor universeRef (HeldCompilerWorld base _ materialized prep
   prepared <- newIORef (WorldPreparedModules table receipts dependencies updatedScope)
   unless (Map.member (worldMaterializationKey materialized) (compilerWorldBackingAccounts (universeWorlds universe)))
     (throwIO WorldCellCorrupt)
-  let WorldMaterialization directory products roots names paths baseHints bytes nodes lease = materialized
+  let WorldMaterialization directory products roots names paths baseHints bytes nodes lease headers = materialized
       hints = if worldInputsSamePrimary base facts then baseHints else worldInputsSourceModuleHints facts
-      successorMaterialization = WorldMaterialization directory products roots names paths hints bytes nodes lease
+      successorMaterialization = WorldMaterialization directory products roots names paths hints bytes nodes lease headers
       successor = HeldCompilerWorld facts reference successorMaterialization prepared
-  charged <- evaluate (registerWorldBacking materialized (universeWorlds universe))
+  charged <- evaluate (registerWorldBacking successor (universeWorlds universe))
   next <- evaluate (universe {universeWorlds=charged})
   _ <- evaluate successor
   retainWorldMaterialization materialized
@@ -2770,7 +2826,7 @@ observeCompilerWorld timing universe event root reference world =
   forM_ (universePackageAssociation universe) $ \association -> do
     let limits = exactInputRetentionLimits (universeOriginalInputs universe)
         backing = (\(HeldCompilerWorld _ _ materialized _) -> worldMaterializationCharge materialized) <$> world
-        directory = (\(HeldCompilerWorld _ _ (WorldMaterialization path _ _ _ _ _ _ _ _) _) -> path) <$> world
+        directory = (\(HeldCompilerWorld _ _ (WorldMaterialization path _ _ _ _ _ _ _ _ _) _) -> path) <$> world
     emitWorldRetention timing event root (hexBytes (servicePackageWorkerInstance association)) reference
       (compilerWorldCharge <$> world) backing (compilerWorldCacheCharge (universeWorlds universe))
       (optionalInputByteLimit limits,originalImageCountLimit limits) directory
@@ -2849,7 +2905,8 @@ materializeWorldSourcesWithRelease release parent sources hints publish = mask $
       _ <- evaluate (Set.size hints + Map.size names + Map.size paths + length roots + nodes)
       _ <- evaluate copiedBytes
       lease <- WorldBackingLease <$> newIORef (WorldBackingLive 1)
-      evaluate (WorldMaterialization directory products (map fst roots) names paths hints copiedBytes nodes lease)
+      headers <- newIORef Map.empty
+      evaluate (WorldMaterialization directory products (map fst roots) names paths hints copiedBytes nodes lease headers)
 
 -- Parser coordinates enter generated error literals and therefore GHC's nominal
 -- type fingerprints. Fresh HOME parsing starts at unit/module-based coordinates,
@@ -2859,8 +2916,8 @@ materializeWorldSourcesWithRelease release parent sources hints publish = mask $
 -- Those explicit coordinates can still make literate/CPP source path-dependent.
 -- Captured World members must already own their downsweep buffer; only ordinary
 -- sources may acquire a missing buffer from the actual preprocessed file.
-stabilizeSourceLocations :: Set.Set FilePath -> ModuleGraph -> Ghc ModuleGraph
-stabilizeSourceLocations captured graph = do
+stabilizeSourceLocations :: Bool -> Set.Set FilePath -> Maybe WorldSourceInputBasis -> ModuleGraph -> Ghc ModuleGraph
+stabilizeSourceLocations timing captured basis graph = do
   environment <- getSession
   nodes <- forM (mgModSummaries' graph) $ \node -> case node of
     ModuleNode edges summary -> case ml_hs_file (ms_location summary) of
@@ -2877,21 +2934,47 @@ stabilizeSourceLocations captured graph = do
         -- the same immutable buffer under the new coordinates, preserving LINE
         -- and CPP markers, then require the same ordered qualified import edges.
         -- A filename-only rewrite would also alter explicit authored locations.
-        (sourceImports, ordinaryImports, _, parsedName) <- liftIO
-          (getImports (initParserOpts (ms_hspp_opts summary))
-            (xopt LangExt.ImplicitPrelude (ms_hspp_opts summary)) buffer logical logical)
-          >>= either (liftIO . throwErrors . fmap GhcPsMessage) pure
+        let parserOptions = initParserOpts (ms_hspp_opts summary)
+            preludeEnabled = xopt LangExt.ImplicitPrelude (ms_hspp_opts summary)
+            headerInput = WorldHeaderInput owner (pExtsBitmap parserOptions) preludeEnabled
+            table = do
+              selected <- basis
+              let WorldSourceHeaders paths headers = wsibSourceHeaders selected
+              WorldHomeSource ordinal relative _ _ <- Map.lookup physical paths
+              root <- listToMaybe (drop ordinal (worldSourceRoots (worldInputsSources (wsibFacts selected))))
+              bytes <- Map.lookup relative (worldSourceFiles root)
+              -- Check the actual parser input, including preprocessing effects.
+              -- This view is consumed here and never stored in the table.
+              if Buffer.cur buffer == 0
+                  && BSI.fromForeignPtr (Buffer.buf buffer) 0 (Buffer.len buffer) == bytes
+                then Just headers else Nothing
+            counter event = emitCount timing ("world.cell.source_headers_" ++ event ++ "."
+              ++ unitString (moduleUnit owner) ++ ":" ++ moduleNameString (moduleName owner)) 1
+        prior <- liftIO $ case table of
+          Nothing -> pure Nothing
+          Just headers -> Map.lookup physical <$> readIORef headers
+        (sourceImports, ordinaryImports, parsedName, reused) <- case prior of
+          Just (WorldSourceHeader previous sources ordinary) | previous == headerInput ->
+            pure (sources, ordinary, moduleName owner, True)
+          _ -> do
+            (sources, ordinary, _, name) <- liftIO
+              (getImports parserOptions preludeEnabled buffer logical logical)
+              >>= either (liftIO . throwErrors . fmap GhcPsMessage) pure
+            pure (sources, ordinary, unLoc name, False)
         let resolved = map (\(qualifier, name) ->
               (renameRawPkgQual (hsc_unit_env environment) (unLoc name) qualifier, name))
             sources = resolved sourceImports
             ordinary = resolved ordinaryImports
             sameEdges before after = map (\(qualifier,name) -> (qualifier,unLoc name)) before
               == map (\(qualifier,name) -> (qualifier,unLoc name)) after
-        unless (unLoc parsedName == ms_mod_name summary
+        unless (parsedName == ms_mod_name summary
             && sameEdges (ms_srcimps summary) sources
             && sameEdges (ms_textual_imps summary) ordinary) $
           liftIO (throwIO (ExecutionSourceIncomplete
             (unitString (moduleUnit owner),moduleNameString (moduleName owner))))
+        liftIO $ forM_ table $ \headers -> if reused then counter "reused" else do
+          modifyIORef' headers (Map.insert physical (WorldSourceHeader headerInput sourceImports ordinaryImports))
+          counter "parsed"
         pure (ModuleNode edges summary
           {ms_hspp_file=logical,ms_hspp_buf=Just buffer,ms_parsed_mod=Nothing
           ,ms_srcimps=sources,ms_textual_imps=ordinary})
@@ -2921,7 +3004,7 @@ sourceLocationMap graph = foldM add Map.empty
 runWorldPublicModule :: Maybe CompilerProducerIdentity -> CompilerUniverse -> HscEnv -> Bool
   -> HeldCompilerWorld -> CompilerExecutionGrant -> CompilerExecutor -> WorldPublicQuestion -> Ghc BS.ByteString
 runWorldPublicModule producer universe baseEnv timing
-    (HeldCompilerWorld facts _ (WorldMaterialization _ products roots sources paths sourceHints _ _ _) preparedRef) grant executor question =
+    (HeldCompilerWorld facts _ (WorldMaterialization _ products roots sources paths sourceHints _ _ _ _) preparedRef) grant executor question =
   handleWorldQueryFailure facts question $ do
     requested <- case structuredScope (publicQuestionInspection question) of
       StructuredPublicModule name | not (isReservedSessionModuleName name) -> pure name
@@ -2959,7 +3042,7 @@ runWorldPublicModule producer universe baseEnv timing
             identity <- liftIO newTimingRequestIdentity
             start <- monotonicTime
             resources <- beginResourceTiming timing
-            let cycle = TransactionCycle cache memo Nothing Map.empty Map.empty emptyWorldCanonicalRecovery
+            let cycle = TransactionCycle cache memo Nothing Map.empty Map.empty noWorldCanonicalCandidates
                   (const (selectRecoveryWorkspace timing baseEnv (universeRecovery universe) []))
                   (universeInterpreter universe) (universePackageFinder universe) interpreterAttempt
             CheckedPublicModuleResult target compiled evidence _ <- runCompileCycle
@@ -3288,7 +3371,7 @@ data WorldObservationStage = WorldObservationStage WorldObservationScaffold Worl
 prepareWorldObservationStage :: CompilerUniverse -> HscEnv -> Bool -> HeldCompilerWorld
   -> WorldObservationQuery -> IO WorldObservationStage
 prepareWorldObservationStage universe baseEnv timing
-    world@(HeldCompilerWorld facts _ (WorldMaterialization realization _ roots _ _ _ _ _ _) _) query = do
+    world@(HeldCompilerWorld facts _ (WorldMaterialization realization _ roots _ _ _ _ _ _ _) _) query = do
   scaffold <- maybe (throwIO WorldQueryUnsupported) pure
     (worldLexicalObservation (worldInputsLexicalSurface facts))
   let owner = generatedScaffoldModuleName ["held-world-observation-v1",worldInputsCompilerIdentity facts]
@@ -3390,7 +3473,7 @@ withHeldWorldInputFailures operation action = reifyGhc $ \session ->
 runHeldWorldSource :: IO () -> Maybe CompilerProducerIdentity -> CompilerUniverse -> HscEnv -> Bool -> IORef InterpreterAttemptState
   -> HeldCompilerWorld -> CompilerExecutionGrant -> CompilerExecutor -> WorldSourceOperation result -> Ghc result
 runHeldWorldSource guard producer universe baseEnv timing attempt
-    world@(HeldCompilerWorld facts _ (WorldMaterialization _ _ roots materializedNames paths sourceHints _ _ _) _) grant executor operation = withHeldWorldInputFailures operation $ do
+    world@(HeldCompilerWorld facts _ (WorldMaterialization _ _ roots materializedNames paths sourceHints _ _ _ headers) _) grant executor operation = withHeldWorldInputFailures operation $ do
   setupObservation <- beginResourceTiming timing
   let (purpose,path,operationDirectory,offset,retained) = case operation of
         WorldCellSource question _ _ stage _ selected ->
@@ -3577,13 +3660,14 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
               WorldObservationSource {} -> []
         , pvWorldOriginalBindings=Map.empty
         , pvWorldCompletedDependencies=case (privateDependencies,dependencies) of
-            (Just (WorldPrivateCompletion previous _ sources outputs jsonOrigins packageCheckpoint),WorldDependencyAttempt _ _ policy _ versions canonicalRecovery _ _ _ _ _ _) ->
+            (Just (WorldPrivateCompletion previous _ sources outputs jsonOrigins packageCheckpoint),WorldDependencyAttempt _ _ policy _ versions (WorldCanonicalCandidates canonicalRecovery _) _ _ _ _ _ _) ->
               Just (WorldPrivateCompletion previous (WorldCompletedDependencies policy versions canonicalRecovery) sources outputs jsonOrigins packageCheckpoint)
             _ -> Nothing
         , pvDependencyBasis=dependencyBasis
         , pvWorldOperand=operand
         , pvWorldSources=Just WorldSourceInputBasis
             {wsibOwner=universeOriginalInputs universe,wsibFacts=facts,wsibReceipt=importsRef
+            ,wsibSourceHeaders=WorldSourceHeaders paths headers
             ,wsibDemand=parsedDemand,wsibAccumulated=accumulated,wsibImports=importBasis
             ,wsibPrefix=prefixImports,wsibDeclarations=verifiedDeclarations,wsibIntents=capturedRequests
             ,wsibHydratedImports=importHydrated}
@@ -4499,7 +4583,7 @@ data CycleState = TransactionCycle
   -- Ordinary products are candidates only after current World source admission.
   -- They never enter the World's committed inventory without normal completion.
   , cycleFallbackSourceVersions :: WorldModuleVersions
-  , cycleCanonicalRecovery :: WorldCanonicalRecovery
+  , cycleCanonicalRecovery :: WorldCanonicalCandidates
   , cycleActivateRecovery :: Map.Map Module CompletedModuleVersion -> IO RecoveryWorkspace
   , cycleInterpreter :: IORef CompilerInterpreterState
   , cyclePackageFinder :: PackageFinderFacts
@@ -6446,7 +6530,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     physicalGraph <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ withSourcePreprocessing (checksPublicModule selection || pvWorldOnly variant) path (Just warnRef) $
       depanalSourceModules (pvDownsweepExcludes variant)
     modGraphDownsweep <- timeDetailPhase timing "ghc_setup" "source_locations" $
-      stabilizeSourceLocations (pvCapturedSourcePaths variant) physicalGraph
+      stabilizeSourceLocations timing (pvCapturedSourcePaths variant)
+        (if sourceReuseDisabled then Nothing else pvWorldSources variant) physicalGraph
     targetOwner <- liftIO (targetModuleFor modGraphDownsweep path)
     targetSummary <- case [summary | ModuleNode _ summary <- mgModSummaries' modGraphDownsweep
         , ms_mod summary == targetOwner, ms_hsc_src summary == HsSrcFile] of
@@ -8391,7 +8476,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               Just <$> newPreparedCanonicalModuleTaskPreparer canonicalEnvironmentForTasks cache inputs
           let prepareCanonical summary input = do
                 forM_ (canonicalOriginalVersion input) $ \version -> forM_ canonicalRecovery $ \recovery ->
-                  liftIO (inheritWorldCanonicalRecovery (cycleCanonicalRecovery cycleState) recovery version)
+                  liftIO (inheritWorldCanonicalRecovery canonicalEnvironmentForTasks (cycleCanonicalRecovery cycleState) recovery version)
                 prepare <- maybe (liftIO (throwIO WorldCellCorrupt)) pure canonicalPrepare
                 siblings <- liftIO (readIORef preparedSiblingsRef)
                 result <- liftIO (prepare siblings (ms_mod summary))
@@ -10094,10 +10179,10 @@ withCompiledWorldNativeCoordinates (CompiledWorldStage _ _ _ (WorldNativeCoordin
   guard >> use admission world inputs stage
 
 inheritCompiledWorldCanonicalRecovery :: CompiledWorldStage -> OriginalVersion -> IO ()
-inheritCompiledWorldCanonicalRecovery (CompiledWorldStage _ completion _ _ recovery guard _) version = do
+inheritCompiledWorldCanonicalRecovery (CompiledWorldStage prepared completion _ _ recovery guard _) version = do
   guard
   let PendingWorldDependencies _ _ _ _ roots _ _ _ = worldCompilerCompletionDependencies completion
-  inheritWorldCanonicalRecovery roots recovery version
+  inheritWorldCanonicalRecovery (prHscEnv (pprPipelineResult prepared)) roots recovery version
 
 requireSameCompiledWorldStage :: CompiledWorldStage -> CompiledWorldStage -> IO ()
 requireSameCompiledWorldStage first second = withCompiledWorldStage first $ \_ actual ->
@@ -10506,7 +10591,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                                         _ <- evaluate (length (worldRealizationText reference))
                                         current <- readIORef universe
                                         writeIORef universe current
-                                          {universeWorlds=registerWorldBacking materialized (universeWorlds current)}
+                                          {universeWorlds=registerWorldBacking world (universeWorlds current)}
                                         publish world
                                     -- The unpublished-directory owner has transferred custody.
                                     -- Observation cannot make that owner unlink this world.
@@ -10925,7 +11010,7 @@ residentCompileOne guard producer selection retained universeRef active interpre
   setSession (hscUpdateFlags flags attempt {hsc_targets=[]})
   result <- runCompileCycle selection
     (TransactionCycle cache memo candidates
-      (universeSourceVersions universe) Map.empty emptyWorldCanonicalRecovery
+      (universeSourceVersions universe) Map.empty noWorldCanonicalCandidates
       activateRecovery (universeInterpreter universe) (universePackageFinder universe) interpreterAttempt)
     policy incarnation timing requestIdentity sessionT0 resources variant path
   final <- getSession
@@ -11921,7 +12006,7 @@ validateCanonicalSourceInputsWithViews interfaceViews
   let capturedPaths = if worldOnly then Set.fromList
         [physical | ModuleNode _ summary <- mgModSummaries' sourceGraph
           , Just physical <- [ml_hs_file (ms_location summary)]] else Set.empty
-  swept <- stabilizeSourceLocations capturedPaths physicalGraph
+  swept <- stabilizeSourceLocations False capturedPaths Nothing physicalGraph
   let summaries = Map.fromList [(ownerKey (ms_mod summary),summary)
         | ModuleNode _ summary <- mgModSummaries' swept, ms_hsc_src summary == HsSrcFile]
       callerSummaries = Map.fromList [(ownerKey (ms_mod summary),summary)

@@ -47,7 +47,7 @@ module Tidepool.ExactScope
   , worldCellOperandBody, worldCellOperandPackages, worldCellOperandTypes, worldCellOperandCapturedInputs
   , worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsProducer, worldInputsProfile, worldInputsSources
   , WorldOriginalReference, worldOriginalReferenceFor, worldOriginalReferenceOwner, worldOriginalReferenceBindings
-  , worldInputsSourceModuleHints, worldInputsSamePrimary, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty
+  , worldInputsSourceModuleHints, worldInputsSamePrimary, worldInputsRetainedCharge, worldInputCharges, WorldInputCharges(..), worldInputsPrimaryIsEmpty
   , WorldLexicalSurface, WorldDeclarationSurface, worldInputsLexicalSurface
   , WorldObservationProfile(..), WorldObservationScaffold, worldLexicalObservation
   , worldObservationProfile, worldObservationFragment, worldObservationImports, worldObservationRequestTypes, worldObservationInputType
@@ -3076,8 +3076,21 @@ worldHasSelectedSource facts key = case Map.lookup key (worldPrimarySelected (wo
 -- Equal seals alone do not establish physical sharing between acquisitions.
 worldInputsRetainedCharge :: WorldInputFacts -> (Integer,Int)
 worldInputsRetainedCharge facts =
-  (requestInputBytes custody + bindingBytes + demandBytes + primaryBytes + lexicalBytes + frontierBytes + sourceBytes + rowBytes
-    ,requestInputCount custody + bindingEntries + demandEntries + primaryEntries + lexicalEntries + frontierEntries + sourceEntries + rowEntries)
+  let WorldInputCharges (bytes,entries) (sources,files) = worldInputCharges facts
+  in (bytes+sources,entries+files)
+
+-- Successors inherit the captured source object with the backing lease.
+-- Custody and logical indexes remain per realization.
+data WorldInputCharges = WorldInputCharges
+  { realizationCharge :: !(Integer,Int)
+  , capturedSourceCharge :: !(Integer,Int)
+  }
+
+worldInputCharges :: WorldInputFacts -> WorldInputCharges
+worldInputCharges facts = WorldInputCharges
+  (requestInputBytes custody + bindingBytes + demandBytes + primaryBytes + lexicalBytes + frontierBytes + rowBytes
+    ,requestInputCount custody + bindingEntries + demandEntries + primaryEntries + lexicalEntries + frontierEntries + rowEntries)
+  (worldInputsSourceCharge facts)
   where
     custody = worldInputsCustody facts
     (bindingBytes,bindingEntries) = worldInputsBindingCharge facts
@@ -3090,7 +3103,6 @@ worldInputsRetainedCharge facts =
     (primaryBytes,primaryEntries) = worldPrimaryRetainedCharge (worldInputsPrimary facts)
     (lexicalBytes,lexicalEntries) = worldLexicalCharge (worldInputsLexicalSurface facts)
     VerifiedWorldFrontier _ _ _ _ (frontierBytes,frontierEntries) = worldInputsFrontier facts
-    (sourceBytes,sourceEntries) = worldInputsSourceCharge facts
     (rowBytes,rowEntries) = worldInputsRowCharge facts
 
 data CapturedWorldSources = CapturedWorldSources

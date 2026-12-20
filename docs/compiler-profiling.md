@@ -476,6 +476,15 @@ counts groups that avoided encoding. In operation timings, compare
 Original facts). `OriginalNativeProductByteCopy` counts the bytes copied when
 issuing new Originals. A stable support seal alone establishes none of these hits.
 
+When support hits disappear, compare `original_module_row_memo_charged_bytes`
+with `original_module_row_memo_residual_budget` at the preceding preparation.
+A successor shares the captured source and materialized directory through
+their backing lease. Compare `worlds.live_backing_bytes` with the indexed
+cache charge and retained World count. Each independently acquired backing
+reserves its own capture. `world.cell.sibling_canonical_bodies` counts
+eligible bodies imported from another resident World. Check actual Core
+decodes and preparation hits separately before attributing a saving.
+
 Per-module `typecheck` spans include parsing, classification, transformation,
 typechecking and family validation. `checked_typecheck` spans cover that work
 only when a checked candidate needs fresh typechecking; reused candidates do

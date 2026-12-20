@@ -16,7 +16,7 @@ module Tidepool.PreparedStg
   , RecoveredModuleFailure(..)
   , prepareRecoveredModule
   , prepareRecoveredBodies
-  , PreparedBodyCache, newPreparedBodyCache, copyPreparedBodyCache, mergePreparedBodyCaches, selectPreparedBodyCaches, inheritPreparedBodyOwner, preparedBodyHasOriginalVersion, evictPreparedBodyMatching
+  , PreparedBodyCache, newPreparedBodyCache, copyPreparedBodyCache, mergePreparedBodyCaches, selectPreparedBodyCaches, inheritPreparedBodyOwner, inheritPureOriginalVersion, preparedBodyHasOriginalVersion, evictPreparedBodyMatching
   , PreparedBodySnapshot, freezePreparedBodyCache, thawPreparedBodyCache, restrictPreparedBodySnapshot, packagePreparedBodySnapshot
   , PreparedBodyReuse(..), newPreparedOriginalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparer, newPreparedCanonicalModuleTaskPreparerWithLookup
   , newPreparedBodyPreparer, newPreparedBodyTaskPreparer, PreparedBodyTask, runPreparedBodyTask
@@ -540,6 +540,27 @@ inheritPreparedBodyOwner target source owner = do
     (Map.insertWith (Map.unionWith mergePreparedVariants) owner entries current)
   forM_ originals $ \entries -> modifyMVar_ (cachedOriginalModules target) $ \current -> pure
     (Map.insertWith (Map.unionWith mergeOriginalAlternatives) owner entries current)
+
+-- An independent World may borrow one exact, authority-independent original.
+-- Leave all site-sensitive alternatives, recovered subsets and component caches
+-- with their issuing World. Ordinary acquisition still checks the current proof.
+inheritPureOriginalVersion :: HscEnv -> PreparedBodyCache -> PreparedBodySnapshot -> OriginalVersion -> IO Bool
+inheritPureOriginalVersion env target (PreparedBodySnapshot _ originals _) version =
+  case lookupOwnerEntry owner version originals >>= pureBody of
+    Nothing -> pure False
+    Just (PreparedOriginalAlternative original prepared) -> do
+      -- The issuer's resolver snapshots its whole selected interface set.
+      -- Rebind the immutable STG to the receiving compiler's own selection.
+      resolver <- captureIdentityResolver env (Just (hm_iface (finalizedHomeModInfo original)))
+      current <- evaluate prepared {preparedIdentityResolver=resolver}
+      let alternative = PreparedOriginalAlternative original current
+      modifyMVar_ (cachedOriginalModules target) (pure . insertOriginalAlternative owner version alternative)
+      pure True
+  where
+    owner = originalVersionOwner version
+    pureBody entries = listToMaybe
+      [entry | entry@(PreparedOriginalAlternative _ body) <- Sites.orderedAlternativeCandidates Nothing entries
+      , not (preparedUsesSiteAuthority body)]
 
 preparedBodyHasOriginalVersion :: PreparedBodyCache -> OriginalVersion -> IO Bool
 preparedBodyHasOriginalVersion cache version =

@@ -4152,64 +4152,137 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
     owner <- newExactInputOwner
     facts <- readWorldInputsWithOwner owner packetPath
     let identity = worldInputsIdentity facts
+    -- A second binding scope has independent World identity and no successor
+    -- link. Its captured sources and issued canonical versions are identical.
+    siblingPacket <- decode =<< BS.readFile packetPath
+    let siblingPath = rootB </> "sibling.cbor"
+    case siblingPacket of
+      TList [tag,version,TBytes receipt,source,toolchain,packages,rows,acquisition,TBytes visibility,primary,blocks] -> do
+        restoration <- decode receipt
+        bindings <- decode visibility
+        case (restoration,bindings) of
+          (TList fields,TList [TString "TPCWBIND4",TInt 0,bindingRoot]) | length fields == 10 -> do
+            let scoped = TList (take 6 fields ++ [TInt 1] ++ drop 7 fields)
+                visible = TList [TString "TPCWBIND4",TInt 1,bindingRoot]
+            BS.writeFile siblingPath $ encode $ TList
+              [tag,version,TBytes (encode scoped),source,toolchain,packages,rows,acquisition
+              ,TBytes (encode visible),primary,blocks]
+          _ -> fail "canonical sibling needs an empty initial binding scope"
+      _ -> fail "canonical sibling needs its complete World packet"
+    siblingFacts <- readWorldInputsWithOwner owner siblingPath
+    let siblingIdentity = worldInputsIdentity siblingFacts
+    unless (siblingIdentity /= identity && worldInputsBindingScope siblingFacts == 1)
+      (fail "canonical sibling did not select a distinct binding scope")
     rooted <- canonicalizePath rootB
     withRootedCompilerEnvironment rooted $ do
-      -- One universe retains the actual native body cache across two requests.
-      firstIdentity <- withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> do
+      -- The packet keeps the same genuine A proof while changing only source
+      -- bytes. A new source-domain identity does not endorse that old proof.
+      let changedSources = [(name,if name == "CanonicalPartial.hs" then bytes <> "\n-- changed\n" else bytes)
+            | (name,bytes) <- sources]
+      (changedPacket,_) <- writeWorldCellAdmissionPacketWithSources handles changedRoot producer profile contextParcel
+        (("FreshCanonicalBridge.hs",bridgeSource):changedSources)
+      changedOwner <- newExactInputOwner
+      changedFacts <- readWorldInputsWithOwner changedOwner changedPacket
+      let changedIdentity = worldInputsIdentity changedFacts
+      unless (changedIdentity /= identity) (fail "changed source fixture did not change the actual World identity")
+      -- One universe retains the actual native body cache across Worlds.
+      firstIdentity <- withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> do
         let typeOnlyCounters = ["world.cell.canonical_body_acquisitions","world.cell.canonical_body_cache_hits"
               ,"world.cell.canonical_make_view_core_reads","world.cell.canonical_make_view_core_bytes"
               ,"finalized_core_admitted_seeds","finalized_core_encoding_attempts"]
             frontendCounters = [("world.cell.source_frontends.main:" ++ name,1) | name <- names]
             -- These fixed-cohort native counters have a 64-row observation
             -- allowance; overflow refuses evidence rather than implying reuse.
+            parsedHeader = "world.cell.source_headers_parsed.main:FreshCanonicalBridge"
+            reusedHeader = "world.cell.source_headers_reused.main:FreshCanonicalBridge"
             nativeCounters = frontendCounters ++ [("world.cell.source_frontends.main:FreshCanonicalBridge",32)
+              ,(parsedHeader,32),(reusedHeader,32)
               ,("finalized_core_admitted_seeds",64)
               ,("world.cell.canonical_body_cache_hits",64),("original_prepared_cache_hits",64)]
-        (reference,queryEvidence,_) <- captureDiagnosticsWithCounters [(name,1) | name <- typeOnlyCounters] $ do
-          ready <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
-          reference <- requireReady ready
-          let inspection = StructuredInspection (StructuredPublicModule "CanonicalPartialConsumer")
-                StructuredValueName "usePartial" (InspectionProvenance 1 "canonical-root-relocation")
-              question = WorldQueryRequest identity reference
-                (WorldPublicModuleQuery (WorldPublicType inspection)) (rootB </> "type-answer.bin")
-          args <- decodeWorldArgs [WorldQuery question]
-          answer <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) runBoundWorldQuery
-          unless (BS.take 8 answer == "TPWQ0002") (fail "World type query lost its response framing")
-          case deserialiseFromBytes decodeTerm (BL.fromStrict (BS.drop 12 answer)) of
-            Right (remaining,TList [_,TBytes actual,TInt 1,TString "CanonicalPartialConsumer",_
-              ,TList [TString "resolved",TString "main",TString "CanonicalPartialConsumer",_],_,TBytes payload])
-              | BL.null remaining,actual == worldInputsIdentityBytes facts,"Int" `BS.isInfixOf` payload -> pure ()
-            _ -> fail "real World query did not resolve the canonical value's type"
-          pure reference
-        forM_ typeOnlyCounters $ \counter -> do
-          values <- observed queryEvidence counter
-          unless (sum values == 0)
-            (fail ("TYPE-only World query acquired or encoded native Core: " ++ counter))
-        worldCoordinateIdentity Nothing firstCoordinate compiler facts reference rootB
-        (first,firstEvidence,firstDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
-          (prepare compiler identity reference rootB "native-first" 81)
-        requireProducts expected first `onException` hPutStrLn stderr firstDiagnostics
-        firstSeeds <- observed firstEvidence "finalized_core_admitted_seeds"
-        unless (sum firstSeeds > 0)
-          (fail "first native World request did not decode the issued canonical body")
-        (warm,warmEvidence,warmDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
-          (prepare compiler identity reference rootB "native-warm" 91)
-        requireProducts expected warm `onException` hPutStrLn stderr warmDiagnostics
-        bodyHits <- observed warmEvidence "world.cell.canonical_body_cache_hits"
-        preparedHits <- observed warmEvidence "original_prepared_cache_hits"
-        warmSeeds <- observed warmEvidence "finalized_core_admitted_seeds"
-        unless (sum bodyHits + sum preparedHits > 0 && sum warmSeeds == 0)
-          (fail "repeated native World request did not reuse its decoded canonical body")
-        noSelectedFrontends names firstEvidence
-        noSelectedFrontends names warmEvidence
-        firstBridge <- observed firstEvidence "world.cell.source_frontends.main:FreshCanonicalBridge"
-        warmBridge <- observed warmEvidence "world.cell.source_frontends.main:FreshCanonicalBridge"
-        unless (sum firstBridge == 1 && sum warmBridge == 0)
-          (fail "canonical dependency replayed its completed source importer across stages or requests")
-        (sequential,_,sequentialDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
-          (prepareWith True compiler identity reference rootB "native-sequential" 121)
-        requireProducts expected sequential `onException` hPutStrLn stderr sequentialDiagnostics
-        freshInterface first
+        firstInterface <- runScope (pure ()) $ \compiler -> do
+          (reference,queryEvidence,_) <- captureDiagnosticsWithCounters [(name,1) | name <- typeOnlyCounters] $ do
+            ready <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
+            reference <- requireReady ready
+            let inspection = StructuredInspection (StructuredPublicModule "CanonicalPartialConsumer")
+                  StructuredValueName "usePartial" (InspectionProvenance 1 "canonical-root-relocation")
+                question = WorldQueryRequest identity reference
+                  (WorldPublicModuleQuery (WorldPublicType inspection)) (rootB </> "type-answer.bin")
+            args <- decodeWorldArgs [WorldQuery question]
+            answer <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) runBoundWorldQuery
+            unless (BS.take 8 answer == "TPWQ0002") (fail "World type query lost its response framing")
+            case deserialiseFromBytes decodeTerm (BL.fromStrict (BS.drop 12 answer)) of
+              Right (remaining,TList [_,TBytes actual,TInt 1,TString "CanonicalPartialConsumer",_
+                ,TList [TString "resolved",TString "main",TString "CanonicalPartialConsumer",_],_,TBytes payload])
+                | BL.null remaining,actual == worldInputsIdentityBytes facts,"Int" `BS.isInfixOf` payload -> pure ()
+              _ -> fail "real World query did not resolve the canonical value's type"
+            pure reference
+          forM_ typeOnlyCounters $ \counter -> do
+            values <- observed queryEvidence counter
+            unless (sum values == 0)
+              (fail ("TYPE-only World query acquired or encoded native Core: " ++ counter))
+          worldCoordinateIdentity Nothing firstCoordinate compiler facts reference rootB
+          (first,firstEvidence,firstDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
+            (prepare compiler identity reference rootB "native-first" 81)
+          requireProducts expected first `onException` hPutStrLn stderr firstDiagnostics
+          firstSeeds <- observed firstEvidence "finalized_core_admitted_seeds"
+          unless (sum firstSeeds > 0)
+            (fail "first native World request did not decode the issued canonical body")
+          (warm,warmEvidence,warmDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
+            (prepare compiler identity reference rootB "native-warm" 91)
+          requireProducts expected warm `onException` hPutStrLn stderr warmDiagnostics
+          bodyHits <- observed warmEvidence "world.cell.canonical_body_cache_hits"
+          preparedHits <- observed warmEvidence "original_prepared_cache_hits"
+          warmSeeds <- observed warmEvidence "finalized_core_admitted_seeds"
+          unless (sum bodyHits + sum preparedHits > 0 && sum warmSeeds == 0)
+            (fail "repeated native World request did not reuse its decoded canonical body")
+          noSelectedFrontends names firstEvidence
+          noSelectedFrontends names warmEvidence
+          firstBridge <- observed firstEvidence "world.cell.source_frontends.main:FreshCanonicalBridge"
+          warmBridge <- observed warmEvidence "world.cell.source_frontends.main:FreshCanonicalBridge"
+          firstHeaders <- observed firstEvidence parsedHeader
+          warmHeaders <- observed warmEvidence parsedHeader
+          warmReuses <- observed warmEvidence reusedHeader
+          unless (sum firstHeaders == 1 && sum warmHeaders == 0 && sum warmReuses > 0)
+            (fail ("generated targets did not share their captured dependency header: "
+              ++ show (firstHeaders,warmHeaders,warmReuses)))
+          unless (sum firstBridge == 1 && sum warmBridge == 0)
+            (fail "canonical dependency replayed its completed source importer across stages or requests")
+          (sequential,_,sequentialDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
+            (prepareWith True compiler identity reference rootB "native-sequential" 121)
+          requireProducts expected sequential `onException` hPutStrLn stderr sequentialDiagnostics
+          freshInterface first
+        runScope (pure ()) $ \compiler -> do
+          siblingRef <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (CompleteExactInputs siblingPath))
+            >>= requireReady
+          (sibling,evidence,diagnostics) <- captureDiagnosticsWithCounters
+            (("world.cell.sibling_canonical_bodies",64):nativeCounters)
+            (prepare compiler siblingIdentity siblingRef rootB "native-sibling" 131)
+          requireProducts expected sibling `onException` hPutStrLn stderr diagnostics
+          borrowed <- observed evidence "world.cell.sibling_canonical_bodies"
+          decoded <- observed evidence "finalized_core_admitted_seeds"
+          fresh <- observed evidence "world.cell.source_frontends.main:FreshCanonicalBridge"
+          siblingHeaders <- observed evidence parsedHeader
+          unless (sum siblingHeaders == 1)
+            (fail "an independent materialization did not parse its own dependency header")
+          unless (sum borrowed > 0 && sum decoded == 0 && sum fresh == 1)
+            (fail ("independent World reused private source or missed canonical bodies: "
+              ++ show (borrowed,decoded,fresh)))
+          noSelectedFrontends names evidence
+          siblingInterface <- freshInterface sibling
+          unless (firstInterface == siblingInterface)
+            (fail "sibling recovery changed the fresh importer interface")
+        runScope (pure ()) $ \compiler -> do
+          -- A committed donor cannot override current source qualification.
+          changedReady <- scopedEnsureWorld compiler (ExactInputsRequest changedIdentity (CompleteExactInputs changedPacket))
+          changedReference <- requireReady changedReady
+          (refused,changedDiagnostics) <- captureDiagnostics
+            (prepare compiler changedIdentity changedReference changedRoot "native-refused" 111)
+          (case refused of
+            Left WorldCellUnavailable | "OriginalSourceBytesChanged" `isInfixOf` changedDiagnostics
+              && "CanonicalPartial" `isInfixOf` changedDiagnostics -> pure ()
+            _ -> fail "changed captured source did not refuse the unchanged canonical proof")
+            `onException` hPutStrLn stderr changedDiagnostics
+        pure firstInterface
       -- A distinct universe has no body cache or previous HPT to lend this request.
       withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> do
         ready <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
@@ -4248,26 +4321,6 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           reference <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
             >>= requireReady
           worldCoordinateIdentity (Just (label,reuses)) firstCoordinate compiler facts reference rootB
-      -- The packet keeps the same genuine A proof while changing only source
-      -- bytes. A new source-domain identity does not endorse that old proof.
-      let changedSources = [(name,if name == "CanonicalPartial.hs" then bytes <> "\n-- changed\n" else bytes)
-            | (name,bytes) <- sources]
-      (changedPacket,_) <- writeWorldCellAdmissionPacketWithSources handles changedRoot producer profile contextParcel
-        (("FreshCanonicalBridge.hs",bridgeSource):changedSources)
-      changedOwner <- newExactInputOwner
-      changedFacts <- readWorldInputsWithOwner changedOwner changedPacket
-      let changedIdentity = worldInputsIdentity changedFacts
-      unless (changedIdentity /= identity) (fail "changed source fixture did not change the actual World identity")
-      withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> do
-        ready <- scopedEnsureWorld compiler (ExactInputsRequest changedIdentity (CompleteExactInputs changedPacket))
-        reference <- requireReady ready
-        (refused,diagnostics) <- captureDiagnostics
-          (prepare compiler changedIdentity reference changedRoot "native-refused" 111)
-        (case refused of
-          Left WorldCellUnavailable | "OriginalSourceBytesChanged" `isInfixOf` diagnostics
-            && "CanonicalPartial" `isInfixOf` diagnostics -> pure ()
-          _ -> fail "changed captured source did not refuse the unchanged canonical proof")
-          `onException` hPutStrLn stderr diagnostics
   where
     replaceText old new = T.unpack . T.replace (T.pack old) (T.pack new) . T.pack
     coordinateSourceControls work root source = do
@@ -5930,6 +5983,35 @@ worldResidencyHistories handles work producer profile parcel scopePath = do
     case sizes of
       [first,second] -> pure (first,second)
       _ -> fail "residency history lost an actual acquisition"
+  -- Change only the opaque runtime commitment. The successor inherits
+  -- the exact capture and directory, but still reserves its own logical rows.
+  owner <- newExactInputOwner
+  original <- readWorldInputsWithOwner owner firstPath
+  TList (_:_:TBytes receipt:TString sourceFile:_) <- BS.readFile firstPath >>= decode
+  TList (tag:version:_:fields) <- decode receipt
+  newPrimary <- worldFixtureCID "passive successor"
+  sources <- BS.readFile (T.unpack sourceFile)
+  let next = encode (TList (tag:version:TBytes newPrimary:fields))
+      path = work </> "passive-successor.cbor"
+      noInputs = TList [TString "continue-originals",TList [],TList []]
+      exact = firstBytes + fst (worldInputsRetainedCharge original) - toInteger (BS.length sources)
+  BS.writeFile path (encode (TList [TString "TPCWSUCC6",TBytes next,TList [],TList [],TList [],TList [],noInputs]))
+  successor <- worldSuccessorFacts <$> readWorldSuccessorWithOwner owner original path
+  let nextRoot = worldInputsIdentity successor
+  unless (nextRoot /= firstRoot && worldInputsCompilerIdentity successor == worldInputsCompilerIdentity original)
+    (fail "passive successor changed compiler inputs")
+  forM_ [exact,exact-1] $ \limit ->
+    withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" (show limit) $
+      withResidentCompilerScopes [] $ \runScope -> do
+        first <- runScope (pure ()) $ \compiler ->
+          scopedEnsureWorld compiler (ExactInputsRequest firstRoot (CompleteExactInputs firstPath)) >>= ready firstRoot retained
+        second <- runScope (pure ()) $ \compiler ->
+          scopedEnsureWorld compiler (ExactInputsRequest nextRoot (SuccessorExactInputs firstRoot first path)) >>= ready nextRoot retained
+        runScope (pure ()) $ \compiler -> do
+          prior <- scopedEnsureWorld compiler (ExactInputsRequest firstRoot (ResidentExactInputs first))
+          if limit == exact then void (ready firstRoot retained prior) else requireMiss firstRoot prior
+        runScope (pure ()) $ \compiler ->
+          void (scopedEnsureWorld compiler (ExactInputsRequest nextRoot (ResidentExactInputs second)) >>= ready nextRoot retained)
   let allowance = max firstBytes secondBytes
   unless (allowance < firstBytes + secondBytes)
     (fail "FIFO control does not require eviction")

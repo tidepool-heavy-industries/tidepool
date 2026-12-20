@@ -641,7 +641,11 @@ verifySeedIndexHistories base home packageIds = do
           walk seen (n:pending)
             | n `Set.member` seen = walk seen pending
             | otherwise = walk (Set.insert n seen) (Map.findWithDefault [] n edges ++ pending)
-      history mutate = walk Map.empty (query 0 []) [] emptyPreparedReachability
+      initialContext = query 0 []
+      initialReach = admitReachFacts
+        (nonDetEltsUniqSet (Projection.indexedPreparedSeedUniques initialContext index))
+        [] emptyPreparedReachability
+      history mutate = walk Map.empty initialContext [] initialReach
         where
           walk _ _ _ _ [] = ([], True)
           walk rows context packages carried (operation:rest) =
@@ -659,7 +663,9 @@ verifySeedIndexHistories base home packageIds = do
                 indexed = Projection.indexedPreparedSeedUniques nextContext index
                 scanned = preparedSeedUniques nextContext home
                 packageSeeds = map (varUnique . (packageIds !!)) nextPackages
-                selected = nonDetEltsUniqSet indexed ++ if mutate then [] else packageSeeds
+                selected = case operation of
+                  AdmitSeedFact{} -> []
+                  _ -> nonDetEltsUniqSet indexed ++ if mutate then [] else packageSeeds
                 actual = Projection.preparedReachabilityAfter (updatePreparedReachability selected update carried)
                 beforeSeeds = keys (preparedSeedUniques context home) `Set.union`
                   Set.fromList [getKey (varUnique (packageIds !! n)) | n <- packages]
@@ -696,7 +702,10 @@ verifySeedIndexHistories base home packageIds = do
         AdmitSeedFact n edges -> [AdmitSeedFact smaller refs | (smaller, refs) <- QC.shrink (n, edges)]
         ReplaceSeedFacts rows -> map ReplaceSeedFacts (QC.shrink rows)
   assert (not (null identities) && not (null packageIds)) "seed history lacks issued roots"
-  let calibration = [SelectHomeSeeds (length roots - 1) [], AddPackageSeed 0]
+  -- A package seed may precede its definition. Admitting the definition
+  -- must discover the outgoing edge without resubmitting any root.
+  let calibration = [SelectHomeSeeds (length roots - 1) [], AddPackageSeed 0,
+        AdmitSeedFact (length identifiers) [0]]
   assert (snd (history False calibration) && not (snd (history True calibration)))
     "dropping direct package seeds escaped the independent seed/graph oracle"
   result <- QC.quickCheckWithResult QC.stdArgs { QC.maxSuccess = 160, QC.maxSize = 32 }
@@ -1051,8 +1060,11 @@ reachHistoryProperty = do
                   let replaced = Map.fromList incoming
                   in (replaced,roots,if mutate then AdmitPreparedFacts (facts replaced) else ReplacePreparedFacts (facts replaced))
                 AddRoot root -> (rows,root:roots,AdmitPreparedFacts [])
+              seeds = case operation of
+                AdmitNode{} -> []
+                _ -> map (varUnique . identifier) nextRoots
               actual = Projection.preparedReachabilityAfter
-                (updatePreparedReachability (map (varUnique . identifier) nextRoots) update carried)
+                (updatePreparedReachability seeds update carried)
               expected = fullReach nextRows nextRoots
               beforeReach = fullReach rows roots
               effects = [NewAdmission | AdmitNode{} <- [operation],
@@ -1413,8 +1425,14 @@ scenario = do
           && length [() | (_,groups) <- projectedHomes, group <- groups
                 , projectionEntry context `elem` projectedBinders group] == 1)
         "fresh HOME projection lost an owner or its unique entry group"
-      projection <- either (fail . show) pure (projectPreparedPackageProjection hsc [] "" context
-        homes (closureComponentSelections closure) (closureReachability closure))
+      let projector = Projection.preparePackageProjector context
+          projectTarget name = projectPreparedPackageProjection hsc [] name projector
+            homes (closureComponentSelections closure) (closureReachability closure)
+          missing = entry {symbolOccurrence = "absentPreparedEntry"}
+      case projectTarget (symbolOccurrence missing) of
+        Left (MissingPreparedEntry requested) | requested == missing -> pure ()
+        _ -> fail "shared package projection reused its initial entry for a different target"
+      projection <- either (fail . show) pure (projectTarget (symbolOccurrence entry))
       paired <- either (fail . show) pure (attachPreparedPackageDemand projection emptyOriginalExternalDemand Map.empty)
       assert (null (Projection.packageTargetHomeImports paired))
         "fresh embedded HOME bodies require no external HOME coordinate"

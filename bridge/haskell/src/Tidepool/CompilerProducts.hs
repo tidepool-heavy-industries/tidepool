@@ -1760,7 +1760,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
         retainedProofs emittedSeals reconciled hscEnv sourceRecipe selectedInterfaces finalized
         (pprCandidateAdmissions prepared)
         (compilationScope <$> preparedExactCompilation prepared)
-        (map moduleProductInput freshProducts) targets validationTargets
+        (currentNativeInventory <$> inventory) targets validationTargets
         finalDependencies (snd productOutput) evidenceBytes
       case certified of
         Right (bytes,_,context,writes) -> do

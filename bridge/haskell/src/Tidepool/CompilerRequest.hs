@@ -80,7 +80,7 @@ import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), prepareComponentProjectionWithReachability
   , PreparedCandidate, PreparedPackageProjection, projectSelectedCandidateWithHostBindings, candidateGlobals
   , finalizePreparedCandidate, preparedTopIdentities, preparedModuleProductOutcomes
-  , preparedRootIdentity, PreparedPackageTarget, projectPreparedPackageProjection
+  , preparedRootIdentity, PreparedPackageTarget, preparePackageProjector, projectPreparedPackageProjection
   , packageProjectionGlobals, packageProjectionDemandSeeds, attachPreparedPackageDemand
   , packageTargetProgram, packageTargetConstructors, packageTargetGroups, projectedPackageModule, projectedPackageInterfaceSha256, projectedPackageEncoding
   , projectedPackageConstructors, projectedPackageYieldSites
@@ -883,6 +883,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
         pure (originalModules,Just productContext,originalBindings,admittedOriginalBinders,
           currentOriginalGroupMetadata inventory,originalPackageGlobals)
     let withOriginals context = context {projectionCurrentOriginals = originalBindings}
+        packageProjector = preparePackageProjector (withOriginals firstContext)
     finalProjections <- newIORef Map.empty
     finalDependencySelections <- newIORef Map.empty
     nativeUseObligations <- newIORef Map.empty
@@ -911,8 +912,8 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
                     (moduleUnit (fatOriginalOwner (preparedComponentVersion component)))
                   homeComponents = filter isHome (closureComponentSelections recovered)
                   packageComponents = filter (not . isHome) (closureComponentSelections recovered)
-              NativeProjection <$> project (projectPreparedPackageProjection hscEnv hostBindings (T.pack target)
-                context
+              NativeProjection <$> project (projectPreparedPackageProjection hscEnv hostBindings
+                (symbolOccurrence entry) packageProjector
                 (closureHomeModules recovered ++ concatMap preparedComponentModules homeComponents)
                 packageComponents (closureReachability recovered))
           let globals = case pending of
