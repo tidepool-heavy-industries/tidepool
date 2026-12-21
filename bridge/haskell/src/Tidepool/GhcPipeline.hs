@@ -1467,6 +1467,7 @@ data WorldSourceInputBasis = WorldSourceInputBasis
   { wsibOwner :: ExactInputOwner
   , wsibFacts :: WorldInputFacts
   , wsibSourceHeaders :: WorldSourceHeaders
+  , wsibQualifiedGraph :: Maybe ModuleGraph
   , wsibReceipt :: IORef (Maybe (WorldSourceSelection, CompletedWorldImportAdmission))
   , wsibDemand :: ParsedModuleDemand
   , wsibAccumulated :: IORef HydratedInterfaceClosure
@@ -3005,9 +3006,50 @@ offerPhysicalHeaders (Just basis@(WorldSourceHeaders _ _ table (Just sweep@(Worl
   pure (Just sweep)
 offerPhysicalHeaders _ = pure Nothing
 
+-- Only lend summaries from this operation's own qualification. Cold drivers
+-- still publish their detached headers. A warning-bearing FileArgs result
+-- must run again under the driver's diagnostic hooks.
+qualifiedDriverGraph :: Maybe WorldSourceHeaders -> WorldImportBasis -> IO (Maybe ModuleGraph)
+qualifiedDriverGraph (Just (WorldSourceHeaders _ _ table (Just (WorldPhysicalSweep _ roots observations)))) basis
+  | [batch] <- worldImportValidatedSources basis = do
+      headers <- readIORef table
+      observed <- readIORef observations
+      let graph = validatedOriginalGraph batch
+          nodes = mgModSummaries' graph
+          validated = validatedOriginalSourceModules batch
+          eligible (ModuleNode _ summary)
+            | Just physical <- ml_hs_file (ms_location summary)
+            , Just (WorldSourceHeader (WorldHeaderInput owner _ _) _ _ seed) <- Map.lookup physical headers =
+                owner == ms_mod summary && ms_hsc_src summary == HsSrcFile
+                && null (ms_srcimps summary) && isJust (ms_hspp_buf summary)
+                && importPaths (ms_hspp_opts summary) == roots
+                && Map.member (unitString (moduleUnit owner),moduleNameString (moduleName owner)) validated
+                && Map.findWithDefault (isJust seed) physical observed
+          eligible _ = False
+      pure $ do
+        guard (not (null nodes) && length nodes == Map.size validated && all eligible nodes)
+        pure graph
+qualifiedDriverGraph _ _ = pure Nothing
+
+-- GHC omits edges to excluded modules. Reconnect only a singleton driver
+-- whose actual ordinary imports reach exactly the qualified closure. Retain
+-- GHC's dependency order and its NodeKey ordering of the downsweep graph.
+joinQualifiedDriver :: ModuleGraph -> ModuleGraph -> Maybe ModuleGraph
+joinQualifiedDriver support driver = do
+  [target@(ModuleNode [] summary)] <- pure (mgModSummaries' driver)
+  let nodes = mgModSummaries' support
+      edges = Map.fromList [(mkNodeKey node, Set.fromList (nodeDependencies False node)) | node <- nodes]
+      imports = filter (`Map.member` edges) (sourceImportNodeKeys summary)
+      shadowsTarget (ModuleNode _ source) = mkNodeKey target `elem` sourceImportNodeKeys source
+      shadowsTarget _ = False
+  guard (ms_hsc_src summary == HsSrcFile && null (ms_srcimps summary)
+    && Map.notMember (mkNodeKey target) edges && not (any shadowsTarget nodes)
+    && dependencyClosure edges (Set.fromList imports) == Map.keysSet edges)
+  pure (mkModuleGraph (sortOn mkNodeKey (ModuleNode imports summary : nodes)))
+
 -- Only the driver's sweep publishes new header facts for later turns.
 -- Qualification borrows detached headers with its own FileArgs observations.
-data WorldHeaderPass = DriverHeaders | QualificationHeaders
+data WorldHeaderPass = DriverHeaders (Set.Set ModuleName) | QualificationHeaders
 
 -- Parser coordinates enter generated error literals and therefore GHC's nominal
 -- type fingerprints. Fresh HOME parsing starts at unit/module-based coordinates,
@@ -3021,6 +3063,7 @@ stabilizeSourceLocations :: Bool -> Set.Set FilePath -> WorldHeaderPass -> Maybe
 stabilizeSourceLocations timing captured pass basis graph = do
   environment <- getSession
   nodes <- forM (mgModSummaries' graph) $ \node -> case node of
+    ModuleNode _ summary | DriverHeaders qualified <- pass, ms_mod_name summary `Set.member` qualified -> pure node
     ModuleNode edges summary -> case ml_hs_file (ms_location summary) of
       Nothing -> pure node
       Just physical -> do
@@ -3047,7 +3090,7 @@ stabilizeSourceLocations timing captured pass basis graph = do
                   && BSI.fromForeignPtr (Buffer.buf buffer) 0 (Buffer.len buffer) == bytes
                 then Just selected else Nothing
             counterName = case pass of
-              DriverHeaders -> "world.cell.source_headers_"
+              DriverHeaders _ -> "world.cell.source_headers_"
               QualificationHeaders -> "world.cell.canonical_headers_"
             counter event = emitCount timing (counterName ++ event ++ "."
               ++ unitString (moduleUnit owner) ++ ":" ++ moduleNameString (moduleName owner)) 1
@@ -3077,7 +3120,7 @@ stabilizeSourceLocations timing captured pass basis graph = do
           counter (if reused then "reused" else "parsed")
           let publish seed = case pass of
                 QualificationHeaders -> pure ()
-                DriverHeaders -> modifyIORef' headers (Map.insert physical
+                DriverHeaders _ -> modifyIORef' headers (Map.insert physical
                   (WorldSourceHeader headerInput sourceImports ordinaryImports seed))
           case sweep of
             Nothing -> unless reused (publish Nothing)
@@ -3745,6 +3788,10 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   importBasis <- qualifyWorldImportSources accumulated qualificationHeaders Nothing
     (WorldImportBasis (stageImportTypeInputs pendingImports)
       (Map.map pendingWorldImportCandidate (stageImportCandidates pendingImports)) [])
+  qualifiedGraph <- case operation of
+    WorldCellSource _ _ (WorldCellPrefix 0 EmptyPrefixHomes _ Nothing _ _ _ _) _ _ _
+      | isNothing operand -> liftIO (qualifiedDriverGraph qualificationHeaders importBasis)
+    _ -> pure Nothing
   traceStage "import-sources-qualified" []
   qualified <- getSession
   importPrivate <- liftIO (readIORef accumulated)
@@ -3796,7 +3843,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         , pvWorldOperand=operand
         , pvWorldSources=Just WorldSourceInputBasis
             {wsibOwner=universeOriginalInputs universe,wsibFacts=facts,wsibReceipt=importsRef
-            ,wsibSourceHeaders=headerTable physicalSweep
+            ,wsibSourceHeaders=headerTable physicalSweep,wsibQualifiedGraph=qualifiedGraph
             ,wsibDemand=parsedDemand,wsibAccumulated=accumulated,wsibImports=importBasis
             ,wsibPrefix=prefixImports,wsibDeclarations=verifiedDeclarations,wsibIntents=capturedRequests
             ,wsibHydratedImports=importHydrated}
@@ -6668,12 +6715,43 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     -- home type identities remain available without an EPS flush.
     previous <- getSession
     let headerBasis = if sourceReuseDisabled then Nothing else wsibSourceHeaders <$> pvWorldSources variant
-    physicalGraph <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ do
-      physicalSweep <- offerPhysicalHeaders headerBasis
-      withSourcePreprocessing (checksPublicModule selection || pvWorldOnly variant) path (Just warnRef)
-        physicalSweep (depanalSourceModules (pvDownsweepExcludes variant))
+        excluded = pvDownsweepExcludes variant
+        ordinary = do
+          physicalSweep <- offerPhysicalHeaders headerBasis
+          graph <- withSourcePreprocessing (checksPublicModule selection || pvWorldOnly variant) path (Just warnRef)
+            physicalSweep (depanalSourceModules excluded)
+          pure (graph,Set.empty)
+        offer = do
+          guard (isJust headerBasis && isJust capturedTarget && null (mgModSummaries' (hsc_mod_graph previous)))
+          support <- pvWorldSources variant >>= wsibQualifiedGraph
+          let summaries = [summary | ModuleNode _ summary <- mgModSummaries' support]
+          guard (all ((`notElem` excluded) . ms_mod_name) summaries)
+          pure (support,summaries)
+    (physicalGraph,reusedHeaders) <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ case offer of
+      Nothing -> ordinary
+      Just (support,summaries) -> do
+        liftIO (emitCount timing "world.cell.qualified_driver_attempts" 1)
+        let names = map ms_mod_name summaries
+        driver <- withSourcePreprocessing True path (Just warnRef) Nothing
+          (depanalSourceModules (names ++ excluded))
+        -- Qualification's temporary Finder is gone. Resolve every owner in
+        -- the driver's current search view before using its physical summary.
+        current <- getSession
+        sameOwners <- liftIO $ forM summaries $ \summary -> do
+          found <- findImportedModule current (ms_mod_name summary) NoPkgQual
+          pure $ case found of
+            Found location owner -> owner == ms_mod summary && ml_hs_file location == ml_hs_file (ms_location summary)
+            _ -> False
+        case joinQualifiedDriver support driver of
+          Just graph | and sameOwners -> do
+            liftIO (emitCount timing "world.cell.qualified_driver_reused_modules" (toInteger (length names)))
+            pure (graph,Set.fromList names)
+          _ -> do
+            setSession previous
+            liftIO (writeIORef warnRef [] >> writeIORef errorRef [])
+            ordinary
     modGraphDownsweep <- timeDetailPhase timing "ghc_setup" "source_locations" $
-      stabilizeSourceLocations timing (pvCapturedSourcePaths variant) DriverHeaders headerBasis physicalGraph
+      stabilizeSourceLocations timing (pvCapturedSourcePaths variant) (DriverHeaders reusedHeaders) headerBasis physicalGraph
     targetOwner <- liftIO (targetModuleFor modGraphDownsweep path)
     targetSummary <- case [summary | ModuleNode _ summary <- mgModSummaries' modGraphDownsweep
         , ms_mod summary == targetOwner, ms_hsc_src summary == HsSrcFile] of

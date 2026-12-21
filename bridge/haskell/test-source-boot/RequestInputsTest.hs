@@ -4498,7 +4498,12 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                   offered = "original_rebound_group_offers"
                   rebound = "original_rebound_group_hits"
                   headerHits = ["world.cell.canonical_headers_physical_reused.main:" ++ name | name <- names]
-                  counters = [(projected,64),(offered,64),(rebound,64)] ++ [(key,8) | key <- headerHits]
+                  attempts = "world.cell.qualified_driver_attempts"
+                  shared = "world.cell.qualified_driver_reused_modules"
+                  driverHeaders = ["world.cell.source_headers_" ++ event ++ ".main:" ++ name
+                    | name <- names, event <- ["parsed","reused"]]
+                  counters = [(projected,64),(offered,64),(rebound,64)]
+                    ++ [(key,8) | key <- attempts : shared : headerHits ++ driverHeaders]
                     ++ [("world.cell.source_frontends.main:" ++ name,1) | name <- names]
               (result,evidence,diagnostics) <- captureDiagnosticsWithCounters counters $
                 prepareSlice compiler world reference rootB label generation expression
@@ -4515,6 +4520,13 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
               unless (independent expected && not (independent rows))
                 (fail "canonical selection did not omit its unrelated exported group")
               replayed <- mapM (fmap sum . observed evidence) headerHits
+              tried <- observed evidence attempts
+              joined <- observed evidence shared
+              driver <- sum . concat <$> mapM (observed evidence) driverHeaders
+              let count = toInteger (length names)
+                  expectedWork = if all (> 0) replayed then ([1],[count],0) else ([],[],count)
+              unless ((tried,joined,driver) == expectedWork)
+                (fail (label ++ " unexpected canonical driver work: " ++ show (tried,joined,driver,replayed)))
               pure (rows,sum fresh,sum offers,sum reused,replayed)
         (first,expanded) <- runScope (pure ()) $ \compiler -> do
           reference <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
