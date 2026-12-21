@@ -739,7 +739,7 @@ instance Show GeneratedScaffoldRecipe where
   show (GeneratedScaffoldRecipe path name _ line interfaces _ _ role _) =
     "GeneratedScaffoldRecipe " ++ show (path,name,line,interfaces,role)
 
--- GHC supplies import spans in physical source order. Walk the prefix once
+-- parseHeader can return imports in reverse. Walk physical order once
 -- per source, counting decoded characters (including tabs) independently of
 -- logical LINE mappings. Repeated imports can start on the same line.
 data TemplateCursor = TemplateCursor !Int !Int !Int String
@@ -779,19 +779,21 @@ captureProtectedTemplateImportsAt marker flags source = do
     POk _ header -> Right header
   let sourceLength = length source
       invalid = "protected template import leaves its captured source"
-      capture cursor located = do
+      physical located = do
         (start,end) <- case getBufSpan (getLocA located) of
           Strict.Just span' -> Right (bufPos (bufSpanStart span'),bufPos (bufSpanEnd span'))
           Strict.Nothing -> Left "protected template import lacks its physical range"
         unless (0 <= start && start < end && end <= sourceLength) (Left invalid)
+        pure (start,(end,unLoc located))
+      capture cursor (start,(end,declaration)) = do
         next@(TemplateCursor _ line column remaining) <- maybe (Left invalid) Right
           (seekTemplate (\position _ _ -> compare position start) cursor)
-        let declaration = unLoc located
-            owner = moduleNameString (unLoc (ideclName declaration))
+        let owner = moduleNameString (unLoc (ideclName declaration))
             imported = take (end-start) remaining
         shape <- TemplateImportShape <$> either (Left . show) Right (describeImport declaration)
         pure (next,ProtectedTemplateImport owner line column imported shape)
-  (_,occurrences) <- mapAccumM capture (templateStart source) (hsmodImports (unLoc parsed))
+  spans <- mapM physical (hsmodImports (unLoc parsed))
+  (_,occurrences) <- mapAccumM capture (templateStart source) (sortOn fst spans)
   case insertionBoundaries of
     [] -> pure (ProtectedTemplateImports source False occurrences)
     [boundary]
