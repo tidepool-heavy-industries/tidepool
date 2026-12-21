@@ -517,12 +517,17 @@ fn ordered_custody_shared_home_cohorts_preserve_exact_occurrences_through_recove
                 bindings
             );
         }
-        let plans = grants
-            .into_values()
-            .map(|grant| NativeOccurrencePlan::home(grant, BTreeMap::new(), &validation.inventory))
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let nodes = NativeOccurrencePlan::link(plans, &validation.inventory).unwrap();
+        let plans = || {
+            grants
+                .values()
+                .cloned()
+                .map(|grant| {
+                    NativeOccurrencePlan::home(grant, BTreeMap::new(), &validation.inventory)
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let nodes = NativeOccurrencePlan::link(plans(), [], &validation.inventory).unwrap();
         let receiving = inventory.empty_view();
         let work = HostWorkObservation::new();
         let actual = work
@@ -534,6 +539,34 @@ fn ordered_custody_shared_home_cohorts_preserve_exact_occurrences_through_recove
                 )
             })
             .unwrap();
+        {
+            // Every other head is held. The remaining ordinals must still link
+            // in their original order, even across holes in the local indices.
+            let held = actual.acquired().step_by(2).collect::<Vec<_>>();
+            let relink = HostWorkObservation::new();
+            let linked = relink
+                .scope(|| NativeOccurrencePlan::link(plans(), &held, &validation.inventory))
+                .unwrap();
+            assert_eq!(linked.len(), bindings.len());
+            let counts = relink.snapshot();
+            assert_eq!(
+                counts.get(HostWorkCounter::NativeCodeReuseHomeOccurrence),
+                held.len() as u64
+            );
+            assert_eq!(
+                counts.get(HostWorkCounter::NativeCodeLinkOccurrence),
+                (bindings.len() - held.len()) as u64
+            );
+            for (index, (old, new)) in actual.acquired().zip(linked).enumerate() {
+                assert_eq!(old.occurrence(), new.occurrence());
+                assert_eq!(old.code(), new.code());
+                assert_eq!(
+                    Arc::ptr_eq(old.code().component(), new.code().component()),
+                    index % 2 == 0
+                );
+            }
+        }
+        drop(grants);
         let observed = work.snapshot();
         eprintln!(
             "{}",

@@ -2191,7 +2191,10 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
 #[test]
 #[ignore = "requires the declared rooted compiler service"]
 fn same_stage_home_package_history_is_coherent_for_later_demand() {
+    use crate::host_work::{HostWorkCounter as C, HostWorkObservation};
     for reverse in [false, true] {
+        let observation = HostWorkObservation::new();
+        let scope = observation.enter();
         let mut later_manifest = None;
         let (prepared, admission) = settle(|| {
             let (endpoint, world, source) = open_world_with_primary_and_module(
@@ -2284,6 +2287,20 @@ fn same_stage_home_package_history_is_coherent_for_later_demand() {
         let program = prepared
             .seal(&admission)
             .expect("later demand keeps exact native history");
+        drop(scope);
+        let work = observation.snapshot();
+        assert!(
+            work.get(C::NativeCodeLinkOccurrence) > 0,
+            "initial demand must link code"
+        );
+        assert!(
+            work.get(C::NativeCodeReuseHomeOccurrence) > 0,
+            "the held HOME head must bypass the SCC linker"
+        );
+        assert!(
+            work.get(C::NativeCodeReusePackageOccurrence) > 0,
+            "the corroborating package graph must reuse closed code"
+        );
         let targets = [0, 1, 3].map(|index| {
             program.items()[index]
                 .native_products()

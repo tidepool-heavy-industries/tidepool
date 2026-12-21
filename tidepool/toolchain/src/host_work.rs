@@ -120,6 +120,10 @@ pub enum HostWorkCounter {
     NativeTargetLinkedPackageOccurrence,
     NativeInheritedHomeContribution,
     NativeInheritedPackageContribution,
+    /// Planned occurrences submitted to the SCC linker or matched to held code.
+    NativeCodeLinkOccurrence,
+    NativeCodeReuseHomeOccurrence,
+    NativeCodeReusePackageOccurrence,
     /// Operation-local acquired occurrence traversal, separate from custody merging.
     NativeOccurrenceRootVisit,
     NativeOccurrenceOwnerVisit,
@@ -267,6 +271,9 @@ impl HostWorkCounter {
         Self::NativeTargetLinkedPackageOccurrence,
         Self::NativeInheritedHomeContribution,
         Self::NativeInheritedPackageContribution,
+        Self::NativeCodeLinkOccurrence,
+        Self::NativeCodeReuseHomeOccurrence,
+        Self::NativeCodeReusePackageOccurrence,
         Self::NativeOccurrenceRootVisit,
         Self::NativeOccurrenceOwnerVisit,
         Self::NativeOccurrenceNodeVisit,

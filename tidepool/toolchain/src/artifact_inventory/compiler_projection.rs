@@ -1584,7 +1584,7 @@ pub(crate) fn link_native_target(
         )?);
     }
     crate::host_work::checkpoint()?;
-    let linked = NativeOccurrencePlan::link(plans, operation)?;
+    let linked = NativeOccurrencePlan::link(plans, prior_owners.iter().flatten(), operation)?;
     crate::host_work::checkpoint()?;
     let mut nodes = held_nodes;
     for index in 0..home_rows.len() {

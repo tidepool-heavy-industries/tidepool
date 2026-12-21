@@ -189,6 +189,98 @@ fn first_slot_difference(
 }
 
 #[cfg(test)]
+pub(super) fn assert_held_linkage(
+    actual: &Arc<AcquiredNativeClosure>,
+    packages: &BTreeMap<ArtifactId, Arc<CertifiedPackageCodeProduct>>,
+) {
+    use crate::host_work::{HostWorkCounter as C, HostWorkObservation};
+
+    let operation = InventoryOperation::new(Default::default());
+    let receipts = actual
+        .recorded_facts()
+        .package_receipts
+        .iter()
+        .map(|facts| {
+            let issued =
+                NativePackageReceipt::acquire_recorded(Arc::clone(facts), packages, &operation)
+                    .unwrap();
+            (facts.stage_id, issued)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let held = actual
+        .acquired()
+        .filter(|node| node.issued_home_row().is_some())
+        .collect::<Vec<_>>();
+    let plans = || {
+        actual
+            .occurrences
+            .values()
+            .map(|node| match node.occurrence() {
+                NativeOccurrenceId::Home(_) => NativeOccurrencePlan::restore_home(
+                    node.home_grant().unwrap().clone(),
+                    &node.selectors(),
+                    &receipts,
+                    &operation,
+                )
+                .unwrap(),
+                NativeOccurrenceId::Package {
+                    stage_id,
+                    occurrence,
+                } => NativeOccurrencePlan::package(
+                    receipts[&stage_id].occurrence(occurrence).unwrap(),
+                    &operation,
+                )
+                .unwrap(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let cold = NativeOccurrencePlan::link(plans(), [], &operation).unwrap();
+    let observation = HostWorkObservation::new();
+    let linked = observation
+        .scope(|| NativeOccurrencePlan::link(plans(), &held, &operation))
+        .unwrap();
+    let work = observation.snapshot();
+    assert_eq!(work.get(C::NativeCodeLinkOccurrence), 0);
+    assert_eq!(
+        work.get(C::NativeCodeReuseHomeOccurrence),
+        held.len() as u64
+    );
+    assert_eq!(
+        work.get(C::NativeCodeReusePackageOccurrence),
+        (actual.occurrences.len() - held.len()) as u64
+    );
+    assert_eq!(cold.len(), linked.len());
+    for (before, after) in cold.iter().zip(linked) {
+        assert!(before.same_linkage(&after));
+        let old = &actual.occurrences[&after.occurrence()];
+        assert!(Arc::ptr_eq(
+            old.code().component(),
+            after.code().component()
+        ));
+    }
+
+    // Preserve the HOME slots and every package body. A different export
+    // below a package root still has to reach the ordinary linker's checks.
+    let mut altered = plans();
+    let selected = altered
+        .iter_mut()
+        .filter(|plan| matches!(&plan.grant, PlannedGrant::Package(_)))
+        .flat_map(|plan| plan.slots.iter_mut())
+        .find_map(|slot| match slot {
+            PlannedSlot::Local { value, .. } => Some(value),
+            _ => None,
+        })
+        .expect("actual transitive package import");
+    *selected = ValueId(u32::MAX);
+    let work = HostWorkObservation::new();
+    assert!(matches!(
+        work.scope(|| NativeOccurrencePlan::link(altered, &held, &operation)),
+        Err(CompileError::ExtractFailed(_))
+    ));
+    assert!(work.snapshot().get(C::NativeCodeLinkOccurrence) > 0);
+}
+
+#[cfg(test)]
 pub(crate) fn assert_actual_target_conflict_diagnostics(target: &LinkedNativeTarget) {
     let existing = target
         .closure()
@@ -408,13 +500,20 @@ impl PlannedSlot {
     fn code_import(
         &self,
         local: &BTreeMap<NativeOccurrenceId, usize>,
+        reused: &BTreeMap<NativeOccurrenceId, NativeCodeRef>,
     ) -> Result<NativeCodePlanImport, CompileError> {
         Ok(match self {
-            Self::Local { occurrence, value } => NativeCodePlanImport::Local {
-                occurrence: *local
-                    .get(occurrence)
-                    .ok_or_else(|| refusal("selected occurrence child is absent"))?,
-                value: *value,
+            Self::Local { occurrence, value } => match reused.get(occurrence) {
+                Some(code) => NativeCodePlanImport::External {
+                    code: code.clone(),
+                    value: *value,
+                },
+                None => NativeCodePlanImport::Local {
+                    occurrence: *local
+                        .get(occurrence)
+                        .ok_or_else(|| refusal("selected occurrence child is absent"))?,
+                    value: *value,
+                },
             },
             Self::Held { acquired, value } => NativeCodePlanImport::External {
                 code: acquired.code().clone(),
@@ -579,18 +678,115 @@ impl NativeOccurrencePlan {
         })
     }
 
-    pub(crate) fn link(
+    /// Match whole closed subgraphs, starting only at an issued HOME binding.
+    /// Package coordinates may change between manifests. A one-to-one mapping
+    /// to held members preserves SCC boundaries even through recursive imports.
+    /// Ambiguous aliases or any mismatch go through the ordinary linker and
+    /// its final held-head comparison. Only immutable code crosses this cut.
+    fn held_code<'a>(
+        plans: &[Self],
+        local: &BTreeMap<NativeOccurrenceId, usize>,
+        held: impl IntoIterator<Item = &'a AcquiredNativeCode>,
+        operation: &InventoryOperation,
+    ) -> Result<BTreeMap<NativeOccurrenceId, NativeCodeRef>, CompileError> {
+        let budget = |error: tidepool_repr::execution_schema::ParseError| {
+            CompileError::CompilerEvidence(Box::new(error.into()))
+        };
+        type Visit<'held> = (
+            NativeOccurrenceId,
+            &'held AcquiredNativeClosure,
+            &'held NativeAcquiredOccurrence,
+        );
+        let mut matched = BTreeMap::<NativeOccurrenceId, NativeCodeRef>::new();
+        let mut members = BTreeSet::new();
+        let mut pending = Vec::new();
+        for root in held {
+            operation.reserve::<Visit<'_>>(1).map_err(budget)?;
+            pending.push((root.occurrence(), root.closure().as_ref(), root.node()));
+        }
+        while let Some((id, owner, old)) = pending.pop() {
+            crate::host_work::checkpoint()?;
+            operation.charge(1).map_err(budget)?;
+            if let Some(code) = matched.get(&id) {
+                if code != old.code() {
+                    return Ok(BTreeMap::new());
+                }
+                continue;
+            }
+            let plan = &plans[*local
+                .get(&id)
+                .ok_or_else(|| refusal("selected occurrence child is absent"))?];
+            let agrees = match (&plan.grant, old) {
+                (PlannedGrant::Home(home), NativeAcquiredOccurrence::Home(prior)) => {
+                    home.binding() == prior.grant.binding()
+                        && home
+                            .issued_row()
+                            .same_selected_issuance(prior.grant.issued_row())
+                }
+                (PlannedGrant::Package(package), NativeAcquiredOccurrence::Package(prior)) => {
+                    package.product().code() == prior.grant.product().code()
+                }
+                _ => false,
+            };
+            if !agrees || plan.slots.len() != old.slots().len() {
+                return Ok(BTreeMap::new());
+            }
+            operation
+                .reserve::<(NativeCodeLocation, [usize; 3])>(1)
+                .map_err(budget)?;
+            if !members.insert(old.code().location()) {
+                return Ok(BTreeMap::new());
+            }
+            operation
+                .reserve::<(NativeOccurrenceId, NativeCodeRef, [usize; 3])>(1)
+                .map_err(budget)?;
+            matched.insert(id, old.code().clone());
+            for (slot, previous) in plan.slots.iter().zip(old.slots()) {
+                operation.charge(1).map_err(budget)?;
+                match (slot, previous) {
+                    (
+                        PlannedSlot::Local { occurrence, value },
+                        CheckedNativeSlot::Code {
+                            occurrence: child,
+                            value: expected,
+                        },
+                    ) if value == expected => {
+                        operation.reserve::<Visit<'_>>(1).map_err(budget)?;
+                        pending.push((*occurrence, owner, owner.occurrences[child].as_ref()));
+                    }
+                    (
+                        PlannedSlot::Held { acquired, value },
+                        CheckedNativeSlot::Code {
+                            occurrence: child,
+                            value: expected,
+                        },
+                    ) if value == expected
+                        && acquired.occurrence() == *child
+                        && acquired.code() == owner.occurrences[child].code() => {}
+                    (
+                        PlannedSlot::Retained {
+                            binding,
+                            requirement,
+                        },
+                        CheckedNativeSlot::Retained {
+                            binding: prior,
+                            requirement: expected,
+                        },
+                    ) if binding == prior && requirement == expected => {}
+                    _ => return Ok(BTreeMap::new()),
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    pub(crate) fn link<'a>(
         plans: Vec<Self>,
+        held: impl IntoIterator<Item = &'a AcquiredNativeCode>,
         operation: &InventoryOperation,
     ) -> Result<Vec<NativeAcquiredOccurrence>, CompileError> {
         operation
             .reserve::<(NativeOccurrenceId, usize)>(plans.len())
-            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-        operation
-            .reserve::<NativeCodePlan>(plans.len())
-            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-        operation
-            .reserve::<usize>(plans.len())
             .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
         operation
             .reserve::<NativeAcquiredOccurrence>(plans.len())
@@ -601,29 +797,78 @@ impl NativeOccurrencePlan {
                 return Err(refusal("duplicate planned acquired occurrence"));
             }
         }
-        let code_plans = plans
-            .iter()
-            .map(|plan| {
-                operation
-                    .reserve::<NativeCodePlanImport>(plan.slots.len())
-                    .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-                Ok(NativeCodePlan {
-                    body: plan.body()?,
-                    imports: plan
-                        .slots
-                        .iter()
-                        .map(|slot| slot.code_import(&local))
-                        .collect::<Result<Vec<_>, CompileError>>()?,
-                })
-            })
-            .collect::<Result<Vec<_>, CompileError>>()?;
-        let roots = (0..plans.len()).collect::<Vec<_>>();
-        let linked =
-            NativeCodeComponent::link(&code_plans, &roots, operation).map_err(linked_code_error)?;
+        let reused = Self::held_code(&plans, &local, held, operation)?;
+        let unmatched = plans.len() - reused.len();
+        operation
+            .reserve::<NativeCodePlan>(unmatched)
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        operation
+            .reserve::<usize>(unmatched)
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        let mut code_plans = Vec::with_capacity(unmatched);
+        if !reused.is_empty() {
+            let mut next = 0;
+            for plan in &plans {
+                let id = plan.occurrence();
+                if !reused.contains_key(&id) {
+                    local.insert(id, next);
+                    next += 1;
+                }
+            }
+        }
+        for plan in &plans {
+            if reused.contains_key(&plan.occurrence()) {
+                continue;
+            }
+            operation
+                .reserve::<NativeCodePlanImport>(plan.slots.len())
+                .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+            code_plans.push(NativeCodePlan {
+                body: plan.body()?,
+                imports: plan
+                    .slots
+                    .iter()
+                    .map(|slot| slot.code_import(&local, &reused))
+                    .collect::<Result<Vec<_>, CompileError>>()?,
+            });
+        }
+        use crate::host_work::{HostWorkBatch, HostWorkCounter as C};
+        let mut work = HostWorkBatch::new([
+            C::NativeCodeLinkOccurrence,
+            C::NativeCodeReuseHomeOccurrence,
+            C::NativeCodeReusePackageOccurrence,
+        ]);
+        let mut linked = if code_plans.is_empty() {
+            Vec::new()
+        } else {
+            let roots = (0..code_plans.len()).collect::<Vec<_>>();
+            work.add(C::NativeCodeLinkOccurrence, roots.len() as u64);
+            NativeCodeComponent::link(&code_plans, &roots, operation).map_err(linked_code_error)?
+        }
+        .into_iter();
         plans
             .into_iter()
-            .zip(linked)
-            .map(|(plan, code)| plan.close(code, operation))
+            .map(|plan| {
+                let id = plan.occurrence();
+                let code = match reused.get(&id) {
+                    Some(code) => {
+                        work.add(
+                            match id {
+                                NativeOccurrenceId::Home(_) => C::NativeCodeReuseHomeOccurrence,
+                                NativeOccurrenceId::Package { .. } => {
+                                    C::NativeCodeReusePackageOccurrence
+                                }
+                            },
+                            1,
+                        );
+                        code.clone()
+                    }
+                    None => linked
+                        .next()
+                        .ok_or_else(|| refusal("missing linked occurrence"))?,
+                };
+                plan.close(code, operation)
+            })
             .collect()
     }
 

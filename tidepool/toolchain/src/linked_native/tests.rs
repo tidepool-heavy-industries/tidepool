@@ -598,6 +598,7 @@ pub(crate) fn assert_actual_multi_root_traversal(target: &LinkedNativeTarget) {
             _ => None,
         })
         .collect::<BTreeMap<_, _>>();
+    occurrence::assert_held_linkage(actual, &packages);
     let records = BTreeMap::from([(*actual.identity(), Arc::clone(actual.recorded_facts()))]);
     let restore = || {
         restore_acquired_native_closures(
