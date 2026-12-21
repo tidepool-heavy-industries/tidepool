@@ -145,7 +145,7 @@ import Tidepool.GhcPipeline
   , preparedFreshDependencies, preparedExactCompilation
   , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots
   , revalidatePreparedCandidateInputs )
-import Tidepool.GhcPipeline (WorldCellInputs, worldCellSingleExecutable, worldCellTypeInterfaces, worldCellDependencyBasis
+import Tidepool.GhcPipeline (WorldCellInputs, worldCellSingleExecutableStage, worldCellTypeInterfaces, worldCellDependencyBasis
   , worldCellSourceSnapshot, worldCellSourceRootAliases
   , WorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences)
 import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..), candidateExecutionSources)
@@ -1224,12 +1224,12 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
   admittedRef <- newIORef acquired
   attemptedRef <- newIORef Set.empty
   knownRef <- newIORef external
-  -- A later stage in the same submission can still require new exports
-  -- from an earlier owner. Only slice support for a standalone item.
+  -- All items in one executable stage contribute their roots before
+  -- settlement. A later stage could still demand another export.
   standalone <- case sourceInputs of
     Nothing -> pure False
     Just inputs -> withPreparedWorldStageInputs inputs $ \_ facts prior ->
-      pure (worldCellSingleExecutable facts && not (isJust prior))
+      pure (worldCellSingleExecutableStage facts && not (isJust prior))
   requestedRef <- newIORef Map.empty
   supportRef <- newIORef Map.empty
   let lookupCanonical = basisRecoverableCanonicalSource basis

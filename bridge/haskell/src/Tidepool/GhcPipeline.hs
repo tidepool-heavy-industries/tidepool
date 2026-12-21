@@ -53,7 +53,7 @@ module Tidepool.GhcPipeline
   , claimRecoveryTerminal
   , claimRecoveryPublication, publishRecoveryPublication, publishCompilerOnlyRecovery, publishCompilerOnlyPreparation
   , completedCompilerWorldCompletion, completedCompilerWorldStage, CompiledWorldStage, acquireCompiledWorldSourceBody, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, compiledWorldStageCompletion, WorldCompilerCompletion, worldCompilerCompletionInputs, worldCompilerCompletionDependencies, worldCompilerCompletionPlannedDeclaration, requireWorldProductPredecessor, requireWorldProductInputs
-  , WorldCellInputs, worldCellSingleExecutable, worldCellDependencyBasis, worldCellRetainedGenerations, worldCellCompilerInputReferences, worldCellSourceSnapshot, worldCellSourceImportRoles, worldCellExactImports, worldCellSourceSelection, worldCellSourceRootAliases, worldCellTypeInterfaces, worldCellSelectedInterfaces
+  , WorldCellInputs, worldCellSingleExecutableStage, worldCellDependencyBasis, worldCellRetainedGenerations, worldCellCompilerInputReferences, worldCellSourceSnapshot, worldCellSourceImportRoles, worldCellExactImports, worldCellSourceSelection, worldCellSourceRootAliases, worldCellTypeInterfaces, worldCellSelectedInterfaces
   , WorldCellInputReference, encodeWorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences
   , PendingWorldDependencies
   , CompilerScopeRunner, withResidentCompilerScopes
@@ -3915,9 +3915,9 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
           pure (CompletedWorldCompilerResult result recovery guard
             (WorldCompilerCompletion
               WorldCellInputs
-                { worldCellSingleExecutable=case worldCellPrepareSlots question of
-                    [_] -> isJust (heldWorldCellStageTypedSource stage)
-                    _ -> False
+                { worldCellSingleExecutableStage=isJust (heldWorldCellStageTypedSource stage)
+                    && heldWorldCellStageOffset stage == 0
+                    && length (heldWorldCellStageItems stage) == length (worldCellPrepareSlots question)
                 , worldCellRetainedGenerations=worldResolvedGenerations resolved
                 , worldCellCompilerInputReferences=worldResolvedReferences resolved
                 , worldCellImportCompletion=sourceImports,worldCellExactImports=imports
@@ -10206,7 +10206,7 @@ type ResidentCompiler = forall result.
 -- Issued by the same guarded operation that completes the actual compiler result.
 -- Recovery references belong to that selection, independent of later operations.
 data WorldCellInputs = WorldCellInputs
-  { worldCellSingleExecutable :: !Bool
+  { worldCellSingleExecutableStage :: !Bool
   , worldCellRetainedGenerations :: Map.Map SymbolIdentity Word64
   , worldCellCompilerInputReferences :: [WorldCellInputReference]
   , worldCellImportCompletion :: CompletedWorldImportAdmission

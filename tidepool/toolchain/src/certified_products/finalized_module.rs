@@ -926,22 +926,41 @@ impl<'a> FinalizationSource<'a> {
         rows: &Arc<WorldModuleProducts>,
         source: &crate::artifacts::SourceEvidenceAdmission<'_>,
     ) -> CertResult<crate::declaration_join::ExactModuleIdentity> {
-        let mismatch = || CertificationError::Mismatch("selected World executable item");
+        use crate::checked_cell::CheckedPlannedCellSlot as Slot;
+        use crate::compiler_world::WorldCellStageIdentity;
+
+        let mismatch = || CertificationError::Mismatch("selected World executable stage");
         let (Some((program, _)), Some(exact)) = (self.world, source.exact()) else {
             return Err(mismatch());
         };
-        let ([stage], [item]) = (program.stages(), program.items()) else {
+        let [stage] = program.stages() else {
             return Err(mismatch());
         };
+        let WorldCellStageIdentity::Executable { typed_digest } = stage.identity() else {
+            return Err(mismatch());
+        };
+        // Every reserved root must belong to this one typed segment. A later
+        // stage could still demand another group from the same support owner.
+        let items = program.items();
+        let slots = program.reservation().slots();
         if stage.index() != 0
-            || stage.ordinals() != [0]
-            || item.ordinal() != 0
-            || item.executable().is_none()
-            || !Arc::ptr_eq(stage, item.proof().stage())
-            || !matches!(
-                stage.identity(),
-                crate::compiler_world::WorldCellStageIdentity::Executable { .. }
-            )
+            || items.is_empty()
+            || items.len() != slots.len()
+            || stage.ordinals().iter().copied().ne(0..items.len())
+            || items
+                .iter()
+                .zip(slots)
+                .enumerate()
+                .any(|(index, (item, slot))| {
+                    !matches!(slot, Slot::Bind { .. } | Slot::Expression)
+                        || slot.generation() != item.generation()
+                        || item.ordinal() != index
+                        || item.proof().ordinal() != index as u64
+                        || !Arc::ptr_eq(stage, item.proof().stage())
+                        || item
+                            .executable()
+                            .is_none_or(|proof| proof.segment_digest() != typed_digest)
+                })
             || !Arc::ptr_eq(rows, stage.module_products())
             || !exact
                 .source()

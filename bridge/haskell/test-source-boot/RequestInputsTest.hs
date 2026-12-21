@@ -5123,8 +5123,8 @@ checkOfferedWorldItem compiler question = do
             when exists (fail "World re-materialized a receiver-held file")
     _ -> fail "offered World receipt differs from the unoffered item's identity"
 
--- The same fresh source is eligible for selection in a single executable.
--- Two slots require complete support, giving an independent eager inventory.
+-- A trailing declaration needs a previously unreached export. Its preceding
+-- executable stage supplies an independent complete inventory for comparison.
 worldSelectedHomeSupport :: IO ()
 worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer profile parcel _ -> do
   generatedRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
@@ -5136,6 +5136,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
         ["module Selection where","import SelectionEvidence ()"
         ,"{-# NOINLINE supportLeaf #-}", "supportLeaf :: Bool -> Bool", "supportLeaf x = not x"
         ,"{-# NOINLINE independent #-}", "independent :: Bool -> Bool", "independent x = x"
+        ,"{-# NOINLINE laterOnly #-}", "laterOnly :: Bool -> Bool -> Bool", "laterOnly x y = if x then y else x"
         ,"{-# NOINLINE supportEntry #-}", "supportEntry :: Bool -> Bool"
         ,"supportEntry x = supportLeaf (supportLeaf x)"]
       template = unlines
@@ -5157,22 +5158,22 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
             reference <- case ready of
               ExactInputsReady _ realization _ -> pure realization
               other -> fail ("selection fixture could not acquire its World: " ++ show other)
-            let issue label statements = do
+            let issue label statements stageCount = do
                   let output = work </> label
-                      recipe = WorldCellRecipe (unlines statements) template []
+                      recipe = WorldCellRecipe (unlines (map fst statements)) template []
                       planRequest = WorldCellPlanRequest identity reference recipe Nothing (output </> "plan.cbor")
                   createDirectory output
                   planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
                   plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
                     >=> finishCompletion) runBoundWorldCellPlan
-                  let slots = zip [0..] (zipWith (\generation _ -> PlannedBind generation) [41..] statements)
+                  let slots = zip [0..] (map snd statements)
                       question = WorldCellPrepareRequest identity reference recipe Nothing plan
                         (BS.replicate 32 9) 17 slots output (output </> "prepared.cbor") [] []
                   args <- decodeWorldArgs [WorldCellPrepare question]
                   (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
                     >=> finishCompletion) $ \request -> do
                       completed <- prepareWorldCell request >>= either (fail . ((label ++ " refused: ") ++) . show) pure
-                      unless (length completed == 1) (fail "expected one executable stage")
+                      unless (length completed == stageCount) (fail (label ++ " unexpected stage count"))
                       mapM_ (commitPreparedWorldDependencies request) completed
                   products <- readUnofferedWorldProducts (output </> "stage-0")
                   case [(coverage,iface,groups)
@@ -5183,40 +5184,48 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                 projected = "original_support_new_groups"
                 roster = "checked_memo_roster_reuses"
             forM (zip [0 :: Int ..] requests) $ \(index,(label,statements,expectedHits,newGroups)) -> do
+              let stageCount = 1 + length [() | (_,PlannedDeclaration _) <- statements]
               (result,counts,diagnostics) <- captureDiagnosticsWithCounters
-                [(hits,1),(projected,1),(roster,1)] (issue label statements)
-              case capturedDiagnosticCounterValues counts roster of
-                Just [0] | index == 0 -> pure ()
-                Just [n] | index > 0 && n > 0 -> pure ()
+                [(hits,stageCount),(projected,1),(roster,stageCount)] (issue label statements stageCount)
+              -- Only the first stage is the executable under comparison.
+              let firstStage counter = case capturedDiagnosticCounterValues counts counter of
+                    Just values@(value:_) | length values == stageCount -> Just value
+                    _ -> Nothing
+              case firstStage roster of
+                Just 0 | index == 0 -> pure ()
+                Just n | index > 0 && n > 0 -> pure ()
                 other -> fail ("unexpected checked HOME roster reuse for " ++ label ++ ": " ++ show other)
               -- Each recipe has a new scaffold. Only the support owner
               -- can hit, and it must satisfy the entire current demand.
-              unless (capturedDiagnosticCounterValues counts hits == Just [expectedHits]
+              unless (firstStage hits == Just expectedHits
                   && capturedDiagnosticCounterValues counts projected == Just newGroups) $ do
                 hPutStrLn stderr diagnostics
                 fail ("unexpected projection reuse while preparing " ++ label)
               pure result
-      entry = "let answer = Selection.supportEntry True"
-      sibling = "let otherAnswer = Selection.independent False"
-      both = "let paired = Selection.supportEntry (Selection.independent False)"
+      entry = ("let answer = Selection.supportEntry True",PlannedBind 41)
+      sibling = ("let otherAnswer = Selection.independent False",PlannedBind 42)
+      both = ("let paired = Selection.supportEntry (Selection.independent False)",PlannedBind 41)
+      later = ("afterSelection :: Bool\nafterSelection = Selection.laterOnly True False",PlannedDeclaration 43)
   -- Compute the oracle in a separate compiler to avoid sharing any of
   -- the selected evidence with the eager projection under comparison.
-  [complete@(_,wholeIface,allRows)] <- runHistory [("oracle",[entry,sibling],0,[])]
+  [complete@(_,wholeIface,allRows)] <- runHistory [("oracle",[entry,sibling,later],0,[])]
+  [separate] <- runHistory [("disjoint-items",[entry,sibling],0,[3])]
   [first,joint,otherOnly,expanded,afterComplete] <- runHistory
     [("first",[entry],0,[2]),("grow",[both],0,[1]),("later",[sibling],1,[0])
-    ,("complete",[entry,sibling],0,[]),("after-complete",[entry],1,[])]
+    ,("complete",[entry,sibling,later],0,[]),("after-complete",[entry],1,[])]
   [reverseFirst,reverseJoint,reverseOther] <- runHistory
     [("reverse",[sibling],0,[1]),("reverse-grow",[both],0,[2]),("reverse-later",[entry],1,[0])]
   unless (complete == expanded && first == afterComplete && first == reverseOther
-      && otherOnly == reverseFirst && joint == reverseJoint)
+      && otherOnly == reverseFirst && joint == reverseJoint && joint == separate)
     (fail "HOME selection changed with demand order or worker history")
   let (whole,_,_) = complete
       (_,_,reached) = first
       (_,_,paired) = joint
       (_,_,other) = otherOnly
-  unless (whole == CompleteWorldModule && all (\(coverage,iface,_) ->
-      coverage == SelectedWorldGroups && iface == wholeIface) [first,joint,otherOnly])
-    (fail "standalone and multi-slot World products lost their coverage or defining interface")
+  unless (whole == CompleteWorldModule && any (\(_,names,_) -> "laterOnly" `elem` names) allRows
+      && all (\(coverage,iface,_) -> coverage == SelectedWorldGroups && iface == wholeIface)
+        [first,joint,otherOnly,separate])
+    (fail "single-stage and multi-stage World products lost their coverage or defining interface")
   let check names actual = do
         let wanted = [row | row@(_,binders,_) <- allRows, any (`elem` names) binders]
             ordinals = [ordinal | (ordinal,_,_) <- wanted]

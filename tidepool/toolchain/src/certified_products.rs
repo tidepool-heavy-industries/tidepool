@@ -15164,7 +15164,7 @@ fn certify_products_with_support(
         .transpose()?;
     // The closed support prefix is an optional reuse proof. A mixed stage
     // can still select fresh support alongside retained Core. Bind the actual
-    // manifest and source to the single executable item, even on body hits.
+    // manifest and source to the sole executable stage, even on body hits.
     let selected_root = if parsed_fresh
         .iter()
         .any(|row| row.coverage() == ModuleProductCoverage::Selected)
