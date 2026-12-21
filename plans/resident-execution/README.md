@@ -6,7 +6,11 @@ Keep values, closures, native execution, effects and publication in Rust.
 Optimize elapsed time through the next model request, then contention across
 actors. GHCi provides a language and latency reference.
 
-[Reuse across stages and workers](reuse.md) compares the latest hosted
+[The current measurements](frontier.md) cover support selection after an
+import prologue, source discovery, recovery on a sibling worker, retained
+memory and delivery to the next model request.
+
+[Reuse across stages and workers](reuse.md) compares the preceding hosted
 builds for warm displays, long histories, worker changes and eight actors.
 It also measures what stays live when the compiler drops selected caches.
 
