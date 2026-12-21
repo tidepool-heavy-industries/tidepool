@@ -13192,9 +13192,14 @@ mod answer_tests {
         let (cold, work) = run(&relative, None).unwrap();
         let offer = WorldFileOffer::from_stage(namespace, &cold, &[], usize::MAX);
         let cert = namespace.join(format!("{}.finalized.certificate.cbor", world_hex(&digest)));
-        let (held, cost) = run(&cert, Some((&offer, size))).unwrap();
-        assert!(Arc::ptr_eq(held[&cert].bytes(), cold[&relative].bytes()));
-        assert_eq!(work, cost);
+        let cert_path = directory.owner.path().join(&cert);
+        std::fs::write(&cert_path, original).unwrap();
+        let (cert_files, cert_work) = run(&cert, None).unwrap();
+        let cert_offer = WorldFileOffer::from_stage(namespace, &cert_files, &[], usize::MAX);
+        std::fs::remove_file(cert_path).unwrap();
+        let (held, cost) = run(&cert, Some((&cert_offer, size))).unwrap();
+        assert!(Arc::ptr_eq(held[&cert].bytes(), cert_files[&cert].bytes()));
+        assert_eq!(cert_work, cost);
         let wrong = namespace.join("incorrect.finalized.certificate.cbor");
         assert_response_rejection(
             run(&wrong, Some((&offer, size))),
