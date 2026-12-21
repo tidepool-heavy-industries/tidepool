@@ -23,6 +23,7 @@ module Tidepool.ExactScope
   , SupportEncodingKey, reuseSupportEncoding, reuseWorldDependencyEncoding
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner
   , WorldInputReader, newWorldInputReader, worldIfaceDecoder
+  , WorldPrimaryDecoder, newWorldPrimaryDecoder, newWorldAdmissionReader
   , InputRetentionLimits, optionalInputByteLimit, originalImageCountLimit
   , exactInputRetentionLimits, commitWorldInputRetention
   , readExactScope, ExactScopeValidationReason(..), revalidateExactScope, revalidateExactScopesAt, validateExactScopeEnvironment, ExactScopeRequestFailure(..), validateExactScopeRequest, scopeValueInterfaces
@@ -512,6 +513,28 @@ newWorldInputReader :: ExactInputOwner -> IO WorldInputReader
 newWorldInputReader (ExactInputOwner _ state) = do
   RetainedOriginalInputs _ decoder _ _ _ <- readMVar state
   WorldInputReader state <$> newAdmissionIfaceDecoder decoder
+
+-- A held primary selection keeps only raw ModIface decodes of interfaces
+-- already charged to that World. The original-image decoder below it has a
+-- separate seal policy. Each admission still gets its own transient layer
+-- for operands and visible values, and rechecks custody and package proofs.
+newtype WorldPrimaryDecoder = WorldPrimaryDecoder WorldInputReader
+
+newWorldPrimaryDecoder :: ExactInputOwner -> WorldInputFacts -> IO (Maybe WorldPrimaryDecoder)
+newWorldPrimaryDecoder _ facts | worldInputsPrimaryIsEmpty facts = pure Nothing
+newWorldPrimaryDecoder owner facts = do
+  reader <- newWorldInputReader owner
+  let seals = Set.fromList [exactSha256 artifact
+        | association <- Map.elems (worldSelectedPrimary facts)
+        , let ScopeInterfaceInput (artifact,_,_) _ = worldPrimaryRow association]
+  _ <- pruneRequestIfaceDecoder seals (worldIfaceDecoder reader)
+  pure (Just (WorldPrimaryDecoder reader))
+
+newWorldAdmissionReader :: ExactInputOwner -> Maybe WorldPrimaryDecoder -> IO WorldInputReader
+newWorldAdmissionReader owner@(ExactInputOwner _ state) retained = case retained of
+  Just (WorldPrimaryDecoder (WorldInputReader prior decoder)) | state == prior ->
+    WorldInputReader state <$> newAdmissionIfaceDecoder decoder
+  _ -> newWorldInputReader owner
 
 worldIfaceDecoder :: WorldInputReader -> RequestIfaceDecoder
 worldIfaceDecoder (WorldInputReader _ decoder) = decoder

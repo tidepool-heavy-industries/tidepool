@@ -14,7 +14,7 @@ import Tidepool.WorldImportBasis
 import Tidepool.Identity (nameSymbolIdentity)
 
 import Control.Exception (AsyncException(ThreadKilled), Exception, IOException, SomeException, evaluate, bracket, bracket_, bracketOnError, onException, fromException, throwIO, try, finally, mask)
-import Control.Concurrent (ThreadId, forkIO, forkFinally, killThread, myThreadId, throwTo, newEmptyMVar, putMVar, takeMVar, readMVar, threadDelay)
+import Control.Concurrent (ThreadId, forkIO, forkFinally, killThread, myThreadId, throwTo, newMVar, newEmptyMVar, putMVar, takeMVar, readMVar, threadDelay)
 import Control.Monad (filterM, (>=>), foldM, forM, forM_, unless, void, when)
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString as BS
@@ -131,6 +131,7 @@ import Tidepool.ExactScope
   , canonicalCorePath, canonicalCoreSha256, readExactScope, revalidateExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, writeFreshOutputStream
+  , newWorldPrimaryDecoder, newWorldAdmissionReader, worldInputsSamePrimary
   , newExactInputOwner, newWorldInputReader, worldIfaceDecoder, readExactScopeWithOwner, scopeInterfaceBytes, readScopedInterfaces, reuseWorldDependencyEncoding
   , exactInputRetentionLimits, optionalInputByteLimit, commitWorldInputRetention, publishModuleRowDonor, moduleRowRetention
   , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration
@@ -2179,9 +2180,10 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
       withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> scopedRunGhc compiler $ do
         environment <- getSession
         worker <- liftIO newExactInputOwner
-        -- No retained originals. Only the live admission may borrow a decode.
+        -- Remove original-image retention to isolate the primary decoder.
         liftIO (commitWorldInputRetention worker 0 (pure ()))
-        owner <- liftIO (newWorldInputReader worker)
+        primaryDecoder <- liftIO (newWorldPrimaryDecoder worker facts)
+        owner <- liftIO (newWorldAdmissionReader worker primaryDecoder)
         result <- liftIO (hydrateWorldDeclarationInputs owner emptyHydratedInterfaceClosure environment facts)
         liftIO $ case result of
           Right (current,_,[verified]) | accept
@@ -2193,13 +2195,25 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
                   readCapturedExactIfaceArtifacts (worldIfaceDecoder owner) (const (pure (captureArtifactBytes BS.empty)))
                     current (map worldTypeEntryArtifact (Map.elems entries))
                 (_,cold) <- newWorldInputReader worker >>= select
-                unless (Map.member key entries && counterValues "package_proof.union_extensions" warm == [1])
+                (_,retained) <- newWorldAdmissionReader worker primaryDecoder >>= select
+                other <- newExactInputOwner
+                (_,replaced) <- newWorldAdmissionReader other primaryDecoder >>= select
+                let names = hsc_NC current
+                fresh <- newMVar =<< readMVar (nsNames names)
+                let changedIssuer = current {hsc_NC=names {nsNames=fresh}}
+                changedReader <- newWorldAdmissionReader worker primaryDecoder
+                (_,changed) <- captureDiagnostics (readWorldTypeInputs changedReader changedIssuer facts [key] >>= either fail pure)
+                unless (Map.member key entries && counterValues "package_proof.union_extensions" warm == [1]
+                    && counterValues "package_proof.union_extensions" retained == [1])
                   (fail "declaration reuse skipped the receiving package selection")
                 forM_ (Map.keys entries) $ \(_,name) -> unless
                   (counterValues ("exact_iface_decode_reuse." ++ name) warm == [1]
                     && null (counterValues ("exact_iface_read_calls." ++ name) warm)
-                    && counterValues ("exact_iface_read_calls." ++ name) cold == [1])
-                  (fail ("declaration decode escaped its admission or was repeated for " ++ name))
+                    && counterValues ("exact_iface_read_calls." ++ name) cold == [1]
+                    && counterValues ("exact_iface_decode_reuse." ++ name) retained == [1]
+                    && counterValues ("exact_iface_read_calls." ++ name) changed == [1]
+                    && counterValues ("exact_iface_read_calls." ++ name) replaced == [1])
+                  (fail ("primary decode crossed a worker or NameCache boundary, or missed reuse for " ++ name))
           Left _ | not accept -> pure ()
           _ -> fail ("World lexical export authentication disagreed with actual interface: " ++ label)
   -- Reordering physical rows/blocks does not change the three compiler roots.
@@ -2211,7 +2225,9 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
   let emptyProduct = restoration 6 emptyContext emptyPrimary emptyBinding
       emptyPacket = packet 6 emptyProduct emptyPrimary emptyPairs [] [] emptyAcquisition emptyBinding
   emptyWorld <- readPacket "world-v6-empty" emptyPacket
-  unless (worldInputsPrimaryIsEmpty emptyWorld) (fail "actual empty primary issuer became selected")
+  unless (worldInputsPrimaryIsEmpty emptyWorld && not (worldInputsSamePrimary original emptyWorld)
+      && worldInputsSamePrimary original (worldSuccessorFacts next))
+    (fail "primary inheritance does not follow the selected association root")
   -- The genuine acquisition includes more available custody than this empty
   -- Context selects. Closed endpoints prove passive images are never read,
   -- and equal charges prove their bodies are not retained under the world.
@@ -3337,7 +3353,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
     rooted <- canonicalizePath rootB
     withRootedCompilerEnvironment rooted $ withQuietStdout $
       withResidentCompilerScopes [] $ \runScope -> do
-        runScope (pure ()) $ \compiler -> do
+        predecessor <- runScope (pure ()) $ \compiler -> do
           reference <- scopedEnsureWorld compiler (ExactInputsRequest (worldInputsIdentity facts) (CompleteExactInputs packetPath))
             >>= requireReady
           let typeOnlyCounters = ["finalized_core_admitted_seeds","finalized_core_encoding_attempts"
@@ -3483,7 +3499,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                     (fail "prior staged Original demand fabricated another binder's authority")
             pure ()) compiler facts reference rootB template Nothing "nominal" 121
               "retainedCall local = CanonicalPartialFacadeAgain.usePartial local"
-          pure ()
+          pure reference
         forM_ operandSelection $ \(matching,foreignOperand,operandModule,operandTerms) -> do
           -- Checked operand authority crosses the carried lexical projection;
           -- each selected operand also carries its distinct nominal TYPE dependency.
@@ -3529,6 +3545,32 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 case found of
                   Found {} -> liftIO (fail (label ++ ": operation leaked its operand into caller Finder"))
                   _ -> pure ()
+          -- A new realization over the same primary selection can reuse raw
+          -- interfaces across END, but must decode its operand again.
+          packet <- worldFixtureTerm =<< BS.readFile packetPath
+          receipt <- case packet of
+            TList (_:_:TBytes bytes:_) -> worldFixtureTerm bytes
+            _ -> fail "carried import packet lost its restoration"
+          commitment <- worldFixtureCID "carried-successor"
+          next <- case receipt of
+            TList (tag:version:_:fields) -> pure (encode (TList (tag:version:TBytes commitment:fields)))
+            _ -> fail "carried import restoration lost its commitment"
+          let path = rootB </> "carried-successor.cbor"
+              noInputs = TList [TString "continue-originals",TList [],TList []]
+          BS.writeFile path (encode (TList [TString "TPCWSUCC6",TBytes next,TList [],TList [],TList [],TList [],noInputs]))
+          successor <- worldSuccessorFacts <$> readWorldSuccessorWithOwner owner facts path
+          runScope (pure ()) $ \compiler -> do
+            reference <- scopedEnsureWorld compiler (ExactInputsRequest (worldInputsIdentity successor)
+              (SuccessorExactInputs (worldInputsIdentity facts) predecessor path)) >>= requireReady
+            (_,diagnostics) <- captureDiagnostics $ compileDeclaration compiler successor reference rootB
+              operandTemplate (Just matching) "successor-operand" 152 "operandProbe = (1 :: Int)"
+            let counts prefix name = sum (counterValues (prefix ++ name) diagnostics)
+                decoded = counts "exact_iface_decode_reads."
+                reused = counts "exact_iface_decode_reuse."
+            unless (reference /= predecessor && decoded operandModule == 1
+                && all (\name -> decoded name == 0 && reused name > 0) ("CanonicalPartialConsumer":facadeNames))
+              (fail ("successor decode counts (name, read, reused): "
+                ++ show [(name,decoded name,reused name) | name <- operandModule:"CanonicalPartialConsumer":facadeNames]))
           -- Request admission captures the selected operand before compilation.
           -- Source qualification must not downsweep generated operand/prefix
           -- imports as ordinary workspace files.
@@ -4096,8 +4138,8 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                       forM_ producers $ \name -> do
                         let physical = capturedDiagnosticCounterValues counters (readCounter name)
                             shared = capturedDiagnosticCounterValues counters (hitCounter name)
-                        unless (physical == Just [1,1] && maybe False ((>= 2) . length) shared)
-                          (fail ("Bash producer should share the admission's one decode: " ++ show (name,physical,shared)))
+                        unless (physical == Just [1] && maybe False ((>= 3) . length) shared)
+                          (fail ("Bash producer should share the primary decode across admissions: " ++ show (name,physical,shared)))
                     (BashInputUnsupported,Left failure)
                       | (case fromException failure of
                           Just WorldCellUnsupported -> True

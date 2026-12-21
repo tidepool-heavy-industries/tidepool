@@ -380,7 +380,8 @@ import Tidepool.ExactScope
   ( ExactScope , scopeManifestPath, scopeProducerSha256, scopeLexical, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes, scopeSourceSelectedOwners, scopeCompletedSourceOriginals, scopeInterfaces, scopeInterfaceEvidence, ExactScopePurpose(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), extendSourceSelectedOriginals, readExactScope, validateExactScopeEnvironment, scopeInterfaceBytes, scopeOriginalBytes, readScopedInterfaceClosure, scopeValueInterfaces
   , scopeAvailableOriginalProducts
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner, validateExactScopeRequest
-  , WorldInputReader, newWorldInputReader, worldIfaceDecoder
+  , WorldInputReader, worldIfaceDecoder
+  , WorldPrimaryDecoder, newWorldPrimaryDecoder, newWorldAdmissionReader
   , exactInputRetentionLimits, optionalInputByteLimit, originalImageCountLimit, commitWorldInputRetention
   , WorldInputFacts, WorldInputPayload, worldInputsPayload, WorldBinding, CapturedWorldSources, readWorldInputsWithOwner, readWorldSuccessorWithOwner, WorldSuccessorInputs, worldSuccessorFacts, worldSuccessorChangedAliases, worldInputsIdentity, worldInputsIdentityBytes, worldInputsProducer, worldInputsProfile
   , worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsSources, worldSourceRoots, worldSourceFiles, worldSourceDomainSha256, worldInputsSourceModuleHints, worldInputsSamePrimary, worldInputsRetainedCharge, worldInputCharges, WorldInputCharges(..), worldInputsBindings, worldInputsBindingScope
@@ -2382,6 +2383,7 @@ data WorldMaterialization = WorldMaterialization
   , worldSourceHints :: !(Set.Set String)
   , worldBackingLease :: !WorldBackingLease
   , worldBackingHeaders :: !WG.WorldSourceHeaders
+  , worldBackingPrimary :: !(Maybe WorldPrimaryDecoder)
   }
 
 data WorldPreparedModules = WorldPreparedModules HomePackageTable (Map.Map Module WS.WorldSource)
@@ -2918,10 +2920,12 @@ retainHeldWorldSuccessor universeRef (HeldCompilerWorld base _ materialized prep
   prepared <- newIORef (WorldPreparedModules table receipts dependencies updatedScope support)
   unless (Map.member (worldMaterializationKey materialized) (compilerWorldBackingAccounts (universeWorlds universe)))
     (throwIO WorldCellCorrupt)
-  let baseHints = worldSourceHints materialized
-      hints = if worldInputsSamePrimary base facts then baseHints else worldInputsSourceModuleHints facts
-      successorMaterialization = materialized {worldSourceHints=hints}
-      successor = HeldCompilerWorld facts reference successorMaterialization prepared
+  successorMaterialization <- if worldInputsSamePrimary base facts
+    then pure materialized
+    else do
+      primary <- newWorldPrimaryDecoder (universeOriginalInputs universe) facts
+      pure materialized {worldSourceHints=worldInputsSourceModuleHints facts,worldBackingPrimary=primary}
+  let successor = HeldCompilerWorld facts reference successorMaterialization prepared
   charged <- evaluate (registerWorldBacking successor (universeWorlds universe))
   next <- evaluate (universe {universeWorlds=charged})
   _ <- evaluate successor
@@ -3027,7 +3031,7 @@ materializeWorldSourcesWithRelease release parent sources hints publish = mask $
         [(label i,worldSourceFiles root) | (i,root) <- zip [0..] (worldSourceRoots sources)])
       lease <- WorldBackingLease <$> newIORef (WorldBackingLive 1)
       headers <- WG.newWorldSourceHeaders
-      evaluate (WorldMaterialization directory products namespace hints lease headers)
+      evaluate (WorldMaterialization directory products namespace hints lease headers Nothing)
 
 worldGraph :: String -> WorldSourceHeaders -> WG.WorldSourceGraph
 worldGraph prefix inputs = WG.WorldSourceGraph
@@ -3708,6 +3712,10 @@ withHeldWorldInputFailures operation action = reifyGhc $ \session ->
       WorldCellSource _ _ _ stage _ _ -> heldWorldCellStagePath stage
       WorldObservationSource _ (WorldObservationStage _ _ _ target _ _ _ _ _) -> target
 
+newHeldWorldReader :: CompilerUniverse -> HeldCompilerWorld -> IO WorldInputReader
+newHeldWorldReader universe (HeldCompilerWorld _ _ backing _) =
+  newWorldAdmissionReader (universeOriginalInputs universe) (worldBackingPrimary backing)
+
 runHeldWorldSource :: IO () -> Maybe CompilerProducerIdentity -> CompilerUniverse -> HscEnv -> Bool -> IORef InterpreterAttemptState
   -> HeldCompilerWorld -> CompilerExecutionGrant -> CompilerExecutor -> WorldSourceOperation result -> Ghc result
 runHeldWorldSource guard producer universe baseEnv timing attempt
@@ -3797,7 +3805,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         (validateObservationContribution prefix operand names parsedDemand)
   WorldCellAdmissionInputs reader operand <- liftIO $ case operation of
     WorldObservationSource {} -> do
-      inputs <- newWorldInputReader (universeOriginalInputs universe)
+      inputs <- newHeldWorldReader universe world
       pure (WorldCellAdmissionInputs inputs Nothing)
     WorldCellSource _ inputs _ _ _ _ -> pure inputs
   initialBase <- getSession
@@ -10998,7 +11006,8 @@ withResidentCompilerScopes baseIncludes useRequests = do
                                       (void . releaseRegisteredWorldMaterialization universe) directory (worldInputsSources facts)
                                       (worldInputsSourceModuleHints facts) $ \materialized -> do
                                         table <- newIORef emptyWorldPreparedModules
-                                        let world = HeldCompilerWorld facts reference materialized table
+                                        primary <- newWorldPrimaryDecoder (universeOriginalInputs selected) facts
+                                        let world = HeldCompilerWorld facts reference (materialized {worldBackingPrimary=primary}) table
                                         _ <- evaluate (length (worldRealizationText reference))
                                         current <- readIORef universe
                                         writeIORef universe current
@@ -11064,7 +11073,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                           case admitted of
                             Left refusal -> pure (Left refusal)
                             Right plan -> do
-                              reader <- newWorldInputReader (universeOriginalInputs selected)
+                              reader <- newHeldWorldReader selected world
                               captured <- forM (worldCellPrepareOperand question) $ \(WorldCellOperandRequest descriptor sha semantic) ->
                                 readWorldCellOperandWithOwner reader baseEnv facts descriptor sha semantic
                                   `catch` translateHeldWorldInputFailure descriptor
