@@ -11,11 +11,19 @@ observer. Coordinate any change to group coordinates with B1 and B3.
 swarm-build --disk-growth-gib 3 -- just --set native_profile production test-native //bridge/haskell:prepared_stg_pipeline_test --pattern '/site private components preserve completed units/'
 ```
 
-Extend this history to a HOME original with independent exports A and B, a
-private recursive dependency and generated workers. Compare A alone, then B,
-the reverse order, and fresh joint preparation. Check identifiers, qualified
-edges, constructor layouts and typed sites, including changed site authority.
-Mutate the roster by renumbering after filtering and require detection.
+The HOME fixture now checks A and B separately, both growth orders and
+fresh joint preparation. It compares qualified references, shared workers,
+site evidence and constructor layouts. Renumbering the later component
+after filtering the earlier one must fail the coordinate comparison.
+
+**Open identity decision.** Four selected Core groups produced eleven STG
+groups on the pinned compiler. The two growth orders matched fresh joint
+component preparation. The eager comparison had six different names,
+`privateA`, `privateB` and four `sat` spellings. Component preparation
+issued `$tp.package.27.*` and `$tp.package.28.*` for those internal tops.
+These observations do not establish a correspondence by position. Keep
+the existing HOME issuer until a durable component coordinate is checked
+against actual references and the matching Rust reader.
 
 ## Make identity independent of demand
 

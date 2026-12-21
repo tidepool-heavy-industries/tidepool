@@ -1,6 +1,6 @@
 module SiteComponentHistoryChecks (verifySiteComponentHistories) where
 
-import Control.Monad (unless)
+import Control.Monad (forM_, unless)
 import Control.Monad.IO.Class (liftIO)
 import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar)
@@ -8,12 +8,17 @@ import Control.Exception (AsyncException(ThreadKilled), bracket, fromException)
 import Data.IntMap.Strict qualified as IntMap
 import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Set qualified as Set
 import GHC
+import GHC.Core (Bind(Rec))
+import GHC.Driver.Env (hsc_HPT)
 import GHC.Driver.Session (gopt_set, gopt_unset, updOptLevel)
-import GHC.Types.Name (isExternalName, nameModule_maybe, nameOccName)
+import GHC.Types.Name (isExternalName, nameModule_maybe, nameOccName, nameUnique)
 import GHC.Types.Name.Occurrence (occNameString)
+import GHC.Types.Unique (getKey)
 import GHC.Types.Var (varName)
+import GHC.Unit.Home.ModInfo (lookupHpt)
 import System.Directory (copyFile, createDirectoryIfMissing)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath ((</>))
@@ -78,8 +83,11 @@ verifySiteComponentHistories directory = do
               FatIfaceComponents selected -> pure selected
               other -> fail ("genuine site component selection failed: " ++ describe other)
       selectionA <- select [rootA]
+      selectionB <- select [rootB]
       selectionAB <- select [rootA,rootB]
       assert (length (fatSelectionComponents selectionA) == 1
+          && length (fatSelectionComponents selectionB) == 1
+          && fatSelectionVersion selectionB == fatSelectionVersion selectionAB
           && length (fatSelectionComponents selectionAB) == 2)
         "site fixture did not produce two distinct true private components"
       acquire <- newPreparedComponentUnitsPreparer environment owners bodies
@@ -117,14 +125,66 @@ verifySiteComponentHistories directory = do
       let groups = IntMap.elems (IntMap.unions
             (map fatComponentBindings (fatSelectionComponents selectionAB)))
           owner = fatOriginalOwner (fatSelectionVersion selectionAB)
+      assert (isJust (lookupHpt (hsc_HPT environment) (moduleName owner))
+          && any (\case Rec{} -> True; _ -> False) groups)
+        "site fixture lost its HOME original or private recursion"
       eagerOwners <- newOwnerInterfaceCache
       eagerBodies <- newPreparedBodyCache
       eager <- prepareRecoveredBodies environment eagerOwners eagerBodies owner groups >>= requireRight
       incremental <- requireRight (project modules)
       reference <- requireRight (project [eager])
-      assert (Wire.programTypes incremental == Wire.programTypes reference
-          && sortOn Wire.siteId (Wire.programSites incremental) == sortOn Wire.siteId (Wire.programSites reference))
-        "per-component site evidence differs from independently prepared eager evidence"
+      assert (length (Wire.programSites incremental) == 2
+          && Wire.programTypes incremental == Wire.programTypes reference
+          && sortOn Wire.siteId (Wire.programSites incremental) == sortOn Wire.siteId (Wire.programSites reference)
+          && sortOn Wire.constructorIdentity (Wire.programConstructors incremental)
+              == sortOn Wire.constructorIdentity (Wire.programConstructors reference))
+        "component preparation changed eager HOME site evidence or constructor layouts"
+
+      -- Independent caches keep reverse growth and joint preparation cold.
+      let independent = do
+            contexts <- newOwnerInterfaceCache
+            cache <- newPreparedBodyCache
+            newPreparedComponentUnitsPreparer environment contexts cache
+          finish task = runPreparedComponentTask task >>= requireRight
+      reverseAcquire <- independent
+      firstB <- reverseAcquire Nothing selectionB >>= requireRight >>= finish
+      reverseTask <- reverseAcquire (Just firstB) selectionAB >>= requireRight
+      assert (length (preparedComponentTaskPending reverseTask) == 1)
+        "B to A+B scheduled a completed component or its shared workers"
+      fromB <- finish reverseTask
+      assertPreserved "growth replaced B or its shared workers" firstB fromB
+      cold <- independent
+      joint <- cold Nothing selectionAB >>= requireRight >>= finish
+      full <- roster selectionAB joint
+      onlyA <- roster selectionA first
+      onlyB <- roster selectionB firstB
+      let singles = Map.union onlyA onlyB
+      assert (singles == full && Map.isSubmapOf onlyB full)
+        "singleton demand changed HOME group coordinates, symbols or qualified edges"
+      canonical <- requireRight (project (preparedComponentModules joint))
+      reverseProgram <- requireRight (project (preparedComponentModules fromB))
+      assert (incremental == canonical && reverseProgram == canonical)
+        "growth order changed the projected HOME program"
+      forM_ [grown,fromB] $ \result -> do
+        actual <- roster selectionAB result
+        assert (actual == full) "growth changed HOME group coordinates, symbols or qualified edges"
+
+      -- Mutate a retained singleton as if its first component were renumbered
+      -- after filtering. Keep all its actual group contents and edges intact.
+      (early,late) <- case map fatComponentOrdinal (fatSelectionComponents selectionAB) of
+        [x,y] | x < y -> pure (x,y)
+        _ -> fail "expected two ordered HOME component ordinals"
+      let later = Map.filterWithKey (\(part,_) _ -> part == Just late) singles
+          renumbered = Map.mapKeys (\(_,index) -> (Just early,index)) later
+      assert (not (Map.null later) && Map.isSubmapOf later full && not (Map.isSubmapOf renumbered full))
+        "roster comparison missed renumbering after filtering"
+      eagerTops <- Set.fromList <$> requireRight (Projection.preparedTopIdentities [eager])
+      jointTops <- Set.fromList <$> requireRight (Projection.preparedTopIdentities (preparedComponentModules joint))
+      let difference a b = map Wire.symbolOccurrence (Set.toList (Set.difference a b))
+      putStrLn ("HOME Core groups=" ++ show (length groups) ++ " STG groups=" ++ show (Map.size full)
+        ++ " eager-only=" ++ show (difference eagerTops jointTops)
+        ++ " component-only=" ++ show (difference jointTops eagerTops))
+
       nextRequest <- newPreparedComponentUnitsPreparer environment owners bodies
       nextTask <- nextRequest Nothing selectionAB >>= requireRight
       next <- runPreparedComponentTask nextTask >>= requireRight
@@ -179,6 +239,27 @@ verifySiteComponentHistories directory = do
   where
     requireRight :: Show failure => Either failure value -> IO value
     requireRight = either (fail . show) pure
+    -- Candidate coordinates only. Resolve GHC uniques against the entire
+    -- prepared roster before comparing runs. Nothing denotes shared workers.
+    roster selection completed = do
+      validatePreparedComponents completed
+      let parts = Nothing : map (Just . fatComponentOrdinal) (fatSelectionComponents selection)
+          modules = preparedComponentModules completed
+          identities = Projection.preparedTopIdentityBindings modules
+          byUnique = Map.mapKeys (getKey . nameUnique) identities
+          edges = Map.fromList
+            [ (varName binder, (Set.fromList [target | ref <- refs, Just target <- [Map.lookup (getKey ref) byUnique]]
+                               , Set.fromList (map Projection.referenceSymbol external)))
+            | unit <- Map.elems (preparedComponentUnitRows completed)
+            , (binder,refs,external) <- concat (preparedUnitReferences unit) ]
+      assert (length parts == length modules)
+        "prepared HOME module count differs from workers and selected components"
+      pure (Map.fromList
+        [ ((part,index), [(identities Map.! name, edges Map.! name)
+                         | (binding,_) <- pmBindings view, binder <- Projection.topBinders binding
+                         , let name = varName binder])
+        | (part,prepared) <- zip parts modules
+        , (index,view) <- preparedBindingGroups prepared ])
     -- Cancellation occurs after the actual authority-validated body-cache
     -- commit and before its result can enter recovery. The real executor joins
     -- the blocked child; no prepared unit or consumed witness is manufactured.
