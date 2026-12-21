@@ -105,7 +105,7 @@ import Tidepool.ExecutionProjection
   , rawOriginalProductOwner
   , OriginalProjectionCache, newOriginalProjectionCache, originalProjectionRowOwner, originalProjectionRowRetention, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts, lookupCachedOriginalWithTops, projectCachedOriginalWithTops
-  , rawOriginalProductDemands, beginSupportSelection, extendSupportSelection, finishSupportSelection
+  , rawOriginalProductDemands, SupportSelection, beginSupportSelection, extendSupportSelection, finishSupportSelection
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
   , RawModuleProducts, preparedRootIdentity
@@ -1146,6 +1146,14 @@ selectableSupport DeferredSupport = True
 selectableSupport CanonicalSupport{} = True
 selectableSupport ExactSupport{} = False
 
+-- The interface map used for acquisition includes newly admitted support.
+-- Keep its observation with the selection until the worklist settles.
+data PendingSupport = PendingSupport
+  { pendingBody :: !PreparedModule
+  , pendingVersion :: !(Maybe ReuseModule)
+  , pendingSelection :: !SupportSelection
+  }
+
 -- The coordinator owns incorporation and demand discovery. Workers publish
 -- only immutable raw leaves through the existing projection cache. This driver
 -- lives for one compiler result; completed body/raw nodes live in its universe.
@@ -1347,18 +1355,18 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         modifyIORef' knownRef (`Set.union` indexedOriginalSymbols row)
         ensure (rawOriginalProductOwner raw) (rawOriginalProductDemands raw)
       incorporate (Left row) = completed row
-      incorporate (Right (prepared,selection)) = do
-        let owner = pmModule prepared
-        modifyIORef' supportRef (Map.insert owner (prepared,selection))
+      incorporate (Right pending) = do
+        let owner = pmModule (pendingBody pending)
+        modifyIORef' supportRef (Map.insert owner pending)
         requested <- Map.findWithDefault Set.empty owner <$> readIORef requestedRef
         visit owner requested
       -- Record expansion before following edges so cycles and requests that
       -- arrive while a body is in flight both reach the same fixed point.
       visit owner requested = do
         selections <- readIORef supportRef
-        forM_ (Map.lookup owner selections) $ \(prepared,selection) -> do
-          let (updated,imports) = extendSupportSelection requested selection
-          modifyIORef' supportRef (Map.insert owner (prepared,updated))
+        forM_ (Map.lookup owner selections) $ \pending -> do
+          let (updated,imports) = extendSupportSelection requested (pendingSelection pending)
+          modifyIORef' supportRef (Map.insert owner pending {pendingSelection=updated})
           unless (Set.null imports) (ensure owner imports)
       ensure producer requested = do
         -- A loaded roster only deduplicates acquisition. It cannot resolve
@@ -1387,7 +1395,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
                 , Map.notMember owner modules, owner `Set.notMember` attempted]
         modifyIORef' attemptedRef (`Set.union` Map.keysSet pending)
         support <- readIORef supportRef
-        let loaded = Map.union (Map.map indexedOriginalModule modules) (Map.map fst support)
+        let loaded = Map.union (Map.map indexedOriginalModule modules) (Map.map pendingBody support)
             siblings = Map.unions (frozenSiblings : map pmSitedSiblings (Map.elems loaded))
         acquired <- fmap (Map.fromList . mapMaybe id) $ forM (Map.toAscList pending) $ \(owner,binders) -> do
           original <- acquireOriginal siblings owner producer binders
@@ -1425,7 +1433,8 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
            lowered + fromIntegral (length [() | (_,observation,_) <- Map.elems acquired, observation /= PreparedBodyReused])))
         _ <- runCompilerTasksWithAttempt executor
           (\attempt (owner,(source,observation,task)) -> do
-            let versionStamp = case ownerVersion selected owner of
+            let version = ownerVersion selected owner
+                versionStamp = case version of
                   Just (ReuseModule _ _ _ stamp) -> Just stamp
                   _ -> Nothing
             (original,remember) <- timeTaskDetailPhase timing "prepared_graph" "prepared_stg_task_service"
@@ -1434,7 +1443,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
             unless (observation == PreparedBodyReused) $
               report PreparedBody ReuseWork
                 (if observation == PreparedBodyDisabled then CacheDisabled else Recovery)
-                (ownerVersion selected owner) Nothing
+                version Nothing
             selection <- if singleExecutable && selectableSupport source && Map.notMember owner admitted
               then do
                 unless (pmModule original == owner) (throwIO WorldCellCorrupt)
@@ -1442,7 +1451,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
               else pure Nothing
             row <- case selection of
               Nothing -> Left <$> lower selected original
-              Just plan -> pure (Right (original,plan))
+              Just plan -> pure (Right (PendingSupport original version plan))
             pure (row,remember))
           (\_ (row,remember) -> remember >> incorporate row) tasks
         pure ()
@@ -1453,9 +1462,9 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         completed raw
       finish = do
         completeRows <- readIORef modulesRef
-        supportRows <- readIORef supportRef >>= Map.traverseWithKey (\owner (_,selection) -> do
-          (hit,row) <- finishSupportSelection selection
-          record (ownerVersion interfaces owner) hit row
+        supportRows <- readIORef supportRef >>= traverse (\pending -> do
+          (hit,row) <- finishSupportSelection (pendingSelection pending)
+          record (pendingVersion pending) hit row
           pure row)
         let rows = Map.elems (Map.union completeRows supportRows)
             (homeIndex,assembled) = assembleOriginalHomeIndex rows

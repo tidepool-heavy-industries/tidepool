@@ -29,7 +29,7 @@ module Tidepool.ExecutionProjection
   , IndexedOriginal, indexedOriginalModule, indexedOriginalRaw, indexedOriginalSymbols
   , assembleOriginalHomeIndex, forceHomeNames
   , rawOriginalProductOwner, rawOriginalProductBinders, rawOriginalProductDemands
-  , beginSupportSelection, extendSupportSelection, finishSupportSelection
+  , SupportSelection, beginSupportSelection, extendSupportSelection, finishSupportSelection
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
   , SettledModuleGroups, settledModuleProductRows, encodeSettledModuleProduct
