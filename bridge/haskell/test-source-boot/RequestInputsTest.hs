@@ -5363,6 +5363,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                     [(coverage,iface,groups)] -> (,,) coverage iface <$> traverse readGroup groups
                     _ -> fail (label ++ " lacks its unique support owner")
                 hits = "original_raw_cache_hits"
+                preparedHits = "original_prepared_cache_hits"
                 rows = "original_module_rows_reused"
                 projected = "original_support_new_groups"
                 encodings = "finalized_package_encoding_attempts"
@@ -5381,7 +5382,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                     _ -> False
               (result,counts,diagnostics) <- captureDiagnosticsWithCounters
                 [(hits,stageCount),(rows,stageCount),(projected,1),(roster,stageCount),(prior,1),(committed,stageCount)
-                ,(encodings,4*stageCount),(captures,4*stageCount)]
+                ,(encodings,4*stageCount),(captures,4*stageCount),(preparedHits,stageCount)]
                 (issue index label statements stageCount executableOffset)
               let stageCounter offset counter = case capturedDiagnosticCounterValues counts counter of
                     Just values | length values == stageCount, value:_ <- drop offset values -> Just value
@@ -5405,6 +5406,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
               -- Each recipe has a new scaffold. Only the support owner
               -- can hit, and it must satisfy the entire current demand.
               unless (stageCounter executableOffset hits == Just expectedHits
+                  && (expectedRows == 0 || stageCounter executableOffset preparedHits == Just 1)
                   && (stageCount > 1 || stageCounter executableOffset rows == Just expectedRows)
                   && (not hasPrologue || capturedDiagnosticCounterValues counts prior == Just [1])
                   && capturedDiagnosticCounterValues counts projected == Just newGroups) $ do
@@ -5424,7 +5426,13 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   -- the selected evidence with the eager projection under comparison.
   [complete@(_,wholeIface,allRows)] <- runHistory [("oracle",[entry,sibling,later],0,[],0)]
   [separate] <- runHistory [("disjoint-items",[entry,sibling],0,[3],0)]
-  [afterImport] <- runHistory [("imported-items",imported,0,[3],0)]
+  -- The import stage checks Selection. Its consumer uses the prior source
+  -- capture. A later direct demand must promote and retain that checked body.
+  [afterImport,demanded,again] <- runHistory
+    [("imported-items",imported,0,[3],0)
+    ,("direct-demand",[("let late = Selection.laterOnly True False",PlannedBind 41)],0,[1],0)
+    ,("repeat-demand",[("let again = Selection.laterOnly False True",PlannedBind 41)],1,[0],1)]
+  unless (demanded == again) (fail "promoted HOME support changed between direct demands")
   [afterDeclaration] <- runHistory [("declared-items",[earlier,entry,sibling],0,[],0)]
   unless (afterDeclaration == complete)
     (fail "an earlier declaration was treated as an import prologue")
@@ -5456,6 +5464,8 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   check ["supportEntry","supportLeaf"] reached
   check ["independent"] other
   check ["supportEntry","supportLeaf","independent"] paired
+  let (_,_,promoted) = demanded
+  check ["laterOnly"] promoted
   where
     readGroup (TBytes bytes) = case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
       Right (rest,TList (TString "TPGRP":TInt 2:TInt ordinal:TList binders:_))
