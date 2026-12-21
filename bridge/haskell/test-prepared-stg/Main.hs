@@ -58,7 +58,7 @@ import System.Directory
 import System.IO (openTempFile, hClose)
 import System.Environment (getEnv)
 import System.Mem.StableName (StableName, makeStableName)
-import System.FilePath ((</>), normalise)
+import System.FilePath ((</>))
 import GHC.Types.SourceError (SourceError)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), diagsFromSourceError)
 import Tidepool.GhcPipeline
@@ -1182,19 +1182,18 @@ nominalSiteIdentity graph root = do
     _ -> Nothing
 
 expectAuthoredParseFailure :: String -> FilePath -> IO result -> IO ()
-expectAuthoredParseFailure label target action = do
+expectAuthoredParseFailure label targetPath action = do
   outcome <- try (action >> pure ()) :: IO (Either SomeException ())
   case outcome of
     Left failure -> case (fromException failure :: Maybe SourceError) of
       Nothing -> throwIO failure
       Just sourceError -> do
-        targetPath <- normalise <$> makeAbsolute target
-        diagnosticPaths <- mapM makeAbsolute
-          [ path
-          | Diag { dFile = Just (path, _, _, _, _), dSeverity = DiagError }
-              <- diagsFromSourceError sourceError
-          ]
-        unless (targetPath `elem` map normalise diagnosticPaths) $
+        let diagnosticPaths =
+              [ path
+              | Diag { dFile = Just (path, _, _, _, _), dSeverity = DiagError }
+                  <- diagsFromSourceError sourceError
+              ]
+        unless (targetPath `elem` diagnosticPaths) $
           ioError (userError
             (label ++ ": expected an authored parse diagnostic at " ++ targetPath
               ++ ", got " ++ show (diagsFromSourceError sourceError)))
@@ -1937,7 +1936,7 @@ fullMain = do
       writeFile dep originalDep
 
       writeFile target "module Expr where\nresult =\n"
-      expectAuthoredParseFailure "direct prepared" target $
+      expectAuthoredParseFailure "direct prepared" "main/Expr.hs" $
         runPipelineSelected PreparedStg target [dir]
       writeFile target validTarget
 
@@ -1955,7 +1954,7 @@ fullMain = do
           "resident warm prepared facts differ from direct output"
 
         writeFile target "module Expr where\nresult =\n"
-        expectAuthoredParseFailure "resident prepared" target $
+        expectAuthoredParseFailure "resident prepared" "main/Expr.hs" $
           compile PreparedStg mempty GeneralCompile Nothing target [] Nothing
         writeFile target validTarget
         recovered <- compile PreparedStg mempty GeneralCompile Nothing target [] Nothing

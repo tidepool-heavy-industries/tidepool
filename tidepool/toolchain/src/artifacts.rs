@@ -9539,7 +9539,7 @@ mod module_product_tests {
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].severity, diag::DiagnosticSeverity::Error);
         let span = diagnostics[0].span.as_ref().unwrap();
-        assert_eq!(Path::new(&span.file), invalid_source);
+        assert_eq!(span.file, "main/Broken.hs");
         assert_eq!((span.start_line, span.start_col), (3, 1));
         assert_eq!(failed.close, CompilerTransactionClose::Clean);
         let failed_raw = root.path().join("invalid-entry.preparing/raw");
