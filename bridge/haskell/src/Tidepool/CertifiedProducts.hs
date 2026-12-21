@@ -1279,8 +1279,12 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
               emitCount timing "world_support_groups_reused" (if hit then fromIntegral (sum (map (length . rows) support)) else 0)
               pure (delta,seals,[array [encodeBytes (artifactDigestBytes body),encodeWord64 (fromIntegral (artifactLength body))]],[(name,delivery)])
             _ -> pure (products,stageSeals,[],[])
-          let relationDestination = case (outputRoot,split) of
-                (Just root,Just _) -> Just root
+          -- An inline HOME inventory can still issue a reusable package
+          -- relation. Avoid a separate file for an empty, inline stage.
+          let relationDestination = case (outputRoot,issuer,kind) of
+                (Just root,Just _,SegmentOriginalFacts)
+                  | not (null additional) || packageOccurrenceCount (packageLinkIndexRelation packageLinks) > 0 ->
+                      Just root
                 _ -> Nothing
           (packageStageId,encodedPackageLinks,relationWrites,deliveryMode) <-
             encodePackageLinks relationDestination offered packageLinks
@@ -1317,16 +1321,17 @@ encodeCertifiedOriginalProductsWithCapture packageSource issuer offered outputRo
                 ,encodedGlobals
                 ,encodeFinalizedModuleArtifacts finalized,encodeWorkerExecutionSource sourceRecipe
                 ,encodedCoordinates]
-                -- Finite receipts also carry the product table outside the
-                -- links. A live World stage uses the stage table once.
-                ++ [encodePackageProducts (packageLinkIndexRelation packageLinks) | null additional]
+                ++ productTable
+              (receiptVersion,productTable) = case relationDestination of
+                Just _ -> (if null additional then 17 else 16,[])
+                Nothing -> (if withTypedSites then 14 else 13,[encodePackageProducts (packageLinkIndexRelation packageLinks)])
               payload = case kind of
                 OrdinaryProductFacts -> array (encodeString "ordinary" :
                   encodedModules : list id encodedTargets : drop 1 originalFields ++ [encodedPackageLinks])
                 SegmentOriginalFacts -> array (encodeString "segment-originals-manifest"
                   : encodeBytes (artifactDigestBytes productBody) : originalFields ++ [encodedPackageLinks] ++ additional)
               certificateBytes = toStrictByteString $
-                array [encodeString "TPCERT",encodeWord (if not (null additional) then 16 else if withTypedSites then 14 else 13),payload]
+                array [encodeString "TPCERT",encodeWord receiptVersion,payload]
               priorPackages = maybe Map.empty targetModulePackages prior
               currentPackages = Map.map Set.findMin packages
               packageConflicts = Map.intersectionWith (\(_,left) (_,right) -> left /= right) currentPackages priorPackages

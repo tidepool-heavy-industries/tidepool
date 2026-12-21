@@ -5618,6 +5618,38 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
       unless (capturedDiagnosticCounterValues counts reuse == Just [0,1])
         (fail "World package relation did not reuse its sealed products and links")
 
+      -- A package-using target without a HOME support table still owns its
+      -- occurrence roots and a separate relation under the same contract.
+      let inlineDirectory = work </> "inline-package"
+          inlineStage = inlineDirectory </> "stage-0"
+          inlineTemplate = unlines (filter (/= "import qualified APackage") (lines template))
+          inlineRecipe = WorldCellRecipe "let answer = (reverse :: [Int] -> [Int])" inlineTemplate []
+      createDirectory inlineDirectory
+      inlinePlanArgs <- decodeWorldArgs [WorldCellPlan
+        (WorldCellPlanRequest identity reference inlineRecipe Nothing (inlineDirectory </> "plan.cbor"))]
+      inlinePlan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest inlinePlanArgs)
+        >=> finishCompletion) runBoundWorldCellPlan
+      inlineArgs <- decodeWorldArgs [WorldCellPrepare question
+        { worldCellPrepareRecipe=inlineRecipe, worldCellPreparePlan=inlinePlan
+        , worldCellPrepareSlots=[(0,PlannedBind 42)], worldCellPrepareDirectory=inlineDirectory
+        , worldCellPrepareOutput=inlineDirectory </> "prepared.cbor" }]
+      (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest inlineArgs)
+        >=> finishCompletion) $ \request -> do
+          completed <- prepareWorldCell request >>= either (fail . show) pure
+          mapM_ (commitPreparedWorldDependencies request) completed
+      TList [TString "TPCERT",TInt 17,TList
+        [TString "segment-originals-manifest",_,TList [_],_,_,_,_,_
+        ,TList [TInt 6,TBytes stageSeal,ref@(TList [TBytes seal,TInt len]),targets,homes,originals]]] <-
+        readCodecTerm (inlineStage </> "certified-products.cbor")
+      [file] <- filter (\name -> length name == 64 + length (".packages.cbor" :: String)
+          && ".packages.cbor" `isSuffixOf` name) <$> listDirectory inlineStage
+      body <- BS.readFile (inlineStage </> file)
+      unless (stageSeal == SHA.hash (encode (TList [TInt 3,ref,targets,homes,originals]))
+          && SHA.hash body == seal && BS.length body == len && file == digest body ++ ".packages.cbor")
+        (fail "inline HOME package roots lost their defining relation")
+      TList [TString "TPCWPKG",TInt 1,TList (_:_),TList (_:_)] <- readCodecTerm (inlineStage </> file)
+      pure ()
+
 -- A trailing declaration needs a previously unreached export. Its preceding
 -- executable stage supplies an independent complete inventory for comparison.
 worldSelectedHomeSupport :: IO ()

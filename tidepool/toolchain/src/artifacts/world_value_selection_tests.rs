@@ -1337,29 +1337,48 @@ fn real_cached_home_world_item_admits_its_package_roots() {
             .unwrap(),
     );
     assert!(primary.source_scope().admits(&owner));
-    let ((_endpoint, _world, _source, prepared), admission) = settle(|| {
-        let (endpoint, world, source) = open_empty_world_with_primary(Some(Arc::clone(&primary)))?;
+    let prepare = |endpoint: &AdmittedCompilerEndpoint,
+                   world: &Arc<CompilerWorld>,
+                   source: &WorldSourceSelection,
+                   first: u64| {
         let template = include_str!("../../tests/fixtures/world-native/PackageCellTemplate.hs")
             .replace(
                 "{{CELL_IMPORTS}}",
                 "import qualified CachedPackageWorldHome as Cached\n{{CELL_IMPORTS}}",
             );
         let checked = prepare_checked_with_template(
-            &endpoint,
-            &world,
-            &source,
+            endpoint,
+            world,
+            source,
             include_str!("../../tests/fixtures/world-native/CachedPackageWorldItem.hs").into(),
             None,
-            &[(41, "cachedWorldValue"), (42, "cachedZeroValue")],
+            &[(first, "cachedWorldValue"), (first + 1, "cachedZeroValue")],
             template,
         )?;
         assert_eq!(checked.stages().len(), 1);
-        let prepared = prepare_world_cell_program(checked)?;
+        prepare_world_cell_program(checked)
+    };
+    let ((endpoint, world, source, prepared), admission) = settle(|| {
+        let (endpoint, world, source) = open_empty_world_with_primary(Some(Arc::clone(&primary)))?;
+        let prepared = prepare(&endpoint, &world, &source, 41)?;
         Ok((endpoint, world, source, prepared))
     });
+    let issued = Arc::clone(&prepared.final_packages);
     let output = prepared
         .seal(&admission)
         .expect("the cached HOME World item reaches native END");
+    // Retained HOME products stay inline. Their package relation can still
+    // be reacquired under the later reservation's exact bindings.
+    let observation = crate::host_work::HostWorkObservation::new();
+    let (repeat, next) =
+        settle(|| observation.scope(|| prepare(&endpoint, &world, &source, 43)));
+    let counts = observation.snapshot();
+    use crate::host_work::HostWorkCounter;
+    assert!(counts.get(HostWorkCounter::WorldPackageRelationRowReuse) > 0);
+    assert_eq!(counts.get(HostWorkCounter::WorldSupportReceiptModuleReuse), 0);
+    assert!(!issued.is_empty());
+    assert!(Arc::ptr_eq(&issued, &repeat.final_packages));
+    repeat.seal(&next).expect("repeated cached HOME admission");
     crate::certified_products::assert_actual_world_original_package_refusals(&output);
     // The value prefix advances per item; template authority stays with each
     // frozen original output. Recapture through the production fused consumer

@@ -155,7 +155,7 @@ class Stage:
         self.sidecars = index((r[:2], r[2]) for r in rows)
 
         magic, version, fields = decode(certificate)
-        if (magic != "TPCERT" or (version, len(fields)) not in ((14, 10), (15, 11), (16, 10))
+        if (magic != "TPCERT" or (version, len(fields)) not in ((14, 10), (15, 11), (16, 10), (17, 9))
                 or fields[0] != "segment-originals-manifest"):
             raise ValueError("unsupported World certificate")
         if fields[1] != sha256(manifest).digest():
@@ -170,9 +170,11 @@ class Stage:
             for row in support_table(directory, support_ref, backing):
                 support.append(row[1:3])
                 modules.append(row[:6] + digests + row[8:])
-        links = fields[8 if version == 16 else 9]
-        if links[:1] == (6,) and version != 16:
-            raise ValueError("package relation outside World support certificate")
+        links = fields[8 if version in (16, 17) else 9]
+        if links[:1] == (6,) and version not in (16, 17):
+            raise ValueError("package relation outside World certificate")
+        if version == 17 and links[:1] != (6,):
+            raise ValueError("missing World package relation")
         self.links = check_package_stage(links, directory, backing)
         relation = links[2] if links[0] == 6 else None
         transferred = relation and backing[("packages", *relation)].parent == directory

@@ -133,6 +133,18 @@ class ExecutionDemandTests(unittest.TestCase):
             self.assertEqual([s["package_relation_file_bytes"] for s in (cold, warm)], [len(relation), 0])
             self.assertEqual(warm["execution_demand"]["linked_package"], 2)
             self.assertEqual(warm["execution_demand"]["predicted_package_occurrences"], [0, 1])
+            # Rebind the prior relation to a receipt with both HOME rows inline.
+            inline = fields[:2] + ((module("A", seals, ()), module("B", seals, ())),) + fields[3:9]
+            receipt = path / "certified-products.cbor"
+            receipt.write_bytes(cbor(("TPCERT", 17, inline)))
+            _, repeated = support.report(paths, linked_trace=trace)["stages"]
+            self.assertEqual(repeated["support_modules"], 0)
+            self.assertEqual(repeated["package_relation_file_bytes"], 0)
+            self.assertEqual(repeated["execution_demand"]["predicted_package_occurrences"], [0, 1])
+            receipt.write_bytes(cbor(("TPCERT", 17, inline[:-1] + (EMPTY_LINKS,))))
+            with self.assertRaisesRegex(ValueError, "missing World package relation"):
+                support.report(paths)
+            receipt.write_bytes(cbor(("TPCERT", 16, fields)))
             trace.write_text(grants[0] * 2)
             with self.assertRaisesRegex(ValueError, "disagree"):
                 support.report(paths, linked_trace=trace)

@@ -747,13 +747,15 @@ share the native thin writer and emit no prepared products or source compilation
 targets with typed sites and inline witnesses. Version 16 factors a closed
 World support table into a digest-named common file with independent witness
 indices. Its fresh rows leave the manifest and dependency fields empty for
-the receiving stage to bind. Version 16 uses package links v6 with a
+the receiving stage to bind. Version 17 retains inline HOME rows for live
+stages with package occurrences. Both versions use package links v6 with a
 `TPCWPKG` v1 common file containing the ordered occurrences and product list.
 The v3 stage commitment binds its digest and length to the current target,
 HOME and Original use roots. Reuse the file encoding only for the complete
 ordered relation, including each import slot. Physical delivery and an exact
-file offer produce the same certificate and item commitments. Inline and
-finite receipts keep package links v5. See
+file offer produce the same certificate and item commitments. Finite
+receipts and inline World stages without package occurrences keep
+package links v5. See
 [compiler work and authority](../../docs/compiler-work-map.md).
 The variants identify ordinary products, live segment
 originals, and segment items. A live originals receipt commits to the ordered

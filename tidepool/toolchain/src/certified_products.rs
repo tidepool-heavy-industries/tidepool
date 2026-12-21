@@ -3806,22 +3806,23 @@ fn decode_receipt_value_in(
     support: Option<Vec<CertifiedModuleReceipt>>,
     relation: Option<&Arc<WorldPackageRelation>>,
 ) -> CertResult<DecodedReceiptPacket> {
-    // Only the World stage reader can supply authenticated support.
-    let payload = match &support {
-        Some(_) => sized(&sized(value, 3)?[2], 10)?,
-        None => product_receipt_payload(value)?,
+    // Only the World stage reader can supply resolved support or package files.
+    let payload = if support.is_some() || relation.is_some() {
+        array(&sized(value, 3)?[2])?
+    } else {
+        product_receipt_payload(value)?
     };
     let version = number(&array(value)?[1])?;
-    let [tag, second, third, packages_value, globals_value, finalization_value, recipe_value, coordinates_value, penultimate, last] =
+    let [tag, second, third, packages_value, globals_value, finalization_value, recipe_value, coordinates_value, package_fields @ ..] =
         payload
     else {
         return Err(CertificationError::Receipt(
             "complete product output variant",
         ));
     };
-    let (kind, modules_value, targets_value) = match (string(tag)?, version, support.is_some()) {
-        ("ordinary", 13 | 14, false) => (CompleteProductKind::Ordinary, second, Some(third)),
-        ("segment-originals-manifest", 14, false) | ("segment-originals-manifest", 16, true) => (
+    let (kind, modules_value, targets_value) = match (string(tag)?, version) {
+        ("ordinary", 13 | 14) => (CompleteProductKind::Ordinary, second, Some(third)),
+        ("segment-originals-manifest", 14 | 16 | 17) => (
             CompleteProductKind::WorldSegmentManifest(bytes32(second)?),
             third,
             None,
@@ -3832,14 +3833,15 @@ fn decode_receipt_value_in(
             ))
         }
     };
-    // Finite v13/v14 receipts carry products twice. Continue checking both
-    // copies before accepting the stage. Live v16 ends in links + support.
-    let (legacy_products, package_links_value) = match &support {
-        Some(_) => (None, penultimate),
-        None => (
-            Some(decode_package_product_outputs(penultimate, operation)?),
-            last,
+    // The package relation is independent of whether HOME rows are split.
+    // Keep checking both product tables when the receipt carries both.
+    let (legacy_products, package_links_value) = match (version, &support, relation, package_fields) {
+        (13 | 14, None, None, [table, links]) => (
+            Some(decode_package_product_outputs(table, operation)?),
+            links,
         ),
+        (16, Some(_), _, [links, _]) | (17, None, Some(_), [links]) => (None, links),
+        _ => return Err(CertificationError::Receipt("complete product output variant")),
     };
     let mut coordinates = OwnerCoordinates::decode(coordinates_value)?;
     let mut dictionary =
@@ -4339,6 +4341,16 @@ pub(crate) fn decode_world_segment_originals_with_operation(
     let value = operation.decode_value(bytes, limit)?;
     operation.charge_value_copies(&value, 3)?;
     let header = sized(&value, 3)?;
+    let resolve = |links: &Value, accounted| {
+        WorldPackageRelation::resolve(
+            &sized(links, 6)?[2],
+            namespace,
+            program.common_files(),
+            program.captured_files(),
+            accounted,
+            operation,
+        )
+    };
     let mut relation = None;
     let support = if string(&header[0])? == "TPCERT" && number(&header[1])? == 16 {
         let payload = sized(&header[2], 10)?;
@@ -4369,15 +4381,7 @@ pub(crate) fn decode_world_segment_originals_with_operation(
         }
         if let [Value::Integer(version), ..] = array(&payload[8])? {
             if *version == 6.into() {
-                let descriptor = &sized(&payload[8], 6)?[2];
-                relation = Some(WorldPackageRelation::resolve(
-                    descriptor,
-                    namespace,
-                    program.common_files(),
-                    program.captured_files(),
-                    combined,
-                    operation,
-                )?);
+                relation = Some(resolve(&payload[8], combined)?);
             }
         }
         let rows = program
@@ -4385,6 +4389,13 @@ pub(crate) fn decode_world_segment_originals_with_operation(
             .resolve(file.bytes(), operation)?
             .bind(manifest, evidence_sha256);
         Some((seal, rows))
+    } else if string(&header[0])? == "TPCERT" && number(&header[1])? == 17 {
+        let payload = sized(&header[2], 9)?;
+        if string(&payload[0])? != "segment-originals-manifest" {
+            return Err(CertificationError::Receipt("World package receipt kind"));
+        }
+        relation = Some(resolve(&payload[8], bytes.len())?);
+        None
     } else {
         None
     };
@@ -43020,6 +43031,27 @@ pub(crate) mod tests {
         assert_eq!(held.home_roots, full.home_roots);
         assert_eq!(held.original_use_roots, full.original_use_roots);
         assert_ne!(held.stage_id, full.stage_id);
+
+        // The same verified relation can accompany inline HOME rows. A
+        // support pointer or a second product table cannot be appended.
+        let mut inline = dictionary_receipt(&empty_product_facts());
+        let payload = receipt_payload_mut(&mut inline);
+        payload[0] = value_text("segment-originals-manifest");
+        payload.remove(2);
+        payload.insert(1, Value::Bytes(vec![3; 32]));
+        payload.truncate(8);
+        payload.push(stage.clone());
+        inline.as_array_mut().unwrap()[1] = Value::Integer(17.into());
+        let read = |packet: &Value| {
+            decode_receipt_value_in(packet, None, &op(), None, None, Some(&again))
+        };
+        let packet = read(&inline).unwrap();
+        assert_eq!(packet.receipt.package_links, held);
+        assert!(decode_receipt_packet_in(&receipt_bytes(&inline), None).is_err());
+        let header = inline.as_array_mut().unwrap();
+        header[2].as_array_mut().unwrap().push(rows[6].clone());
+        assert!(read(&inline).is_err());
+
         let mut crossed = stage.clone();
         crossed.as_array_mut().unwrap()[3] = value_array([]);
         assert!(matches!(
