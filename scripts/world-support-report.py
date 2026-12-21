@@ -268,9 +268,22 @@ def materialized(stage, directory, transfers):
     return groups
 
 
-def home_demand(groups, uses, witnesses, packages, bindings, entry_id):
+def item_packages(packages, additions):
+    # Removing unused support can move a package from the stage to an item.
+    # Like stage imports, compare its issued seal without reading live paths.
+    extra = index(((unit, module), seal) for unit, module, _, seal in additions)
+    if extra.keys() & packages.keys():
+        raise ValueError("item repeats a stage package")
+    if any(not isinstance(seal, str) or len(seal) != 64
+           or any(c not in "0123456789abcdef" for c in seal) for seal in extra.values()):
+        raise ValueError("invalid item package seal")
+    return packages | extra
+
+
+def home_demand(groups, uses, witnesses, packages, bindings, entry_id, additions=()):
     """Compare external uses with the closure including locally defined HOME roots."""
     owners = index((symbol, key) for key, row in groups.items() for symbol in row.binders)
+    item_seals = item_packages(packages, additions)
 
     def imports(globals_, refs, *, item=False):
         for use, witness in zip(globals_, refs, strict=True):
@@ -291,7 +304,7 @@ def home_demand(groups, uses, witnesses, packages, bindings, entry_id):
             elif owner[0] == "package":
                 _, unit, module, seal = owner
                 if (symbol in owners or symbol[:2] != (unit, module)
-                        or packages.get((unit, module)) != seal):
+                        or (item_seals if item else packages).get((unit, module)) != seal):
                     raise ValueError("package owner mismatch")
             else:
                 raise ValueError("unsupported external owner")
@@ -408,12 +421,12 @@ def execution_demand(stage, directory, transfers):
     )
     if (len(target) != 17 or target[:2] != ("TPSTG", 19)
             or (magic, version, kind) != ("TPCERT", 14, "segment-item")
-            or additions or selection[2] != sha256(program).digest()):
+            or selection[2] != sha256(program).digest()):
         raise ValueError("unsupported item or program commitment mismatch")
     groups = materialized(stage, directory, transfers)
     check_package_stage(stage.links)
     external, local, selected, entry, checked = home_demand(
-        groups, target[7], witnesses, stage.packages, target[11], target[12]
+        groups, target[7], witnesses, stage.packages, target[11], target[12], additions
     )
     occurrences = package_closure(stage.links, selection, checked)
     return {

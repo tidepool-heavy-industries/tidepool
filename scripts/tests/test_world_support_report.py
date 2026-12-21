@@ -191,6 +191,29 @@ class ExecutionDemandTests(unittest.TestCase):
 
 
 class WorldSupportTests(unittest.TestCase):
+    def test_item_package_cannot_supply_a_stage_group(self):
+        seal = "a" * 64
+        addition = ("pkg", "B", "B.hi", seal)
+        symbol = ("pkg", "B", "value", "f", (0,))
+        identity = support.receipt_symbol(symbol)
+        use = (symbol, (), (), 0, (0,))
+        owner = ("package", "pkg", "B", seal)
+        ref = (identity, (), (), 0, owner)
+        root = ("u", "A", "value", "x", (0,))
+        bindings = ((0, (root, (0, ()))),)
+        key = ("u", "A", 0)
+        group = support.Group((support.receipt_symbol(root),), (), (), 0, "", (), 0)
+        args = ((use,), (ref[:-1] + (owner + (identity,),),), {}, bindings, 0, (addition,))
+        support.home_demand({key: group}, *args)
+        with self.assertRaisesRegex(ValueError, "package owner mismatch"):
+            support.home_demand({key: group._replace(globals=(use,), witnesses=(ref,))}, *args)
+        with self.assertRaisesRegex(ValueError, "repeats"):
+            support.item_packages({("pkg", "B"): seal}, (addition,))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            support.item_packages({}, (addition, addition))
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            support.item_packages({}, (addition[:-1] + ("bad",),))
+
     def test_table_positions_are_local_but_owners_and_multiplicity_matter(self):
         def resolve(refs, witnesses, coordinates):
             return list(support.expand((module("C", (None, None), refs),), witnesses, coordinates))
