@@ -2,7 +2,7 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.GhcPipeline (WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
@@ -229,6 +229,7 @@ import Codec.CBOR.Write (toStrictByteString)
 import SourceBootCases (admitInspectionScope, counterValues)
 import CodecFixtureSupport
   ( CodecImportOwner(..), CertificateCodecFacts(..), readCertificateCodecFacts
+  , WorldProductCoverage(..), readUnofferedWorldProducts
   , readCodecTerm, readUnofferedModuleProducts, readScopeCodecFixture, scopeCodecField, scopeCodecAcquisition
   , ScopeCodecField(..), ScopeCodecAcquisition(..), replaceScopeCodecAcquisition, scopeCodecTerm )
 import SourceBootFixtureSupport (withScratch, withTiming, digest, capturePreparedFixture, captureDiagnostics, captureDiagnosticsWithCounters, capturedDiagnosticCounterValues
@@ -4868,8 +4869,8 @@ checkOfferedWorldItem compiler question = do
       manifestPath = stage </> "module-product-manifest.cbor"
       packPath = stage </> "module-product-pack.cbor"
       itemPath = directory </> "item-0" </> "world-item.cbor"
-  unoffered <- readUnofferedModuleProducts stage
-  (offered,missing) <- case map fst unoffered of
+  unoffered <- readUnofferedWorldProducts stage
+  (offered,missing) <- case [body | (_,body,_) <- unoffered] of
     body:others -> pure (body,others)
     [] -> fail "World row-offer control needs an issued module"
   manifest <- BS.readFile manifestPath
@@ -4916,6 +4917,86 @@ checkOfferedWorldItem compiler question = do
             exists <- doesFileExist (directory </> T.unpack path)
             when exists (fail "World re-materialized a receiver-held file")
     _ -> fail "offered World receipt differs from the unoffered item's identity"
+
+-- The same fresh source is eligible for selection in a single executable.
+-- Two slots require complete support, giving an independent eager inventory.
+worldSelectedHomeSupport :: IO ()
+worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer profile parcel _ -> do
+  generatedRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
+    (fail "missing declared generated effects source resource") pure
+  generated <- captureWorldSourceFiles generatedRoot generatedRoot
+  let support = BS8.unlines
+        ["module Selection where"
+        ,"{-# NOINLINE supportLeaf #-}", "supportLeaf :: Bool -> Bool", "supportLeaf x = not x"
+        ,"{-# NOINLINE independent #-}", "independent :: Bool -> Bool", "independent x = x"
+        ,"{-# NOINLINE supportEntry #-}", "supportEntry :: Bool -> Bool"
+        ,"supportEntry x = supportLeaf (supportLeaf x)"]
+      template = unlines
+        ["{-# LANGUAGE DataKinds, FlexibleContexts #-}","{{CELL_PRAGMAS}}"
+        ,"module CellCheck where","import Prelude","import Control.Monad.Freer (Eff)"
+        ,"import qualified Selection","{{CELL_IMPORTS}}"
+        ,"__tidepoolInEffectRow :: Eff '[] value -> Eff '[] value"
+        ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
+        ,"__tidepool_cell_check :: Eff '[] ()"
+        ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
+  (packet,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel
+    (("Selection.hs",support):generated)
+  facts <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner packet
+  let identity = worldInputsIdentity facts
+  directory <- canonicalizePath work
+  withRootedCompilerEnvironment directory $ withQuietStdout $
+    withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
+      ready <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packet))
+      reference <- case ready of
+        ExactInputsReady _ realization _ -> pure realization
+        other -> fail ("selection fixture could not acquire its World: " ++ show other)
+      let issue label statements = do
+            let output = work </> label
+                recipe = WorldCellRecipe (unlines statements) template []
+                planRequest = WorldCellPlanRequest identity reference recipe Nothing (output </> "plan.cbor")
+            createDirectory output
+            planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
+            plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
+              >=> finishCompletion) runBoundWorldCellPlan
+            let slots = zip [0..] (zipWith (\generation _ -> PlannedBind generation) [41..] statements)
+                question = WorldCellPrepareRequest identity reference recipe Nothing plan
+                  (BS.replicate 32 9) 17 slots output (output </> "prepared.cbor") [] []
+            args <- decodeWorldArgs [WorldCellPrepare question]
+            (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
+              >=> finishCompletion) $ \request -> do
+                completed <- prepareWorldCell request >>= either (fail . ((label ++ " refused: ") ++) . show) pure
+                unless (length completed == 1) (fail "expected one executable stage")
+                mapM_ (commitPreparedWorldDependencies request) completed
+            products <- readUnofferedWorldProducts (output </> "stage-0")
+            case [(coverage,iface,groups)
+                  | (coverage,_,TList [TString "main",TString "Selection",TBytes iface,TList groups]) <- products] of
+              [(coverage,iface,groups)] -> (,,) coverage iface <$> traverse readGroup groups
+              _ -> fail (label ++ " lacks its unique support owner")
+          entry = "let answer = Selection.supportEntry True"
+          sibling = "let otherAnswer = Selection.independent False"
+      (selected,iface,reached) <- issue "selected" [entry]
+      (whole,wholeIface,allRows) <- issue "complete" [entry,sibling]
+      (later,laterIface,other) <- issue "later" [sibling]
+      unless (selected == SelectedWorldGroups && whole == CompleteWorldModule && later == SelectedWorldGroups
+          && iface == wholeIface && laterIface == wholeIface)
+        (fail "standalone and multi-slot World products lost their coverage or defining interface")
+      let check names actual = do
+            let wanted = [row | row@(_,binders,_) <- allRows, any (`elem` names) binders]
+                ordinals = [ordinal | (ordinal,_,_) <- wanted]
+            unless (sort (concat [binders | (_,binders,_) <- wanted]) == sort names
+                && length (nub ordinals) == length names && actual == wanted)
+              (fail ("selected HOME groups differ from complete original ordinals or TPGRP bytes for "
+                ++ show names ++ "; actual=" ++ show [(n,bs) | (n,bs,_) <- actual]
+                ++ "; available=" ++ show [(n,bs) | (n,bs,_) <- allRows]))
+      check ["supportEntry","supportLeaf"] reached
+      check ["independent"] other
+  where
+    readGroup (TBytes bytes) = case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
+      Right (rest,TList (TString "TPGRP":TInt 2:TInt ordinal:TList binders:_))
+        | BL.null rest -> pure (ordinal,
+            [name | TList [TString "main",TString "Selection",TString "value",TString name,_] <- binders],bytes)
+      _ -> fail "invalid projected group in World selection fixture"
+    readGroup _ = fail "World selection fixture expected a sealed group payload"
 
 worldCellAdmissionParse :: IO ()
 worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer profile contextParcel _scopePath -> do

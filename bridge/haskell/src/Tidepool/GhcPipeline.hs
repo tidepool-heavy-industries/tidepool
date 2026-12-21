@@ -53,7 +53,7 @@ module Tidepool.GhcPipeline
   , claimRecoveryTerminal
   , claimRecoveryPublication, publishRecoveryPublication, publishCompilerOnlyRecovery, publishCompilerOnlyPreparation
   , completedCompilerWorldCompletion, completedCompilerWorldStage, CompiledWorldStage, acquireCompiledWorldSourceBody, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, compiledWorldStageCompletion, WorldCompilerCompletion, worldCompilerCompletionInputs, worldCompilerCompletionDependencies, worldCompilerCompletionPlannedDeclaration, requireWorldProductPredecessor, requireWorldProductInputs
-  , WorldCellInputs, worldCellDependencyBasis, worldCellRetainedGenerations, worldCellCompilerInputReferences, worldCellSourceSnapshot, worldCellSourceImportRoles, worldCellExactImports, worldCellSourceSelection, worldCellSourceRootAliases, worldCellTypeInterfaces, worldCellSelectedInterfaces
+  , WorldCellInputs, worldCellSingleExecutable, worldCellDependencyBasis, worldCellRetainedGenerations, worldCellCompilerInputReferences, worldCellSourceSnapshot, worldCellSourceImportRoles, worldCellExactImports, worldCellSourceSelection, worldCellSourceRootAliases, worldCellTypeInterfaces, worldCellSelectedInterfaces
   , WorldCellInputReference, encodeWorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences
   , PendingWorldDependencies
   , CompilerScopeRunner, withResidentCompilerScopes
@@ -3774,7 +3774,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         pure (pending,recovery,selected,sourceImports)
   endResourceTiming setupObservation "world_stage_setup" "before_compile_cycle"
   case operation of
-    WorldCellSource _ _ _ _ selection _ -> do
+    WorldCellSource question _ _ stage selection _ -> do
       traceStage "compiler-stage-started" []
       result <- runStage selection
       traceStage "compiler-stage-completed" []
@@ -3806,7 +3806,10 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
           pure (CompletedWorldCompilerResult result recovery guard
             (WorldCompilerCompletion
               WorldCellInputs
-                { worldCellRetainedGenerations=worldResolvedGenerations resolved
+                { worldCellSingleExecutable=case worldCellPrepareSlots question of
+                    [_] -> isJust (heldWorldCellStageTypedSource stage)
+                    _ -> False
+                , worldCellRetainedGenerations=worldResolvedGenerations resolved
                 , worldCellCompilerInputReferences=worldResolvedReferences resolved
                 , worldCellImportCompletion=sourceImports,worldCellExactImports=imports
                 , worldCellSourceSelection=sourceSelection,worldCellSourceRootAliases=roots
@@ -10099,7 +10102,8 @@ type ResidentCompiler = forall result.
 -- Issued by the same guarded operation that completes the actual compiler result.
 -- Recovery references belong to that selection, independent of later operations.
 data WorldCellInputs = WorldCellInputs
-  { worldCellRetainedGenerations :: Map.Map SymbolIdentity Word64
+  { worldCellSingleExecutable :: !Bool
+  , worldCellRetainedGenerations :: Map.Map SymbolIdentity Word64
   , worldCellCompilerInputReferences :: [WorldCellInputReference]
   , worldCellImportCompletion :: CompletedWorldImportAdmission
   , worldCellExactImports :: [((String,String,Bool),[(DependencyQualifier,String,Bool,String)])]

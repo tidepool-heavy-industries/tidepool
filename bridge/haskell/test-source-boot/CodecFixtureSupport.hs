@@ -9,7 +9,7 @@ module CodecFixtureSupport
   , ScopeCodecFixture, ScopeCodecField(..), ScopeCodecAcquisition(..), readScopeCodecFixture
   , scopeCodecField, replaceScopeCodecField, scopeCodecAcquisition
   , replaceScopeCodecAcquisition, scopeCodecTerm
-  , readCodecTerm, readUnofferedModuleProducts
+  , readCodecTerm, readUnofferedModuleProducts, WorldProductCoverage(..), readUnofferedWorldProducts
   ) where
 
 import Codec.CBOR.Read (deserialiseFromBytes)
@@ -254,10 +254,19 @@ readCodecTerm path = do
     Left reason -> fail ("invalid codec fixture CBOR: " ++ show reason)
     _ -> fail "codec fixture has trailing CBOR bytes"
 
--- Independently read a complete stage and correlate each transmitted singleton
--- with its manifest and embedded owner before comparing ordinary TPMOD rows.
+data WorldProductCoverage = CompleteWorldModule | SelectedWorldGroups
+  deriving (Eq,Show)
+
+-- Comparisons against ordinary archives require complete module products.
 readUnofferedModuleProducts :: FilePath -> IO [(BS.ByteString, Term)]
-readUnofferedModuleProducts directory = do
+readUnofferedModuleProducts directory = readUnofferedWorldProducts directory >>= mapM complete
+  where
+    complete (CompleteWorldModule,body,row) = pure (body,row)
+    complete (SelectedWorldGroups,_,_) = fail "selected World groups cannot stand in for a complete module"
+
+-- Correlate every unoffered singleton with its manifest and embedded owner.
+readUnofferedWorldProducts :: FilePath -> IO [(WorldProductCoverage, BS.ByteString, Term)]
+readUnofferedWorldProducts directory = do
   manifest <- readCodecTerm (directory </> "module-product-manifest.cbor")
   pack <- readCodecTerm (directory </> "module-product-pack.cbor")
   case (manifest,pack) of
@@ -268,8 +277,11 @@ readUnofferedModuleProducts directory = do
     readRow (TList [TString unit,TString name,TInt size,TBytes digest]) (TBytes body)
       | BS.length body == size && SHA.hash body == digest =
           case deserialiseFromBytes decodeTerm (BSL.fromStrict body) of
-            Right (rest,TList [TString "TPMOD",TInt 1,TList [row@(TList [TString u,TString n,TBytes _,TList _])]])
-              | BSL.null rest, (unit,name) == (u,n) -> pure (body,row)
+            Right (rest,TList [TString tag,TInt 1,TList [row@(TList [TString u,TString n,TBytes _,TList _])]])
+              | BSL.null rest, (unit,name) == (u,n) -> case tag of
+                  "TPMOD" -> pure (CompleteWorldModule,body,row)
+                  "TPSLICE" -> pure (SelectedWorldGroups,body,row)
+                  _ -> fail "unknown module-product coverage"
             _ -> fail "module-product singleton differs from its issued owner"
     readRow _ _ = fail "module-product singleton differs from its ordered length or digest"
 

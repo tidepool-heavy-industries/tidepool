@@ -29,6 +29,7 @@ module Tidepool.ExecutionProjection
   , IndexedOriginal, indexedOriginalModule, indexedOriginalRaw, indexedOriginalSymbols
   , assembleOriginalHomeIndex, forceHomeNames
   , rawOriginalProductOwner, rawOriginalProductBinders, rawOriginalProductDemands
+  , SupportSelection, beginSupportSelection, extendSupportSelection, selectedSupportProducts
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
   , SettledModuleGroups, settledModuleProductRows, encodeSettledModuleProduct
@@ -149,7 +150,7 @@ import System.Environment (lookupEnv)
 import Tidepool.Timing (readTimingEnabled, timeModuleDetailPhase, emitModuleCounts, emitCount
   , ProjectionObservation, newProjectionObservation, ReuseContext, OriginalGroupWork(..), emitOriginalGroupWork)
 import Tidepool.ExecutionEncode
-  (ModuleProductEncoding, prepareModuleProductEncodingFromGroups, retainModuleProductDonor, reuseModuleProductDonor, ProjectedGroupEncoding, prepareProjectedGroupEncoding, projectedGroupEncodingInput, projectedGroupEncodingBytes, encodeTypeIdentity)
+  (ModuleProductEncoding, prepareModuleProductEncodingFromGroups, prepareSelectedModuleProductEncodingFromGroups, retainModuleProductDonor, reuseModuleProductDonor, ProjectedGroupEncoding, prepareProjectedGroupEncoding, projectedGroupEncodingInput, projectedGroupEncodingBytes, encodeTypeIdentity)
 import Tidepool.ExecutionSchema
 import Tidepool.ExecutionSchema qualified as Schema
 import Tidepool.PreparedFacts
@@ -409,22 +410,24 @@ projectOriginalHomeModuleProductDemand basis env interfaces context externalBind
 -- the semantic record, never compared by cache admission and never serialized.
 data RawModuleProducts = RawModuleProducts RawModuleSemantics (Maybe ProjectionObservation)
 
+data OriginalCoverage = WholeOriginal | SelectedOriginal
+
 data RawModuleSemantics
-  = OriginalModuleSemantics Module
+  = OriginalModuleSemantics OriginalCoverage Module
       [(Word32, [SymbolIdentity], Either ProjectionError ProjectedGroupEvidence)]
   | RejectedOriginalModule Module ProjectionError
   | ExecutableModuleSemantics Module (Either ProjectionError [ProjectedGroupEvidence])
 
 rawOriginalProductOwner :: RawModuleProducts -> Module
 rawOriginalProductOwner (RawModuleProducts semantics _) = case semantics of
-  OriginalModuleSemantics owner _ -> owner
+  OriginalModuleSemantics _ owner _ -> owner
   RejectedOriginalModule owner _ -> owner
   ExecutableModuleSemantics owner _ -> owner
 
 rawOriginalProductGroups :: RawModuleProducts
   -> Maybe [(Word32, [SymbolIdentity], Either ProjectionError ProjectedGroupEvidence)]
 rawOriginalProductGroups (RawModuleProducts semantics _) = case semantics of
-  OriginalModuleSemantics _ groups -> Just groups
+  OriginalModuleSemantics _ _ groups -> Just groups
   RejectedOriginalModule _ _ -> Nothing
   ExecutableModuleSemantics _ _ -> Nothing
 
@@ -571,7 +574,7 @@ inheritReboundOriginalProjections (OriginalProjectionCache _ target) (OriginalPr
           singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops context homes True
             (Right ()) (SiblingProjection checked))
         | OriginalProjectionEntry old names symbols tops context homes True (Right ())
-            (CompleteProjection (RawModuleProducts (OriginalModuleSemantics issued groups) _) _) <-
+            (CompleteProjection (RawModuleProducts (OriginalModuleSemantics WholeOriginal issued groups) _) _) <-
               orderedAlternativeCandidates (hashStableName source) known
         , old == source, issued == owner
         , let checked = Map.fromList (mapMaybe group groups), not (Map.null checked)]
@@ -696,7 +699,7 @@ projectCachedOriginalWithTops basis cache@(OriginalProjectionCache _ entries) en
     raw <- forceRawModuleProducts (RawModuleProducts semantics observation)
     index <- evaluate (detachModuleTops inputs)
     when (enabled && not (Map.null reusable)) $ case semantics of
-      OriginalModuleSemantics _ groups ->
+      OriginalModuleSemantics _ _ groups ->
         emitCount enabled "original_rebound_group_hits" (fromIntegral (length
           [() | (ordinal,_,Right _) <- groups, Map.member ordinal reusable]))
       _ -> pure ()
@@ -738,7 +741,7 @@ projectOriginalHomeModuleInputs :: StageNativeInputBasis -> HscEnv -> Map Module
 projectOriginalHomeModuleInputs basis env interfaces context inputs request = case request of
   WholeModuleProjection reusable -> RawModuleProducts (case original of
     Left reason -> RejectedOriginalModule owner reason
-    Right (Just purpose) -> OriginalModuleSemantics owner (lower purpose reusable Nothing)
+    Right (Just purpose) -> OriginalModuleSemantics WholeOriginal owner (lower purpose reusable Nothing)
     Right Nothing -> ExecutableModuleSemantics owner executable) Nothing
   SelectedHomeGroups ordinals -> do
     purpose <- original >>= maybe (Left (InvalidPreparedRepresentation
@@ -781,7 +784,7 @@ forceRawModuleProducts raw = do
         -- Projection remaining lazy after result WHNF is charged to encoding.
       owner = rawOriginalProductOwner raw
   selected <- timed "raw_result_readiness" owner $ case raw of
-    RawModuleProducts (OriginalModuleSemantics _ outcomes) _ -> do
+    RawModuleProducts (OriginalModuleSemantics _ _ outcomes) _ -> do
       if enabled then do
         _ <- evaluate (length [() | (_,_,result) <- outcomes,
           either (const True) (const True) result])
@@ -886,12 +889,39 @@ rawOriginalProductBinders raw = Set.fromList
   [symbol | outcomes <- maybe [] pure (rawOriginalProductGroups raw)
     , (_, symbols, _) <- outcomes, symbol <- symbols]
 
-rawOriginalProductDemands :: RawModuleProducts -> Set SymbolIdentity
-rawOriginalProductDemands raw = Set.fromList
-  [globalIdentity global | outcomes <- maybe [] pure (rawOriginalProductGroups raw)
-    , (_, _, Right evidence) <- outcomes
-    , global <- projectedGlobals (projectedBody (projectedGroupWire evidence))
+-- Follow the lowered globals, including helpers introduced by projection.
+-- A retained generation is already a terminal in the issuing environment.
+groupDemands :: ProjectedGroupEvidence -> Set SymbolIdentity
+groupDemands evidence = Set.fromList
+  [globalIdentity global | global <- projectedGlobals (projectedBody (projectedGroupWire evidence))
     , globalRequiredGeneration global == Nothing]
+
+rawOriginalProductDemands :: RawModuleProducts -> Set SymbolIdentity
+rawOriginalProductDemands raw = Set.unions
+  [groupDemands evidence | outcomes <- maybe [] pure (rawOriginalProductGroups raw)
+    , (_, _, Right evidence) <- outcomes]
+
+-- The worker cache retains the complete projection. Requests own just the
+-- reached groups, keyed by their original ordinals (including failures).
+type SupportGroup = (Word32, [SymbolIdentity], Either ProjectionError ProjectedGroupEvidence)
+data SupportSelection = SupportSelection !Module !(Map SymbolIdentity SupportGroup) !(Map Word32 SupportGroup)
+
+beginSupportSelection :: RawModuleProducts -> Maybe SupportSelection
+beginSupportSelection (RawModuleProducts (OriginalModuleSemantics WholeOriginal owner groups) _) =
+  Just (SupportSelection owner (Map.fromList
+    [(binder,group) | group@(_,binders,_) <- groups, binder <- binders]) Map.empty)
+beginSupportSelection _ = Nothing
+
+extendSupportSelection :: Set SymbolIdentity -> SupportSelection -> (SupportSelection, Set SymbolIdentity)
+extendSupportSelection requested (SupportSelection owner index reached) =
+  let added = Map.fromList [(ordinal,group) | symbol <- Set.toList requested
+        , Just group@(ordinal,_,_) <- [Map.lookup symbol index], Map.notMember ordinal reached]
+  in (SupportSelection owner index (Map.union reached added),
+       Set.unions [groupDemands evidence | (_,_,Right evidence) <- Map.elems added])
+
+selectedSupportProducts :: SupportSelection -> RawModuleProducts
+selectedSupportProducts (SupportSelection owner _ groups) =
+  RawModuleProducts (OriginalModuleSemantics SelectedOriginal owner (Map.elems groups)) Nothing
 
 -- Settlement runs only after queued/running work and completion-driven demand
 -- are empty. Native cycles are ordinary identity edges, never scheduling gates.
@@ -945,7 +975,7 @@ settleOriginalHomeModuleProductsWithoutOwners env externalBinders withdrawn rows
           (Set.toAscList (rawOriginalProductBinders raw))), [])
       finish (RawModuleProducts (ExecutableModuleSemantics owner executable) _) =
         (owner, executable, [])
-      finish raw@(RawModuleProducts (OriginalModuleSemantics _ outcomes) _)
+      finish raw@(RawModuleProducts (OriginalModuleSemantics _ _ outcomes) _)
         | rawOriginalProductOwner raw `Set.member` unavailableOwners =
           (rawOriginalProductOwner raw,
             Left (UnavailableOriginalHomeDependencies (Set.toAscList unavailableHomeReferences)), [])
@@ -1014,6 +1044,8 @@ encodeSettledModuleProduct :: Maybe OriginalProjectionCache -> SettledModuleGrou
   -> IO (Bool, ModuleProductEncoding, IO ())
 encodeSettledModuleProduct cache selected@(SettledModuleGroups owner origin _) interface =
   case (cache,origin) of
+    (_,Just (RawModuleProducts (OriginalModuleSemantics SelectedOriginal _ _) _)) ->
+      pure (False,prepareSelectedModuleProductEncodingFromGroups unit name bytes groups,pure ())
     (Just (OriginalProjectionCache (Just inputs) _), Just raw) -> do
       token <- evaluate raw >>= makeStableName
       previous <- lookupModuleRowDonor inputs key token

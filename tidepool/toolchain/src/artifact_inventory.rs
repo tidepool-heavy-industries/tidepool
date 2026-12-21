@@ -1235,6 +1235,9 @@ impl NativeOriginalRequirement {
                 },
             ));
         };
+        let Some(ordinals) = entry.complete_native_ordinals() else {
+            return Ok(None);
+        };
         let canonical = ArtifactEntry::canonical_artifact_id(product.module_interface());
         let Some((carrier, canonical_binding)) = self.namespace_pair_in(state, graph, canonical)
         else {
@@ -1266,8 +1269,8 @@ impl NativeOriginalRequirement {
             )
             .collect::<imbl::OrdSet<_>>();
         let index = NativeSelectionIndex::build(state, &nodes);
-        if entry.native_group_ordinals.is_empty()
-            || !entry.native_group_ordinals.iter().all(|ordinal| {
+        if ordinals.is_empty()
+            || !ordinals.iter().all(|ordinal| {
                 matches!(
                     index.groups.get(&(carrier, *ordinal)),
                     Some(NativeGroupResolution::Unique(_))
@@ -1276,8 +1279,7 @@ impl NativeOriginalRequirement {
         {
             return Ok(None);
         }
-        let roots = entry
-            .native_group_ordinals
+        let roots = ordinals
             .iter()
             .map(|ordinal| index.resolve(carrier, *ordinal))
             .collect::<Result<Vec<_>, _>>()?;
@@ -1359,7 +1361,9 @@ impl NativeOriginalRequirement {
                 ArtifactInventoryFailure::NativeRootNotOriginal { artifact: original },
             ));
         }
-        let ordinals = &entry.native_group_ordinals;
+        let Some(ordinals) = entry.complete_native_ordinals() else {
+            return Ok(None);
+        };
         if ordinals.is_empty() {
             return Ok(None);
         }
@@ -2966,6 +2970,15 @@ impl ArtifactEntry {
 
     fn is_native(&self) -> bool {
         matches!(self.payload, ArtifactPayload::Original(_))
+    }
+
+    /// A slice can carry every group it emitted while omitting other bodies.
+    /// Only the authenticated complete module supplies a census for Full.
+    fn complete_native_ordinals(&self) -> Option<&BTreeSet<u32>> {
+        let native = self.native.as_ref()?;
+        native
+            .is_complete()
+            .then_some(&native.inventory_facts().native_group_ordinals)
     }
 
     pub(crate) fn is_compiler_interface(&self) -> bool {
@@ -8593,7 +8606,12 @@ impl ArtifactView {
                     if !self.lease.payloads[&id].is_native() {
                         return Err(failure("native root lacks an original native carrier"));
                     }
-                    (id, self.lease.payloads[&id].native_group_ordinals.clone())
+                    let ordinals = self.lease.payloads[&id]
+                        .complete_native_ordinals()
+                        .ok_or_else(|| {
+                            failure("whole-module demand requires a complete original")
+                        })?;
+                    (id, ordinals.clone())
                 }
                 NativeRequirementRoot::Group {
                     artifact,
@@ -9488,18 +9506,19 @@ impl ArtifactView {
             return Err(failure("admitted root outside issued graph"));
         }
         for id in &ids {
-            if self.lease.payloads[id].is_native()
-                && self.lease.payloads[id]
-                    .native_group_ordinals
-                    .iter()
-                    .any(|ordinal| {
-                        !selected.iter().any(|node| {
-                            matches!(node,
-                        InventoryNodeKey::Group(group)
+            let entry = &self.lease.payloads[id];
+            if !entry.is_native() {
+                continue;
+            }
+            let ordinals = entry
+                .complete_native_ordinals()
+                .ok_or_else(|| failure("authored root requires a complete original"))?;
+            if ordinals.iter().any(|ordinal| {
+                !selected.iter().any(|node| {
+                    matches!(node, InventoryNodeKey::Group(group)
                         if group.binding.artifact() == *id && group.original_ordinal == *ordinal)
-                        })
-                    })
-            {
+                })
+            }) {
                 return Err(failure("admitted original lacks its issued group census"));
             }
         }

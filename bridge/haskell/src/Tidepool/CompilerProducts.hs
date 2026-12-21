@@ -105,7 +105,7 @@ import Tidepool.ExecutionProjection
   , rawOriginalProductOwner
   , OriginalProjectionCache, newOriginalProjectionCache, originalProjectionRowOwner, originalProjectionRowRetention, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts, lookupCachedOriginalWithTops, projectCachedOriginalWithTops
-  , rawOriginalProductDemands
+  , rawOriginalProductDemands, beginSupportSelection, extendSupportSelection, selectedSupportProducts
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
   , RawModuleProducts, preparedRootIdentity
@@ -145,7 +145,7 @@ import Tidepool.GhcPipeline
   , preparedFreshDependencies, preparedExactCompilation
   , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots
   , revalidatePreparedCandidateInputs )
-import Tidepool.GhcPipeline (WorldCellInputs, worldCellTypeInterfaces, worldCellDependencyBasis
+import Tidepool.GhcPipeline (WorldCellInputs, worldCellSingleExecutable, worldCellTypeInterfaces, worldCellDependencyBasis
   , WorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences)
 import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..), candidateExecutionSources)
 import qualified Tidepool.NativeOriginalCensus as Native
@@ -1207,6 +1207,14 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
   admittedRef <- newIORef acquired
   attemptedRef <- newIORef Set.empty
   knownRef <- newIORef external
+  -- A later stage in the same submission can still require new exports
+  -- from an earlier owner. Only slice fresh support for a standalone item.
+  standalone <- case sourceInputs of
+    Nothing -> pure False
+    Just inputs -> withPreparedWorldStageInputs inputs $ \_ facts prior ->
+      pure (worldCellSingleExecutable facts && not (isJust prior))
+  requestedRef <- newIORef Map.empty
+  supportRef <- newIORef Map.empty
   let lookupCanonical = basisRecoverableCanonicalSource basis
   canonicalPreparer <- newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupCanonical $ \receiver version ->
     forM_ sourceInputs $ \(WorldStageInputs stage _ _ _ _ _ _) ->
@@ -1313,10 +1321,31 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         let raw = indexedOriginalRaw row
         modifyIORef' modulesRef (Map.insert (pmModule (indexedOriginalModule row)) row)
         modifyIORef' knownRef (`Set.union` indexedOriginalSymbols row)
-        -- The current carrier certifies every successful group of this
-        -- owner. Its coverage dependencies never grant execution.
-        ensure (rawOriginalProductOwner raw) (rawOriginalProductDemands raw)
+        let owner = rawOriginalProductOwner raw
+        admitted <- readIORef admittedRef
+        case beginSupportSelection raw of
+          Just selection | standalone, Set.notMember owner sourceOwners, Map.notMember owner admitted -> do
+            modifyIORef' supportRef (Map.insert owner selection)
+            requested <- Map.findWithDefault Set.empty owner <$> readIORef requestedRef
+            visit owner requested
+          _ -> ensure owner (rawOriginalProductDemands raw)
+      -- Record expansion before following edges so cycles and requests that
+      -- arrive while a body is in flight both reach the same fixed point.
+      visit owner requested = do
+        selections <- readIORef supportRef
+        forM_ (Map.lookup owner selections) $ \selection -> do
+          let (updated,imports) = extendSupportSelection requested selection
+          modifyIORef' supportRef (Map.insert owner updated)
+          unless (Set.null imports) (ensure owner imports)
       ensure producer requested = do
+        when standalone $ do
+          let byOwner = Map.fromListWith Set.union
+                [(owner,Set.singleton identity) | identity <- Set.toList (Set.difference requested external)
+                  , let owner = symbolOwner identity
+                  , toUnitId (moduleUnit owner) `Set.member` hsc_all_home_unit_ids env
+                  , owner `Set.notMember` sourceOwners]
+          modifyIORef' requestedRef (Map.unionWith Set.union byOwner)
+          forM_ (Map.toList byOwner) (uncurry visit)
         modules <- readIORef modulesRef
         attempted <- readIORef attemptedRef
         known <- readIORef knownRef
@@ -1391,9 +1420,12 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         completed raw
       finish = do
         rows <- Map.elems <$> readIORef modulesRef
+        selections <- readIORef supportRef
         let (homeIndex,assembled) = assembleOriginalHomeIndex rows
             modules = indexedHomeModules homeIndex
-            raw = map indexedOriginalRaw rows
+            raw = [maybe original selectedSupportProducts
+                    (Map.lookup (rawOriginalProductOwner original) selections)
+                  | row <- rows, let original = indexedOriginalRaw row]
         emitCount timing "original_indexed_module_rosters" (fromIntegral assembled)
         unless (sourceOwners `Set.isSubsetOf` Set.fromList (map pmModule modules))
           (fail "original product settlement still has queued source owners")

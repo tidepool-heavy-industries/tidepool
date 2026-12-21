@@ -13,9 +13,9 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 use tidepool_repr::execution_schema::parse_module_products;
 use tidepool_repr::execution_schema::{
-    CachedHomeOwner, FramedModuleProduct, GlobalDecl, InventoryOperation, ModuleVersion,
-    PreparedProgram, ProjectedGroup, RawModuleProduct, ResultContract, RuntimeRep, Signature,
-    SymbolIdentity, WorldModuleProducts,
+    CachedHomeOwner, FramedModuleProduct, GlobalDecl, InventoryOperation, ModuleProductCoverage,
+    ModuleVersion, PreparedProgram, ProjectedGroup, RawModuleProduct, ResultContract, RuntimeRep,
+    Signature, SymbolIdentity, WorldModuleProducts,
 };
 
 mod original_packages;
@@ -2736,6 +2736,7 @@ impl AuthenticatedOriginalGroup {
 /// check exact group closure and current package evidence before reuse.
 #[derive(Debug)]
 pub(crate) struct OriginalNativeWitness {
+    coverage: ModuleProductCoverage,
     owner: CachedHomeOwner,
     execution_source_sha256: Option<[u8; 32]>,
     anchors: [Arc<[u8]>; 4],
@@ -2750,6 +2751,10 @@ pub(crate) struct OriginalNativeWitness {
 }
 
 impl OriginalNativeWitness {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.coverage == ModuleProductCoverage::Complete
+    }
+
     pub(crate) fn package_interfaces(&self) -> &PackageInterfaceCustody {
         &self.package_interfaces
     }
@@ -2948,6 +2953,7 @@ pub(crate) fn original_native_group_imports(
 }
 
 fn retain_authenticated_original_native(
+    coverage: ModuleProductCoverage,
     product: crate::recovery_artifacts::OriginalDraft,
     groups: Vec<Arc<AuthenticatedOriginalGroup>>,
     witness: HomeCertification,
@@ -3024,6 +3030,7 @@ fn retain_authenticated_original_native(
         .collect();
     let package_interfaces = interfaces.select(&expected, validation)?;
     let facts = Arc::new(OriginalNativeWitness {
+        coverage,
         owner: witness.owner,
         execution_source_sha256: witness.execution_source_sha256,
         anchors: product.original_byte_anchors().map(Arc::clone),
@@ -5456,6 +5463,29 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(text, "{byte:02x}");
         text
     })
+}
+
+fn validate_selected_support_origin(
+    accepted: &CertifiedModuleReceipt,
+    evidence: &DependencyEvidence,
+    root: &crate::declaration_join::ExactModuleIdentity,
+) -> CertResult<()> {
+    let mut rows = evidence
+        .modules
+        .iter()
+        .filter(|row| !row.boot && row.unit == accepted.unit && row.module == accepted.module);
+    // The source admission can identify the compilation root through its
+    // actual path as well as the generated-source sentinel.
+    if (accepted.unit == root.unit && accepted.module == root.module)
+        || accepted.origin != ProductOrigin::Fresh
+        || !matches!((rows.next(), rows.next()), (Some(row), None)
+            if !row.is_generated_source() && row.product.has_native_product())
+    {
+        return Err(CertificationError::Mismatch(
+            "selected World support origin",
+        ));
+    }
+    Ok(())
 }
 
 fn ready_source_sha(
@@ -12417,9 +12447,14 @@ pub(crate) fn certify_inherited_products_with_validation(
         if !modules.insert((reference.unit.clone(), reference.module.clone())) {
             return Err(CertificationError::Mismatch("duplicate inherited module"));
         }
-        parsed.push(capture_inherited_product_with_validation(
-            input, validation,
-        )?);
+        let (product, witness, ModuleProductCoverage::Complete) =
+            capture_inherited_product_with_validation(input, validation)?
+        else {
+            return Err(CertificationError::Mismatch(
+                "selected World support is not a complete inherited product",
+            ));
+        };
+        parsed.push((product, witness));
     }
     certify_inherited_inventory_with_validation(parsed, current_groups, validation)
 }
@@ -12427,7 +12462,11 @@ pub(crate) fn certify_inherited_products_with_validation(
 fn capture_inherited_product_with_validation<'a>(
     input: &InheritedProductInput<'a>,
     validation: &mut PackageInterfaceValidation,
-) -> CertResult<(RawModuleProduct, &'a HomeCertification)> {
+) -> CertResult<(
+    RawModuleProduct,
+    &'a HomeCertification,
+    ModuleProductCoverage,
+)> {
     let artifact = input.artifact;
     let witness = &artifact.certification().witness;
     artifact
@@ -12435,7 +12474,7 @@ fn capture_inherited_product_with_validation<'a>(
         .bind_witnesses(&witness.packages, validation)?;
     let requirements = crate::prepared_artifact::production_requirements()
         .map_err(|_| CertificationError::Mismatch("production requirements"))?;
-    let product = capture_original_product_bytes_with_validation(
+    let (product, coverage) = capture_original_product_bytes_with_validation(
         artifact.certification().owner(),
         artifact.interface_bytes(),
         artifact.product_bytes(),
@@ -12450,7 +12489,18 @@ fn capture_inherited_product_with_validation<'a>(
         artifact.module_interface().package_interfaces(),
         validation,
     )?;
-    Ok((product, witness))
+    if coverage == ModuleProductCoverage::Selected
+        && (witness.execution_source_sha256.is_some()
+            || !matches!(
+                artifact.module_interface().origin(),
+                CanonicalOrigin::SourceOriginal { .. }
+            ))
+    {
+        return Err(CertificationError::Mismatch(
+            "recovered World support origin",
+        ));
+    }
+    Ok((product, witness, coverage))
 }
 
 /// Scratch materialization writes already-owned certified bytes. Reuse those
@@ -13604,13 +13654,19 @@ fn capture_original_product_with_validation(
     requirements: &tidepool_repr::execution_schema::ProgramRequirements,
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<(RawModuleProduct, HomeCertification, PackageInterfaceCustody)> {
-    let product = capture_original_product_bytes_with_validation(
-        owner,
-        interface_bytes,
-        product_bytes,
-        requirements,
-        validation,
-    )?;
+    let (product, ModuleProductCoverage::Complete) =
+        capture_original_product_bytes_with_validation(
+            owner,
+            interface_bytes,
+            product_bytes,
+            requirements,
+            validation,
+        )?
+    else {
+        return Err(CertificationError::Mismatch(
+            "selected World support is not a complete original",
+        ));
+    };
     let witness = verify_home_witness_with_validation(certification_bytes, owner, validation)?;
     let custody =
         PackageInterfaceCustody::capture_verified_packages(&witness.packages, validation)?;
@@ -13631,7 +13687,7 @@ fn capture_original_product_bytes_with_validation(
     product_bytes: &[u8],
     requirements: &tidepool_repr::execution_schema::ProgramRequirements,
     validation: &mut PackageInterfaceValidation,
-) -> CertResult<RawModuleProduct> {
+) -> CertResult<(RawModuleProduct, ModuleProductCoverage)> {
     if sha(interface_bytes) != owner.skinny_iface_sha256
         || sha(product_bytes) != owner.product_sha256
     {
@@ -13639,13 +13695,9 @@ fn capture_original_product_bytes_with_validation(
     }
     #[cfg(test)]
     ORIGINAL_PRODUCT_DECODES.with(|count| count.set(count.get() + 1));
-    let mut products = validation
+    let (product, coverage) = validation
         .inventory
-        .parse_module_products(product_bytes, requirements)?;
-    if products.len() != 1 {
-        return Err(CertificationError::Mismatch("inherited per-module product"));
-    }
-    let product = products.pop().expect("one original product checked");
+        .parse_recovery_module_product(product_bytes, requirements)?;
     if product.unit != owner.unit
         || product.module != owner.module
         || product.interface != interface_bytes
@@ -13654,7 +13706,7 @@ fn capture_original_product_bytes_with_validation(
             "inherited interface/product pair",
         ));
     }
-    Ok(product)
+    Ok((product, coverage))
 }
 
 /// Authenticate every retained original once. Different lexical views may
@@ -13694,19 +13746,22 @@ pub(crate) fn certify_recovery_products_with_validation(
             )
         })
         .collect::<CertResult<Vec<_>>>()?;
-    for (product, witness) in &parsed {
+    for (product, witness, _) in &parsed {
         validate_inherited_group_headers(product, witness)?;
     }
     let resolved = parsed
         .iter()
-        .map(|(product, witness)| authenticate_original_imports(product, witness, validation))
+        .map(|(product, witness, _)| authenticate_original_imports(product, witness, validation))
         .collect::<CertResult<Vec<_>>>()?;
-    let raw_products = parsed.into_iter().map(|(raw, _)| raw).collect::<Vec<_>>();
+    let raw_products = parsed
+        .into_iter()
+        .map(|(raw, _, coverage)| (raw, coverage))
+        .collect::<Vec<_>>();
     artifacts
         .into_iter()
         .zip(raw_products)
         .zip(resolved)
-        .map(|((artifact, raw), imports)| {
+        .map(|((artifact, (raw, coverage)), imports)| {
             let producer_sha256 = artifact.reference().toolchain_identity_sha256;
             let custody = artifact.package_interfaces().clone();
             let (product, witness) = artifact.into_original()?;
@@ -13739,7 +13794,7 @@ pub(crate) fn certify_recovery_products_with_validation(
                 })
                 .collect();
             let product = retain_authenticated_original_native(
-                product, groups, witness, &custody, validation,
+                coverage, product, groups, witness, &custody, validation,
             )?;
             Ok(CertifiedRecoveredOriginal {
                 producer_sha256,
@@ -13798,7 +13853,14 @@ pub(crate) fn certify_original_draft_with_validation(
             })
         })
         .collect();
-    retain_authenticated_original_native(product, groups, witness, &custody, validation)
+    retain_authenticated_original_native(
+        ModuleProductCoverage::Complete,
+        product,
+        groups,
+        witness,
+        &custody,
+        validation,
+    )
 }
 
 /// The candidate loader owns decoded TPMOD bytes. This issuer authenticates
@@ -13893,7 +13955,14 @@ pub(crate) fn certify_candidate_original_with_validation(
             .with_execution_source_with_validation(graph, validation)
             .map_err(|_| CertificationError::Mismatch("candidate execution source owner"))?;
     }
-    retain_authenticated_original_native(product, groups, witness, &custody, validation)
+    retain_authenticated_original_native(
+        ModuleProductCoverage::Complete,
+        product,
+        groups,
+        witness,
+        &custody,
+        validation,
+    )
 }
 
 fn authenticate_original_imports(
@@ -14187,6 +14256,15 @@ impl ParsedModuleInventory {
         match self {
             Self::Aggregate { products, .. } => Ok(products),
             Self::World(products) => {
+                if products
+                    .products()
+                    .iter()
+                    .any(|product| product.coverage() == ModuleProductCoverage::Selected)
+                {
+                    return Err(CertificationError::Mismatch(
+                        "selected World support in ordinary product publication",
+                    ));
+                }
                 operation.reserve::<FramedModuleProduct>(products.products().len())?;
                 Ok(products.products().to_vec())
             }
@@ -14767,6 +14845,7 @@ struct OriginalIssuanceWork {
 // Preserve the receipt join through promotion. A module owns its group rows
 // and the one mutable version being derived for all of them.
 struct MatchedModule<'a> {
+    coverage: ModuleProductCoverage,
     owner: CachedHomeOwner,
     receipt: &'a CertifiedModuleReceipt,
     interface: &'a [u8],
@@ -15053,6 +15132,31 @@ fn certify_products_with_support(
             Ok((prior, pending, <[u8; 32]>::from(digest.finalize()), count))
         })
         .transpose()?;
+    // The closed support prefix is an optional reuse proof. A mixed stage
+    // can still select fresh support alongside retained Core. Bind the actual
+    // manifest and source to the single executable item, even on body hits.
+    let selected_root = if parsed_fresh
+        .iter()
+        .any(|row| row.coverage() == ModuleProductCoverage::Selected)
+    {
+        let ParsedModuleInventory::World(rows) = &fresh_products.inventory else {
+            return Err(CertificationError::Mismatch(
+                "selected module outside World support",
+            ));
+        };
+        if world_support.is_none()
+            || authored.is_some()
+            || !matches!(
+                receipt.source_recipe,
+                WorkerExecutionSource::WorldUnavailable { .. }
+            )
+        {
+            return Err(CertificationError::Mismatch("selected World support stage"));
+        }
+        Some(payloads.selected_support_root(rows, source)?)
+    } else {
+        None
+    };
     let mut source_packages = BTreeMap::new();
     for product in parsed_fresh {
         let key = (product.unit.clone(), product.module.clone());
@@ -15142,6 +15246,7 @@ fn certify_products_with_support(
         }
         let (
             product,
+            coverage,
             receipt_digest,
             interface_digest,
             product_digest,
@@ -15193,6 +15298,7 @@ fn certify_products_with_support(
                 };
                 (
                     product,
+                    framed.coverage(),
                     fresh_digests.expect("fresh row has a product commitment").0,
                     *framed.interface_sha256(),
                     *framed.framing_sha256(),
@@ -15303,6 +15409,7 @@ fn certify_products_with_support(
                 let product_digest = sha(bundle.product.bytes());
                 (
                     bundle.product.decoded(),
+                    ModuleProductCoverage::Complete,
                     product_digest,
                     sha(&bundle.product.decoded().interface),
                     product_digest,
@@ -15353,6 +15460,7 @@ fn certify_products_with_support(
                 fresh_modules.insert(key.clone());
                 (
                     product,
+                    framed.coverage(),
                     fresh_digests.expect("fresh row has a product commitment").0,
                     *framed.interface_sha256(),
                     *framed.framing_sha256(),
@@ -15364,6 +15472,12 @@ fn certify_products_with_support(
                 )
             }
         };
+        if coverage == ModuleProductCoverage::Selected {
+            let root = selected_root
+                .as_ref()
+                .ok_or(CertificationError::Mismatch("selected World support root"))?;
+            validate_selected_support_origin(accepted, final_evidence, root)?;
+        }
         let owner = CachedHomeOwner {
             unit: key.0.clone(),
             module: key.1.clone(),
@@ -15439,6 +15553,7 @@ fn certify_products_with_support(
             });
         }
         module_bytes.push(MatchedModule {
+            coverage,
             owner,
             receipt: accepted,
             interface: &product.interface,
@@ -15738,6 +15853,7 @@ fn certify_products_with_support(
         product_bytes,
         package_bytes,
         groups,
+        ..
     } in &module_bytes
     {
         let source_sha = &accepted.source_sha256;
@@ -16152,7 +16268,7 @@ fn certify_products_with_support(
         .into_iter()
         .enumerate()
         .map(
-            |(index, (MatchedModule { owner, receipt: accepted, interface, product_bytes, package_bytes, .. }, range, inherited))| {
+            |(index, (MatchedModule { coverage, owner, receipt: accepted, interface, product_bytes, package_bytes, .. }, range, inherited))| {
                 let position = partition.as_ref().and_then(|(_, _, indices)| indices.binary_search(&index).ok());
                 if let Some((position, product)) = position.and_then(|i| support_reuse.get(i).map(|product| (i, product))) {
                     if execution_graph.is_some() {
@@ -16242,7 +16358,7 @@ fn certify_products_with_support(
                     Some(graph) => product.with_execution_source_with_validation(Arc::clone(graph), validation).map_err(|_| CertificationError::Mismatch("execution source owner"))?,
                     None => product,
                 };
-                let issued = retain_authenticated_original_native(product, original, witness, package_interfaces, validation)?;
+                let issued = retain_authenticated_original_native(coverage, product, original, witness, package_interfaces, validation)?;
                 match &mut support_work {
                     SupportWork::Fresh(work) if index + 1 == support_count => {
                         *work += validation.inventory.work_usage()?.0 - issuance_start;
@@ -16599,7 +16715,8 @@ struct SupportCarriers<'a> {
 impl SupportCarriers<'_> {
     fn matches(&self, row: &MatchedModule<'_>, native: &OriginalNativeWitness) -> bool {
         let [interface, body, imports, _] = &native.anchors;
-        row.owner == native.owner
+        row.coverage == native.coverage
+            && row.owner == native.owner
             && native.interface_requirements == row.receipt.interface_requirements
             && body.as_ref() == row.product_bytes
             && interface.as_ref() == row.interface
@@ -18703,6 +18820,215 @@ pub(crate) mod tests {
         )
     }
 
+    fn selected_singleton(bytes: &[u8]) -> Vec<u8> {
+        let mut packet: Value = ciborium::de::from_reader(bytes).unwrap();
+        assert_eq!(receipt_bytes(&packet), bytes);
+        let Value::Array(fields) = &mut packet else {
+            unreachable!()
+        };
+        assert_eq!(fields[0].as_text(), Some("TPMOD"));
+        fields[0] = value_text("TPSLICE");
+        receipt_bytes(&packet)
+    }
+
+    pub(crate) fn fixture_slice_product(
+        module: &str,
+        ordinals: &[u32],
+        producer: [u8; 32],
+    ) -> crate::recovery_artifacts::CertifiedRecoveryProduct {
+        let complete = fixture_finalized_product(
+            original_groups_fixture(
+                module,
+                ordinals.iter().map(|&i| (i, vec![])).collect(),
+                1,
+                &BTreeMap::new(),
+            ),
+            producer,
+        );
+        let bytes = selected_singleton(complete.product_bytes());
+        let rows = tidepool_repr::execution_schema::ModuleProductOffer::default()
+            .resolve(
+                &world_module_manifest(&[("fixture", module, &bytes)]),
+                &world_module_pack(&[&bytes]),
+                &crate::prepared_artifact::production_requirements().unwrap(),
+                Arc::new(InventoryOperation::new(Default::default())),
+                tidepool_repr::execution_schema::ModuleOfferEligibility::FinalStage,
+            )
+            .unwrap();
+        let row = &rows.products()[0];
+        assert_eq!(row.coverage(), ModuleProductCoverage::Selected);
+        let mut witness = decode_home_witness(complete.certification_bytes()).unwrap();
+        witness.owner.product_sha256 = *row.framing_sha256();
+        let binding = validate_module_binding(
+            &witness,
+            complete.module_interface(),
+            &row.interface,
+            complete.package_imports_bytes(),
+            None,
+        )
+        .unwrap();
+        let draft = crate::recovery_artifacts::OriginalDraft::from_finalized_certification(
+            witness.owner.clone(),
+            row.framing().to_vec(),
+            encode_home_witness(&witness).unwrap(),
+            binding,
+        );
+        validate_inherited_group_headers(row, &witness).unwrap();
+        let groups = row
+            .groups
+            .iter()
+            .map(|group| {
+                Arc::new(AuthenticatedOriginalGroup {
+                    origin: ProductOrigin::Fresh,
+                    owner: witness.owner.clone(),
+                    group: Arc::new(group.clone()),
+                    imports: Arc::from([]),
+                    site_metadata: None,
+                })
+            })
+            .collect();
+        retain_authenticated_original_native(
+            row.coverage(),
+            draft,
+            groups,
+            witness,
+            complete.original_native().package_interfaces(),
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn selected_world_support_requires_unique_fresh_non_generated_source() {
+        let source = "module Fresh where";
+        let mut evidence = evidence(source);
+        let mut accepted = receipt(&[], &evidence, source);
+        let mut root = crate::declaration_join::ExactModuleIdentity {
+            unit: accepted.unit.clone(),
+            module: "Entry".into(),
+        };
+        assert!(validate_selected_support_origin(&accepted, &evidence, &root).is_err());
+        let path = PathBuf::from("/owned/Fresh.hs");
+        evidence.modules[0].source = path.clone();
+        evidence.sources[0].path = path;
+        validate_selected_support_origin(&accepted, &evidence, &root).unwrap();
+        root.module.clone_from(&accepted.module);
+        assert!(validate_selected_support_origin(&accepted, &evidence, &root).is_err());
+        root.module = "Entry".into();
+        for origin in [ProductOrigin::RetainedCore, ProductOrigin::Cached] {
+            accepted.origin = origin;
+            assert!(validate_selected_support_origin(&accepted, &evidence, &root).is_err());
+        }
+        accepted.origin = ProductOrigin::Fresh;
+        evidence.modules.push(evidence.modules[0].clone());
+        assert!(validate_selected_support_origin(&accepted, &evidence, &root).is_err());
+        evidence.modules.truncate(1);
+        evidence.modules[0].product = ProductAvailability::InterfaceOnly;
+        assert!(validate_selected_support_origin(&accepted, &evidence, &root).is_err());
+    }
+
+    #[test]
+    fn selected_world_module_coverage_survives_recovery_and_refuses_complete_routes() {
+        use tidepool_repr::execution_schema::{
+            ModuleOfferEligibility, ModuleProductBodyCache, ModuleProductOffer,
+        };
+        let producer = [4; 32];
+        let module = "Selected";
+        let slice = fixture_slice_product(module, &[17, 7], producer);
+        let bytes = slice.product_bytes();
+        let requirements = crate::prepared_artifact::production_requirements().unwrap();
+        let limits = InventoryDecodeLimits::default();
+        let operation = || Arc::new(InventoryOperation::new(limits));
+        assert!(!slice.original_native().is_complete());
+        assert!(operation()
+            .parse_module_products(bytes, &requirements)
+            .is_err());
+        assert!(ParsedModuleProducts::decode(bytes, &[]).is_err());
+        assert!(crate::module_candidates::CandidateProduct::decode(bytes.to_vec()).is_none());
+        let cold = ModuleProductOffer::default();
+        let resolve = |offer: &ModuleProductOffer, row: &[u8], inline: bool| {
+            let pack = if inline {
+                world_module_pack(&[row])
+            } else {
+                world_module_pack(&[])
+            };
+            offer.resolve(
+                &world_module_manifest(&[("fixture", module, row)]),
+                &pack,
+                &requirements,
+                operation(),
+                ModuleOfferEligibility::FinalStage,
+            )
+        };
+        let empty = original_groups_fixture(module, vec![], 1, &BTreeMap::new());
+        let empty_slice = selected_singleton(empty.product_bytes());
+        assert!(resolve(&cold, &empty_slice, true).is_err());
+        assert!(operation()
+            .parse_recovery_module_product(&empty_slice, &requirements)
+            .is_err());
+        let complete =
+            original_groups_fixture(module, vec![(17, vec![]), (7, vec![])], 1, &BTreeMap::new());
+        assert_eq!(bytes, selected_singleton(complete.product_bytes()));
+        assert_ne!(
+            slice.owner().product_sha256,
+            complete.owner().product_sha256
+        );
+        let rows = resolve(&cold, bytes, true).unwrap();
+        let cache = ModuleProductBodyCache::default();
+        cache.publish(&rows).unwrap();
+        let offer = cache.offer(&requirements, limits, 1).unwrap();
+        let held = resolve(&offer, bytes, false).unwrap();
+        assert_eq!(held.reused_groups(), 2);
+        let row = &held.products()[0];
+        assert_eq!(row.coverage(), ModuleProductCoverage::Selected);
+        assert_eq!(row.framing(), bytes);
+        assert!(row.clone().into_parts(held.operation()).is_err());
+        assert!(row.clone().into_product(held.operation()).is_err());
+        let held = Arc::new(held);
+        assert!(ParsedModuleInventory::World(held.clone())
+            .into_products(held.operation())
+            .is_err());
+        assert!(resolve(&offer, complete.product_bytes(), false).is_err());
+        let root = tempfile::tempdir().unwrap();
+        let references = crate::recovery_artifacts::materialize_certified_products(
+            root.path(),
+            producer,
+            std::slice::from_ref(&slice),
+        )
+        .unwrap();
+        let verified =
+            crate::recovery_artifacts::verify_materialized_ref(root.path(), &references[0])
+                .unwrap();
+        assert!(matches!(
+            certify_inherited_products(
+                &[InheritedProductInput {
+                    artifact: &verified
+                }],
+                &[]
+            ),
+            Err(CertificationError::Mismatch(
+                "selected World support is not a complete inherited product"
+            ))
+        ));
+        let recovered = certify_recovery_products_with_validation(
+            vec![verified],
+            &mut PackageInterfaceValidation::default(),
+        )
+        .unwrap();
+        let reopened = &recovered[0].product;
+        assert!(!reopened.original_native().is_complete());
+        assert!(reopened.source_admission().is_none());
+        assert_eq!(reopened.owner(), slice.owner());
+        assert_eq!(reopened.product_bytes(), bytes);
+        assert_eq!(
+            original_available_groups(reopened)
+                .unwrap()
+                .map(|g| g.original_ordinal())
+                .collect::<Vec<_>>(),
+            [17, 7]
+        );
+    }
+
     pub(crate) fn recovered_witness_fixtures(
         products: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
     ) -> Vec<CertifiedRecoveredOriginal> {
@@ -20419,6 +20745,7 @@ pub(crate) mod tests {
         duplicate.push(duplicate[0].clone());
         assert!(matches!(
             retain_authenticated_original_native(
+                ModuleProductCoverage::Complete,
                 draft.clone(),
                 duplicate,
                 witness(),
@@ -20433,6 +20760,7 @@ pub(crate) mod tests {
         Arc::make_mut(&mut wrong_owner[0]).owner.module_version = ModuleVersion([8; 32]);
         assert!(matches!(
             retain_authenticated_original_native(
+                ModuleProductCoverage::Complete,
                 draft.clone(),
                 wrong_owner,
                 witness(),
@@ -20447,6 +20775,7 @@ pub(crate) mod tests {
         wrong_witness.owner.module_version = ModuleVersion([8; 32]);
         assert!(matches!(
             retain_authenticated_original_native(
+                ModuleProductCoverage::Complete,
                 draft.clone(),
                 native.groups.to_vec(),
                 wrong_witness,
@@ -34676,6 +35005,7 @@ pub(crate) mod tests {
             site_metadata: None,
         }]);
         let mut row = MatchedModule {
+            coverage: ModuleProductCoverage::Complete,
             owner: product.owner().clone(),
             receipt: &accepted,
             interface: product.interface_bytes(),
@@ -38649,6 +38979,7 @@ pub(crate) mod tests {
         let witness = decode_home_witness(original.certification_bytes()).unwrap();
         assert!(
             retain_authenticated_original_native(
+                ModuleProductCoverage::Complete,
                 draft.clone(),
                 groups.clone(),
                 decode_home_witness(original.certification_bytes()).unwrap(),
@@ -38659,6 +38990,7 @@ pub(crate) mod tests {
             "a sealed execution graph cannot be absent from a complete original"
         );
         let complete = retain_authenticated_original_native(
+            ModuleProductCoverage::Complete,
             draft.with_execution_source(Arc::clone(graph)).unwrap(),
             groups,
             witness,

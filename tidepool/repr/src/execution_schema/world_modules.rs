@@ -310,7 +310,7 @@ fn decode_row(
         requirements,
         limits,
         budget,
-        Some(1),
+        super::ModuleEnvelope::WorldSingleton,
         frame_module_product,
     )?;
     let product = products.pop().expect("checked singleton count");

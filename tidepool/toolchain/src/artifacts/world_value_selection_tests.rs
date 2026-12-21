@@ -178,37 +178,7 @@ fn prepare_checked_value_type_pair(
     );
     let world = match kind {
         ValueTypeFixture::SharedNominal | ValueTypeFixture::HistoricalNominal => world,
-        ValueTypeFixture::CapturedNominal => {
-            let binder = &first
-                .world_program()
-                .item(0)
-                .expect("actual first World item")
-                .binders()[0];
-            let symbol = tidepool_repr::execution_schema::SymbolIdentity {
-                unit: "main".into(),
-                module: binder.module().into(),
-                namespace: "value".into(),
-                occurrence: binder.name().into(),
-                record_parent: None,
-            };
-            first
-                .item_successor(
-                    &world,
-                    first.items()[0].checked_item(),
-                    [
-                        crate::compiler_world::CompilerWorldBinding::from_checked_value(
-                            binder.name(),
-                            &symbol,
-                            tidepool_repr::SessionVarId::from_extract(binder.varid()),
-                            0,
-                            row.clone(),
-                        ),
-                    ],
-                )
-                .expect("actual completed first World successor")
-                .world()
-                .clone()
-        }
+        ValueTypeFixture::CapturedNominal => checked_value_successor(&world, &first, row.clone()),
     };
     let operand = CompilerWorldCellOperand::from_checked_host_execution(
         &world,
@@ -1689,6 +1659,42 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
     assert!(consumer.items()[0].native().is_some());
 }
 
+fn checked_value_successor(
+    world: &Arc<CompilerWorld>,
+    first: &Arc<crate::checked_cell::CellProgram>,
+    row: Arc<crate::checked_cell::CheckedValueArtifact>,
+) -> Arc<CompilerWorld> {
+    let binder = &first
+        .world_program()
+        .item(0)
+        .expect("actual first World item")
+        .binders()[0];
+    let symbol = tidepool_repr::execution_schema::SymbolIdentity {
+        unit: "main".into(),
+        module: binder.module().into(),
+        namespace: "value".into(),
+        occurrence: binder.name().into(),
+        record_parent: None,
+    };
+    first
+        .item_successor(
+            world,
+            first.items()[0].checked_item(),
+            [
+                crate::compiler_world::CompilerWorldBinding::from_checked_value(
+                    binder.name(),
+                    &symbol,
+                    tidepool_repr::SessionVarId::from_extract(binder.varid()),
+                    0,
+                    row,
+                ),
+            ],
+        )
+        .expect("actual completed first World successor")
+        .world()
+        .clone()
+}
+
 fn assert_first_demand_closure(products: &SealedTurnProducts) {
     use crate::linked_native::NativeOccurrenceId;
 
@@ -1736,6 +1742,129 @@ fn assert_first_demand_closure(products: &SealedTurnProducts) {
             "issuer changed for {id:?}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires the declared rooted compiler service"]
+fn fresh_support_slices_link_distinct_exports_across_world_successors() {
+    use tidepool_repr::execution_schema::ModuleProductCoverage;
+
+    // ZZZ sorts after the generated target, preventing the closed-prefix
+    // encoding. Both cells must therefore admit selected rows inline.
+    let body = include_str!("../../tests/fixtures/world-native/PriorSourceModule.hs").replacen(
+        "module Module ",
+        "module ZZZ ",
+        1,
+    );
+    let template = include_str!("../../tests/fixtures/world-native/CellTemplate.hs")
+        .replace("{{CELL_IMPORTS}}", "import qualified ZZZ\n{{CELL_IMPORTS}}");
+    let ((endpoint, world, source), _) = settle(|| {
+        open_world_with_named_module(
+            None,
+            "ZZZ.hs",
+            body.as_bytes(),
+            Some(capture_declared_scaffold_sources()?),
+        )
+    });
+    let issue = |world: &Arc<CompilerWorld>,
+                 generation,
+                 name: &str,
+                 expression: &str,
+                 expected: &str| {
+        let mut issued = None;
+        let (prepared, admission) = settle(|| {
+            let checked = prepare_checked_with_template(
+                &endpoint,
+                world,
+                &source,
+                format!("let {name} = {expression}"),
+                None,
+                &[(generation, name)],
+                template.clone(),
+            )?;
+            let [stage] = checked.stages() else {
+                panic!("one standalone executable")
+            };
+            let rows = stage.module_products().products();
+            let support = rows.last().expect("support and generated target");
+            assert_eq!(support.module, "ZZZ");
+            assert_eq!(support.coverage(), ModuleProductCoverage::Selected);
+            assert!(rows
+                .iter()
+                .any(|row| row.coverage() == ModuleProductCoverage::Complete));
+            for export in ["plainNumber", "textNumber", "unusedNumber"] {
+                assert_eq!(
+                    support
+                        .groups
+                        .iter()
+                        .flat_map(|group| group.binders())
+                        .any(|binder| binder.occurrence == export),
+                    export == expected,
+                    "fresh support export {export} for {name}"
+                );
+            }
+            prepare_world_cell_program_observing_home_contracts(checked, &mut |index, originals| {
+                assert_eq!(index, 0);
+                let product = originals
+                    .recovery_products()
+                    .iter()
+                    .find(|product| product.owner().module == "ZZZ")
+                    .expect("new support issuance");
+                assert!(!product.original_native().is_complete());
+                assert!(issued.replace(product.clone()).is_none());
+            })
+        });
+        let program = prepared
+            .seal(&admission)
+            .expect("standalone executable END");
+        let issued = issued.expect("standalone support product");
+        let products = program.items()[0].native_products().unwrap();
+        assert_first_demand_closure(products);
+        let target = products.linked_native_target().unwrap();
+        assert!(
+            target.acquired().any(|acquired| {
+                let NativeCodeBody::Home(body) = acquired.code().body() else {
+                    return false;
+                };
+                let NativeCodeGrant::Home { product, .. } = acquired.grant() else {
+                    return false;
+                };
+                body.owner().module == "ZZZ"
+                    && body
+                        .exported_values()
+                        .any(|(binder, _)| binder.occurrence == expected)
+                    && certified_products::authenticates_original_native_group(
+                        &issued,
+                        body.original_ordinal(),
+                        product,
+                    )
+            }),
+            "linked {expected} must come from this cell's actual issuance"
+        );
+        (program, issued)
+    };
+    let (first, a) = issue(
+        &world,
+        91,
+        "firstResult",
+        "ZZZ.plainNumber 7",
+        "plainNumber",
+    );
+    let row = first.items()[0]
+        .native()
+        .unwrap()
+        .value_interface_certificate()
+        .unwrap();
+    let successor = checked_value_successor(&world, &first, row);
+    let (_, b) = issue(
+        &successor,
+        92,
+        "secondResult",
+        r#"ZZZ.textNumber "two""#,
+        "textNumber",
+    );
+    assert_eq!(a.interface_bytes(), b.interface_bytes());
+    assert_ne!(a.product_bytes(), b.product_bytes());
 }
 
 #[test]
@@ -2271,6 +2400,22 @@ fn open_world_with_primary_and_module(
     ),
     CompileError,
 > {
+    open_world_with_named_module(primary, "Module.hs", body, scaffold)
+}
+
+fn open_world_with_named_module(
+    primary: Option<Arc<crate::declaration_join::ExactDeclarationContext>>,
+    file: &str,
+    body: &[u8],
+    scaffold: Option<CapturedCompilerSourceRoot>,
+) -> Result<
+    (
+        AdmittedCompilerEndpoint,
+        Arc<CompilerWorld>,
+        WorldSourceSelection,
+    ),
+    CompileError,
+> {
     let configured = crate::toolchain::CompilerDeploymentConfiguration::from_env()
         .expect("declared compiler deployment");
     let (endpoint, _, _) = crate::toolchain::bind_admitted_extract_endpoint(&configured)
@@ -2278,14 +2423,14 @@ fn open_world_with_primary_and_module(
     let endpoint =
         AdmittedCompilerEndpoint::from_bound(endpoint).expect("admitted compiler endpoint");
     let root = Arc::new(test_support::compiler_input_directory()?);
-    std::fs::write(root.path().join("Module.hs"), body)?;
+    std::fs::write(root.path().join(file), body)?;
     let mut roots = vec![CapturedCompilerSourceRoot {
         manifest: crate::cache::SourceRootManifest::from_file_digests([(
-            PathBuf::from("Module.hs"),
+            PathBuf::from(file),
             blake3::hash(body).to_hex().to_string(),
         )])
         .expect("actual captured source manifest"),
-        bodies: BTreeMap::from([(PathBuf::from("Module.hs"), Arc::<[u8]>::from(body))]),
+        bodies: BTreeMap::from([(PathBuf::from(file), Arc::<[u8]>::from(body))]),
     }];
     roots.extend(scaffold);
     let sources = Arc::new(CapturedCompilerSources::from_captured_roots(

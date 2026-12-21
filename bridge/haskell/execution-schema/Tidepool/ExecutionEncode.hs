@@ -9,6 +9,7 @@ module Tidepool.ExecutionEncode
   , moduleProductInput, moduleProductBytes, moduleProductDigest, moduleProductSize, encodeModuleProductInventory
   , ModuleProductDonor, retainModuleProductDonor, reuseModuleProductDonor, moduleProductDonorCharge
   , ProjectedGroupEncoding, prepareProjectedGroupEncoding, prepareModuleProductEncodingFromGroups
+  , prepareSelectedModuleProductEncodingFromGroups
   , projectedGroupEncodingInput, projectedGroupEncodingBytes, encodePackageGroup
   ) where
 
@@ -113,6 +114,10 @@ encodeProjectedGroup group = toStrictByteString $ array
 encodeModuleProducts :: [(Text, Text, ByteString, [ProjectedGroup])] -> ByteString
 encodeModuleProducts = encodeModuleProductInventory . map prepareModuleProductEncoding
 
+-- A World selection keeps its own framing even if it happens to contain
+-- every group. Only complete products can populate ordinary archives.
+data ModuleProductFrame = CompleteModuleFrame | SelectedModuleFrame
+
 -- | The singleton frame and its digest are lazy until a consumer asks for
 -- bytes or an identity. The semantic input remains independently inspectable.
 data ModuleProductEncoding = ModuleProductEncoding
@@ -120,6 +125,7 @@ data ModuleProductEncoding = ModuleProductEncoding
   , moduleProductBytes :: ByteString
   , moduleProductDigest :: ByteString
   , moduleProductSize :: Integer
+  , moduleProductFrame :: !ModuleProductFrame
   }
 
 -- Encoded payload and semantic group are issued together by this encoder.
@@ -138,18 +144,29 @@ projectedGroupEncodingBytes (ProjectedGroupEncoding _ bytes) = bytes
 
 prepareModuleProductEncodingFromGroups
   :: Text -> Text -> ByteString -> [ProjectedGroupEncoding] -> ModuleProductEncoding
-prepareModuleProductEncodingFromGroups unit owner interface groups =
+prepareModuleProductEncodingFromGroups = prepareFramedModuleProduct CompleteModuleFrame
+
+-- | Selected World HOME support is issued directly from the ordered groups.
+-- Complete module donors always retain their original TPMOD framing.
+prepareSelectedModuleProductEncodingFromGroups
+  :: Text -> Text -> ByteString -> [ProjectedGroupEncoding] -> ModuleProductEncoding
+prepareSelectedModuleProductEncodingFromGroups = prepareFramedModuleProduct SelectedModuleFrame
+
+prepareFramedModuleProduct
+  :: ModuleProductFrame -> Text -> Text -> ByteString -> [ProjectedGroupEncoding] -> ModuleProductEncoding
+prepareFramedModuleProduct frame unit owner interface groups =
   ModuleProductEncoding (unit,owner,interface,map projectedGroupEncodingInput groups)
-    singleton (SHA256.hash singleton) size
+    singleton (SHA256.hash singleton) size frame
   where
-    singleton = toStrictByteString (moduleProductPrefix 1 <> array
+    singleton = toStrictByteString (moduleProductPrefix frame 1 <> array
       [encodeString unit, encodeString owner, encodeBytes interface,
        list (encodeBytes . projectedGroupEncodingBytes) groups])
 
-    size = toInteger singletonPrefixLength + 1 + sized (TE.encodeUtf8 unit) + sized (TE.encodeUtf8 owner)
+    size = toInteger (singletonPrefixLength frame) + 1 + sized (TE.encodeUtf8 unit) + sized (TE.encodeUtf8 owner)
       + sized interface + cborWidth (toInteger (length groups))
       + foldl' (\n group -> n + sized (projectedGroupEncodingBytes group)) 0 groups
     sized bytes = let len = toInteger (BS.length bytes) in cborWidth len + len
+
 cborWidth :: Integer -> Integer
 cborWidth len | len < 24 = 1
               | len <= 0xff = 2
@@ -179,7 +196,7 @@ retainModuleProductDonor unit owner interface groups = (result, charge, publish)
       let bytes = moduleProductBytes result
           -- These are the exact fields preceding the actual interface in the
           -- singleton. Slicing here keeps one owned wire allocation.
-          prefix = toStrictByteString (moduleProductPrefix 1 <> encodeListLen 4
+          prefix = toStrictByteString (moduleProductPrefix CompleteModuleFrame 1 <> encodeListLen 4
             <> encodeString unit <> encodeString owner)
           len = BS.length interface
           iface = BS.take len (BS.drop (BS.length prefix + fromInteger (cborWidth (toInteger len))) bytes)
@@ -194,7 +211,7 @@ reuseModuleProductDonor (ModuleProductDonor oldUnit oldOwner interface interface
   | otherwise = do
       matched <- sameGroups keys groups
       pure (if matched then Just (ModuleProductEncoding
-        (unit,owner,interface,map projectedGroupEncodingInput groups) bytes digest (toInteger (BS.length bytes))) else Nothing)
+        (unit,owner,interface,map projectedGroupEncodingInput groups) bytes digest (toInteger (BS.length bytes)) CompleteModuleFrame) else Nothing)
   where
     sameGroups [] [] = pure True
     sameGroups (previous:rest) (group:more) = do
@@ -211,15 +228,22 @@ prepareModuleProductEncoding (unit,owner,interface,groups) =
 encodeModuleProductInventory :: [ModuleProductEncoding] -> ByteString
 encodeModuleProductInventory [product'] = moduleProductBytes product'
 encodeModuleProductInventory modules = BS.concat
-  (toStrictByteString (moduleProductPrefix (length modules)) :
-   [BS.drop singletonPrefixLength (moduleProductBytes product') | product' <- modules])
+  (toStrictByteString (moduleProductPrefix CompleteModuleFrame (length modules)) : map row modules)
+  where
+    row product' = case moduleProductFrame product' of
+      CompleteModuleFrame -> BS.drop (singletonPrefixLength CompleteModuleFrame) (moduleProductBytes product')
+      SelectedModuleFrame -> error "selected World HOME products require singleton delivery"
 
-moduleProductPrefix :: Int -> Encoding
-moduleProductPrefix count = encodeListLen 3 <> encodeString "TPMOD" <> encodeWord64 1
+moduleProductPrefix :: ModuleProductFrame -> Int -> Encoding
+moduleProductPrefix frame count = encodeListLen 3 <> encodeString magic <> encodeWord64 1
   <> encodeListLen (fromIntegral count)
+  where
+    magic = case frame of
+      CompleteModuleFrame -> "TPMOD"
+      SelectedModuleFrame -> "TPSLICE"
 
-singletonPrefixLength :: Int
-singletonPrefixLength = BS.length (toStrictByteString (moduleProductPrefix 1))
+singletonPrefixLength :: ModuleProductFrame -> Int
+singletonPrefixLength frame = BS.length (toStrictByteString (moduleProductPrefix frame 1))
 
 array :: [Encoding] -> Encoding
 array fields = encodeListLen (fromIntegral (length fields)) <> fold fields

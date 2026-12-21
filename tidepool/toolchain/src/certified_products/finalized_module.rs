@@ -920,6 +920,38 @@ impl<'a> FinalizationSource<'a> {
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
+
+    pub(super) fn selected_support_root(
+        &self,
+        rows: &Arc<WorldModuleProducts>,
+        source: &crate::artifacts::SourceEvidenceAdmission<'_>,
+    ) -> CertResult<crate::declaration_join::ExactModuleIdentity> {
+        let mismatch = || CertificationError::Mismatch("selected World executable item");
+        let (Some((program, _)), Some(exact)) = (self.world, source.exact()) else {
+            return Err(mismatch());
+        };
+        let ([stage], [item]) = (program.stages(), program.items()) else {
+            return Err(mismatch());
+        };
+        if stage.index() != 0
+            || stage.ordinals() != [0]
+            || item.ordinal() != 0
+            || item.executable().is_none()
+            || !Arc::ptr_eq(stage, item.proof().stage())
+            || !matches!(
+                stage.identity(),
+                crate::compiler_world::WorldCellStageIdentity::Executable { .. }
+            )
+            || !Arc::ptr_eq(rows, stage.module_products())
+            || !exact
+                .source()
+                .matches_world_stage(program, stage.index(), source.target_source())
+                .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?
+        {
+            return Err(mismatch());
+        }
+        Ok(exact.source().generated_source_owner())
+    }
 }
 
 fn capture(

@@ -3242,9 +3242,8 @@ impl IssuedNativeOffer {
                 .remove(&(original, carrier))
                 .unwrap_or_default();
             let complete = entry
-                .native_group_ordinals
-                .iter()
-                .all(|ordinal| roots.contains_key(ordinal));
+                .complete_native_ordinals()
+                .is_some_and(|ordinals| ordinals.iter().all(|ordinal| roots.contains_key(ordinal)));
             if roots
                 .keys()
                 .any(|ordinal| !entry.native_group_ordinals.contains(ordinal))
@@ -4393,6 +4392,106 @@ mod normalized_dependency_tests {
     };
     use crate::certified_products::{fixture_finalized_product, PendingImportOwner};
     use crate::declaration_context::{ExactCompileContext, ExactDeclarationContext};
+
+    #[test]
+    fn sliced_originals_keep_exact_groups_without_full_availability_after_recovery() {
+        use crate::certified_products::tests::{fixture_slice_product, original_groups_fixture};
+        use crate::exact_context::NativeOfferSnapshotBody;
+
+        let producer = CanonicalProducerIdentity::from_producer_bytes(b"slice-coverage").sha256();
+        let module = "SharedInterface";
+        let inventory = ArtifactInventory::default();
+        let mut retained = inventory.empty_view();
+        let mut snapshots = Vec::new();
+        // The complete control and first slice have identical physical ordinals.
+        for (ordinal, complete) in [(7, false), (17, false), (7, true)] {
+            let product = if complete {
+                fixture_finalized_product(
+                    original_groups_fixture(module, vec![(ordinal, vec![])], 1, &BTreeMap::new()),
+                    producer,
+                )
+            } else {
+                fixture_slice_product(module, &[ordinal], producer)
+            };
+            let canonical = ArtifactEntry::canonical_artifact_id(product.module_interface());
+            let entry = Arc::new(ArtifactEntry::original(producer, product).unwrap());
+            let id = entry.descriptor.id;
+            let entries = vec![entry];
+            let physical = inventory
+                .admit_shared(&inventory.empty_view(), entries.clone())
+                .unwrap();
+            physical
+                .native_requirements_from_roots(&[NativeRequirementRoot::Group {
+                    artifact: id,
+                    original_ordinal: ordinal,
+                }])
+                .unwrap();
+            assert_eq!(
+                physical
+                    .native_requirements_from_roots(&[NativeRequirementRoot::AllGroups(id)])
+                    .is_ok(),
+                complete
+            );
+            assert_eq!(physical.select_admission_roots(vec![id]).is_ok(), complete);
+            assert_eq!(
+                NativeOriginalRequirement::from_issued_group_custody(id, canonical, &physical)
+                    .unwrap()
+                    .is_some(),
+                complete
+            );
+            let projection = CompilerInputProjection::from_issued_entries(&entries).unwrap();
+            let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+            let selection =
+                crate::certified_products::CertifiedSourceSelection::from_compiler_projection(
+                    &projection,
+                    &physical.metadata_snapshot(),
+                    &validation.inventory,
+                )
+                .unwrap();
+            let stage = crate::declaration_context::CapturedCompilerStage::issue(
+                selection,
+                &retained,
+                entries,
+                &mut validation,
+            )
+            .unwrap();
+            let inputs = stage.compiler_inputs();
+            let row = inputs.native_availability().issued_row(id).unwrap();
+            assert!(row.permits(ordinal));
+            if !complete {
+                assert!(!row.permits(if ordinal == 7 { 17 } else { 7 }));
+            }
+            let [offer] = inputs.issued_offers() else {
+                panic!("one current producer must issue one offer");
+            };
+            assert_eq!(offer.is_full(), complete);
+            retained = retained.retain_custody(&offer.custody_view()).unwrap();
+            snapshots.push((offer.snapshot_facts(), complete));
+        }
+        let (interfaces, originals): (BTreeSet<_>, BTreeSet<_>) = snapshots
+            .iter()
+            .map(|(facts, _)| (facts.interface, facts.original))
+            .unzip();
+        assert_eq!(interfaces.len(), 1);
+        assert_eq!(originals.len(), 3);
+        for (mut facts, complete) in snapshots {
+            let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+            let restored =
+                IssuedNativeOffer::restore_snapshot(&facts, &retained, &mut validation).unwrap();
+            assert_eq!(restored.snapshot_facts(), facts);
+            assert_eq!(restored.is_full(), complete);
+            if !complete {
+                let NativeOfferSnapshotBody::Partial(selection) = &facts.body else {
+                    panic!("a nonempty slice must issue Partial");
+                };
+                facts.body = NativeOfferSnapshotBody::Full(selection.clone());
+                assert!(
+                    IssuedNativeOffer::restore_snapshot(&facts, &retained, &mut validation)
+                        .is_err()
+                );
+            }
+        }
+    }
 
     #[test]
     fn complete_availability_preserves_only_its_own_solver_source_receipt() {

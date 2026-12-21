@@ -547,6 +547,7 @@ impl std::io::Write for CountingWriter<'_, '_> {
 }
 
 pub(super) fn normalized_module_size(
+    coverage: super::ModuleProductCoverage,
     row: Item<'_>,
     limit: usize,
     budget: &mut OperationBudget,
@@ -565,7 +566,7 @@ pub(super) fn normalized_module_size(
         state: &state,
     };
     if ciborium::ser::into_writer(
-        &("TPMOD", super::MODULE_PRODUCTS_VERSION, [item]),
+        &(coverage.tag(), super::MODULE_PRODUCTS_VERSION, [item]),
         &mut writer,
     )
     .is_err()
@@ -583,6 +584,7 @@ pub(super) fn normalized_module_size(
 }
 
 pub(super) fn normalized_module_bytes(
+    coverage: super::ModuleProductCoverage,
     row: Item<'_>,
     size: usize,
     budget: &mut OperationBudget,
@@ -598,7 +600,7 @@ pub(super) fn normalized_module_bytes(
         state: &state,
     };
     if let Err(error) = ciborium::ser::into_writer(
-        &("TPMOD", super::MODULE_PRODUCTS_VERSION, [item]),
+        &(coverage.tag(), super::MODULE_PRODUCTS_VERSION, [item]),
         &mut bytes,
     ) {
         return Err(state

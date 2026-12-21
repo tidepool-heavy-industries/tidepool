@@ -1618,6 +1618,28 @@ pub fn parse_module_products_with_framing(
     InventoryOperation::new(limits).parse_module_products_with_framing(bytes, requirements)
 }
 
+/// Coverage is authenticated by the singleton's tag and therefore by its
+/// digest. A selected row never asserts that its supplied groups are exhaustive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModuleProductCoverage {
+    Complete,
+    Selected,
+}
+
+impl ModuleProductCoverage {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Complete => "TPMOD",
+            Self::Selected => "TPSLICE",
+        }
+    }
+}
+
+enum ModuleEnvelope {
+    CompleteInventory,
+    WorldSingleton,
+}
+
 /// A module and its canonical singleton framing issued by one bounded decode.
 /// The framing retains the original opaque interface and group byte strings.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1625,6 +1647,7 @@ pub struct FramedModuleProduct(Arc<FramedProductData>);
 
 #[derive(Debug)]
 struct FramedProductData {
+    coverage: ModuleProductCoverage,
     product: RawModuleProduct,
     framing: Vec<u8>,
     framing_digest: std::sync::OnceLock<[u8; 32]>,
@@ -1639,6 +1662,19 @@ impl PartialEq for FramedProductData {
 impl Eq for FramedProductData {}
 
 impl FramedModuleProduct {
+    pub fn coverage(&self) -> ModuleProductCoverage {
+        self.0.coverage
+    }
+
+    fn require_complete(&self) -> Result<(), ParseError> {
+        if self.coverage() == ModuleProductCoverage::Selected {
+            return Err(ParseError::Malformed(
+                "selected World row is not a complete module product".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn product(&self) -> &RawModuleProduct {
         &self.0.product
     }
@@ -1665,6 +1701,7 @@ impl FramedModuleProduct {
         self,
         operation: &InventoryOperation,
     ) -> Result<RawModuleProduct, ParseError> {
+        self.require_complete()?;
         match Arc::try_unwrap(self.0) {
             Ok(data) => Ok(data.product),
             Err(shared) => {
@@ -1678,6 +1715,7 @@ impl FramedModuleProduct {
         self,
         operation: &InventoryOperation,
     ) -> Result<(RawModuleProduct, Vec<u8>), ParseError> {
+        self.require_complete()?;
         match Arc::try_unwrap(self.0) {
             Ok(data) => Ok((data.product, data.framing)),
             Err(shared) => {
@@ -1718,6 +1756,7 @@ pub use world_modules::{
 
 fn frame_module_product(
     product: RawModuleProduct,
+    coverage: ModuleProductCoverage,
     row: wire::Item<'_>,
     size: usize,
     budget: &mut OperationBudget,
@@ -1725,7 +1764,8 @@ fn frame_module_product(
     budget.reserve::<(FramedProductData, [usize; 2])>(1)?;
     Ok(FramedModuleProduct(Arc::new(FramedProductData {
         product,
-        framing: wire::normalized_module_bytes(row, size, budget)?,
+        coverage,
+        framing: wire::normalized_module_bytes(coverage, row, size, budget)?,
         framing_digest: Default::default(),
         interface_digest: Default::default(),
     })))
@@ -1901,9 +1941,39 @@ impl InventoryOperation {
             requirements,
             self.limits,
             &mut *budget,
-            None,
-            |product, _, _, _| Ok(product),
+            ModuleEnvelope::CompleteInventory,
+            |product, _, _, _, _| Ok(product),
         )
+    }
+
+    /// Reopen an already sealed singleton. Preserve the coverage required
+    /// by the recovered owner. This method does not grant any group demand.
+    pub fn parse_recovery_module_product(
+        &self,
+        bytes: &[u8],
+        requirements: &ProgramRequirements,
+    ) -> Result<(RawModuleProduct, ModuleProductCoverage), ParseError> {
+        self.with_budget(|budget| {
+            let mut rows = parse_module_products_inner(
+                bytes,
+                requirements,
+                self.limits,
+                budget,
+                ModuleEnvelope::WorldSingleton,
+                |product, coverage, row, size, budget| {
+                    if coverage == ModuleProductCoverage::Selected {
+                        budget.charge(bytes.len())?;
+                        if wire::normalized_module_bytes(coverage, row, size, budget)? != bytes {
+                            return Err(ParseError::Malformed(
+                                "noncanonical selected module framing".into(),
+                            ));
+                        }
+                    }
+                    Ok((product, coverage))
+                },
+            )?;
+            Ok(rows.pop().expect("checked singleton count"))
+        })
     }
 
     pub fn parse_module_products_with_framing(
@@ -1920,7 +1990,7 @@ impl InventoryOperation {
             requirements,
             self.limits,
             &mut budget,
-            None,
+            ModuleEnvelope::CompleteInventory,
             frame_module_product,
         )
     }
@@ -1931,9 +2001,10 @@ fn parse_module_products_inner<T>(
     requirements: &ProgramRequirements,
     inventory: InventoryDecodeLimits,
     budget: &mut OperationBudget,
-    expected_count: Option<usize>,
+    envelope: ModuleEnvelope,
     mut finish: impl FnMut(
         RawModuleProduct,
+        ModuleProductCoverage,
         wire::Item<'_>,
         usize,
         &mut OperationBudget,
@@ -1950,18 +2021,26 @@ fn parse_module_products_inner<T>(
     let header = item
         .record(budget)?
         .ok_or_else(|| ParseError::Malformed("module products require an array".into()))?;
-    if header.len() != 3
-        || header[0].text() != Some("TPMOD")
-        || header[1].unsigned() != Some(MODULE_PRODUCTS_VERSION)
-    {
+    if header.len() != 3 || header[1].unsigned() != Some(MODULE_PRODUCTS_VERSION) {
         return Err(ParseError::Malformed(
             "unsupported module products header".into(),
         ));
     }
+    let coverage = match header[0].text() {
+        Some("TPMOD") => ModuleProductCoverage::Complete,
+        Some("TPSLICE") if matches!(envelope, ModuleEnvelope::WorldSingleton) => {
+            ModuleProductCoverage::Selected
+        }
+        _ => {
+            return Err(ParseError::Malformed(
+                "unsupported module products header".into(),
+            ))
+        }
+    };
     let mut modules = header[2]
         .array()
         .ok_or_else(|| ParseError::Malformed("module products require modules".into()))?;
-    if expected_count.is_some_and(|count| modules.len() != count) {
+    if matches!(envelope, ModuleEnvelope::WorldSingleton) && modules.len() != 1 {
         return Err(ParseError::Malformed("expected one module product".into()));
     }
     budget.reserve::<T>(modules.len())?;
@@ -1979,6 +2058,9 @@ fn parse_module_products_inner<T>(
         let name = fields[1].text().ok_or_else(invalid)?;
         let interface = fields[2].bytes().ok_or_else(invalid)?;
         let groups = fields[3].array().ok_or_else(invalid)?;
+        if coverage == ModuleProductCoverage::Selected && groups.len() == 0 {
+            return Err(ParseError::Malformed("empty World module slice".into()));
+        }
         if unit.is_empty()
             || name.is_empty()
             || interface.is_empty()
@@ -1997,7 +2079,7 @@ fn parse_module_products_inner<T>(
             )));
         }
         let normalized_size =
-            wire::normalized_module_size(module, inventory.max_module_bytes, budget)?;
+            wire::normalized_module_size(coverage, module, inventory.max_module_bytes, budget)?;
         let projected = decode_module_groups(groups, unit, name, requirements, limits, budget)?;
         let identity_bytes = unit
             .len()
@@ -2014,7 +2096,7 @@ fn parse_module_products_inner<T>(
             interface: interface.to_vec(),
             groups: projected,
         };
-        output.push(finish(product, module, normalized_size, budget)?);
+        output.push(finish(product, coverage, module, normalized_size, budget)?);
     }
     Ok(output)
 }
