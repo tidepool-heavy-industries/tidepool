@@ -122,6 +122,31 @@ cover the process during each interval, including package work. They cannot
 tell us how much disappears with a smaller HOME selection. Check the
 [certification cost](epics/B3-fragments/) alongside demand discovery.
 
+## Deriving versions after support selection
+
+The first follow-up uses `19edc42b6acce89b82c115e860a50e1f3c7721dc` plus
+the compiler and test diff with SHA-256
+`b87011b1d61cdd805492153d737bbec0a0899f0c8663316220393108863b79fe`.
+The Rust binary stayed the same. The extractor worker changed from
+`4e348e7b2e6bb98f2bd5f8061a3b0d064da9751420300af2748d15e26e08c5d3`
+to `b54961d54d9b94d6b7544d53451802368e762568703a7eb8d453a665f2e26667`.
+
+The three split receipts each had 23 support owners with 20,799,731
+singleton bytes. Admission retains the version inputs. Selecting the support
+version avoids deriving a discarded stage version over those same bytes.
+The group counts, grants and 12 refusal controls matched the control.
+
+| Warm observation | Control 1 | Control 2 | Follow-up 1 | Follow-up 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Preparation allocation, MB | 1,190.4 | 1,189.0 | 1,182.0 | 1,180.7 |
+| Preparation, ms | 1,346 | 1,519 | 1,475 | 1,737 |
+| Private turn, ms | 2,525 | 2,651 | 2,670 | 2,884 |
+
+Both follow-up turns were slower. These two samples per build cannot
+isolate the latency effect of version derivation. Certification still
+resolves package owners and processes the full set of group witnesses.
+Measure those costs separately when comparing selective issuance.
+
 ## Hosted baseline
 
 The prior 50-display one-worker run on the pre-test patch measured 3.803 s

@@ -967,13 +967,14 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
             [if dependencyModuleUnit node == T.unpack unit && dependencyModuleName node == T.unpack name
                 && not (dependencyModuleBoot node) then node {dependencyModuleProduct=ProductReady} else node
             | node <- dependencyModules dependencies]}
-          provisional = case (retained,identityDigests) of
-            (Nothing,Just (producer,semantic)) -> fmap (T.pack . (\source -> productVersionFromDigests producer semantic
-              (T.unpack unit) (T.unpack name) (T.unpack source) interfaceBytes (moduleProductBytes encoding) packages))
-              (readyNativeProductSourceSha256 readyDependencies (T.unpack unit) (T.unpack name))
-            _ -> Nothing
-      seals <- NativeInventory.EmittedModuleSeals <$> traverse (shape . Execution.parseSha256Hex) provisional
-        <*> shape (Execution.parseSha256Hex (T.pack (shaHex interfaceBytes)))
+      versionBasis <- case (retained,identityDigests) of
+        (Nothing,Just (producer,semantic)) -> forM
+          (readyNativeProductSourceSha256 readyDependencies (T.unpack unit) (T.unpack name)) $ \source -> do
+            digest <- shape (Execution.parseSha256Hex source)
+            pure $! NativeInventory.EmittedVersionBasis producer semantic digest
+        _ -> pure Nothing
+      seals <- NativeInventory.EmittedModuleSeals versionBasis
+        <$> shape (Execution.parseSha256Hex (T.pack (shaHex interfaceBytes)))
         <*> shape (Execution.parseSha256Hex (T.pack (digestHex (moduleProductDigest encoding))))
         <*> shape (Execution.parseSha256Hex (T.pack (shaHex packages)))
       pure (NativeInventory.AdmittedEmittedModule (Execution.ModuleOwnerKey unit name)
@@ -1725,9 +1726,19 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
         pure [(outDir </> "execution-source.cbor",bytes)]
       _ -> pure []
     (targetContext,certificateBytes,packageInterfaceWrites) <- timeDetailPhase timing "module_products" "certify" $ do
-      let emittedSeals = Map.fromList
+      -- The strict map forces only the tuple. Leave the stage version lazy
+      -- until certification chooses between it and the closed support version.
+      let stageVersion module_ seals = case NativeInventory.emittedVersionBasis seals of
+            Nothing -> ""
+            Just (NativeInventory.EmittedVersionBasis producer semantic source) ->
+              let body = NativeInventory.emittedModuleEncoding module_
+                  (unit,name,iface,_) = moduleProductInput body
+              in T.pack (productVersionFromDigests producer semantic
+                (T.unpack unit) (T.unpack name) (T.unpack (Execution.sha256HexText source))
+                iface (moduleProductBytes body) (NativeInventory.emittedModulePackageBytes module_))
+          emittedSeals = Map.fromList
             [( (Execution.ownerUnit owner,Execution.ownerModule owner)
-             , (maybe "" Execution.sha256HexText (NativeInventory.emittedProvisionalVersion seals)
+             , (stageVersion module_ seals
                ,Execution.sha256HexText (NativeInventory.emittedInterfaceSeal seals)
                ,Execution.sha256HexText (NativeInventory.emittedNativeSeal seals)
                ,Execution.sha256HexText (NativeInventory.emittedPackageSeal seals)))

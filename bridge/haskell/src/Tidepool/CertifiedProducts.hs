@@ -1330,7 +1330,8 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
               let name = root </> (artifactSha256 body ++ ".support.cbor")
                   stable = versions (artifactDigestBytes body) [(key p,productSourceSha p) | p <- support]
                   seals = Map.mapWithKey (\owner (v,i,n,k) -> (Map.findWithDefault v owner stable,i,n,k)) stageSeals
-              unless (Map.keysSet stable == Set.fromList (map key support)) (fail "incomplete World support versions")
+              unless (Map.keysSet stable == Set.fromList (map key support) && all (not . T.null) stable)
+                (fail "incomplete World support versions")
               delivery <- deliverArtifact offered body (BS.writeFile name (artifactBytes body))
               emitCount timing "world_support_groups_reused" (if hit then fromIntegral (sum (map (length . rows) support)) else 0)
               pure (delta,seals,[array [encodeBytes (artifactDigestBytes body),encodeWord64 (fromIntegral (artifactLength body))]],[(name,delivery)])
@@ -1406,6 +1407,9 @@ encodeCertifiedOriginalProductsWithCapture issuer offered outputRoot prior origi
           pure $ do
             sourceSeals <- renderNativeSourceSealResult $ admittedNativeSourceSeals exact cached
               >>= mergeNativeSourceSeals (maybe Map.empty targetNativeSourceSeals prior)
+            forM_ (Map.elems emittedSeals) $ \(version,_,_,_) ->
+              unless (T.null version) $
+                either (Left . show) (const (Right ())) (NativeKey.parseSha256Hex version)
             versions <- retainedNativeVersions outputRoot sourceSeals emittedSeals packages products moduleRows
             finalizedSeals <- renderNativeSourceSealResult (finalizeNativeSourceSeals sourceSeals emittedSeals versions)
             let observedRows =

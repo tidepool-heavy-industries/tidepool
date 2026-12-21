@@ -153,6 +153,7 @@ import Tidepool.TypedSegment (typedSegmentPlanItems, TypedItemPlan(..), TypedIte
 import Tidepool.GhcPipeline
   ( CompilerScope, PipelineSelection(..), CompilePurpose(..), pprPipelineResult, prHscEnv, prWarningDiagnostics, runPipelineSessionSelected
   , scopedCompile, scopedEnsureWorld, scopedReadExactScope, scopedCompileWorldCell, scopedPrepareWorldCellStage, scopedValidateWorldCell
+  , compiledWorldProductIdentity, worldProductIdentityDigests
   , completedCompilerWorldStage, compilerPreparedBodies, compilerOriginalProjections, withCompiledWorldStage
   , completedCompilerResult, completedCompilerWorldCompletion, worldCompilerCompletionInputs
   , worldCellExactImports, worldCellTypeInterfaces, worldCellSelectedInterfaces, worldCellSourceSelection, pprOriginalBindings, pprOriginalReferences
@@ -162,7 +163,7 @@ import Tidepool.GhcPipeline
   , pprReuseContext, pprModules, pprProductInterfaces, pprFinalizedModules, preparedSegmentProducts, prTargetTcGblEnv
   , preparedExactCompilation, preparedFreshDependencies
   , withResidentCompilerScopes, scopedRunGhc )
-import Tidepool.ExecutionSchema (SymbolIdentity(..), ProjectedGroup(..))
+import Tidepool.ExecutionSchema (SymbolIdentity(..), ProjectedGroup(..), sha256HexText)
 import Tidepool.FinalizedModule (finalizedTidyGuts)
 import Tidepool.PlannedDeclaration (plannedModule)
 import Tidepool.ImportSyntax
@@ -5448,9 +5449,21 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                               let freshModules = [value | value <- NativeInventory.inventoryEmittedModules
                                       (currentNativeInventory currentInventory)
                                     , NativeInventory.emittedModuleOrigin value == NativeInventory.CurrentHomeModule]
-                              unless (not (null freshModules) && all
-                                  (isJust . NativeInventory.emittedProvisionalVersion . NativeInventory.emittedModuleSeals) freshModules)
-                                (fail "fresh World products lack their issued backing identity")
+                              digests <- worldProductIdentityDigests <$> compiledWorldProductIdentity stage
+                              let dependencies = preparedFreshDependencies prepared
+                                  hasBasis value = case NativeInventory.emittedVersionBasis
+                                      (NativeInventory.emittedModuleSeals value) of
+                                    Nothing -> False
+                                    Just (NativeInventory.EmittedVersionBasis issuer semantic source) ->
+                                      let (unit,name,_,_) = moduleProductInput (NativeInventory.emittedModuleEncoding value)
+                                      in (issuer,semantic) == digests && [sha256HexText source] ==
+                                        [T.pack (dependencySourceSha256 input)
+                                        | node <- dependencyModules dependencies, not (dependencyModuleBoot node)
+                                        , (dependencyModuleUnit node,dependencyModuleName node) == (T.unpack unit,T.unpack name)
+                                        , input <- dependencySources dependencies
+                                        , dependencySourcePath input == dependencyModuleSource node]
+                              unless (not (null freshModules) && all hasBasis freshModules)
+                                (fail "fresh World products lost their paired producer, stage or source identity")
                               let ownMetadata = currentOriginalGroupMetadata currentInventory
                                   metadataIdentity (constructors,sites) =
                                     (map issuedConstructorIdentity constructors,sites)

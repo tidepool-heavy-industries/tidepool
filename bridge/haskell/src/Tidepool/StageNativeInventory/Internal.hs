@@ -79,8 +79,13 @@ data HomeModuleProjectionScope = HomeModuleProjectionScope
 data EmittedModuleOrigin = CurrentHomeModule | RecoveredHomeModule
   deriving (Eq, Ord, Show)
 
+-- Admission compares the inputs to version derivation. A closed World
+-- support set acquires its own context only after import certification.
+data EmittedVersionBasis = EmittedVersionBasis !BS.ByteString !BS.ByteString !Sha256Hex
+  deriving (Eq, Ord, Show)
+
 data EmittedModuleSeals = EmittedModuleSeals
-  { emittedProvisionalVersion :: !(Maybe Sha256Hex)
+  { emittedVersionBasis :: !(Maybe EmittedVersionBasis)
   , emittedInterfaceSeal :: !Sha256Hex
   , emittedNativeSeal :: !Sha256Hex
   , emittedPackageSeal :: !Sha256Hex
