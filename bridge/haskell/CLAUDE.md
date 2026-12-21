@@ -747,8 +747,10 @@ single frontend issuer. Unavailable reasons are `no-fresh-originals`,
 
 Native product origins are `fresh`, `cached`, or `retained-core`. Retained
 Core is prepared from the original admitted canonical interface/Core pair.
-A standalone World executable can select the reached groups of a canonical
-support owner. Prior-stage and exact-input recovery require whole products.
+Selection is per executable stage. When the stage spans the entire cell,
+include the roots of every item in the worklist. The reader checks that
+every reserved item belongs to the same typed stage. Multi-stage cells,
+prior-stage recovery and exact-input recovery require whole products.
 The retained owner keeps its original certificate, source identity, package
 imports and dependency seals. It grants neither current source selection nor
 a source execution recipe.

@@ -43,15 +43,15 @@ whole-product assumptions these changes must retire together.
 
 ## Why these seams
 
-For a single executable item the [World worklist](../../bridge/haskell/src/Tidepool/CompilerProducts.hs)
-can follow lowered globals from the scaffold and certify only the reached
+For a single executable stage the [World worklist](../../bridge/haskell/src/Tidepool/CompilerProducts.hs)
+follows lowered globals from all item roots and certifies only the reached
 groups of fresh or canonical support. The [wire contract](../../docs/compiler-work-map.md)
 preserves that coverage through transfer and recovery. GHC still prepares
 the STG roster for each reached owner. Selected bytes still contribute to
 the module seal, so overlapping selections can have different certificates.
 B2 moves demand ahead of whole-module preparation. B3 and C1 must support
 adding groups under a stable original without changing earlier references.
-Multi-item cells and prior-stage or exact-input recovery still exercise
+Multi-stage cells and prior-stage or exact-input recovery still exercise
 the whole-owner path.
 
 The smallest useful deployment is one matched compiler and host passing a

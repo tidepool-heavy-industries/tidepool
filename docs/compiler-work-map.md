@@ -71,14 +71,15 @@ offer. Neither endpoint needs to retain a chain of previous descriptors.
 The compiler and host must upgrade together. Finite compilation and cold
 recovery continue to use their own self-contained evidence.
 
-A standalone executable item keeps its whole scaffold. Fresh support and
-support recovered from the admitted canonical interface and Core contribute
-the original STG groups reached through lowered globals.
-The worklist follows new edges until it has visited every reachable group.
-It keeps recursive groups intact and assigns ordinals before filtering.
-Retained generations terminate the walk. Prior-stage and exact-input
-recovery still require whole products, as do declarations and multi-item
-cells.
+When a single executable stage covers the entire submission, all its items
+share one complete scaffold. The worklist follows the union of their roots
+through lowered globals, keeping each reached recursive group intact and
+preserving original ordinals. This applies to fresh support and to support
+recovered from the admitted canonical interface and Core. Retained
+generations terminate the walk. Each item still acquires its own exact
+closure. A later stage can demand exports absent from the first stage, so
+multi-stage cells, declarations, prior-stage recovery and exact-input
+recovery still require whole products.
 
 A held HOME projection can supply an alternative to a sibling selection.
 Only reached groups enter the receiver's local projection. A prepared
