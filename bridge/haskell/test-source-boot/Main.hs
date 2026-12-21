@@ -10,7 +10,7 @@ import RequestInputsTest (diagnosticCounterCapture, ownedArenaRangeReads, artifa
 import RequestInputsTest (candidateNativeCensusTransport, canonicalLoadFailureTransport)
 import RequestInputsTest (compilerServiceBootBoundaries, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws)
 import RequestInputsTest (bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage)
-import RequestInputsTest (sourceEvidenceEquality, worldOperandIdentityVectors, worldProductIdentityVectors)
+import RequestInputsTest (sourceEvidenceEquality, worldDependencyEvidenceHistory, worldOperandIdentityVectors, worldProductIdentityVectors)
 import RequestInputsTest (worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections)
 import SourceBootFixtureSupport (withTiming, withScratch)
 import CandidateExecutionSourcesTest (candidateExecutionSourcesTest)
@@ -52,6 +52,7 @@ tests = testGroup "source-boot"
   , testCase "owned arena range reads" ownedArenaRangeReads
   , testCase "artifact byte ownership" artifactByteOwnership
   , testCase "source evidence structural equality preserves rendered relation" sourceEvidenceEquality
+  , testCase "World dependency base survives relocation and observes candidate changes" worldDependencyEvidenceHistory
   , testCase "request input custody histories" requestInputHistories
   , testCase "owned scope input reuse" ownedScopeInputReuse
   , testCase "candidate native census transport" candidateNativeCensusTransport

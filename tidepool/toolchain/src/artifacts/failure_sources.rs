@@ -44,7 +44,8 @@ struct Manifest {
     sources: Vec<SourceCapture>,
 }
 
-struct Retention {
+struct Retention<'a> {
+    world_files: Option<&'a crate::compiler_world::WorldFileOffer>,
     remaining: u64,
     entries: usize,
     declarations: usize,
@@ -75,7 +76,7 @@ impl std::fmt::Display for ReadFailure {
     }
 }
 
-impl Retention {
+impl Retention<'_> {
     fn read(&mut self, path: &Path, limit: u64) -> Result<Vec<u8>, ReadFailure> {
         use std::os::unix::fs::OpenOptionsExt;
         let file = fs::OpenOptions::new()
@@ -168,6 +169,76 @@ impl Retention {
         Ok(())
     }
 
+    fn world_sources(
+        &mut self,
+        directory: &Path,
+        descriptor_bytes: &[u8],
+    ) -> Result<Vec<SourceEvidence>, ReadFailure> {
+        use crate::declaration_context::{
+            decode_world_source_aliases, world_source_header, WorldDependencyDescriptor,
+        };
+        use tidepool_repr::execution_schema::InventoryOperation;
+        let operation = InventoryOperation::new(Default::default());
+        let descriptor = WorldDependencyDescriptor::decode(descriptor_bytes, &operation)
+            .map_err(io::Error::other)?;
+        let receipt = self.read(
+            &directory.join("world-source.cbor"),
+            crate::certified_products::COMPILER_RECEIPT_BYTES_LIMIT as u64,
+        )?;
+        let value = operation
+            .decode_value(&receipt, receipt.len())
+            .map_err(io::Error::other)?;
+        let header = world_source_header(&value).map_err(io::Error::other)?;
+        let aliases =
+            decode_world_source_aliases(&header[10], &operation).map_err(io::Error::other)?;
+        let target = header[5]
+            .as_array()
+            .and_then(|fields| fields.first())
+            .and_then(|name| name.as_text())
+            .map(Path::new)
+            .filter(|path| {
+                path.parent().and_then(Path::to_str)
+                    == directory.file_name().and_then(|name| name.to_str())
+            })
+            .and_then(Path::file_name)
+            .ok_or_else(|| io::Error::other("generated source is not a stage file"))?;
+
+        // A held base may be omitted physically. Consult only this transaction's
+        // offer and only for absence. A broken physical file stays observable.
+        let limit = 4 << 20;
+        let physical;
+        let base = match self.read(&directory.join(descriptor.base_name()), limit) {
+            Ok(bytes) => {
+                physical = bytes;
+                physical.as_slice()
+            }
+            Err(ReadFailure::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                let bytes = self
+                    .world_files
+                    .and_then(|files| files.diagnostic_bytes(&descriptor.base_digest))
+                    .ok_or(error)?;
+                if bytes.len() as u64 > limit.min(self.remaining) {
+                    return Err(ReadFailure::Bound);
+                }
+                self.remaining -= bytes.len() as u64;
+                bytes
+            }
+            Err(error) => return Err(error),
+        };
+        let mut sources = descriptor
+            .diagnostic_sources(base, &aliases, &operation)
+            .map_err(io::Error::other)?;
+        if sources.len() > ENTRY_LIMIT {
+            return Err(io::Error::other("declared source inventory exceeds 4096").into());
+        }
+        for source in &mut sources {
+            if source.path == Path::new("@generated-source") {
+                source.path = directory.join(target);
+            }
+        }
+        Ok(sources)
+    }
+
     fn inventory(&mut self, root: &Path, path: &Path) -> io::Result<()> {
         let relative = path.strip_prefix(root).expect("retained artifact child");
         let graph = path
@@ -177,13 +248,14 @@ impl Retention {
                 name == "execution-source.cbor"
                     || (name.starts_with("execution-") && name.ends_with(".cbor"))
             });
+        let world = path.file_name() == Some(std::ffi::OsStr::new("dependencies.cbor"));
         let dependencies = path.file_name() == Some(std::ffi::OsStr::new("dependencies.json"))
             || (relative.parent() == Some(Path::new("selected-candidate-evidence"))
                 && path
                     .file_name()
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.starts_with("evidence-") && name.ends_with(".json")));
-        if !graph && !dependencies {
+        if !graph && !world && !dependencies {
             return Ok(());
         }
         self.inventories_discovered += 1;
@@ -198,7 +270,9 @@ impl Retention {
             4 << 20
         };
         let sources = self.read(path, limit).and_then(|bytes| {
-            if graph {
+            if world {
+                self.world_sources(path.parent().expect("inventory directory"), &bytes)
+            } else if graph {
                 crate::execution_source::diagnostic_source_inventory(&bytes)
                     .map_err(|error| ReadFailure::Io(io::Error::other(error)))
             } else {
@@ -254,16 +328,30 @@ impl Retention {
 }
 
 pub(super) fn retain(root: &Path, prior_issues: Vec<String>) -> io::Result<()> {
-    retain_with_limit(root, BYTE_LIMIT, prior_issues)
+    retain_with_files(root, prior_issues, None)
 }
 
-fn retain_with_limit(root: &Path, byte_limit: u64, prior_issues: Vec<String>) -> io::Result<()> {
+pub(super) fn retain_with_files(
+    root: &Path,
+    prior_issues: Vec<String>,
+    world_files: Option<&crate::compiler_world::WorldFileOffer>,
+) -> io::Result<()> {
+    retain_with_limit(root, BYTE_LIMIT, prior_issues, world_files)
+}
+
+fn retain_with_limit(
+    root: &Path,
+    byte_limit: u64,
+    prior_issues: Vec<String>,
+    world_files: Option<&crate::compiler_world::WorldFileOffer>,
+) -> io::Result<()> {
     let mut retention_timing = crate::timing::InvocationTiming::start_scoped(
         "diagnostics.consumed_sources",
         "second_tree_walk_and_retention",
     );
     fs::create_dir(root.join("consumed-sources"))?;
     let mut retention = Retention {
+        world_files,
         remaining: byte_limit,
         entries: ENTRY_LIMIT,
         declarations: 65536,
@@ -510,7 +598,7 @@ mod tests {
         };
         let encoded = serde_json::to_vec(&evidence).unwrap();
         fs::write(retained.path().join("dependencies.json"), &encoded).unwrap();
-        retain_with_limit(retained.path(), encoded.len() as u64 + 8, vec![]).unwrap();
+        retain_with_limit(retained.path(), encoded.len() as u64 + 8, vec![], None).unwrap();
         let manifest: serde_json::Value = serde_json::from_slice(
             &fs::read(retained.path().join("consumed-sources.json")).unwrap(),
         )

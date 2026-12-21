@@ -14953,8 +14953,8 @@ fn certify_products_with_support(
     let completed_source = source.shared_completed();
     let final_evidence = completed_source.as_ref();
     let exact = source.exact();
-    // This is a fresh physical observation at the publication boundary, not a
-    // reconstruction of correspondence already issued by source admission.
+    // Publication observes mutable inputs again. A captured World retains
+    // immutable source authority and checks the current target against it.
     final_evidence
         .revalidate(final_target_source)
         .map_err(|failure| CertificationError::CompletedSourceEvidence {

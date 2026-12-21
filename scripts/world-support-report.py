@@ -127,7 +127,12 @@ def support_table(directory, reference, backing):
 class Stage:
     def __init__(self, directory, backing):
         manifest = (directory / "module-product-manifest.cbor").read_bytes()
-        evidence = (directory / "dependencies.json").read_bytes()
+        # Historical captures predate the live World descriptor. TPCERT
+        # commits to the physical evidence bytes in either generation.
+        try:
+            evidence = (directory / "dependencies.cbor").read_bytes()
+        except FileNotFoundError:
+            evidence = (directory / "dependencies.json").read_bytes()
         certificate = (directory / "certified-products.cbor").read_bytes()
         sidecars = (directory / "module-package-imports.cbor").read_bytes()
         magic, version, rows = decode(manifest)

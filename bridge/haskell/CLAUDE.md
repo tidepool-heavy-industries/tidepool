@@ -248,17 +248,28 @@ manifest order into a separately sealed pack. Both endpoints verify the
 physical transfer. The logical stage certificate binds the ordered manifest,
 so the host obtains the same stage identity with a full or empty offer.
 Field 60 also carries a separate sorted offer for finalized payloads,
-package interfaces and package products. A two-element common file reference
+package interfaces, package products and World support and dependency
+tables. A two-element common file reference
 names a physical output. A three-element reference additionally identifies
 the length of a digest-matched body held by the host. Both consume the full
 logical inventory budget. Package and source evidence still belong to the
 current stage. The program-wide
 union of selected references is derived only for native preparation. A transitive reference may reuse only an exact earlier selected
 capture, preserving its original witness. The table grants no runtime
-value permission. The private `TPCWSOURCE4` receipt carries the same closed stage
+value permission. The private `TPCWSOURCE5` receipt carries the same closed stage
 identity and the completion's ordered materialized root aliases as transport
 DATA. Their positions map back to the captured source domain;
 they neither identify logical worlds nor authorize later filesystem reads.
+Each live World stage seals `dependencies.cbor` as its fresh dependency evidence.
+Its `TPCWDEPS1` descriptor binds the source domain, generated source and module
+rows with their insertion positions, and the digest and length of one
+`<sha256>.dependencies.cbor` file. Both parts carry v4 JSON evidence. The base
+holds the remaining rows, ordered resolutions including negative candidates,
+and package names. Paths use `<zero-based alias ordinal>/<suffix>` or
+`@generated-source`. The input owner may reuse a base encoding after comparing
+all ordered facts under its shared byte allowance. Every publication rechecks
+the consumed sources and issues the descriptor against the current completion.
+Ordinary and exact compilation retain their physical `dependencies.json`.
 The matched `TPCWORLD` version 6 carrier exports three compiler roots:
 selected primary rows, occurrences and lexical surface. Its `TPCWREST` version 6
 commitment binds these roots, the captured source seal, producer, profile and
@@ -451,7 +462,7 @@ changed include files cannot survive in a retained source summary.
 
 Fresh HOME parsers use unit/module coordinates with the selected source suffix,
 independent of physical custody and search-root position. Finder paths and source
-receipts remain physical. Generated error literals participate in GHC family
+revalidation use the physical files. Generated error literals participate in GHC family
 fingerprints, so ordinary and World compilation share this coordinate issuer.
 Retained interfaces are never rewritten. The actual preprocessed buffer preserves
 authored LINE labels, CPP `__FILE__` values and preprocessing markers; relocation

@@ -1652,10 +1652,10 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
             moduleRow ((unit,name,boot),edges) = encodeListLen 4
               <> text unit <> text name <> encodeBool boot
               <> encodeListLen (fromIntegral (length edges)) <> foldMap importRow edges
-            sourceEnvelope = toStrictByteString (encodeListLen 12 <> text "TPCWSOURCE4"
+            sourceEnvelope = toStrictByteString (encodeListLen 12 <> text "TPCWSOURCE5"
               <> encodeBytes base <> encodeBytes planDigest <> encodeBytes admission
               <> identity
-              <> fileRef sourceName <> fileRef (stageName "dependencies.json") <> fileRef (stageName "module-package-imports.cbor")
+              <> fileRef sourceName <> fileRef (stageName "dependencies.cbor") <> fileRef (stageName "module-package-imports.cbor")
               <> encodeListLen (fromIntegral (length (worldCellExactImports inputFacts)))
               <> foldMap moduleRow (worldCellExactImports inputFacts)
               <> encodeSourceSelectedOriginals (worldCellSourceSelection inputFacts)

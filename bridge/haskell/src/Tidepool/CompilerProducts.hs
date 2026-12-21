@@ -93,7 +93,7 @@ import Tidepool.ExactScope
   ( WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations
-  , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals
+  , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding
   , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), canonicalCertificateBytes, canonicalCertificatePath)
 import Tidepool.ExecutionEncode
   ( ModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductDigest
@@ -146,6 +146,7 @@ import Tidepool.GhcPipeline
   , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots
   , revalidatePreparedCandidateInputs )
 import Tidepool.GhcPipeline (WorldCellInputs, worldCellSingleExecutable, worldCellTypeInterfaces, worldCellDependencyBasis
+  , worldCellSourceSnapshot, worldCellSourceRootAliases
   , WorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences)
 import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..), candidateExecutionSources)
 import qualified Tidepool.NativeOriginalCensus as Native
@@ -1796,9 +1797,22 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
           PreparedOrdinarySource -> freshDependencies
           _ -> freshDependencies
             { dependencyCacheSafe = False, dependencySelectionComplete = False }
-    dependencyBytes <- timeDetailPhase timing "module_products" "dependency_evidence" $
-      writeDependencyEvidence outDir finalDependencies
-    let evidenceBytes = dependencyBytes
+        rowOwner = originalProjectionRowOwner =<< (preparedRowCache =<< issued)
+    (dependencyOutput@(_,evidenceBytes),dependencyBases) <- timeDetailPhase timing "module_products" "dependency_evidence" $
+      case (kind,preparedSourceRoute prepared) of
+        (SegmentOriginalFacts,PreparedWorldSource _ domain) -> do
+          inputs <- maybe (fail "World dependencies lack their issuing stage") pure (issued >>= preparedStageInputs)
+          withPreparedWorldStageInputs inputs $ \_ world _ -> do
+            let reuse key fresh = do
+                  result@(hit,_) <- reuseWorldDependencyEncoding rowOwner key fresh
+                  emitCount timing "world_dependency_base_reused" (if hit then 1 else 0)
+                  pure result
+            (descriptor,body) <- writeWorldDependencyEvidence reuse fileOffer outDir domain
+              (worldCellSourceRootAliases world) (worldCellSourceSnapshot world) finalDependencies
+            pure ((outDir </> "dependencies.cbor",descriptor),[body])
+        _ -> do
+          json <- writeDependencyEvidence outDir finalDependencies
+          pure ((outDir </> "dependencies.json",json),[])
     sourceRecipe <- case preparedSourceRoute prepared of
       PreparedOrdinarySource -> pure OrdinaryExecutionSource
       PreparedWorldSource base domain -> pure
@@ -1844,8 +1858,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
       identity <- traverse worldStageProductIdentity (preparedStageInputs =<< issued)
       let target = tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
           targetKey = (T.pack (unitString (moduleUnit target)),T.pack (moduleNameString (moduleName target)))
-          cache = originalProjectionRowOwner =<< (preparedRowCache =<< issued)
-          issuer = fmap (\world -> (cache,targetKey,supportVersions (fst (worldProductIdentityDigests world)))) identity
+          issuer = fmap (\world -> (rowOwner,targetKey,supportVersions (fst (worldProductIdentityDigests world)))) identity
           supportVersions producer seal members =
             let bodies = Map.fromList [((u,n),(iface,encoding,productPackages Map.! (T.unpack u,T.unpack n)))
                   | encoding <- freshProducts, let (u,n,iface,_) = moduleProductInput encoding]
@@ -1901,12 +1914,11 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
             (fail "source original conflicts with its earlier captured identity")
           pure known) previousCaptures (Map.toAscList sourceOriginals)
     outputSeals <- either fail pure $ freshOutputSealsFromWrites
-      ([packageInventoryOutput]
-        ++ [(outDir </> "dependencies.json",dependencyBytes)]
+      ([packageInventoryOutput,dependencyOutput]
         ++ executionOutput
         ++ [(canonicalCertificatePath proof,canonicalCertificateBytes proof)
             | proof <- Map.elems sourceOriginals])
-      ((fst productOutput,writtenArtifact (snd productOutput)) : finalizedOutputs ++ packageOutputs ++ packageInterfaceWrites)
+      ((fst productOutput,writtenArtifact (snd productOutput)) : dependencyBases ++ finalizedOutputs ++ packageOutputs ++ packageInterfaceWrites)
     case kind of
       SegmentOriginalFacts -> pure ()
       OrdinaryProductFacts -> do

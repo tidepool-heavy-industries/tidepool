@@ -20,7 +20,7 @@ module Tidepool.ExactScope
   , canonicalProofMatchesOwner
   , scopeIncludePaths
   , lookupModuleRowDonor, publishModuleRowDonor, moduleRowRetention
-  , SupportEncodingKey, reuseSupportEncoding
+  , SupportEncodingKey, reuseSupportEncoding, reuseWorldDependencyEncoding
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner
   , InputRetentionLimits, optionalInputByteLimit, originalImageCountLimit
   , exactInputRetentionLimits, commitWorldInputRetention
@@ -139,7 +139,7 @@ import Tidepool.FinalizedModuleArtifacts
 import Tidepool.Timing (readTimingEnabled, readSummaryTimingEnabled, timeDetailPhase, emitCount, withValidationTiming)
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyModule(..), DependencyImport(..), DependencyResolution(..), encodeDependencyEvidence
-  , dependencyResolutionCandidates
+  , dependencyResolutionCandidates, WorldDependencyKey, worldDependencyKeyCharge
   , DependencyQualifier(..), renderDependencyQualifier, parseDependencyQualifier, revalidateDependencyEvidence, revalidateDependencySources )
 
 data ExactScope = ExactScope
@@ -513,21 +513,25 @@ newExactInputOwner = do
   -- RSS admission/rotation continues to own total GHC residency.
   let limit = min allowance retention
   ExactInputOwner limit <$> newMVar (RetainedOriginalInputs [] decoder emptyDecodedOriginalFacts 0
-    (RowEntries limit 0 0 Map.empty Map.empty Nothing))
+    (RowEntries limit 0 0 Map.empty Map.empty (HeldEncodings Nothing Nothing)))
 
 -- The input owner retains row bytes only in the space left by World backing
 -- and original images. Stable names do not keep their GHC referents alive.
 type RowOwner = (T.Text,T.Text)
 data HeldRow = forall a. HeldRow !(StableName a) !ModuleProductDonor !Integer
 data RowEntries = RowEntries !Integer !Integer !Integer !(Map.Map RowOwner HeldRow) !(Map.Map Integer RowOwner)
-  !(Maybe HeldSupport)
+  !HeldEncodings
 
 -- Only the neutral encoding lives here. The worker still resolves every
 -- reference for this preparation before comparing the complete ordered key.
 type SupportEncodingKey =
   [((T.Text,T.Text,T.Text,T.Text,[(T.Text,T.Text,T.Text)]),
     [(Word,[Schema.GlobalWitnessFor WorldOriginalReference],Maybe BS.ByteString)])]
-data HeldSupport = HeldSupport !SupportEncodingKey !ArtifactBytes !Integer
+data HeldEncoding key = HeldEncoding !key !ArtifactBytes !Integer
+data HeldEncodings = HeldEncodings
+  { heldSupport :: !(Maybe (HeldEncoding SupportEncodingKey))
+  , heldDependencies :: !(Maybe (HeldEncoding WorldDependencyKey))
+  }
 
 -- Charge every occurrence including repeated references, list cells, boxed
 -- coordinates and up to four UTF-8 bytes per character. Traversing each field
@@ -563,21 +567,32 @@ supportKeyCharge = foldM chargeModule 2048
 
 reuseSupportEncoding :: Maybe ExactInputOwner -> SupportEncodingKey -> ArtifactBytes
   -> IO (Bool,ArtifactBytes)
-reuseSupportEncoding Nothing _ fresh = pure (False,fresh)
-reuseSupportEncoding (Just (ExactInputOwner _ ref)) key fresh = do
+reuseSupportEncoding = reuseEncoding heldSupport
+  (\entry held -> held {heldSupport=Just entry}) supportKeyCharge
+
+reuseWorldDependencyEncoding :: Maybe ExactInputOwner -> WorldDependencyKey -> ArtifactBytes
+  -> IO (Bool,ArtifactBytes)
+reuseWorldDependencyEncoding = reuseEncoding heldDependencies
+  (\entry held -> held {heldDependencies=Just entry}) (Just . worldDependencyKeyCharge)
+
+reuseEncoding :: Eq key => (HeldEncodings -> Maybe (HeldEncoding key))
+  -> (HeldEncoding key -> HeldEncodings -> HeldEncodings) -> (key -> Maybe Integer)
+  -> Maybe ExactInputOwner -> key -> ArtifactBytes -> IO (Bool,ArtifactBytes)
+reuseEncoding _ _ _ Nothing _ fresh = pure (False,fresh)
+reuseEncoding lookupEntry insertEntry keyCharge (Just (ExactInputOwner _ ref)) key fresh = do
   RetainedOriginalInputs _ _ _ _ (RowEntries _ _ _ _ _ held) <- readMVar ref
-  case held of
-    Just (HeldSupport previous body _) | key == previous -> pure (True,body)
+  case lookupEntry held of
+    Just (HeldEncoding previous body _) | key == previous -> pure (True,body)
     _ -> do
       -- Never evaluate a new encoding or traverse a key under the owner lock.
-      forM_ (supportKeyCharge key) $ \keyBytes -> do
+      forM_ (keyCharge key) $ \keyBytes -> do
         charge <- evaluate (keyBytes + toInteger (BS.length (artifactBytes fresh)))
         modifyMVarMasked ref $ \current@(RetainedOriginalInputs images decoder facts world
             (RowEntries allowance used next rows fifo old)) -> do
-          let rowBytes = used - maybe 0 (\(HeldSupport _ _ size) -> size) old
+          let rowBytes = used - maybe 0 (\(HeldEncoding _ _ size) -> size) (lookupEntry old)
           if rowBytes + charge > allowance then pure (current,()) else do
             let updated = RowEntries allowance (rowBytes + charge) next rows fifo
-                  (Just (HeldSupport key fresh charge))
+                  (insertEntry (HeldEncoding key fresh charge) old)
             inputs <- evaluate (RetainedOriginalInputs images decoder facts world updated)
             pure (inputs,())
       pure (False,fresh)
@@ -602,8 +617,10 @@ removeRow owner entries@(RowEntries allowance used next rows fifo held) = case M
 
 trimRows :: Integer -> RowEntries -> RowEntries
 trimRows allowance entries@(RowEntries _ used next rows fifo held)
-  | used > allowance, Just (HeldSupport _ _ charge) <- held =
-      trimRows allowance (RowEntries allowance (used - charge) next rows fifo Nothing)
+  | used > allowance, Just (HeldEncoding _ _ charge) <- heldDependencies held =
+      trimRows allowance (RowEntries allowance (used - charge) next rows fifo (held {heldDependencies=Nothing}))
+  | used > allowance, Just (HeldEncoding _ _ charge) <- heldSupport held =
+      trimRows allowance (RowEntries allowance (used - charge) next rows fifo (held {heldSupport=Nothing}))
   | used > allowance, Just (_,oldest) <- Map.lookupMin fifo = trimRows allowance (removeRow oldest entries)
   | otherwise = RowEntries allowance used next rows fifo held
 

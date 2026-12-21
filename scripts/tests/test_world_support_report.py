@@ -318,6 +318,18 @@ class WorldSupportTests(unittest.TestCase):
         self.assertNotEqual(resolve(b"x", 1), resolve(b"y", 1))
         self.assertNotEqual(resolve(b"x", 1), resolve(b"x", 2))
 
+    def test_world_certificate_commits_to_the_live_descriptor_when_present(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = stage(Path(temp) / "live", False)
+            old = directory / "dependencies.json"
+            descriptor = directory / "dependencies.cbor"
+            old.rename(descriptor)
+            support.Stage(directory, {})
+            old.write_bytes(descriptor.read_bytes())
+            descriptor.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "fresh module commitment mismatch"):
+                support.Stage(directory, {})
+
     def test_split_payload_agrees_with_inline_and_requires_matching_backing(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

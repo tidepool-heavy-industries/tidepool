@@ -1929,6 +1929,10 @@ impl<'a> WorldSourcePathDomain<'a> {
         self.aliases
     }
 
+    pub(crate) fn captured_seal(&self) -> &[u8; 32] {
+        self.sources.seal()
+    }
+
     fn relative<'p>(&self, path: &'p Path) -> Result<(usize, &'p Path), CompileError> {
         if !absolute_source_alias(path) {
             return Err(source_failure("world source path leaves its root alias"));
@@ -1947,6 +1951,17 @@ impl<'a> WorldSourcePathDomain<'a> {
         Err(source_failure(
             "world source path has no captured root alias",
         ))
+    }
+
+    pub(crate) fn captured_digest(&self, path: &Path) -> Result<[u8; 32], CompileError> {
+        let (index, relative) = self.relative(path)?;
+        let bytes = self.sources.roots[index]
+            .bodies
+            .get(relative)
+            .ok_or_else(|| {
+                source_failure("world dependency is outside the captured source namespace")
+            })?;
+        Ok(world_digest(bytes))
     }
 
     pub(crate) fn selected_source(
@@ -1975,8 +1990,36 @@ impl<'a> WorldSourcePathDomain<'a> {
 
     pub(crate) fn require_absent(&self, path: &Path) -> Result<(), CompileError> {
         let (index, relative) = self.relative(path)?;
-        if self.sources.roots[index].bodies.contains_key(relative) {
-            return Err(source_failure("world source negative candidate is present"));
+        self.require_absent_at(index, relative)
+    }
+
+    /// Only called with an authenticated root index and canonical relative path.
+    /// A directory at the candidate or a file above it would also fail the
+    /// ordinary validator's requirement for an unambiguous missing file.
+    pub(crate) fn require_absent_at(
+        &self,
+        index: usize,
+        relative: &Path,
+    ) -> Result<(), CompileError> {
+        use std::ops::Bound;
+        let files = &self
+            .sources
+            .roots
+            .get(index)
+            .ok_or_else(|| source_failure("world source root index"))?
+            .bodies;
+        if files
+            .range::<Path, _>((Bound::Included(relative), Bound::Unbounded))
+            .next()
+            .is_some_and(|(path, _)| path.starts_with(relative))
+            || relative
+                .ancestors()
+                .skip(1)
+                .any(|parent| files.contains_key(parent))
+        {
+            return Err(source_failure(
+                "world source negative candidate is present or unavailable",
+            ));
         }
         Ok(())
     }
@@ -1984,6 +2027,7 @@ impl<'a> WorldSourcePathDomain<'a> {
 
 fn absolute_source_alias(path: &Path) -> bool {
     path.is_absolute()
+        && !path.as_os_str().as_encoded_bytes().contains(&0)
         && !path.components().any(|component| {
             matches!(
                 component,
@@ -6086,6 +6130,8 @@ impl WorldCellOutputAdmission {
 /// carries physical custody, independently of semantic or native admission.
 #[derive(Clone, Debug)]
 pub(crate) struct WorldOutputFile {
+    pub(crate) dependency_base:
+        std::sync::OnceLock<Arc<crate::declaration_context::WorldDependencyBase>>,
     pub(crate) offered_package: Option<Arc<crate::certified_products::ParsedPackageBody>>,
     bytes: Arc<[u8]>,
     sha256: [u8; 32],
@@ -6114,12 +6160,16 @@ fn world_stage_ordinal(namespace: &str) -> Option<usize> {
     n.parse().ok()
 }
 
-/// Immutable bytes and optional package parses only. The receiving stage
-/// supplies all paths, roles, interface witnesses and execution authority.
+/// Immutable bytes and bounded package or dependency parses. The receiving
+/// stage supplies its paths, roles, interface witnesses and execution authority.
 #[derive(Clone, Default)]
-struct WorldFileOffer(Arc<BTreeMap<[u8; 32], WorldOutputFile>>);
+pub(crate) struct WorldFileOffer(Arc<BTreeMap<[u8; 32], WorldOutputFile>>);
 
 impl WorldFileOffer {
+    pub(crate) fn diagnostic_bytes(&self, digest: &[u8; 32]) -> Option<&[u8]> {
+        self.0.get(digest).map(|file| file.bytes.as_ref())
+    }
+
     fn from_stage(
         namespace: &Path,
         captured: &BTreeMap<PathBuf, WorldOutputFile>,
@@ -6147,6 +6197,7 @@ impl WorldFileOffer {
                         bytes: Arc::clone(file.bytes()),
                         sha256: file.sha256,
                         offered_package: None,
+                        dependency_base: Default::default(),
                     },
                 );
             }
@@ -6162,6 +6213,24 @@ impl WorldFileOffer {
                 if let Some(rest) = remaining.checked_sub(body.retention_cost()) {
                     remaining = rest;
                     file.offered_package = Some(Arc::new(body.clone()));
+                }
+            }
+        }
+        // Decoded dependency rows may travel only with the exact byte pin that
+        // issued them. Prefer retaining the existing native files and parses.
+        for (path, source) in captured {
+            if !path.starts_with(namespace) {
+                continue;
+            }
+            if let (Some(base), Some(file)) = (
+                source.dependency_base.get(),
+                bodies.get_mut(source.sha256()),
+            ) {
+                if Arc::ptr_eq(source.bytes(), file.bytes()) {
+                    if let Some(rest) = remaining.checked_sub(base.retention_cost()) {
+                        remaining = rest;
+                        let _ = file.dependency_base.set(Arc::clone(base));
+                    }
                 }
             }
         }
@@ -6192,6 +6261,7 @@ impl WorldFileOffer {
                             | "finalized.value.hi"
                             | "finalized.value.packages.cbor"
                             | "support.cbor"
+                            | "dependencies.cbor"
                     )
             }
             _ => false,
@@ -7651,7 +7721,8 @@ fn prepare_world_cell_outputs(
         } = world_native_request(endpoint, &reservation, &validation.inventory)?;
         let capture = WorldOutputDirectory::open(directory)?;
         let diagnostics =
-            crate::artifacts::CompilerDiagnosticCapture::start(capture.owner.path(), &command);
+            crate::artifacts::CompilerDiagnosticCapture::start(capture.owner.path(), &command)
+                .with_world_files(&file_offer);
         let resolver =
             native_demand::WorldNativeDemandResolver::new(&reservation, &mut validation)?;
         let completed = bound
@@ -8737,6 +8808,7 @@ fn admit_world_preparation_response(
             item_path,
             WorldOutputFile {
                 offered_package: None,
+                dependency_base: Default::default(),
                 bytes: item_bytes.into(),
                 sha256: answer_hash(&completed[2])?,
             },
@@ -9293,6 +9365,7 @@ fn capture_world_output(
                 bytes: Arc::from(bytes),
                 sha256: digest,
                 offered_package: None,
+                dependency_base: Default::default(),
             }
         }
     };
@@ -10576,6 +10649,7 @@ mod answer_tests {
             PathBuf::from("item-0/value.hi"),
             WorldOutputFile {
                 offered_package: None,
+                dependency_base: Default::default(),
                 bytes: Arc::from(&b"observed"[..]),
                 sha256: [5; 32],
             },
@@ -10656,6 +10730,7 @@ mod answer_tests {
             PathBuf::from("item-0/value.hi"),
             WorldOutputFile {
                 offered_package: None,
+                dependency_base: Default::default(),
                 bytes: Arc::clone(&files[Path::new("item-0/value.hi")].bytes),
                 sha256: [6; 32],
             },
@@ -11105,9 +11180,9 @@ mod answer_tests {
         assert!(
             matches!(checked[1].identity(), WorldCellStageIdentity::Declaration { ordinal: 1, owner } if owner.module == "Tidepool.Session.Lib.G8")
         );
-        assert!(checked[0].contains_output(Path::new("stage-0/dependencies.json")));
-        assert!(!checked[0].contains_output(Path::new("stage-1/dependencies.json")));
-        assert!(!checked[0].contains_output(Path::new("stage-01/dependencies.json")));
+        assert!(checked[0].contains_output(Path::new("stage-0/dependencies.cbor")));
+        assert!(!checked[0].contains_output(Path::new("stage-1/dependencies.cbor")));
+        assert!(!checked[0].contains_output(Path::new("stage-01/dependencies.cbor")));
         for unowned in ["stage-0/module-product-pack.cbor", "item-0/value.hi"] {
             let mut extra = manifest.clone();
             extra.insert(unowned.into(), [1; 32]);
@@ -11239,6 +11314,154 @@ mod answer_tests {
     }
 
     #[test]
+    fn world_dependency_descriptor_rebinds_verified_rows_after_alias_retirement() {
+        use crate::cache::CompletedSourceEvidence;
+        use crate::declaration_context::WorldDependencyDescriptor;
+        use ciborium::value::Value;
+        use tidepool_repr::execution_schema::{InventoryDecodeLimits, InventoryOperation};
+
+        let captured = sources(b"first", b"second");
+        let operation = InventoryOperation::new(Default::default());
+        let directory = tempfile::tempdir().unwrap();
+        let aliases = [
+            directory.path().join("first"),
+            directory.path().join("second"),
+        ];
+        drop(directory);
+        let domain = WorldSourcePathDomain::new(&captured, &aliases, &operation).unwrap();
+        let base = serde_json::to_vec(&serde_json::json!({
+            "version":4, "cache_safe":false, "selection_complete":false,
+            "sources":[{"path":"0/Module.hs","sha256":world_hex(&world_digest(b"first"))}],
+            "modules":[{"unit":"main","module":"Module","boot":false,"source":"0/Module.hs","imports":[],"product":"ready"}],
+            "resolutions":[
+                {"qualifier":"none","module":"Module","boot":false,"selected":"0/Module.hs","candidates":["0/Module.hs"]},
+                {"qualifier":"none","module":"Missing","boot":false,"selected":null,"candidates":["0/Missing.hs","1/Missing.hs"]}
+            ],
+            "packages":["Missing"]
+        })).unwrap();
+        let file = WorldOutputFile {
+            sha256: world_digest(&base),
+            bytes: Arc::from(base),
+            offered_package: None,
+            dependency_base: Default::default(),
+        };
+        let target = serde_json::to_vec(&serde_json::json!({
+            "version":4, "cache_safe":false, "selection_complete":false,
+            "sources":[{"path":"@generated-source","sha256":world_hex(&world_digest(b"target"))}],
+            "modules":[{"unit":"main","module":"Target","boot":false,"source":"@generated-source",
+                "imports":[{"qualifier":"none","module":"Module","boot":false,"selected":"0/Module.hs"}],"product":"ready"}],
+            "resolutions":[], "packages":[]
+        })).unwrap();
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(
+            &world_array(vec![
+                world_text("TPCWDEPS1"),
+                world_blob(file.sha256),
+                Value::Integer((file.bytes.len() as u64).into()),
+                Value::Integer(1u64.into()),
+                Value::Integer(0u64.into()),
+                world_blob(target),
+                world_blob(captured.seal()),
+            ]),
+            &mut bytes,
+        )
+        .unwrap();
+        let descriptor = || WorldDependencyDescriptor::decode(&bytes, &operation).unwrap();
+        let other = sources(b"other", b"second");
+        let other_domain = WorldSourcePathDomain::new(&other, &aliases, &operation).unwrap();
+        assert!(descriptor()
+            .resolve(&file, &other_domain, &operation)
+            .is_err());
+        // Commit the altered body independently so each refusal has to
+        // examine the actual candidate, even with the correct base seal.
+        for candidate in [
+            "0/Module.hs",
+            "0/Module.hs/Missing.hs",
+            "2/Missing.hs",
+            "00/Missing.hs",
+            "1/../Missing.hs",
+            "1//Missing.hs",
+            "@generated-source",
+        ] {
+            let mut document: serde_json::Value = serde_json::from_slice(file.bytes()).unwrap();
+            document["resolutions"][1]["candidates"][1] =
+                serde_json::Value::String(candidate.into());
+            let bytes = serde_json::to_vec(&document).unwrap();
+            let altered = WorldOutputFile {
+                sha256: world_digest(&bytes),
+                bytes: Arc::from(bytes),
+                offered_package: None,
+                dependency_base: Default::default(),
+            };
+            let mut changed = descriptor();
+            changed.base_digest = *altered.sha256();
+            changed.base_len = altered.bytes().len();
+            assert!(
+                changed.resolve(&altered, &domain, &operation).is_err(),
+                "{candidate}"
+            );
+        }
+        let (evidence, base) = descriptor().resolve(&file, &domain, &operation).unwrap();
+        let namespace = Path::new("stage-0");
+        let captured_files =
+            BTreeMap::from([(namespace.join(descriptor().base_name()), file.clone())]);
+        let cost = file.offer_cost() + base.retention_cost();
+        let offered = WorldFileOffer::from_stage(namespace, &captured_files, &[], cost);
+        let limited = WorldFileOffer::from_stage(namespace, &captured_files, &[], cost - 1);
+        assert!(limited.0[file.sha256()].dependency_base.get().is_none());
+        let next = || {
+            descriptor()
+                .resolve(&offered.0[file.sha256()], &domain, &operation)
+                .unwrap()
+        };
+        let (again, pin) = next();
+        assert!(Arc::ptr_eq(&base, &pin));
+        assert!(pin.witnessed_candidates(1, &again.resolutions[1]));
+        assert!(CompletedSourceEvidence::from_world(again, &other_domain, &pin, "target").is_err());
+        assert_eq!(evidence.sources[0].path, aliases[0].join("Module.hs"));
+        assert_eq!(evidence.modules[0].module, "Target");
+        assert_eq!(
+            descriptor()
+                .diagnostic_sources(file.bytes(), &aliases, &operation)
+                .unwrap(),
+            evidence.sources
+        );
+        let mut corrupt = file.bytes().to_vec();
+        corrupt[0] ^= 1;
+        assert!(descriptor()
+            .diagnostic_sources(&corrupt, &aliases, &operation)
+            .is_err());
+        let checked =
+            CompletedSourceEvidence::from_world(evidence, &domain, &base, "target").unwrap();
+        checked.revalidate("target").unwrap();
+        assert!(checked.revalidate("changed").is_err());
+        let mut shadow = next().0;
+        shadow.resolutions[1]
+            .candidates
+            .push(aliases[1].join("Module.hs"));
+        assert!(CompletedSourceEvidence::from_world(shadow, &domain, &pin, "target").is_err());
+        let mut changed = next().0;
+        changed.sources[0].sha256 = world_hex(&world_digest(b"second"));
+        assert!(CompletedSourceEvidence::from_world(changed, &domain, &pin, "target").is_err());
+        let exhausted = InventoryOperation::new(InventoryDecodeLimits {
+            max_work: 0,
+            ..Default::default()
+        });
+        assert!(descriptor().resolve(&file, &domain, &exhausted).is_err());
+        let moved = [PathBuf::from("/moved/a"), PathBuf::from("/moved/b")];
+        let receiving = WorldSourcePathDomain::new(&captured, &moved, &operation).unwrap();
+        let (relocated, moved_pin) = descriptor().resolve(&file, &receiving, &operation).unwrap();
+        assert!(!Arc::ptr_eq(&base, &moved_pin));
+        assert!(!pin.matches_domain(&receiving));
+        assert_eq!(relocated.sources[0].path, moved[0].join("Module.hs"));
+        assert_eq!(
+            relocated.resolutions[1].candidates[1],
+            moved[1].join("Missing.hs")
+        );
+        CompletedSourceEvidence::from_world(relocated, &receiving, &moved_pin, "target").unwrap();
+    }
+
+    #[test]
     fn captured_source_aliases_survive_transport_directory_retirement() {
         let first = b"module Module where\nvalue = (7 :: Int)\n";
         let second = b"module Module where\nvalue = (8 :: Int)\n";
@@ -11277,6 +11500,12 @@ mod answer_tests {
             .require_absent(&aliases[0].join("../escape.hs"))
             .is_err());
         assert!(WorldSourcePathDomain::new(&captured, &aliases[..1], &operation).is_err());
+        assert!(WorldSourcePathDomain::new(
+            &captured,
+            &[PathBuf::from("/invalid\0root"), aliases[1].clone()],
+            &operation
+        )
+        .is_err());
         assert!(WorldSourcePathDomain::new(
             &captured,
             &[aliases[0].clone(), aliases[0].join("nested")],

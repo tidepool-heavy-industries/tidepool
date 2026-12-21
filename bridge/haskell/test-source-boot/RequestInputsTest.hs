@@ -2,7 +2,7 @@
 {-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE PatternSynonyms #-}
 
-module RequestInputsTest (worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
+module RequestInputsTest (worldOperandIdentityVectors, worldProductIdentityVectors, canonicalLoadFailureTransport, candidateNativeCensusTransport, diagnosticCounterCapture, ownedArenaRangeReads, artifactByteOwnership, sourceEvidenceEquality, worldDependencyEvidenceHistory, requestInputHistories, requestInputBoundaries, retainedCompilationPublication, fixtureIssuerCountingHistories, ownedScopeInputReuse, capturedCanonicalPromotionRefusesReadableMissingInputs, compilerTimingControl, validationTimingControl, compilerTimingRoundtrip, compilerTaskAttemptHistories, freshOutputSealSetLaws, worldRowBudgetChecks, compilerServiceBootBoundaries, worldTransportRelease, worldCellPlanReacquisition, worldCellAdmissionParse, worldSelectedHomeSupport, worldCanonicalOriginalReuse, worldCarriedImportTypes, worldCarriedLiteralBash, worldBashMixedInputs, worldImportProvenanceLaws, worldResidencyBoundaries, worldRecoveryCustody, worldRejectionDiagnosticBoundaries, worldValueTypeHistories, worldCapturedValueTypeHistories, worldHistoricalValueTypeSelections, bufferedImportSyntaxBoundaries, bufferedImportRefinementLineage) where
 
 import Tidepool.GhcPipeline (WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest, PhasePreparationWork(..), pprNativeInputBasis, pprAcceptedCandidates, scopedParserFlags)
 import Tidepool.RequestCompletion (finishCompletion, captureCompletion, completionResult, completionFailures, completionAsync, BodyOutcome(..), CleanupStage(CompilerScopeRestore), cleanupStage, cleanupException)
@@ -114,6 +114,7 @@ import Tidepool.Binders (analyzeCellWithFlags, cellPlanPrologue, prologueImports
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyModule(..)
   , DependencyCandidate(LiteralCandidate), dependencyResolutionCandidates
+  , captureDependencySearchPath, dependencyCandidates, writeWorldDependencyEvidence
   , DependencyImport(..), DependencyQualifier(..), ProductAvailability(..), encodeDependencyEvidence )
 import Tidepool.ExactHydration (emptyHydratedInterfaceClosure, ExactIfaceArtifact(..), hydrateExactScope
   , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
@@ -128,7 +129,7 @@ import Tidepool.ExactScope
   , canonicalCorePath, canonicalCoreSha256, readExactScope, revalidateExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, writeFreshOutputStream
-  , newExactInputOwner, readExactScopeWithOwner, scopeInterfaceBytes, readScopedInterfaces
+  , newExactInputOwner, readExactScopeWithOwner, scopeInterfaceBytes, readScopedInterfaces, reuseWorldDependencyEncoding
   , exactInputRetentionLimits, optionalInputByteLimit, commitWorldInputRetention, publishModuleRowDonor, moduleRowRetention
   , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration
   , WorldObservationProfile(..), worldLexicalObservation, worldObservationProfile
@@ -607,6 +608,86 @@ artifactByteOwnership = do
       (sourceOwner,_,_) = BSI.toForeignPtr source
       (bodyOwner,_,_) = BSI.toForeignPtr same
   unless (sourceOwner == bodyOwner) (fail "artifact byte capture copied its strict body")
+
+-- A cold transfer and a relocated held request must agree byte for byte.
+-- Keep alias order different from lexical order and place the target at
+-- different positions in the source and module tables.
+worldDependencyEvidenceHistory :: IO ()
+worldDependencyEvidenceHistory = withScratch $ \scratch -> do
+  work <- canonicalizePath scratch
+  owner <- newExactInputOwner
+  let supportBytes = "module A where\n"
+      sourceBytes = "module Target where\nimport A\n"
+      domain = SHA.hash "source domain"
+      support path = DependencySource path (digest supportBytes)
+      source path = DependencySource path (digest sourceBytes)
+      qualifier = DependencyThisUnit "main"
+      node path = DependencyModule "main" "A" False path [] ProductInterfaceOnly
+      target path selected = DependencyModule "main" "Target" False path
+        [DependencyImport qualifier "A" False (Just selected)] ProductReady
+      decision selected candidates = DependencyResolution qualifier "A" False (Just selected) candidates
+      expected = encodeDependencyEvidence (DependencyEvidence False False [support "1/A.hs"]
+        [decision "1/A.hs" (map LiteralCandidate ["0/A.hs","0/A.lhs","0/A.hsig","0/A.lhsig","1/A.hs"])]
+        ["Prelude"] [node "1/A.hs"])
+      expectedTarget = encodeDependencyEvidence (DependencyEvidence False False [source "@generated-source"]
+        [] [] [target "@generated-source" "1/A.hs"])
+      expectedDescriptor = TList [TString "TPCWDEPS1",TBytes (SHA.hash expected),TInt (BS.length expected),
+        TInt 1,TInt 0,TBytes expectedTarget,TBytes domain]
+      fixture name = do
+        let directory = work </> name
+            roots = [directory </> "z",directory </> "a"]
+            selected = directory </> "a" </> "A.hs"
+            generated = directory </> "Target.hs"
+        createDirectory directory
+        mapM_ createDirectory roots
+        BS.writeFile selected supportBytes
+        BS.writeFile generated sourceBytes
+        search <- captureDependencySearchPath roots
+        let paths = dependencyCandidates search "A" False (Just selected)
+            facts = DependencyEvidence False False [support selected,source generated]
+              [decision selected paths] ["Prelude"] [target generated selected,node selected]
+            issue hit offers = writeWorldDependencyEvidence
+              (\key fresh -> do
+                result@(actual,_) <- reuseWorldDependencyEncoding (Just owner) key
+                  (if hit then error "re-encoded a held World dependency base" else fresh)
+                unless (hit == actual) (fail "unexpected World dependency base retention decision")
+                pure result)
+              offers directory domain roots (generated,SHA.hash sourceBytes)
+        pure (issue,facts,selected,directory)
+  (cold,initial,_,first) <- fixture "initial"
+  (descriptor,(path,transfer)) <- cold False mempty initial
+  actual <- BS.readFile path
+  decoded <- readCodecTerm (first </> "dependencies.cbor")
+  unless (decoded == expectedDescriptor && not (deliveredByHost transfer)
+      && actual == expected && path == first </> (digest expected ++ ".dependencies.cbor"))
+    (fail "World dependency descriptor lost its source domain, insertion positions or root-relative rows")
+  (warm,moved,selected,second) <- fixture "relocated"
+  let offer = Set.singleton (SHA.hash actual,fromIntegral (BS.length actual))
+  (again,(heldPath,delivery)) <- warm True offer moved
+  exists <- doesFileExist heldPath
+  unless (again == descriptor && deliveredByHost delivery && not exists)
+    (fail "relocated World changed the descriptor or wrote an offered base")
+  requireUserError "candidate outside World" "World dependency path leaves the captured source roots"
+    (warm True offer moved {dependencyResolutions=[decision selected [LiteralCandidate (second </> "absent.hs")]]})
+  requireUserError "duplicate generated target" "World dependencies lack a unique generated target"
+    (warm True offer moved {dependencyModules=dependencyModules moved ++ dependencyModules moved})
+  let changed = moved {dependencyResolutions=
+        [row {dependencyResolutionPaths=reverse (dependencyResolutionPaths row)} | row <- dependencyResolutions moved]}
+  (different,(_,reordered)) <- warm False offer changed
+  unless (different /= descriptor && not (deliveredByHost reordered))
+    (fail "candidate reordering inherited a prior dependency body")
+  (_,used,limit) <- moduleRowRetention owner
+  unless (used > toInteger (BS.length expected) && used <= limit)
+    (fail "retention charge omitted the World dependency key or exceeded its allowance")
+  commitWorldInputRetention owner limit (pure ())
+  cleared <- moduleRowRetention owner
+  unless (cleared == (0,0,0)) (fail "World backing did not displace dependency encoding")
+  void (warm False offer changed)
+  BS.writeFile selected "changed"
+  requireUserError "World support changed" "source changed while compiler artifacts were being published"
+    (warm False offer moved)
+  files <- listDirectory second
+  when ("dependencies.json" `elem` files) (fail "World delivery wrote a second dependency inventory")
 
 -- Compare structural equality with the UTF-8 wire relation on scalar-text
 -- pairs. Single-field changes keep unrelated fields equal, so a forgotten
@@ -4996,7 +5077,7 @@ checkOfferedWorldItem compiler question = do
   held <- case initial of
     TList [TString "TPCWPREP10",_,_,_,_,_,TList common,_,_] -> do
       let payload path = any (\suffix -> T.isSuffixOf suffix path)
-            [".finalized.hi",".finalized.core",".finalized.packages.cbor",".finalized.value.hi",".finalized.value.packages.cbor"]
+            [".finalized.hi",".finalized.core",".finalized.packages.cbor",".finalized.value.hi",".finalized.value.packages.cbor",".dependencies.cbor"]
             || any (\prefix -> T.isPrefixOf prefix path)
               ["stage-0/package-interfaces/","stage-0/package-products/"]
       forM [(path,sha) | TList [TString path,TBytes sha] <- common, payload path] $ \(path,sha) -> do
@@ -5004,7 +5085,14 @@ checkOfferedWorldItem compiler question = do
         unless (SHA.hash bytes == sha) (fail "unoffered World file digest differs from materialized bytes")
         pure (path,sha,BS.length bytes)
     _ -> fail "World offer control lacks its cold file manifest"
-  when (null held) (fail "World offer control lacks a finalized or package payload")
+  unless (any (\(path,_,_) -> not (".dependencies.cbor" `T.isSuffixOf` path)) held)
+    (fail "World offer control lacks a finalized or package payload")
+  dependency <- readCodecTerm (stage </> "dependencies.cbor")
+  case dependency of
+    TList [TString "TPCWDEPS1",TBytes seal,TInt size,_,_,_,TBytes domain]
+      | [(seal,size)] == [(sha,n) | (path,sha,n) <- held, ".dependencies.cbor" `T.isSuffixOf` path]
+      , BS.length domain == 32 -> pure ()
+    _ -> fail "World file offer lacks one committed dependency base"
   -- The unoffered request has settled. Keep its whole output tree, including
   -- the write-once typed session generations, before reusing the same paths.
   renameDirectory directory (directory ++ "-unoffered")
@@ -5020,8 +5108,9 @@ checkOfferedWorldItem compiler question = do
   offeredManifest <- BS.readFile manifestPath
   offeredItem <- BS.readFile itemPath
   offeredCertificate <- BS.readFile (stage </> "certified-products.cbor")
+  offeredDependency <- readCodecTerm (stage </> "dependencies.cbor")
   unless (certificate == offeredCertificate && packed == TList [TString "TPMODPACK",TInt 1,TList (map TBytes missing)]
-      && manifest == offeredManifest && item == offeredItem)
+      && manifest == offeredManifest && item == offeredItem && dependency == offeredDependency)
     (fail "World row offer changed the item, semantic manifest or unoffered module bytes")
   receipt <- readCodecTerm (worldCellPrepareOutput question)
   case receipt of
@@ -5422,7 +5511,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             _ -> fail "World stage omitted its file reference"
                           source <- BS.readFile (directory </> "stage-0" </> "world-source.cbor")
                           case deserialiseFromBytes decodeTerm (BL.fromStrict source) of
-                            Right (tailBytes,TList (TString "TPCWSOURCE4":_:_:_:actualIdentity:_))
+                            Right (tailBytes,TList (TString "TPCWSOURCE5":_:_:_:actualIdentity:_))
                               | BL.null tailBytes,actualIdentity == identity -> pure ()
                             _ -> fail "World stage source receipt changed its issued identity"
                           pure sha

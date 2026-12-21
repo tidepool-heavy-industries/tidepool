@@ -260,6 +260,7 @@ fn compiler_capture_enabled(value: Option<&std::ffi::OsStr>) -> io::Result<bool>
 /// output files are never copied, relocated, restamped, or used as diagnostics
 /// to grant authority. Missing evidence remains explicit in diagnostic reports.
 pub struct CompilerDiagnosticCapture {
+    world_files: Option<crate::compiler_world::WorldFileOffer>,
     directory: Option<PathBuf>,
 }
 
@@ -295,7 +296,10 @@ impl CompilerDiagnosticCapture {
                 None
             }
         };
-        Self { directory }
+        Self {
+            directory,
+            world_files: None,
+        }
     }
 
     pub(crate) fn input_artifacts(source: &Path) -> Option<InputArtifactDiagnostics> {
@@ -314,6 +318,16 @@ impl CompilerDiagnosticCapture {
         let capture = Self::new(source);
         capture.write(source, command, DiagnosticStage::Started);
         capture
+    }
+
+    pub(crate) fn with_world_files(
+        mut self,
+        files: &crate::compiler_world::WorldFileOffer,
+    ) -> Self {
+        if self.directory.is_some() {
+            self.world_files = Some(files.clone());
+        }
+        self
     }
 
     pub fn preparing(source: &Path, command: &ExtractCmd) -> Self {
@@ -395,7 +409,11 @@ impl CompilerDiagnosticCapture {
                     .push("compiler stderr exceeds 4 MiB diagnostic bound".into());
             }
             timing.advance("consumed_source_retention");
-            if let Err(error) = super::failure_sources::retain(directory, snapshot.issues.clone()) {
+            if let Err(error) = super::failure_sources::retain_with_files(
+                directory,
+                snapshot.issues.clone(),
+                self.world_files.as_ref(),
+            ) {
                 snapshot
                     .issues
                     .push(format!("consumed source diagnostics: {error}"));
@@ -584,6 +602,7 @@ mod tests {
             tidepool_extract_cmd::ResolvedExtractBin::assume_resolved("/diagnostic/compiler"),
         );
         let capture = CompilerDiagnosticCapture {
+            world_files: None,
             directory: Some(retained.clone()),
         };
         capture.completed(&original, &command, true, b"compiler succeeded");

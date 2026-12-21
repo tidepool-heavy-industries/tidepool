@@ -378,7 +378,13 @@ pub struct DependencyEvidence {
 /// would reproduce its result. Only the owning validator constructs this proof.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
-pub(crate) struct CompletedSourceEvidence(DependencyEvidence);
+pub(crate) struct CompletedSourceEvidence(DependencyEvidence, #[serde(skip)] SourceObservation);
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum SourceObservation {
+    Filesystem,
+    CapturedWorld,
+}
 
 impl CompletedSourceEvidence {
     pub(crate) fn from_worker(
@@ -407,7 +413,26 @@ impl CompletedSourceEvidence {
         source: &str,
     ) -> Result<Self, DependencyEvidenceFailure> {
         evidence.validate_consumed_sources(source)?;
-        Ok(Self(evidence))
+        Ok(Self(evidence, SourceObservation::Filesystem))
+    }
+
+    /// World aliases name immutable captured bytes even after worker retirement.
+    /// The generated input is already identified by the checked stage receipt.
+    pub(crate) fn from_world(
+        evidence: DependencyEvidence,
+        domain: &crate::compiler_world::WorldSourcePathDomain<'_>,
+        base: &crate::declaration_context::WorldDependencyBase,
+        source: &str,
+    ) -> Result<Self, DependencyEvidenceFailure> {
+        if !base.matches_domain(domain) {
+            return Err(DependencyEvidenceFailure::Header);
+        }
+        evidence.validate_consumed_sources_with_work(
+            source,
+            &mut DependencyEvidenceWork::default(),
+            Some((domain, base)),
+        )?;
+        Ok(Self(evidence, SourceObservation::CapturedWorld))
     }
 
     /// Check only the invocation text against this already authenticated target.
@@ -433,7 +458,10 @@ impl CompletedSourceEvidence {
     }
 
     pub(crate) fn revalidate(&self, source: &str) -> Result<(), DependencyEvidenceFailure> {
-        self.0.validate_consumed_sources(source)
+        match self.1 {
+            SourceObservation::Filesystem => self.0.validate_consumed_sources(source),
+            SourceObservation::CapturedWorld => self.validate_expected_source(source),
+        }
     }
 
     pub(crate) fn into_evidence(self) -> DependencyEvidence {
@@ -726,12 +754,12 @@ impl DependencyEvidence {
         if !self.cache_safe {
             return Err(DependencyEvidenceFailure::Header);
         }
-        self.validate_consumed_sources_with_work(source, work)
+        self.validate_consumed_sources_with_work(source, work, None)
     }
 
     fn validate_consumed_sources(&self, source: &str) -> Result<(), DependencyEvidenceFailure> {
         let mut work = DependencyEvidenceWork::default();
-        let result = self.validate_consumed_sources_with_work(source, &mut work);
+        let result = self.validate_consumed_sources_with_work(source, &mut work, None);
         #[cfg(test)]
         SOURCE_AUTHENTICATION_WORK.with(|total| {
             let previous = total.get();
@@ -749,6 +777,10 @@ impl DependencyEvidence {
         &self,
         source: &str,
         work: &mut DependencyEvidenceWork,
+        captured: Option<(
+            &crate::compiler_world::WorldSourcePathDomain<'_>,
+            &crate::declaration_context::WorldDependencyBase,
+        )>,
     ) -> Result<(), DependencyEvidenceFailure> {
         if self.version != 4 || self.sources.is_empty() || self.modules.is_empty() {
             return Err(DependencyEvidenceFailure::Header);
@@ -766,6 +798,21 @@ impl DependencyEvidence {
             let digest = if item.path == Path::new(GENERATED_SOURCE) {
                 target = true;
                 hex_digest(&Sha256::digest(source.as_bytes()))
+            } else if let Some((domain, _)) = captured {
+                let digest = domain
+                    .captured_digest(&item.path)
+                    .map_err(|error| match error {
+                        crate::CompileError::Io(error)
+                            if error.kind() == std::io::ErrorKind::Interrupted =>
+                        {
+                            DependencyEvidenceFailure::Interrupted
+                        }
+                        _ => DependencyEvidenceFailure::Source {
+                            index,
+                            reason: SourceWitnessFailure::Unavailable,
+                        },
+                    })?;
+                hex_digest(&digest)
             } else {
                 if !item.path.is_absolute() {
                     return Err(DependencyEvidenceFailure::Source {
@@ -858,6 +905,19 @@ impl DependencyEvidence {
                     });
                 }
             }
+            if let Some((_, base)) = captured {
+                // External package imports have no home search. Every nonempty
+                // candidate row must belong to the issuing dependency base.
+                if !resolution.candidates.is_empty()
+                    && !base.witnessed_candidates(index, resolution)
+                {
+                    return Err(DependencyEvidenceFailure::Resolution {
+                        index,
+                        reason: ResolutionWitnessFailure::Malformed,
+                    });
+                }
+                continue;
+            }
             for (candidate_index, candidate) in resolution.candidates.iter().enumerate() {
                 crate::host_work::checkpoint()
                     .map_err(|_| DependencyEvidenceFailure::Interrupted)?;
@@ -873,16 +933,14 @@ impl DependencyEvidence {
                     continue;
                 }
                 work.negative_metadata_calls += 1;
-                match fs::metadata(candidate) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    _ => {
-                        return Err(DependencyEvidenceFailure::Resolution {
-                            index,
-                            reason: ResolutionWitnessFailure::NegativeCandidateUnavailable {
-                                index: candidate_index,
-                            },
-                        })
-                    }
+                if !matches!(fs::metadata(candidate), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Err(DependencyEvidenceFailure::Resolution {
+                        index,
+                        reason: ResolutionWitnessFailure::NegativeCandidateUnavailable {
+                            index: candidate_index,
+                        },
+                    });
                 }
             }
         }
