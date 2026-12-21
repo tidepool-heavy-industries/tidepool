@@ -1884,30 +1884,8 @@ fn workbench_publication_context(
 
 #[async_trait::async_trait]
 impl Provider for EmbeddedDispatcher {
-    fn model_visible_item(
-        &self,
-        request: &harness::model::RequestId,
-        item: &harness::item::Item,
-    ) -> Result<Option<harness::provider::ModelVisibleItemCandidate>, ProviderError> {
-        let Some(call) = item.0.get("call_id").and_then(Value::as_str) else {
-            return Ok(None);
-        };
-        if !matches!(
-            item.0["type"].as_str(),
-            Some("function_call_output" | "custom_tool_call_output")
-        ) {
-            return Ok(None);
-        }
-        let Some(operation) = self
-            .store
-            .recorded_operation_for_request(request, &harness::model::CallId(call.into()))
-            .map_err(|error| ProviderError::Tool(error.to_string().into()))?
-        else {
-            return Ok(None);
-        };
-        self.store
-            .model_output_projection(&operation)
-            .map_err(|error| ProviderError::Tool(error.to_string().into()))
+    fn retained_model_outputs(&self) -> Option<harness::provider::RetainedModelOutputs<'_>> {
+        Some(self.store.retained_model_outputs())
     }
 
     fn request_activation(&self) -> Option<harness::provider::RequestActivation> {

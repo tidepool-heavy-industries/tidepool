@@ -28,7 +28,7 @@
     };
     # Browser assets must come from the exact harness source used by Cargo.
     harnessWeb = {
-      url = "github:tidepool-heavy-industries/exomonad-harness/f95490ef78672a7b61e94180dc00571f993fd2e1";
+      url = "github:tidepool-heavy-industries/exomonad-harness/386e2fa1ea2200dcf8fedd43180c6902504beae9";
       flake = false;
     };
     # Match the harness web verification shell's pinned Node 24 package.
