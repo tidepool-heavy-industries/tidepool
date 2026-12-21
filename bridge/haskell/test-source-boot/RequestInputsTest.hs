@@ -145,7 +145,7 @@ import Tidepool.ExactScope
   , readWorldInputsWithOwner, readWorldStringMap, WorldInputFacts, worldInputsIdentity, worldInputsIdentityBytes, worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsBindings, worldInputsBindingScope, worldInputsRetainedCharge, worldInputsPrimaryIsEmpty, worldHasSelectedPrimary, worldHasSelectedSource, readWorldTypeInputs, worldTypeEntryArtifact, worldTypeEntryInterface, worldTypeEntryPackages, worldTypeEntryEvidence, ExactInterfaceEvidence(..), canonicalOrigin, isSourceOriginal, hydrateWorldDeclarationInputs, verifiedWorldDeclarationInterface, verifiedWorldDeclarationExports, verifiedWorldDeclarationTypeInputs, WorldInputsFailure(..), WorldInputsFailureCause(..) )
 import Tidepool.FatIface (readPackageInterface)
 import Tidepool.CompilerRequest (withBoundCompilerRequest, runBoundWorldQuery, runBoundWorldCellPlan, boundWorldCellPreparation
-  , prepareWorldCell, commitPreparedWorldDependencies, preparedCompilationPhasePreparationWork
+  , prepareWorldCell, commitPreparedWorldDependencies, preparedCompilationPhasePreparationWork, preparedCompilationWarnings
   , preparedCompilationWorldInputs)
 import Tidepool.WorkerDiagnostics (sourceFailureDiagnostics)
 import Tidepool.ExtractRequest
@@ -5408,7 +5408,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
         ,"{-# NOINLINE supportEntry #-}", "supportEntry :: Bool -> Bool"
         ,"supportEntry x = supportLeaf (supportLeaf x)"]
       template extra = unlines
-        ["{-# LANGUAGE DataKinds, FlexibleContexts #-}","{{CELL_PRAGMAS}}"
+        ["{-# LANGUAGE DataKinds, FlexibleContexts #-}","{-# OPTIONS_GHC -Wincomplete-patterns #-}","{{CELL_PRAGMAS}}"
         ,"module CellCheck where","import Prelude","import Control.Monad.Freer (Eff)"
         ,"import qualified Selection",if extra then "import SelectionExtra ()" else "","{{CELL_IMPORTS}}"
         ,"__tidepoolInEffectRow :: Eff '[] value -> Eff '[] value"
@@ -5422,7 +5422,8 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   let identity = worldInputsIdentity facts
   directory <- canonicalizePath work
   let runHistory = runHistoryWith (const False)
-      runHistoryWith extra requests = withRootedCompilerEnvironment directory $ withQuietStdout $
+      runHistoryWith extra = runHistoryChecking extra (const (pure ()))
+      runHistoryChecking extra inspect requests = withRootedCompilerEnvironment directory $ withQuietStdout $
           withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
             ready <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packet))
             reference <- case ready of
@@ -5440,15 +5441,22 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                       question = WorldCellPrepareRequest identity reference recipe Nothing plan
                         (BS.replicate 32 9) 17 slots output (output </> "prepared.cbor") [] []
                   args <- decodeWorldArgs [WorldCellPrepare question]
-                  (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
+                  warnings <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
                     >=> finishCompletion) $ \request -> do
                       completed <- prepareWorldCell request >>= either (fail . ((label ++ " refused: ") ++) . show) pure
                       unless (length completed == stageCount) (fail (label ++ " unexpected stage count"))
+                      when (index > 0 && stageCount == 1 && extra index == extra (index-1)) $ do
+                        let work = map preparedCompilationPhasePreparationWork completed
+                        unless (work == [PhasePreparationWork 0 0 1 0 0]) $
+                          fail ("expected one checked driver and no Make preparations for " ++ label ++ " " ++ show work)
                       mapM_ (commitPreparedWorldDependencies request) completed
+                      pure (concatMap preparedCompilationWarnings completed)
                   products <- readUnofferedWorldProducts (output </> ("stage-" ++ show executableOffset))
                   case [(coverage,iface,groups)
                         | (coverage,_,TList [TString "main",TString "Selection",TBytes iface,TList groups]) <- products] of
-                    [(coverage,iface,groups)] -> (,,) coverage iface <$> traverse readGroup groups
+                    [(coverage,iface,groups)] -> do
+                      supportRows <- traverse readGroup groups
+                      pure ((coverage,iface,supportRows),warnings)
                     _ -> fail (label ++ " lacks its unique support owner")
                 hits = "original_raw_cache_hits"
                 preparedHits = "original_prepared_cache_hits"
@@ -5458,11 +5466,14 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                 captures = "finalized_module_capture_reuses"
                 roster = "checked_memo_roster_reuses"
                 committed = "world.cell.committed_driver_reused_modules"
+                direct = "world.cell.direct_driver_modules"
+                resolutions = "world.cell.demand_resolutions"
+                rebindings = "world.cell.demand_rebindings"
                 prior = "world.cell.prior_source_preparations"
                 separateStage (_,PlannedPrologue _) = True
                 separateStage (_,PlannedDeclaration _) = True
                 separateStage _ = False
-            forM (zip [0 :: Int ..] requests) $ \(index,(label,statements,expectedHits,newGroups,expectedRows)) -> do
+            results <- forM (zip [0 :: Int ..] requests) $ \(index,(label,statements,expectedHits,newGroups,expectedRows)) -> do
               let executableOffset = length (takeWhile separateStage statements)
                   stageCount = 1 + length (filter separateStage statements)
                   hasPrologue = case statements of
@@ -5470,12 +5481,20 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                     _ -> False
               (result,counts,diagnostics) <- captureDiagnosticsWithCounters
                 [(hits,stageCount),(rows,stageCount),(projected,1),(roster,stageCount),(prior,1),(committed,stageCount)
-                ,(encodings,4*stageCount),(captures,4*stageCount),(preparedHits,stageCount)]
+                ,(encodings,4*stageCount),(captures,4*stageCount),(preparedHits,stageCount)
+                ,(direct,stageCount),(resolutions,stageCount),(rebindings,2*stageCount)]
                 (issue index label statements stageCount executableOffset)
               let stageCounter offset counter = case capturedDiagnosticCounterValues counts counter of
                     Just values | length values == stageCount, value:_ <- drop offset values -> Just value
                     _ -> Nothing
               let sameSupport = index > 0 && extra index == extra (index - 1)
+              when (stageCount == 1 && sameSupport) $
+                unless (stageCounter 0 direct == Just 2 && stageCounter 0 resolutions == Just 1
+                    && capturedDiagnosticCounterValues counts rebindings == Just []) $
+                  fail ("warm HOME preparation repeated driver demand for " ++ label)
+              when (index == 0 || extra index && not sameSupport) $
+                unless (capturedDiagnosticCounterValues counts direct == Just []) $
+                  fail ("incomplete HOME roster bypassed Make for " ++ label)
               case capturedDiagnosticCounterValues counts committed of
                 Just [] | not sameSupport -> pure ()
                 Just [n] | sameSupport && n >= 2 -> pure ()
@@ -5500,7 +5519,30 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                   && capturedDiagnosticCounterValues counts projected == Just newGroups) $ do
                 hPutStrLn stderr diagnostics
                 fail ("unexpected projection reuse while preparing " ++ label)
-              pure result
+              pure (fst result)
+            inspect issue
+            pure results
+      checkDiagnostics issue = do
+        let warning = [("let answer = case Selection.supportEntry True of { True -> True }",PlannedBind 41)]
+            bad = [("let answer = Selection.supportEntry (Just True)",PlannedBind 41)]
+            forced action = withFixtureEnvironment "TIDEPOOL_DISABLE_SOURCE_REUSE" "1" action
+            reject index label expected = do
+              let counter = "world.cell.direct_driver_modules"
+              (outcome,counts,_) <- captureDiagnosticsWithCounters [(counter,1)] (try (issue index label bad 1 0))
+              unless (capturedDiagnosticCounterValues counts counter == Just expected) $
+                fail ("unexpected driver for " ++ label)
+              case outcome of
+                Left failure | Just diagnostics <- sourceFailureDiagnostics failure
+                  , any (isJust . dFile) diagnostics -> pure diagnostics
+                Left failure -> throwIO failure
+                Right _ -> fail ("accepted invalid target " ++ label)
+        coldErrors <- forced (reject 0 "cold-invalid" [])
+        warmErrors <- reject 1 "direct-invalid" [2]
+        unless (coldErrors == warmErrors) (fail ("driver diagnostics changed " ++ show (coldErrors,warmErrors)))
+        (_,coldWarnings) <- forced (issue 0 "cold-warning" warning 1 0)
+        (_,warmWarnings) <- issue 1 "direct-warning" warning 1 0
+        unless (any (isJust . dFile) coldWarnings && coldWarnings == warmWarnings) $
+          fail ("driver warnings changed " ++ show (coldWarnings,warmWarnings))
       entry = ("let answer = Selection.supportEntry True",PlannedBind 41)
       repeatEntry = ("let second = Selection.supportEntry False",PlannedBind 42)
       sibling = ("let otherAnswer = Selection.independent False",PlannedBind 42)
@@ -5524,12 +5566,16 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   [afterDeclaration] <- runHistory [("declared-items",[earlier,entry,sibling],0,[],0)]
   unless (afterDeclaration == complete)
     (fail "an earlier declaration was treated as an import prologue")
-  [first,repeated,joint,otherOnly,expanded,afterComplete] <- runHistory
-    [("first",[entry],0,[2],0),("repeat",[repeatEntry],1,[0],1)
+  [first,replayed,repeated,joint,otherOnly,expanded,afterComplete] <- runHistoryChecking (const False) checkDiagnostics
+    [("first",[entry],0,[2],0),("direct-replay",[entry],1,[0],1),("repeat",[repeatEntry],1,[0],1)
     ,("grow",[both],0,[1],0),("later",[sibling],1,[0],0)
     ,("complete",[entry,sibling,later],0,[],0),("after-complete",[entry],1,[],0)]
   [reverseFirst,reverseJoint,reverseOther] <- runHistoryWith (== 1)
     [("reverse",[sibling],0,[1],0),("reverse-grow",[both],0,[2],0),("reverse-later",[entry],1,[0],0)]
+  coldProducts <- readUnofferedWorldProducts (work </> "first" </> "stage-0")
+  warmProducts <- readUnofferedWorldProducts (work </> "direct-replay" </> "stage-0")
+  unless (coldProducts == warmProducts && first == replayed) $
+    fail "the direct driver changed a module payload relative to cold Make"
   unless (complete == expanded && first == repeated && first == afterComplete && first == reverseOther
       && otherOnly == reverseFirst && joint == reverseJoint && joint == separate && joint == afterImport)
     (fail "HOME selection changed with demand order or worker history")

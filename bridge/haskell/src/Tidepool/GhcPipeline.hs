@@ -234,6 +234,7 @@ import Data.Containers.ListUtils (nubOrd)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, modifyIORef', readIORef, writeIORef)
 import Numeric (showHex)
 import System.Environment (lookupEnv)
+import System.Mem.StableName (makeStableName)
 import System.FilePath (takeFileName, takeDirectory, takeExtension, dropExtension, isAbsolute, normalise, pathSeparator, (</>))
 import System.Directory (canonicalizePath, createDirectory, createDirectoryIfMissing, doesDirectoryExist, makeAbsolute, doesFileExist, getModificationTime, getTemporaryDirectory, removeDirectoryRecursive)
 import System.Posix.Temp (mkdtemp)
@@ -7851,8 +7852,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           in forceFreshSource selected { ms_hspp_opts = flags }
     frontendQuasiQuotesRef <- liftIO (newIORef Map.empty)
     pendingFinalizationsRef <- liftIO (newIORef Map.empty)
-    requiredLoadedOwnersRef <- liftIO (newIORef (Set.fromList
-      [ms_mod summary | ModuleNode _ summary <- mgModSummaries' loadGraph, freshSource summary]))
+    requiredLoadedOwnersRef <- liftIO (newIORef Set.empty)
     beforeLoad <- getSession
     let canonicalHomes = Map.fromList
           [(ms_mod summary,canonicalOriginalHome input) | summary <- sourceOrder
@@ -8386,7 +8386,62 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             , hsc_dflags = (hsc_dflags env)
                 { parMakeCount = parMakeCount (hsc_dflags beforeLoad) } }) session))
           (const (reflectGhc action session))
-    withCanonicalLoadHooks $ do
+    -- In a bare World cell the checked support has no lexical or operand
+    -- transition, and no boot knot can depend on the current frontend.
+    let shareCheckedRoster :: Bool
+        shareCheckedRoster = case pepRegime plan of
+          WorldPhaseEnvironment world
+            | WorldCellSource _ _ (WorldCellPrefix _ EmptyPrefixHomes graph _ _ _ _ _) _ _ _ <- wmpOperation world ->
+                null (mgModSummaries' graph)
+                && null (worldImportEntries (wmpImportBasis world))
+                && null (hydratedInterfaceProducts (hydratedExactInputs (wmpImportHydrated world)))
+                && isNothing (wmpOperand world)
+                && Set.null observedBootNodes && Set.null plannedBootNodes
+                && Set.null sourceDependentOwners
+          _ -> False
+        directCandidate = do
+          PrepareStg <- pure preparation
+          WorldPhaseEnvironment world <- pure (pepRegime plan)
+          guard (shareCheckedRoster && closedWorldCellPurpose (pvPurpose completedVariant)
+            && wmpOffset world == 0 && isNothing (pvWorldCompletedDependencies completedVariant)
+            && not (moduleDemandHasBashQuotes (wmpParsedDemand world))
+            && Map.null acceptedCandidates && Map.null canonicalHomes
+            && not (wholeGraphDiagnostics (hsc_dflags beforeLoad)))
+          (support,[driver]) <- pure (break ((== targetOwner) . ms_mod) (pepSummaries plan))
+          let nodes = mgModSummaries' modGraphRaw
+              ordinary summary = ms_hsc_src summary == HsSrcFile && null (ms_srcimps summary)
+                && not (wholeGraphDiagnostics (ms_hspp_opts summary))
+              selected summary = do
+                entry <- Map.lookup (ms_mod summary) validatedMemo
+                pure (CachedObservation summary entry)
+          guard (not (null support) && length support == Map.size validatedMemo
+            && length nodes == length support + 1 && all ordinary (driver:support)
+            && length (eltsHpt (hsc_HPT beforeLoad)) == Map.size validatedMemo
+            && not (any (elem (mkNodeKey (ModuleNode [] driver)) . nodeDependencies False) nodes))
+          checked <- traverse selected support
+          pure (checked,driver)
+    -- A complete memo proof precedes planning. Confirm that the receiving
+    -- HPT still holds the same details knots before bypassing Make.
+    directDriver <- liftIO $ case directCandidate of
+      Nothing -> pure Nothing
+      Just (support,driver) -> do
+        versions <- readIORef selectedVersionsRef
+        let installed owner = case (Map.lookup owner versions,lookupHpt (hsc_HPT beforeLoad) (moduleName owner)) of
+              (Just node,Just actual)
+                | let expected = completedModuleHome node
+                , sameWorldCellHome expected actual -> do
+                    left <- evaluate (hm_details expected) >>= makeStableName
+                    right <- evaluate (hm_details actual) >>= makeStableName
+                    pure (left == right)
+              _ -> pure False
+        intact <- and <$> mapM installed (Map.keys validatedMemo)
+        if not intact then pure Nothing else do
+          requireSourceObservation sourceObservation modGraphRaw
+          emitCount timing "world.cell.direct_driver_modules" (fromIntegral (length support))
+          pure (Just (support,driver))
+    when (isNothing directDriver) $ withCanonicalLoadHooks $ do
+      liftIO (writeIORef requiredLoadedOwnersRef (Set.fromList
+        [ms_mod summary | ModuleNode _ summary <- mgModSummaries' loadGraph, freshSource summary]))
       loadT0 <- monotonicTime
       loadResources <- beginResourceTiming timing
       liftIO markInterpreterMutation
@@ -8550,8 +8605,11 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   liftIO (writeIORef targetEnvironmentRef (Just tcGblEnv))
                 liftIO (modifyIORef' tcMsRef (+ tcMs))
                 hscEnv0 <- getSession
+                -- Make scopes the summary before resolving demand. Re-scoping
+                -- the newly installed target plugin changes its interface stamp.
+                let native = if isJust directDriver then hscEnv0 else scopeRetainedSummaryHscEnv modSum hscEnv0
                 (hscEnv, typedSegment) <- liftIO (prepareTypedTarget hostBindingOriginAdmissions modSum
-                  (scopeRetainedSummaryHscEnv modSum hscEnv0) tcGblEnv)
+                  native tcGblEnv)
                 setSession hscEnv
                 when (ms_mod modSum == targetOwner) $ liftIO $
                   writeIORef targetCaptureRef (Just (TargetCaptureFacts targetOwner
@@ -8572,7 +8630,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 liftIO $ modifyIORef' (tcg_keep tcGblEnv) (`extendNameSetList` resultRoots)
                 (desugared0, dsMs) <- timeSection $
                   timeDetailPhase timing "deferred_desugar" (moduleNameString (ms_mod_name modSum)) $
-                    liftIO (hscDesugar hscEnv modSum tcGblEnv >>= installSegment hscEnv typedSegment)
+                    liftIO (hscDesugar (hscEnv {hsc_logger=moduleDiagnosticLogger hscEnv modSum})
+                      modSum tcGblEnv >>= installSegment hscEnv typedSegment)
                 let retainResult identifier = if idName identifier `elem` resultRoots
                       then setIdExported identifier else identifier
                     retainBinding (NonRec identifier rhs) = NonRec (retainResult identifier) rhs
@@ -8828,21 +8887,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 output <- liftIO $ evaluate (ModuleOutput (ms_mod summary) bindingFacts)
                 pure (LoadedModule summary facts output (ReusedCanonical admitted))
           let interfaceUses = zipWith homeInterfaceUse summaries (homeInterfaceConsumers summaries)
-              -- In a bare World cell, checked support has no lexical or operand
-              -- transition. Without a boot knot the per-summary direct imports
-              -- cannot change HOME selection either. Keep this proof local to
-              -- one run of already published memo hits after both load barriers.
-              shareCheckedRoster :: Bool
-              shareCheckedRoster = case pepRegime plan of
-                WorldPhaseEnvironment world
-                  | WorldCellSource _ _ (WorldCellPrefix _ EmptyPrefixHomes graph _ _ _ _ _) _ _ _ <- wmpOperation world ->
-                      null (mgModSummaries' graph)
-                      && null (worldImportEntries (wmpImportBasis world))
-                      && null (hydratedInterfaceProducts (hydratedExactInputs (wmpImportHydrated world)))
-                      && isNothing (wmpOperand world)
-                      && Set.null observedBootNodes && Set.null plannedBootNodes
-                      && Set.null sourceDependentOwners
-                _ -> False
               observeFinalized (settled,reuses,previous) (modSum,interfaceUse) = do
                 let next observation = pure (False,reuses,observation:previous)
                 case Map.lookup (ms_mod_name modSum) acceptedCandidates of
@@ -8875,9 +8919,17 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                         loaded <- finalizeCurrent interfaceUse modSum
                         rememberFinalized loaded
                         next (LoadedObservation loaded)
-          (_,rosterReuses,reversedObservations) <- foldM observeFinalized (False,0,[]) (zip summaries interfaceUses)
+          (rosterReuses,finalizedObservations) <- case directDriver of
+            Just (support,driver) -> do
+              setSession (canonicalEnvironment beforeLoad driver)
+              beforeModule CheckedModuleFrontend driver
+              loaded <- finalizeCurrent (homeInterfaceUse driver Map.empty) driver
+              rememberFinalized loaded
+              pure (fromIntegral (length support),support ++ [LoadedObservation loaded])
+            Nothing -> do
+              (_,reuses,observed) <- foldM observeFinalized (False,0,[]) (zip summaries interfaceUses)
+              pure (reuses,reverse observed)
           liftIO (emitCount timing "checked_memo_roster_reuses" rosterReuses)
-          let finalizedObservations = reverse reversedObservations
           (observations, results, preparedModules, mReachable) <- case bodyTier of
             OptimizeEveryModule -> do
               (siteEnvironment,preparedNormallyReusable,preparedReusable,observations') <- acquirePreparationEnvironment finalizedObservations
