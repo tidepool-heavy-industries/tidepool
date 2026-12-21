@@ -1915,8 +1915,10 @@ completeWorldImportBasis headers accumulated owner sourceEnvironment facts decla
         , (qualifier,name) <- ms_textual_imps summary ++ ms_srcimps summary
         , qualifier == NoPkgQual || qualifier == ThisPkg home
         ]
-      newRoots = Set.filter (worldHasSelectedPrimary facts) graphRoots
-        `Set.difference` Map.keysSet (worldImportCandidates initial)
+      newRoots
+        | worldInputsPrimaryIsEmpty facts = Set.empty
+        | otherwise = Set.filter (worldHasSelectedPrimary facts) graphRoots
+            `Set.difference` Map.keysSet (worldImportCandidates initial)
   expanded <- if Set.null newRoots then pure initial else do
     discovered <- liftIO (readWorldImportBasisWithRoots newRoots headers owner sourceEnvironment
       facts declaration intents parsed)
@@ -1947,6 +1949,10 @@ worldImportBasisLexicalFor actual = projectWorldImportBasis (Just actual)
 -- Header roots and actual regular source imports select from that one map;
 -- transitive TYPE requirements do not become additional lexical roots.
 reachedWorldImports :: Maybe ModuleGraph -> WorldImportBasis -> Either String (Set.Set (String,String))
+-- With neither candidates nor TYPE owners, no graph edge can select a
+-- candidate or collide with an unselected TYPE input. Both tests matter.
+reachedWorldImports _ basis
+  | Map.null (worldImportCandidates basis), Map.null (worldImportTypeInputs basis) = Right Set.empty
 reachedWorldImports actual basis = do
   let candidates = worldImportCandidates basis
       graphRoots = Set.fromList
@@ -2055,11 +2061,6 @@ worldQualifiedSourceGraph sources basis actual = do
         _ -> throwIO WorldCellCorrupt
   (_,selected) <- foldM insert (initial,[]) additional
   pure (if null selected then actual else mkModuleGraph (current ++ selected))
-
-observeCompletedWorldSourceGraph :: WS.WorldSources -> FilePath -> WorldImportBasis -> HscEnv -> ModuleGraph -> IO SourceGraphObservation
-observeCompletedWorldSourceGraph sources path basis environment schedulingGraph = do
-  reached <- worldQualifiedSourceGraph sources basis schedulingGraph
-  observeSourceGraph (HeldInputs sources (Just path)) environment reached
 
 accumulateHydratedInterfaces :: IORef HydratedInterfaceClosure -> HydratedInterfaceClosure -> IO ()
 accumulateHydratedInterfaces reference addition = do
@@ -7033,9 +7034,12 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           pure layout
     sourceObservation <- timeDetailPhase timing "ghc_setup" "source_observation" $ liftIO $ case completedWorldSources of
       Nothing -> observeSourceGraph provenance importEnvironment modGraphRaw
-      Just inputs | Just layout <- driverLayout ->
-        observeWorldDriver (worldNamespace (wsibSourceHeaders inputs)) path targetSummary modGraphRaw layout
-      Just inputs -> observeCompletedWorldSourceGraph (worldNamespace (wsibSourceHeaders inputs)) path (wsibImports inputs) importEnvironment modGraphRaw
+      Just inputs -> do
+        let sources = worldNamespace (wsibSourceHeaders inputs)
+        reached <- worldQualifiedSourceGraph sources (wsibImports inputs) modGraphRaw
+        case driverLayout of
+          Just layout -> observeWorldDriver sources path targetSummary reached layout
+          Nothing -> observeSourceGraph (HeldInputs sources (Just path)) importEnvironment reached
     importContext <- case (pvExactScope completedVariant,pvWorldSources completedVariant) of
           (Just scope,Nothing) -> pure (FiniteImportContext scope)
           (Nothing,Just (WorldSourceInputBasis {wsibFacts=facts,wsibImports=imports,wsibPrefix=WorldPrefixLexicalOwners prefix})) -> do
@@ -7533,7 +7537,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 fresh (ModuleNode _ summary) =
                   (unitString (moduleUnit (ms_mod summary)),moduleNameString (ms_mod_name summary)) `Set.notMember` owners
                 fresh _ = True
-            in (mkModuleGraph (filter fresh (mgModSummaries' ordinary)),imports)
+            in (if Set.null owners then ordinary else mkModuleGraph (filter fresh (mgModSummaries' ordinary)),imports)
         -- Compiled selected-source qualification belongs to its own receipt.
         -- Fresh completion evidence cannot replace an admitted exact owner.
         sourceCaptureGraph = if isJust worldSources then freshGraph else modGraphRaw
@@ -10272,7 +10276,7 @@ sourceEvidenceGraph (Just scope) graph = sourceEvidenceGraphFor exactOwners sour
 sourceEvidenceGraphFor :: Map.Map ModuleName String -> Map.Map ModuleName String -> ModuleGraph
   -> (ModuleGraph,[((String,String,Bool),[(DependencyQualifier,String,Bool,String)])])
 sourceEvidenceGraphFor exactOwners sourceOwners graph =
-  (mkModuleGraph (map strip nodes), map importsFor summaries)
+  (if Map.null exactOwners then graph else mkModuleGraph (map strip nodes), map importsFor summaries)
   where
     nodes = mgModSummaries' graph
     summaries = [summary | ModuleNode _ summary <- nodes]
@@ -10285,7 +10289,7 @@ sourceEvidenceGraphFor exactOwners sourceOwners graph =
     importsFor summary =
       ((unitString (moduleUnit (ms_mod summary)), moduleNameString (ms_mod_name summary),
         ms_hsc_src summary == HsBootFile),
-       sort . nub $
+       if Map.null sourceOwners then [] else sort . nub $
          [(dependencyQualifier qualifier, moduleNameString (unLoc imported), boot, unit)
          | (boot, edges) <- [(False, ms_textual_imps summary), (True, ms_srcimps summary)]
          , (qualifier, imported) <- edges
@@ -12509,10 +12513,12 @@ captureHeldWorldSourceSelection headers reuse facts accumulated imported (WorldP
         | entry <- worldImportEntries imported
         , let artifact = worldTypeEntryArtifact entry
         , exactUnit artifact == home]
-      demanded = Set.fromList [ownerKey (ms_mod summary)
-        | ModuleNode _ summary <- mgModSummaries' graph
+      summaries
+        | worldInputsPrimaryIsEmpty facts = []
+        | otherwise = [summary | ModuleNode _ summary <- mgModSummaries' graph]
+      demanded = Set.fromList [ownerKey (ms_mod summary) | summary <- summaries
         , worldHasSelectedSource facts (ownerKey (ms_mod summary))]
-      unsupported = [ownerKey (ms_mod summary) | ModuleNode _ summary <- mgModSummaries' graph
+      unsupported = [ownerKey (ms_mod summary) | summary <- summaries
         , worldHasSelectedPrimary facts (ownerKey (ms_mod summary))
         , not (worldHasSelectedSource facts (ownerKey (ms_mod summary)))]
   unless (null unsupported) $ liftIO $ do
