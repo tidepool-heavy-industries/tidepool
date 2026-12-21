@@ -883,7 +883,13 @@ impl CertifiedModuleInterface {
 /// fall through to a subsequent filesystem observation.
 pub(crate) struct FinalizationSource<'a> {
     root: std::borrow::Cow<'a, Path>,
-    world: Option<(&'a crate::compiler_world::CheckedWorldCellProgram, &'a Path)>,
+    world: Option<WorldFinalization<'a>>,
+}
+
+struct WorldFinalization<'a> {
+    program: &'a crate::compiler_world::CheckedWorldCellProgram,
+    stage: &'a crate::compiler_world::CheckedWorldCellStage,
+    namespace: &'a Path,
 }
 
 impl<'a> FinalizationSource<'a> {
@@ -913,7 +919,11 @@ impl<'a> FinalizationSource<'a> {
             .ok_or(CertificationError::Mismatch("finalization stage namespace"))?;
         Ok(Self {
             root: std::borrow::Cow::Owned(program.directory().path().join(namespace)),
-            world: Some((program, namespace)),
+            world: Some(WorldFinalization {
+                program,
+                stage,
+                namespace,
+            }),
         })
     }
 
@@ -926,32 +936,84 @@ impl<'a> FinalizationSource<'a> {
         rows: &Arc<WorldModuleProducts>,
         source: &crate::artifacts::SourceEvidenceAdmission<'_>,
     ) -> CertResult<crate::declaration_join::ExactModuleIdentity> {
+        let (Some(world), Some(exact)) = (&self.world, source.exact()) else {
+            return Err(CertificationError::Mismatch(
+                "selected World executable stage",
+            ));
+        };
+        self.validate_selected_support_stage(rows)?;
+        if !exact
+            .source()
+            .matches_world_stage(world.program, world.stage.index(), source.target_source())
+            .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?
+        {
+            return Err(CertificationError::Mismatch(
+                "selected World executable stage",
+            ));
+        }
+        Ok(exact.source().generated_source_owner())
+    }
+
+    /// Only an import prologue can precede the executable segment. Every
+    /// executable root must be known before selecting the support groups.
+    pub(crate) fn validate_selected_support_stage(
+        &self,
+        rows: &Arc<WorldModuleProducts>,
+    ) -> CertResult<()> {
         use crate::checked_cell::CheckedPlannedCellSlot as Slot;
-        use crate::compiler_world::WorldCellStageIdentity;
+        use crate::compiler_world::{WorldCellStageIdentity as Stage, WorldItemProofKind};
 
         let mismatch = || CertificationError::Mismatch("selected World executable stage");
-        let (Some((program, _)), Some(exact)) = (self.world, source.exact()) else {
+        let world = self.world.as_ref().ok_or_else(mismatch)?;
+        let items = world.program.items();
+        let mut slots = world.program.reservation().slots();
+        if items.len() != slots.len() || !Arc::ptr_eq(rows, world.stage.module_products()) {
+            return Err(mismatch());
+        }
+        let (first, stage) = match world.program.stages() {
+            [stage] => (0, stage),
+            [prior, stage] => {
+                let item = items.first().ok_or_else(mismatch)?;
+                let (
+                    Stage::Prologue { ordinal: 0, owner },
+                    WorldItemProofKind::Prologue(proof),
+                    Some(Slot::Prologue { declaration }),
+                ) = (prior.identity(), item.kind(), slots.next())
+                else {
+                    return Err(mismatch());
+                };
+                if prior.index() != 0
+                    || prior.ordinals() != [0]
+                    || item.ordinal() != 0
+                    || item.proof().ordinal() != 0
+                    || item.generation() != Some(declaration)
+                    || !Arc::ptr_eq(prior, item.proof().stage())
+                    || proof.owner() != owner
+                    || rows.products().iter().any(|row| {
+                        row.coverage() == ModuleProductCoverage::Selected
+                            && row.unit == owner.unit
+                            && row.module == owner.module
+                    })
+                {
+                    return Err(mismatch());
+                }
+                (1, stage)
+            }
+            _ => return Err(mismatch()),
+        };
+        let Stage::Executable { typed_digest } = stage.identity() else {
             return Err(mismatch());
         };
-        let [stage] = program.stages() else {
-            return Err(mismatch());
-        };
-        let WorldCellStageIdentity::Executable { typed_digest } = stage.identity() else {
-            return Err(mismatch());
-        };
-        // Every reserved root must belong to this one typed segment. A later
-        // stage could still demand another group from the same support owner.
-        let items = program.items();
-        let slots = program.reservation().slots();
-        if stage.index() != 0
-            || items.is_empty()
-            || items.len() != slots.len()
-            || stage.ordinals().iter().copied().ne(0..items.len())
+        if !std::ptr::eq(world.stage, stage.as_ref())
+            || stage.index() != first
+            || items.len() <= first
+            || stage.ordinals().iter().copied().ne(first..items.len())
             || items
                 .iter()
-                .zip(slots)
                 .enumerate()
-                .any(|(index, (item, slot))| {
+                .skip(first)
+                .zip(slots)
+                .any(|((index, item), slot)| {
                     !matches!(slot, Slot::Bind { .. } | Slot::Expression)
                         || slot.generation() != item.generation()
                         || item.ordinal() != index
@@ -961,15 +1023,10 @@ impl<'a> FinalizationSource<'a> {
                             .executable()
                             .is_none_or(|proof| proof.segment_digest() != typed_digest)
                 })
-            || !Arc::ptr_eq(rows, stage.module_products())
-            || !exact
-                .source()
-                .matches_world_stage(program, stage.index(), source.target_source())
-                .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?
         {
             return Err(mismatch());
         }
-        Ok(exact.source().generated_source_owner())
+        Ok(())
     }
 }
 
@@ -979,7 +1036,7 @@ fn capture(
     limit: u64,
     validation: &mut PackageInterfaceValidation,
 ) -> CertResult<Arc<[u8]>> {
-    match source.world {
+    match &source.world {
         None => crate::recovery_artifacts::capture_module_payload(
             source.root(),
             &descriptor.relative_path,
@@ -990,7 +1047,9 @@ fn capture(
         )
         .map(Into::into)
         .map_err(CertificationError::CapturedModulePayload),
-        Some((program, namespace)) => {
+        Some(WorldFinalization {
+            program, namespace, ..
+        }) => {
             crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
             if !Arc::ptr_eq(&program.validation().inventory, &validation.inventory) {
                 return Err(CertificationError::Mismatch("finalization inventory owner"));
