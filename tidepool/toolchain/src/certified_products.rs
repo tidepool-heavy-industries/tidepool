@@ -3835,13 +3835,18 @@ fn decode_receipt_value_in(
     };
     // The package relation is independent of whether HOME rows are split.
     // Keep checking both product tables when the receipt carries both.
-    let (legacy_products, package_links_value) = match (version, &support, relation, package_fields) {
+    let (legacy_products, package_links_value) = match (version, &support, relation, package_fields)
+    {
         (13 | 14, None, None, [table, links]) => (
             Some(decode_package_product_outputs(table, operation)?),
             links,
         ),
         (16, Some(_), _, [links, _]) | (17, None, Some(_), [links]) => (None, links),
-        _ => return Err(CertificationError::Receipt("complete product output variant")),
+        _ => {
+            return Err(CertificationError::Receipt(
+                "complete product output variant",
+            ))
+        }
     };
     let mut coordinates = OwnerCoordinates::decode(coordinates_value)?;
     let mut dictionary =
@@ -43042,9 +43047,8 @@ pub(crate) mod tests {
         payload.truncate(8);
         payload.push(stage.clone());
         inline.as_array_mut().unwrap()[1] = Value::Integer(17.into());
-        let read = |packet: &Value| {
-            decode_receipt_value_in(packet, None, &op(), None, None, Some(&again))
-        };
+        let read =
+            |packet: &Value| decode_receipt_value_in(packet, None, &op(), None, None, Some(&again));
         let packet = read(&inline).unwrap();
         assert_eq!(packet.receipt.package_links, held);
         assert!(decode_receipt_packet_in(&receipt_bytes(&inline), None).is_err());

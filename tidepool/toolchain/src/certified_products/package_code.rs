@@ -1351,7 +1351,7 @@ impl WorldPackageRelation {
         products: &[Arc<CertifiedPackageCodeProduct>],
     ) -> Option<usize> {
         let issued = self.issued.get()?;
-        if !issued.same_products(products) {
+        if products.is_empty() || !issued.same_products(products) {
             return None;
         }
         // Body bytes and all parse work are already charged by the offer.

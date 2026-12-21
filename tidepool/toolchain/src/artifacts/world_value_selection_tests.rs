@@ -1370,12 +1370,14 @@ fn real_cached_home_world_item_admits_its_package_roots() {
     // Retained HOME products stay inline. Their package relation can still
     // be reacquired under the later reservation's exact bindings.
     let observation = crate::host_work::HostWorkObservation::new();
-    let (repeat, next) =
-        settle(|| observation.scope(|| prepare(&endpoint, &world, &source, 43)));
+    let (repeat, next) = settle(|| observation.scope(|| prepare(&endpoint, &world, &source, 43)));
     let counts = observation.snapshot();
     use crate::host_work::HostWorkCounter;
     assert!(counts.get(HostWorkCounter::WorldPackageRelationRowReuse) > 0);
-    assert_eq!(counts.get(HostWorkCounter::WorldSupportReceiptModuleReuse), 0);
+    assert_eq!(
+        counts.get(HostWorkCounter::WorldSupportReceiptModuleReuse),
+        0
+    );
     assert!(!issued.is_empty());
     assert!(Arc::ptr_eq(&issued, &repeat.final_packages));
     repeat.seal(&next).expect("repeated cached HOME admission");

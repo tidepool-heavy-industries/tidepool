@@ -6123,7 +6123,7 @@ fn world_stage_ordinal(namespace: &str) -> Option<usize> {
 // relation and the same sorted sequence of individually transferred envelopes
 // therefore commit to the same stage identity.
 enum WorldPackageSet {
-    Individual(blake3::Hasher),
+    Individual([u8; 32]),
     Held(Arc<crate::certified_products::WorldPackageRelation>),
 }
 
@@ -6150,18 +6150,21 @@ impl WorldPackageSet {
     ) -> Result<BTreeMap<PathBuf, Self>, CompileError> {
         let mut sets = BTreeMap::new();
         let reject = || world_response_error(CompilerResponseRejection::ProvenanceMismatch);
-        for (path, digest) in common {
-            if let Some(namespace) = package_product_namespace(path) {
-                if !WorldFileOffer::eligible(path, digest) {
-                    return Err(reject());
+        // Canonical paths for each stage are consecutive in the manifest.
+        let mut files = common.iter().peekable();
+        while let Some((path, digest)) = files.next() {
+            let (namespace, set) = if let Some(namespace) = package_product_namespace(path) {
+                let siblings = std::iter::from_fn(|| {
+                    files.next_if(|(path, _)| package_product_namespace(path) == Some(namespace))
+                });
+                let mut hash = blake3::Hasher::new();
+                for (path, digest) in std::iter::once((path, digest)).chain(siblings) {
+                    if !WorldFileOffer::eligible(path, digest) {
+                        return Err(reject());
+                    }
+                    hash.update(digest);
                 }
-                let Self::Individual(hash) = sets
-                    .entry(namespace.to_owned())
-                    .or_insert_with(|| Self::Individual(blake3::Hasher::new()))
-                else {
-                    return Err(reject());
-                };
-                hash.update(digest);
+                (namespace, Self::Individual(*hash.finalize().as_bytes()))
             } else if package_relation_path(path) && omitted.contains_key(path.as_path()) {
                 let namespace = path.parent().ok_or_else(reject)?;
                 let relation = captured
@@ -6172,12 +6175,12 @@ impl WorldPackageSet {
                 operation
                     .charge(charge)
                     .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-                if sets
-                    .insert(namespace.to_owned(), Self::Held(Arc::clone(relation)))
-                    .is_some()
-                {
-                    return Err(reject());
-                }
+                (namespace, Self::Held(Arc::clone(relation)))
+            } else {
+                continue;
+            };
+            if sets.insert(namespace.to_owned(), set).is_some() {
+                return Err(reject());
             }
         }
         Ok(sets)
@@ -6185,7 +6188,7 @@ impl WorldPackageSet {
 
     fn seal(&self) -> [u8; 32] {
         match self {
-            Self::Individual(hash) => *hash.finalize().as_bytes(),
+            Self::Individual(hash) => *hash,
             Self::Held(relation) => {
                 relation
                     .held_inventory()
