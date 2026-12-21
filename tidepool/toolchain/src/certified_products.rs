@@ -42915,7 +42915,7 @@ pub(crate) mod tests {
 
     #[test]
     fn world_package_relation_binds_ordered_rows_and_current_roots() {
-        let legacy = package_links_manifest(
+        let mut legacy = package_links_manifest(
             &[PackageProductOutput {
                 relative_path: "pkg/env".into(),
                 sha256: [7; 32],
@@ -42934,6 +42934,7 @@ pub(crate) mod tests {
             ])],
             vec![],
         );
+        legacy.as_array_mut().unwrap()[0] = Value::Integer(5.into());
         let rows = array(&legacy).unwrap();
         let namespace = Path::new("stage-0");
         let body = value_array([

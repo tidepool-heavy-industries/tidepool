@@ -1089,7 +1089,12 @@ fn assert_private_future_dependency(
 #[ignore = "requires the declared rooted compiler service; toolchain_package_occurrence_linkage_tests owns it"]
 fn real_world_package_item_keeps_exact_roots_for_a_later_cell() {
     let ((endpoint, world, source, prepared), admission) = settle(|| {
-        let (endpoint, world, source) = open_empty_world()?;
+        // A live split stage requires a fresh HOME support module alongside the target.
+        let (endpoint, world, source) = open_world_with_primary_and_module(
+            None,
+            include_bytes!("../../tests/fixtures/world-native/PriorSourceModule.hs"),
+            None,
+        )?;
         let checked = prepare_package_checked(
             &endpoint,
             &world,
@@ -2780,7 +2785,10 @@ fn prepare_package_checked(
         body.into(),
         None,
         values,
-        include_str!("../../tests/fixtures/world-native/PackageCellTemplate.hs").into(),
+        include_str!("../../tests/fixtures/world-native/PackageCellTemplate.hs").replace(
+            "{{CELL_IMPORTS}}",
+            "import qualified Module\n{{CELL_IMPORTS}}",
+        ),
     )
 }
 
