@@ -3,7 +3,37 @@
 use super::*;
 use std::collections::BTreeMap;
 use tidepool_repr::native_code::NativeCodeBody;
+use tidepool_toolchain::artifact_inventory::CompilerInputRole;
+use tidepool_toolchain::checked_cell::CellProgramItem;
 use tidepool_toolchain::linked_native::AcquiredNativeImport;
+
+fn deferred_carrier_interface(item: &CellProgramItem) -> [u8; 32] {
+    let products = item.native_products().unwrap();
+    let context = products.original_execution_context().unwrap();
+    let descriptors = context.artifact_view().descriptors();
+    let carrier: Vec<_> = descriptors
+        .iter()
+        .filter(|row| row.owner.unit == "main" && row.owner.module == "SegmentProbeSupport")
+        .collect();
+    let [interface] = carrier.as_slice() else {
+        panic!("only a recoverable interface before first demand, found {carrier:?}");
+    };
+    assert_eq!(interface.kind, ArtifactKind::CanonicalModuleInterface);
+    assert!(context
+        .compiler_input_roles()
+        .contains(&CompilerInputRole::InterfaceOnly {
+            interface: interface.id,
+        }));
+    assert!(!products
+        .linked_native_target()
+        .unwrap()
+        .acquired()
+        .any(|acquired| {
+            matches!(acquired.code().body(), NativeCodeBody::Home(body)
+            if body.owner().module == "SegmentProbeSupport")
+        }));
+    interface.interface_sha256
+}
 
 #[test]
 fn declarations_precede_first_native_demands_and_display_without_replaying_effects() {
@@ -20,7 +50,11 @@ fn declarations_precede_first_native_demands_and_display_without_replaying_effec
     );
     assert_eq!(expected, [11, 12, 13, 9, 50]);
     let before_effects = session.trace.clone();
+    // segmentRecord belongs to the carrier itself. The fixture emits the
+    // initial Print effects directly to keep the first demand at item 2.
     let imports = SourceImports::from_specs([
+        "qualified Control.Monad.Freer as StageEff",
+        "qualified Data.Text as StageText",
         "qualified SegmentProbeSupport as Carrier",
         "qualified Tidepool.Inspection.Display as StageDisplay",
     ]);
@@ -83,7 +117,7 @@ fn declarations_precede_first_native_demands_and_display_without_replaying_effec
                             descriptor.owner.unit == "main"
                                 && descriptor.owner.module == selected
                                 && roles.contains(
-                                    &tidepool_toolchain::artifact_inventory::CompilerInputRole::InterfaceOnly {
+                                    &CompilerInputRole::InterfaceOnly {
                                         interface: descriptor.id,
                                     },
                                 )
@@ -109,16 +143,26 @@ fn declarations_precede_first_native_demands_and_display_without_replaying_effec
                         );
                     }
                 }
-                let initial_context = program.items()[0]
+                let interface = deferred_carrier_interface(&program.items()[0]);
+                let first_declaration = program.items()[1]
+                    .checked_item()
+                    .planned_declaration()
+                    .unwrap();
+                assert!(!first_declaration.recovery_products().iter().any(|product| {
+                    product.owner().module == "SegmentProbeSupport"
+                }), "an unrelated declaration must not prepare the carrier");
+                let first_demand = program.items()[2]
                     .native_products()
                     .unwrap()
                     .original_execution_context()
                     .unwrap();
-                let originals = initial_context.recovery_products();
+                let originals = first_demand.recovery_products();
                 let available = originals
                     .iter()
                     .find(|product| product.owner().module == "SegmentProbeSupport")
-                    .expect("initial compilation retains the complete immutable helper carrier");
+                    .expect("item 2 first materializes the complete helper carrier");
+                assert_eq!(available.owner().unit, "main");
+                assert_eq!(available.owner().skinny_iface_sha256, interface);
                 let bodies = tidepool_repr::execution_schema::parse_module_products(
                     available.product_bytes(),
                     &tidepool_toolchain::prepared_artifact::production_requirements().unwrap(),
@@ -134,7 +178,7 @@ fn declarations_precede_first_native_demands_and_display_without_replaying_effec
                             .binders()
                             .iter()
                             .any(|binder| binder.occurrence == name)),
-                        "{name} is physically available before its first demand"
+                        "{name} is physically available at the first module demand"
                     );
                 }
                 let mut demanded = BTreeMap::<usize, BTreeMap<String, usize>>::new();
@@ -157,7 +201,8 @@ fn declarations_precede_first_native_demands_and_display_without_replaying_effec
                         for (binder, _) in product.exported_values() {
                             if matches!(
                                 binder.occurrence.as_str(),
-                                "carrierBaseline" | "lateCarrierTextLength"
+                                "carrierBaseline" | "lateCarrierTextLength" | "lateCarrierIncrement"
+                                    | "lateCarrierDouble" | "lateCarrierNegate"
                             ) {
                                 let packages = acquired
                                     .imports()
@@ -188,15 +233,17 @@ fn declarations_precede_first_native_demands_and_display_without_replaying_effec
                         .is_some_and(|slots| *slots > 0),
                     "the actual package-bearing helper must exercise ordered package slots"
                 );
-                for (first, helper) in [(2, "carrierBaseline"), (4, "lateCarrierTextLength")] {
-                    for (index, helpers) in &demanded {
-                        if *index < first {
-                            assert!(
-                                !helpers.contains_key(helper),
-                                "available helper {helper} must not be selected by earlier item {index}"
-                            );
-                        }
-                    }
+                for (index, helpers) in demanded {
+                    let expected: &[&str] = match index {
+                        2 => &["carrierBaseline"],
+                        4 => &["lateCarrierTextLength"],
+                        _ => &[],
+                    };
+                    assert_eq!(
+                        helpers.keys().map(String::as_str).collect::<Vec<_>>(),
+                        expected,
+                        "exact helper grants at item {index}"
+                    );
                 }
             },
         )
@@ -251,6 +298,72 @@ fn declarations_precede_first_native_demands_and_display_without_replaying_effec
     .unwrap();
     assert_eq!(cold.observed(), [11, 12, 13, 9, 50, 51, 52, 53]);
     cold.assert_no_compiler_since_last_effect();
+    drop(cold);
+
+    first_carrier_demand_after_reopen(&imports);
+}
+
+fn first_carrier_demand_after_reopen(imports: &SourceImports) {
+    let mut session = SemanticSession::durable();
+    let mut interface = None;
+    session
+        .execute_observed(
+            "cold_before_carrier",
+            "unusedSeed <- pure (1 :: Int)\ndata ColdMarker = ColdMarker",
+            CellDeclarationExpectation::Total(1),
+            SemanticChecks::None,
+            imports,
+            None,
+            |program| {
+                let [seed, declaration] = program.items() else {
+                    panic!("a seed and a durable declaration before first demand");
+                };
+                interface = Some(deferred_carrier_interface(seed));
+                let declaration = declaration.checked_item().planned_declaration().unwrap();
+                assert!(!declaration
+                    .recovery_products()
+                    .iter()
+                    .any(|product| { product.owner().module == "SegmentProbeSupport" }));
+            },
+        )
+        .unwrap();
+    let interface = interface.unwrap();
+    let mut cold = session.reopen_without_authored_source();
+    assert!(cold.observed().is_empty());
+    let trace = cold.trace.clone();
+    cold.execute_observed(
+        "cold_first_carrier_demand",
+        "segmentRecord (case ColdMarker of ColdMarker -> Carrier.lateCarrierTextLength \"cold\")",
+        CellDeclarationExpectation::Total(0),
+        SemanticChecks::None,
+        imports,
+        None,
+        |program| {
+            assert!(trace.lock().is_empty(), "no effects before execution");
+            let [item] = program.items() else {
+                panic!("one first-demand target after recovery");
+            };
+            let target = item
+                .native_products()
+                .unwrap()
+                .linked_native_target()
+                .unwrap();
+            assert!(
+                target.acquired().any(|acquired| {
+                    matches!(acquired.code().body(), NativeCodeBody::Home(body)
+                    if body.owner().unit == "main"
+                        && body.owner().module == "SegmentProbeSupport"
+                        && body.owner().skinny_iface_sha256 == interface
+                        && body.exported_values().any(|(binder, _)|
+                            binder.occurrence == "lateCarrierTextLength"))
+                }),
+                "recovered declaration permits first use of the package-bearing helper"
+            );
+        },
+    )
+    .unwrap();
+    assert_eq!(cold.observed(), [4]);
+    cold.assert_no_compiler_since_last_effect();
 }
 
 impl SemanticSession {
@@ -271,8 +384,18 @@ impl SemanticSession {
         let authority = recovery.owner.clone();
         drop(resident);
         drop(public_source);
-        drop(recipe);
         drop(recovery);
+        // Only the frozen compilation inputs survive. Reopen with relocated
+        // copies so neither the live support tree nor its old capture is used.
+        let support = root.path().join("support");
+        std::fs::remove_dir_all(&support).unwrap();
+        let frozen = InputRecipe::capture(
+            recipe.preamble.clone(),
+            recipe.row.clone(),
+            recipe.include.clone(),
+        );
+        assert_eq!(frozen.reference.bytes(), recipe.reference.bytes());
+        drop(recipe);
         let authored = root.path().join("Tidepool/Session");
         assert!(
             authored.is_dir(),
@@ -281,13 +404,7 @@ impl SemanticSession {
         std::fs::remove_dir_all(&authored).unwrap();
 
         let recovery = crate::session::recovery_test_fixture::RecoveryFixture::reopen(authority);
-        let mut includes = effects.include_paths().to_vec();
-        includes.push(root.path().join("support"));
-        let recipe = InputRecipe::capture(
-            effects.preamble().to_owned(),
-            effects.row().to_owned(),
-            includes,
-        );
+        let recipe = frozen;
         let mut lib = SessionLib::open(
             SessionId(1011),
             root.path(),
@@ -324,8 +441,8 @@ impl SemanticSession {
             .unwrap();
         bootstrap_world_for(&mut resident, &recipe, &public_source);
         assert!(
-            !authored.exists(),
-            "World setup must use retained declarations"
+            !authored.exists() && !support.exists(),
+            "World setup must use retained declarations and captured support"
         );
         Self {
             resident,

@@ -23,7 +23,7 @@ module Tidepool.CompilerProducts
   , prepareCompilerProjectionContext, prepareCompilerProjectionContextForEnvironment, exactProgramProductVersionFromDigest, productVersionFromDigests
   , OriginalProjectionCollector, newOriginalProjectionCollector, observeOriginalProjection
   , prepareOriginalProductsWithCollector
-  , prepareOriginalProductsWithCache, prepareOriginalProductsWithCacheAndReuse
+  , prepareOriginalProductsWithCache, prepareOriginalProductsWithCacheAndReuse, prepareOriginalProductsForRoots
   , OriginalProductWorklist, observeOriginalProjectionWithRecovery, prepareOriginalProductsWithWorklist
   , CurrentOriginalInventory, admitCurrentOriginalProducts, preparedCurrentOriginalInventory
   , preparedProductInventory, currentOriginalBinders, currentNativeInventory, currentOriginalHomeIndex
@@ -31,7 +31,7 @@ module Tidepool.CompilerProducts
   ) where
 
 import Tidepool.StageNativeInventory
-  ( StageNativeInputBasis, NativeInventoryError(..), basisOriginalBindings, basisOriginalBinders, basisWorldOriginalReferences
+  ( StageNativeInputBasis, TargetOutputRoots, requiredOutputRoots, NativeInventoryError(..), basisOriginalBindings, basisOriginalBinders, basisWorldOriginalReferences
   , basisRecoverableCanonicalSource, homeModuleProjectionScope )
 import qualified Tidepool.StageNativeInventory.Internal as NativeInventory
 import Tidepool.RequestCompletion (finishCompletion)
@@ -137,11 +137,11 @@ import Tidepool.GhcPipeline
   ( WorldProductIdentity, compiledWorldProductIdentity, worldProductIdentityDigests
   , NativeProductProvenance, nativeProductProducer, nativeProductProfile
   , WorldCellRefusal(..), CompiledWorldStage, RecoveryWorkspace, WorldCompilerCompletion, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, worldCompilerCompletionInputs, requireWorldProductInputs
-  , PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules, pprNativeInputBasis
+  , PreparedPipelineResult, pprPipelineResult, pprModules, pprFrozenSiblings, pprProductInterfaces, pprFinalizedModules, pprNativeInputBasis
   , preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprAcceptedCandidates, prHscEnv, prCanonicalInterfaceAdmissions
   , prInjectedSessionInterfaces, prProducedSessionInterfaces, prTargetTcGblEnv, PreparedModuleObserver(..)
   , PreparedModuleCompletionInputs(..), PreparedSourceRoute(..), preparedSourceRoute
-  , acquireWorldSourceOriginal, worldSourceOriginalFinalization, worldSourceOriginalPackages, capturePreparedSourceOriginals
+  , acquireCompiledWorldSourceBody, acquireWorldSourceOriginal, worldSourceOriginalFinalization, worldSourceOriginalPackages, capturePreparedSourceOriginals
   , preparedFreshDependencies, preparedExactCompilation
   , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots
   , revalidatePreparedCandidateInputs )
@@ -1115,15 +1115,22 @@ prepareOriginalProductsWithCacheAndReuse
   :: StageNativeInputBasis -> Maybe ReuseContext -> PreparedBodyCache -> Maybe OriginalProjectionCollector -> CompilerExecutor
   -> Maybe WorldStageInputs -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
   -> Set.Set SymbolIdentity -> [PreparedModule] -> IO ([PreparedModule],PreparedProductContext)
-prepareOriginalProductsWithCacheAndReuse basis reuse cache collector executor sourceInputs =
-  prepareOriginalProductsUsingCollectorWithReuse basis collector (Just cache) executor reuse sourceInputs
+prepareOriginalProductsWithCacheAndReuse = prepareOriginalProductsForRoots Nothing
+
+prepareOriginalProductsForRoots
+  :: Maybe TargetOutputRoots -> StageNativeInputBasis -> Maybe ReuseContext -> PreparedBodyCache -> Maybe OriginalProjectionCollector -> CompilerExecutor
+  -> Maybe WorldStageInputs -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
+  -> Set.Set SymbolIdentity -> [PreparedModule] -> IO ([PreparedModule],PreparedProductContext)
+prepareOriginalProductsForRoots roots basis reuse cache collector executor sourceInputs =
+  prepareOriginalProductsUsingCollectorWithReuse roots basis collector (Just cache) executor reuse sourceInputs
     (case sourceInputs of Just (WorldStageInputs _ _ _ _ _ acquired _) -> acquired; Nothing -> Map.empty)
 
 -- The coordinator owns incorporation and demand discovery. Workers publish
 -- only immutable raw leaves through the existing projection cache. This driver
 -- lives for one compiler result; completed body/raw nodes live in its universe.
 data OriginalProductWorklist = OriginalProductWorklist
-  { worklistObserve :: PreparedModule -> IO ()
+  { worklistStart :: Maybe TargetOutputRoots -> [PreparedModule] -> IO ()
+  , worklistObserve :: PreparedModule -> IO ()
   , worklistComplete :: PreparedModule -> IO ()
   , worklistFinish :: IO ([PreparedModule],PreparedProductContext)
   , worklistMatches :: HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface -> ProjectionContext
@@ -1163,23 +1170,24 @@ prepareOriginalProductsUsingCollector
   -> Map.Map ModuleName ModIface -> ProjectionContext -> Set.Set SymbolIdentity -> [PreparedModule]
   -> IO ([PreparedModule], PreparedProductContext)
 prepareOriginalProductsUsingCollector basis collector stable executor =
-  prepareOriginalProductsUsingCollectorWithReuse basis collector stable executor Nothing Nothing Map.empty
+  prepareOriginalProductsUsingCollectorWithReuse Nothing basis collector stable executor Nothing Nothing Map.empty
 
 prepareOriginalProductsUsingCollectorWithReuse
-  :: StageNativeInputBasis -> Maybe OriginalProjectionCollector -> Maybe PreparedBodyCache -> CompilerExecutor
+  :: Maybe TargetOutputRoots -> StageNativeInputBasis -> Maybe OriginalProjectionCollector -> Maybe PreparedBodyCache -> CompilerExecutor
   -> Maybe ReuseContext -> Maybe WorldStageInputs
   -> Map.Map Module AdmittedFinalizedOriginal
   -> HscEnv -> Maybe ExactScope -> Map.Map ModuleName ModIface
   -> ProjectionContext -> Set.Set SymbolIdentity -> [PreparedModule]
   -> IO ([PreparedModule],PreparedProductContext)
-prepareOriginalProductsUsingCollectorWithReuse basis collector stable executor reuse sourceInputs acquired env exact interfaces context external initial = do
+prepareOriginalProductsUsingCollectorWithReuse roots basis collector stable executor reuse sourceInputs acquired env exact interfaces context external initial = do
   cache <- maybe newPreparedBodyCache pure stable
   completedRaw <- maybe newOriginalProjectionCache pure collector
+  siblings <- case sourceInputs of
+    Nothing -> pure (Map.unions (map pmSitedSiblings initial))
+    Just inputs -> withPreparedWorldStageInputs inputs $ \prepared _ _ -> pure (pprFrozenSiblings prepared)
   worklist <- newOriginalProductWorklist basis completedRaw cache executor reuse env exact interfaces context external
-    (Set.fromList (map pmModule initial)) (Map.unions (map pmSitedSiblings initial)) sourceInputs acquired
-  _ <- runCompilerTasks executor
-    (\prepared -> worklistObserve worklist prepared >> pure prepared)
-    (\_ prepared -> worklistComplete worklist prepared) initial
+    (Set.fromList (map pmModule initial)) siblings sourceInputs acquired
+  worklistStart worklist roots initial
   worklistFinish worklist
 
 newOriginalProductWorklist :: StageNativeInputBasis -> OriginalProjectionCollector -> PreparedBodyCache -> CompilerExecutor
@@ -1217,9 +1225,21 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         emitReuse timing identity stage decision reason owner 1 bytes
       acquireOriginal siblings owner producer missing = do
         _ <- either throwIO pure (homeModuleProjectionScope basis owner)
-        case lookupCanonical owner of
-          Just _ -> canonicalPreparer siblings owner
-          Nothing -> acquirePrior siblings owner producer missing
+        local <- case sourceInputs of
+          Just (WorldStageInputs stage _ _ _ _ _ _) -> acquireCompiledWorldSourceBody stage owner
+          Nothing -> pure Nothing
+        case local of
+          Just (observation,run) -> do
+            emitCount timing "world.cell.deferred_source_acquisitions" 1
+            pure (Just (Nothing,observation,run))
+          Nothing -> do
+            recovered <- case lookupCanonical owner of
+              Just _ -> canonicalPreparer siblings owner
+              Nothing -> acquirePrior siblings owner producer missing
+            pure (fmap (\(original,observation,task) ->
+              (Just original,observation,do
+                prepared <- runPreparedModuleTask task
+                pure (prepared,pure ()))) recovered)
       acquirePrior siblings owner producer missing = do
         local <- case sourceInputs of
           Nothing -> pure Nothing
@@ -1252,9 +1272,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
               ++ show (unitString (moduleUnit owner),moduleNameString (moduleName owner))
               ++ "; producing module: "
               ++ show (unitString (moduleUnit producer),moduleNameString (moduleName producer))
-              ++ "; missing binders: " ++ show (Set.toAscList (Set.filter (\identity ->
-                symbolUnit identity == T.pack (unitString (moduleUnit owner))
-                  && symbolModule identity == T.pack (moduleNameString (moduleName owner))) missing))))
+              ++ "; missing binders: " ++ show (Set.toAscList missing)))
           existing <- readIORef originalPreparerRef
           prepare <- case existing of
             Just ready -> pure ready
@@ -1282,41 +1300,52 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         atomicModifyIORef' workRef (\(projected,hits) ->
           (if hit then (projected,hits + 1) else (projected + 1,hits),()))
         pure result
+      start roots initial = do
+        -- Even a declaration with no runtime exports needs its checking
+        -- module until a source can be issued with empty native coverage.
+        forM_ roots $ \selection ->
+          ensure (symbolOwner (projectionEntry context)) (Set.fromList (requiredOutputRoots selection))
+        _ <- runCompilerTasks executor (lower interfaces) (\_ -> completed) initial
+        pure ()
+      symbolOwner identity = mkModule (stringToUnit (T.unpack (symbolUnit identity)))
+        (mkModuleName (T.unpack (symbolModule identity)))
       completed row = do
         let raw = indexedOriginalRaw row
         modifyIORef' modulesRef (Map.insert (pmModule (indexedOriginalModule row)) row)
         modifyIORef' knownRef (`Set.union` indexedOriginalSymbols row)
+        -- The current carrier certifies every successful group of this
+        -- owner. Its coverage dependencies never grant execution.
+        ensure (rawOriginalProductOwner raw) (rawOriginalProductDemands raw)
+      ensure producer requested = do
         modules <- readIORef modulesRef
         attempted <- readIORef attemptedRef
         known <- readIORef knownRef
-        let missing = rawOriginalProductDemands raw `Set.difference` known
-            pending = Set.toAscList (Set.fromList
-              [owner | identity <- Set.toAscList missing
-                , let owner = mkModule
-                        (stringToUnit (T.unpack (symbolUnit identity)))
-                        (mkModuleName (T.unpack (symbolModule identity)))
+        let missing = requested `Set.difference` known
+            pending = Map.fromListWith Set.union
+              [(owner,Set.singleton identity) | identity <- Set.toAscList missing
+                , let owner = symbolOwner identity
                 , toUnitId (moduleUnit owner) `Set.member` hsc_all_home_unit_ids env
                 , owner `Set.notMember` sourceOwners
-                , Map.notMember owner modules, owner `Set.notMember` attempted])
+                , Map.notMember owner modules, owner `Set.notMember` attempted]
         forM_ sourceInputs $ \inputs -> withPreparedWorldStageInputs inputs $ \_ facts _ ->
           forM_ (worldCellDependencyBasis facts) $ \basis ->
             requireUnambiguousDependencySymbols basis missing
-        modifyIORef' attemptedRef (`Set.union` Set.fromList pending)
+        modifyIORef' attemptedRef (`Set.union` Map.keysSet pending)
         let siblings = Map.unions (frozenSiblings : map (pmSitedSiblings . indexedOriginalModule) (Map.elems modules))
-        acquired <- fmap (Map.fromList . mapMaybe id) $ forM pending $ \owner -> do
-          original <- acquireOriginal siblings owner (rawOriginalProductOwner raw) missing
+        acquired <- fmap (Map.fromList . mapMaybe id) $ forM (Map.toAscList pending) $ \(owner,binders) -> do
+          original <- acquireOriginal siblings owner producer binders
           let version = ownerVersion interfaces owner
           -- A present canonical owner checks the current artifact bytes. A
           -- prepared hit avoids decoding and lowering, not validation work.
           case original of
             Nothing -> report OriginalRecovery ReuseMiss Absent version (Just 0)
-            Just (_,observation,_) -> do
+            Just (retained,observation,_) -> do
               let hit = observation == PreparedBodyReused
                   disabled = observation == PreparedBodyDisabled
-              report OriginalRecovery ReuseWork Recovery version Nothing
-              -- A prepared hit also retained its decoded canonical original.
-              -- A prepared miss alone says nothing about decoded-Core reuse.
-              when (hit || disabled) (report OriginalRecovery ReuseHit Matched version Nothing)
+              when (isJust retained) $ do
+                report OriginalRecovery ReuseWork Recovery version Nothing
+                -- A prepared hit also retained its decoded canonical original.
+                when (hit || disabled) (report OriginalRecovery ReuseHit Matched version Nothing)
               report PreparedBody (case observation of
                   PreparedBodyReused -> ReuseHit
                   PreparedBodyDisabled -> ReuseDisabled
@@ -1327,7 +1356,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
                   PreparedBodyMiss -> Recovery) version (if hit then Just 0 else Nothing)
           pure (fmap (\value -> (owner,value)) original)
         admitted <- readIORef admittedRef
-        let originals = Map.map (\(original,_,_) -> original) acquired
+        let originals = Map.mapMaybe (\(original,_,_) -> original) acquired
             allAdmitted = Map.union admitted originals
             selected = Map.union interfaces (Map.fromList
               [(moduleName owner,hm_iface (finalizedHomeModInfo (admittedOriginalModule original)))
@@ -1342,17 +1371,18 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
             let versionStamp = case ownerVersion selected owner of
                   Just (ReuseModule _ _ _ stamp) -> Just stamp
                   _ -> Nothing
-            original <- timeTaskDetailPhase timing "prepared_graph" "prepared_stg_task_service"
+            (original,remember) <- timeTaskDetailPhase timing "prepared_graph" "prepared_stg_task_service"
               reuse (Just attempt) (TaskOwner owner versionStamp Nothing WholeModuleTask)
-              (runPreparedModuleTask task)
+              task
             case Map.lookup owner acquired of
               Just (_,observation,_) | observation /= PreparedBodyReused ->
                 report PreparedBody ReuseWork
                   (if observation == PreparedBodyDisabled then CacheDisabled else Recovery)
                   (ownerVersion selected owner) Nothing
               _ -> pure ()
-            lower selected original)
-          (\_ -> completed) tasks
+            row <- lower selected original
+            pure (row,remember))
+          (\_ (row,remember) -> remember >> completed row) tasks
         pure ()
       observe prepared = lower interfaces prepared >> pure ()
       complete prepared = do
@@ -1404,9 +1434,9 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
               selected selectedContext (indexedOriginalModule row)
             maybe (pure False) (samePhysical (indexedOriginalRaw row)) selectedRaw
           pure (sameSource && sameRaw)
-      fallback = prepareOriginalProductsUsingCollectorWithReuse basis
+      fallback = prepareOriginalProductsUsingCollectorWithReuse Nothing basis
         (Just completedRaw) (Just cache) executor reuse sourceInputs acquired
-  pure (OriginalProductWorklist observe complete finish matches fallback)
+  pure (OriginalProductWorklist start observe complete finish matches fallback)
   where
     admitPriorNative selected inputs = withPreparedWorldStageInputs inputs $ \prepared _ prior ->
       case prior of

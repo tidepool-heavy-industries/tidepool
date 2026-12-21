@@ -1,40 +1,27 @@
 # Integration order
 
-## Decide what to remove next
+## Separate module demand from fragment issuance
 
-Start from the [warm support comparison](evidence.md#warm-support-reuse).
-The full producer can now reuse the checked graph. The remaining reasons
-to change the producer include preparation, certification, retained state
-and cold cost. Establish which of these still scales with unused code.
+World cells start native work at the compulsory scaffold. Source checking,
+interface admission and recoverable Core still cover the import graph.
+The Original worklist resolves requested binders and follows the globals
+of every emitted group. That last obligation is specific to complete module
+products. A reached dictionary can still force thousands of unrelated bodies
+in the same module.
 
-Run these comparisons in parallel before committing to a wire change.
+Use the [guarded cell and staged histories](epics/V-verification/) to check
+both sides. The guarded integer cell must emit one scaffold, with no support
+module even on its first turn. A later first demand has to acquire the
+original owner, preserve exact grants and remain usable across recovery.
+Keep the same tests at fragment granularity, moving physical acquisition
+of each separate helper to its actual first use.
 
-1. **V and C2** rerun the hosted display on the joined build. Separate time
-   in the worker, queueing, sealing and delivery. Vary binding count and
-   message count independently, then together. Compare the private control,
-   a display that actually uses support and a declaration with a later first
-   demand. Check that a graph hit survives a real display. Reproduce any
-   refusal before treating the long-context case as a latency result.
-2. **B1 and B3** hold the selected closure fixed and add unrelated siblings.
-   Measure the work in `encodeCertifiedOriginalProductsWithCapture` on a
-   warm receipt hit. Separate repeated module checks, canonical package
-   resolution, target validation and stage commitments. Compare with a
-   changed owner and fresh issuance. If unchanged owners dominate, move
-   their invariant checks to issuance and rebind only request-specific
-   choices. If package resolution dominates, follow the existing resolver
-   and its evidence through publication first.
-3. **B2** resolve the [private name discrepancy](epics/B2-preparation/)
-   using the defining component and its generated bindings. Check the
-   actual qualified edges, layouts and sites in both growth orders against
-   eager preparation. Block partial issuance on any unresolved reference.
-   Keep this experiment on the compiler side until the coordinate is stable.
-
-Use the measured scaling and time saved through the next request to rank
-the joins below. If the fixed cost of a fresh target dominates even with
-few siblings, compare the four physical requests with one resident operation
-that preserves their independent checks, cancellation and publication order.
-If unused bodies dominate, prioritize the matched B3/C1 change. Require
-the cold append and recovery histories in either case.
+The next cut requires a common component coordinate and matched issuance.
+The component comparison must account for generated bindings, qualified
+references and site authority. A source outline fixes what may be prepared.
+The immutable fragment fixes what has actually been issued. Resolve every
+stage's choices independently. Never infer complete coverage from all groups
+present in a sparse transfer.
 
 ## Coordination
 

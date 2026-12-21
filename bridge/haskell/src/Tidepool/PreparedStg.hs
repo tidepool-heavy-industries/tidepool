@@ -34,7 +34,7 @@ module Tidepool.PreparedStg
 import Control.Exception
   ( Exception, SomeAsyncException, SomeException, displayException, fromException
   , throwIO, try, evaluate )
-import Control.Monad (unless, forM, forM_, foldM)
+import Control.Monad (unless, when, forM, forM_, foldM)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
 import Data.List (foldl', sortOn)
 import Data.Maybe (fromMaybe, listToMaybe, isJust)
@@ -692,12 +692,19 @@ newPreparedCanonicalModuleTaskPreparerWithLookup :: HscEnv -> PreparedBodyCache
   -> (Module -> Maybe CanonicalOriginalInput) -> (OriginalReceiver -> OriginalVersion -> IO ())
   -> IO (Map String Id -> Module
     -> IO (Maybe (AdmittedFinalizedOriginal,PreparedBodyReuse,PreparedModuleTask)))
-newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupInput inherit =
-  newPreparedOriginalTaskPreparer env cache inherit
+newPreparedCanonicalModuleTaskPreparerWithLookup env cache lookupInput inherit = do
+  timing <- readTimingEnabled
+  prepare <- newPreparedOriginalTaskPreparer env cache inherit
     (\owner -> lookupInput owner >>= canonicalOriginalVersion)
     (\owner previous -> case lookupInput owner of
       Nothing -> pure Nothing
       Just input -> recoverCanonicalOriginalWithPrevious env input previous)
+  pure $ \siblings owner -> do
+    acquired <- prepare siblings owner
+    forM_ acquired $ \(_,reuse,_) -> do
+      emitCount timing "world.cell.canonical_body_acquisitions" 1
+      when (reuse == PreparedBodyReused) (emitCount timing "world.cell.canonical_body_cache_hits" 1)
+    pure acquired
 
 -- Both acquisition routes share version selection, site validation, decoded
 -- Core alternatives and body preparation. Neither cache hit changes custody.

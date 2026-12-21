@@ -4,7 +4,7 @@
 
 module Tidepool.GhcPipeline
   ( PipelineSelection(..), PreparedModuleCompletion, PreparedModuleCompletionInputs(..), PreparedModuleObserver(..)
-  , PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules, pprCompletedModuleInterface, preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals
+  , PreparedPipelineResult, pprPipelineResult, pprModules, pprFrozenSiblings, pprProductInterfaces, pprFinalizedModules, pprCompletedModuleInterface, preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals
   , CheckedPublicModuleResult, checkedPublicModuleIdentity, checkedPublicModuleEvidence
   , WorldModulePolicyFailure(..), WorldModulePolicy(..)
   , PhasePreparationWork(..), pprPhasePreparationWork
@@ -52,7 +52,7 @@ module Tidepool.GhcPipeline
   , PendingRecoveryPublication, ClaimedRecoveryPublication, completedCompilerPublication
   , claimRecoveryTerminal
   , claimRecoveryPublication, publishRecoveryPublication, publishCompilerOnlyRecovery, publishCompilerOnlyPreparation
-  , completedCompilerWorldCompletion, completedCompilerWorldStage, CompiledWorldStage, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, compiledWorldStageCompletion, WorldCompilerCompletion, worldCompilerCompletionInputs, worldCompilerCompletionDependencies, worldCompilerCompletionPlannedDeclaration, requireWorldProductPredecessor, requireWorldProductInputs
+  , completedCompilerWorldCompletion, completedCompilerWorldStage, CompiledWorldStage, acquireCompiledWorldSourceBody, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, compiledWorldStageCompletion, WorldCompilerCompletion, worldCompilerCompletionInputs, worldCompilerCompletionDependencies, worldCompilerCompletionPlannedDeclaration, requireWorldProductPredecessor, requireWorldProductInputs
   , WorldCellInputs, worldCellDependencyBasis, worldCellRetainedGenerations, worldCellCompilerInputReferences, worldCellSourceSnapshot, worldCellSourceImportRoles, worldCellExactImports, worldCellSourceSelection, worldCellSourceRootAliases, worldCellTypeInterfaces, worldCellSelectedInterfaces
   , WorldCellInputReference, encodeWorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences
   , PendingWorldDependencies
@@ -524,6 +524,8 @@ data PhasePreparationWork = PhasePreparationWork
 data PreparedPipelineResult = PreparedPipelineResult
   { ownedPprPipelineResult :: PipelineResult
   , ownedPprModules :: [PreparedModule]
+  , ownedPprFrozenSiblings :: Map.Map String Id
+  , ownedPprDeferredSources :: Map.Map Module DeferredSourceBody
   , ownedPprDependencies :: PreparedDependencies
   , ownedPprProductInterfaces :: Map.Map ModuleName ModIface
   , ownedPprFinalizedModules :: Map.Map ModuleName FinalizedModule
@@ -542,6 +544,9 @@ pprPipelineResult = ownedPprPipelineResult
 
 pprModules :: PreparedPipelineResult -> [PreparedModule]
 pprModules = ownedPprModules
+
+pprFrozenSiblings :: PreparedPipelineResult -> Map.Map String Id
+pprFrozenSiblings = ownedPprFrozenSiblings
 
 pprProductInterfaces :: PreparedPipelineResult -> Map.Map ModuleName ModIface
 pprProductInterfaces = ownedPprProductInterfaces
@@ -6525,6 +6530,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     preparedSiblingsRef <- liftIO (newIORef Map.empty)
     productInterfacesRef <- liftIO (newIORef Map.empty)
     finalizedModulesRef <- liftIO (newIORef Map.empty)
+    deferredSourcesRef <- liftIO (newIORef Map.empty)
     acquiredCanonicalOriginalsRef <- liftIO (newIORef Map.empty)
     worldNativeInputsRef <- liftIO (newIORef Map.empty)
     nativeInputBasisRef <- liftIO (newIORef Nothing)
@@ -8306,16 +8312,17 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 pure (simplified, output, registration)
               acquireFinalized siteEnvironment loaded = do
                 current <- getSession
+                known <- liftIO (readIORef preparedSiblingsRef)
+                liftIO (acquireFrozen siteEnvironment current known loaded)
+              acquireFrozen siteEnvironment current known loaded =
                 let summary = canonicalSummary (loadedSummary loaded)
                     env = (scopeRetainedSummaryHscEnv summary current)
                       { hsc_logger = loweringLogger }
                     cgGuts = finalizedTidyGuts (loadedFinalized loaded)
-                    ownedSiblings = resolvePreparedSiblings (cg_binds cgGuts)
-                    importedSiblings = resolvePreparedInterfaceSiblings env
-                known <- liftIO (readIORef preparedSiblingsRef)
-                let siblings = Map.unions [ownedSiblings, known, importedSiblings]
-                liftIO (acquirePreparedModuleWithSiteEnvironment siteEnvironment env (ms_location summary) siblings
-                  (loadedFinalized loaded))
+                    siblings = Map.unions [resolvePreparedSiblings (cg_binds cgGuts), known,
+                      resolvePreparedInterfaceSiblings env]
+                in acquirePreparedModuleWithSiteEnvironment siteEnvironment env (ms_location summary)
+                    siblings (loadedFinalized loaded)
               finalizeCurrent interfaceUse summary = do
                 captured <- liftIO (atomicModifyIORef' loadedModulesRef (\known ->
                   (Map.delete (ms_mod summary) known, Map.lookup (ms_mod summary) known)))
@@ -8423,7 +8430,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                       [ ms_mod summary | observation <- observations
                       , let summary = observationSummary observation
                       , ms_mod_name summary `Set.member` taskNames ]
-                nativeInputs <- liftIO (availableNativeInputBasis env sourceOwners)
+                deferred <- liftIO (readIORef deferredSourcesRef)
+                nativeInputs <- liftIO (availableNativeInputBasis env (Set.union sourceOwners (Map.keysSet deferred)))
                 liftIO (writeIORef nativeInputBasisRef (Just nativeInputs))
                 case completionFactoryFor selection of
                   Nothing -> pure (PreparedModuleObserver (\_ -> pure ()) (\_ -> pure ()))
@@ -8499,9 +8507,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 unless (admittedOriginalProof admitted == canonicalOriginalProof input)
                   (liftIO (throwIO CandidateOriginalOwnerMismatch))
                 liftIO (modifyIORef' acquiredCanonicalOriginalsRef (Map.insert (ms_mod summary) admitted))
-                liftIO (emitCount timing "world.cell.canonical_body_acquisitions" 1)
-                when (reuse == PreparedBodyReused) $ liftIO
-                  (emitCount timing "world.cell.canonical_body_cache_hits" 1)
                 -- The selected input fixes metadata; the completed task owns
                 -- executable preparation under the current site witness.
                 pure (ms_mod_name summary,CanonicalPreparedModule reuse task)
@@ -8630,9 +8635,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               (siteEnvironment,preparedNormallyReusable,preparedReusable,observations') <- acquirePreparationEnvironment finalizedObservations
               facts <- liftIO (mapM observationFacts observations')
               quoteObservations <- liftIO (mapM (observationBashQuoteInterface certifiedEnv selectedCanonicalInterfaces) observations')
-              -- Fresh Core and admitted native outlines retain defining owners,
-              -- including dictionaries and reexports. All source owners have
-              -- been checked; this closure selects only fresh STG work.
+              -- Core references and reexports constrain reuse even for a
+              -- World stage whose native work is discovered after lowering.
               forceValidationOnly <- liftIO (lookupEnv "TIDEPOOL_TEST_FORCE_VALIDATION_ONLY")
               let quoteDependencies = bashQuoteProducerDependencies targetOwner (catMaybes quoteObservations)
                   referencesByMod = Map.fromList
@@ -8646,7 +8650,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     | (observation, fact) <- zip observations' facts ]
                   -- Source validity still covers all imports. Prepared reuse
                   -- additionally needs the defining home bodies referenced by
-                  -- the same Core graph that selects STG, including dictionaries
+                  -- the Core graph, including dictionaries
                   -- and names reached through reexports. Compile-time and type-only
                   -- imports need their canonical facts, but no prepared body.
                   -- Freeze reuse before tasks run. A native reference cycle
@@ -8667,7 +8671,17 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                         -- The original fixes dependency identity; its body is
                         -- still acquired independently when actually reached.
                         CanonicalObservation{} -> True ]
-                  normalReusableOwners = dependencyClosedReuse referencesByMod locallyReusable
+                  -- A reexport can remain interface-only forever. Its validated
+                  -- source version satisfies the dependency check, while a
+                  -- body hit still requires this owner's own site-checked STG.
+                  validatedOnly = Set.fromList
+                    [ ms_mod_name summary
+                    | (CachedObservation summary entry, interfaceUse) <- zip observations' interfaceUses
+                    , demandDriven
+                    , isNothing (payloadProduct (gmePayload entry))
+                    , interfaceReady interfaceUse summary entry ]
+                  validDependencies = dependencyClosedReuse referencesByMod (Set.union locallyReusable validatedOnly)
+                  normalReusableOwners = Set.intersection locallyReusable validDependencies
                   reusableOwners
                     | bodyReuseDisabled = Set.fromList
                         [ms_mod_name (observationSummary observation) | observation@HydratedObservation{} <- observations']
@@ -8676,13 +8690,40 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                       Map.lookup (ms_mod_name modSum) referencesByMod of
                     Nothing -> False
                     Just referenced -> Set.delete (ms_mod_name modSum) referenced
-                      `Set.isSubsetOf` reusableOwners
-                  reachableMods0 = reachableModuleClosure targetModName' referencesByMod
+                      `Set.isSubsetOf` (if bodyReuseDisabled then reusableOwners else validDependencies)
+                  -- A World stage has an Original worklist after typed captures
+                  -- and predecessor selection. Only the scaffold is compulsory.
+                  demandDriven = closedWorldCellPurpose (pvPurpose completedVariant)
+                  reachableMods0
+                    | demandDriven = Set.singleton targetModName'
+                    | otherwise = reachableModuleClosure targetModName' referencesByMod
                   -- A focused fault-injection test can omit one real reachable
                   -- owner from STG preparation without changing its finalization.
                   reachableMods = case forceValidationOnly of
                     Just m  -> Set.delete (mkModuleName m) reachableMods0
                     Nothing -> reachableMods0
+              when demandDriven $ do
+                frozen <- getSession
+                siblings <- liftIO (readIORef preparedSiblingsRef)
+                let recipe observation = do
+                      let summary = observationSummary observation
+                          owner = ms_mod summary
+                          name = ms_mod_name summary
+                          fresh loaded = DeferredSourceBody (memoValidity summary (loadedFinalized loaded))
+                            (if bodyReuseDisabled && name `Set.member` normalReusableOwners then PreparedBodyDisabled else PreparedBodyMiss)
+                            (acquireFrozen siteEnvironment frozen siblings loaded)
+                      when (name `Set.member` reachableMods || Just (moduleNameString name) == forceValidationOnly) Nothing
+                      body <- case observation of
+                        LoadedObservation loaded -> Just (fresh loaded)
+                        CachedObservation _ entry
+                          | name `Set.member` reusableOwners
+                          , Just product' <- payloadProduct (gmePayload entry) ->
+                              Just (ReusableSourceBody (productPrepared product'))
+                          | otherwise -> Just (fresh (payloadLoaded summary (gmePayload entry)))
+                        HydratedObservation{} -> Nothing
+                        CanonicalObservation{} -> Nothing
+                      pure (owner,body)
+                liftIO (writeIORef deferredSourcesRef (Map.fromList (mapMaybe recipe observations')))
               -- All live Session work finishes before independent lowering.
               -- Frozen reuse and reachability select exactly the required jobs.
               tasks <- case preparation of
@@ -9082,6 +9123,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             exactCompilation <- liftIO completeActualImports
             capturedDependencies <- liftIO $ measureCompilerTimingPhase workTiming CompletionEvidence
               (preparedDependencies completedVariant dependencies exactCompilation)
+            frozenSiblings <- liftIO (readIORef preparedSiblingsRef)
+            deferredSources <- liftIO (readIORef deferredSourcesRef)
             acquiredCanonicalOriginals <- liftIO (readIORef acquiredCanonicalOriginalsRef)
             nativeInputs <- liftIO (readIORef nativeInputBasisRef) >>= maybe
               (liftIO (fail "prepared completion has no issued native input basis")) pure
@@ -9089,6 +9132,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             pure PreparedPipelineResult
               { ownedPprPipelineResult = result
               , ownedPprModules = modules
+              , ownedPprFrozenSiblings = frozenSiblings
+              , ownedPprDeferredSources = deferredSources
               , ownedPprDependencies = capturedDependencies
               , ownedPprProductInterfaces = productInterfaces
               , ownedPprFinalizedModules = finalizedModules
@@ -9109,6 +9154,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             exactCompilation <- liftIO completeActualImports
             capturedDependencies <- liftIO $ measureCompilerTimingPhase workTiming CompletionEvidence
               (preparedDependencies completedVariant dependencies exactCompilation)
+            frozenSiblings <- liftIO (readIORef preparedSiblingsRef)
+            deferredSources <- liftIO (readIORef deferredSourcesRef)
             acquiredCanonicalOriginals <- liftIO (readIORef acquiredCanonicalOriginalsRef)
             nativeInputs <- liftIO (readIORef nativeInputBasisRef) >>= maybe
               (liftIO (fail "prepared completion has no issued native input basis")) pure
@@ -9116,6 +9163,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             pure PreparedPipelineResult
               { ownedPprPipelineResult = result
               , ownedPprModules = modules
+              , ownedPprFrozenSiblings = frozenSiblings
+              , ownedPprDeferredSources = deferredSources
               , ownedPprDependencies = capturedDependencies
               , ownedPprProductInterfaces = productInterfaces
               , ownedPprFinalizedModules = finalizedModules
@@ -10174,6 +10223,39 @@ issueWorldProductIdentity facts question stage completion = do
       context = worldProductContextDigest (worldInputsIdentityBytes facts)
         (SHA256.hash (worldCellPreparePlan question)) (worldCellPrepareAdmission question) identity producer
   pure (WorldProductIdentity producer context identity)
+
+-- Recipes share the same frozen site and sibling evidence as the scaffold.
+-- Only the issuing stage may acquire one, before dispatch to a lowering worker.
+data DeferredSourceBody
+  = ReusableSourceBody PreparedModule
+  | DeferredSourceBody MemoValidity PreparedBodyReuse (IO PreparedModuleTask)
+
+acquireCompiledWorldSourceBody :: CompiledWorldStage -> Module
+  -> IO (Maybe (PreparedBodyReuse, IO (PreparedModule, IO ())))
+acquireCompiledWorldSourceBody stage owner = withCompiledWorldStage stage $ \prepared completion ->
+  forM (Map.lookup owner (ownedPprDeferredSources prepared)) $ \body -> case body of
+    ReusableSourceBody value -> pure (PreparedBodyReused,pure (value,pure ()))
+    DeferredSourceBody validity reuse acquire -> do
+      task <- acquire
+      pure (reuse,do
+        value <- runPreparedModuleTask task
+        pure (value,remember completion validity value))
+  where
+    -- Only the coordinator incorporates a successful worker result. The
+    -- pending additions contain exactly this attempt's eligible source rows.
+    -- Ineligible owners may execute but cannot create reusable versions.
+    remember completion validity value = withCompiledWorldStage stage $ \_ _ -> do
+      let PendingWorldDependencies _ _ _ _ _ _ _ pending = worldCompilerCompletionDependencies completion
+          promote node = case gmePayload (completedModuleEntry node) of
+            ValidationOnly facts output acquisition ->
+              let product' = ModuleProduct facts output value acquisition
+                  entry = (completedModuleEntry node) {gmePayload=ExecutableProduct product'}
+              in node {completedModuleEntry=entry,completedModuleProducts=[product']}
+            ExecutableProduct{} -> node
+      unless (pmModule value == owner) (throwIO WorldCellCorrupt)
+      WorldDependencyAdditions sources canonical <- readIORef pending >>= maybe (throwIO CheckedPurposeMismatch) pure
+      let promoted = Map.adjust (Map.adjust (Map.adjust promote validity) (memoSelectionKey validity)) owner sources
+      writeIORef pending (Just (WorldDependencyAdditions promoted canonical))
 
 withCompiledWorldStage :: CompiledWorldStage -> (PreparedPipelineResult -> WorldCompilerCompletion -> IO a) -> IO a
 withCompiledWorldStage (CompiledWorldStage prepared completion _ _ _ guard _) use = guard >> use prepared completion

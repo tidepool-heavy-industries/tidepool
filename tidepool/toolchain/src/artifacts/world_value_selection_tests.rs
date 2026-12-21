@@ -1742,6 +1742,7 @@ fn assert_first_demand_closure(products: &SealedTurnProducts) {
 #[ignore = "requires the declared rooted compiler service"]
 fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
     let mut ingress = Vec::new();
+    let mut promoted = None;
     let ((prepared, checked), admission) = settle(|| {
         // Typed declaration stages import Display in their generated scaffold.
         let (endpoint, world, source) = open_world_with_primary_and_module(
@@ -1839,12 +1840,52 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
             CompileError::ExtractFailed(format!("prior Source World producer refused: {refusal:?}"))
         })?;
         assert_eq!(checked.stages().len(), 5);
+        let mut initial = None;
         let prepared = prepare_world_cell_program_observing_home_contracts(
             Arc::clone(&checked),
             &mut |stage, originals| {
                 let [ordinal] = checked.stages()[stage].ordinals() else {
                     panic!("one real checked item per first-demand fixture stage")
                 };
+                if *ordinal == 0 {
+                    initial =
+                        originals.artifact_entries().iter().find_map(|entry| {
+                            match &entry.payload {
+                                crate::artifact_inventory::ArtifactPayload::Canonical(
+                                    interface,
+                                ) if interface.module() == "Module" => Some(interface.clone()),
+                                _ => None,
+                            }
+                        });
+                    assert!(initial
+                        .as_ref()
+                        .expect("initial Module interface")
+                        .can_prepare_original_from_core());
+                }
+                let supplied = originals
+                    .receipt()
+                    .modules
+                    .iter()
+                    .find(|row| row.module == "Module");
+                if *ordinal == 2 {
+                    let supplied = supplied.expect("first call supplies Module");
+                    assert_eq!(
+                        supplied.origin,
+                        certified_products::ProductOrigin::RetainedCore
+                    );
+                    let product = originals
+                        .recovery_products()
+                        .iter()
+                        .find(|product| product.owner().module == "Module")
+                        .expect("actual promoted Module");
+                    assert_eq!(Some(product.module_interface()), initial.as_ref());
+                    assert!(promoted.replace(product.clone()).is_none());
+                } else {
+                    assert!(
+                        supplied.is_none(),
+                        "unexpected Module issuance at {ordinal}"
+                    );
+                }
                 if checked
                     .item(*ordinal)
                     .expect("actual checked stage item")
@@ -1899,6 +1940,7 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
     // Raw unused annotations above enter the actual issuer, while this complete
     // native history uses the producer's original transport. This is not a
     // transport mutation or an injected-prior end-to-end metamorphic control.
+    let promoted = promoted.expect("first call issued the shared carrier");
     for (index, expected, packageful) in [(2, "plainNumber", false), (4, "textNumber", true)] {
         let products = program.items()[index].native_products().unwrap();
         let target = products.linked_native_target().unwrap();
@@ -1951,17 +1993,25 @@ fn prior_source_home_links_bind_first_packagefree_and_packageful_targets() {
                 product.same_issuance(exact),
                 "acquisition preserves exact prior physical product and issuer"
             );
+            assert!(
+                certified_products::authenticates_original_native_group(
+                    &promoted,
+                    body.original_ordinal(),
+                    exact,
+                ),
+                "both demands must link the actual group issued at item 2"
+            );
             assert_eq!(body.owner(), exact.owner());
             assert_eq!(body.original_ordinal(), exact.group().original_ordinal());
             packages += acquired.imports().filter(|import| matches!(import, AcquiredNativeImport::Code { acquired, .. } if matches!(acquired.code().body(), NativeCodeBody::Package(_)))).count();
         }
         assert_eq!(packages > 0, packageful, "optimized package slot premise");
     }
-    let first = program.items()[0]
-        .native_products()
-        .unwrap()
-        .linked_native_target()
-        .unwrap();
+    let initial = program.items()[0].native_products().unwrap();
+    assert!(!initial.pending_imports().iter().any(|import| matches!(import,
+        certified_products::PendingImportOwner::Source { owner, .. } if owner.module == "Module"
+    )), "the first lowered item only imports Module for its interface");
+    let first = initial.linked_native_target().unwrap();
     assert!(!first.acquired().any(|acquired| matches!(acquired.code().body(), NativeCodeBody::Home(body) if body.owner().module == "Module")), "initial target does not demand later bodies");
     let request = checked.native_demand_completion();
     let stage = &checked.stages()[0];

@@ -1,7 +1,7 @@
 module Tidepool.StageNativeInventory
   ( StageNativeInputBasis, HomeModuleProjectionScope
   , StageNativeInventory, AdmittedHomeGroup, TargetProjectionScope, TargetNativeSelection, TargetOutputRoots(..)
-  , targetProjectionScope, targetOriginalBindings, inventoryOriginalBinders, inventoryOriginalBindings
+  , requiredOutputRoots, targetProjectionScope, targetOriginalBindings, inventoryOriginalBinders, inventoryOriginalBindings
   , admittedDirectPackageIdentities, requiredAdmittedOriginalPackageDemand
   , OriginalDemandSeed(..), OriginalExternalDemand, emptyOriginalExternalDemand
   , originalExternalHomeGroups, originalExternalHomeImports, originalExternalPackageGlobals, originalExternalPriorHomeGroups
@@ -114,14 +114,16 @@ homeProjectionKeepsGroup (HomeModuleProjectionScope basis owner) binders = do
 inventoryOriginalBinders :: StageNativeInventory -> Set.Set SymbolIdentity
 inventoryOriginalBinders = Map.keysSet . inventorySelectedBindings
 
+requiredOutputRoots :: TargetOutputRoots -> [SymbolIdentity]
+requiredOutputRoots (ExecutableOutputRoots entry additional _) = entry : additional
+requiredOutputRoots (DeclarationOutputRoots exports) = exports
+
 -- Optional generated auxiliaries need not exist in every module. Every present
 -- root retains its complete emitted group; borrowed groups cannot become local.
 targetProjectionScope :: StageNativeInventory -> TargetOutputRoots
   -> Either NativeInventoryError TargetProjectionScope
 targetProjectionScope inventory roots = do
-  required <- traverse requireCurrent (case roots of
-    ExecutableOutputRoots entry additional _ -> entry : additional
-    DeclarationOutputRoots exports -> exports)
+  required <- traverse requireCurrent (requiredOutputRoots roots)
   let optional = case roots of
         ExecutableOutputRoots _ _ auxiliaries -> mapMaybe currentGroup auxiliaries
         DeclarationOutputRoots _ -> []

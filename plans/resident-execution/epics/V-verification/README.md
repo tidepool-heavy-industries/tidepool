@@ -50,11 +50,11 @@ swarm-build --disk-growth-gib 3 -- just --set native_profile production test-nat
   declaration-only stages, lexical imports and absence of effects through END.
   The delivered trace must grow from `[11,12,13,9,50]` through 51 and 52 to 53
   after cold reopen without authored source. Old heap bindings stay absent.
-  The initial assertion that both SegmentProbeSupport helpers have physical bodies
-  is specific to eager production. At cutover, require their recoverable outlines,
-  prove absence of undemanded fragments, then check first acquisition at 2 and 4.
-  Add a separate cold first demand for an initially unmaterialized helper.
-  The existing 53 exercises an already used helper.
+  The first two items retain the interface for SegmentProbeSupport. Whole
+  module issuance supplies both helpers at item 2, with distinct first grants
+  at 2 and 4. At fragment cutover require separate physical first acquisitions.
+  The independent reopen before first demand uses relocated frozen inputs.
+  Keep the canonical recovery case without authored source as a separate test.
 
 ## Build independent comparisons in parallel
 

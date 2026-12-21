@@ -2913,8 +2913,17 @@ fn report_integer_grants(program: &tidepool_toolchain::checked_cell::CellProgram
         .items()
         .iter()
         .filter_map(|item| item.native_products());
-    let target = targets.next().unwrap().linked_native_target().unwrap();
+    let products = targets.next().unwrap();
+    let target = products.linked_native_target().unwrap();
     assert!(targets.next().is_none());
+    // A precise link alone would also pass with every support body emitted.
+    let prepared = products
+        .original_execution_context()
+        .unwrap()
+        .recovery_products();
+    let [scaffold] = prepared.as_slice() else {
+        panic!("integer capture prepared {} HOME modules", prepared.len());
+    };
     let mut home = Vec::new();
     let mut packages = Vec::new();
     for code in target.acquired() {
@@ -2939,6 +2948,9 @@ fn report_integer_grants(program: &tidepool_toolchain::checked_cell::CellProgram
         }
     }
     assert_eq!(home.iter().filter(|row| row.3).count(), 1);
+    assert!(home
+        .iter()
+        .all(|row| row.4 == scaffold.owner().product_sha256));
     eprintln!(
         "resident-integer-grants {}",
         serde_json::json!({"home": home, "packages": packages})

@@ -39,35 +39,30 @@ with raw hits plus misses. Overlapping namespaces, duplicate names or
 component-issued spellings require ordered reconstruction. The declaration case exercises implicit
 instance, default method and pattern synonym implementations.
 
-## Break the cycle
+## From whole owners to components
 
-Today the GHC completion observer projects originals before the completed
-request has its roots. The native branch of `prepareArtifactsWithProjectionIntent`
-then certifies the inventory to learn which groups belong to the target.
+The World request supplies execution or publication roots before certification.
+Only the target is prepared unconditionally. Each missing HOME identity
+requests its owner through the Original worklist. Fresh tasks consume frozen
+site and sibling evidence, and canonical and predecessor acquisitions retain
+their checked origins. Optional auxiliaries resolve from the local roster.
+Source validity includes imports and reexports even when native demand is
+empty. Ordinary portable compilation and explicit full certification have
+different contracts.
 
-1. First compute demand alongside the existing producer and compare against
-   final witnesses in tests. Resolve entry, additional entries and present
-   auxiliaries against compiler-issued outlines. A missing required root
-   refuses. Preserve the whole recursive group of each local definition.
-   Distinguish prospective imports from admitted executable bindings.
-2. Declaration and prologue stages now bypass executable recovery and
-   target encoding. They check the completed interface's publication roots
-   against the current native inventory and reuse them in
-   `stagedDeclarationInputReferences`. Move those roots ahead of projection.
-   The private checking binding remains until B3 and C1 can issue and
-   receive an owned Original with zero groups for a structural declaration.
-3. Connect `projectSelectedOriginalHomeGroups` to the worklist. Preserve
-   its compiler evidence and original ordinals. Package projection uses a
-   neutral code ordinal that would collapse distinct HOME groups. Feed new HOME
-   edges back into the same worklist until closed. Preserve exact historical
-   edges, retained generations, package occurrence order and World callbacks.
-   Keep target-specific roots and ordered uses separate from stage-wide work.
-   Reconcile with `packageProjectionDemandSeeds` and
-   `requiredAdmittedOriginalPackageDemand` after projection. Counting only
-   prepared globals misses local definitions and publication obligations.
-4. Hand [B3](../B3-fragments/) each target's selected groups, publication
-   roots and exact edges. Require an independent closure check before any
-   publication. Keep portable compilation outside native admission.
+1. Preserve each demand's binding and cause when expanding a preparation
+   unit. A whole owner needs every successful group's imports for certification.
+   A narrower unit needs the exact selected recursive groups plus dependencies
+   introduced by lowering. Keep coverage dependencies out of execution grants.
+2. Use the component outline to resolve each owner-qualified binding. Carry
+   the issuer and original group coordinates through selected HOME projection.
+   A filtered roster cannot establish a complete product. Check generated
+   names, reference slots, reply layouts and site evidence against the eager
+   oracle before changing any durable identities.
+3. Close package and HOME demand together. Preserve exact historical edges,
+   retained generations, package occurrence order and World callbacks. Remove
+   the private checking binding for empty structural declarations only once
+   both issuers can represent empty native coverage.
 
 ## Exit
 

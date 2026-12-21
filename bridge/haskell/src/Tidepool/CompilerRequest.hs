@@ -60,7 +60,7 @@ import Tidepool.CompilerProducts
   , stagedOriginalBinders, stagedOriginalReference, withWorldStageInputs
   , issueDeclarationPublicationRoots, declarationPublicationBinders, stagedDeclarationInputReferences
   , OriginalProductWorklist, observeOriginalProjectionWithRecovery, PreparedProductContext
-  , prepareOriginalProductsWithCacheAndReuse, prepareOriginalProductsWithWorklist
+  , prepareOriginalProductsForRoots, prepareOriginalProductsWithWorklist
   , prepareCompilerProjectionContext, requireOriginalExecutableGlobals, admitCurrentOriginalProducts, retainPreparedPackageTargets
   , CurrentOriginalInventory, preparedCurrentOriginalInventory, preparedProductInventory, currentOriginalBinders
   , currentNativeInventory, currentOriginalHomeIndex
@@ -589,9 +589,9 @@ bindPreparedWorldInputs completion prior = withPreparedCompilation completion $ 
 -- Projection inputs may legitimately change entry/generation/host authority.
 -- The actual compiler environment, cache references and worklist cannot change.
 admitCompilationOriginals :: CompilerTiming -> PreparedCompilation -> Maybe WorldStageInputs
-  -> OriginalInterfaceArtifacts -> FilePath -> ProjectionContext
+  -> OriginalInterfaceArtifacts -> FilePath -> ProjectionContext -> TargetOutputRoots
   -> IO (PreparedProductContext,CurrentOriginalInventory,Set.Set SymbolIdentity)
-admitCompilationOriginals projectionTiming completion prior interfaces directory context =
+admitCompilationOriginals projectionTiming completion prior interfaces directory context roots =
   withPreparationInputs completion prior $ \prepared recovery executor worklist -> do
     unless (preparedCompilationOutputIntent completion == NativeOriginals) (throwIO CheckedPurposeMismatch)
     timing <- readTimingEnabled
@@ -604,7 +604,7 @@ admitCompilationOriginals projectionTiming completion prior interfaces directory
             ++ [binder | candidate <- pprAcceptedCandidates prepared, group <- candidateGroups candidate
               , binder <- candidateGroupBinders group])]
     (_,raw) <- timePhase timing "prepared_original_demand" $
-      prepareOriginals prepared recovery executor worklist prior context external
+      prepareOriginals prepared recovery executor worklist prior context roots external
     products <- measureCompilerTimingPhase projectionTiming ProductCertification $
       admitCurrentOriginalProducts interfaces directory prepared (withWorldStageInputs prior raw)
     inventory <- maybe (fail "current original admission did not issue its inventory") pure
@@ -612,16 +612,16 @@ admitCompilationOriginals projectionTiming completion prior interfaces directory
     pure (products,inventory,Set.union external (currentOriginalBinders inventory))
 
 prepareOriginals :: PreparedPipelineResult -> RecoveryWorkspace -> CompilerExecutor
-  -> Maybe OriginalProductWorklist -> Maybe WorldStageInputs -> ProjectionContext -> Set.Set SymbolIdentity
+  -> Maybe OriginalProductWorklist -> Maybe WorldStageInputs -> ProjectionContext -> TargetOutputRoots -> Set.Set SymbolIdentity
   -> IO ([PreparedModule],PreparedProductContext)
-prepareOriginals prepared recovery executor worklist prior context external = do
+prepareOriginals prepared recovery executor worklist prior context roots external = do
   let env = prHscEnv (pprPipelineResult prepared)
       exact = compilationScope <$> preparedExactCompilation prepared
       interfaces = pprProductInterfaces prepared
       modules = pprModules prepared
   case worklist of
     Just completed -> prepareOriginalProductsWithWorklist completed env exact interfaces context external modules
-    Nothing -> prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis prepared) (Just (pprReuseContext prepared))
+    Nothing -> prepareOriginalProductsForRoots (Just roots) (pprNativeInputBasis prepared) (Just (pprReuseContext prepared))
       (compilerPreparedBodies recovery) (Just (compilerOriginalProjections recovery)) executor
       prior
       env exact interfaces context external modules
@@ -873,11 +873,11 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
         pure (prepareHomeIndex modules,Nothing,Map.empty,Set.empty,Map.empty
           ,const (Right emptyOriginalExternalDemand))
       NativeOriginals -> do
-        (productContext,inventory,admittedOriginalBinders) <- admitCompilationOriginals
-          projectionTiming completion prior originalInterfaces outDir firstContext
-        let outputRoots = ExecutableOutputRoots (projectionEntry (contextFor firstTarget))
+        let outputRoots = ExecutableOutputRoots (projectionEntry firstContext)
               (map (projectionEntry . contextFor) (tail targets)) (projectionAuxiliaryRoots firstContext)
-            stage = currentNativeInventory inventory
+        (productContext,inventory,admittedOriginalBinders) <- admitCompilationOriginals
+          projectionTiming completion prior originalInterfaces outDir firstContext outputRoots
+        let stage = currentNativeInventory inventory
             roots = map (projectionEntry . contextFor) targets
         (originalBindings, rootAdmission) <- case targetProjectionScope stage outputRoots of
           Right scope -> pure (targetOriginalBindings scope, Right ())
@@ -1570,9 +1570,9 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         products <- measureCompilerTimingPhase stageTiming Projection $
           withCompilerTiming WorldProjection $ \projectionTiming -> do
             (_,context) <- projectionBasis projectionTiming prepared (Just inputs) generations scaffoldTargetName [] []
-            (products,current,_) <- admitCompilationOriginals projectionTiming completion (Just inputs)
-              interfaces stageDirectory context
             let roots = DeclarationOutputRoots (Set.toAscList (declarationPublicationBinders publicationRoots))
+            (products,current,_) <- admitCompilationOriginals projectionTiming completion (Just inputs)
+              interfaces stageDirectory context roots
             case targetProjectionScope (currentNativeInventory current) roots of
               Left reason -> do
                 emitWorldAcquisitionRejection "world declaration native publication" stageDirectory (show reason)

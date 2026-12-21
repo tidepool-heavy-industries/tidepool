@@ -5447,7 +5447,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                   captureDirectory = metadataDirectory </> "name-projection-control"
                               createDirectory captureDirectory
                               projection <- prepareCompilerProjectionContext prepared Map.empty owner scaffoldTargetName [] Nothing
-                              (_,rawProducts) <- prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis prepared) (Just (pprReuseContext prepared))
+                              (projectedModules,rawProducts) <- prepareOriginalProductsWithCacheAndReuse (pprNativeInputBasis prepared) (Just (pprReuseContext prepared))
                                 (compilerPreparedBodies recovery) (Just (compilerOriginalProjections recovery)) actualExecutor
                                 (Just inputs) environment (compilationScope <$> preparedExactCompilation prepared)
                                 (pprProductInterfaces prepared) projection Set.empty (pprModules prepared)
@@ -5609,7 +5609,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                     priorOwners = Set.fromList
                                       [module_ | (module_,Right groups) <- preparedModuleProductOutcomes (preparedProductInventory rawProducts)
                                         , any (any (`Set.member` priorBinders) . projectedBinders) groups]
-                                    priorModules = filter ((`Set.member` priorOwners) . pmModule) (pprModules prepared)
+                                    priorModules = filter ((`Set.member` priorOwners) . pmModule) projectedModules
                                     emitted context = Set.fromList
                                       [binder | (_,Right groups) <- preparedModuleProductOutcomes (preparedProductInventory context)
                                         , group <- groups, binder <- projectedBinders group]
