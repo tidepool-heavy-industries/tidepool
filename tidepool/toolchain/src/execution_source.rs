@@ -533,52 +533,23 @@ fn validate_search_order(
     include: &[PathBuf],
     resolution: &ResolutionEvidence,
 ) -> Result<(), CompileError> {
-    if resolution.candidates
-        != source_search_candidates(
-            include,
-            &resolution.qualifier,
-            &resolution.module,
-            resolution.boot,
-            resolution.selected.as_deref(),
-        )?
-    {
-        return Err(failure(
-            "current source selection: resolution omits or reorders current search candidates",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_absent_source(path: &Path) -> Result<(), CompileError> {
-    if !path.is_absolute() {
-        return Err(failure(
-            "current source selection: negative candidate is not absolute",
-        ));
-    }
-    match std::fs::metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        _ => Err(failure(
-            "current source selection: negative source candidate is present or unavailable",
-        )),
-    }
-}
-
-fn source_search_candidates(
-    include: &[PathBuf],
-    qualifier: &ImportQualifier,
-    module: &str,
-    boot: bool,
-    selected: Option<&Path>,
-) -> Result<Vec<PathBuf>, CompileError> {
-    if matches!(qualifier, ImportQualifier::OtherUnit(_)) {
-        return if selected.is_none() {
-            Ok(vec![])
-        } else {
-            Err(failure(
+    let mismatch = || {
+        failure("current source selection: resolution omits or reorders current search candidates")
+    };
+    if matches!(resolution.qualifier, ImportQualifier::OtherUnit(_)) {
+        if resolution.selected.is_some() {
+            return Err(failure(
                 "current source selection: package import selected a home source",
-            ))
-        };
+            ));
+        }
+        return resolution
+            .candidates
+            .is_empty()
+            .then_some(())
+            .ok_or_else(mismatch);
     }
+    let module = &resolution.module;
+    let boot = resolution.boot;
     if module.split('.').any(|part| {
         part.is_empty()
             || !part
@@ -594,26 +565,47 @@ fn source_search_candidates(
     } else {
         &["hs", "lhs", "hsig", "lhsig"]
     };
-    let relative = module.replace('.', "/");
-    let mut candidates = Vec::new();
+    // Match each issued path in place. A short witness or an early selection
+    // must not allocate a complete search for every root and extension.
+    let mut relative = PathBuf::from(module.replace('.', "/"));
+    let mut roots = BTreeSet::new();
+    let mut issued = resolution.candidates.iter();
     for root in include {
+        if !roots.insert(root) {
+            continue;
+        }
+        crate::host_work::checkpoint()?;
         for extension in extensions {
-            let candidate = root.join(format!("{relative}.{extension}"));
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
+            let candidate = issued.next().ok_or_else(mismatch)?;
+            relative.set_extension(extension);
+            if candidate.strip_prefix(root).ok() != Some(relative.as_path()) {
+                return Err(mismatch());
+            }
+            if Some(candidate) == resolution.selected.as_ref() {
+                return issued.next().is_none().then_some(()).ok_or_else(mismatch);
             }
         }
     }
-    if let Some(selected) = selected {
-        let index = candidates
-            .iter()
-            .position(|candidate| candidate == selected)
-            .ok_or_else(|| {
-                failure("current source selection: selected source leaves trusted import roots")
-            })?;
-        candidates.truncate(index + 1);
+    if resolution.selected.is_some() {
+        return Err(failure(
+            "current source selection: selected source leaves trusted import roots",
+        ));
     }
-    Ok(candidates)
+    issued.next().is_none().then_some(()).ok_or_else(mismatch)
+}
+
+fn validate_absent_source(path: &Path) -> Result<(), CompileError> {
+    if !path.is_absolute() {
+        return Err(failure(
+            "current source selection: negative candidate is not absolute",
+        ));
+    }
+    match std::fs::metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(failure(
+            "current source selection: negative source candidate is present or unavailable",
+        )),
+    }
 }
 
 #[derive(Debug)]
@@ -1261,6 +1253,39 @@ mod tests {
             invoke(&[], &owners).is_err(),
             "stale primary proof cannot be optional unavailability"
         );
+    }
+
+    #[test]
+    fn ordered_search_stops_at_selected_source_and_deduplicates_roots() {
+        let roots = ["/z", "/z/", "/a"].map(PathBuf::from);
+        for (boot, suffixes) in [
+            (false, &["hs", "lhs", "hsig", "lhsig"][..]),
+            (true, &["hs-boot", "lhs-boot"][..]),
+        ] {
+            let candidates = ["/z", "/a"]
+                .iter()
+                .flat_map(|root| {
+                    suffixes
+                        .iter()
+                        .map(move |suffix| PathBuf::from(format!("{root}/Data/Entry.{suffix}")))
+                })
+                .collect::<Vec<_>>();
+            for index in 0..=candidates.len() {
+                let mut row = ResolutionEvidence {
+                    qualifier: ImportQualifier::Unqualified,
+                    module: "Data.Entry".into(),
+                    boot,
+                    selected: candidates.get(index).cloned(),
+                    candidates: candidates.iter().take(index + 1).cloned().collect(),
+                };
+                validate_search_order(&roots, &row).unwrap();
+                row.candidates.push(candidates[0].clone());
+                assert!(validate_search_order(&roots, &row).is_err());
+                row.candidates.pop();
+                row.candidates.pop();
+                assert!(validate_search_order(&roots, &row).is_err());
+            }
+        }
     }
 
     #[test]
