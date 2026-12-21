@@ -3912,12 +3912,19 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
           frozenDependencies <- liftIO $ measureCompilerTimingPhase completionTiming CompletionEvidence
             (timeDetailPhase timing "world_completion" "dependency_basis_freeze"
               (traverse freezeDependencyBasis dependencyBasis))
+          let slots = worldCellPrepareSlots question
+              -- The admitted prologue contributes no executable roots. A
+              -- declaration or another executable stage requires full support.
+              singleExecutable = isJust (heldWorldCellStageTypedSource stage)
+                && offset + length (heldWorldCellStageItems stage) == length slots
+                && case take offset slots of
+                  [] -> True
+                  [(0,PlannedPrologue _)] -> True
+                  _ -> False
           pure (CompletedWorldCompilerResult result recovery guard
             (WorldCompilerCompletion
               WorldCellInputs
-                { worldCellSingleExecutableStage=isJust (heldWorldCellStageTypedSource stage)
-                    && heldWorldCellStageOffset stage == 0
-                    && length (heldWorldCellStageItems stage) == length (worldCellPrepareSlots question)
+                { worldCellSingleExecutableStage=singleExecutable
                 , worldCellRetainedGenerations=worldResolvedGenerations resolved
                 , worldCellCompilerInputReferences=worldResolvedReferences resolved
                 , worldCellImportCompletion=sourceImports,worldCellExactImports=imports

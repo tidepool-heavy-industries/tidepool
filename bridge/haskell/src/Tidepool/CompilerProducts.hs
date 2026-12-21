@@ -1130,17 +1130,17 @@ prepareOriginalProductsForRoots roots basis reuse cache collector executor sourc
 data SupportSource
   = DeferredSupport
   | CanonicalSupport !AdmittedFinalizedOriginal
-  | PriorOrExactSupport !AdmittedFinalizedOriginal
+  | ExactSupport !AdmittedFinalizedOriginal
 
 supportFinalization :: SupportSource -> Maybe AdmittedFinalizedOriginal
 supportFinalization DeferredSupport = Nothing
 supportFinalization (CanonicalSupport original) = Just original
-supportFinalization (PriorOrExactSupport original) = Just original
+supportFinalization (ExactSupport original) = Just original
 
 selectableSupport :: SupportSource -> Bool
 selectableSupport DeferredSupport = True
 selectableSupport CanonicalSupport{} = True
-selectableSupport PriorOrExactSupport{} = False
+selectableSupport ExactSupport{} = False
 
 -- The coordinator owns incorporation and demand discovery. Workers publish
 -- only immutable raw leaves through the existing projection cache. This driver
@@ -1224,12 +1224,12 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
   admittedRef <- newIORef acquired
   attemptedRef <- newIORef Set.empty
   knownRef <- newIORef external
-  -- All items in one executable stage contribute their roots before
-  -- settlement. A later stage could still demand another export.
-  standalone <- case sourceInputs of
+  -- A preceding prologue has already supplied its certified native owners
+  -- through admitPriorNative. All executable roots arrive before settlement.
+  singleExecutable <- case sourceInputs of
     Nothing -> pure False
-    Just inputs -> withPreparedWorldStageInputs inputs $ \_ facts prior ->
-      pure (worldCellSingleExecutableStage facts && not (isJust prior))
+    Just inputs -> withPreparedWorldStageInputs inputs $ \_ facts _ ->
+      pure (worldCellSingleExecutableStage facts)
   requestedRef <- newIORef Map.empty
   supportRef <- newIORef Map.empty
   let lookupCanonical = basisRecoverableCanonicalSource basis
@@ -1257,15 +1257,13 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
           Just (observation,run) -> do
             emitCount timing "world.cell.deferred_source_acquisitions" 1
             pure (Just (DeferredSupport,observation,run))
-          Nothing -> do
-            let (source,acquire) = case lookupCanonical owner of
-                  Just _ -> (CanonicalSupport,canonicalPreparer siblings owner)
-                  Nothing -> (PriorOrExactSupport,acquirePrior siblings owner producer missing)
-            recovered <- acquire
-            pure (fmap (\(original,observation,task) ->
-              (source original,observation,do
-                prepared <- runPreparedModuleTask task
-                pure (prepared,pure ()))) recovered)
+          Nothing -> case lookupCanonical owner of
+            Just _ -> fmap (supportTask CanonicalSupport) <$> canonicalPreparer siblings owner
+            Nothing -> acquirePrior siblings owner producer missing
+      supportTask source (original,observation,task) =
+        (source original,observation,do
+          prepared <- runPreparedModuleTask task
+          pure (prepared,pure ()))
       acquirePrior siblings owner producer missing = do
         local <- case sourceInputs of
           Nothing -> pure Nothing
@@ -1282,14 +1280,16 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
                   admitCompiledCanonicalOriginal env captured
                     (worldSourceOriginalFinalization original) (worldSourceOriginalPackages original)) acquired
         case local of
-          Nothing -> acquireCanonical siblings owner producer missing
+          Nothing -> fmap (supportTask ExactSupport) <$> acquireExact siblings owner producer missing
           Just original -> do
+            -- This captured source passed the same canonical admission as
+            -- current Core. A prior native owner cannot enter acquireOriginal.
             let (artifact,_,_) = admittedOriginalInterface original
             task <- acquirePreparedModule env (ms_location (exactInterfaceSummary env artifact))
               siblings (admittedOriginalModule original)
             emitCount timing "world.cell.prior_source_preparations" 1
-            pure (Just (original,PreparedBodyMiss,task))
-      acquireCanonical siblings owner producer missing = case exact of
+            pure (Just (supportTask CanonicalSupport (original,PreparedBodyMiss,task)))
+      acquireExact siblings owner producer missing = case exact of
         Nothing -> pure Nothing
         Just scope -> do
           when (any (\original -> (originalUnit original,originalModule original) ==
@@ -1363,7 +1363,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         forM_ sourceInputs $ \inputs -> withPreparedWorldStageInputs inputs $ \_ facts _ ->
           forM_ (worldCellDependencyBasis facts) $ \basis ->
             requireUnambiguousDependencySymbols basis reached
-        when standalone $ do
+        when singleExecutable $ do
           let byOwner = Map.fromListWith Set.union
                 [(owner,Set.singleton identity) | identity <- Set.toList reached
                   , let owner = symbolOwner identity
@@ -1431,8 +1431,10 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
               report PreparedBody ReuseWork
                 (if observation == PreparedBodyDisabled then CacheDisabled else Recovery)
                 (ownerVersion selected owner) Nothing
-            selection <- if standalone && selectableSupport source && Map.notMember owner admitted
-              then beginSupportSelection basis completedRaw env selected context original
+            selection <- if singleExecutable && selectableSupport source && Map.notMember owner admitted
+              then do
+                unless (pmModule original == owner) (throwIO WorldCellCorrupt)
+                beginSupportSelection basis completedRaw env selected context original
               else pure Nothing
             row <- case selection of
               Nothing -> Left <$> lower selected original

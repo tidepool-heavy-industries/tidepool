@@ -5158,7 +5158,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
             reference <- case ready of
               ExactInputsReady _ realization _ -> pure realization
               other -> fail ("selection fixture could not acquire its World: " ++ show other)
-            let issue label statements stageCount = do
+            let issue label statements stageCount executableOffset = do
                   let output = work </> label
                       recipe = WorldCellRecipe (unlines (map fst statements)) template []
                       planRequest = WorldCellPlanRequest identity reference recipe Nothing (output </> "plan.cbor")
@@ -5175,7 +5175,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                       completed <- prepareWorldCell request >>= either (fail . ((label ++ " refused: ") ++) . show) pure
                       unless (length completed == stageCount) (fail (label ++ " unexpected stage count"))
                       mapM_ (commitPreparedWorldDependencies request) completed
-                  products <- readUnofferedWorldProducts (output </> "stage-0")
+                  products <- readUnofferedWorldProducts (output </> ("stage-" ++ show executableOffset))
                   case [(coverage,iface,groups)
                         | (coverage,_,TList [TString "main",TString "Selection",TBytes iface,TList groups]) <- products] of
                     [(coverage,iface,groups)] -> (,,) coverage iface <$> traverse readGroup groups
@@ -5183,21 +5183,24 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                 hits = "original_raw_cache_hits"
                 projected = "original_support_new_groups"
                 roster = "checked_memo_roster_reuses"
+                prior = "world.cell.prior_source_preparations"
             forM (zip [0 :: Int ..] requests) $ \(index,(label,statements,expectedHits,newGroups)) -> do
-              let stageCount = 1 + length [() | (_,PlannedDeclaration _) <- statements]
+              let executableOffset = length [() | (_,PlannedPrologue _) <- statements]
+                  stageCount = executableOffset + 1 + length [() | (_,PlannedDeclaration _) <- statements]
               (result,counts,diagnostics) <- captureDiagnosticsWithCounters
-                [(hits,stageCount),(projected,1),(roster,stageCount)] (issue label statements stageCount)
-              -- Only the first stage is the executable under comparison.
-              let firstStage counter = case capturedDiagnosticCounterValues counts counter of
-                    Just values@(value:_) | length values == stageCount -> Just value
+                [(hits,stageCount),(projected,1),(roster,stageCount),(prior,1)]
+                (issue label statements stageCount executableOffset)
+              let stageCounter offset counter = case capturedDiagnosticCounterValues counts counter of
+                    Just values | length values == stageCount, value:_ <- drop offset values -> Just value
                     _ -> Nothing
-              case firstStage roster of
+              case stageCounter 0 roster of
                 Just 0 | index == 0 -> pure ()
                 Just n | index > 0 && n > 0 -> pure ()
                 other -> fail ("unexpected checked HOME roster reuse for " ++ label ++ ": " ++ show other)
               -- Each recipe has a new scaffold. Only the support owner
               -- can hit, and it must satisfy the entire current demand.
-              unless (firstStage hits == Just expectedHits
+              unless (stageCounter executableOffset hits == Just expectedHits
+                  && (executableOffset == 0 || capturedDiagnosticCounterValues counts prior == Just [1])
                   && capturedDiagnosticCounterValues counts projected == Just newGroups) $ do
                 hPutStrLn stderr diagnostics
                 fail ("unexpected projection reuse while preparing " ++ label)
@@ -5206,17 +5209,21 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
       sibling = ("let otherAnswer = Selection.independent False",PlannedBind 42)
       both = ("let paired = Selection.supportEntry (Selection.independent False)",PlannedBind 41)
       later = ("afterSelection :: Bool\nafterSelection = Selection.laterOnly True False",PlannedDeclaration 43)
+      imported = [("import qualified Selection as Prior",PlannedPrologue 40)
+        ,("let answer = Prior.supportEntry True",PlannedBind 41)
+        ,("let otherAnswer = Prior.independent False",PlannedBind 42)]
   -- Compute the oracle in a separate compiler to avoid sharing any of
   -- the selected evidence with the eager projection under comparison.
   [complete@(_,wholeIface,allRows)] <- runHistory [("oracle",[entry,sibling,later],0,[])]
   [separate] <- runHistory [("disjoint-items",[entry,sibling],0,[3])]
+  [afterImport] <- runHistory [("imported-items",imported,0,[3])]
   [first,joint,otherOnly,expanded,afterComplete] <- runHistory
     [("first",[entry],0,[2]),("grow",[both],0,[1]),("later",[sibling],1,[0])
     ,("complete",[entry,sibling,later],0,[]),("after-complete",[entry],1,[])]
   [reverseFirst,reverseJoint,reverseOther] <- runHistory
     [("reverse",[sibling],0,[1]),("reverse-grow",[both],0,[2]),("reverse-later",[entry],1,[0])]
   unless (complete == expanded && first == afterComplete && first == reverseOther
-      && otherOnly == reverseFirst && joint == reverseJoint && joint == separate)
+      && otherOnly == reverseFirst && joint == reverseJoint && joint == separate && joint == afterImport)
     (fail "HOME selection changed with demand order or worker history")
   let (whole,_,_) = complete
       (_,_,reached) = first
