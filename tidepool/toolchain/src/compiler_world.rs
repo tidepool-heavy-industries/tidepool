@@ -6257,6 +6257,7 @@ impl WorldFileOffer {
                         suffix,
                         "finalized.hi"
                             | "finalized.core"
+                            | "finalized.certificate.cbor"
                             | "finalized.packages.cbor"
                             | "finalized.value.hi"
                             | "finalized.value.packages.cbor"
@@ -13002,6 +13003,15 @@ mod answer_tests {
         };
         let (cold, work) = run(&relative, None).unwrap();
         let offer = WorldFileOffer::from_stage(namespace, &cold, &[], usize::MAX);
+        let cert = namespace.join(format!("{}.finalized.certificate.cbor", world_hex(&digest)));
+        let (held, cost) = run(&cert, Some((&offer, size))).unwrap();
+        assert!(Arc::ptr_eq(held[&cert].bytes(), cold[&relative].bytes()));
+        assert_eq!(work, cost);
+        let wrong = namespace.join("incorrect.finalized.certificate.cbor");
+        assert_response_rejection(
+            run(&wrong, Some((&offer, size))),
+            CompilerResponseRejection::ProvenanceMismatch,
+        );
         let limited = WorldFileOffer::from_stage(namespace, &cold, &[], original.len());
         let other = WorldFileOffer::from_stage(Path::new("stage-1"), &cold, &[], usize::MAX);
         // Missing pins cannot fall through to matching physical files.
