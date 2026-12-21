@@ -39653,7 +39653,7 @@ pub(crate) mod tests {
             value_text("Fresh"),
             Value::Null,
             value_text(hex(&[1; 32])),
-            value_text(hex(&[2; 32])),
+            value_text(hex(&sha(&[0x42]))),
             value_text(hex(&[3; 32])),
             value_text(hex(&[4; 32])),
             value_array([]),
