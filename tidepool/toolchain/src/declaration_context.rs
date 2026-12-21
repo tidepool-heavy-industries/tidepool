@@ -13587,13 +13587,29 @@ impl ProductInputFacts<'_> {
                 independent: &independent,
                 source_less: &source_less,
             };
-            match world_sources {
-                Some(domain) => crate::execution_source::validate_world_source_selected_originals_with_validation(
-                    claims, selection_evidence, selection_context, domain, validation,
-                ),
-                None => crate::execution_source::validate_source_selected_originals_with_validation(
-                    claims, selection_evidence, selection_context, validation,
-                ),
+            use crate::execution_source::{
+                validate_source_selected_originals_with_validation,
+                validate_world_source_selected_originals_with_validation,
+            };
+            match (world_sources, selection_evidence) {
+                (Some(domain), SelectionEvidence::World(base)) => {
+                    validate_world_source_selected_originals_with_validation(
+                        claims,
+                        base,
+                        selection_context,
+                        domain,
+                        validation,
+                    )
+                }
+                (None, SelectionEvidence::Exact(evidence)) => {
+                    validate_source_selected_originals_with_validation(
+                        claims,
+                        evidence,
+                        selection_context,
+                        validation,
+                    )
+                }
+                _ => return Err(failure("selected source evidence has another issuer")),
             }?
         };
         if let SourceCompilationBinding::World(binding) = &compilation_binding {
@@ -13669,9 +13685,15 @@ pub(crate) struct DecodedExactCompilationReceipt {
     pub(crate) evidence: crate::cache::DependencyEvidence,
     edges: Vec<ExactReceiptModule>,
     pub(crate) claims: Vec<crate::execution_source::SourceSelectedOriginalClaim>,
-    selection_evidence: Option<crate::cache::DependencyEvidence>,
+    selection_evidence: Option<SelectionEvidence>,
     import_roles: Vec<source_admission::RawSourceImportRole>,
 }
+
+enum SelectionEvidence {
+    Exact(Box<crate::cache::DependencyEvidence>),
+    World(Arc<WorldDependencyBase>),
+}
+
 struct ExactReceiptModule {
     owner: ExactModuleIdentity,
     boot: bool,
@@ -15771,60 +15793,15 @@ impl WorldDependencyDescriptor {
         domain: &crate::compiler_world::WorldSourcePathDomain<'_>,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
     ) -> Result<(crate::cache::DependencyEvidence, Arc<WorldDependencyBase>), CompileError> {
-        let aliases = domain.aliases();
-        if &self.domain != domain.captured_seal() {
-            return Err(failure(
-                "World dependency descriptor names another source domain",
-            ));
-        }
-        if file.sha256() != &self.base_digest || file.bytes().len() != self.base_len {
-            return Err(failure(
-                "World dependency base differs from its stage output",
-            ));
-        }
-        let parsed = if let Some(pin) = file
-            .dependency_base
-            .get()
-            .filter(|base| base.matches_domain(domain))
-        {
-            operation
-                .charge(pin.cost)
-                .map_err(|e| compiler_evidence_failure(e.into()))?;
-            Arc::clone(pin)
-        } else {
-            let mut evidence = dependency_document(file.bytes(), operation)?;
-            let generated = Path::new(crate::cache::GENERATED_SOURCE);
-            if evidence.cache_safe
-                || evidence.selection_complete
-                || evidence.sources.iter().any(|s| s.path == generated)
-                || evidence.modules.iter().any(|m| m.source == generated)
-            {
-                return Err(failure("invalid World dependency base"));
-            }
-            let expansion = expand_world_paths(&mut evidence, domain, operation)?;
-            let alias_cost = aliases
-                .iter()
-                .try_fold(0usize, |n, alias| {
-                    n.checked_add(std::mem::size_of::<PathBuf>())?
-                        .checked_add(alias.as_os_str().len())
-                })
-                .ok_or_else(|| failure("World dependency aliases overflow"))?;
-            operation
-                .charge(alias_cost)
-                .map_err(|e| compiler_evidence_failure(e.into()))?;
-            let cost = dependency_decode_charge(self.base_len)?
-                .checked_add(expansion)
-                .and_then(|n| n.checked_add(alias_cost))
-                .ok_or_else(|| failure("World dependency base accounting overflow"))?;
-            let parsed = Arc::new(WorldDependencyBase {
-                domain: self.domain,
-                aliases: aliases.to_vec(),
-                evidence,
-                cost,
-            });
-            let _ = file.dependency_base.set(Arc::clone(&parsed));
-            parsed
-        };
+        let parsed = WorldDependencyBase::resolve(
+            WorldDependencyKind::Fresh,
+            file,
+            self.base_digest,
+            self.base_len,
+            self.domain,
+            domain,
+            operation,
+        )?;
         if self.source_index > parsed.evidence.sources.len()
             || self.module_index > parsed.evidence.modules.len()
         {
@@ -15834,7 +15811,7 @@ impl WorldDependencyDescriptor {
             .charge(parsed.cost)
             .map_err(|error| compiler_evidence_failure(error.into()))?;
         let mut evidence = parsed.evidence.clone();
-        expand_world_paths(&mut self.target, domain, operation)?;
+        expand_world_paths(&mut self.target, domain, true, operation)?;
         evidence
             .sources
             .insert(self.source_index, self.target.sources.remove(0));
@@ -15845,20 +15822,154 @@ impl WorldDependencyDescriptor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorldDependencyKind {
+    Fresh,
+    Selected,
+}
+
 /// A different receiving layout must expand slot-relative facts against
 /// its own ordered aliases. Cached parsing never grants source admission.
 #[derive(Debug)]
 pub(crate) struct WorldDependencyBase {
+    kind: WorldDependencyKind,
     domain: [u8; 32],
     aliases: Vec<PathBuf>,
     evidence: crate::cache::DependencyEvidence,
     cost: usize,
 }
 impl WorldDependencyBase {
-    pub(crate) fn matches_domain(
+    fn resolve(
+        kind: WorldDependencyKind,
+        file: &crate::compiler_world::WorldOutputFile,
+        digest: [u8; 32],
+        length: usize,
+        source_domain: [u8; 32],
+        domain: &crate::compiler_world::WorldSourcePathDomain<'_>,
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> Result<Arc<Self>, CompileError> {
+        let aliases = domain.aliases();
+        if &source_domain != domain.captured_seal() {
+            return Err(failure(
+                "World dependency descriptor names another source domain",
+            ));
+        }
+        if file.sha256() != &digest || file.bytes().len() != length {
+            return Err(failure(
+                "World dependency base differs from its stage output",
+            ));
+        }
+        if let Some(pin) = file
+            .dependency_base
+            .get()
+            .filter(|base| base.kind == kind && base.matches_domain(domain))
+        {
+            operation
+                .charge(pin.cost)
+                .map_err(|e| compiler_evidence_failure(e.into()))?;
+            return Ok(Arc::clone(pin));
+        }
+
+        let mut evidence = dependency_document(file.bytes(), operation)?;
+        let generated = Path::new(crate::cache::GENERATED_SOURCE);
+        let selected = kind == WorldDependencyKind::Selected;
+        if evidence.cache_safe != selected
+            || evidence.selection_complete != selected
+            || evidence.sources.iter().any(|s| s.path == generated)
+            || evidence.modules.iter().any(|m| m.source == generated)
+        {
+            return Err(failure("invalid World dependency base"));
+        }
+        let expansion = expand_world_paths(&mut evidence, domain, !selected, operation)?;
+        if selected {
+            crate::execution_source::validate_world_search_order(aliases, &evidence.resolutions)?;
+        }
+        let alias_cost = aliases
+            .iter()
+            .try_fold(0usize, |n, alias| {
+                n.checked_add(std::mem::size_of::<PathBuf>())?
+                    .checked_add(alias.as_os_str().len())
+            })
+            .ok_or_else(|| failure("World dependency aliases overflow"))?;
+        operation
+            .charge(alias_cost)
+            .map_err(|e| compiler_evidence_failure(e.into()))?;
+        let cost = dependency_decode_charge(length)?
+            .checked_add(expansion)
+            .and_then(|n| n.checked_add(alias_cost))
+            .ok_or_else(|| failure("World dependency base accounting overflow"))?;
+        let parsed = Arc::new(WorldDependencyBase {
+            kind,
+            domain: source_domain,
+            aliases: aliases.to_vec(),
+            evidence,
+            cost,
+        });
+        let _ = file.dependency_base.set(Arc::clone(&parsed));
+        Ok(parsed)
+    }
+
+    pub(crate) fn resolve_selected(
+        descriptor: &Value,
+        namespace: &Path,
+        receipt_len: usize,
+        common_files: &BTreeMap<PathBuf, [u8; 32]>,
+        captured_files: &BTreeMap<PathBuf, crate::compiler_world::WorldOutputFile>,
+        domain: &crate::compiler_world::WorldSourcePathDomain<'_>,
+        operation: &tidepool_repr::execution_schema::InventoryOperation,
+    ) -> Result<Arc<Self>, CompileError> {
+        let fields = row(descriptor, 4)?;
+        let digest = world_source_digest(&fields[1])?;
+        let length = fields[2]
+            .as_integer()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| failure("invalid World selected source length"))?;
+        let limit = crate::certified_products::COMPILER_RECEIPT_BYTES_LIMIT
+            .min(operation.limits().max_bytes);
+        if string(&fields[0])? != "TPCWSELECT1"
+            || length == 0
+            || length > limit.saturating_sub(receipt_len)
+        {
+            return Err(failure("invalid World selected source descriptor"));
+        }
+        let name = namespace.join(format!("{}.selected.cbor", hex(&digest)));
+        let file = captured_files
+            .get(&name)
+            .filter(|_| common_files.get(&name) == Some(&digest))
+            .ok_or_else(|| failure("World selected source body is not a named stage output"))?;
+        Self::resolve(
+            WorldDependencyKind::Selected,
+            file,
+            digest,
+            length,
+            world_source_digest(&fields[3])?,
+            domain,
+            operation,
+        )
+    }
+
+    /// Only this domain's checked ordered search may skip a repeat walk.
+    /// Current claims and their graph still need independent authentication.
+    pub(crate) fn selected_evidence(
+        &self,
+        domain: &crate::compiler_world::WorldSourcePathDomain<'_>,
+    ) -> Result<&crate::cache::DependencyEvidence, CompileError> {
+        if self.kind != WorldDependencyKind::Selected || !self.matches_domain(domain) {
+            return Err(failure(
+                "selected source search belongs to another World domain",
+            ));
+        }
+        Ok(&self.evidence)
+    }
+
+    pub(crate) fn matches_fresh_domain(
         &self,
         domain: &crate::compiler_world::WorldSourcePathDomain<'_>,
     ) -> bool {
+        self.kind == WorldDependencyKind::Fresh && self.matches_domain(domain)
+    }
+
+    fn matches_domain(&self, domain: &crate::compiler_world::WorldSourcePathDomain<'_>) -> bool {
         self.domain == *domain.captured_seal()
             && self
                 .aliases
@@ -15893,12 +16004,13 @@ impl WorldDependencyBase {
 fn expand_world_paths(
     evidence: &mut crate::cache::DependencyEvidence,
     domain: &crate::compiler_world::WorldSourcePathDomain<'_>,
+    allow_generated: bool,
     operation: &tidepool_repr::execution_schema::InventoryOperation,
 ) -> Result<usize, CompileError> {
     let mut expansion = 0usize;
     let mut expand = |path: &mut PathBuf, negative: bool| -> Result<(), CompileError> {
         crate::host_work::checkpoint()?;
-        if path.as_os_str() != crate::cache::GENERATED_SOURCE || negative {
+        if !allow_generated || path.as_os_str() != crate::cache::GENERATED_SOURCE || negative {
             *path = world_dependency_path(
                 path,
                 domain.aliases(),
@@ -16059,6 +16171,18 @@ pub(crate) fn decode_world_source_receipt<'a>(
         evidence,
         &header[8],
         &header[9],
+        |descriptor| {
+            WorldDependencyBase::resolve_selected(
+                descriptor,
+                &namespace,
+                receipt.len(),
+                common_files,
+                captured_files,
+                &domain,
+                operation,
+            )
+            .map(SelectionEvidence::World)
+        },
         &header[11],
         operation,
     )?;
@@ -16075,7 +16199,7 @@ pub(crate) fn decode_world_source_receipt<'a>(
 
 pub(crate) fn world_source_header(value: &Value) -> Result<&[Value], CompileError> {
     let header = row(value, 12)?;
-    if string(&header[0])? != "TPCWSOURCE5" {
+    if string(&header[0])? != "TPCWSOURCE6" {
         return Err(failure("unsupported world source receipt version"));
     }
     Ok(header)
@@ -16235,6 +16359,19 @@ fn decode_exact_compilation_receipt_with_operation(
         dependency_document(string(&header[7])?.as_bytes(), operation)?,
         &header[8],
         &header[9],
+        |value| {
+            let json = string(value)?;
+            operation
+                .charge(
+                    json.len()
+                        .checked_mul(32)
+                        .ok_or_else(|| failure("selection evidence accounting overflow"))?,
+                )
+                .map_err(|error| compiler_evidence_failure(error.into()))?;
+            Ok(SelectionEvidence::Exact(
+                serde_json::from_str(json).map_err(failure)?,
+            ))
+        },
         &header[10],
         operation,
     )
@@ -16250,6 +16387,7 @@ fn decode_compilation_source_payload(
     evidence: crate::cache::DependencyEvidence,
     import_rows: &Value,
     source_selection: &Value,
+    decode_selection: impl FnOnce(&Value) -> Result<SelectionEvidence, CompileError>,
     import_roles: &Value,
     operation: &tidepool_repr::execution_schema::InventoryOperation,
 ) -> Result<DecodedExactCompilationReceipt, CompileError> {
@@ -16303,15 +16441,7 @@ fn decode_compilation_source_payload(
         }
         None
     } else {
-        let json = string(&source_selection[1])?;
-        operation
-            .charge(
-                json.len()
-                    .checked_mul(32)
-                    .ok_or_else(|| failure("selection evidence accounting overflow"))?,
-            )
-            .map_err(|error| compiler_evidence_failure(error.into()))?;
-        Some(serde_json::from_str(json).map_err(failure)?)
+        Some(decode_selection(&source_selection[1])?)
     };
     Ok(DecodedExactCompilationReceipt {
         source_path,
@@ -34371,17 +34501,17 @@ mod tests {
     }
 
     #[test]
-    fn world_source_v5_refuses_old_envelopes_and_bounds_ordered_alias_copies() {
+    fn world_source_v6_refuses_old_envelopes_and_bounds_ordered_alias_copies() {
         use tidepool_repr::execution_schema::{InventoryDecodeLimits, InventoryOperation};
 
         let mut header = vec![Value::Null; 12];
-        header[0] = text("TPCWSOURCE5");
+        header[0] = text("TPCWSOURCE6");
         assert!(world_source_header(&Value::Array(header.clone())).is_ok());
-        header[0] = text("TPCWSOURCE4");
+        header[0] = text("TPCWSOURCE5");
         assert!(world_source_header(&Value::Array(header.clone())).is_err());
         header.pop();
         assert!(world_source_header(&Value::Array(header.clone())).is_err());
-        header[0] = text("TPCWSOURCE5");
+        header[0] = text("TPCWSOURCE6");
         assert!(world_source_header(&Value::Array(header)).is_err());
 
         let aliases = Value::Array(vec![text("/held/second"), text("/held/first")]);

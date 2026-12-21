@@ -106,7 +106,7 @@ pub(crate) fn validate_source_selected_originals_with_validation(
 
 pub(crate) fn validate_world_source_selected_originals_with_validation(
     claims: Vec<SourceSelectedOriginalClaim>,
-    evidence: &DependencyEvidence,
+    base: &crate::declaration_context::WorldDependencyBase,
     context: SourceSelectionContext<'_>,
     domain: &crate::compiler_world::WorldSourcePathDomain<'_>,
     package_validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
@@ -118,7 +118,7 @@ pub(crate) fn validate_world_source_selected_originals_with_validation(
     }
     validate_source_selected_originals_in_domain(
         claims,
-        evidence,
+        base.selected_evidence(domain)?,
         context,
         package_validation,
         Some(domain),
@@ -496,24 +496,12 @@ fn validate_source_selected_originals_in_domain(
                 "resolution witness leaves the selected source graph",
             ));
         }
-        if resolution.candidates
-            != source_search_candidates(
-                context.include,
-                &resolution.qualifier,
-                &resolution.module,
-                resolution.boot,
-                resolution.selected.as_deref(),
-            )?
-        {
-            return Err(refused(
-                "resolution omits or reorders current search candidates",
-            ));
-        }
-        for path in &resolution.candidates {
-            if Some(path) != resolution.selected.as_ref() {
-                if let Some(domain) = captured {
-                    domain.require_absent(path)?;
-                } else {
+        // The immutable World base checks the entire ordered search on
+        // acquisition. Mutable selections observe the filesystem every time.
+        if captured.is_none() {
+            validate_search_order(context.include, resolution)?;
+            for path in &resolution.candidates {
+                if Some(path) != resolution.selected.as_ref() {
                     validate_absent_source(path)?;
                 }
             }
@@ -523,6 +511,42 @@ fn validate_source_selected_originals_in_domain(
         return Err(refused("selection omits resolution evidence"));
     }
     Ok(selected)
+}
+
+pub(crate) fn validate_world_search_order(
+    aliases: &[PathBuf],
+    resolutions: &[ResolutionEvidence],
+) -> Result<(), CompileError> {
+    if aliases.len() > OWNER_LIMIT || !resolution_candidates_fit(resolutions) {
+        return Err(failure(
+            "current source selection: invalid or incomplete selection evidence",
+        ));
+    }
+    for resolution in resolutions {
+        crate::host_work::checkpoint()?;
+        validate_search_order(aliases, resolution)?;
+    }
+    Ok(())
+}
+
+fn validate_search_order(
+    include: &[PathBuf],
+    resolution: &ResolutionEvidence,
+) -> Result<(), CompileError> {
+    if resolution.candidates
+        != source_search_candidates(
+            include,
+            &resolution.qualifier,
+            &resolution.module,
+            resolution.boot,
+            resolution.selected.as_deref(),
+        )?
+    {
+        return Err(failure(
+            "current source selection: resolution omits or reorders current search candidates",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_absent_source(path: &Path) -> Result<(), CompileError> {

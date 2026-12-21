@@ -424,7 +424,7 @@ impl CompletedSourceEvidence {
         base: &crate::declaration_context::WorldDependencyBase,
         source: &str,
     ) -> Result<Self, DependencyEvidenceFailure> {
-        if !base.matches_domain(domain) {
+        if !base.matches_fresh_domain(domain) {
             return Err(DependencyEvidenceFailure::Header);
         }
         evidence.validate_consumed_sources_with_work(

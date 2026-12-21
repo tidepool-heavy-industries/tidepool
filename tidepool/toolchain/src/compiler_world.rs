@@ -1988,7 +1988,8 @@ impl<'a> WorldSourcePathDomain<'a> {
         }
     }
 
-    pub(crate) fn require_absent(&self, path: &Path) -> Result<(), CompileError> {
+    #[cfg(test)]
+    fn require_absent(&self, path: &Path) -> Result<(), CompileError> {
         let (index, relative) = self.relative(path)?;
         self.require_absent_at(index, relative)
     }
@@ -6263,6 +6264,7 @@ impl WorldFileOffer {
                             | "finalized.value.packages.cbor"
                             | "support.cbor"
                             | "dependencies.cbor"
+                            | "selected.cbor"
                     )
             }
             _ => false,
@@ -11453,7 +11455,7 @@ mod answer_tests {
         let receiving = WorldSourcePathDomain::new(&captured, &moved, &operation).unwrap();
         let (relocated, moved_pin) = descriptor().resolve(&file, &receiving, &operation).unwrap();
         assert!(!Arc::ptr_eq(&base, &moved_pin));
-        assert!(!pin.matches_domain(&receiving));
+        assert!(!pin.matches_fresh_domain(&receiving));
         assert_eq!(relocated.sources[0].path, moved[0].join("Module.hs"));
         assert_eq!(
             relocated.resolutions[1].candidates[1],

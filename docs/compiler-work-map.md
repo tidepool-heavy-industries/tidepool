@@ -48,12 +48,13 @@ boundaries, not disjoint timing phases.
 missing configuration refuses. [CanonicalProducerIdentity](../tidepool/toolchain/src/artifact_inventory.rs)
 is SHA-256 of stable producer bytes, distinct from endpoint identity. The current
 matched readers accept TPCERT versions 13 through 15 and TPHOMEOWNERS versions 6
-and 7. Live World preparation uses TPCWSOURCE5 and TPCWPREP10 over
+and 7. Live World preparation uses TPCWSOURCE6 and TPCWPREP10 over
 [worker request v33](../tidepool/extract-cmd/src/request.rs). The ordered stage
 manifest identifies every selected module singleton. The request pins which
 bodies the host can supply. The compiler writes the remaining bodies into a
 separately authenticated pack. A second offer pins finalized outputs, package
-payloads, support tables and dependency bases by digest and size. A common output receipt identifies physical files
+payloads, support tables and source evidence by digest and size. A common
+output receipt identifies physical files
 by path and digest, adding the offered length when the receiver supplies the
 bytes. Both routes charge the logical file size and enter the same artifact
 validation. Only a fully admitted cell's final stage can
@@ -66,8 +67,18 @@ immutable base, the two insertion positions for the generated source and
 module, their rows, and the captured source domain. The base preserves
 ordered candidate lists and represents paths relative to ordered alias
 slots. A receiver supplies its own aliases and validates the source and
-import roles. A warm transfer can omit the base through the existing file
-offer. Neither endpoint needs to retain a chain of previous descriptors.
+import roles.
+
+A stage selecting source Originals keeps each current owner, certificate,
+interface and source claim in the receipt. TPCWSELECT1 identifies the
+selection's complete evidence by digest, length and captured source domain.
+An empty selection carries no descriptor. The selected evidence uses the same
+ordered alias slots as the fresh base and has no generated target. Both files
+can travel through the existing offer. A retained parse must match the file
+role, captured domain and ordered aliases. The host checks ordered searches
+and absent candidates when admitting the immutable evidence. It checks the
+current claims, source choices, import graph and roles on every request.
+
 The compiler and host must upgrade together. Finite compilation and cold
 recovery continue to use their own self-contained evidence.
 
