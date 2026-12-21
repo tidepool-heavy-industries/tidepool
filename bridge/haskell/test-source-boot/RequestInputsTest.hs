@@ -4498,12 +4498,14 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
               let projected = "original_support_new_groups"
                   offered = "original_rebound_group_offers"
                   rebound = "original_rebound_group_hits"
+                  structures = "original_rebound_structure_hits"
+                  onlyStructure = "original_structure_only_offers"
                   headerHits = ["world.cell.canonical_headers_physical_reused.main:" ++ name | name <- names]
                   attempts = "world.cell.qualified_driver_attempts"
                   shared = "world.cell.qualified_driver_reused_modules"
                   driverHeaders = ["world.cell.source_headers_" ++ event ++ ".main:" ++ name
                     | name <- names, event <- ["parsed","reused"]]
-                  counters = [(projected,64),(offered,64),(rebound,64)]
+                  counters = [(projected,64),(offered,64),(rebound,64),(structures,64),(onlyStructure,64)]
                     ++ [(key,8) | key <- attempts : shared : headerHits ++ driverHeaders]
                     ++ [("world.cell.source_frontends.main:" ++ name,1) | name <- names]
               (result,evidence,diagnostics) <- captureDiagnosticsWithCounters counters $
@@ -4513,6 +4515,13 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
               fresh <- observed evidence projected
               offers <- observed evidence offered
               reused <- observed evidence rebound
+              -- Both exact bodies donate their structure. Only the consumer
+              -- also offers groups. Local warm growth must use its own rows.
+              hits <- sum <$> observed evidence structures
+              bare <- sum <$> observed evidence onlyStructure
+              let expectedStructure = if null offers then (0,0) else (toInteger (length names),1)
+              unless ((hits,bare) == expectedStructure)
+                (fail (label ++ " unexpected sibling structure reuse: " ++ show (hits,bare,offers)))
               unless (length fresh == 2) (fail (label ++ " missing support counts: " ++ show fresh))
               rows <- either (fail . show) pure result
               let independent products = or [defines "CanonicalPartial" "familyValue" group

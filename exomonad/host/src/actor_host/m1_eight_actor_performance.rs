@@ -906,6 +906,7 @@ fn placement_observation(
                             | "original_structure_hits"
                             | "original_structure_misses"
                             | "original_structure_only_offers"
+                            | "original_rebound_structure_hits"
                             | "world_selected_evidence_reused"
                             | "exact_scope.certificate_decodes"
                             | "original_support_new_groups"

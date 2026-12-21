@@ -463,6 +463,12 @@ entryStructure :: OriginalProjectionEntry -> (StableName PreparedModule, Origina
 entryStructure (OriginalProjectionEntry body structure _ _ _ _ _) = (body,structure)
 entryStructure (ReboundStructure body structure) = (body,structure)
 
+-- Unconsumed sibling offers cannot become the receiver's own evidence.
+isReboundOffer :: OriginalProjectionEntry -> Bool
+isReboundOffer ReboundStructure{} = True
+isReboundOffer (OriginalProjectionEntry _ _ _ _ _ _ SiblingProjection{}) = True
+isReboundOffer _ = False
+
 -- A transfer can supply some groups without deciding the receiver's
 -- eligibility, missing groups, or failures. Only a complete projection can
 -- satisfy a subsequent lookup by the native completion worklist.
@@ -545,9 +551,7 @@ restrictOriginalProjectionSnapshot owners (OriginalProjectionSnapshot store entr
           local -> Just (foldr mergeOriginalProjectionAlternatives emptyOrderedAlternatives
             (map singletonOriginalProjection local))
       where alternatives = orderedAlternatives known
-    issued ReboundStructure{} = False
-    issued (OriginalProjectionEntry _ _ _ _ _ _ SiblingProjection{}) = False
-    issued _ = True
+    issued = not . isReboundOffer
 
 copyOriginalProjectionCache :: OriginalProjectionCache -> IO OriginalProjectionCache
 copyOriginalProjectionCache cache = freezeOriginalProjectionCache cache >>= thawOriginalProjectionCache
@@ -609,9 +613,8 @@ inheritReboundOriginalProjections (OriginalProjectionCache _ target) (OriginalPr
       donorGroups (SupportProjection saved) = availableGroups saved
       donorGroups _ = []
       donors =
-        [entry | entry@(OriginalProjectionEntry old _ _ _ _ _ result) <-
-            orderedAlternativeCandidates (hashStableName source) known
-        , old == source, case result of SiblingProjection{} -> False; _ -> True]
+        [entry | entry <- orderedAlternativeCandidates (hashStableName source) known
+        , fst (entryStructure entry) == source, not (isReboundOffer entry)]
   identity <- evaluate prepared >>= makeStableName
   let offers =
         [singletonOriginalProjection (OriginalProjectionEntry identity structure context homes True
@@ -723,15 +726,18 @@ lookupOriginalProjection basis (OriginalProjectionCache _ entries) env interface
   known <- Map.findWithDefault emptyOrderedAlternatives owner <$> readMVar entries
   let candidates = [entry | entry <- orderedAlternativeCandidates (hashStableName identity) known
                           , fst (entryStructure entry) == identity]
-      structure = maybe (originalStructure prepared) (snd . entryStructure) (listToMaybe candidates)
+      donor = listToMaybe candidates
+      structure = maybe (originalStructure prepared) (snd . entryStructure) donor
       normalized = normalizeStructure structure context
       hit = listToMaybe
         [result | OriginalProjectionEntry _ _ oldContext oldHomes oldInterface oldEligibility result <- candidates
           , homes == oldHomes, hasInterface == oldInterface
           , (() <$ homeModuleProjectionScope basis owner) == oldEligibility, normalized == oldContext]
   enabled <- readTimingEnabled
-  when enabled $ emitCount enabled
-    (if null candidates then "original_structure_misses" else "original_structure_hits") 1
+  when enabled $ do
+    emitCount enabled (if isNothing donor then "original_structure_misses" else "original_structure_hits") 1
+    when (maybe False isReboundOffer donor) $
+      emitCount enabled "original_rebound_structure_hits" 1
   pure (hit,structure)
 
 projectCachedOriginalHomeModuleProducts :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
