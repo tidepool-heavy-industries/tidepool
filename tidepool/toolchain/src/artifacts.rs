@@ -710,6 +710,8 @@ impl AppliedModuleCandidateOffer {
 /// Compiler-authenticated physical outputs. This owner carries no endpoint;
 /// contextual sealing continues after the physical transaction has settled.
 pub struct PreparedCellProgram {
+    // The final stage alone can supply the next generation after successful seal.
+    final_packages: Arc<[Arc<certified_products::CertifiedPackageCodeProduct>]>,
     checked: Arc<crate::checked_cell::ExactCheckedCell>,
     world: Arc<crate::compiler_world::CheckedWorldCellProgram>,
     slots: Vec<crate::checked_cell::CheckedPlannedCellSlot>,
@@ -783,6 +785,7 @@ impl PreparedCellProgram {
         cancellation.checkpoint()?;
         let Self {
             checked: cell,
+            final_packages,
             world,
             slots,
             items: prepared,
@@ -882,7 +885,9 @@ impl PreparedCellProgram {
             items,
         });
         cancellation.checkpoint()?;
-        program.world_program().publish_module_product_bodies()?;
+        program
+            .world_program()
+            .publish_module_product_bodies(&final_packages)?;
         timing.finish(true);
         Ok(program)
     }
@@ -938,6 +943,8 @@ fn prepare_world_cell_program_inner(
     let mut continuation = crate::declaration_context::WorldProgramContinuation::begin(&program);
     let mut stages = Vec::new();
     timing.advance("stages");
+    let mut final_packages: Arc<[Arc<certified_products::CertifiedPackageCodeProduct>]> =
+        Arc::from([]);
     for stage in program.stages() {
         crate::host_work::record_host_work(crate::host_work::HostWorkCounter::CellStageVisit, 1);
         let mut stage_timing =
@@ -958,6 +965,7 @@ fn prepare_world_cell_program_inner(
             #[cfg(test)]
             observe_source,
         )?;
+        final_packages = Arc::clone(pending.segment().package_products());
         // The observer sees an actual issued owner; it cannot issue or replace it.
         #[cfg(test)]
         observe(stage.index(), &pending.segment().originals);
@@ -1156,6 +1164,7 @@ fn prepare_world_cell_program_inner(
     let slots = program.reservation().slots().collect();
     timing.finish(true);
     Ok(PreparedCellProgram {
+        final_packages,
         checked,
         world: program,
         slots,
@@ -3138,27 +3147,14 @@ fn certify_native_package_products(
     validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
 ) -> Result<Vec<Arc<certified_products::CertifiedPackageCodeProduct>>, CompileError> {
     output.validate_interfaces(receipt, validation)?;
-    validation
-        .inventory
-        .reserve::<Arc<certified_products::CertifiedPackageCodeProduct>>(
-            receipt.package_products.len(),
-        )
-        .map_err(|error| compiler_evidence_failure(error.into()))?;
-    receipt
-        .package_products
-        .iter()
-        .map(|product| {
-            certified_products::CertifiedPackageCodeProduct::from_native_output(
-                output,
-                Path::new(""),
-                product,
-                receipt,
-                interfaces,
-                validation,
-            )
-            .map_err(compiler_evidence_failure)
-        })
-        .collect()
+    certified_products::CertifiedPackageCodeProduct::from_native_outputs(
+        output,
+        Path::new(""),
+        receipt,
+        interfaces,
+        validation,
+    )
+    .map_err(compiler_evidence_failure)
 }
 
 /// The sole native target issuer pairs its actual output projection and target.

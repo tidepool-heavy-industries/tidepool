@@ -4,8 +4,11 @@
 use super::*;
 use tidepool_repr::execution_schema::{PackageCodeOwner, PackageGroupCode};
 
-fn parse_code(bytes: &[u8], operation: &InventoryOperation) -> CertResult<PackageGroupCode> {
-    let value = operation.decode_value(
+fn parse_code(
+    bytes: &[u8],
+    operation: &InventoryOperation,
+) -> CertResult<(PackageGroupCode, usize)> {
+    let (value, envelope_work) = operation.decode_value_with_work(
         bytes,
         COMPILER_RECEIPT_BYTES_LIMIT.min(operation.limits().max_module_bytes),
     )?;
@@ -47,8 +50,11 @@ fn parse_code(bytes: &[u8], operation: &InventoryOperation) -> CertResult<Packag
         return Err(CertificationError::Receipt("package code group bytes"));
     };
     let requirements = crate::prepared_artifact::production_requirements()?;
-    let group = operation.parse_projected_group(group, &requirements)?;
-    Ok(PackageGroupCode::admit(owner, group)?)
+    let (group, group_work) = operation.parse_projected_group_with_work(group, &requirements)?;
+    Ok((
+        PackageGroupCode::admit(owner, group)?,
+        envelope_work + group_work,
+    ))
 }
 
 /// Content-addressed package storage, separate from HOME/interface certificates.
@@ -411,11 +417,58 @@ impl PackageInterfaceCustody {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CertifiedPackageCodeProduct {
+pub(crate) struct ParsedPackageBody {
     code: PackageGroupCode,
     bytes: Arc<[u8]>,
     // Authenticated by the issuer before retaining these immutable bytes.
     envelope_sha256: [u8; 32],
+    parse_work: usize,
+}
+
+impl ParsedPackageBody {
+    // Only World can supply a prior parse, from the same pinned generation
+    // (requirements and limits) that supplied these immutable file bytes.
+    fn from_output(
+        bytes: &Arc<[u8]>,
+        digest: [u8; 32],
+        prior: Option<&Self>,
+        operation: &InventoryOperation,
+    ) -> CertResult<Self> {
+        operation.charge(bytes.len())?;
+        if let Some(body) = prior {
+            if !Arc::ptr_eq(bytes, &body.bytes) || digest != body.envelope_sha256 {
+                return Err(CertificationError::Mismatch("package code output digest"));
+            }
+            operation.charge(body.parse_work)?;
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::WorldPackageBodyReuse,
+                1,
+            );
+            return Ok(body.clone());
+        }
+        if sha(bytes) != digest {
+            return Err(CertificationError::Mismatch("package code output digest"));
+        }
+        let (code, parse_work) = parse_code(bytes, operation)?;
+        Ok(Self {
+            code,
+            bytes: Arc::clone(bytes),
+            envelope_sha256: digest,
+            parse_work,
+        })
+    }
+
+    // The file index already pays for the envelope. Charge parsed storage
+    // conservatively as all decode work, plus body and Arc counters.
+    pub(crate) fn retention_cost(&self) -> usize {
+        self.parse_work
+            .saturating_add(std::mem::size_of::<(Self, [usize; 2])>())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CertifiedPackageCodeProduct {
+    body: ParsedPackageBody,
     product_sha256: [u8; 32],
     descriptor: crate::artifact_inventory::ArtifactDescriptor,
     // Positional provenance for the same code.globals(), not a namespace map.
@@ -425,6 +478,10 @@ pub struct CertifiedPackageCodeProduct {
 }
 
 impl CertifiedPackageCodeProduct {
+    pub(crate) fn parsed_body(&self) -> &ParsedPackageBody {
+        &self.body
+    }
+
     pub(crate) fn materialize(
         &self,
         root: &Path,
@@ -433,11 +490,11 @@ impl CertifiedPackageCodeProduct {
     ) -> Result<RecoveryPackageCodeRef, crate::recovery_artifacts::RecoveryArtifactError> {
         use crate::recovery_artifacts::materialize_copy_with_validation as write;
         std::fs::create_dir_all(root.join("package-code"))?;
-        let envelope_sha256 = self.envelope_sha256;
+        let envelope_sha256 = self.body.envelope_sha256;
         let envelope_path = envelope_path(&envelope_sha256);
         write(
             &root.join(&envelope_path),
-            &self.bytes,
+            &self.body.bytes,
             &envelope_sha256,
             mode,
             validation,
@@ -464,7 +521,7 @@ impl CertifiedPackageCodeProduct {
             .iter()
             .map(|interface| materialize_interface(interface))
             .collect::<Result<_, _>>()?;
-        let owner = self.code.owner();
+        let owner = self.body.code.owner();
         Ok(RecoveryPackageCodeRef {
             version: 1,
             unit: owner.unit.clone(),
@@ -512,7 +569,7 @@ impl CertifiedPackageCodeProduct {
             &reference.envelope_sha256,
             validation,
         )?;
-        let code = parse_code(&bytes, &validation.inventory)?;
+        let (code, parse_work) = parse_code(&bytes, &validation.inventory)?;
         let owner = code.owner();
         if owner.unit != reference.unit
             || owner.module != reference.module
@@ -583,9 +640,12 @@ impl CertifiedPackageCodeProduct {
             import_interfaces.iter().copied(),
         );
         Ok(Arc::new(Self {
-            code,
-            bytes,
-            envelope_sha256: reference.envelope_sha256,
+            body: ParsedPackageBody {
+                code,
+                bytes,
+                envelope_sha256: reference.envelope_sha256,
+                parse_work,
+            },
             product_sha256,
             descriptor,
             import_interfaces: import_interfaces.into(),
@@ -602,16 +662,16 @@ impl CertifiedPackageCodeProduct {
     }
 
     pub fn code(&self) -> &PackageGroupCode {
-        &self.code
+        &self.body.code
     }
     pub fn bytes(&self) -> &Arc<[u8]> {
-        &self.bytes
+        &self.body.bytes
     }
     pub fn product_sha256(&self) -> &[u8; 32] {
         &self.product_sha256
     }
     pub fn envelope_sha256(&self) -> &[u8; 32] {
-        &self.envelope_sha256
+        &self.body.envelope_sha256
     }
     pub(crate) fn descriptor(&self) -> &crate::artifact_inventory::ArtifactDescriptor {
         &self.descriptor
@@ -625,7 +685,7 @@ impl CertifiedPackageCodeProduct {
 
     /// Authored package payload with real certified-interface structure but
     /// no completed compiler output. Tests of derived state may build this
-    /// value directly; only `from_native_output` and `restore` grant custody.
+    /// value directly; only `from_native_outputs` and `restore` grant custody.
     #[cfg(test)]
     pub(crate) fn package_code_fixture(unit: &str, module: &str, seed: u8) -> Arc<Self> {
         let mut wire = tidepool_repr::execution_schema::testing::wire_program();
@@ -673,9 +733,12 @@ impl CertifiedPackageCodeProduct {
             bytes: Arc::from([]),
         });
         Arc::new(Self {
-            code,
-            bytes: Arc::from([]),
-            envelope_sha256,
+            body: ParsedPackageBody {
+                code,
+                bytes: Arc::from([]),
+                envelope_sha256,
+                parse_work: 0,
+            },
             product_sha256,
             descriptor,
             import_interfaces: Arc::from([]),
@@ -687,16 +750,14 @@ impl CertifiedPackageCodeProduct {
     /// Only an actual checked output can issue fresh package code. The worker
     /// declaration names captured bytes, while the captured native output supplies compiler
     /// and profile authority and the receipt supplies checked interface seals.
-    pub(crate) fn from_native_output(
+    pub(crate) fn from_native_outputs(
         program: &crate::artifacts::invocation_output::CapturedNativeOutput<'_>,
         relative_prefix: &Path,
-        output: &PackageProductOutput,
         receipt: &CertifiedReceipt,
         interfaces: &PackageInterfaceCustody,
         validation: &mut PackageInterfaceValidation,
-    ) -> CertResult<Arc<Self>> {
+    ) -> CertResult<Vec<Arc<Self>>> {
         if !Arc::ptr_eq(program.operation(), &validation.inventory)
-            || !receipt.package_products.contains(output)
             || relative_prefix.is_absolute()
             || relative_prefix
                 .components()
@@ -704,16 +765,46 @@ impl CertifiedPackageCodeProduct {
         {
             return Err(CertificationError::Mismatch("package code output owner"));
         }
+        validation
+            .inventory
+            .reserve::<Arc<Self>>(receipt.package_products.len())?;
+        receipt
+            .package_products
+            .iter()
+            .map(|output| {
+                crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+                Self::issue(
+                    program,
+                    relative_prefix,
+                    output,
+                    receipt,
+                    interfaces,
+                    validation,
+                )
+            })
+            .collect()
+    }
+
+    fn issue(
+        program: &crate::artifacts::invocation_output::CapturedNativeOutput<'_>,
+        relative_prefix: &Path,
+        output: &PackageProductOutput,
+        receipt: &CertifiedReceipt,
+        interfaces: &PackageInterfaceCustody,
+        validation: &mut PackageInterfaceValidation,
+    ) -> CertResult<Arc<Self>> {
         let relative = relative_prefix.join(&output.relative_path);
         let bytes = program
             .bytes(&relative)
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
-        validation.inventory.charge(bytes.len())?;
-        if sha(bytes) != output.sha256 {
-            return Err(CertificationError::Mismatch("package code output digest"));
-        }
-        let operation = Arc::clone(&validation.inventory);
-        let code = parse_code(bytes, &operation)?;
+        let operation = &validation.inventory;
+        let body = ParsedPackageBody::from_output(
+            bytes,
+            output.sha256,
+            program.offered_package(&relative),
+            operation,
+        )?;
+        let code = &body.code;
         let owner = code.owner();
         if owner.compiler_sha256 != *program.producer_sha256()
             || owner.profile_sha256 != *program.profile_sha256()
@@ -794,9 +885,7 @@ impl CertifiedPackageCodeProduct {
             import_interfaces.iter().copied(),
         );
         Ok(Arc::new(Self {
-            code,
-            bytes: Arc::clone(bytes),
-            envelope_sha256: output.sha256,
+            body,
             product_sha256,
             descriptor,
             import_interfaces: import_interfaces.into(),
@@ -810,6 +899,61 @@ impl CertifiedPackageCodeProduct {
 mod storage_tests {
     use super::*;
     use crate::recovery_artifacts::RecoveryArtifactError;
+
+    #[test]
+    fn package_body_replay_requires_exact_pin_and_full_parse_charge() {
+        use tidepool_repr::execution_schema::{
+            encoding::encode_projected_group, testing, ParseError,
+        };
+
+        let group = testing::projected_group(testing::wire_program(), 11).unwrap();
+        let envelope = Value::Array(vec![
+            Value::Text("TPPACKAGEGROUP1".into()),
+            Value::Array(vec![
+                Value::Text("fixture".into()),
+                Value::Text("Fixture".into()),
+                Value::Bytes(vec![1; 32]),
+                Value::Bytes(vec![2; 32]),
+                Value::Bytes(vec![3; 32]),
+                Value::Bytes(vec![4; 32]),
+            ]),
+            Value::Bytes(encode_projected_group(&group)),
+        ]);
+        let mut encoded = Vec::new();
+        ciborium::ser::into_writer(&envelope, &mut encoded).unwrap();
+        let bytes: Arc<[u8]> = encoded.into();
+        let digest = sha(&bytes);
+        let cold = InventoryOperation::new(Default::default());
+        cold.charge(91).unwrap();
+        let parsed = ParsedPackageBody::from_output(&bytes, digest, None, &cold).unwrap();
+        let cost = cold.work_usage().unwrap().0 - 91;
+        assert!(cost > bytes.len());
+        assert_eq!(parsed.parse_work + bytes.len(), cost);
+        assert!(parsed.retention_cost() > parsed.parse_work);
+
+        for prior in [None, Some(&parsed)] {
+            let exact = InventoryOperation::new(cold.limits());
+            exact.charge(exact.limits().max_work - cost).unwrap();
+            let replayed = ParsedPackageBody::from_output(&bytes, digest, prior, &exact).unwrap();
+            assert_eq!(replayed, parsed);
+            assert_eq!(exact.work_usage().unwrap().1, 0);
+            let short = InventoryOperation::new(cold.limits());
+            short.charge(short.limits().max_work - cost + 1).unwrap();
+            assert!(matches!(
+                ParsedPackageBody::from_output(&bytes, digest, prior, &short),
+                Err(CertificationError::Product(ParseError::LimitExceeded(
+                    "work"
+                )))
+            ));
+        }
+        let copy: Arc<[u8]> = Arc::from(bytes.as_ref());
+        for (pin, seal) in [(&copy, digest), (&bytes, [0; 32])] {
+            assert!(matches!(
+                ParsedPackageBody::from_output(pin, seal, Some(&parsed), &cold),
+                Err(CertificationError::Mismatch("package code output digest"))
+            ));
+        }
+    }
 
     // Reference data cannot issue a product. These controls stop before any
     // valid package envelope and exercise the actual bounded storage reader.

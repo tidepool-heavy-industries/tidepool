@@ -465,6 +465,20 @@ impl<'a> CapturedNativeOutput<'a> {
         Ok(())
     }
 
+    pub(crate) fn offered_package(
+        &self,
+        relative: &Path,
+    ) -> Option<&certified_products::ParsedPackageBody> {
+        match &self.owner {
+            NativeOutputOwner::World(program) => program
+                .captured_files()
+                .get(relative)?
+                .offered_package
+                .as_deref(),
+            NativeOutputOwner::Finite(..) => None,
+        }
+    }
+
     pub(crate) fn bytes(&self, relative: &Path) -> Result<&Arc<[u8]>, CompileError> {
         if relative.as_os_str().is_empty()
             || relative

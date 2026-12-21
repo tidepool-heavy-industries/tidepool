@@ -23,11 +23,11 @@ mod package_code;
 #[cfg(test)]
 pub(crate) use original_packages::assert_actual_world_original_package_refusals;
 pub(crate) use original_packages::CheckedOriginalPackageAssociations;
-pub(crate) use package_code::PackageInterfaceCustody;
 pub use package_code::{
     CertifiedPackageCodeProduct, CertifiedPackageInterface, RecoveryPackageCodeRef,
     RecoveryPackageInterfaceRef,
 };
+pub(crate) use package_code::{PackageInterfaceCustody, ParsedPackageBody};
 
 /// Legacy independent certification authenticates current selected paths. This
 /// is not used by completed native output, whose captured issuer is mandatory.

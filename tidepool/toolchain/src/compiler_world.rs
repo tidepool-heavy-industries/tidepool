@@ -6086,11 +6086,18 @@ impl WorldCellOutputAdmission {
 /// carries physical custody, independently of semantic or native admission.
 #[derive(Clone, Debug)]
 pub(crate) struct WorldOutputFile {
+    pub(crate) offered_package: Option<Arc<crate::certified_products::ParsedPackageBody>>,
     bytes: Arc<[u8]>,
     sha256: [u8; 32],
 }
 
 impl WorldOutputFile {
+    fn offer_cost(&self) -> usize {
+        self.bytes
+            .len()
+            .saturating_add(std::mem::size_of::<([u8; 32], Self, [usize; 6])>())
+    }
+
     pub(crate) fn bytes(&self) -> &Arc<[u8]> {
         &self.bytes
     }
@@ -6107,15 +6114,16 @@ fn world_stage_ordinal(namespace: &str) -> Option<usize> {
     n.parse().ok()
 }
 
-/// Immutable bytes only. The receiving stage supplies all paths, roles and
-/// certification evidence even for hits. Retaining a file never pins its issuer.
+/// Immutable bytes and optional package parses only. The receiving stage
+/// supplies all paths, roles, interface witnesses and execution authority.
 #[derive(Clone, Default)]
-struct WorldFileOffer(Arc<BTreeMap<[u8; 32], Arc<[u8]>>>);
+struct WorldFileOffer(Arc<BTreeMap<[u8; 32], WorldOutputFile>>);
 
 impl WorldFileOffer {
     fn from_stage(
         namespace: &Path,
         captured: &BTreeMap<PathBuf, WorldOutputFile>,
+        packages: &[Arc<crate::certified_products::CertifiedPackageCodeProduct>],
         mut remaining: usize,
     ) -> Self {
         let mut bodies = BTreeMap::new();
@@ -6131,14 +6139,30 @@ impl WorldFileOffer {
             }
             // The body and its index must fit in the unused row retention
             // allowance. A skipped body simply travels physically next time.
-            let cost = file.bytes.len().saturating_add(std::mem::size_of::<(
-                [u8; 32],
-                Arc<[u8]>,
-                [usize; 6],
-            )>());
-            if let Some(rest) = remaining.checked_sub(cost) {
+            if let Some(rest) = remaining.checked_sub(file.offer_cost()) {
                 remaining = rest;
-                bodies.insert(file.sha256, Arc::clone(file.bytes()));
+                bodies.insert(
+                    file.sha256,
+                    WorldOutputFile {
+                        bytes: Arc::clone(file.bytes()),
+                        sha256: file.sha256,
+                        offered_package: None,
+                    },
+                );
+            }
+        }
+        // Preserve file priority. Never inherit a proof from an earlier offer
+        // unless this exact envelope was admitted by the newly sealed stage.
+        for product in packages {
+            let Some(file) = bodies.get_mut(product.envelope_sha256()) else {
+                continue;
+            };
+            if file.offered_package.is_none() && Arc::ptr_eq(file.bytes(), product.bytes()) {
+                let body = product.parsed_body();
+                if let Some(rest) = remaining.checked_sub(body.retention_cost()) {
+                    remaining = rest;
+                    file.offered_package = Some(Arc::new(body.clone()));
+                }
             }
         }
         Self(Arc::new(bodies))
@@ -6179,25 +6203,25 @@ impl WorldFileOffer {
         reference: &WorldStageFileRef,
         len: u64,
         operation: &tidepool_repr::execution_schema::InventoryOperation,
-    ) -> Result<Arc<[u8]>, CompileError> {
+    ) -> Result<WorldOutputFile, CompileError> {
         world_output_relative(reference.relative())?;
-        let bytes = self
+        let file = self
             .0
             .get(reference.sha256())
-            .filter(|bytes| {
+            .filter(|file| {
                 Self::eligible(reference.relative(), reference.sha256())
-                    && bytes.len() as u64 == len
-                    && bytes.len() <= operation.limits().max_bytes
+                    && file.bytes.len() as u64 == len
+                    && file.bytes.len() <= operation.limits().max_bytes
             })
             .ok_or_else(|| world_response_error(CompilerResponseRejection::ProvenanceMismatch))?;
         // Charge the same bounded read, digest pass and Arc custody as a
         // physical transfer, in order, even though the pin avoids all three.
         operation
-            .charge(bytes.len() + 1)
-            .and_then(|_| operation.charge(bytes.len()))
-            .and_then(|_| operation.charge(bytes.len()))
+            .charge(file.bytes.len() + 1)
+            .and_then(|_| operation.charge(file.bytes.len()))
+            .and_then(|_| operation.charge(file.bytes.len()))
             .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
-        Ok(Arc::clone(bytes))
+        Ok(file.clone())
     }
 }
 
@@ -6881,6 +6905,34 @@ impl CheckedWorldCellProgram {
         &self.output.observations
     }
 
+    #[cfg(test)]
+    pub(crate) fn assert_package_offer_bounds(
+        &self,
+        product: &Arc<crate::certified_products::CertifiedPackageCodeProduct>,
+    ) {
+        let digest = product.envelope_sha256();
+        let (path, file) = self
+            .captured_files()
+            .iter()
+            .find(|(_, file)| file.sha256() == digest && Arc::ptr_eq(file.bytes(), product.bytes()))
+            .expect("warm package envelope");
+        assert!(file.offered_package.is_some());
+        let namespace = path.ancestors().nth(2).expect("package stage namespace");
+        let captured = BTreeMap::from([(path.clone(), file.clone())]);
+        let products = std::slice::from_ref(product);
+        let cost = file.offer_cost() + product.parsed_body().retention_cost();
+        for (current, allowance, expect_parse) in [
+            (products, cost, true),
+            (products, cost - 1, false),
+            (&[][..], cost, false),
+        ] {
+            let next = WorldFileOffer::from_stage(namespace, &captured, current, allowance);
+            let retained = &next.0[digest];
+            assert!(Arc::ptr_eq(retained.bytes(), product.bytes()));
+            assert_eq!(retained.offered_package.is_some(), expect_parse);
+        }
+    }
+
     /// Replay data-only refusal controls after the actual compiler transaction
     /// has closed; this never returns an admitted owner to its caller.
     #[cfg(test)]
@@ -6913,7 +6965,10 @@ impl CheckedWorldCellProgram {
             .support_facts
     }
 
-    pub(crate) fn publish_module_product_bodies(&self) -> Result<(), CompileError> {
+    pub(crate) fn publish_module_product_bodies(
+        &self,
+        packages: &[Arc<crate::certified_products::CertifiedPackageCodeProduct>],
+    ) -> Result<(), CompileError> {
         if let Some(stage) = self.output.stages.last() {
             self.reservation()
                 .plan()
@@ -6928,7 +6983,12 @@ impl CheckedWorldCellProgram {
                         .relative()
                         .parent()
                         .expect("checked stage namespace");
-                    WorldFileOffer::from_stage(namespace, &self.output.captured_files, remaining)
+                    WorldFileOffer::from_stage(
+                        namespace,
+                        &self.output.captured_files,
+                        packages,
+                        remaining,
+                    )
                 })
                 .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
         }
@@ -7551,7 +7611,7 @@ fn world_native_request(
         file_offer: file_offer
             .0
             .iter()
-            .map(|(digest, bytes)| (*digest, bytes.len() as u64))
+            .map(|(digest, file)| (*digest, file.bytes.len() as u64))
             .collect(),
     };
     let (mut command, bound) = world_command(endpoint.identity(), None)?;
@@ -8676,6 +8736,7 @@ fn admit_world_preparation_response(
         captured_files.insert(
             item_path,
             WorldOutputFile {
+                offered_package: None,
                 bytes: item_bytes.into(),
                 sha256: answer_hash(&completed[2])?,
             },
@@ -9216,7 +9277,7 @@ fn capture_world_output(
         relative,
         sha256: digest,
     };
-    let bytes = match offered {
+    let file = match offered {
         Some((offer, len)) => offer.resolve(&reference, len, &validation.inventory)?,
         None => {
             let bytes = root.read_verified(&reference, &validation.inventory)?;
@@ -9228,19 +9289,17 @@ fn capture_world_output(
                 crate::host_work::HostWorkCounter::SemanticDigestInputByte,
                 bytes.len() as u64,
             );
-            Arc::from(bytes)
+            WorldOutputFile {
+                bytes: Arc::from(bytes),
+                sha256: digest,
+                offered_package: None,
+            }
         }
     };
     validation
-        .record_captured_bytes(&root.owner.path().join(reference.relative()), &bytes)
+        .record_captured_bytes(&root.owner.path().join(reference.relative()), file.bytes())
         .map_err(|error| source_failure(error.to_string()))?;
-    files.insert(
-        reference.relative,
-        WorldOutputFile {
-            bytes,
-            sha256: digest,
-        },
-    );
+    files.insert(reference.relative, file);
     Ok(())
 }
 
@@ -10516,6 +10575,7 @@ mod answer_tests {
         let files = BTreeMap::from([(
             PathBuf::from("item-0/value.hi"),
             WorldOutputFile {
+                offered_package: None,
                 bytes: Arc::from(&b"observed"[..]),
                 sha256: [5; 32],
             },
@@ -10595,6 +10655,7 @@ mod answer_tests {
         let wrong = BTreeMap::from([(
             PathBuf::from("item-0/value.hi"),
             WorldOutputFile {
+                offered_package: None,
                 bytes: Arc::clone(&files[Path::new("item-0/value.hi")].bytes),
                 sha256: [6; 32],
             },
@@ -12711,9 +12772,9 @@ mod answer_tests {
             Ok::<_, CompileError>((files, validation.inventory.work_usage().unwrap()))
         };
         let (cold, work) = run(&relative, None).unwrap();
-        let offer = WorldFileOffer::from_stage(namespace, &cold, usize::MAX);
-        let limited = WorldFileOffer::from_stage(namespace, &cold, original.len());
-        let other = WorldFileOffer::from_stage(Path::new("stage-1"), &cold, usize::MAX);
+        let offer = WorldFileOffer::from_stage(namespace, &cold, &[], usize::MAX);
+        let limited = WorldFileOffer::from_stage(namespace, &cold, &[], original.len());
+        let other = WorldFileOffer::from_stage(Path::new("stage-1"), &cold, &[], usize::MAX);
         // Missing pins cannot fall through to matching physical files.
         for (pin, len) in [(&limited, size), (&other, size), (&offer, size + 1)] {
             assert_response_rejection(

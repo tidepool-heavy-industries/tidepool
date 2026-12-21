@@ -1103,6 +1103,33 @@ fn real_world_package_item_keeps_exact_roots_for_a_later_cell() {
     let first = prepared
         .seal(&admission)
         .expect("package-using World item reaches native END");
+    // Recompile the package-using cell with a fresh value generation so that
+    // the worker must name the package envelopes again in its new receipt.
+    let observation = crate::host_work::HostWorkObservation::new();
+    let (repeat, repeat_admission) = settle(|| {
+        let checked = prepare_package_checked(
+            &endpoint,
+            &world,
+            &source,
+            include_str!("../../tests/fixtures/world-native/PackageWorldItem.hs"),
+            &[(42, "supplied")],
+        )?;
+        observation.scope(|| prepare_world_cell_program(checked))
+    });
+    let hits = observation
+        .snapshot()
+        .get(crate::host_work::HostWorkCounter::WorldPackageBodyReuse);
+    assert!(
+        hits > 0,
+        "a fresh World receipt should reuse admitted package parses"
+    );
+    assert_eq!(hits, repeat.final_packages.len() as u64);
+    repeat
+        .world
+        .assert_package_offer_bounds(&repeat.final_packages[0]);
+    repeat
+        .seal(&repeat_admission)
+        .expect("warm package receipt seals");
     assert_eq!(first.items().len(), 1);
     let products = first.items()[0]
         .native_products()

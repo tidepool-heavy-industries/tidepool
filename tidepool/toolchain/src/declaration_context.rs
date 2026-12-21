@@ -14038,7 +14038,7 @@ pub(crate) struct WorldProgramSegment {
 impl WorldProgramSegment {
     pub(crate) fn package_products(
         &self,
-    ) -> &[Arc<crate::certified_products::CertifiedPackageCodeProduct>] {
+    ) -> &Arc<[Arc<crate::certified_products::CertifiedPackageCodeProduct>]> {
         &self.package_products
     }
 
@@ -15532,32 +15532,20 @@ impl<'a> DecodedWorldSourceReceipt<'a> {
             )
             .map_err(compiler_evidence_failure)?;
         timing.advance("package_products");
-        validation
-            .inventory
-            .reserve::<Arc<crate::certified_products::CertifiedPackageCodeProduct>>(
-                receipt.package_products.len(),
-            )
-            .map_err(|error| compiler_evidence_failure(error.into()))?;
         let relative_prefix = outputs
             .certified_products()
             .relative()
             .parent()
             .ok_or_else(|| failure("World package products have no stage namespace"))?;
-        let package_products = receipt
-            .package_products
-            .iter()
-            .map(|output| {
-                crate::certified_products::CertifiedPackageCodeProduct::from_native_output(
-                    &crate::artifacts::invocation_output::CapturedNativeOutput::from_world(program),
-                    relative_prefix,
-                    output,
-                    receipt,
-                    &package_interfaces,
-                    validation,
-                )
-                .map_err(compiler_evidence_failure)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let package_products =
+            crate::certified_products::CertifiedPackageCodeProduct::from_native_outputs(
+                &crate::artifacts::invocation_output::CapturedNativeOutput::from_world(program),
+                relative_prefix,
+                receipt,
+                &package_interfaces,
+                validation,
+            )
+            .map_err(compiler_evidence_failure)?;
         timing.advance("stage_inputs");
         let operation = program.validation().inventory.as_ref();
         let inputs = continuation.stage_inputs(

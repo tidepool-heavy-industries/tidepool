@@ -1903,28 +1903,45 @@ impl InventoryOperation {
         bytes: &[u8],
         max_bytes: usize,
     ) -> Result<ciborium::value::Value, ParseError> {
+        self.decode_value_with_work(bytes, max_bytes)
+            .map(|(value, _)| value)
+    }
+
+    // Measure only this parse. Other consumers may charge the same inventory
+    // concurrently, so public cumulative observations cannot establish cost.
+    fn measure_parse<T>(
+        &self,
+        parse: impl FnOnce(&mut OperationBudget) -> Result<T, ParseError>,
+    ) -> Result<(T, usize), ParseError> {
+        self.with_budget(|budget| {
+            let before = budget.remaining();
+            let result = parse(budget)?;
+            Ok((result, before - budget.remaining()))
+        })
+    }
+
+    /// Return the exact charge to replay when reusing this decode under the same limits.
+    pub fn decode_value_with_work(
+        &self,
+        bytes: &[u8],
+        max_bytes: usize,
+    ) -> Result<(ciborium::value::Value, usize), ParseError> {
         let limits = DecodeLimits {
             max_bytes,
             ..self.limits.program
         };
-        let mut budget = self
-            .budget
-            .lock()
-            .map_err(|_| ParseError::LimitExceeded("accounting owner"))?;
-        codec::decode_value(bytes, limits, &mut *budget)
+        self.measure_parse(|budget| codec::decode_value(bytes, limits, budget))
     }
 
-    /// Parse a neutral group using this operation's cumulative admission budget.
-    pub fn parse_projected_group(
+    /// Return the exact charge to replay under the same requirements and limits.
+    pub fn parse_projected_group_with_work(
         &self,
         bytes: &[u8],
         requirements: &ProgramRequirements,
-    ) -> Result<ProjectedGroup, ParseError> {
-        let mut budget = self
-            .budget
-            .lock()
-            .map_err(|_| ParseError::LimitExceeded("accounting owner"))?;
-        parse_projected_group_with_budget(bytes, requirements, self.limits.program, &mut budget)
+    ) -> Result<(ProjectedGroup, usize), ParseError> {
+        self.measure_parse(|budget| {
+            parse_projected_group_with_budget(bytes, requirements, self.limits.program, budget)
+        })
     }
 
     pub fn parse_module_products(
