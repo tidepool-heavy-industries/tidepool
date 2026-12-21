@@ -11317,6 +11317,174 @@ mod answer_tests {
     }
 
     #[test]
+    fn world_selected_source_receipt_reuses_only_matching_slot_evidence() {
+        use crate::declaration_context::WorldDependencyBase;
+        use ciborium::value::Value;
+        use serde_json::json;
+        use tidepool_repr::execution_schema::{InventoryDecodeLimits, InventoryOperation};
+
+        let captured = sources(b"first", b"second");
+        let operation = InventoryOperation::new(Default::default());
+        let aliases = [PathBuf::from("/retired/z"), PathBuf::from("/retired/a")];
+        let domain = WorldSourcePathDomain::new(&captured, &aliases, &operation).unwrap();
+        let directory = WorldOutputDirectory::open(Arc::new(tempfile::tempdir().unwrap())).unwrap();
+        let namespace = Path::new("stage-0");
+        std::fs::create_dir(directory.owner.path().join(namespace)).unwrap();
+        let document = json!({
+            "version":4, "cache_safe":true, "selection_complete":true,
+            "sources":[{"path":"0/Module.hs","sha256":world_hex(&world_digest(b"first"))}],
+            "modules":[{"unit":"main","module":"Module","boot":false,"source":"0/Module.hs",
+                "imports":[{"qualifier":"none","module":"Missing","boot":false,"selected":null}],"product":"interface_only"}],
+            "resolutions":[
+                {"qualifier":"none","module":"Module","boot":false,"selected":"0/Module.hs","candidates":["0/Module.hs"]},
+                {"qualifier":"none","module":"Missing","boot":false,"selected":null,
+                    "candidates":["0/Missing.hs","0/Missing.lhs","0/Missing.hsig","0/Missing.lhsig",
+                                  "1/Missing.hs","1/Missing.lhs","1/Missing.hsig","1/Missing.lhsig"]}
+            ],
+            "packages":["Missing"]
+        });
+        let acquire = |doc: &serde_json::Value, offer: Option<&WorldFileOffer>| {
+            let bytes = serde_json::to_vec(doc).unwrap();
+            let digest = world_digest(&bytes);
+            let path = namespace.join(format!("{}.selected.cbor", world_hex(&digest)));
+            let physical = directory.owner.path().join(&path);
+            if offer.is_none() {
+                std::fs::write(&physical, &bytes).unwrap();
+            } else {
+                assert!(!physical.exists());
+            }
+            let mut files = BTreeMap::new();
+            let mut validation = crate::recovery_artifacts::PackageInterfaceValidation::default();
+            capture_world_output(
+                &directory,
+                path.clone(),
+                digest,
+                offer.map(|pin| (pin, bytes.len() as u64)),
+                &mut files,
+                &mut validation,
+            )
+            .unwrap();
+            let descriptor = world_array(vec![
+                world_text("TPCWSELECT1"),
+                world_blob(digest),
+                Value::Integer((bytes.len() as u64).into()),
+                world_blob(captured.seal()),
+            ]);
+            (descriptor, BTreeMap::from([(path, digest)]), files)
+        };
+        let (descriptor, common, cold) = acquire(&document, None);
+        let parse = |desc: &Value,
+                     files: &BTreeMap<PathBuf, WorldOutputFile>,
+                     domain: &WorldSourcePathDomain<'_>| {
+            WorldDependencyBase::resolve_selected(
+                desc, namespace, 64, &common, files, domain, &operation,
+            )
+        };
+        let start = operation.work_usage().unwrap().0;
+        let parsed = parse(&descriptor, &cold, &domain).unwrap();
+        let work = operation.work_usage().unwrap().0 - start;
+        assert!(!parsed.matches_fresh_domain(&domain));
+        let selected = parsed.selected_evidence(&domain).unwrap();
+        assert_eq!(selected.sources[0].path, aliases[0].join("Module.hs"));
+        assert_eq!(
+            selected.resolutions[1].candidates[4],
+            aliases[1].join("Missing.hs")
+        );
+        let (name, file) = cold.first_key_value().unwrap();
+        let allowance = file.offer_cost() + parsed.retention_cost();
+        let offer = WorldFileOffer::from_stage(namespace, &cold, &[], allowance);
+        let limited = WorldFileOffer::from_stage(namespace, &cold, &[], allowance - 1);
+        assert!(limited.0[file.sha256()].dependency_base.get().is_none());
+        std::fs::remove_file(directory.owner.path().join(name)).unwrap();
+        let (_, _, hot) = acquire(&document, Some(&offer));
+        let start = operation.work_usage().unwrap().0;
+        let reused = parse(&descriptor, &hot, &domain).unwrap();
+        assert_eq!(operation.work_usage().unwrap().0 - start, work);
+        assert!(Arc::ptr_eq(&parsed, &reused));
+        let moved = [PathBuf::from("/moved/z"), PathBuf::from("/moved/a")];
+        let receiving = WorldSourcePathDomain::new(&captured, &moved, &operation).unwrap();
+        assert!(reused.selected_evidence(&receiving).is_err());
+        let relocated = parse(&descriptor, &hot, &receiving).unwrap();
+        assert_eq!(
+            relocated.selected_evidence(&receiving).unwrap().modules[0].source,
+            moved[0].join("Module.hs")
+        );
+        let other = sources(b"changed", b"second");
+        let changed = WorldSourcePathDomain::new(&other, &aliases, &operation).unwrap();
+        assert!(parse(&descriptor, &hot, &changed).is_err());
+        assert!(parse(&descriptor, &BTreeMap::new(), &domain).is_err());
+        assert!(parse(&world_text("legacy JSON"), &hot, &domain).is_err());
+        assert!(WorldDependencyBase::resolve_selected(
+            &descriptor,
+            Path::new("stage-1"),
+            64,
+            &common,
+            &hot,
+            &domain,
+            &operation
+        )
+        .is_err());
+        assert!(WorldDependencyBase::resolve_selected(
+            &descriptor,
+            namespace,
+            usize::MAX,
+            &common,
+            &hot,
+            &domain,
+            &operation
+        )
+        .is_err());
+        let exhausted = InventoryOperation::new(InventoryDecodeLimits {
+            max_work: 0,
+            ..Default::default()
+        });
+        assert!(WorldDependencyBase::resolve_selected(
+            &descriptor,
+            namespace,
+            64,
+            &common,
+            &hot,
+            &domain,
+            &exhausted
+        )
+        .is_err());
+        for (slot, replacement) in [
+            (0, world_text("TPCWDEPS1")),
+            (1, world_blob([4; 32])),
+            (2, Value::Integer(1u64.into())),
+            (3, world_blob([5; 32])),
+        ] {
+            let mut fields = descriptor.as_array().unwrap().to_vec();
+            fields[slot] = replacement;
+            assert!(parse(&world_array(fields), &hot, &domain).is_err());
+        }
+        // Give each forged search its own correct file seal and current
+        // descriptor. These refusals depend on the decoded row contents.
+        for (pointer, replacement) in [
+            ("/cache_safe", json!(false)),
+            ("/selection_complete", json!(false)),
+            ("/modules/0/source", json!("@generated-source")),
+            ("/modules/0/imports/0/selected", json!("@generated-source")),
+            ("/sources/0/path", json!("2/Module.hs")),
+            ("/resolutions/1/candidates/1", json!("1/../Missing.hs")),
+            ("/resolutions/1/candidates/1", json!("1/Module.hs")),
+            ("/resolutions/1/candidates/1", json!("1/Missing.lhs")),
+            ("/resolutions/1/candidates", json!(["0/Missing.hs"])),
+        ] {
+            let mut forged = document.clone();
+            *forged.pointer_mut(pointer).unwrap() = replacement;
+            let (desc, named, files) = acquire(&forged, None);
+            assert!(
+                WorldDependencyBase::resolve_selected(
+                    &desc, namespace, 64, &named, &files, &domain, &operation
+                )
+                .is_err(),
+                "{pointer}"
+            );
+        }
+    }
+
+    #[test]
     fn world_dependency_descriptor_rebinds_verified_rows_after_alias_retirement() {
         use crate::cache::CompletedSourceEvidence;
         use crate::declaration_context::WorldDependencyDescriptor;
@@ -11405,6 +11573,7 @@ mod answer_tests {
             );
         }
         let (evidence, base) = descriptor().resolve(&file, &domain, &operation).unwrap();
+        assert!(base.selected_evidence(&domain).is_err());
         let namespace = Path::new("stage-0");
         let captured_files =
             BTreeMap::from([(namespace.join(descriptor().base_name()), file.clone())]);
