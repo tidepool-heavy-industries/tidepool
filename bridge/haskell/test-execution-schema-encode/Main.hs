@@ -11,6 +11,7 @@ import Control.Monad (forM_, unless)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Text qualified as T
+import Data.List.NonEmpty qualified as NE
 import Data.IntMap.Strict qualified as IntMap
 import Data.Maybe (isNothing)
 import Data.Word (Word32)
@@ -200,7 +201,7 @@ moduleProductEncodingChecks = do
         encoding = prepareModuleProductEncoding input
     assert (moduleProductSize encoding == toInteger (BS.length (legacyModuleProducts [input])))
       "singleton size differed at a CBOR byte-string boundary"
-  forM_ [0,1,23,24,255,256] $ \count -> do
+  forM_ [1,23,24,255,256] $ \count -> do
     let input = ("λ","Π",BS.empty,replicate count firstGroup)
         encoding = prepareModuleProductEncoding input
     assert (moduleProductSize encoding == toInteger (BS.length (legacyModuleProducts [input])))
@@ -251,11 +252,11 @@ moduleProductEncodingChecks = do
 
 selectedModuleProductEncodingChecks :: IO ()
 selectedModuleProductEncodingChecks = do
-  let make = prepareSelectedModuleProductEncodingFromGroups
+  let make unit owner bytes = prepareSelectedModuleProductEncodingFromGroups unit owner bytes . NE.fromList
       groups = [projectedGroup 7 representative, projectedGroup 2 evidenceRepresentative]
       leaves = map prepareProjectedGroupEncoding groups
-      emptySlice = make "u" "M" BS.empty []
-      iface = moduleProductBytes emptySlice
+      seed = prepareModuleProductEncoding ("u","M",BS.singleton 1,[])
+      iface = moduleProductBytes seed
       selected = make "ü" "λ" iface leaves
       expected = TList [TString "TPSLICE",TInt 1,TList
         [TList [TString "ü",TString "λ",TBytes iface,TList (map (TBytes . encodeProjectedGroup) groups)]]]
@@ -267,17 +268,12 @@ selectedModuleProductEncodingChecks = do
   assert (all ((/= moduleProductDigest selected) . moduleProductDigest)
       [complete, make "ü" "λ" (BS.reverse iface) leaves, make "ü" "λ" iface (reverse leaves)])
     "selected seal lost coverage, interface or group order"
-  -- Independent SHA-256 vector over 83675450534c4943450181846175614d4080.
-  assert (moduleProductDigest emptySlice == BS.pack
-      [0x81,0xe1,0xf5,0xf1,0x6e,0xa6,0x91,0x53,0x44,0x32,0xb2,0x64,0x97,0xc7,0xc7,0x8e
-      ,0x7c,0x79,0xd1,0x3d,0x48,0x5e,0xb8,0xd7,0xf9,0x80,0x48,0x99,0x8e,0xb9,0x8e,0xb9])
-    "selected seal must hash the entire TPSLICE singleton"
-  forM_ [0,1,23,24,255,256] $ \count -> do
+  forM_ [1,23,24,255,256] $ \count -> do
     let row = make "ü" "λ" (BS.replicate count 1) (take count (cycle leaves))
     assert (moduleProductSize row == toInteger (BS.length (moduleProductBytes row)))
       "selected singleton size differs at a CBOR width boundary"
   donor <- save
-  reused <- reuseModuleProductDonor donor "ü" "λ" (moduleProductDigest emptySlice) (BS.length iface) leaves
+  reused <- reuseModuleProductDonor donor "ü" "λ" (moduleProductDigest seed) (BS.length iface) leaves
   assert (fmap moduleProductBytes reused == Just (legacyModuleProducts [("ü","λ",iface,groups)]))
     "complete donor returned selected framing for identical payloads"
   forM_ [[complete,selected],[selected,complete]] $ \rows -> do

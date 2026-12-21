@@ -61,14 +61,48 @@ supply a subsequent offer. Ordinary archives retain their self-contained
 TPMOD1 inventory. [World row resolution](../tidepool/repr/src/execution_schema/world_modules.rs)
 owns transfer validation and accounting.
 
+A standalone executable item keeps its whole scaffold. Each fresh support
+module contributes the original STG groups reached through lowered globals.
+The worklist follows new edges until it has visited every reachable group.
+It keeps recursive groups intact and assigns ordinals before filtering.
+Retained generations terminate the walk. Imported and recovered owners,
+declarations and multi-item cells keep their existing coverage rules.
+
+Admission resolves each newly projected input against the issuing selection.
+A stored input keeps its generation, World reference, source group or package
+evidence. Replaying it never resolves the name again against a later scope.
+Certification can fill in a missing package witness on a fresh edge. A HOME
+binding that conflicts with that classification causes a refusal.
+
+The compiler caches forced group evidence under the exact prepared body and
+projection context. Reusing a source version can still add groups. On success
+the worklist publishes that growth for the versions it actually acquired.
+A later cell can reuse a subset or request more groups. A whole-module
+request still enumerates the original roster and projects missing groups.
+This cache affects compilation cost only. Each cell certifies its own
+selection and each live closure keeps its issued references.
+
+The matched worker and host use **TPSLICE 1** for a selected support
+singleton. It has the TPMOD 1 row layout with a distinct header and a
+nonempty ordered list of TPGRP 2 bodies. The manifest digest covers that
+header. The reader checks the single executable stage, issuing source and
+fresh support owner even on an offered body hit. A selected row can grant
+individual groups through a checked closure. It cannot establish complete
+coverage, even after recovery or when it lists every available group.
+Ordinary inventories and candidate admission continue to require TPMOD.
+Existing TPMOD products keep their meaning. Older readers reject TPSLICE,
+so publish the compiler and host together under the matching producer.
+A later selection has its own seal.
+
 A World stage can separate a closed set of fresh support modules from its
 single fresh target. TPCERT15 names a digest and size for a support file in
 the same stage. Its group and witness indices are local to that file. The
 receiving stage binds each support row to its current manifest and dependency
 evidence. The support version context covers the ordered support certificate,
 native singleton seals and package sidecar seals. The target retains the full
-World, plan, admission, stage and producer context. TPCERT14 remains the full
-path for ineligible stages. Transfer choices leave the logical receipt intact.
+World, plan, admission, stage and producer context. TPCERT14 carries the
+inline witnesses for other stages. Both forms can carry selected support.
+Transfer choices leave the logical receipt intact.
 
 Decoded tables carry no authority. After successful program admission the
 World can retain one generation of immutable Original facts. Reacquisition

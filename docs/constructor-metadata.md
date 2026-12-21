@@ -35,6 +35,7 @@ family symbols. Regenerate internal artifacts from an authorized producer.
 | Haskell `ExecutionEncode` / repr projected-group codec | TPGRP 2 | Previously 1; embedded declaration and type grammar changes; old group headers refuse |
 | Haskell `ExecutionEncode` / repr finite type-graph codec | TypeGraph 2 | Previously 1; declaration identities retain versions; old graph headers refuse |
 | Haskell `ExecutionEncode` / repr module-product reader | TPMOD 1 | Outer grammar contains opaque group bytes; inner TPGRP 2 and prepared schema 19 admission rejects obsolete groups |
+| Haskell `ExecutionEncode` / World singleton reader | TPSLICE 1 | Selected fresh support uses the same TPGRP 2 grammar and original ordinals. The authenticated singleton header distinguishes it from a complete module during transfer and recovery. |
 | Repr type graph / enclosing commitment owners | Evidence/content domain v2 | Previously v1; explicit framing includes version tag, ABI bytes and constructor family identity |
 | `NativeOriginalCensus` / native original reader | TPHOMEOWNERS 5 unchanged | Binder/global identities are term-only SymbolIdentity; embedded prepared/metadata bytes retain strict inner admission |
 | Module candidates / candidate reader | TPMCAN 10 unchanged | Candidate binders/global identities are term-only; execution graph descriptors are opaque |

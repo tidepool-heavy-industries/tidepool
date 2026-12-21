@@ -37,13 +37,15 @@ whole-product assumptions these changes must retire together.
 
 ## Why these seams
 
-The current GHC completion observer schedules preparation before all targets
-and declaration obligations are known. The request certifies whole Originals
-to learn which binders the target can import. The linker's eventual selection
-is too late to save that work. Caching the transfer already saves most warm
-pack bytes. B moves demand ahead of preparation. C carries immutable checked
-results through the receiving World and avoids repeating work on unrelated
-owners. Each improvement must reduce real work at its consumer.
+For a single executable item the [World worklist](../../bridge/haskell/src/Tidepool/CompilerProducts.hs)
+can follow lowered globals from the scaffold and certify only the reached
+groups of fresh support. The [wire contract](../../docs/compiler-work-map.md)
+preserves that coverage through transfer and recovery. GHC still prepares
+the STG roster for each reached owner. Selected bytes still contribute to
+the module seal, so overlapping selections can have different certificates.
+B2 moves demand ahead of whole-module preparation. B3 and C1 must support
+adding groups under a stable original without changing earlier references.
+Multi-item cells and recovered owners still exercise the whole-owner path.
 
 The smallest useful deployment is one matched compiler and host passing a
 cold declaration, two disjoint first demands, cancellation and recovery.

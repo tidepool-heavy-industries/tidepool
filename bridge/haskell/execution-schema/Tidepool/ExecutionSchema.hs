@@ -367,7 +367,7 @@ data NativeInputRow owner = NativeInputRow
   , recordedInputSignature :: !(Maybe Signature)
   , recordedInputEvaluation :: !EvaluationGuarantee
   , recordedInputOwner :: !owner
-  } deriving (Eq, Ord)
+  } deriving (Eq, Ord, Functor, Foldable, Traversable)
 
 type GlobalWitnessFor reference = NativeInputRow (WitnessOwnerFor reference)
 

@@ -105,7 +105,7 @@ import Tidepool.ExecutionProjection
   , rawOriginalProductOwner
   , OriginalProjectionCache, newOriginalProjectionCache, originalProjectionRowOwner, originalProjectionRowRetention, projectCachedOriginalHomeModuleProducts
   , lookupCachedOriginalHomeModuleProducts, lookupCachedOriginalWithTops, projectCachedOriginalWithTops
-  , rawOriginalProductDemands, beginSupportSelection, extendSupportSelection, selectedSupportProducts
+  , rawOriginalProductDemands, beginSupportSelection, extendSupportSelection, finishSupportSelection
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
   , RawModuleProducts, preparedRootIdentity
@@ -1014,24 +1014,23 @@ sealAdmittedNativeInventory prepared context finalized homeIndex products = do
     backingIdentity _ (NativeInventory.HistoricalHomeGroupBacking identity _) = Right (Right identity)
     backingIdentity _ (NativeInventory.PriorHomeGroupBacking _ group) =
       Right (Right (NativeInventory.certifiedNativeGroupBacking group))
-    classify selected row = do
-      owner <- case Execution.recordedInputOwner row of
-        Just generation -> Right (NativeInventory.RetainedGenerationInput generation)
-        Nothing -> case Map.lookup identity selected of
-          Just (NativeInventory.NativeHomeBinding key) -> Right (NativeInventory.HomeGroupInput key)
-          Just (NativeInventory.NativeWorldBinding reference) -> Right (NativeInventory.WorldOriginalInput reference)
-          Nothing | symbolUnit identity `Set.member` homeUnits -> Left (NativeInventoryMissingHomeBinding identity)
-          Nothing -> Right (NativeInventory.ExternalPackageInput NativeInventory.UnresolvedPackageDemand)
-      pure row {Execution.recordedInputOwner=owner}
-      where identity = Execution.recordedInputIdentity row
-    recordedWitness row = do
-      owner <- case Execution.recordedInputOwner row of
-        Execution.SourceOwner unit name version ordinal -> NativeInventory.HomeGroupInput <$> nativeKey (unit,name,version,ordinal)
-        Execution.RetainedOwner generation -> Right (NativeInventory.RetainedGenerationInput (Execution.Generation generation))
-        Execution.OriginalBindingOwner reference -> Right (NativeInventory.WorldOriginalInput reference)
-        Execution.PackageOwner unit name seal -> NativeInventory.ExternalPackageInput . NativeInventory.CertifiedPackageEvidence
-          . NativeInventory.CertifiedPackageOwner (Execution.ModuleOwnerKey unit name) <$> shape (Execution.parseSha256Hex seal)
-      pure row {Execution.recordedInputOwner=owner}
+    classify selected row = traverse resolve row
+      where
+        identity = Execution.recordedInputIdentity row
+        resolve original = case original of
+          Just generation -> Right (NativeInventory.RetainedGenerationInput generation)
+          Nothing -> case Map.lookup identity selected of
+            Just (NativeInventory.NativeHomeBinding key) -> Right (NativeInventory.HomeGroupInput key)
+            Just (NativeInventory.NativeWorldBinding reference) -> Right (NativeInventory.WorldOriginalInput reference)
+            Nothing | symbolUnit identity `Set.member` homeUnits -> Left (NativeInventoryMissingHomeBinding identity)
+            Nothing -> Right (NativeInventory.ExternalPackageInput NativeInventory.UnresolvedPackageDemand)
+    recordedWitness = traverse restore
+    restore owner = case owner of
+      Execution.SourceOwner unit name version ordinal -> NativeInventory.HomeGroupInput <$> nativeKey (unit,name,version,ordinal)
+      Execution.RetainedOwner generation -> Right (NativeInventory.RetainedGenerationInput (Execution.Generation generation))
+      Execution.OriginalBindingOwner reference -> Right (NativeInventory.WorldOriginalInput reference)
+      Execution.PackageOwner unit name seal -> NativeInventory.ExternalPackageInput . NativeInventory.CertifiedPackageEvidence
+        . NativeInventory.CertifiedPackageOwner (Execution.ModuleOwnerKey unit name) <$> shape (Execution.parseSha256Hex seal)
 
 capturePreparedFinalization :: OriginalInterfaceArtifacts -> FilePath
   -> PreparedPipelineResult -> Set.Set (String,String) -> IO FinalizedModuleArtifacts
@@ -1300,6 +1299,9 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         (hit,result) <- timeTaskDetailPhase timing "prepared_graph" "raw_projection_task_service" reuse Nothing
           (TaskOwner (pmModule prepared) versionStamp Nothing WholeModuleTask) $
           projectCachedOriginalWithTops basis completedRaw env selected context prepared
+        record version hit result
+        pure result
+      record version hit result = do
         report RawProjection (if hit then ReuseHit else ReuseMiss)
           (if hit then Matched else Recovery) version (if hit then Just 0 else Nothing)
         observeRawOriginalGroupWork timing reuse
@@ -1307,7 +1309,6 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         unless hit (report RawProjection ReuseWork Recovery version Nothing)
         atomicModifyIORef' workRef (\(projected,hits) ->
           (if hit then (projected,hits + 1) else (projected + 1,hits),()))
-        pure result
       start roots initial = do
         -- Even a declaration with no runtime exports needs its checking
         -- module until a source can be issued with empty native coverage.
@@ -1321,26 +1322,31 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         let raw = indexedOriginalRaw row
         modifyIORef' modulesRef (Map.insert (pmModule (indexedOriginalModule row)) row)
         modifyIORef' knownRef (`Set.union` indexedOriginalSymbols row)
-        let owner = rawOriginalProductOwner raw
-        admitted <- readIORef admittedRef
-        case beginSupportSelection raw of
-          Just selection | standalone, Set.notMember owner sourceOwners, Map.notMember owner admitted -> do
-            modifyIORef' supportRef (Map.insert owner selection)
-            requested <- Map.findWithDefault Set.empty owner <$> readIORef requestedRef
-            visit owner requested
-          _ -> ensure owner (rawOriginalProductDemands raw)
+        ensure (rawOriginalProductOwner raw) (rawOriginalProductDemands raw)
+      incorporate (Left row) = completed row
+      incorporate (Right (prepared,selection)) = do
+        let owner = pmModule prepared
+        modifyIORef' supportRef (Map.insert owner (prepared,selection))
+        requested <- Map.findWithDefault Set.empty owner <$> readIORef requestedRef
+        visit owner requested
       -- Record expansion before following edges so cycles and requests that
       -- arrive while a body is in flight both reach the same fixed point.
       visit owner requested = do
         selections <- readIORef supportRef
-        forM_ (Map.lookup owner selections) $ \selection -> do
+        forM_ (Map.lookup owner selections) $ \(prepared,selection) -> do
           let (updated,imports) = extendSupportSelection requested selection
-          modifyIORef' supportRef (Map.insert owner updated)
+          modifyIORef' supportRef (Map.insert owner (prepared,updated))
           unless (Set.null imports) (ensure owner imports)
       ensure producer requested = do
+        -- A loaded roster only deduplicates acquisition. It cannot resolve
+        -- competing historical generations for a newly reached binder.
+        let reached = Set.difference requested external
+        forM_ sourceInputs $ \inputs -> withPreparedWorldStageInputs inputs $ \_ facts _ ->
+          forM_ (worldCellDependencyBasis facts) $ \basis ->
+            requireUnambiguousDependencySymbols basis reached
         when standalone $ do
           let byOwner = Map.fromListWith Set.union
-                [(owner,Set.singleton identity) | identity <- Set.toList (Set.difference requested external)
+                [(owner,Set.singleton identity) | identity <- Set.toList reached
                   , let owner = symbolOwner identity
                   , toUnitId (moduleUnit owner) `Set.member` hsc_all_home_unit_ids env
                   , owner `Set.notMember` sourceOwners]
@@ -1356,11 +1362,10 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
                 , toUnitId (moduleUnit owner) `Set.member` hsc_all_home_unit_ids env
                 , owner `Set.notMember` sourceOwners
                 , Map.notMember owner modules, owner `Set.notMember` attempted]
-        forM_ sourceInputs $ \inputs -> withPreparedWorldStageInputs inputs $ \_ facts _ ->
-          forM_ (worldCellDependencyBasis facts) $ \basis ->
-            requireUnambiguousDependencySymbols basis missing
         modifyIORef' attemptedRef (`Set.union` Map.keysSet pending)
-        let siblings = Map.unions (frozenSiblings : map (pmSitedSiblings . indexedOriginalModule) (Map.elems modules))
+        support <- readIORef supportRef
+        let loaded = Map.union (Map.map indexedOriginalModule modules) (Map.map fst support)
+            siblings = Map.unions (frozenSiblings : map pmSitedSiblings (Map.elems loaded))
         acquired <- fmap (Map.fromList . mapMaybe id) $ forM (Map.toAscList pending) $ \(owner,binders) -> do
           original <- acquireOriginal siblings owner producer binders
           let version = ownerVersion interfaces owner
@@ -1409,9 +1414,14 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
                   (if observation == PreparedBodyDisabled then CacheDisabled else Recovery)
                   (ownerVersion selected owner) Nothing
               _ -> pure ()
-            row <- lower selected original
+            selection <- if standalone && Map.notMember owner allAdmitted
+              then beginSupportSelection basis completedRaw env selected context original
+              else pure Nothing
+            row <- case selection of
+              Nothing -> Left <$> lower selected original
+              Just plan -> pure (Right (original,plan))
             pure (row,remember))
-          (\_ (row,remember) -> remember >> completed row) tasks
+          (\_ (row,remember) -> remember >> incorporate row) tasks
         pure ()
       observe prepared = lower interfaces prepared >> pure ()
       complete prepared = do
@@ -1419,13 +1429,15 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         raw <- maybe (fail "native completion has no worker-published original projection") pure captured
         completed raw
       finish = do
-        rows <- Map.elems <$> readIORef modulesRef
-        selections <- readIORef supportRef
-        let (homeIndex,assembled) = assembleOriginalHomeIndex rows
+        completeRows <- readIORef modulesRef
+        supportRows <- readIORef supportRef >>= Map.traverseWithKey (\owner (_,selection) -> do
+          (hit,row) <- finishSupportSelection selection
+          record (ownerVersion interfaces owner) hit row
+          pure row)
+        let rows = Map.elems (Map.union completeRows supportRows)
+            (homeIndex,assembled) = assembleOriginalHomeIndex rows
             modules = indexedHomeModules homeIndex
-            raw = [maybe original selectedSupportProducts
-                    (Map.lookup (rawOriginalProductOwner original) selections)
-                  | row <- rows, let original = indexedOriginalRaw row]
+            raw = map indexedOriginalRaw rows
         emitCount timing "original_indexed_module_rosters" (fromIntegral assembled)
         unless (sourceOwners `Set.isSubsetOf` Set.fromList (map pmModule modules))
           (fail "original product settlement still has queued source owners")

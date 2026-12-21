@@ -4944,52 +4944,77 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   facts <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner packet
   let identity = worldInputsIdentity facts
   directory <- canonicalizePath work
-  withRootedCompilerEnvironment directory $ withQuietStdout $
-    withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
-      ready <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packet))
-      reference <- case ready of
-        ExactInputsReady _ realization _ -> pure realization
-        other -> fail ("selection fixture could not acquire its World: " ++ show other)
-      let issue label statements = do
-            let output = work </> label
-                recipe = WorldCellRecipe (unlines statements) template []
-                planRequest = WorldCellPlanRequest identity reference recipe Nothing (output </> "plan.cbor")
-            createDirectory output
-            planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
-            plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
-              >=> finishCompletion) runBoundWorldCellPlan
-            let slots = zip [0..] (zipWith (\generation _ -> PlannedBind generation) [41..] statements)
-                question = WorldCellPrepareRequest identity reference recipe Nothing plan
-                  (BS.replicate 32 9) 17 slots output (output </> "prepared.cbor") [] []
-            args <- decodeWorldArgs [WorldCellPrepare question]
-            (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
-              >=> finishCompletion) $ \request -> do
-                completed <- prepareWorldCell request >>= either (fail . ((label ++ " refused: ") ++) . show) pure
-                unless (length completed == 1) (fail "expected one executable stage")
-                mapM_ (commitPreparedWorldDependencies request) completed
-            products <- readUnofferedWorldProducts (output </> "stage-0")
-            case [(coverage,iface,groups)
-                  | (coverage,_,TList [TString "main",TString "Selection",TBytes iface,TList groups]) <- products] of
-              [(coverage,iface,groups)] -> (,,) coverage iface <$> traverse readGroup groups
-              _ -> fail (label ++ " lacks its unique support owner")
-          entry = "let answer = Selection.supportEntry True"
-          sibling = "let otherAnswer = Selection.independent False"
-      (selected,iface,reached) <- issue "selected" [entry]
-      (whole,wholeIface,allRows) <- issue "complete" [entry,sibling]
-      (later,laterIface,other) <- issue "later" [sibling]
-      unless (selected == SelectedWorldGroups && whole == CompleteWorldModule && later == SelectedWorldGroups
-          && iface == wholeIface && laterIface == wholeIface)
-        (fail "standalone and multi-slot World products lost their coverage or defining interface")
-      let check names actual = do
-            let wanted = [row | row@(_,binders,_) <- allRows, any (`elem` names) binders]
-                ordinals = [ordinal | (ordinal,_,_) <- wanted]
-            unless (sort (concat [binders | (_,binders,_) <- wanted]) == sort names
-                && length (nub ordinals) == length names && actual == wanted)
-              (fail ("selected HOME groups differ from complete original ordinals or TPGRP bytes for "
-                ++ show names ++ "; actual=" ++ show [(n,bs) | (n,bs,_) <- actual]
-                ++ "; available=" ++ show [(n,bs) | (n,bs,_) <- allRows]))
-      check ["supportEntry","supportLeaf"] reached
-      check ["independent"] other
+  let runHistory requests = withRootedCompilerEnvironment directory $ withQuietStdout $
+          withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
+            ready <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packet))
+            reference <- case ready of
+              ExactInputsReady _ realization _ -> pure realization
+              other -> fail ("selection fixture could not acquire its World: " ++ show other)
+            let issue label statements = do
+                  let output = work </> label
+                      recipe = WorldCellRecipe (unlines statements) template []
+                      planRequest = WorldCellPlanRequest identity reference recipe Nothing (output </> "plan.cbor")
+                  createDirectory output
+                  planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
+                  plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs)
+                    >=> finishCompletion) runBoundWorldCellPlan
+                  let slots = zip [0..] (zipWith (\generation _ -> PlannedBind generation) [41..] statements)
+                      question = WorldCellPrepareRequest identity reference recipe Nothing plan
+                        (BS.replicate 32 9) 17 slots output (output </> "prepared.cbor") [] []
+                  args <- decodeWorldArgs [WorldCellPrepare question]
+                  (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args)
+                    >=> finishCompletion) $ \request -> do
+                      completed <- prepareWorldCell request >>= either (fail . ((label ++ " refused: ") ++) . show) pure
+                      unless (length completed == 1) (fail "expected one executable stage")
+                      mapM_ (commitPreparedWorldDependencies request) completed
+                  products <- readUnofferedWorldProducts (output </> "stage-0")
+                  case [(coverage,iface,groups)
+                        | (coverage,_,TList [TString "main",TString "Selection",TBytes iface,TList groups]) <- products] of
+                    [(coverage,iface,groups)] -> (,,) coverage iface <$> traverse readGroup groups
+                    _ -> fail (label ++ " lacks its unique support owner")
+                hits = "original_raw_cache_hits"
+                projected = "original_support_new_groups"
+            forM requests $ \(label,statements,expectedHits,newGroups) -> do
+              (result,counts,diagnostics) <- captureDiagnosticsWithCounters [(hits,1),(projected,1)] (issue label statements)
+              -- Each recipe has a new scaffold. Only the support owner
+              -- can hit, and it must satisfy the entire current demand.
+              unless (capturedDiagnosticCounterValues counts hits == Just [expectedHits]
+                  && capturedDiagnosticCounterValues counts projected == Just newGroups) $ do
+                hPutStrLn stderr diagnostics
+                fail ("unexpected projection reuse while preparing " ++ label)
+              pure result
+      entry = "let answer = Selection.supportEntry True"
+      sibling = "let otherAnswer = Selection.independent False"
+      both = "let paired = Selection.supportEntry (Selection.independent False)"
+  -- Compute the oracle in a separate compiler to avoid sharing any of
+  -- the selected evidence with the eager projection under comparison.
+  [complete@(_,wholeIface,allRows)] <- runHistory [("oracle",[entry,sibling],0,[])]
+  [first,joint,otherOnly,expanded,afterComplete] <- runHistory
+    [("first",[entry],0,[2]),("grow",[both],0,[1]),("later",[sibling],1,[0])
+    ,("complete",[entry,sibling],0,[]),("after-complete",[entry],1,[])]
+  [reverseFirst,reverseJoint,reverseOther] <- runHistory
+    [("reverse",[sibling],0,[1]),("reverse-grow",[both],0,[2]),("reverse-later",[entry],1,[0])]
+  unless (complete == expanded && first == afterComplete && first == reverseOther
+      && otherOnly == reverseFirst && joint == reverseJoint)
+    (fail "HOME selection changed with demand order or worker history")
+  let (whole,_,_) = complete
+      (_,_,reached) = first
+      (_,_,paired) = joint
+      (_,_,other) = otherOnly
+  unless (whole == CompleteWorldModule && all (\(coverage,iface,_) ->
+      coverage == SelectedWorldGroups && iface == wholeIface) [first,joint,otherOnly])
+    (fail "standalone and multi-slot World products lost their coverage or defining interface")
+  let check names actual = do
+        let wanted = [row | row@(_,binders,_) <- allRows, any (`elem` names) binders]
+            ordinals = [ordinal | (ordinal,_,_) <- wanted]
+        unless (sort (concat [binders | (_,binders,_) <- wanted]) == sort names
+            && length (nub ordinals) == length names && actual == wanted)
+          (fail ("selected HOME groups differ from complete original ordinals or TPGRP bytes for "
+            ++ show names ++ "; actual=" ++ show [(n,bs) | (n,bs,_) <- actual]
+            ++ "; available=" ++ show [(n,bs) | (n,bs,_) <- allRows]))
+  check ["supportEntry","supportLeaf"] reached
+  check ["independent"] other
+  check ["supportEntry","supportLeaf","independent"] paired
   where
     readGroup (TBytes bytes) = case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
       Right (rest,TList (TString "TPGRP":TInt 2:TInt ordinal:TList binders:_))

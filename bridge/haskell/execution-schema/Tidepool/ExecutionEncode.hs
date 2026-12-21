@@ -23,6 +23,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Builder (word64BE, toLazyByteString)
 import Data.ByteString.Lazy qualified as BL
 import Data.Foldable (fold)
+import Data.List.NonEmpty qualified as NE
 import Data.List (mapAccumL, foldl')
 import Data.IntMap.Strict qualified as IntMap
 import Data.Sequence (Seq, (|>))
@@ -149,8 +150,9 @@ prepareModuleProductEncodingFromGroups = prepareFramedModuleProduct CompleteModu
 -- | Selected World HOME support is issued directly from the ordered groups.
 -- Complete module donors always retain their original TPMOD framing.
 prepareSelectedModuleProductEncodingFromGroups
-  :: Text -> Text -> ByteString -> [ProjectedGroupEncoding] -> ModuleProductEncoding
-prepareSelectedModuleProductEncodingFromGroups = prepareFramedModuleProduct SelectedModuleFrame
+  :: Text -> Text -> ByteString -> NE.NonEmpty ProjectedGroupEncoding -> ModuleProductEncoding
+prepareSelectedModuleProductEncodingFromGroups unit owner interface =
+  prepareFramedModuleProduct SelectedModuleFrame unit owner interface . NE.toList
 
 prepareFramedModuleProduct
   :: ModuleProductFrame -> Text -> Text -> ByteString -> [ProjectedGroupEncoding] -> ModuleProductEncoding

@@ -2365,7 +2365,10 @@ committedCanonicalSibling cache policy current = case
 
 data WorldCompletedDependencies = WorldCompletedDependencies WorldDependencyPolicy WorldModuleVersions !WorldCanonicalRecovery
 
-data WorldDependencyAdditions = WorldDependencyAdditions !WorldModuleVersions !WorldCanonicalRecovery
+-- A source can keep its exact installed version and still acquire new
+-- projections. Keep eligible hits private until the worklist demands them.
+data WorldDependencyAdditions = WorldDependencyAdditions
+  !WorldModuleVersions !WorldCanonicalRecovery !(Map.Map Module CompletedModuleVersion)
 
 data WorldDependencyAttempt = WorldDependencyAttempt
   String IssuedWorldRealization WorldDependencyPolicy (Map.Map FilePath WorldHomeSource)
@@ -2460,22 +2463,25 @@ stageHeldWorldDependencies executor
         , not (isReservedSessionModuleName (moduleNameString (ms_mod_name summary)))
         , Just physical <- [normalise <$> ml_hs_file (ms_location summary)]
         , Just source <- [Map.lookup physical paths]]
-      eligible = Map.filter ((`Map.member` sourceOwners) . payloadOwner . gmePayload)
-        (admittedSourceMemoSnapshot variant final snapshot)
+      eligible = Map.fromList
+        [(owner,entry) | entry <- Map.elems (admittedSourceMemoSnapshot variant final snapshot)
+        , let owner = payloadOwner (gmePayload entry), Map.member owner sourceOwners]
       -- The normal cycle already validated each selected source version before
       -- entering the working memo. Only captured source owners can be added;
       -- private value aliases and earlier checking targets have no such row.
-      selectedEntries =
-        [entry | entry <- Map.elems eligible
-        , let owner = payloadOwner (gmePayload entry)
-        , let validity = gmeValidity entry
-        , let previousVersion = do
-                bySelection <- Map.lookup owner previous
-                byValidity <- Map.lookup (memoSelectionKey validity) bySelection
-                Map.lookup validity byValidity
-        , maybe True (\node -> gmeCycle (completedModuleEntry node) /= gmeCycle entry
-            || completedModuleEpoch node /= epoch) previousVersion]
-  additions <- Map.fromListWith Map.union <$> forM selectedEntries (\entry -> do
+      classify entry =
+        let owner = payloadOwner (gmePayload entry)
+            validity = gmeValidity entry
+            previousVersion = do
+              bySelection <- Map.lookup owner previous
+              byValidity <- Map.lookup (memoSelectionKey validity) bySelection
+              Map.lookup validity byValidity
+        in case previousVersion of
+          Just node | gmeCycle (completedModuleEntry node) == gmeCycle entry
+                    , completedModuleEpoch node == epoch -> Left node
+          _ -> Right entry
+      (reusable,fresh) = Map.mapEither classify eligible
+  additions <- Map.fromListWith Map.union <$> forM (Map.elems fresh) (\entry -> do
     let owner = payloadOwner (gmePayload entry)
         validity = gmeValidity entry
         products = maybe [] pure (payloadProduct (gmePayload entry))
@@ -2483,7 +2489,7 @@ stageHeldWorldDependencies executor
     pure (owner,Map.singleton (memoSelectionKey validity) (Map.singleton validity node)))
   evictCompilerRecovery recovery (== target)
   _ <- evaluate (Map.size additions)
-  pending <- newIORef (Just (WorldDependencyAdditions additions emptyWorldCanonicalRecovery))
+  pending <- newIORef (Just (WorldDependencyAdditions additions emptyWorldCanonicalRecovery reusable))
   pure (PendingWorldDependencies executor identity reference policy canonicalRecovery recovery packageOwner pending)
 
 -- Borrowing a successful private stage does not consume its eventual
@@ -2497,7 +2503,7 @@ borrowHeldWorldDependencies executor facts reference previous
   unless (sameCompilerExecutor executor issued && identity == worldInputsIdentity facts
       && worldRealizationText realization == reference) (throwIO WorldCellCorrupt)
   requireCompilerExecutorOpen executor
-  WorldDependencyAdditions additions recovery <- readIORef pending >>= maybe (throwIO CheckedPurposeMismatch) pure
+  WorldDependencyAdditions additions recovery _ <- readIORef pending >>= maybe (throwIO CheckedPurposeMismatch) pure
   (retained,oldRecovery) <- case previous of
     Nothing -> pure (Map.empty,emptyWorldCanonicalRecovery)
     Just (WorldPrivateCompletion _ (WorldCompletedDependencies old selected known) _ _ _ _)
@@ -2528,8 +2534,8 @@ sealWorldCanonicalRecovery (PendingWorldDependencies _ _ _ _ _ recovery _ pendin
   let additions = WorldCanonicalRecovery (Map.fromList
         [(version,selectHomeRecoverySlice (compilerPackagePreparation recovery) snapshot (originalVersionOwner version)) | version <- selected])
   actual <- readIORef pending >>= maybe (throwIO CheckedPurposeMismatch) pure
-  let WorldDependencyAdditions sources known = actual
-  writeIORef pending (Just (WorldDependencyAdditions sources (mergeWorldCanonicalRecovery additions known)))
+  let WorldDependencyAdditions sources known _ = actual
+  writeIORef pending (Just (WorldDependencyAdditions sources (mergeWorldCanonicalRecovery additions known) Map.empty))
 
 inheritWorldCanonicalRecovery :: OriginalReceiver -> WorldCanonicalCandidates -> RecoveryWorkspace -> OriginalVersion -> IO ()
 inheritWorldCanonicalRecovery receiver (WorldCanonicalCandidates (WorldCanonicalRecovery roots) (WorldCanonicalRecovery sibling)) current version =
@@ -2573,7 +2579,7 @@ commitHeldWorldDependencies (PendingWorldDependencies _ identity reference polic
       Just (WorldCompletedDependencies selected retained recovery)
         | selected == policy -> pure (retained,recovery)
         | otherwise -> throwIO WorldCellCorrupt
-    WorldDependencyAdditions additions recovery <- readIORef pending
+    WorldDependencyAdditions additions recovery _ <- readIORef pending
       >>= maybe (throwIO CheckedPurposeMismatch) pure
     snapshot <- freezeRecoverySnapshot workspace
     publishPackages <- preparePackageRecoveryPublication packageOwner workspace
@@ -8721,7 +8727,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                         CachedObservation _ entry
                           | name `Set.member` reusableOwners
                           , Just product' <- payloadProduct (gmePayload entry) ->
-                              Just (ReusableSourceBody (productPrepared product'))
+                              Just (ReusableSourceBody (gmeValidity entry) (productPrepared product'))
                           | otherwise -> Just (fresh (payloadLoaded summary (gmePayload entry)))
                         HydratedObservation{} -> Nothing
                         CanonicalObservation{} -> Nothing
@@ -10231,14 +10237,14 @@ issueWorldProductIdentity facts question stage completion = do
 -- Recipes share the same frozen site and sibling evidence as the scaffold.
 -- Only the issuing stage may acquire one, before dispatch to a lowering worker.
 data DeferredSourceBody
-  = ReusableSourceBody PreparedModule
+  = ReusableSourceBody MemoValidity PreparedModule
   | DeferredSourceBody MemoValidity PreparedBodyReuse (IO PreparedModuleTask)
 
 acquireCompiledWorldSourceBody :: CompiledWorldStage -> Module
   -> IO (Maybe (PreparedBodyReuse, IO (PreparedModule, IO ())))
 acquireCompiledWorldSourceBody stage owner = withCompiledWorldStage stage $ \prepared completion ->
   forM (Map.lookup owner (ownedPprDeferredSources prepared)) $ \body -> case body of
-    ReusableSourceBody value -> pure (PreparedBodyReused,pure (value,pure ()))
+    ReusableSourceBody validity value -> pure (PreparedBodyReused,pure (value,remember completion validity value))
     DeferredSourceBody validity reuse acquire -> do
       task <- acquire
       pure (reuse,do
@@ -10257,9 +10263,13 @@ acquireCompiledWorldSourceBody stage owner = withCompiledWorldStage stage $ \pre
               in node {completedModuleEntry=entry,completedModuleProducts=[product']}
             ExecutableProduct{} -> node
       unless (pmModule value == owner) (throwIO WorldCellCorrupt)
-      WorldDependencyAdditions sources canonical <- readIORef pending >>= maybe (throwIO CheckedPurposeMismatch) pure
-      let promoted = Map.adjust (Map.adjust (Map.adjust promote validity) (memoSelectionKey validity)) owner sources
-      writeIORef pending (Just (WorldDependencyAdditions promoted canonical))
+      WorldDependencyAdditions sources canonical reusable <- readIORef pending >>= maybe (throwIO CheckedPurposeMismatch) pure
+      let selection = memoSelectionKey validity
+          promoted = case Map.lookup owner reusable of
+            Just node | gmeValidity (completedModuleEntry node) == validity ->
+              Map.insert owner (Map.singleton selection (Map.singleton validity node)) sources
+            _ -> Map.adjust (Map.adjust (Map.adjust promote validity) selection) owner sources
+      writeIORef pending (Just (WorldDependencyAdditions promoted canonical reusable))
 
 withCompiledWorldStage :: CompiledWorldStage -> (PreparedPipelineResult -> WorldCompilerCompletion -> IO a) -> IO a
 withCompiledWorldStage (CompiledWorldStage prepared completion _ _ _ guard _) use = guard >> use prepared completion

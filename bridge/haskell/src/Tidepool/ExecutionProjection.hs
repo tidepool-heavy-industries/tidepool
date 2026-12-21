@@ -29,7 +29,7 @@ module Tidepool.ExecutionProjection
   , IndexedOriginal, indexedOriginalModule, indexedOriginalRaw, indexedOriginalSymbols
   , assembleOriginalHomeIndex, forceHomeNames
   , rawOriginalProductOwner, rawOriginalProductBinders, rawOriginalProductDemands
-  , SupportSelection, beginSupportSelection, extendSupportSelection, selectedSupportProducts
+  , beginSupportSelection, extendSupportSelection, finishSupportSelection
   , rawProjectionObservation, observeRawOriginalGroupWork
   , settleOriginalHomeModuleProducts, settleOriginalHomeModuleProductsWithoutOwners
   , SettledModuleGroups, settledModuleProductRows, encodeSettledModuleProduct
@@ -77,6 +77,7 @@ import Crypto.Hash.SHA256 qualified as SHA256
 import Data.ByteString qualified as BS
 import Data.IntMap.Strict qualified as IntMap
 import Data.IntMap.Lazy qualified as LazyIntMap
+import Data.List.NonEmpty qualified as NE
 import Data.List (mapAccumL)
 import Data.Foldable (toList)
 import Data.Sequence (Seq, (|>))
@@ -460,6 +461,7 @@ type ReboundGroups = Map Word32 ([SymbolIdentity], ProjectedGroupEvidence)
 data OriginalProjectionResult
   = CompleteProjection RawModuleProducts !ModuleTops
   | SiblingProjection !ReboundGroups
+  | SupportProjection !ReboundGroups !ModuleTops
 
 type OriginalProjectionAlternatives = OrderedAlternatives Int OriginalProjectionEntry
 
@@ -474,8 +476,13 @@ sameOriginalProjectionKey
 -- Stable-name hashes narrow physical candidates only. Collisions still check
 -- the complete physical, source-selection and projection-authority key.
 singletonOriginalProjection :: OriginalProjectionEntry -> OriginalProjectionAlternatives
-singletonOriginalProjection entry@(OriginalProjectionEntry body _ _ _ _ _ _ _ _) =
-  singletonOrderedAlternative (Just (hashStableName body)) entry
+singletonOriginalProjection entry@(OriginalProjectionEntry body names symbols tops context homes interface eligibility _) =
+  -- Detach every key, including rejected and empty projections. A suspended
+  -- lookup can otherwise keep the issuing HscEnv or input basis alive.
+  names `seq` symbols `seq` tops `seq` homes `seq` interface `seq` eligibility `seq`
+    projectionCurrentOriginals context `seq` projectionRetainedGenerations context `seq`
+    length (projectionAuxiliaryRoots context) `seq`
+    singletonOrderedAlternative (Just (hashStableName body)) entry
 
 mergeOriginalProjectionAlternatives :: OriginalProjectionAlternatives
   -> OriginalProjectionAlternatives -> OriginalProjectionAlternatives
@@ -681,6 +688,7 @@ projectCachedOriginalWithTops basis cache@(OriginalProjectionCache _ entries) en
   case hit of
     Just (CompleteProjection raw index,tops) -> pure (True,IndexedOriginal prepared raw tops index)
     Just (SiblingProjection groups,_) -> project groups
+    Just (SupportProjection groups _,_) -> project groups
     Nothing -> project Map.empty
  where
   project reusable = do
@@ -703,7 +711,7 @@ projectCachedOriginalWithTops basis cache@(OriginalProjectionCache _ entries) en
         emitCount enabled "original_rebound_group_hits" (fromIntegral (length
           [() | (ordinal,_,Right _) <- groups, Map.member ordinal reusable]))
       _ -> pure ()
-    modifyMVar_ entries (pure . Map.insertWith mergeOriginalProjectionAlternatives owner
+    modifyMVar_ entries (evaluate . Map.insertWith mergeOriginalProjectionAlternatives owner
       (singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops normalized homes hasInterface
         (() <$ homeModuleProjectionScope basis owner) (CompleteProjection raw index))))
     pure (False,IndexedOriginal prepared raw tops index)
@@ -724,10 +732,11 @@ projectRawOriginalHomeModuleProducts basis env interfaces suppliedContext prepar
   let (inputs,context) = originalProjectionBasis basis suppliedContext prepared
   in projectOriginalHomeModuleInputs basis env interfaces context inputs (WholeModuleProjection Map.empty)
 
--- Selected groups have no complete module census. They cannot enter the
--- original cache or settlement, even when every requested ordinal succeeds.
+-- Only whole projections can satisfy complete-module requests. A demand
+-- roster indexes the same original ordinals but leaves each result suspended.
 data OriginalProjectionRequest result where
   WholeModuleProjection :: ReboundGroups -> OriginalProjectionRequest RawModuleProducts
+  SupportRoster :: OriginalProjectionRequest (Maybe [SupportGroup])
   SelectedHomeGroups :: Set Word32 -> OriginalProjectionRequest (Either ProjectionError [ProjectedGroupEvidence])
 
 projectSelectedOriginalHomeGroups :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
@@ -743,6 +752,10 @@ projectOriginalHomeModuleInputs basis env interfaces context inputs request = ca
     Left reason -> RejectedOriginalModule owner reason
     Right (Just purpose) -> OriginalModuleSemantics WholeOriginal owner (lower purpose reusable Nothing)
     Right Nothing -> ExecutableModuleSemantics owner executable) Nothing
+  SupportRoster -> case original of
+    Right (Just purpose) -> Just (projectGroups IndependentGroups purpose context Map.empty
+      (projectionInputTopIdentities inputs) id prepared Nothing)
+    _ -> Nothing
   SelectedHomeGroups ordinals -> do
     purpose <- original >>= maybe (Left (InvalidPreparedRepresentation
       "selected HOME groups require complete source and a matching home interface")) Right
@@ -901,27 +914,73 @@ rawOriginalProductDemands raw = Set.unions
   [groupDemands evidence | outcomes <- maybe [] pure (rawOriginalProductGroups raw)
     , (_, _, Right evidence) <- outcomes]
 
--- The worker cache retains the complete projection. Requests own just the
--- reached groups, keyed by their original ordinals (including failures).
+-- A selection is local to the worklist. Only forced evidence crosses into
+-- the existing projection cache, never the lazy roster or its environment.
 type SupportGroup = (Word32, [SymbolIdentity], Either ProjectionError ProjectedGroupEvidence)
-data SupportSelection = SupportSelection !Module !(Map SymbolIdentity SupportGroup) !(Map Word32 SupportGroup)
+data SupportSelection = SupportSelection
+  (SymbolIdentity -> Maybe SupportGroup)
+  !(Map Word32 SupportGroup)
+  (Map Word32 SupportGroup -> IO (Bool, IndexedOriginal))
 
-beginSupportSelection :: RawModuleProducts -> Maybe SupportSelection
-beginSupportSelection (RawModuleProducts (OriginalModuleSemantics WholeOriginal owner groups) _) =
-  Just (SupportSelection owner (Map.fromList
-    [(binder,group) | group@(_,binders,_) <- groups, binder <- binders]) Map.empty)
-beginSupportSelection _ = Nothing
+beginSupportSelection :: StageNativeInputBasis -> OriginalProjectionCache -> HscEnv
+  -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule -> IO (Maybe SupportSelection)
+beginSupportSelection basis cache@(OriginalProjectionCache _ entries) env interfaces context prepared = do
+  previous <- lookupOriginalProjection basis cache env interfaces context prepared
+  let (inputs,normalized) = originalProjectionBasis basis context prepared
+      owner = pmModule prepared
+      homes = hsc_all_home_unit_ids env
+      byBinder groups = Map.fromList
+        [(binder,group) | group@(_,binders,_) <- groups, binder <- binders]
+      (saved,index,tops) = case previous of
+        Just (SupportProjection groups roster,symbols) -> (groups,roster,symbols)
+        _ -> (Map.empty,detachModuleTops inputs,projectionInputTopSymbols inputs)
+      reuse = byBinder [(ordinal,binders,Right evidence)
+        | (ordinal,(binders,evidence)) <- Map.toList saved]
+      publish groups = do
+        let added = Map.difference groups saved
+            hit = Map.null added
+            raw values token = RawModuleProducts (OriginalModuleSemantics SelectedOriginal owner (Map.elems values)) token
+        enabled <- readTimingEnabled
+        emitCount enabled "original_support_new_groups" (fromIntegral (Map.size added))
+        observation <- if hit then pure Nothing else newProjectionObservation enabled
+        unless hit $ do
+          _ <- forceRawModuleProducts (raw added observation)
+          identity <- evaluate prepared >>= makeStableName
+          let !available = Map.union saved (Map.fromList
+                [(ordinal,(binders,evidence)) | (ordinal,binders,Right evidence) <- Map.elems added])
+              names = projectionInputReferencedNames inputs
+              symbols = projectionInputReferencedSymbols inputs
+          _ <- evaluate index
+          modifyMVar_ entries (evaluate . Map.insertWith mergeOriginalProjectionAlternatives owner
+            (singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops normalized homes True
+              (Right ()) (SupportProjection available index))))
+        let token = if Map.size groups == Map.size added then observation else Nothing
+        pure (hit,IndexedOriginal prepared (raw groups token) tops index)
+  case previous of
+    Just (CompleteProjection raw roster,symbols) -> pure $ do
+      groups <- rawOriginalProductGroups raw
+      let complete = byBinder groups
+          select reached = pure (True,IndexedOriginal prepared
+            (RawModuleProducts (OriginalModuleSemantics SelectedOriginal owner (Map.elems reached))
+              (rawProjectionObservation raw)) symbols roster)
+      pure (SupportSelection (\binder -> Map.lookup binder complete) Map.empty select)
+    _ -> pure $ do
+      groups <- projectOriginalHomeModuleInputs basis env interfaces normalized inputs SupportRoster
+      let fresh = byBinder groups
+          lookupGroup binder = case Map.lookup binder reuse of
+            Just group -> Just group
+            Nothing -> Map.lookup binder fresh
+      pure (SupportSelection lookupGroup Map.empty publish)
 
 extendSupportSelection :: Set SymbolIdentity -> SupportSelection -> (SupportSelection, Set SymbolIdentity)
-extendSupportSelection requested (SupportSelection owner index reached) =
+extendSupportSelection requested (SupportSelection resolve reached finish) =
   let added = Map.fromList [(ordinal,group) | symbol <- Set.toList requested
-        , Just group@(ordinal,_,_) <- [Map.lookup symbol index], Map.notMember ordinal reached]
-  in (SupportSelection owner index (Map.union reached added),
+        , Just group@(ordinal,_,_) <- [resolve symbol], Map.notMember ordinal reached]
+  in (SupportSelection resolve (Map.union reached added) finish,
        Set.unions [groupDemands evidence | (_,_,Right evidence) <- Map.elems added])
 
-selectedSupportProducts :: SupportSelection -> RawModuleProducts
-selectedSupportProducts (SupportSelection owner _ groups) =
-  RawModuleProducts (OriginalModuleSemantics SelectedOriginal owner (Map.elems groups)) Nothing
+finishSupportSelection :: SupportSelection -> IO (Bool,IndexedOriginal)
+finishSupportSelection (SupportSelection _ reached finish) = finish reached
 
 -- Settlement runs only after queued/running work and completion-driven demand
 -- are empty. Native cycles are ordinary identity edges, never scheduling gates.
@@ -1028,24 +1087,23 @@ preparedModuleProductEncodings products =
   [(owner, maybe [] settledEncodings <$> outcome) | (owner,outcome) <- settledModuleProductRows products]
 
 -- Constructed exclusively from the settlement that selected these groups.
-data SettledModuleGroups = SettledModuleGroups Module (Maybe RawModuleProducts) [ProjectedGroupEvidence]
+data SettledModuleGroups = SettledModuleGroups Module (Maybe RawModuleProducts) (NE.NonEmpty ProjectedGroupEvidence)
 
 settledEncodings :: SettledModuleGroups -> [ProjectedGroupEncoding]
-settledEncodings (SettledModuleGroups _ _ groups) = map projectedGroupEncoding groups
+settledEncodings (SettledModuleGroups _ _ groups) = map projectedGroupEncoding (NE.toList groups)
 
 settledModuleProductRows :: PreparedModuleProducts -> [(Module, Either ProjectionError (Maybe SettledModuleGroups))]
 settledModuleProductRows (PreparedModuleProducts outcomes) =
   [(owner, select owner origin <$> outcome) | (owner,outcome,_,origin) <- outcomes]
   where
-    select _ _ [] = Nothing
-    select owner origin groups = Just (SettledModuleGroups owner origin groups)
+    select owner origin = fmap (SettledModuleGroups owner origin) . NE.nonEmpty
 
 encodeSettledModuleProduct :: Maybe OriginalProjectionCache -> SettledModuleGroups -> ArtifactBytes
   -> IO (Bool, ModuleProductEncoding, IO ())
-encodeSettledModuleProduct cache selected@(SettledModuleGroups owner origin _) interface =
+encodeSettledModuleProduct cache (SettledModuleGroups owner origin evidence) interface =
   case (cache,origin) of
     (_,Just (RawModuleProducts (OriginalModuleSemantics SelectedOriginal _ _) _)) ->
-      pure (False,prepareSelectedModuleProductEncodingFromGroups unit name bytes groups,pure ())
+      pure (False,prepareSelectedModuleProductEncodingFromGroups unit name bytes encoded,pure ())
     (Just (OriginalProjectionCache (Just inputs) _), Just raw) -> do
       token <- evaluate raw >>= makeStableName
       previous <- lookupModuleRowDonor inputs key token
@@ -1066,7 +1124,8 @@ encodeSettledModuleProduct cache selected@(SettledModuleGroups owner origin _) i
     name = Text.pack (moduleNameString (moduleName owner))
     key = (unit,name)
     bytes = artifactBytes interface
-    groups = settledEncodings selected
+    encoded = fmap projectedGroupEncoding evidence
+    groups = NE.toList encoded
 
 preparedModuleProductOmissions :: PreparedModuleProducts
   -> [(Module, [OriginalGroupOmission])]
@@ -1134,7 +1193,7 @@ preparedModuleProductGroupMetadata products selected = do
     | SettledModuleGroups owner _ groups <- selected
     , let unit = Text.pack (unitString (moduleUnit owner))
           name = Text.pack (moduleNameString (moduleName owner))
-    , evidence <- groups ]
+    , evidence <- NE.toList groups ]
 
 -- | Find every projected original group that transitively imports an
 -- unavailable original binder. Dependency edges are identities emitted by
@@ -1204,8 +1263,21 @@ projectPreparedModuleGroupResultsFor purpose context prepared selection =
 projectPreparedModuleGroupResultsWithIdentities :: ProjectionPurpose -> ProjectionContext -> ReboundGroups
   -> VarEnv SymbolIdentity -> (Word32 -> Word32) -> PreparedModule -> Maybe (Set Word32)
   -> [(Word32, [SymbolIdentity], Either ProjectionError ProjectedGroupEvidence)]
-projectPreparedModuleGroupResultsWithIdentities purpose context inherited identities codeOrdinal prepared selection =
-  snd (mapAccumL projectNext emptyReplyRecipeCache surviving)
+projectPreparedModuleGroupResultsWithIdentities = projectGroups ShareReplyRecipes
+
+data GroupProjection = ShareReplyRecipes | IndependentGroups
+
+projectGroups :: GroupProjection -> ProjectionPurpose -> ProjectionContext -> ReboundGroups
+  -> VarEnv SymbolIdentity -> (Word32 -> Word32) -> PreparedModule -> Maybe (Set Word32)
+  -> [SupportGroup]
+projectGroups strategy purpose context inherited identities codeOrdinal prepared selection =
+  case strategy of
+    ShareReplyRecipes -> snd (mapAccumL projectNext emptyReplyRecipeCache surviving)
+    -- Threading the recipe cache through an on-demand roster would force
+    -- every preceding projection when looking up a late ordinal.
+    IndependentGroups ->
+      [(ordinal,groupBinderSymbols item,fst <$> projectOne emptyReplyRecipeCache ordinal item onlyGroup)
+      | (ordinal,item,onlyGroup) <- surviving]
   where
     -- The receiver's surviving list determines order and demand. Borrowed
     -- groups have no reply recipes, so the recipe accumulator stays local.

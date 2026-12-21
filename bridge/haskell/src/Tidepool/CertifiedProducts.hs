@@ -1861,15 +1861,19 @@ certifyEmittedInput env resolvePackage packageRef references binders homeModules
       in if local || Map.lookup identity binders == Just (unit,name,selected,index)
         then issued (SourceOwner unit name selected index)
         else pure (Left "emitted HOME input differs from the selected source group")
-    Inventory.ExternalPackageInput Inventory.UnresolvedPackageDemand ->
-      encodeGlobalWitness env resolvePackage packageRef references binders homeModules identity
-        (recordedInputRep row) (recordedInputSignature row)
-        (isGuaranteedEvaluated (recordedInputEvaluation row)) Nothing
+    -- Admission already fixed the edge kind. Certification can supply a
+    -- package witness or refuse the row, never redirect it to a HOME binder.
+    Inventory.ExternalPackageInput Inventory.UnresolvedPackageDemand
+      | Map.member identity references || Map.member identity binders ->
+          pure (Left "emitted package input conflicts with an admitted HOME binding")
+      | otherwise -> do
+          package <- externalPackageOwner env resolvePackage packageRef homeModules identity
+          pure ((<$ row) <$> package)
     Inventory.ExternalPackageInput Inventory.CertifiedPackageEvidence{} ->
       pure (Left "emitted input unexpectedly carries borrowed package evidence")
   where
     identity = recordedInputIdentity row
-    issued owner = pure (Right row { recordedInputOwner = owner })
+    issued owner = pure (Right (owner <$ row))
 
 at :: [a] -> Int -> Maybe a
 at _ index | index < 0 = Nothing
@@ -1902,14 +1906,18 @@ encodeGlobalWitness env resolvePackage packageRef references binders homeModules
     Nothing | Just reference <- Map.lookup identity references -> pure (Right (OriginalBindingOwner reference))
     Nothing -> case Map.lookup identity binders of
       Just (unit, name, version, ordinal) -> pure (Right (SourceOwner unit name version ordinal))
-      Nothing
-        | (symbolUnit identity, symbolModule identity) `Set.member` homeModules
-            || toUnitId (moduleUnit (symbolOwner identity)) `Set.member` hsc_all_home_unit_ids env ->
-            pure (Left ("external home global has no certified source group: " ++ show identity))
-        | otherwise -> packageOwner resolvePackage packageRef identity
+      Nothing -> externalPackageOwner env resolvePackage packageRef homeModules identity
   pure $ do
     owner <- selected
     Right (NativeInputRow identity rep signature (evaluationGuarantee evaluated) owner)
+
+externalPackageOwner :: HscEnv -> PackageWitnessResolver -> IORef [PackageWitness]
+  -> Set.Set (T.Text,T.Text) -> SymbolIdentity -> IO (Either String WitnessOwner)
+externalPackageOwner env resolvePackage packageRef homeModules identity
+  | (symbolUnit identity, symbolModule identity) `Set.member` homeModules
+      || toUnitId (moduleUnit (symbolOwner identity)) `Set.member` hsc_all_home_unit_ids env =
+      pure (Left ("external home global has no certified source group: " ++ show identity))
+  | otherwise = packageOwner resolvePackage packageRef identity
 
 symbolOwner :: SymbolIdentity -> Module
 symbolOwner identity = mkModule (stringToUnit (T.unpack (symbolUnit identity)))
