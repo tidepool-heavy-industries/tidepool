@@ -1919,13 +1919,10 @@ impl CertifiedSegmentOriginals {
             "certify_products",
         );
         let mut products = certify_products_with_support(
-            support.map(|(seal, count)| {
-                (
-                    program.support_facts(),
-                    &program.pending_support_facts,
-                    seal,
-                    count,
-                )
+            Some(WorldSupport {
+                previous: program.support_facts(),
+                pending: &program.pending_support_facts,
+                fresh: support,
             }),
             candidates,
             &receipt,
@@ -6995,7 +6992,10 @@ impl CertifiedSourceSelection {
         };
         let remaining = encoding
             .remaining
-            .saturating_sub(encoding.local.get().map_or(0, |l| l.work));
+            .saturating_sub(encoding.local.get().map_or(0, |l| {
+                l.work
+                    .saturating_add(l.graph.as_ref().map_or(0, |g| g.retained))
+            }));
         if encoding.base.get().is_some() || facts.frontier_bytes() > remaining {
             return Ok(());
         }
@@ -14745,7 +14745,7 @@ pub(crate) fn certify_products_with_validation(
 
 #[allow(clippy::too_many_arguments)]
 fn certify_products_with_support(
-    support: Option<(&SupportFacts, &SupportFacts, [u8; 32], usize)>,
+    world_support: Option<WorldSupport<'_>>,
     candidates: Option<&CandidateInventory>,
     receipt: &CertifiedReceipt,
     fresh_products: &ParsedModuleProducts,
@@ -14949,7 +14949,12 @@ fn certify_products_with_support(
     // The digest binds the whole closed graph, including the singleton and
     // package bytes for every local edge. The cell's own version still binds
     // its reservation, plan and stage. Neither digest grants source custody.
-    let support = support
+    let support = world_support
+        .and_then(|world| {
+            world
+                .fresh
+                .map(|(seal, count)| (world.previous, world.pending, seal, count))
+        })
         .map(|(prior, pending, seal, count)| -> CertResult<_> {
             use sha2::Digest;
             let mut digest = sha2::Sha256::new();
@@ -15739,7 +15744,7 @@ fn certify_products_with_support(
     let support_count = support.map_or(0, |(_, _, _, count)| count);
     let mut support_reuse = Vec::new();
     let mut support_encoding = None;
-    let mut support_work = 0;
+    let mut support_work = SupportWork::Fresh(0);
     if let Some((previous, _, context, count)) = support {
         let rows = module_bytes
             .get(..count)
@@ -15749,10 +15754,15 @@ fn certify_products_with_support(
                 rows,
                 &module_interfaces,
                 &completed_source,
-                &source_groups,
-                package_interfaces,
+                SupportCarriers {
+                    validation,
+                    owners: rows.iter().map(|row| &row.owner).collect(),
+                    sources: &source_groups,
+                    packages: package_interfaces,
+                    witnesses: &receipt.packages,
+                },
             )? {
-                validation.inventory.charge(generation.work)?;
+                validation.inventory.charge(generation.work.total())?;
                 support_encoding = Some(Arc::clone(&generation.encoding));
                 support_reuse = products;
             }
@@ -15829,7 +15839,7 @@ fn certify_products_with_support(
         }
         authenticated.push((module, start..groups.len()));
         if index + 1 == support_count {
-            support_work = validation.inventory.work_usage()?.0 - support_start;
+            support_work = SupportWork::Fresh(validation.inventory.work_usage()?.0 - support_start);
         }
     }
     let fresh_execution_owners: BTreeSet<_> = receipt
@@ -16024,6 +16034,46 @@ fn certify_products_with_support(
         captured_payload_root,
         &validation.inventory,
     );
+    // A retained receipt can interleave promoted modules with current
+    // targets. Establish membership from the normalized input edges and
+    // stable promoted owners, never from an assumed module order.
+    let partition = match (support, world_support) {
+        (Some((_, pending, context, count)), _) => {
+            Some((pending, context, (0..count).collect::<Vec<_>>()))
+        }
+        (None, Some(world)) if execution_graph.is_none() && sharing.0.is_empty() => {
+            let partition =
+                retained_support_partition(&authenticated, &groups, &promotion_versions);
+            if let Some((context, indices)) = &partition {
+                support_work = SupportWork::Retained(Vec::with_capacity(indices.len()));
+                if let Some(generation) =
+                    world
+                        .previous
+                        .lookup(context, indices.len(), &validation.inventory)
+                {
+                    if let Some(products) = generation.acquire_retained(
+                        indices,
+                        &authenticated,
+                        &groups,
+                        &inherited_module_interfaces,
+                        SupportCarriers {
+                            validation,
+                            owners: indices.iter().map(|&i| &authenticated[i].0.owner).collect(),
+                            sources: &source_groups,
+                            packages: package_interfaces,
+                            witnesses: &receipt.packages,
+                        },
+                    )? {
+                        support_encoding = Some(Arc::clone(&generation.encoding));
+                        support_work = generation.work.clone();
+                        support_reuse = products;
+                    }
+                }
+            }
+            partition.map(|(context, indices)| (world.pending, context, indices))
+        }
+        _ => None,
+    };
     let mut issuance_work = OriginalIssuanceWork::default();
     let issuance_start = validation.inventory.work_usage()?.0;
     let mut recovery_products: Vec<_> = authenticated
@@ -16031,13 +16081,23 @@ fn certify_products_with_support(
         .enumerate()
         .map(
             |(index, (MatchedModule { owner, receipt: accepted, interface, product_bytes, package_bytes, .. }, range))| {
-                if let Some(product) = support_reuse.get(index) {
+                let position = partition.as_ref().and_then(|(_, _, indices)| indices.binary_search(&index).ok());
+                if let Some((position, product)) = position.and_then(|i| support_reuse.get(i).map(|product| (i, product))) {
                     if execution_graph.is_some() {
                         return Err(CertificationError::Mismatch("World support replay eligibility"));
+                    }
+                    if let SupportWork::Retained(work) = &support_work {
+                        validation.inventory.charge(work[position])?;
+                        groups[range].clone_from_slice(&product.original_native().groups);
                     }
                     issuance_work.inherited_reuses += 1;
                     return Ok(product.clone());
                 }
+                let retained_start = if position.is_some() && accepted.origin == ProductOrigin::RetainedCore {
+                    Some(validation.inventory.work_usage()?.0)
+                } else {
+                    None
+                };
                 let origin = accepted.origin;
                 let source_sha = accepted.source_sha256;
                 let canonical_interface = current_module_interface(&owner, origin, candidates, &module_interfaces, &inherited_module_interfaces)?;
@@ -16113,8 +16173,16 @@ fn certify_products_with_support(
                     None => product,
                 };
                 let issued = retain_authenticated_original_native(product, original, witness, package_interfaces, validation)?;
-                if index + 1 == support_count {
-                    support_work += validation.inventory.work_usage()?.0 - issuance_start;
+                match &mut support_work {
+                    SupportWork::Fresh(work) if index + 1 == support_count => {
+                        *work += validation.inventory.work_usage()?.0 - issuance_start;
+                    }
+                    SupportWork::Retained(costs) => {
+                        if let Some(start) = retained_start {
+                            costs.push(validation.inventory.work_usage()?.0 - start);
+                        }
+                    }
+                    _ => {}
                 }
                 Ok(issued)
             },
@@ -16195,7 +16263,8 @@ fn certify_products_with_support(
         crate::host_work::HostWorkCounter::OriginalNativeProductByteCopy,
         issuance_work.copied_product_bytes,
     );
-    if let Some((_, pending, context, count)) = support {
+    if let Some((pending, context, indices)) = partition {
+        let count = indices.len();
         crate::host_work::record_host_work(
             crate::host_work::HostWorkCounter::WorldSupportProofModuleReuse,
             support_reuse.len() as u64,
@@ -16210,7 +16279,7 @@ fn certify_products_with_support(
         if support_reuse.is_empty() {
             support_encoding = pending.stage(
                 context,
-                &recovery_products[..count],
+                indices.iter().map(|&i| &recovery_products[i]),
                 support_work,
                 &validation.inventory,
             );
@@ -16218,7 +16287,8 @@ fn certify_products_with_support(
         // The split depends on certified membership, including on a cold
         // issue or when the World declines to retain this generation.
         let mut artifacts = BTreeSet::new();
-        for product in &recovery_products[..count] {
+        for index in indices {
+            let product = &recovery_products[index];
             artifacts.insert(groups.originals[product.owner()]);
             artifacts.insert(
                 crate::artifact_inventory::ArtifactEntry::canonical_artifact_id(
@@ -16272,6 +16342,7 @@ pub(crate) struct SupportEncoding {
 /// authenticated facts without retaining a physical acquisition.
 #[derive(Debug, Default)]
 pub(crate) struct LocalSupportClassification {
+    pub(crate) graph: Option<Arc<crate::artifact_inventory::CheckedSupportGraph>>,
     pub(crate) work: usize,
     pub(crate) originals: BTreeMap<
         crate::artifact_inventory::ArtifactId,
@@ -16285,11 +16356,79 @@ pub(crate) struct LocalSupportClassification {
     pub(crate) hits: std::sync::atomic::AtomicUsize,
 }
 
+#[derive(Clone, Copy)]
+struct WorldSupport<'a> {
+    previous: &'a SupportFacts,
+    pending: &'a SupportFacts,
+    fresh: Option<([u8; 32], usize)>,
+}
+
+#[derive(Clone)]
+enum SupportWork {
+    Fresh(usize),
+    // Normalization always runs for promoted Core. Replay only the cost of
+    // issuing each proof, at its original position among unrelated targets.
+    Retained(Vec<usize>),
+}
+
+impl SupportWork {
+    fn total(&self) -> usize {
+        match self {
+            Self::Fresh(cost) => *cost,
+            Self::Retained(costs) => costs.iter().copied().fold(0, usize::saturating_add),
+        }
+    }
+}
+
+type AuthenticatedModule<'a> = (MatchedModule<'a>, std::ops::Range<usize>);
+
+fn retained_support_partition(
+    rows: &[AuthenticatedModule<'_>],
+    groups: &[Arc<AuthenticatedOriginalGroup>],
+    promoted: &BTreeMap<(String, String), ModuleVersion>,
+) -> Option<([u8; 32], Vec<usize>)> {
+    if promoted.is_empty() {
+        return None;
+    }
+    let identities: BTreeSet<_> = promoted
+        .iter()
+        .map(|((unit, module), version)| (unit, module, version))
+        .collect();
+    let mut indices = Vec::with_capacity(promoted.len());
+    let mut digest = Sha256::new();
+    digest.update(b"Tidepool promoted World support v1\0");
+    for (index, (row, range)) in rows.iter().enumerate() {
+        if row.receipt.origin != ProductOrigin::RetainedCore {
+            continue;
+        }
+        for import in groups[range.clone()]
+            .iter()
+            .flat_map(|group| group.imports.iter())
+        {
+            match import {
+                ReceiptImportOwner::Package { .. } => {}
+                ReceiptImportOwner::Source {
+                    unit,
+                    module,
+                    module_version: Some(version),
+                    ..
+                } if identities.contains(&(unit, module, version)) => {}
+                _ => return None,
+            }
+        }
+        // Each promotion version commits to its canonical certificate,
+        // singleton, package sidecar and reachable nominal import graph.
+        digest.update(row.owner.module_version.0);
+        indices.push(index);
+    }
+    (indices.len() == promoted.len()).then(|| (digest.finalize().into(), indices))
+}
+
 struct SupportGeneration {
     encoding: Arc<SupportEncoding>,
     context: [u8; 32],
     limits: tidepool_repr::execution_schema::InventoryDecodeLimits,
-    work: usize,
+    work: SupportWork,
     facts: Vec<Arc<crate::recovery_artifacts::OriginalFacts>>,
 }
 
@@ -16312,17 +16451,18 @@ impl SupportFacts {
             .cloned()
     }
 
-    fn stage(
+    fn stage<'a>(
         &self,
         context: [u8; 32],
-        products: &[crate::recovery_artifacts::CertifiedRecoveryProduct],
-        work: usize,
+        products: impl IntoIterator<Item = &'a crate::recovery_artifacts::CertifiedRecoveryProduct>,
+        work: SupportWork,
         operation: &InventoryOperation,
     ) -> Option<Arc<SupportEncoding>> {
         // Mirror the World module donor's retention policy. Proof work already
         // includes native bytes, group metadata and encoded HOME certificates.
         // Include compiler and package backing held outside proof assembly.
-        let mut retained = work;
+        let mut retained = work.total();
+        let mut facts = Vec::new();
         let mut packages = BTreeSet::new();
         for product in products {
             let canonical = product.module_interface();
@@ -16346,6 +16486,7 @@ impl SupportFacts {
             if retained > 256 << 20 || product.execution_source().is_some() {
                 return None;
             }
+            facts.push(Arc::clone(product.facts()));
         }
         let encoding = Arc::new(SupportEncoding {
             local: Default::default(),
@@ -16357,10 +16498,7 @@ impl SupportFacts {
             context,
             limits: operation.limits(),
             work,
-            facts: products
-                .iter()
-                .map(|product| Arc::clone(product.facts()))
-                .collect(),
+            facts,
         });
         *self.0.lock().ok()? = Some(generation);
         Some(encoding)
@@ -16378,40 +16516,124 @@ impl SupportFacts {
     }
 }
 
+/// Exact current closure for replaying immutable HOME witnesses. The
+/// acquisition still supplies its own canonical carrier and source authority.
+struct SupportCarriers<'a> {
+    validation: &'a PackageInterfaceValidation,
+    owners: BTreeSet<&'a CachedHomeOwner>,
+    sources: &'a SourceGroupMap,
+    packages: &'a PackageInterfaceCustody,
+    witnesses: &'a BTreeMap<(String, String), PackageInterfaceWitness>,
+}
+
+impl SupportCarriers<'_> {
+    fn matches(&self, row: &MatchedModule<'_>, native: &OriginalNativeWitness) -> bool {
+        let [interface, body, imports, _] = &native.anchors;
+        row.owner == native.owner
+            && native.interface_requirements == row.receipt.interface_requirements
+            && body.as_ref() == row.product_bytes
+            && interface.as_ref() == row.interface
+            && imports.as_ref() == row.package_bytes
+            && native
+                .sources
+                .iter()
+                .all(|child| self.owners.contains(child))
+            && native.package_interfaces.iter().all(|(key, previous)| {
+                // HOME encodes the original issuer's witness path. Current
+                // custody authenticates the bytes after relocation. A different
+                // encoded length needs a fresh size check and work charge.
+                !self.sources.contains_module(&key.0, &key.1)
+                    && self.packages.get(key) == Some(previous)
+                    && self.validation.can_register_package_interface(
+                        &native.packages[key].selected_path,
+                        previous,
+                    )
+                    && self.witnesses.get(key).is_some_and(|current| {
+                        current.sha256 == *previous.sha256()
+                            && current.selected_path.to_str().is_some_and(|path| {
+                                path.len() == native.packages[key].selected_path.as_os_str().len()
+                            })
+                    })
+            })
+    }
+}
+
 impl SupportGeneration {
+    fn acquire_retained(
+        &self,
+        indices: &[usize],
+        rows: &[AuthenticatedModule<'_>],
+        groups: &[Arc<AuthenticatedOriginalGroup>],
+        interfaces: &[CertifiedModuleInterface],
+        carriers: SupportCarriers<'_>,
+    ) -> CertResult<Option<Vec<crate::recovery_artifacts::CertifiedRecoveryProduct>>> {
+        if !matches!(&self.work, SupportWork::Retained(costs) if costs.len() == indices.len())
+            || self.facts.len() != indices.len()
+        {
+            return Ok(None);
+        }
+        let mut acquired = Vec::with_capacity(indices.len());
+        for (index, facts) in indices.iter().zip(&self.facts) {
+            crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
+            let (row, range) = &rows[*index];
+            let native = facts.native();
+            // Equal singleton bytes authenticate the groups at these ordinals.
+            // Normalized imports and typed sites come from the current receipt.
+            if row.receipt.origin != ProductOrigin::RetainedCore
+                || !carriers.matches(row, native)
+                || native.groups.len() != range.len()
+                || native
+                    .groups
+                    .iter()
+                    .zip(&groups[range.clone()])
+                    .any(|(old, new)| {
+                        old.origin != ProductOrigin::RetainedCore
+                            || old.group().original_ordinal() != new.group().original_ordinal()
+                            || old.imports != new.imports
+                            || old.site_metadata != new.site_metadata
+                    })
+            {
+                return Ok(None);
+            }
+            let current = current_module_interface(
+                &row.owner,
+                ProductOrigin::RetainedCore,
+                None,
+                &[],
+                interfaces,
+            )?;
+            let Some(product) =
+                crate::recovery_artifacts::CertifiedRecoveryProduct::acquire_promoted_support(
+                    facts, current,
+                )
+            else {
+                return Ok(None);
+            };
+            acquired.push(product);
+        }
+        Ok(Some(acquired))
+    }
+
     fn acquire(
         &self,
         rows: &[MatchedModule<'_>],
         interfaces: &[CertifiedModuleInterface],
         source: &Arc<crate::cache::CompletedSourceEvidence>,
-        sources: &SourceGroupMap,
-        packages: &PackageInterfaceCustody,
+        carriers: SupportCarriers<'_>,
     ) -> CertResult<Option<Vec<crate::recovery_artifacts::CertifiedRecoveryProduct>>> {
-        if rows.len() != self.facts.len() {
+        if !matches!(self.work, SupportWork::Fresh(_)) || rows.len() != self.facts.len() {
             return Ok(None);
         }
         let mut acquired = Vec::with_capacity(rows.len());
         for (row, facts) in rows.iter().zip(&self.facts) {
             crate::host_work::checkpoint().map_err(CertificationError::Interrupted)?;
             let native = facts.native();
-            let [interface, body, imports, _] = &native.anchors;
             // Local indices, typed sites and every witness are bound to the
             // same authenticated support bytes. Also compare the current
             // carriers and reject package edges shadowed by a HOME owner.
             if row.receipt.origin != ProductOrigin::Fresh
-                || row.owner != native.owner
-                || native.interface_requirements != row.receipt.interface_requirements
+                || !carriers.matches(row, native)
                 || native.groups.len() != row.groups.len()
-                || body.as_ref() != row.product_bytes
-                || interface.as_ref() != row.interface
-                || imports.as_ref() != row.package_bytes
-                || native
-                    .sources
-                    .iter()
-                    .any(|child| !rows.iter().any(|r| r.owner == *child))
-                || native.package_interfaces.iter().any(|(key, previous)| {
-                    sources.contains_module(&key.0, &key.1) || packages.get(key) != Some(previous)
-                })
             {
                 return Ok(None);
             }
@@ -29584,13 +29806,25 @@ pub(crate) mod tests {
         );
         let products =
             recovered_witness_fixtures(&[children[0].clone(), children[1].clone(), parent]);
-        let encoding = Arc::new(SupportEncoding {
-            remaining: 256 << 20,
-            local: Default::default(),
-            base: Default::default(),
-        });
-        for (reverse, reuse_support) in [(false, false), (true, false), (false, true), (true, true)]
-        {
+        let encoding = || {
+            Arc::new(SupportEncoding {
+                remaining: 256 << 20,
+                local: Default::default(),
+                base: Default::default(),
+            })
+        };
+        let all = encoding();
+        let children_only = encoding();
+        let mut cold_graph = None;
+        let mut cold_work = 0;
+        for (reverse, reuse, mixed) in [
+            (false, None, false),
+            (true, None, false),
+            (false, Some(&all), false),
+            (true, Some(&all), false),
+            (false, Some(&children_only), true),
+            (true, Some(&children_only), true),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let context = Arc::new(
                 ExactDeclarationContext::new(&[], &[], vec![])
@@ -29688,6 +29922,16 @@ pub(crate) mod tests {
                 .cloned()
                 .unwrap();
             let inventory = output.inventory();
+            if let Some(encoding) = reuse {
+                selection.support = Some(Arc::new(SupportPartition {
+                    artifacts: produced
+                        .iter()
+                        .filter(|entry| !mixed || entry.descriptor.owner.module != "CohortParent")
+                        .map(|entry| entry.descriptor.id)
+                        .collect(),
+                    encoding: Some(Arc::clone(encoding)),
+                }));
+            }
             // An Original supplies its own canonical interface. The reverse
             // direction would let interface custody stand in for a producer.
             let canonical_only = produced.iter().step_by(2).cloned().collect();
@@ -29702,17 +29946,49 @@ pub(crate) mod tests {
                     "actual missing producer refusal: {missing:?}"
                 );
             }
-            if reuse_support {
-                selection.support = Some(Arc::new(SupportPartition {
-                    artifacts: produced.iter().map(|entry| entry.descriptor.id).collect(),
-                    encoding: Some(Arc::clone(&encoding)),
-                }));
+            if let Some(encoding) = reuse.filter(|_| !reverse) {
+                assert!(
+                    encoding.local.get().is_none(),
+                    "a refused stage published support"
+                );
             }
+            let baseline = if mixed {
+                inventory.empty_view()
+            } else {
+                output.clone()
+            };
             let expected: BTreeSet<_> = produced.iter().map(|entry| entry.descriptor.id).collect();
-            let supplied = if reverse { entries } else { produced };
-            let bound = inventory
-                .bind_segment(&output, supplied, &selection, &mut validation)
+            // Keep the producer roster identical across the graph cost comparison.
+            // The no-support control also exercises implicit canonical acquisition.
+            let supplied = if reverse && reuse.is_none() {
+                entries
+            } else {
+                produced
+            };
+            let before = validation.inventory.work_usage().unwrap().0;
+            let observed_work = crate::host_work::HostWorkObservation::new();
+            let bound = observed_work
+                .scope(|| inventory.bind_segment(&baseline, supplied, &selection, &mut validation))
                 .unwrap();
+            if reuse.is_some() {
+                let work = validation.inventory.work_usage().unwrap().0 - before;
+                if reverse {
+                    assert_eq!(work, cold_work, "reused graph changed logical work");
+                } else {
+                    cold_work = work;
+                }
+            }
+            let restored = observed_work
+                .snapshot()
+                .get(crate::host_work::HostWorkCounter::WorldSupportGraphGroupReuse);
+            assert_eq!(
+                restored,
+                match (reuse.is_some(), reverse, mixed) {
+                    (true, true, true) => 2,
+                    (true, true, false) => 3,
+                    _ => 0,
+                }
+            );
             let acquired: BTreeSet<_> = bound
                 .captured_stage()
                 .producer_certificates()
@@ -29720,9 +29996,10 @@ pub(crate) mod tests {
                 .map(|entry| entry.descriptor.id)
                 .collect();
             assert_eq!(acquired, expected);
-            if reuse_support {
+            if let Some(encoding) = reuse {
                 let local = encoding.local.get().expect("closed cohort was captured");
-                assert_eq!(local.rows.len(), 3);
+                assert_eq!(local.rows.len(), if mixed { 2 } else { 3 });
+                assert!(local.graph.is_some(), "closed graph retained");
                 assert_eq!(
                     local.hits.load(std::sync::atomic::Ordering::Relaxed),
                     usize::from(reverse)
@@ -29738,7 +30015,7 @@ pub(crate) mod tests {
                     bound.captured_stage().physical_cohort(),
                     observed,
                     None,
-                    Some(&output),
+                    Some(bound.captured_stage().issued_artifacts()),
                     &[],
                     &BTreeMap::new(),
                     &mut validation,
@@ -29749,6 +30026,15 @@ pub(crate) mod tests {
             {
                 let view = bound;
                 let graph = view.capture_graph_selection();
+                if reverse {
+                    assert_eq!(
+                        cold_graph.as_ref(),
+                        Some(&graph),
+                        "exact graph, including support scope and target ancestry"
+                    );
+                } else {
+                    cold_graph = Some(graph.clone());
+                }
                 assert_eq!(
                     graph.native_groups.len(),
                     3,
@@ -29778,9 +30064,9 @@ pub(crate) mod tests {
                         .find(|group| group.binding.artifact() == id && group.original_ordinal == 7)
                         .unwrap();
                     assert_eq!(
-                        child_group.binding.selection(),
-                        parent_group.binding.selection(),
-                        "same cohort needs no earlier child issuance"
+                        child_group.binding.selection() == parent_group.binding.selection(),
+                        !mixed,
+                        "only target-to-support edges cross the current cohort's scope boundary"
                     );
                     assert!(edges.contains(&&(
                         ArtifactBindingNode::Group(parent_group),
@@ -32506,6 +32792,23 @@ pub(crate) mod tests {
         let issued = recovered_witness_fixtures(&[fixture]).remove(0).product;
         assert!(issued.original_native().matches_original(&issued));
 
+        let token = issued
+            .original_native()
+            .package_interfaces()
+            .get(&owner)
+            .unwrap();
+        let mut occupied = PackageInterfaceValidation::default();
+        assert!(occupied.can_register_package_interface(&selected, token));
+        occupied
+            .verify_captured(&selected, &new_selection, &sha(&[0x45]), &Arc::from([0x45]))
+            .unwrap();
+        assert!(!occupied.can_register_package_interface(&selected, token));
+        assert!(occupied.can_register_package_interface(&relocated, token));
+        occupied
+            .register_package_interface(&relocated, token)
+            .unwrap();
+        assert!(occupied.can_register_package_interface(&relocated, token));
+
         // The issued token survives removal of its producer transaction path.
         std::fs::remove_file(&selected).unwrap();
         let relocated_witness = PackageInterfaceWitness {
@@ -34153,7 +34456,12 @@ pub(crate) mod tests {
         let pending = SupportFacts::default();
         let context = [4; 32];
         let encoding = pending
-            .stage(context, std::slice::from_ref(&product), 1024, &operation)
+            .stage(
+                context,
+                std::slice::from_ref(&product),
+                SupportWork::Fresh(1024),
+                &operation,
+            )
             .unwrap();
         assert!(prior.lookup(&context, 1, &operation).is_none());
         prior.publish(&pending);
@@ -34186,8 +34494,13 @@ pub(crate) mod tests {
                     std::slice::from_ref(row),
                     std::slice::from_ref(product.module_interface()),
                     &current,
-                    &SourceGroupMap::new(),
-                    product.original_native().package_interfaces(),
+                    SupportCarriers {
+                        validation: &PackageInterfaceValidation::default(),
+                        owners: BTreeSet::from([&row.owner]),
+                        sources: &SourceGroupMap::new(),
+                        packages: product.original_native().package_interfaces(),
+                        witnesses: &product.original_native().packages,
+                    },
                 )
                 .unwrap()
         };
@@ -34207,7 +34520,7 @@ pub(crate) mod tests {
             .stage(
                 [5; 32],
                 std::slice::from_ref(&product),
-                usize::MAX,
+                SupportWork::Fresh(usize::MAX),
                 &operation,
             )
             .is_none());
@@ -36086,6 +36399,7 @@ pub(crate) mod tests {
         current_evidence.modules[0].module = "Target".into();
         let mut historical_child = None;
         let mut current_child = None;
+        let world_support = SupportFacts::default();
         for (index, body_tag) in [0, 0, 1, 0, 2].into_iter().enumerate() {
             let canonical_only = ExactDeclarationContext::from_authenticated_interfaces(
                 context.toolchain_identity_sha256(),
@@ -36259,21 +36573,74 @@ pub(crate) mod tests {
                 2 => current_child = Some(owner.clone()),
                 _ => {}
             }
-            let issued = certify_products(
-None,
-&packet,
-&parsed,
-&crate::artifacts::SourceEvidenceAdmission::from_exact(exact.source().match_product(
-        exact.physical_request().unwrap(), &input, source, &evidence_bytes, parsed.operation(),
-    ).unwrap()),
-root.path(),
-&producer,
-&include,
-None,
-)
-            .unwrap_or_else(|error| {
-                panic!("retained promotion iteration={index} body_tag={body_tag} operation=certify_products request_groups={}: {error:?}", request.groups.len())
-            });
+            let certify = || {
+                // Each request owns a fresh decode and inventory operation.
+                // Reusing either also reuses their independently memoized checks.
+                let parsed = ParsedModuleProducts::decode(&bytes, &empty_package_bundle()).unwrap();
+                let observed = crate::artifacts::SourceEvidenceAdmission::from_exact(
+                    exact
+                        .source()
+                        .match_product(
+                            exact.physical_request().unwrap(),
+                            &input,
+                            source,
+                            &evidence_bytes,
+                            parsed.operation(),
+                        )
+                        .unwrap(),
+                );
+                let mut validation =
+                    PackageInterfaceValidation::with_inventory(Arc::clone(parsed.operation()));
+                let package_interfaces =
+                    capture_independent_package_interfaces(&packet, &mut validation).unwrap();
+                let pending = SupportFacts::default();
+                let before = parsed.operation().work_usage().unwrap().0;
+                let issued = certify_products_with_support(
+                    Some(WorldSupport { previous: &world_support, pending: &pending, fresh: None }),
+                    None,
+                    &packet,
+                    &parsed,
+                    &observed,
+                    &FinalizationSource::directory(root.path()),
+                    &producer,
+                    &include,
+                    None,
+                    &crate::artifacts::SelectedSessionValueOwners::capture(std::iter::empty()).unwrap(),
+                    None,
+                    &package_interfaces,
+                    &mut validation,
+                )
+                .unwrap_or_else(|error| {
+                    panic!("retained promotion iteration={index} body_tag={body_tag} operation=certify_products request_groups={}: {error:?}", request.groups.len())
+                });
+                world_support.publish(&pending);
+                (issued, parsed.operation().work_usage().unwrap().0 - before)
+            };
+            let before = ActualItemProofObservation::capture();
+            let (issued, work) = certify();
+            // The first promotion of each distinct body needs a proof even
+            // though the canonical input remains identical. Repeat before
+            // extending custody so the hit cannot come from an old original.
+            if matches!(index, 0 | 2 | 4) {
+                let cold = ActualItemProofObservation::capture();
+                cold.assert_issued_after(&before);
+                let (warm, warm_work) = certify();
+                assert_eq!(
+                    ActualItemProofObservation::capture().home_issues,
+                    cold.home_issues
+                );
+                assert_eq!(warm_work, work);
+                assert!(std::ptr::eq(
+                    issued.source_selection().support_classification().unwrap(),
+                    warm.source_selection().support_classification().unwrap(),
+                ));
+                let current = &issued.data().recovery_products[0];
+                let reused = &warm.data().recovery_products[0];
+                assert_eq!(current.owner(), &owner);
+                assert!(Arc::ptr_eq(current.facts(), reused.facts()));
+                assert!(reused.source_admission().is_none());
+                assert!(warm.data().retained_core_products.contains_original(reused));
+            }
             assert_eq!(
                 issued
                     .source_selection()

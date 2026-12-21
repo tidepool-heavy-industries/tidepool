@@ -473,17 +473,34 @@ counts groups that avoided encoding. In operation timings, compare
 `WorldProjectedGroupReuse` (singleton projection) with
 `WorldSupportReceiptModuleReuse` (decoded module tables),
 `WorldSupportProofModuleReuse` and `WorldSupportProofGroupReuse` (admitted
-Original facts). `OriginalNativeProductByteCopy` counts the bytes copied when
+Original facts), and `WorldSupportGraphGroupReuse` (checked availability
+reacquired with the current producer and payloads). Promoted retained Core
+can reuse proofs and graphs even when its receipt is inline. A graph hit
+still requires current package and selection validation.
+`OriginalNativeProductByteCopy` counts the bytes copied when
 issuing new Originals. A stable support seal alone establishes none of these hits.
+
+For each completed target compare `NativeTargetSelectedHomeGroup` with
+`NativeTargetLinkedHomeOccurrence` and `NativeTargetLinkedPackageOccurrence`.
+The first counts selected HOME bindings. The latter two count the transitive
+closure after pruning, including historical dependencies. The timing debug
+events `native module availability` and `native module demand` break these
+stages down by unit and module. A linked group can remain unevaluated.
 
 When support hits disappear, compare `original_module_row_memo_charged_bytes`
 with `original_module_row_memo_residual_budget` at the preceding preparation.
 A successor shares the captured source and materialized directory through
 their backing lease. Compare `worlds.live_backing_bytes` with the indexed
 cache charge and retained World count. Each independently acquired backing
-reserves its own capture. `world.cell.sibling_canonical_bodies` counts
-eligible bodies imported from another resident World. Check actual Core
-decodes and preparation hits separately before attributing a saving.
+reserves its own capture. Passive successors also share their authenticated
+compiler payload until its last indexed owner leaves. Each realization still
+reserves its own demand index. `world.cell.sibling_canonical_bodies` counts
+eligible bodies imported from another resident World. Compare
+`world.cell.sibling_projection_offers` with `original_rebound_group_hits`
+to distinguish validation from actual reuse. Check Core decodes and
+preparation hits separately. For recovery compare
+`prepared_recover_package_owner_loads` with
+`prepared_recover_package_root_additions` within a single demand batch.
 
 Per-module `typecheck` spans include parsing, classification, transformation,
 typechecking and family validation. `checked_typecheck` spans cover that work

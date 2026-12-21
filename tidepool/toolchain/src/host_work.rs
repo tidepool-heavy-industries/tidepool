@@ -86,6 +86,7 @@ pub enum HostWorkCounter {
     WorldSupportReceiptModuleReuse,
     WorldSupportProofModuleReuse,
     WorldSupportProofGroupReuse,
+    WorldSupportGraphGroupReuse,
     OriginalNativeProductByteCopy,
     DeclarationContextFinish,
     CompletionCustodyFold,
@@ -112,6 +113,10 @@ pub enum HostWorkCounter {
     /// Node/slot visits summed across closure construction passes.
     NativeClosureConstructionNodeVisit,
     NativeClosureConstructionEdgeVisit,
+    /// Exact target demand and the transitive closure retained after linking.
+    NativeTargetSelectedHomeGroup,
+    NativeTargetLinkedHomeOccurrence,
+    NativeTargetLinkedPackageOccurrence,
     NativeInheritedHomeContribution,
     NativeInheritedPackageContribution,
     /// Operation-local acquired occurrence traversal, separate from custody merging.
@@ -231,6 +236,7 @@ impl HostWorkCounter {
         Self::WorldSupportReceiptModuleReuse,
         Self::WorldSupportProofModuleReuse,
         Self::WorldSupportProofGroupReuse,
+        Self::WorldSupportGraphGroupReuse,
         Self::OriginalNativeProductByteCopy,
         Self::DeclarationContextFinish,
         Self::CompletionCustodyFold,
@@ -254,6 +260,9 @@ impl HostWorkCounter {
         Self::OrderedCustodyFinish,
         Self::NativeClosureConstructionNodeVisit,
         Self::NativeClosureConstructionEdgeVisit,
+        Self::NativeTargetSelectedHomeGroup,
+        Self::NativeTargetLinkedHomeOccurrence,
+        Self::NativeTargetLinkedPackageOccurrence,
         Self::NativeInheritedHomeContribution,
         Self::NativeInheritedPackageContribution,
         Self::NativeOccurrenceRootVisit,

@@ -326,6 +326,15 @@ fn copy_solved_offer_sources(
     let NativeOfferSourceReceipt::Solved(frozen) = &offer.0.custody.source_receipt else {
         return Err(failure("cell-stage group lost its solved source causes"));
     };
+    copy_frozen_sources(frozen, closure, reuse, sources)
+}
+
+fn copy_frozen_sources(
+    frozen: &FrozenNativeSourceReceipts,
+    closure: &BTreeSet<InventoryNodeKey>,
+    reuse: CellStageReuse,
+    sources: &mut NativeSourceReceipts,
+) -> Result<(), CompileError> {
     let mut copied = NativeSourceReceipts::default();
     for (usage, causes) in frozen.entries.iter() {
         let reached = match usage {
@@ -478,11 +487,224 @@ enum CohortNativeRequirement {
     Unavailable,
 }
 
+/// Immutable, current-only dependency proofs. No entry, lease, executable
+/// selection, materialization, or historical source grant survives the turn.
+#[derive(Debug)]
+pub(crate) struct CheckedSupportGraph {
+    offers: BTreeMap<ArtifactId, LocalOffer>,
+    groups: usize,
+    dependencies: usize,
+    pub(crate) retained: usize,
+}
+
+#[derive(Debug)]
+struct LocalOffer {
+    body: NativeOfferBody,
+    selection: Arc<ExactSelectionSnapshot>,
+    roots: BTreeMap<u32, NativeGroupBinding>,
+    reachable: imbl::OrdSet<ArtifactBindingNode>,
+    native_originals: BTreeSet<ArtifactId>,
+    artifact_carriers: BTreeSet<ArtifactBinding>,
+    required_scopes: BTreeSet<ArtifactSelectionId>,
+    sources: Arc<FrozenNativeSourceReceipts>,
+}
+
+impl CheckedSupportGraph {
+    fn eligible(
+        physical: &ArtifactView,
+        ids: &BTreeSet<ArtifactId>,
+        metadata: &RetainedArtifactMetadata,
+    ) -> bool {
+        // A different exact carrier or an additional historical choice can
+        // alter the namespace planner or the nominal metadata closure.
+        let state = physical.lease.inventory.0.lock().expect("inventory lock");
+        let mut seen = BTreeSet::new();
+        for node in &physical.read_projection(&state).nodes {
+            if !ids.contains(&node.artifact()) {
+                continue;
+            }
+            if matches!(node, ArtifactBindingNode::Group(_))
+                || !seen.insert(node.artifact())
+                || metadata
+                    .ambiguous_native_owners
+                    .contains(&metadata.artifacts[&node.artifact()].descriptor.owner)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn matches(&self, physical: &ArtifactView) -> bool {
+        let state = physical.lease.inventory.0.lock().expect("inventory lock");
+        let owned = &physical.read_projection(&state).nodes;
+        self.offers.values().all(|offer| {
+            offer
+                .artifact_carriers
+                .iter()
+                .all(|carrier| owned.contains(&ArtifactBindingNode::Artifact(*carrier)))
+        })
+    }
+
+    fn capture(
+        local: &crate::certified_products::LocalSupportClassification,
+        ids: &BTreeSet<ArtifactId>,
+        issued: &[IssuedNativeOffer],
+        allowance: usize,
+    ) -> Option<Self> {
+        let mut offers = BTreeMap::new();
+        let mut retained = 0usize;
+        let mut seen = BTreeSet::new();
+        for offer in issued
+            .iter()
+            .filter(|offer| local.originals.contains_key(&offer.original()))
+        {
+            let custody = &offer.0.custody;
+            let NativeOfferSourceReceipt::Solved(sources) = &custody.source_receipt else {
+                return None;
+            };
+            if !sources
+                .entries
+                .iter()
+                .all(|(_, causes)| matches!(causes.as_ref(), [NativeSourceCause::Current]))
+            {
+                return None;
+            }
+            let selection = &custody.lease.selection;
+            for (id, scope) in &selection.scopes {
+                if seen.insert(*id) {
+                    let proof = scope.proof();
+                    if !proof
+                        .nodes
+                        .iter()
+                        .all(|node| ids.contains(&node.artifact()))
+                    {
+                        return None;
+                    }
+                    retained = retained
+                        .checked_add(std::mem::size_of_val(proof.nodes.as_slice()))?
+                        .checked_add(std::mem::size_of_val(proof.dependencies.as_slice()))?;
+                }
+            }
+            // Account for the persistent closure, sorted graph, qualification,
+            // root lookup and the separately indexed source edges.
+            retained = retained
+                .checked_add(
+                    custody
+                        .reachable
+                        .len()
+                        .checked_mul(6 * std::mem::size_of::<ArtifactBindingNode>())?,
+                )?
+                .checked_add(std::mem::size_of_val(sources.entries.as_ref()))?;
+            if retained > allowance {
+                return None;
+            }
+            let roots = match &offer.0.body {
+                NativeOfferBody::Full { proof, .. } => proof
+                    .selection
+                    .snapshot()
+                    .roots
+                    .keys()
+                    .filter_map(|node| match node {
+                        ArtifactBindingNode::Group(group) => Some((group.original_ordinal, *group)),
+                        _ => None,
+                    })
+                    .collect(),
+                NativeOfferBody::Empty => BTreeMap::new(),
+                NativeOfferBody::Partial(_) => return None,
+            };
+            offers.insert(
+                offer.original(),
+                LocalOffer {
+                    body: offer.0.body.clone(),
+                    selection: Arc::clone(selection),
+                    roots,
+                    reachable: custody.reachable.clone(),
+                    native_originals: custody.native_originals.clone(),
+                    artifact_carriers: custody.artifact_carriers.clone(),
+                    required_scopes: custody.required_scopes.clone(),
+                    sources: Arc::clone(sources),
+                },
+            );
+        }
+        if !offers.keys().eq(local.originals.keys()) {
+            return None;
+        }
+        Some(Self {
+            offers,
+            groups: local.rows.len(),
+            dependencies: local.rows.values().map(Vec::len).sum(),
+            retained,
+        })
+    }
+}
+
+impl LocalOffer {
+    fn reacquire(
+        &self,
+        original: ArtifactId,
+        outcome: &SuppliedArtifactOutcome,
+        source: &ViewLease,
+    ) -> Result<UnissuedNativeOffer, CompileError> {
+        let entry = &outcome.entry;
+        let ArtifactPayload::Original(product) = &entry.payload else {
+            return Err(failure("support producer lacks its current Original"));
+        };
+        if !self.artifact_carriers.contains(&outcome.binding) {
+            return Err(failure("support carrier changed after physical admission"));
+        }
+        let mut payloads = Default::default();
+        let mut acquired_owner_counts = Default::default();
+        for carrier in &self.artifact_carriers {
+            let id = carrier.artifact;
+            let payload = source
+                .payloads
+                .get(&id)
+                .ok_or_else(|| failure("support payload disappeared"))?;
+            ViewLease::insert_payload(
+                &mut payloads,
+                &mut acquired_owner_counts,
+                id,
+                Arc::clone(payload),
+            );
+        }
+        let lease = Arc::new(ViewLease {
+            admission_roots: Default::default(),
+            selection: Arc::clone(&self.selection),
+            payloads,
+            acquired_owner_counts,
+            inventory: source.inventory.clone(),
+            materialization_sources: source.materialization_sources.clone(),
+            materialization: source.materialization.clone(),
+        });
+        let custody = NativeOfferCustody::capture_physical(
+            lease,
+            self.reachable.clone(),
+            self.native_originals.clone(),
+            self.artifact_carriers.clone(),
+            self.required_scopes.clone(),
+            NativeOfferSourceReceipt::Solved(Arc::clone(&self.sources)),
+        )?;
+        Ok(UnissuedNativeOffer {
+            original_acquisition: Arc::clone(entry),
+            original,
+            interface: ArtifactEntry::canonical_artifact_id(product.module_interface()),
+            owner: entry.descriptor.owner.clone(),
+            body: self.body.clone(),
+            custody,
+            snapshot: OnceLock::new(),
+            identity: OnceLock::new(),
+        })
+    }
+}
+
 /// All nominal group obligations of one physical output cohort are classified
 /// once. Unavailable obligations remain explicit until local closure is removed.
 pub(super) struct ClassifiedNativeCohort {
+    graph: Option<Arc<CheckedSupportGraph>>,
+    pending_support: Option<crate::certified_products::LocalSupportClassification>,
+    capture_graph: bool,
     operation: Arc<tidepool_repr::execution_schema::InventoryOperation>,
-    entries: Vec<Arc<ArtifactEntry>>,
     requirements: BTreeMap<NativeGroupKey, Vec<CohortNativeRequirement>>,
     available: BTreeSet<NativeGroupKey>,
 }
@@ -535,13 +757,11 @@ impl ClassifiedNativeCohort {
     pub(super) fn classify(
         physical: &ArtifactView,
         selection: &crate::certified_products::CertifiedSourceSelection,
+        entries: &[Arc<ArtifactEntry>],
         operation: &Arc<tidepool_repr::execution_schema::InventoryOperation>,
     ) -> Result<Self, CompileError> {
         use crate::certified_products::{CurrentSourceDependency, ReceiptImportOwner};
         let evidence = |error| CompileError::CompilerEvidence(Box::new(error));
-        let entries = selection
-            .complete_native_entries(physical, operation)
-            .map_err(evidence)?;
         let metadata = physical.metadata_snapshot();
         let mut requirements = BTreeMap::new();
         let mut reverse = BTreeMap::<NativeGroupKey, BTreeSet<NativeGroupKey>>::new();
@@ -556,7 +776,7 @@ impl ClassifiedNativeCohort {
             .filter(|e| e.local.get().is_none() && selection.support_encoding_base().is_none());
         let mut local_work = 0;
         let reuse = match encoding.and_then(|e| e.local.get()) {
-            Some(local) if local.matches_current(&entries, selection)? => {
+            Some(local) if local.matches_current(entries, selection)? => {
                 operation
                     .charge(local.work)
                     .map_err(|error| evidence(error.into()))?;
@@ -568,7 +788,10 @@ impl ClassifiedNativeCohort {
             }
             _ => None,
         };
-        for entry in &entries {
+        for entry in entries {
+            if reuse.is_some_and(|local| local.originals.contains_key(&entry.descriptor.id)) {
+                continue;
+            }
             let start = if capture.is_some() && is_support(entry.descriptor.id) {
                 Some(
                     operation
@@ -585,25 +808,6 @@ impl ClassifiedNativeCohort {
                     artifact: entry.descriptor.id,
                     original_ordinal: ordinal,
                 };
-                if let Some(children) = reuse.and_then(|local| local.rows.get(&key)) {
-                    let obligations = children
-                        .iter()
-                        .map(|&child| {
-                            let owner =
-                                metadata.artifacts[&child.artifact].descriptor.owner.clone();
-                            CohortNativeRequirement::Local {
-                                owner,
-                                edge: NativeGroupEdge {
-                                    dependent_ordinal: ordinal,
-                                    required_ordinal: child.original_ordinal,
-                                },
-                                child,
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    requirements.insert(key, obligations);
-                    continue;
-                }
                 let current = selection
                     .current_product(key, entry)
                     .map_err(evidence)?
@@ -706,12 +910,44 @@ impl ClassifiedNativeCohort {
                 local_work += end - start;
             }
         }
+        // A new external acquisition may introduce additional carriers for
+        // nominal metadata, even when it was requested only by the target.
+        let eligible = selection.support_artifacts().is_some_and(|ids| {
+            CheckedSupportGraph::eligible(physical, ids, &metadata)
+                && !requirements
+                    .values()
+                    .flatten()
+                    .any(|edge| matches!(edge, CohortNativeRequirement::External { .. }))
+        });
+        let graph = reuse
+            .and_then(|local| local.graph.as_ref())
+            .filter(|graph| eligible && graph.matches(physical))
+            .cloned();
+        if let Some(local) = reuse.filter(|_| graph.is_none()) {
+            for (&key, children) in &local.rows {
+                crate::host_work::checkpoint()?;
+                let obligations = children
+                    .iter()
+                    .map(|&child| {
+                        let owner = metadata.artifacts[&child.artifact].descriptor.owner.clone();
+                        CohortNativeRequirement::Local {
+                            owner,
+                            edge: NativeGroupEdge {
+                                dependent_ordinal: key.original_ordinal,
+                                required_ordinal: child.original_ordinal,
+                            },
+                            child,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                requirements.insert(key, obligations);
+            }
+        }
         // Only a completely local, closed support set may bypass future
         // resolution. External and unavailable obligations always re-enter
         // the ordinary solver, including every target obligation.
-        if let Some(encoding) =
-            capture.filter(|encoding| local_work > 0 && local_work <= encoding.remaining)
-        {
+        let mut pending_support = None;
+        if capture.is_some_and(|encoding| local_work > 0 && local_work <= encoding.remaining) {
             let mut local = crate::certified_products::LocalSupportClassification::default();
             local.work = local_work;
             for entry in entries.iter().filter(|e| is_support(e.descriptor.id)) {
@@ -747,7 +983,7 @@ impl ClassifiedNativeCohort {
                 local.rows.insert(key, children);
             }
             if closed {
-                let _ = encoding.local.set(local);
+                pending_support = Some(local);
             }
         }
         operation
@@ -769,27 +1005,87 @@ impl ClassifiedNativeCohort {
                 }
             }
         }
+        // The availability-set charge covers the logical roster even when
+        // some groups already have their immutable selection and edges.
+        let restored = graph.as_ref().map_or(0, |graph| graph.groups);
         operation
-            .reserve::<(NativeGroupKey, [usize; 4])>(requirements.len())
+            .reserve::<(NativeGroupKey, [usize; 4])>(requirements.len().saturating_add(restored))
             .map_err(|error| evidence(error.into()))?;
-        let available = requirements
+        let available: BTreeSet<_> = requirements
             .keys()
             .filter(|key| !blocked.contains(key))
             .copied()
             .collect();
+        if tracing::enabled!(target: "exomonad_harness::timing", tracing::Level::DEBUG) {
+            for entry in entries {
+                let artifact = entry.descriptor.id;
+                let accepted_groups = entry.native_group_ordinals.len();
+                let available_groups = if graph
+                    .as_ref()
+                    .is_some_and(|g| g.offers.contains_key(&artifact))
+                {
+                    accepted_groups
+                } else {
+                    entry
+                        .native_group_ordinals
+                        .iter()
+                        .filter(|&&original_ordinal| {
+                            available.contains(&NativeGroupKey {
+                                artifact,
+                                original_ordinal,
+                            })
+                        })
+                        .count()
+                };
+                tracing::debug!(target: "exomonad_harness::timing", unit=%entry.descriptor.owner.unit,
+                    module=%entry.descriptor.owner.module, accepted_groups, available_groups, "native module availability");
+            }
+        }
         Ok(Self {
+            graph,
+            pending_support,
+            capture_graph: eligible,
             operation: Arc::clone(operation),
-            entries,
             requirements,
             available,
         })
     }
 
+    pub(super) fn finish_checked(
+        self,
+        selection: &crate::certified_products::CertifiedSourceSelection,
+        validated: &ValidatedFreshNativeAvailability,
+    ) {
+        if let Some(graph) = &self.graph {
+            crate::host_work::record_host_work(
+                crate::host_work::HostWorkCounter::WorldSupportGraphGroupReuse,
+                graph.groups as u64,
+            );
+            return;
+        }
+        let (Some(mut local), Some(encoding), Some(ids)) = (
+            self.pending_support,
+            selection.support_classification(),
+            selection.support_artifacts(),
+        ) else {
+            return;
+        };
+        if self.capture_graph {
+            local.graph = CheckedSupportGraph::capture(
+                &local,
+                ids,
+                &validated.offers,
+                encoding.remaining.saturating_sub(local.work),
+            )
+            .map(Arc::new);
+        }
+        // The checked classification and its optional graph are one offer.
+        // A failed stage cannot occupy the generation's publication slot.
+        let _ = encoding.local.set(local);
+    }
+
     pub(super) fn available(&self) -> &BTreeSet<NativeGroupKey> {
         &self.available
-    }
-    pub(super) fn entries(&self) -> &[Arc<ArtifactEntry>] {
-        &self.entries
     }
 }
 
@@ -805,6 +1101,18 @@ pub(super) fn bind_classified_cohort(
         offers: Vec::new(),
         sources: NativeSourceReceipts::default(),
     };
+    if let Some(graph) = &cohort.graph {
+        cohort
+            .operation
+            .reserve::<ResolvedNativeDependency>(graph.dependencies)
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error.into())))?;
+        let proofs = graph
+            .offers
+            .values()
+            .flat_map(|o| o.selection.scopes.values().cloned());
+        let prepared = scope_proof::prepare_issued_install(state, proofs)?;
+        scope_proof::install(state, prepared);
+    }
     for &key in &cohort.available {
         cohort
             .operation
@@ -815,12 +1123,37 @@ pub(super) fn bind_classified_cohort(
             crate::host_work::checkpoint()?;
             let (required_owner, edge, target) = match requirement {
                 CohortNativeRequirement::Local { owner, edge, child } => {
-                    if !cohort.available.contains(child) {
+                    let target = if let Some(offer) = cohort
+                        .graph
+                        .as_ref()
+                        .and_then(|g| g.offers.get(&child.artifact))
+                    {
+                        let group = *offer
+                            .roots
+                            .get(&child.original_ordinal)
+                            .ok_or_else(|| failure("support graph lacks current dependency"))?;
+                        let native = NativeSupportRef {
+                            snapshot: &offer.selection,
+                            payloads: &parent.lease.payloads,
+                            offer: None,
+                        };
+                        let issued = native.describe(group, IssuedBindingOrigin::CurrentStage)?;
+                        copy_frozen_sources(
+                            &offer.sources,
+                            &issued.closure,
+                            CellStageReuse::CurrentStage,
+                            &mut acquisition.sources,
+                        )?;
+                        native.acquire(state, entries, &mut acquisition.entries, &issued)?;
+                        NativeGroupTarget::CurrentIssued(Arc::new(issued))
+                    } else if cohort.available.contains(child) {
+                        NativeGroupTarget::NewGroup(*child)
+                    } else {
                         return Err(failure(
                             "available cohort group retains unavailable local dependency",
                         ));
-                    }
-                    (owner.clone(), *edge, NativeGroupTarget::NewGroup(*child))
+                    };
+                    (owner.clone(), *edge, target)
                 }
                 CohortNativeRequirement::External {
                     owner,
@@ -1922,6 +2255,31 @@ impl NativeOfferCustody {
             native_originals.insert(group.binding.artifact());
         }
         drop(state);
+        Self::capture_physical(
+            lease,
+            reachable,
+            native_originals,
+            artifact_carriers,
+            required_scopes,
+            match source_receipt {
+                IssuedNativeSourceReceipt::Solved(_) => {
+                    NativeOfferSourceReceipt::Solved(Arc::new(FrozenNativeSourceReceipts {
+                        entries: retained_sources.into_iter().collect(),
+                    }))
+                }
+                IssuedNativeSourceReceipt::Unwitnessed => NativeOfferSourceReceipt::Unwitnessed,
+            },
+        )
+    }
+
+    fn capture_physical(
+        lease: Arc<ViewLease>,
+        reachable: imbl::OrdSet<ArtifactBindingNode>,
+        native_originals: BTreeSet<ArtifactId>,
+        artifact_carriers: BTreeSet<ArtifactBinding>,
+        required_scopes: BTreeSet<ArtifactSelectionId>,
+        source_receipt: NativeOfferSourceReceipt,
+    ) -> Result<Self, CompileError> {
         // Availability is already checked. Capture only its physical facts,
         // without holding the inventory lock or retaining broad source caches.
         crate::host_work::checkpoint()?;
@@ -1972,14 +2330,7 @@ impl NativeOfferCustody {
             native_originals,
             artifact_carriers,
             required_scopes,
-            source_receipt: match source_receipt {
-                IssuedNativeSourceReceipt::Solved(_) => {
-                    NativeOfferSourceReceipt::Solved(Arc::new(FrozenNativeSourceReceipts {
-                        entries: retained_sources.into_iter().collect(),
-                    }))
-                }
-                IssuedNativeSourceReceipt::Unwitnessed => NativeOfferSourceReceipt::Unwitnessed,
-            },
+            source_receipt,
         })
     }
 }
@@ -2608,7 +2959,7 @@ impl UnissuedNativeOffer {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum NativeOfferBody {
     Empty,
     Partial(NativeOriginalRequirement),
@@ -2721,10 +3072,37 @@ impl CheckedNativeAvailability {
     pub(super) fn from_cohort_custody(
         admitted: IssuedArtifactCustody,
         originals: &[ArtifactId],
+        cohort: &ClassifiedNativeCohort,
     ) -> Result<Self, CompileError> {
         let entries = admitted.entries.clone();
+        let mut restored = BTreeMap::new();
+        if let Some(graph) = &cohort.graph {
+            for (&id, offer) in &graph.offers {
+                crate::host_work::checkpoint()?;
+                let outcome = admitted
+                    .supplied
+                    .get(&id)
+                    .ok_or_else(|| failure("missing support producer"))?;
+                restored.insert(id, offer.reacquire(id, outcome, &admitted.lease)?);
+            }
+        }
+        let fresh = originals
+            .iter()
+            .copied()
+            .filter(|id| !restored.contains_key(id))
+            .collect::<Vec<_>>();
+        let mut issued = IssuedNativeOffer::issue_custody(admitted, &fresh)?.into_iter();
+        let offers = originals
+            .iter()
+            .map(|id| {
+                restored
+                    .remove(id)
+                    .or_else(|| issued.next())
+                    .ok_or_else(|| failure("missing current cohort offer"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            offers: IssuedNativeOffer::issue_custody(admitted, originals)?,
+            offers,
             entries,
             roots: originals.iter().copied().collect(),
         })

@@ -1653,6 +1653,7 @@ pub(crate) fn link_native_target(
     // Fresh manifest choices used only to corroborate a held HOME head are not
     // executable demand. Preserve only actual selected HOME and target roots.
     let mut selected = BTreeSet::new();
+    let mut linked_home = 0;
     let mut pending = selected_groups
         .iter()
         .copied()
@@ -1669,6 +1670,9 @@ pub(crate) fn link_native_target(
         crate::host_work::checkpoint()?;
         if !selected.insert(occurrence) {
             continue;
+        }
+        if matches!(occurrence, NativeOccurrenceId::Home(_)) {
+            linked_home += 1;
         }
         let node = nodes
             .get(&occurrence)
@@ -1766,6 +1770,35 @@ pub(crate) fn link_native_target(
             }
         })
         .collect::<Result<Vec<_>, CompileError>>()?;
+    use crate::host_work::{record_host_work, HostWorkCounter as C};
+    record_host_work(
+        C::NativeTargetSelectedHomeGroup,
+        selected_groups.len() as u64,
+    );
+    record_host_work(C::NativeTargetLinkedHomeOccurrence, linked_home);
+    record_host_work(
+        C::NativeTargetLinkedPackageOccurrence,
+        selected.len() as u64 - linked_home,
+    );
+    if tracing::enabled!(target: "exomonad_harness::timing", tracing::Level::DEBUG) {
+        // Count actual grants, including historical children reachable only
+        // through an inherited head. The physical inventory also holds unused code.
+        let mut counts = BTreeMap::new();
+        for code in closure.acquired() {
+            if let NativeCodeGrant::Home { binding, product } = code.grant() {
+                let owner = product.owner();
+                let row = counts
+                    .entry((owner.unit.clone(), owner.module.clone()))
+                    .or_insert((0usize, 0usize));
+                row.0 += usize::from(selected_groups.contains(&binding));
+                row.1 += 1;
+            }
+        }
+        for ((unit, module), (selected_groups, linked_groups)) in counts {
+            tracing::debug!(target: "exomonad_harness::timing",
+                unit, module, selected_groups, linked_groups, "native module demand");
+        }
+    }
     Ok(Arc::new(LinkedNativeTarget {
         prepared,
         imports: target_imports.into(),

@@ -43,6 +43,7 @@ pub use compiler_projection::{
     AdmittedCompilerRoles, AssemblyRoleView, CompilerInputProjection, CompilerInputRole,
     CompilerRoleFacts, PublicationBirthFacts, PublicationFactsRef,
 };
+pub(crate) use native_availability::CheckedSupportGraph;
 pub(crate) use native_availability::{
     validate_consumed_native_namespace, IssuedNativeOffer, NativeDependencyCatalog,
     NativeOfferContribution, NativeOfferTransition, ValidatedFreshNativeAvailability,
@@ -4828,27 +4829,28 @@ impl ArtifactInventory {
         validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
     ) -> Result<ValidatedFreshNativeAvailability, CompileError> {
         let physical = &admission.artifacts;
+        // Physical presence can come from the parent. Only current producer
+        // acquisitions may seed or consume a reusable cohort classification.
+        let mut entries = selection
+            .complete_native_entries(physical, &validation.inventory)
+            .map_err(|error| CompileError::CompilerEvidence(Box::new(error)))?;
+        for entry in &mut entries {
+            let incoming = admission.producer_entry(entry.descriptor.id)?;
+            if incoming.as_ref() != entry.as_ref() {
+                return Err(metadata_conflict::refusal(entry, incoming));
+            }
+            *entry = Arc::clone(incoming);
+        }
         let classified = native_availability::ClassifiedNativeCohort::classify(
             physical,
             selection,
+            &entries,
             &validation.inventory,
         )?;
-        let originals = classified
-            .entries()
+        let originals = entries
             .iter()
             .map(|entry| entry.descriptor.id)
             .collect::<Vec<_>>();
-        let entries = classified
-            .entries()
-            .iter()
-            .map(|entry| {
-                let incoming = admission.producer_entry(entry.descriptor.id)?;
-                if incoming.as_ref() != entry.as_ref() {
-                    return Err(metadata_conflict::refusal(entry, incoming));
-                }
-                Ok(Arc::clone(incoming))
-            })
-            .collect::<Result<Vec<_>, CompileError>>()?;
         let custody = self.issue_selected_custody(
             physical,
             entries,
@@ -4859,8 +4861,14 @@ impl ArtifactInventory {
                 classified: &classified,
             },
         )?;
-        native_availability::CheckedNativeAvailability::from_cohort_custody(custody, &originals)?
-            .validate_current_cohort(selection, validation)
+        let validated = native_availability::CheckedNativeAvailability::from_cohort_custody(
+            custody,
+            &originals,
+            &classified,
+        )?
+        .validate_current_cohort(selection, validation)?;
+        classified.finish_checked(selection, &validated);
+        Ok(validated)
     }
 
     /// Issue complete private products using only the request's exact external

@@ -235,15 +235,22 @@ impl CertifiedRecoveryProduct {
         current: &crate::certified_products::CertifiedModuleInterface,
         admission: crate::certified_products::OriginalSourceAdmission,
     ) -> Option<Self> {
-        if facts.bytes.execution_source.is_some()
-            || facts.canonical() != current.facts()
-            || !admission.matches(&facts.bytes.owner, current)
-        {
+        let product = Self::acquire_promoted_support(facts, current)?;
+        Self::from_source_admission(product, admission).ok()
+    }
+
+    /// A promoted original borrows its current canonical carrier without
+    /// claiming that this compilation observed the original source.
+    pub(crate) fn acquire_promoted_support(
+        facts: &Arc<OriginalFacts>,
+        current: &crate::certified_products::CertifiedModuleInterface,
+    ) -> Option<Self> {
+        if facts.bytes.execution_source.is_some() || facts.canonical() != current.facts() {
             return None;
         }
         Some(Self {
             facts: Arc::clone(facts),
-            admission: OriginalAdmission::Fresh(admission),
+            admission: OriginalAdmission::Recovered,
             module_interface: current.clone().with_facts(Arc::clone(facts.canonical())),
         })
     }
@@ -1510,6 +1517,21 @@ impl PackageInterfaceValidation {
         Ok(bytes)
     }
 
+    /// A relocated witness can retain its issuing path only if the current
+    /// transaction has not assigned that name to different bytes.
+    pub(crate) fn can_register_package_interface(
+        &self,
+        logical_path: &Path,
+        interface: &crate::certified_products::CertifiedPackageInterface,
+    ) -> bool {
+        logical_path.is_absolute()
+            && self.captured.get(logical_path).is_none_or(|previous| {
+                previous.sha256 == *interface.sha256()
+                    && (Arc::ptr_eq(&previous._bytes, interface.bytes())
+                        || previous._bytes.as_ref() == interface.bytes().as_ref())
+            })
+    }
+
     /// Retain an already-issued immutable interface under its sealed logical
     /// import name. The token owns the bytes; no ambient path is consulted.
     pub(crate) fn register_package_interface(
@@ -1522,11 +1544,8 @@ impl PackageInterfaceValidation {
                 logical_path.to_path_buf(),
             ));
         }
-        if let Some(previous) = self.captured.get(logical_path) {
-            if previous.sha256 != *interface.sha256()
-                || (!Arc::ptr_eq(&previous._bytes, interface.bytes())
-                    && previous._bytes.as_ref() != interface.bytes().as_ref())
-            {
+        if self.captured.contains_key(logical_path) {
+            if !self.can_register_package_interface(logical_path, interface) {
                 return Err(RecoveryArtifactError::DigestMismatch(
                     logical_path.to_path_buf(),
                 ));
