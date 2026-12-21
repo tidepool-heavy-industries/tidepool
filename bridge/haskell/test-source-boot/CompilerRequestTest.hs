@@ -1348,8 +1348,9 @@ workerRequestAdmissionBeforeEffects = withScratch $ \root -> do
       verdicts = root </> "classified.json"
       good = workerArgv [Input source, Classify, ClassifyOut verdicts]
   writeFile source "let observed = 41\n"
+  let traced = ("TIDEPOOL_LOG","debug") : filter ((/= "TIDEPOOL_LOG") . fst) environment
   bounded $ withCreateProcess ((command ["--worker-loop-v2", "+RTS", "-I0", "-RTS"])
-      {std_in=CreatePipe,std_out=CreatePipe,std_err=CreatePipe}) $ \input output diagnostics process -> do
+      {std_in=CreatePipe,std_out=CreatePipe,std_err=CreatePipe,env=Just traced}) $ \input output diagnostics process -> do
     incoming <- maybe (fail "worker stdin missing") pure input
     outgoing <- maybe (fail "worker stdout missing") pure output
     errors <- maybe (fail "worker stderr missing") pure diagnostics
@@ -1400,6 +1401,10 @@ workerRequestAdmissionBeforeEffects = withScratch $ \root -> do
     captured <- readMVar drained >>= either throwIO pure
     let phases = lines (BSC.unpack captured)
         count phase = length (filter (== "tidepool-request-phase-v1 " ++ phase) phases)
+        encoded = [row | row <- phases, "\"target\":\"worker_response\"" `isInfixOf` row
+                      , "\"event\":\"encoded\"" `isInfixOf` row]
+    unless (length encoded == length refused + 1 && all ("\"bound_thread\":false" `isInfixOf`) encoded)
+      (fail ("expected migratable resident responses, observed " ++ show encoded))
     unless (count "BodyStarted" == 1 && count "CleanupStarted ExecutorStop" == 1
         && count "CleanupStarted CapabilitiesRestore" == 1)
       (fail "malformed daemon request allocated an executor or changed RTS capabilities")

@@ -9,7 +9,8 @@ module Tidepool.WorkerServer
   ) where
 
 import Control.Exception (Exception, SomeException, evaluate, mask, throwIO, try, finally, onException)
-import Control.Concurrent (ThreadId, myThreadId, MVar, newMVar, withMVar)
+import Control.Concurrent (ThreadId, myThreadId, isCurrentThreadBound, MVar, newMVar, withMVar)
+import GHC.Conc (getNumCapabilities, threadCapability)
 import qualified Codec.CBOR.Decoding as D
 import Codec.CBOR.Read (deserialiseFromBytes)
 import qualified Data.ByteString.Lazy as BL
@@ -37,7 +38,7 @@ import System.Posix.Process (getProcessID)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), ReportOutcome(..), renderDiagsJson)
 import Tidepool.ExtractRequest (EnsureExactInputsOutcome(..), encodeEnsureExactInputsOutcomeWithin)
 import Tidepool.ExtractUtil (boundedUtf8, trySynchronous)
-import Tidepool.Logging (LogLevel(LogDebug), LogValue(LogInteger), readLogger, loggerEnabled, logEventTo)
+import Tidepool.Logging (LogLevel(LogDebug), LogValue(LogBool, LogInteger), readLogger, loggerEnabled, logEventTo)
 import Tidepool.RequestCompletion
 import Tidepool.WorkerDiagnostics (CaptureAssessment(..), renderCompletion)
 import GHC.IO.Handle (hDuplicate, hDuplicateTo)
@@ -284,8 +285,14 @@ runWorkerLoop withTransaction = withOutputChannels $ \channels@(OutputChannels p
   -- Captured diagnostics travel in the response itself. Keep progress on
   -- the retained handle so a blocked pipe cannot hide the last boundary.
   let progress transaction request event bytes = when (loggerEnabled logger LogDebug) $ do
+        bound <- isCurrentThreadBound
+        (capability, _) <- myThreadId >>= threadCapability
+        enabled <- getNumCapabilities
         logEventTo diagnostics logger LogDebug event
           ([ ("worker_pid", LogInteger (fromIntegral pid))
+           , ("bound_thread", LogBool bound)
+           , ("capability", LogInteger (fromIntegral capability))
+           , ("enabled_capabilities", LogInteger (fromIntegral enabled))
            , ("transaction_ordinal", LogInteger (fromIntegral transaction))
            , ("request_ordinal", LogInteger (fromIntegral request))
            ] ++ [("frame_bytes", LogInteger (fromIntegral size)) | Just size <- [bytes]])

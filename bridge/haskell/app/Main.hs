@@ -10,6 +10,7 @@ import Codec.CBOR.Encoding ( encodeBytes, encodeListLen, encodeString, encodeWor
 import Codec.CBOR.Write (toStrictByteString)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
+import Control.Concurrent (runInUnboundThread)
 import Control.DeepSeq (force)
 import Control.Exception
   ( evaluate, try, throwIO, mask, SomeException, IOException )
@@ -104,7 +105,11 @@ main = do
       hSetBinaryMode stdout True
       captureSupportedPackageProfile >>= BS.hPut stdout
   else if rawWorkerRequest == ["--worker-loop-v2"]
-    then do
+    -- A request may disable a capability before writing its response.
+    -- GHC can migrate an unbound thread immediately, while migration of a
+    -- bound thread may wait for GC. The resident worker disables idle GC.
+    -- Acquire the compiler and the protocol on the same Haskell thread.
+    then runInUnboundThread $ do
       hSetBinaryMode stdin True
       hSetBinaryMode stdout True
       withResidentCompilerScopes [] $ \runRequest ->
