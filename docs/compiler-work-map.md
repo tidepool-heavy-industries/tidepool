@@ -96,6 +96,15 @@ that exact set. An extra source, a boot edge or a diagnostic that needs the
 whole graph takes the ordinary discovery path. Captured modules cannot
 use external response files for compiler options.
 
+With the same ordered qualified imports, an unshadowed driver can also
+reuse the support graph's dependency rows and HOME digests. This requires
+the appropriate unfolding policy and source selection. GHC still checks
+the actual target and its imports. The worker observes the generated file
+and inserts its two rows into the retained order. Publication checks the
+generated file again. The host keeps a checked index with the pinned base
+and borrows its rows through the generated insertions. Ordinary recovery
+keeps a complete filesystem document.
+
 A successor with the same authenticated primary selection can also borrow
 its predecessor's interface decoder. A closed canonical selection may retain
 its exact HOME allocations when GHC tied the details in the worker boot
@@ -119,8 +128,11 @@ projections come from the selected donor and still need site checks.
 For package recovery the checkpoint can carry one completed package-only
 extension. The first projection establishes current demand. Matching roots,
 types, reachability, retained generations and live body authorities let
-recovery attach that extension before the final projection. Work staged by
-a failed output writer stays private.
+recovery attach the closed package graph before the final projection. It
+retains no live recovery worklist or completed Core selection. A captured
+package interface can lend its declaration index within the issuing GHC
+name cache. The loader resolves each demanded parent under current authority.
+Work staged by a failed output writer stays private.
 
 The compiler and host must upgrade together. Finite compilation and cold
 recovery continue to use their own self-contained evidence.
@@ -156,6 +168,19 @@ Package recovery takes its local HOME groups from the same target selection.
 It keeps the full defining identities and module context. Admitted nonlocal
 groups are imports. If an auxiliary root or local edge needs a HOME binder
 outside that partition, ordinary recovery supplies the diagnostic or body.
+
+The Rust installer follows physical dependencies of a checked execution
+entry. Acquired components outside that closure still participate in
+constructor validation. A resident engine can provide its existing apply
+helper after the current selection passes validation. Batch installation
+checks constructor conflicts across the entire ordered input before committing
+metadata once.
+
+An issued Rust view carries separate membership for selected roots and
+for all retained roots. Reopening the view can reuse those memberships.
+A physical projection keeps the exact source acquisitions for the selected
+IDs. The final batch collects file parents in contribution order, even for
+a repeated contribution, and projects them onto the merged view once.
 
 A bounded World file offer may retain a parsed package body with its pinned
 envelope. The receiver charges the original parse work and checks its own
@@ -204,9 +229,10 @@ carry selected support.
 In both World forms the package links v6 descriptor names a common file,
 `<sha256>.packages.cbor`. This TPCWPKG v1 relation contains the ordered
 occurrences, including their ordered import slots, and the package product
-table. The compiler can reuse its encoding under the shared input byte
-allowance after comparing every occurrence and product. A v3 stage commitment
-binds the relation digest and length to the current target, HOME and Original
+table. The compiler keys the relation by target boundaries, ordered code
+owners and neutral group bytes. A hit under the shared input byte allowance
+reuses the envelopes, export maps, ordered slots and sealed relation.
+A v3 stage commitment binds the relation digest and length to the current target, HOME and Original
 use roots. Item selections bind that commitment. File offers change physical
 delivery only. Ordinary receipts and inline World stages with no package
 occurrences retain the TPCERT13 or TPCERT14 inline format. The receiver

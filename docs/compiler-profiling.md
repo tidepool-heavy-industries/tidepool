@@ -500,6 +500,12 @@ Compare these observations on the same driver, worker and source domain.
 * `world.cell.direct_driver_modules` counts the checked support roster
   underneath a fresh driver that bypassed Make. Compare actual target
   frontends, demand resolutions, rebindings and post-load work.
+  `world.cell.extended_driver_dependencies` counts the reused support rows
+  and `world.cell.extended_driver_sources` counts the new source observation.
+  A direct driver can still need a fresh dependency observation.
+* Compare `package_declaration.catalog_reused` with
+  `package_declaration.interface_read` per phase. Resolving a previously
+  unrepresented import can read an interface after recovery hit its catalog.
 * `world.cell.sibling_tickets_examined` covers one scan at first local
   miss. `world.cell.sibling_donor_rank.*` counts the chosen ticket's
   position among other Worlds, including pending plans. Correlate a
@@ -523,8 +529,16 @@ the support context from the transmitted facts. For package links v6 it checks
 the current stage commitment and resolves the package relation by role, digest
 and length from this stage or an earlier transfer. Compare logical
 `package_relation_bytes` with physical `package_relation_file_bytes`.
-The worker counter `world_package_relation_reused` records an encoding hit
-independently of file delivery. On a detailed run, `world_support_groups_reused`
+The worker counter `world_package_relation_reused` records reuse of the
+ordered package relation before envelope construction. It is independent
+of host delivery. Compare `WorldPackageBodyReuse` with
+`WorldPackageRelationRowReuse` and `WorldPackageProductReuse` to distinguish
+individual parses from a complete retained relation. A stage can use a
+host-held relation on a different worker.
+`NativeProofOnlyImageSkipped` counts acquired entries outside physical
+execution demand. Compare `NativeApplySupportPrepared` and
+`NativeApplySupportPinned` on cold and repeated turns.
+On a detailed run, `world_support_groups_reused`
 counts groups that avoided encoding. In operation timings, compare
 `WorldProjectedGroupReuse` (singleton projection) with
 `WorldSupportReceiptModuleReuse` (decoded module tables),
