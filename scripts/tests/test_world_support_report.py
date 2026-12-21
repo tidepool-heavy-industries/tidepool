@@ -172,11 +172,34 @@ class ExecutionDemandTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ordinal"):
             support.package_closure((5, b"s", (bad,), *stage_links[3:]), item, set())
 
+    def test_selected_singletons_require_supported_tag_version_and_nonempty_groups(self):
+        symbol = ("u", "A", "value", "x", (0,))
+        group = cbor(("TPGRP", 2, 9, (symbol,), *((),) * 11, (2, (), ()), (), (), ()))
+        row = ("u", "A", b"iface", (group,))
+        product = support.unpack_module(cbor(("TPSLICE", 1, (row,))))
+        self.assertEqual(product.tag, "TPSLICE")
+        self.assertEqual(list(product.groups), [9])
+        for magic, version, rows in [
+            ("TPSLICE", 1, ()), ("TPSLICE", 1, (row, row)),
+            ("TPSLICE", 2, (row,)), ("TPOTHER", 1, (row,)),
+            ("TPSLICE", 1, ((*row[:3], ()),)),
+            ("TPSLICE", 1, ((*row[:3], (group, group)),)),
+        ]:
+            with self.subTest(magic=magic, version=version, rows=rows):
+                with self.assertRaises(ValueError):
+                    support.unpack_module(cbor((magic, version, rows)))
+
     def test_full_and_delta_packs_require_exact_transfers_and_item_commitments(self):
+        for tag in ("TPMOD", "TPSLICE"):
+            with self.subTest(tag=tag):
+                self.check_singleton_transfers(tag)
+
+    def check_singleton_transfers(self, tag):
         symbol = ("u", "A", "value", "x", (0,))
         identity = ("u", "A", "value", "x", None)
         group = cbor(("TPGRP", 2, 0, (symbol,), *((),) * 11, (2, (), ()), (), (), ()))
-        body = cbor(("TPMOD", 1, (("u", "A", b"", (group,)),)))
+        module_rows = (("u", "A", b"iface", (group,)),)
+        body = cbor((tag, 1, module_rows))
         manifest = cbor(("TPMODMAN", 1, (("u", "A", len(body), sha256(body).digest()),)))
         global_ = (symbol, (), (), 0, (0,))
         bindings = ((0, (symbol, (0, ()))),)
@@ -210,10 +233,20 @@ class ExecutionDemandTests(unittest.TestCase):
             cold, warm = support.report(paths, demand=True)["stages"]
             self.assertEqual(cold["execution_demand"], warm["execution_demand"])
             self.assertEqual(cold["execution_demand"]["projection_group_bytes"], len(group))
+            self.assertEqual(cold["execution_demand"]["module_coverage"], [{
+                "unit": "u", "module": "A", "tag": tag, "groups": 1,
+                "coverage": "complete" if tag == "TPMOD" else "selected",
+            }])
             self.assertEqual(cold["execution_demand"]["whole_scaffold"], {
                 "scaffold_groups": 1, "support_groups": 0, "home_groups": 1,
                 "witness_occurrences": 0, "group_bytes": len(group),
-            })
+            } if tag == "TPMOD" else None)
+            other = "TPSLICE" if tag == "TPMOD" else "TPMOD"
+            pack = paths[1] / "module-product-pack.cbor"
+            pack.write_bytes(cbor(("TPMODPACK", 1, (cbor((other, 1, module_rows)),))))
+            with self.assertRaisesRegex(ValueError, "unlisted singleton"):
+                support.report(paths, demand=True)
+            pack.write_bytes(cbor(("TPMODPACK", 1, ())))
             grants = Path(temp) / "stderr"
 
             def grant(entry=True, product=sha256(body).digest()):

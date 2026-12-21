@@ -222,11 +222,20 @@ def shape_counts(groups, keys):
     }
 
 
+class ModuleProduct(NamedTuple):
+    owner: tuple
+    tag: str
+    groups: dict
+
+
 def unpack_module(blob):
-    magic, version, (module,) = decode(blob)
-    if (magic, version) != ("TPMOD", 1):
+    magic, version, modules = decode(blob)
+    if (magic not in ("TPMOD", "TPSLICE") or type(version) is not int or version != 1
+            or not isinstance(modules, tuple) or len(modules) != 1):
         raise ValueError("unsupported singleton")
-    unit, name, _, groups = module
+    unit, name, _, groups = modules[0]
+    if not isinstance(groups, tuple) or (magic == "TPSLICE" and not groups):
+        raise ValueError("invalid singleton group inventory")
     rows = []
     for raw in groups:
         group = decode(raw)
@@ -240,7 +249,7 @@ def unpack_module(blob):
             raise ValueError("unsupported type graph")
         rows.append((ordinal, Group(tuple(map(receipt_symbol, binders)), group[10], (),
                                     len(raw), sha256(raw).hexdigest(), group[11], len(nodes))))
-    return (unit, name), index(rows)
+    return ModuleProduct((unit, name), magic, index(rows))
 
 
 def materialized(stage, directory, transfers):
@@ -251,19 +260,19 @@ def materialized(stage, directory, transfers):
     if supplied.keys() - {seal for _, seal in stage.bodies.values()}:
         raise ValueError("pack contains unlisted singleton")
     for seal, blob in supplied.items():
-        transfers[seal] = len(blob), *unpack_module(blob)
+        transfers[seal] = len(blob), unpack_module(blob)
 
     groups = {}
     for key, (size, seal) in stage.bodies.items():
         if seal not in transfers:
             raise ValueError(f"no preceding singleton transfer for {key}")
-        actual_size, owner, rows = transfers[seal]
-        if (size, key) != (actual_size, owner):
+        actual_size, product = transfers[seal]
+        if (size, key) != (actual_size, product.owner):
             raise ValueError("singleton size or owner mismatch")
         witnesses = index((i, refs) for i, refs, _ in stage.modules[key][8])
-        if rows.keys() != witnesses.keys():
+        if product.groups.keys() != witnesses.keys():
             raise ValueError("group inventory mismatch")
-        for ordinal, group in rows.items():
+        for ordinal, group in product.groups.items():
             groups[(*key, ordinal)] = group._replace(witnesses=witnesses[ordinal])
     return groups
 
@@ -457,6 +466,10 @@ def execution_demand(stage, directory, transfers):
         groups, target[7], witnesses, stage.packages, target[11], target[12], additions
     )
     occurrences = package_closure(stage.links, selection, demand.checked)
+    # A delta can omit bytes. Only the verified singleton tag establishes
+    # coverage, even if a slice contains every known group.
+    products = {key: transfers[seal][1] for key, (_, seal) in stage.bodies.items()}
+    complete_scaffold = products[demand.entry[:2]].tag == "TPMOD"
     return {
         "target": selection[3],
         "program_sha256": selection[2].hex(),
@@ -464,7 +477,12 @@ def execution_demand(stage, directory, transfers):
         "target_globals": len(target[7]),
         "materialized_home_groups": len(groups),
         "materialized_group_bytes": sum(row.size for row in groups.values()),
-        "whole_scaffold": scaffold_counts(groups, demand),
+        "module_coverage": [
+            {"unit": unit, "module": module, "tag": product.tag, "groups": len(product.groups),
+             "coverage": "complete" if product.tag == "TPMOD" else "selected"}
+            for (unit, module), product in sorted(products.items())
+        ],
+        "whole_scaffold": scaffold_counts(groups, demand) if complete_scaffold else None,
         "external_home_groups": len(demand.external),
         "external_group_bytes": sum(groups[key].size for key in demand.external),
         "local_home_roots": len(demand.local),
