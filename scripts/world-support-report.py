@@ -145,7 +145,7 @@ class Stage:
         self.sidecars = index((r[:2], r[2]) for r in rows)
 
         magic, version, fields = decode(certificate)
-        if (magic != "TPCERT" or (version, len(fields)) not in ((14, 10), (15, 11))
+        if (magic != "TPCERT" or (version, len(fields)) not in ((14, 10), (15, 11), (16, 10))
                 or fields[0] != "segment-originals-manifest"):
             raise ValueError("unsupported World certificate")
         if fields[1] != sha256(manifest).digest():
@@ -153,11 +153,14 @@ class Stage:
         digests = (fields[1].hex(), sha256(evidence).hexdigest())
         modules = list(expand(fields[2], fields[4], fields[7]))
         support = []
-        if version == 15:
-            for row in support_table(directory, fields[10], backing):
+        # Retained v15 captures include a redundant package manifest before
+        # the link index. In v16 the index owns the only copy.
+        support_ref = fields[-1] if version in (15, 16) else None
+        if support_ref is not None:
+            for row in support_table(directory, support_ref, backing):
                 support.append(row[1:3])
                 modules.append(row[:6] + digests + row[8:])
-        self.links = fields[9]
+        self.links = fields[8 if version == 16 else 9]
         self.support = set(support)
         self.modules = index((r[1:3], r) for r in modules)
         if {k for k, r in self.modules.items() if r[0] != "cached"} != self.bodies.keys():
@@ -176,7 +179,7 @@ class Stage:
         # sidecar in certificate order. Identical witness tables alone can alias.
         context = None
         if support:
-            digest = sha256(b"Tidepool World support v1\0" + fields[10][0])
+            digest = sha256(b"Tidepool World support v1\0" + support_ref[0])
             for key in support:
                 digest.update(self.bodies[key][1])
                 digest.update(sha256(self.sidecars[key]).digest())
@@ -189,7 +192,7 @@ class Stage:
             "support_file_bytes": sum(p.stat().st_size for p in directory.glob("*.support.cbor")),
             "support_modules": len(support),
             "support_context_sha256": context,
-            "support_seal": fields[10][0].hex() if version == 15 else None,
+            "support_seal": support_ref[0].hex() if support_ref is not None else None,
             "support_groups": sum(len(self.modules[k][8]) for k in support),
             "inline_groups": sum(len(r[8]) for r in fields[2]),
             "manifest_rows": len(self.bodies),

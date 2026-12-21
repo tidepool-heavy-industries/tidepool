@@ -330,6 +330,26 @@ class WorldSupportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "fresh module commitment mismatch"):
                 support.Stage(directory, {})
 
+    def test_shared_package_table_preserves_support_across_receipt_versions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cold = stage(root / "cold", True, True)
+            warm = stage(root / "warm", True)
+            certificate = warm / "certified-products.cbor"
+            magic, _, fields = support.decode(certificate.read_bytes())
+            links = (5, b"stage", (), (), (), (), ())
+            certificate.write_bytes(cbor((magic, 16, fields[:8] + (links, fields[10]))))
+            backing = {}
+            previous = support.Stage(cold, backing)
+            current = support.Stage(warm, backing)
+            self.assertEqual(current.links, links)
+            self.assertEqual(previous.modules, current.modules)
+            self.assertEqual(previous.summary["support_context_sha256"],
+                             current.summary["support_context_sha256"])
+            certificate.write_bytes(cbor((magic, 16, fields)))
+            with self.assertRaisesRegex(ValueError, "unsupported World certificate"):
+                support.Stage(warm, backing)
+
     def test_split_payload_agrees_with_inline_and_requires_matching_backing(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
