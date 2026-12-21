@@ -5404,7 +5404,11 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   ,"{{CELL_DECLS}}"
                   ,"__tidepool_cell_check :: Eff '[] ()"
                   ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
-                recipe = WorldCellRecipe "let answer = (1 :: Int)" template []
+                -- The offer replay needs a real source owner in its single
+                -- executable stage. Package imports alone issue no source proof.
+                offerTemplate = T.unpack (T.replace "{{CELL_IMPORTS}}"
+                  "import qualified WorldObservationNames\n{{CELL_IMPORTS}}" (T.pack template))
+                recipe = WorldCellRecipe "let answer = WorldObservationNames.observation1" offerTemplate []
                 planOut = work </> "cell-plan.cbor"
                 planRequest = WorldCellPlanRequest identity reference recipe Nothing planOut
             planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
@@ -5412,7 +5416,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
               runBoundWorldCellPlan request
             -- Expression planning needs no reserved value names or generations.
             -- Unused imports do not require a separate compiler name query.
-            let nameRecipe = recipe {worldCellSource=unlines
+            let nameRecipe = recipe {worldCellTemplate=template,worldCellSource=unlines
                   ["import WorldObservationNames", "(1 :: Int)"
                   ,"let observation3 = (2 :: Int)", "(3 :: Int)"]}
                 namesQuestion = planRequest {worldCellPlanRecipe=nameRecipe}
