@@ -353,6 +353,7 @@ import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ExactHydration
   ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, bindAndMergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), phaseHomeMetadata, CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
   , ExactInterfaceOperations, exactInterfaceOperations
+  , RequestIfaceDecoder, newRequestIfaceDecoder
   , readVerifiedExactIfaceClosureWithCheckedValuesReader, selectVerifiedExactInterfaces, selectVerifiedValueInterfaces
   , CheckedValueImportAuthority, noCheckedValueImports, checkedValueImportAuthorityFromVerified
   , checkedValueImportAuthorityFromCaptures, unionCheckedValueImports, admitsCheckedValueImport
@@ -381,6 +382,7 @@ import Tidepool.ExactScope
   ( ExactScope , scopeManifestPath, scopeProducerSha256, scopeLexical, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes, scopeSourceSelectedOwners, scopeCompletedSourceOriginals, scopeInterfaces, scopeInterfaceEvidence, ExactScopePurpose(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), revalidateSourceSelectedOriginals, extendSourceSelectedOriginals, readExactScope, validateExactScopeEnvironment, scopeInterfaceBytes, scopeOriginalBytes, readScopedInterfaceClosure, scopeValueInterfaces
   , scopeAvailableOriginalProducts
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner, validateExactScopeRequest
+  , WorldInputReader, newWorldInputReader, worldIfaceDecoder
   , exactInputRetentionLimits, optionalInputByteLimit, originalImageCountLimit, commitWorldInputRetention
   , WorldInputFacts, WorldInputPayload, worldInputsPayload, WorldBinding, CapturedWorldSources, readWorldInputsWithOwner, readWorldSuccessorWithOwner, WorldSuccessorInputs, worldSuccessorFacts, worldSuccessorChangedAliases, worldInputsIdentity, worldInputsIdentityBytes, worldInputsProducer, worldInputsProfile
   , worldInputsCompilerIdentity, worldInputsCompilerIdentityBytes, worldInputsSources, worldSourceRoots, worldSourceFiles, worldSourceDomainSha256, worldInputsSourceModuleHints, worldInputsSamePrimary, worldInputsRetainedCharge, worldInputCharges, WorldInputCharges(..), worldInputsBindings, worldInputsBindingScope
@@ -1466,7 +1468,7 @@ data PipelineVariant = PipelineVariant
 -- Operation-local source admission reuses the actual held facts. Only its
 -- explicit selected-source receipt leaves the compile; no callback owns a world.
 data WorldSourceInputBasis = WorldSourceInputBasis
-  { wsibOwner :: ExactInputOwner
+  { wsibOwner :: WorldInputReader
   , wsibFacts :: WorldInputFacts
   , wsibSourceHeaders :: WorldSourceHeaders
   , wsibQualifiedGraph :: Maybe ModuleGraph
@@ -1606,11 +1608,11 @@ projectWorldLexicalGraph (SourceGraphObservation observedGraph _) sourceGraph le
     _ -> Right node
   pure (selected {hsc_mod_graph=mkModuleGraph nodes},worldVirtualImportGraph lexical)
 
-readWorldImportBasis :: ExactInputOwner -> HscEnv -> WorldInputFacts
+readWorldImportBasis :: WorldInputReader -> HscEnv -> WorldInputFacts
   -> [VerifiedWorldDeclarationSurface] -> [ImportIntent] -> ParsedModuleDemand -> IO WorldImportStageInputs
 readWorldImportBasis = readWorldImportBasisWithRoots Set.empty
 
-readWorldImportBasisWithRoots :: Set.Set (String,String) -> ExactInputOwner -> HscEnv -> WorldInputFacts
+readWorldImportBasisWithRoots :: Set.Set (String,String) -> WorldInputReader -> HscEnv -> WorldInputFacts
   -> [VerifiedWorldDeclarationSurface] -> [ImportIntent] -> ParsedModuleDemand -> IO WorldImportStageInputs
 readWorldImportBasisWithRoots graphDemandedRoots owner environment facts declarations intents parsed = do
   -- Exact TYPE hydration registers source-less locations in its Finder. Source
@@ -1848,7 +1850,7 @@ qualifyWorldImportSources accumulated headers actual initial = do
 -- Complete their selected physical parents after downsweep, using the same
 -- captured TYPE and source classifier as the initial basis. Prior candidate
 -- classifications remain authoritative when the graph reaches them again.
-completeWorldImportBasis :: IORef HydratedInterfaceClosure -> ExactInputOwner -> HscEnv
+completeWorldImportBasis :: IORef HydratedInterfaceClosure -> WorldInputReader -> HscEnv
   -> WorldInputFacts -> [VerifiedWorldDeclarationSurface] -> [ImportIntent]
   -> ParsedModuleDemand -> WorldImportBasis -> HydratedExactInterfaces -> ModuleGraph
   -> Ghc (WorldImportBasis, HydratedExactInterfaces)
@@ -3502,11 +3504,15 @@ runHeldWorldCellPlanning baseEnv timing (HeldCompilerWorld facts _ _ _) executor
         pure bytes
       CheckWorldCellPlan question -> liftIO (evaluate (validateHeldWorldCell facts question selected))
 
+-- Issued once after plan validation. Decodes and the sealed operand belong
+-- to this live admission, including generated-instance retries.
+data WorldCellAdmissionInputs = WorldCellAdmissionInputs !WorldInputReader !(Maybe WorldCellOperandInputs)
+
 -- The local attempt borrows only fixed package state and captured source roots.
 -- Its memo, home recovery and completed target remain with this completion;
 -- nothing is published into the universe's source/original/recovery indexes.
 data WorldSourceOperation result where
-  WorldCellSource :: WorldCellPrepareRequest -> IORef (Maybe WorldCellOperandInputs)
+  WorldCellSource :: WorldCellPrepareRequest -> WorldCellAdmissionInputs
     -> WorldCellPrefix -> HeldWorldCellStage -> PipelineSelection checked -> Set.Set SymbolIdentity
     -> WorldSourceOperation (CompletedCompilerResult checked)
   WorldObservationSource :: IO () -> WorldObservationStage -> WorldSourceOperation BS.ByteString
@@ -3613,11 +3619,11 @@ runWorldObservation guard producer universe baseEnv timing attempt world grant e
 
 compileHeldWorldCell :: IO () -> Maybe CompilerProducerIdentity -> CompilerUniverse -> HscEnv -> Bool -> IORef InterpreterAttemptState
   -> HeldCompilerWorld -> CompilerExecutionGrant -> CompilerExecutor -> WorldCellPrepareRequest
-  -> IORef (Maybe WorldCellOperandInputs) -> WorldCellPrefix -> HeldWorldCellStage -> PipelineSelection result -> Set.Set SymbolIdentity
+  -> WorldCellAdmissionInputs -> WorldCellPrefix -> HeldWorldCellStage -> PipelineSelection result -> Set.Set SymbolIdentity
   -> Ghc (CompletedCompilerResult result)
-compileHeldWorldCell guard producer universe baseEnv timing attempt world grant executor question operandRef prefix stage selection retained =
+compileHeldWorldCell guard producer universe baseEnv timing attempt world grant executor question admissionInputs prefix stage selection retained =
   runHeldWorldSource guard producer universe baseEnv timing attempt world grant executor
-    (WorldCellSource question operandRef prefix stage selection retained)
+    (WorldCellSource question admissionInputs prefix stage selection retained)
 
 -- Both closed operations share source policy, dependency preparation, demand
 -- resolution and the target HPT hook. Their completion owners remain distinct.
@@ -3717,23 +3723,11 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
     WorldObservationSource _ (WorldObservationStage _ _ _ _ _ prefix operand names _) -> do
       either (\detail -> liftIO (throwIO (SourceRejection detail))) pure
         (validateObservationContribution prefix operand names parsedDemand)
-  -- Captured only after this issued stage has passed source policy and the
-  -- parsed no-execution proof. The admission retains the same sealed operand
-  -- across stages and retries; it never becomes a public World binding.
-  operandEnvironment <- getSession
-  let readOperand request operandRef = case request of
-        Nothing -> pure Nothing
-        Just (WorldCellOperandRequest descriptor sha semantic) -> do
-          cached <- readIORef operandRef
-          case cached of
-            Just value -> pure (Just value)
-            Nothing -> do
-              value <- readWorldCellOperandWithOwner (universeOriginalInputs universe) operandEnvironment facts descriptor sha semantic
-              writeIORef operandRef (Just value)
-              pure (Just value)
-  operand <- liftIO $ case operation of
-    WorldObservationSource {} -> pure Nothing
-    WorldCellSource question operandRef _ _ _ _ -> readOperand (worldCellPrepareOperand question) operandRef
+  WorldCellAdmissionInputs reader operand <- liftIO $ case operation of
+    WorldObservationSource {} -> do
+      inputs <- newWorldInputReader (universeOriginalInputs universe)
+      pure (WorldCellAdmissionInputs inputs Nothing)
+    WorldCellSource _ inputs _ _ _ _ -> pure inputs
   initialBase <- getSession
   initial <- liftIO $ case operation of
     WorldCellSource _ _ prefix _ _ _ -> restoreWorldCellPrefixHomes initialBase prefix
@@ -3748,7 +3742,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   operandInputs <- either (liftIO . throwIO) pure
     (mergeHydratedInterfaceClosures [priorInputs,hydratedExactInputs operandOwner])
   setSession withOperand
-  declarationInputs <- liftIO (hydrateWorldDeclarationInputs (universeOriginalInputs universe) operandInputs withOperand facts)
+  declarationInputs <- liftIO (hydrateWorldDeclarationInputs reader operandInputs withOperand facts)
   (current,privateInputs,verifiedDeclarations) <- either (\reason -> liftIO $ do
     emitWorldAcquisitionRejection "world declaration type input" path reason
     traceStageIO "declaration-inputs-refused" [("detail", LogText reason)]
@@ -3772,7 +3766,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   capturedRequests <- either (liftIO . fail) pure
     (capturedImportIntents (moduleDemandCapturedImports parsedDemand))
   pendingImports <- withHeldWorldSourceRefusal $ liftIO
-    (readWorldImportBasis (universeOriginalInputs universe) current facts verifiedDeclarations
+    (readWorldImportBasis reader current facts verifiedDeclarations
       capturedRequests parsedDemand)
   traceStage "import-basis-issued" []
   prefixImports <- liftIO $ case operation of
@@ -3851,7 +3845,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         , pvDependencyBasis=dependencyBasis
         , pvWorldOperand=operand
         , pvWorldSources=Just WorldSourceInputBasis
-            {wsibOwner=universeOriginalInputs universe,wsibFacts=facts,wsibReceipt=importsRef
+            {wsibOwner=reader,wsibFacts=facts,wsibReceipt=importsRef
             ,wsibSourceHeaders=headerTable physicalSweep,wsibQualifiedGraph=qualifiedGraph
             ,wsibDemand=parsedDemand,wsibAccumulated=accumulated,wsibImports=importBasis
             ,wsibPrefix=prefixImports,wsibDeclarations=verifiedDeclarations,wsibIntents=capturedRequests
@@ -3913,7 +3907,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                   , wmpImportHydrated=importHydrated,wmpOperandImports=operandImports
                   , wmpImportBasis=importBasis,wmpOperand=operandProjection
                   , wmpTarget=target,wmpSourceOwners=sourceOwners,wmpMatched=matched
-                  , wmpInputOwner=universeOriginalInputs universe,wmpFacts=facts
+                  , wmpInputOwner=reader,wmpFacts=facts
                   , wmpAccumulated=accumulated,wmpPath=path,wmpOffset=offset
                   , wmpPurpose=purpose,wmpDeclarationImports=declarationImports
                   , wmpParsedDemand=parsedDemand,wmpAcquired=acquiredRef,wmpResolved=resolvedRef,wmpNative=nativeRef
@@ -4614,7 +4608,7 @@ resolveWorldTargetAliases acquired selected phase = do
 
 data WorldSourceDemand = WorldCellInputDemand | WorldObservationInputDemand
 
-acquireWorldCellInputs :: ExactInputOwner -> WorldInputFacts -> IORef HydratedInterfaceClosure -> FilePath -> Int -> Set.Set (String,String)
+acquireWorldCellInputs :: WorldInputReader -> WorldInputFacts -> IORef HydratedInterfaceClosure -> FilePath -> Int -> Set.Set (String,String)
   -> PhaseHomeAuthority -> Map.Map (String,String) CanonicalInterfaceAdmission -> CapturedInterfaceInputs -> SegmentDemandScope WorldDemandBinding -> ParsedModuleDemand -> WorldSourceDemand
   -> IO (PhaseHomeAuthority,AcquiredWorldTargetInputs)
 acquireWorldCellInputs owner facts accumulated path consumer sourceOwners authority admitted capturedInterfaces scope parsedDemand mode = do
@@ -5259,7 +5253,7 @@ data WorldPhasePlan result = WorldPhasePlan
   , wmpTarget :: ModuleName
   , wmpSourceOwners :: Set.Set (String,String)
   , wmpMatched :: MatchedImportDriver
-  , wmpInputOwner :: ExactInputOwner
+  , wmpInputOwner :: WorldInputReader
   , wmpFacts :: WorldInputFacts
   , wmpAccumulated :: IORef HydratedInterfaceClosure
   , wmpPath :: FilePath
@@ -6409,9 +6403,9 @@ observationInterface (CachedObservation _ entry) = hm_iface (finalizedHomeModInf
 observationInterface (CanonicalObservation _ input) = hm_iface (canonicalOriginalHome input)
 observationInterface (HydratedObservation _ home _) = hm_iface home
 
-observationBashQuoteInterface :: HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission
+observationBashQuoteInterface :: RequestIfaceDecoder -> HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission
   -> ModuleObservation -> IO (Maybe BashQuoteProducerObservation)
-observationBashQuoteInterface environment admissions observation = case observation of
+observationBashQuoteInterface decoder environment admissions observation = case observation of
   LoadedObservation loaded -> acquired (loadedAcquisition loaded)
   CachedObservation _ entry -> acquired $ case gmePayload entry of
     ValidationOnly _ _ acquisition -> acquisition
@@ -6420,7 +6414,7 @@ observationBashQuoteInterface environment admissions observation = case observat
   HydratedObservation _ _ candidate -> admitted (admittedCandidateProof candidate)
   where
     interface = observationInterface observation
-    admitted proof = observeAdmittedBashQuoteInterface environment admissions (ModuleInterfaceAdmission proof) interface
+    admitted proof = observeAdmittedBashQuoteInterface decoder environment admissions (ModuleInterfaceAdmission proof) interface
     acquired (FreshCompletion (FreshSourceAdmission owner kind source _) _) =
       pure (observeFreshBashQuoteInterface owner kind source interface)
     acquired (ReusedCanonical original) = admitted (admittedOriginalProof original)
@@ -8839,7 +8833,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               -- Sibling identities precede lowering even for native cycles.
               (siteEnvironment,preparedNormallyReusable,preparedReusable,observations') <- acquirePreparationEnvironment finalizedObservations
               facts <- liftIO (mapM observationFacts observations')
-              quoteObservations <- liftIO (mapM (observationBashQuoteInterface certifiedEnv selectedCanonicalInterfaces) observations')
+              decoder <- liftIO $ case pvWorldSources completedVariant of
+                Just inputs -> pure (worldIfaceDecoder (wsibOwner inputs))
+                Nothing -> newRequestIfaceDecoder
+              quoteObservations <- liftIO (mapM (observationBashQuoteInterface decoder certifiedEnv selectedCanonicalInterfaces) observations')
               -- Core references and reexports constrain reuse even for a
               -- World stage whose native work is discovered after lowering.
               forceValidationOnly <- liftIO (lookupEnv "TIDEPOOL_TEST_FORCE_VALIDATION_ONLY")
@@ -10094,7 +10091,7 @@ withResidentPipelineSelectedRequests baseIncludes useRequests =
 -- may be observed after close, but cannot authorize another scope or allowance.
 data HeldWorldCellAdmission = HeldWorldCellAdmission (IORef CompilerPhase)
   HeldWorldQueryBinding WorldCellPrepareRequest HeldWorldCellPlan CompilerExecutionGrant CompilerExecutor
-  (IORef WorldCellPrefix) (IORef (Maybe WorldCellOperandInputs))
+  (IORef WorldCellPrefix) WorldCellAdmissionInputs
 
 -- Private compiler facts from successfully completed earlier stages. They grant
 -- neither runtime values nor permission to publish a partial cell.
@@ -10955,16 +10952,15 @@ withResidentCompilerScopes baseIncludes useRequests = do
                       | worldCellPrepareIdentity question == worldInputsIdentity facts
                         && worldCellPrepareRealization question == worldRealizationText issued -> do
                           selected <- readIORef universe
-                          operand <- newIORef Nothing
                           admitted <- reflectGhc (runHeldWorldCellPlanning baseEnv timing world executor
                             (CheckWorldCellPlan question)) session
                           case admitted of
                             Left refusal -> pure (Left refusal)
                             Right plan -> do
+                              reader <- newWorldInputReader (universeOriginalInputs selected)
                               captured <- forM (worldCellPrepareOperand question) $ \(WorldCellOperandRequest descriptor sha semantic) ->
-                                readWorldCellOperandWithOwner (universeOriginalInputs selected) baseEnv facts descriptor sha semantic
+                                readWorldCellOperandWithOwner reader baseEnv facts descriptor sha semantic
                                   `catch` translateHeldWorldInputFailure descriptor
-                              writeIORef operand captured
                               requireCompilerExecutorOpen executor
                               world <- readIORef heldWorld >>= maybe (throwIO WorldCellUnavailable) pure
                               selected <- readIORef universe
@@ -10972,7 +10968,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                               inherited <- worldCellInheritedImports parserFlags facts (worldCellPrepareRecipe question)
                               prefix <- newIORef (WorldCellPrefix 0 EmptyPrefixHomes (mkModuleGraph []) Nothing [] basis inherited WorldStagePending)
                               pure (Right (HeldWorldCellAdmission phase
-                                (HeldWorldQueryBinding (worldInputsIdentity facts) issued) question plan grant executor prefix operand))
+                                (HeldWorldQueryBinding (worldInputsIdentity facts) issued) question plan grant executor prefix (WorldCellAdmissionInputs reader captured)))
                     _ -> pure (Left WorldCellUnavailable)
                 prepareWorldCellStage (HeldWorldCellAdmission issuingPhase expected question (HeldWorldCellPlan plan) _ executor prefixRef _) = runGuarded $ do
                   unless (issuingPhase == phase) (throwIO CheckedPurposeMismatch)
@@ -11011,7 +11007,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                 compileWorldCell :: forall result. HeldWorldCellAdmission
                   -> PipelineSelection result -> Set.Set SymbolIdentity
                   -> IO (CompletedCompilerResult result)
-                compileWorldCell admission@(HeldWorldCellAdmission issuingPhase expected question _ grant executor prefixRef operandRef)
+                compileWorldCell admission@(HeldWorldCellAdmission issuingPhase expected question _ grant executor prefixRef admissionInputs)
                     selection retained = runGuarded $ do
                   unless (issuingPhase == phase) (throwIO CheckedPurposeMismatch)
                   requireCompilerExecutorOpen executor
@@ -11036,7 +11032,7 @@ withResidentCompilerScopes baseIncludes useRequests = do
                           selected <- readIORef universe
                           bracket (reflectGhc getSession session) (\original -> reflectGhc (setSession original) session) $ \_ -> do
                             result <- reflectGhc (compileHeldWorldCell requireReady producer selected baseEnv timing interpreterAttempt world grant executor
-                              question operandRef prefix stage selection retained) session
+                              question admissionInputs prefix stage selection retained) session
                               `catch` \failure@(GeneratedInstanceRejection _ rejected) -> do
                                 let retry = retryCellInstancePlan rejected current
                                 when (retry /= current) $

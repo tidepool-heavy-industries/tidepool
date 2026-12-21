@@ -35,11 +35,11 @@ import GHC.Unit.Module (Module, ModuleName, mkModuleName, moduleName, moduleName
 import GHC.Types.SourceFile (HscSource(..))
 import GHC.Unit.Types (unitString)
 import GHC.Utils.Fingerprint (fingerprintByteString)
-import Tidepool.ExactHydration (CapturedInterfaceInputs, ExactIfaceArtifact(..), readVerifiedExactIfaceClosureWithCheckedValuesReader, selectVerifiedExactInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, verifiedInterfaceProducts, sameExactInterfaceIdentity)
+import Tidepool.ExactHydration (CapturedInterfaceInputs, ExactIfaceArtifact(..), RequestIfaceDecoder, readCapturedExactIfaceClosureWithCheckedValues, selectVerifiedExactInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, verifiedInterfaceProducts, sameExactInterfaceIdentity)
 import Language.Haskell.TH.Syntax (addDependentFile, lift, loc_filename, location, runIO)
 import System.FilePath (takeDirectory, (</>))
 import Tidepool.ExactScope
-  ( CanonicalInterfaceAdmission(..), canonicalInterfaceInput, canonicalOrigin, isSourceOriginal, admittedInterfaceSourceSha256, canonicalProofInterfaceBytes, ShippedHomeModuleOrigin(..), CanonicalAdmissionKind(..)
+  ( CanonicalInterfaceAdmission(..), canonicalInterfaceInput, canonicalOrigin, isSourceOriginal, admittedInterfaceSourceSha256, ShippedHomeModuleOrigin(..), CanonicalAdmissionKind(..)
   , CanonicalInterfaceProof, captureCanonicalMetadata, capturedCanonicalMetadataProof
   , canonicalProofInterfaceBody, relocateCanonicalInterfaceProof, resolveShippedHomeModuleWithEvidence )
 import Tidepool.ArtifactBytes (captureArtifactBytes, artifactSha256)
@@ -116,10 +116,10 @@ observeFreshBashQuoteInterface owner kind source interface
       Just (BashQuoteProducerObservation interface Nothing)
   | otherwise = Nothing
 
-observeAdmittedBashQuoteInterface :: HscEnv
+observeAdmittedBashQuoteInterface :: RequestIfaceDecoder -> HscEnv
   -> Map.Map (String,String) CanonicalInterfaceAdmission -> CanonicalInterfaceAdmission -> ModIface
   -> IO (Maybe BashQuoteProducerObservation)
-observeAdmittedBashQuoteInterface environment admissions admission interface
+observeAdmittedBashQuoteInterface decoder environment admissions admission interface
   | not (recipeInterface interface) = pure Nothing
   | ModuleInterfaceAdmission proof <- admission
   , isSourceOriginal (canonicalOrigin proof) = do
@@ -136,9 +136,9 @@ observeAdmittedBashQuoteInterface environment admissions admission interface
       -- only this selected proof's exact requirements, never the HPT inventory.
       closure <- either fail pure (proofClosure Map.empty [admission])
       let readInput wanted = case Map.lookup (exactUnit wanted,exactModule wanted) closure of
-            Just selectedProof -> canonicalProofInterfaceBytes selectedProof wanted
+            Just selectedProof -> canonicalProofInterfaceBody selectedProof wanted
             Nothing -> fail "literal Bash producer capture leaves its selected proof closure"
-      captured <- readVerifiedExactIfaceClosureWithCheckedValuesReader readInput environment
+      captured <- readCapturedExactIfaceClosureWithCheckedValues decoder readInput environment
         [selectedArtifact | selectedProof <- Map.elems closure
           , let (selectedArtifact,_,_) = canonicalInterfaceInput selectedProof] [] >>= either fail pure
       selected <- either fail pure (selectVerifiedExactInterfaceProducts captured [artifact])

@@ -117,6 +117,7 @@ import Tidepool.DependencyEvidence
   , captureDependencySearchPath, dependencyCandidates, writeWorldDependencyEvidence
   , DependencyImport(..), DependencyQualifier(..), ProductAvailability(..), encodeDependencyEvidence )
 import Tidepool.ExactHydration (emptyHydratedInterfaceClosure, ExactIfaceArtifact(..), hydrateExactScope
+  , readCapturedExactIfaceArtifacts
   , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
   , generatedTypedSegmentRecipeWithImportRendering, hydratedExactInterfaces, hydratedInterfaceProduct
   , hydratedExactEnvironment, bindHydratedInterfacePhase, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), PhaseHomeMetadata(..))
@@ -130,7 +131,7 @@ import Tidepool.ExactScope
   , canonicalCorePath, canonicalCoreSha256, readExactScope, revalidateExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , FreshOutputSeals, emptyFreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, writeFreshOutputStream
-  , newExactInputOwner, readExactScopeWithOwner, scopeInterfaceBytes, readScopedInterfaces, reuseWorldDependencyEncoding
+  , newExactInputOwner, newWorldInputReader, worldIfaceDecoder, readExactScopeWithOwner, scopeInterfaceBytes, readScopedInterfaces, reuseWorldDependencyEncoding
   , exactInputRetentionLimits, optionalInputByteLimit, commitWorldInputRetention, publishModuleRowDonor, moduleRowRetention
   , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration
   , WorldObservationProfile(..), worldLexicalObservation, worldObservationProfile
@@ -1075,28 +1076,40 @@ worldHistoricalValueTypeSelections = withTiming $ withScratch $ \work ->
     withRootedCompilerEnvironment work $
       withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> scopedRunGhc compiler $ do
         environment <- getSession
-        let demand alias = liftIO (readWorldBindingInputs owner environment facts [alias])
-              >>= either (liftIO . fail) (pure . (\(_,_,types) -> types))
+        liftIO (commitWorldInputRetention owner 0 (pure ()))
+        reader <- liftIO (newWorldInputReader owner)
+        let demand alias = liftIO $ captureDiagnostics $
+              readWorldBindingInputs reader environment facts [alias] >>= either fail (pure . (\(_,_,types) -> types))
             moduleSeal types = exactSha256 . worldTypeEntryArtifact <$>
               maybe (fail "historical demand lost its defining Module") pure (Map.lookup ("main","Module") types)
-        first <- demand "first"
-        second <- demand "second"
+        (first,firstRead) <- demand "first"
+        (second,secondRead) <- demand "second"
+        liftIO $ unless (all ((== [1]) . counterValues "exact_iface_read_calls.Module") [firstRead,secondRead])
+          (fail "historical TYPE demand must decode each distinct Module seal once")
         firstSeal <- liftIO (moduleSeal first)
         secondSeal <- liftIO (moduleSeal second)
         liftIO $ unless (firstSeal /= secondSeal)
           (fail "individual historical demands collapsed different authenticated TYPE bodies")
-        conflict <- liftIO (readWorldBindingInputs owner environment facts ["first","second"])
+        conflict <- liftIO (readWorldBindingInputs reader environment facts ["first","second"])
         liftIO $ case conflict of
           Left "world TYPE contributions select conflicting exact bindings" -> pure ()
           Left reason -> fail ("historical active conflict had another refusal: " ++ reason)
           Right _ -> fail "historical TYPE versions entered one selected owner namespace"
-        retried <- demand "first"
+        (retried,retry) <- demand "first"
+        liftIO $ unless (counterValues "exact_iface_decode_reuse.Module" retry == [1]
+            && null (counterValues "exact_iface_read_calls.Module" retry))
+          (fail "conflicting demand discarded the first admitted Module decode")
         retriedSeal <- liftIO (moduleSeal retried)
         liftIO $ unless (retriedSeal == firstSeal && Map.keysSet (worldInputsBindings facts) == Map.keysSet aliases)
           (fail "historical conflict changed the retained predecessor or its individual selection")
         operands <- forM [("first",firstOperand),("second",secondOperand)] $ \(label,operand) -> do
           (operandPath,seal) <- liftIO (writeDescriptor ("historical-operand-" ++ label) operand)
-          liftIO (readWorldCellOperandWithOwner owner environment facts operandPath seal (operandIdentity operand))
+          (value,operandLog) <- liftIO $ captureDiagnostics
+            (readWorldCellOperandWithOwner reader environment facts operandPath seal (operandIdentity operand))
+          liftIO $ unless (counterValues "exact_iface_decode_reuse.Module" operandLog == [1]
+              && null (counterValues "exact_iface_read_calls.Module" operandLog))
+            (fail "operand did not borrow the matching historical Module decode")
+          pure value
         liftIO $ case mergeWorldTypeInputs (map worldCellOperandBinding operands) (map worldCellOperandTypes operands) of
           Left "world TYPE contributions select conflicting exact bindings" -> pure ()
           Left reason -> fail ("historical operand conflict had another refusal: " ++ reason)
@@ -1216,7 +1229,7 @@ worldValueTypeHistoriesFor fixture = withTiming $ withScratch $ \work ->
     withRootedCompilerEnvironment work $
       withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> scopedRunGhc compiler $ do
         environment <- getSession
-        owner <- liftIO newExactInputOwner
+        owner <- liftIO (newExactInputOwner >>= newWorldInputReader)
         -- TYPE custody is demanded by a value manifest, never by a new primary
         -- module association or a newly visible value occurrence.
         (_,_,dependencyOwners) <- liftIO (worldValueColdCensus initial)
@@ -2021,7 +2034,7 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
       >>= either (liftIO . fail . show) pure
     unless (length (prologueImports (cellPlanPrologue lexicalPlan)) == length orderedImports)
       (liftIO (fail "cell lexical parser lost complete published import statements"))
-    owner <- liftIO newExactInputOwner
+    owner <- liftIO (newExactInputOwner >>= newWorldInputReader)
     types <- liftIO (readWorldTypeInputs owner environment original selectedOwners) >>= either (liftIO . fail) pure
     unless (Set.fromList selectedOwners `Set.isSubsetOf` Map.keysSet types
         && all (\key -> case Map.lookup key types of
@@ -2039,7 +2052,7 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
   -- interface oracle for the untrusted lexical export vector.
   exported <- withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> scopedRunGhc compiler $ do
     environment <- getSession
-    owner <- liftIO newExactInputOwner
+    owner <- liftIO (newExactInputOwner >>= newWorldInputReader)
     typeOutcomes <- forM primaryHistory $ \(incremental,cold) -> forM (Map.keys allPrimary) $ \key -> do
       actual <- liftIO (readWorldTypeInputs owner environment incremental [key])
       expected <- liftIO (readWorldTypeInputs owner environment cold [key])
@@ -2144,12 +2157,28 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
           primary pairs base [] acquisition emptyBinding)
       withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> scopedRunGhc compiler $ do
         environment <- getSession
-        owner <- liftIO newExactInputOwner
+        worker <- liftIO newExactInputOwner
+        -- No retained originals. Only the live admission may borrow a decode.
+        liftIO (commitWorldInputRetention worker 0 (pure ()))
+        owner <- liftIO (newWorldInputReader worker)
         result <- liftIO (hydrateWorldDeclarationInputs owner emptyHydratedInterfaceClosure environment facts)
         liftIO $ case result of
-          Right (_,_,[verified]) | accept
+          Right (current,_,[verified]) | accept
             , (exactUnit (verifiedWorldDeclarationInterface verified),exactModule (verifiedWorldDeclarationInterface verified)) == key
-            , verifiedWorldDeclarationExports verified == normalizeDeclarationExports exports -> pure ()
+            , verifiedWorldDeclarationExports verified == normalizeDeclarationExports exports -> do
+                let select reader = captureDiagnostics (readWorldTypeInputs reader current facts [key] >>= either fail pure)
+                (entries,warm) <- select owner
+                requireUserError "warm interface custody" "captured interface token differs from requested seal" $
+                  readCapturedExactIfaceArtifacts (worldIfaceDecoder owner) (const (pure (captureArtifactBytes BS.empty)))
+                    current (map worldTypeEntryArtifact (Map.elems entries))
+                (_,cold) <- newWorldInputReader worker >>= select
+                unless (Map.member key entries && counterValues "package_proof.union_extensions" warm == [1])
+                  (fail "declaration reuse skipped the receiving package selection")
+                forM_ (Map.keys entries) $ \(_,name) -> unless
+                  (counterValues ("exact_iface_decode_reuse." ++ name) warm == [1]
+                    && null (counterValues ("exact_iface_read_calls." ++ name) warm)
+                    && counterValues ("exact_iface_read_calls." ++ name) cold == [1])
+                  (fail ("declaration decode escaped its admission or was repeated for " ++ name))
           Left _ | not accept -> pure ()
           _ -> fail ("World lexical export authentication disagreed with actual interface: " ++ label)
   -- Reordering physical rows/blocks does not change the three compiler roots.
@@ -2181,7 +2210,7 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
     (packet 6 product primary blockPairs base [] emptyAcquisition emptyBinding)
   withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> scopedRunGhc compiler $ do
     environment <- getSession
-    owner <- liftIO newExactInputOwner
+    owner <- liftIO (newExactInputOwner >>= newWorldInputReader)
     result <- liftIO (readWorldTypeInputs owner environment passive selectedOwners)
     case result of
       Left _ -> pure ()
@@ -2330,7 +2359,7 @@ semanticWorldInputControls published interfaceOnlyParcel handles work scopePath 
     unless (not exists) (fail "captured package control requires absent physical aliases")
   withResidentCompilerScopes [] $ \runScope -> runScope (pure ()) $ \compiler -> scopedRunGhc compiler $ do
     environment <- getSession
-    owner <- liftIO newExactInputOwner
+    owner <- liftIO (newExactInputOwner >>= newWorldInputReader)
     captured <- liftIO (readWorldTypeInputs owner environment aliased selectedOwners)
     case captured of
       Left reason -> liftIO (fail ("captured package/owning-interface authentication failed for absent receiving aliases: " ++ reason))
@@ -3268,7 +3297,8 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
             body = encode sealed
             digest = SHA.hash body
         BS.writeFile operandPath body
-        admitted <- readWorldCellOperandWithOwner owner environment facts operandPath digest (operandIdentity sealed)
+        reader <- newWorldInputReader owner
+        admitted <- readWorldCellOperandWithOwner reader environment facts operandPath digest (operandIdentity sealed)
         let artifact = worldCellOperandInterface admitted
             leaf = (exactUnit artifact,exactModule artifact)
             types = worldCellOperandTypes admitted
@@ -3499,7 +3529,8 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 selectedOperand = WorldCellOperandRequest descriptor (SHA.hash bytes) (operandIdentity exposed)
             BS.writeFile descriptor bytes
             environment <- maybe (fail "ordinary operand control lacks its compiler capture") (pure . fst) originalCapture
-            selected <- readWorldCellOperandWithOwner owner environment facts descriptor (SHA.hash bytes) (operandIdentity exposed)
+            reader <- newWorldInputReader owner
+            selected <- readWorldCellOperandWithOwner reader environment facts descriptor (SHA.hash bytes) (operandIdentity exposed)
             let aliasTemplate = unlines [if line == "{{CELL_DECLS}}"
                   then "class TidepoolCellExpression value where { __tidepoolCellExpression :: value -> Eff '[] () }\n"
                     ++ "instance TidepoolCellExpression Int where { __tidepoolCellExpression value = value `seq` pure () }\n"
@@ -3985,8 +4016,8 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   (fail ("Bash control lost its selected Original premise: " ++ name))
               check label context omitted replacements extra expression expected inspect =
                 checkWithReceipt label context omitted replacements extra expression expected inspect (\_ _ -> pure ())
-              checkWithReceipt = checkWithQualification Nothing
-              checkWithQualification reused label context omitted replacements extra expression expected inspect inspectReceipt = do
+              checkWithReceipt = checkWithQualification Nothing []
+              checkWithQualification reused producers label context omitted replacements extra expression expected inspect inspectReceipt = do
                 hPutStrLn stderr ("Bash input control starting: " ++ label)
                 let directory = rootB </> label
                 createDirectory directory
@@ -4003,7 +4034,12 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   -- completions. Committed source reuse has its separate counted
                   -- CarriedType history; this pair checks repeated receipt identity.
                   let reusedCounter = "world.cell.reused_source_qualifications"
-                  (outcome,counters,diagnostics) <- captureDiagnosticsWithCounters [(reusedCounter,2)] $ try $
+                      readCounter name = "exact_iface_read_calls." ++ name
+                      hitCounter name = "exact_iface_decode_reuse." ++ name
+                      -- Two requests, each with a declaration, two import
+                      -- passes at most, and three overlapping producer closures.
+                      decodes = concat [[(readCounter name,2),(hitCounter name,12)] | name <- producers]
+                  (outcome,counters,diagnostics) <- captureDiagnosticsWithCounters ((reusedCounter,2):decodes) $ try $
                     forM_ (if expected == BashInputAccepted then [0,1 :: Int] else [0]) $ \iteration -> do
                       let caseLabel = "attempt-" ++ show iteration
                           qualify = case reused of
@@ -4028,10 +4064,16 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                       missingOriginal name = not (null (rejection
                         ["literal Bash expansion input","literal Bash expansion lacks its selected Original; owner=main:" ++ name]))
                   case (expected,outcome) of
-                    (BashInputAccepted,Right ()) -> forM_ reused $ \count ->
-                      unless (capturedDiagnosticCounterValues counters reusedCounter == Just [count])
-                        (fail ("canonical selection did not reuse the expected qualification: "
-                          ++ show (capturedDiagnosticCounterValues counters reusedCounter)))
+                    (BashInputAccepted,Right ()) -> do
+                      forM_ reused $ \count ->
+                        unless (capturedDiagnosticCounterValues counters reusedCounter == Just [count])
+                          (fail ("canonical selection did not reuse the expected qualification: "
+                            ++ show (capturedDiagnosticCounterValues counters reusedCounter)))
+                      forM_ producers $ \name -> do
+                        let physical = capturedDiagnosticCounterValues counters (readCounter name)
+                            shared = capturedDiagnosticCounterValues counters (hitCounter name)
+                        unless (physical == Just [1,1] && maybe False ((>= 2) . length) shared)
+                          (fail ("Bash producer should share the admission's one decode: " ++ show (name,physical,shared)))
                     (BashInputUnsupported,Left failure)
                       | (case fromException failure of
                           Just WorldCellUnsupported -> True
@@ -4061,6 +4103,12 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
           physicalReceipts <- newIORef Nothing
           checkWithReceipt "carried-and-disk" carried [] [] [] quoted BashInputAccepted allSelected
             (inspectRecipeReceipt physicalReceipts scope SelectedPhysicalRecipeReceipt)
+          -- The carried facade is source-less. Reach the physical recipe in
+          -- the driver's source graph so preparation must observe all three
+          -- canonical producers as well as selecting their TYPE inputs.
+          selectedRecipe <- lexical [directImport] parcel
+          checkWithQualification Nothing (map fst recipeSources) "direct-selected-producers"
+            selectedRecipe [] [] [] direct BashInputAccepted allSelected (\_ _ -> pure ())
           -- Ordinary exact selection deliberately omits one native owner;
           -- lexical/type closure cannot add it back. This capture is solely
           -- a negative control, not the positive publication's producer.
@@ -4093,7 +4141,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
           textScope <- readExactScope textScopePath >>= either fail pure
           mixedText <- lexical [directImport] textParcel
           physicalTextReceipts <- newIORef Nothing
-          checkWithQualification (Just 1) "fresh-quoter-command-selected-text" mixedText [] [] [] direct BashInputAccepted (\selected ->
+          checkWithQualification (Just 1) [] "fresh-quoter-command-selected-text" mixedText [] [] [] direct BashInputAccepted (\selected ->
             unless (isJust (worldOriginalReferenceFor selected (actualOwner "Tidepool.Data.Text"))
                 && not (worldHasSelectedPrimary selected ("main","Tidepool.QQ.Bash"))
                 && not (worldHasSelectedPrimary selected ("main","Tidepool.Command.Types")))
@@ -4169,7 +4217,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                 selectedChild selected
                 withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> scopedRunGhc compiler $ do
                   environment <- getSession
-                  inputOwner <- liftIO newExactInputOwner
+                  inputOwner <- liftIO (newExactInputOwner >>= newWorldInputReader)
                   admission <- liftIO (hydrateWorldDeclarationInputs inputOwner emptyHydratedInterfaceClosure environment selected)
                   case admission of
                     Right (_,_,[declaration]) -> do

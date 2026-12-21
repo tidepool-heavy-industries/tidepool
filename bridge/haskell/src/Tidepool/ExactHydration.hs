@@ -14,7 +14,7 @@ module Tidepool.ExactHydration
   , PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext
   , ExactContextForkFailure(..)
   , readExactIfaceArtifacts, readExactIfaceArtifactsWith
-  , RequestIfaceDecoder, newRequestIfaceDecoder, pruneRequestIfaceDecoder, readCapturedExactIfaceArtifacts
+  , RequestIfaceDecoder, newRequestIfaceDecoder, newAdmissionIfaceDecoder, pruneRequestIfaceDecoder, readCapturedExactIfaceArtifacts
   , readCapturedExactIfaceClosureWithCheckedValues
   , hydrateExactScope, hydrateOriginalInterfaces, exactInterfaceSummary
   , HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, selectHydratedInterfaceInputs, hydratedInterfaceProducts, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, admitCheckedValueInterface, admitCheckedValueInputs, closureSelectionInputs
@@ -1372,18 +1372,24 @@ readExactIfaceArtifactsUsing readInterface env artifacts
 -- custody. ModIface retains Names but no HscEnv or captured-file path. Sharing
 -- is valid only for the actual NameCache that issued those Names; a fresh cache
 -- decodes independently even when every input digest is identical.
-newtype RequestIfaceDecoder = RequestIfaceDecoder
-  (MVar (IfaceRetention,[((Char,MVar OrigNameCache),Map.Map (String,String,String) VerifiedExactInterface)]))
+data RequestIfaceDecoder = RequestIfaceDecoder !(Maybe RequestIfaceDecoder)
+  !(MVar (IfaceRetention,[((Char,MVar OrigNameCache),Map.Map (String,String,String) ModIface)]))
 
 data IfaceRetention = UnrestrictedIfaceRetention | RetainedIfaceSeals (Set.Set String)
 
 instance Show RequestIfaceDecoder where show _ = "RequestIfaceDecoder"
 
 newRequestIfaceDecoder :: IO RequestIfaceDecoder
-newRequestIfaceDecoder = RequestIfaceDecoder <$> newMVar (UnrestrictedIfaceRetention,[])
+newRequestIfaceDecoder = RequestIfaceDecoder Nothing <$> newMVar (UnrestrictedIfaceRetention,[])
+
+-- An admission may borrow an existing decode or demand a new one. The parent
+-- still owns its retention policy. Only the admission keeps every live decode
+-- across the independent selections made by its stages and retries.
+newAdmissionIfaceDecoder :: RequestIfaceDecoder -> IO RequestIfaceDecoder
+newAdmissionIfaceDecoder parent = RequestIfaceDecoder (Just parent) <$> newMVar (UnrestrictedIfaceRetention,[])
 
 pruneRequestIfaceDecoder :: Set.Set String -> RequestIfaceDecoder -> IO Int
-pruneRequestIfaceDecoder selected (RequestIfaceDecoder state) = modifyMVarMasked state $ \(_,universes) -> do
+pruneRequestIfaceDecoder selected (RequestIfaceDecoder _ state) = modifyMVarMasked state $ \(_,universes) -> do
   let retained = [(cache,chosen) | (cache,facts) <- universes
         , let chosen = Map.filterWithKey (\(_,_,sha) _ -> sha `Set.member` selected) facts
         , not (Map.null chosen)]
@@ -1409,34 +1415,37 @@ readCapturedOne decoder readInput env artifact =
 
 readCapturedVerifiedOne :: RequestIfaceDecoder -> (ExactIfaceArtifact -> IO ArtifactBytes)
   -> HscEnv -> ExactIfaceArtifact -> IO (Either String VerifiedExactInterface)
-readCapturedVerifiedOne (RequestIfaceDecoder state) readInput env artifact = do
-  -- HscEnv unpacks NameCache: its selector can rebox the record on every
-  -- call. The mutable intern-table cell has identity even across that reboxing;
-  -- the unique character also belongs to the name issuer.
-  let names = hsc_NC env
-      cache = (nsUniqChar names, nsNames names)
-  let key = (exactUnit artifact,exactModule artifact,exactSha256 artifact)
-  modifyMVar state $ \(retention,universes) -> do
-    let known = maybe Map.empty id (lookup cache universes)
-    case Map.lookup key known of
-      Just (VerifiedExactInterface _ iface body issuer) -> do
-        -- Authorization and a relocated alias's seal still belong to the
-        -- consuming scope, even though decoding has already completed.
-        token <- readInput artifact
-        unless (artifactSha256 token == exactSha256 artifact) (fail "captured interface token differs from requested seal")
-        timing <- readTimingEnabled
-        emitCount timing ("exact_iface_decode_reuse." ++ exactModule artifact) 1
-        pure ((retention,universes),Right (VerifiedExactInterface artifact iface body issuer))
-      Nothing -> do
-        token <- readInput artifact
-        unless (artifactSha256 token == exactSha256 artifact) (fail "captured interface token differs from requested seal")
-        result <- readVerifiedOneTokenWith (const (pure token)) env artifact
-        let retained = case result of
-              Right verified | retains retention -> (cache,Map.insert key verified known) : filter ((/= cache) . fst) universes
-              Right _ -> universes
-              Left _ -> universes
-        pure ((retention,retained),result)
+readCapturedVerifiedOne decoder readInput env artifact = do
+  -- Every consumer supplies its own alias and token, including on reuse.
+  -- Only the raw decode crosses roles. Checked values and completed homes
+  -- acquire their own package proofs and allocation ownership downstream.
+  token <- readInput artifact
+  unless (artifactSha256 token == exactSha256 artifact) (fail "captured interface token differs from requested seal")
+  decode token decoder
   where
+    -- The mutable intern-table cell identifies the issuer even when HscEnv
+    -- reboxes the NameCache record.
+    names = hsc_NC env
+    cache = (nsUniqChar names, nsNames names)
+    key = (exactUnit artifact,exactModule artifact,exactSha256 artifact)
+    decode token (RequestIfaceDecoder parent state) = modifyMVar state $ \current@(retention,universes) -> do
+      let known = maybe Map.empty id (lookup cache universes)
+      case Map.lookup key known of
+        Just iface -> do
+          timing <- readTimingEnabled
+          emitCount timing ("exact_iface_decode_reuse." ++ exactModule artifact) 1
+          pure (current,Right (VerifiedExactInterface artifact (DecodedTypeInterface iface) token cache))
+        Nothing -> do
+          result <- case parent of
+            Just retained -> decode token retained
+            Nothing -> readVerifiedOneTokenWith (const (pure token)) env artifact
+          -- Decide retention before returning the parent state. A deferred
+          -- decision would keep even a rejected admission token reachable.
+          case result of
+            Right verified | retains retention -> do
+              decoded <- evaluate (Map.insert key (snd (verifiedExactInterface verified)) known)
+              pure ((retention,(cache,decoded) : filter ((/= cache) . fst) universes),result)
+            _ -> pure (current,result)
     retains UnrestrictedIfaceRetention = True
     retains (RetainedIfaceSeals selected) = exactSha256 artifact `Set.member` selected
 

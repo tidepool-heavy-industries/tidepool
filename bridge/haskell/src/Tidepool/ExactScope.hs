@@ -22,6 +22,7 @@ module Tidepool.ExactScope
   , lookupModuleRowDonor, publishModuleRowDonor, moduleRowRetention
   , SupportEncodingKey, reuseSupportEncoding, reuseWorldDependencyEncoding
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner
+  , WorldInputReader, newWorldInputReader, worldIfaceDecoder
   , InputRetentionLimits, optionalInputByteLimit, originalImageCountLimit
   , exactInputRetentionLimits, commitWorldInputRetention
   , readExactScope, ExactScopeValidationReason(..), revalidateExactScope, revalidateExactScopesAt, validateExactScopeEnvironment, ExactScopeRequestFailure(..), validateExactScopeRequest, scopeValueInterfaces
@@ -95,7 +96,7 @@ import System.IO (IOMode(WriteMode), withBinaryFile)
 import System.IO.Error (isUserError)
 import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
-import Tidepool.ExactHydration (ExactIfaceArtifact(..), checkedValueOwner, CheckedTemplateInterface(..), RequestIfaceDecoder, newRequestIfaceDecoder, pruneRequestIfaceDecoder, CapturedInterfaceInputs, readCapturedExactIfaceArtifacts, readCapturedExactIfaceClosureWithCheckedValues, selectVerifiedExactInterfaceProducts, VerifiedExactInterface, verifiedExactInterface, verifiedExactInterfaceBody, capturedInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, admitCheckedValueInterface, admitCheckedValueInputs, HydratedInterfaceClosure, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior)
+import Tidepool.ExactHydration (ExactIfaceArtifact(..), checkedValueOwner, CheckedTemplateInterface(..), RequestIfaceDecoder, newRequestIfaceDecoder, newAdmissionIfaceDecoder, pruneRequestIfaceDecoder, CapturedInterfaceInputs, readCapturedExactIfaceArtifacts, readCapturedExactIfaceClosureWithCheckedValues, selectVerifiedExactInterfaceProducts, VerifiedExactInterface, verifiedExactInterface, verifiedExactInterfaceBody, capturedInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, admitCheckedValueInterface, admitCheckedValueInputs, HydratedInterfaceClosure, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior)
 import GHC.Unit.Module.ModIface (ModIface)
 import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, FileOffer, deliverArtifact, DeliveredArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactDigestBytes, artifactSha256, checkArtifactSeal)
 import Tidepool.RequestInputs (RequestOriginalInputs, RequestInputReader, RequestInputTokenReader, withCapturedRequestInputTokens, capturedRequestInputToken, requestInputRetained, requestInputCount, retainRequestEncodedBytes, captureRequestInputs, captureRequestInputTokens, mergeRequestInputs, aliasRequestInputs, capturedRequestInput, CapturedOriginalContent, emptyCapturedOriginalContent, OriginalInputReference(..), continueRequestInputs, selectedOriginalContent, capturedOriginalContentBytes, capturedOriginalContentKeys, mergeCapturedOriginalContent, requestCaptureByteLimit, requestInputBytes, requestInputBodies, transferRequestInputBodies, editDirectRequestInputBodies)
@@ -499,6 +500,18 @@ data CapturedScopeInputs = CapturedScopeInputs RequestOriginalInputs RequestIfac
 data ExactInputOwner = ExactInputOwner Integer (MVar RetainedOriginalInputs)
 data RetainedOriginalInputs = RetainedOriginalInputs
   [(String,CapturedOriginalContent)] RequestIfaceDecoder DecodedOriginalFacts !Integer !RowEntries
+
+-- An admission shares physical decodes across independently selected TYPE
+-- closures. The custody and semantic rows still come from each demand.
+data WorldInputReader = WorldInputReader !(MVar RetainedOriginalInputs) !RequestIfaceDecoder
+
+newWorldInputReader :: ExactInputOwner -> IO WorldInputReader
+newWorldInputReader (ExactInputOwner _ state) = do
+  RetainedOriginalInputs _ decoder _ _ _ <- readMVar state
+  WorldInputReader state <$> newAdmissionIfaceDecoder decoder
+
+worldIfaceDecoder :: WorldInputReader -> RequestIfaceDecoder
+worldIfaceDecoder (WorldInputReader _ decoder) = decoder
 
 newExactInputOwner :: IO ExactInputOwner
 newExactInputOwner = do
@@ -2801,7 +2814,7 @@ worldBindingInterfaceArtifact binding =
 -- Select by submitted occurrences in the already admitted namespace. Value
 -- bodies and their authenticated checked-value role enter the shared decoder
 -- together with their manifest-selected TYPE closures.
-readWorldBindingInputs :: ExactInputOwner -> HscEnv -> WorldInputFacts -> [String]
+readWorldBindingInputs :: WorldInputReader -> HscEnv -> WorldInputFacts -> [String]
   -> IO (Either String ([(String,WorldBinding)],[(VerifiedExactInterface,ArtifactBytes)],
       Map.Map InterfaceOwner WorldTypeClosureEntry))
 readWorldBindingInputs owner env facts occurrences = do
@@ -2818,7 +2831,7 @@ readWorldBindingInputs owner env facts occurrences = do
 
 -- Selected operands and namespace demands use the same checked-row reader. The
 -- row manifest selects its TYPE closure from the corresponding owned custody.
-readWorldSelectedBindingInputs :: ExactInputOwner -> HscEnv -> WorldInputFacts -> RequestOriginalInputs
+readWorldSelectedBindingInputs :: WorldInputReader -> HscEnv -> WorldInputFacts -> RequestOriginalInputs
   -> Map.Map InterfaceOwner WorldAdmittedRow -> (WorldArtifactBinding -> Maybe WorldAdmittedRow) -> [WorldBinding]
   -> IO (Either String ([(VerifiedExactInterface,ArtifactBytes)],Map.Map InterfaceOwner WorldTypeClosureEntry))
 readWorldSelectedBindingInputs owner env facts tokens visible dependencies selected = do
@@ -2881,9 +2894,9 @@ worldCellOperandTypes (WorldCellOperandInputs _ _ _ _ types _) = types
 worldCellOperandCapturedInputs :: WorldCellOperandInputs -> CapturedInterfaceInputs
 worldCellOperandCapturedInputs (WorldCellOperandInputs _ _ _ _ _ inputs) = inputs
 
-readWorldCellOperandWithOwner :: ExactInputOwner -> HscEnv -> WorldInputFacts -> FilePath -> BS.ByteString -> BS.ByteString
+readWorldCellOperandWithOwner :: WorldInputReader -> HscEnv -> WorldInputFacts -> FilePath -> BS.ByteString -> BS.ByteString
   -> IO WorldCellOperandInputs
-readWorldCellOperandWithOwner owner@(ExactInputOwner _ state) env facts path expectedSHA expectedIdentity = acquire `catch` classify
+readWorldCellOperandWithOwner owner@(WorldInputReader state _) env facts path expectedSHA expectedIdentity = acquire `catch` classify
   where
     classify (failure :: IOException) = throwIO (WorldInputsFailure
       (if isUserError failure then WorldInputsCorrupt else WorldInputsUnavailable) (show failure))
@@ -3013,7 +3026,7 @@ readWorldPackageInputsWithCustody env custody rows = do
 
 -- Only exact Context-selected associations can supply required home types.
 -- Passive custody and other world versions cannot widen this lexical closure.
-readWorldTypeInputs :: ExactInputOwner -> HscEnv -> WorldInputFacts -> [InterfaceOwner]
+readWorldTypeInputs :: WorldInputReader -> HscEnv -> WorldInputFacts -> [InterfaceOwner]
   -> IO (Either String (Map.Map InterfaceOwner WorldTypeClosureEntry))
 readWorldTypeInputs owner env facts roots = case walk Map.empty roots of
   Left reason -> pure (Left reason)
@@ -3037,10 +3050,10 @@ readWorldTypeInputs owner env facts roots = case walk Map.empty roots of
 
 -- Collapse owners only after comparing the exact binding and semantic facts.
 -- Custody comes from the demanded product, including operand-local transport.
-readManifestWorldTypeInputs :: ExactInputOwner -> HscEnv -> WorldInputFacts -> RequestOriginalInputs
+readManifestWorldTypeInputs :: WorldInputReader -> HscEnv -> WorldInputFacts -> RequestOriginalInputs
   -> [(WorldArtifactBinding,BS.ByteString,WorldAdmittedRow)]
   -> IO (Either String (Map.Map InterfaceOwner WorldTypeClosureEntry))
-readManifestWorldTypeInputs (ExactInputOwner _ state) env facts custody contributions = case checked >>= validate of
+readManifestWorldTypeInputs (WorldInputReader _ decoder) env facts custody contributions = case checked >>= validate of
   Left reason -> pure (Left reason)
   Right selected -> do
     let admittedRows = Map.map (\(_,_,row) -> row) selected
@@ -3049,7 +3062,6 @@ readManifestWorldTypeInputs (ExactInputOwner _ state) env facts custody contribu
     case packages of
       Left reason -> pure (Left reason)
       Right packageFacts -> do
-        RetainedOriginalInputs _ decoder _ _ _ <- readMVar state
         let artifacts = [artifact | ScopeInterfaceInput (artifact,_,_) _ <- Map.elems rows]
             originals = [artifact | ScopeInterfaceInput (artifact,_,_) evidence <- Map.elems rows
               , evidence /= CheckedValueEvidence]
@@ -3133,7 +3145,7 @@ verifiedWorldDeclarationExports (VerifiedWorldDeclarationSurface _ exports _ _) 
 verifiedWorldDeclarationTypeInputs :: VerifiedWorldDeclarationSurface -> [WorldTypeClosureEntry]
 verifiedWorldDeclarationTypeInputs (VerifiedWorldDeclarationSurface _ _ entries _) = entries
 
-hydrateWorldDeclarationInputs :: ExactInputOwner -> HydratedInterfaceClosure -> HscEnv -> WorldInputFacts
+hydrateWorldDeclarationInputs :: WorldInputReader -> HydratedInterfaceClosure -> HscEnv -> WorldInputFacts
   -> IO (Either String (HscEnv,HydratedInterfaceClosure,[VerifiedWorldDeclarationSurface]))
 hydrateWorldDeclarationInputs owner initialInputs initialEnv facts = do
   hydrated <- foldM hydrate (Right (initialEnv,initialInputs,[])) (worldLexicalDeclarations (worldInputsLexicalSurface facts))
