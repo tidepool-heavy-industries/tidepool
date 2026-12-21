@@ -280,6 +280,28 @@ def item_packages(packages, additions):
     return packages | extra
 
 
+class HomeDemand(NamedTuple):
+    external: set
+    local: set
+    projection: set
+    entry: tuple
+    checked: set
+    whole_scaffold: set
+
+
+def scaffold_counts(groups, demand):
+    """Hypothetical group payload, excluding module envelopes and package bodies."""
+    keys = demand.whole_scaffold
+    scaffold = sum(key[:2] == demand.entry[:2] for key in keys)
+    return {
+        "scaffold_groups": scaffold,
+        "support_groups": len(keys) - scaffold,
+        "home_groups": len(keys),
+        "witness_occurrences": sum(len(groups[key].witnesses) for key in keys),
+        "group_bytes": sum(groups[key].size for key in keys),
+    }
+
+
 def home_demand(groups, uses, witnesses, packages, bindings, entry_id, additions=()):
     """Compare external uses with the closure including locally defined HOME roots."""
     owners = index((symbol, key) for key, row in groups.items() for symbol in row.binders)
@@ -334,10 +356,16 @@ def home_demand(groups, uses, witnesses, packages, bindings, entry_id, additions
                 local.add(owners[symbol])
                 if value == entry_id:
                     entries.append(owners[symbol])
-    external = follow(imports(uses, witnesses, item=True))
+    roots = set(imports(uses, witnesses, item=True))
     if len(entries) != 1:
         raise ValueError("expected one HOME entry")
-    return external, local, external | follow(local), entries[0], external | follow(entries)
+    entry = entries[0]
+    # The entry owner identifies the scaffold even when all support is inline.
+    # Retaining extra helpers requires their transitive dependencies too.
+    scaffold = {key for key in groups if key[:2] == entry[:2]}
+    external = follow(roots)
+    return HomeDemand(external, local, external | follow(local), entry, external | follow(entries),
+                      follow(roots | local | scaffold))
 
 
 def commitment_cbor(value):
@@ -425,10 +453,10 @@ def execution_demand(stage, directory, transfers):
         raise ValueError("unsupported item or program commitment mismatch")
     groups = materialized(stage, directory, transfers)
     check_package_stage(stage.links)
-    external, local, selected, entry, checked = home_demand(
+    demand = home_demand(
         groups, target[7], witnesses, stage.packages, target[11], target[12], additions
     )
-    occurrences = package_closure(stage.links, selection, checked)
+    occurrences = package_closure(stage.links, selection, demand.checked)
     return {
         "target": selection[3],
         "program_sha256": selection[2].hex(),
@@ -436,24 +464,25 @@ def execution_demand(stage, directory, transfers):
         "target_globals": len(target[7]),
         "materialized_home_groups": len(groups),
         "materialized_group_bytes": sum(row.size for row in groups.values()),
-        "external_home_groups": len(external),
-        "external_group_bytes": sum(groups[key].size for key in external),
-        "local_home_roots": len(local),
-        "projection_home_groups": len(selected),
-        "projection_support_groups": sum(key[:2] in stage.support for key in selected),
-        "projection_group_bytes": sum(groups[key].size for key in selected),
-        "predicted_checked_home_groups": len(checked),
-        "predicted_checked_group_bytes": sum(groups[key].size for key in checked),
+        "whole_scaffold": scaffold_counts(groups, demand),
+        "external_home_groups": len(demand.external),
+        "external_group_bytes": sum(groups[key].size for key in demand.external),
+        "local_home_roots": len(demand.local),
+        "projection_home_groups": len(demand.projection),
+        "projection_support_groups": sum(key[:2] in stage.support for key in demand.projection),
+        "projection_group_bytes": sum(groups[key].size for key in demand.projection),
+        "predicted_checked_home_groups": len(demand.checked),
+        "predicted_checked_group_bytes": sum(groups[key].size for key in demand.checked),
         "materialized_shape": shape_counts(groups, groups),
-        "projection_shape": shape_counts(groups, selected),
-        "predicted_checked_shape": shape_counts(groups, checked),
+        "projection_shape": shape_counts(groups, demand.projection),
+        "predicted_checked_shape": shape_counts(groups, demand.checked),
         "projection_groups": [
             {"unit": key[0], "module": key[1], "ordinal": key[2],
              "product_sha256": stage.bodies[key[:2]][1].hex(),
-             "checked": key in checked, "entry": key == entry,
-             "external": key in external, "local_root": key in local,
+             "checked": key in demand.checked, "entry": key == demand.entry,
+             "external": key in demand.external, "local_root": key in demand.local,
              "binders": groups[key].binders, "sha256": groups[key].digest}
-            for key in sorted(selected)
+            for key in sorted(demand.projection)
         ],
         "package_stage": selection[1].hex(),
         "predicted_package_occurrences": occurrences,

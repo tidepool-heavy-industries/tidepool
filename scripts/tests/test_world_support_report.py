@@ -96,7 +96,7 @@ class ExecutionDemandTests(unittest.TestCase):
         bindings = ((1, ((symbol("x"), (0, ())), (symbol("y"), (1, ())))),
                     (0, (symbol("unused"), (2, ()))))
         self.assertEqual(support.home_demand(groups, uses, refs, {}, bindings, 0),
-                         ({child}, {entry, sibling}, set(groups), entry, {entry, child}))
+                         ({child}, {entry, sibling}, set(groups), entry, {entry, child}, set(groups)))
         groups[child] = group(["z"], edge("x", 3))
         self.assertEqual(support.home_demand(groups, uses, refs, {}, bindings, 0)[0], {child, entry})
         groups[child] = group(["z"], edge("x", 12))
@@ -104,6 +104,51 @@ class ExecutionDemandTests(unittest.TestCase):
             support.home_demand(groups, uses, refs, {}, bindings, 0)
         with self.assertRaisesRegex(ValueError, "retained"):
             support.home_demand(groups, (uses[0][:4] + ((1, 7),),), refs[:1], {}, bindings, 0)
+
+    def test_whole_scaffold_closes_extra_edges_without_widening_grants(self):
+        entry, helper = ("u", "Main", 2), ("u", "Main", 7)
+        child, leaf, unused = (("u", "Support", i) for i in (1, 4, 5))
+        direct = ("u", "Other", 3)
+
+        def symbol(key):
+            return (*key[:2], "value", f"f{key[2]}", (0,))
+
+        def ref(key, *, item=False):
+            identity = support.receipt_symbol(symbol(key))
+            owner = ("source", *key[:2], None, key[2])
+            return (identity, (), (), False, owner + ((identity,) if item else ()))
+
+        def use(key):
+            return (symbol(key), (), (), False, (0,))
+
+        def group(key, size, *children):
+            return support.Group((support.receipt_symbol(symbol(key)),),
+                                 tuple(map(use, children)), tuple(map(ref, children)),
+                                 size, "digest", (), 0)
+
+        groups = {
+            entry: group(entry, 2),
+            helper: group(helper, 7, child, entry, child),
+            child: group(child, 1, leaf),
+            leaf: group(leaf, 4, child),
+            unused: group(unused, 100),
+            direct: group(direct, 3),
+        }
+        args = ((use(direct),), (ref(direct, item=True),), {},
+                ((0, (symbol(entry), (0, ()))),), 0)
+        demand = support.home_demand(groups, *args)
+        self.assertEqual(demand.projection, {entry, direct})
+        self.assertEqual(demand.checked, {entry, direct})
+        self.assertEqual(demand.whole_scaffold, {entry, helper, child, leaf, direct})
+        self.assertEqual(support.scaffold_counts(groups, demand), {
+            "scaffold_groups": 2, "support_groups": 3, "home_groups": 5,
+            "witness_occurrences": 5, "group_bytes": 17,
+        })
+        # Same edges and multiplicities, but the witnesses no longer match
+        # the ordered global uses of the extra helper.
+        groups[helper] = groups[helper]._replace(witnesses=(ref(entry), ref(child), ref(child)))
+        with self.assertRaisesRegex(ValueError, "global identity mismatch"):
+            support.home_demand(groups, *args)
 
     def test_package_occurrences_follow_reachable_groups_and_stage_local_indices(self):
         def links(*children):
@@ -165,6 +210,10 @@ class ExecutionDemandTests(unittest.TestCase):
             cold, warm = support.report(paths, demand=True)["stages"]
             self.assertEqual(cold["execution_demand"], warm["execution_demand"])
             self.assertEqual(cold["execution_demand"]["projection_group_bytes"], len(group))
+            self.assertEqual(cold["execution_demand"]["whole_scaffold"], {
+                "scaffold_groups": 1, "support_groups": 0, "home_groups": 1,
+                "witness_occurrences": 0, "group_bytes": len(group),
+            })
             grants = Path(temp) / "stderr"
 
             def grant(entry=True, product=sha256(body).digest()):
