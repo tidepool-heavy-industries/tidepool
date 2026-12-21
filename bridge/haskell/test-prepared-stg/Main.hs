@@ -76,9 +76,11 @@ import Tidepool.FinalizedCore (captureFinalizedCore, attachFinalizedCore)
 import Tidepool.Identity (nameSymbolIdentity)
 import Tidepool.ConstructorIdentity (issuedDataCon)
 import Tidepool.FinalizedModule (FinalizedModule, finalizedHomeModInfo, finalizedTidyGuts)
-import Tidepool.ExactHydration (forkExactContext, ExactIfaceArtifact(..))
+import Tidepool.ExactHydration
+  ( forkExactContext, ExactIfaceArtifact(..), exactInterfaceOperations, runExactInterfaceOperation
+  , hydrateExactScope )
 import Tidepool.WorldSources (worldSources)
-import Tidepool.ExactScope (ShippedSources(..), readExactScope, scopeCanonicalInterfaces, CanonicalInterfaceAdmission(..), canonicalInterfaceInput, canonicalProofInterfaceBody)
+import Tidepool.ExactScope (ShippedSources(..), readExactScope, scopeCanonicalInterfaces, CanonicalInterfaceAdmission(..), canonicalInterfaceInput, canonicalProofInterfaceBody, scopeInterfaces, readScopedInterfaces)
 import Tidepool.HomeProducts.Internal (withCompilerInterfaceViews, materializeCapturedInterfaceView, registerBackedInterface)
 import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), captureCompilerFixture, writeGenuineMetadataScope)
 import Tidepool.FatIface.Internal (issueOwnerInterfaceContext)
@@ -105,7 +107,7 @@ import ModuleProductRoundtripTest
 import TypeEvidenceChecks
   ( runTypeEvidenceChecks, runTypeIdentityParityChecks, runNestedTypeSiteIdentityCheck )
 import SiteComponentHistoryChecks (verifySiteComponentHistories)
-import Tidepool.PreparedJson (JsonAuthority, resolveJsonAuthority, JsonSourceOriginFailure(..), captureCompletedJsonSourceOrigins, resolveJsonAuthorityWithCompletedSources)
+import Tidepool.PreparedJson (JsonAuthority, resolveJsonAuthority, JsonSourceOriginFailure(..), captureCompletedJsonSourceOrigins, resolveJsonAuthorityWithCompletedSources, resolveJsonAuthorityWithCanonicalInterfaces)
 import Tidepool.HostBindingAuthority
   ( HostBindingAuthority(..), resolveHostBindingAuthorities
   , hostBindingRepresentationForType, hostBindingRepresentationAuthority
@@ -315,7 +317,7 @@ verifyCompletedJsonOrigins dir = do
               (scopeCanonicalInterfaces scope)
         forM_ names $ \name -> assert (Map.member ("main",name) proofs)
           ("completed JSON fixture omitted its actual source admission: " ++ name)
-        pure proofs
+        pure (scope,proofs)
       requireFailure label expected operation = do
         outcome <- try operation
         case outcome of
@@ -325,7 +327,26 @@ verifyCompletedJsonOrigins dir = do
   withResidentPipelineSelected [] $ \compile -> do
     trusted <- compile (PreparedProducts Nothing) Set.empty GeneralCompile Nothing fixture includes Nothing
     let environment = prHscEnv (pprPipelineResult trusted)
-    proofs <- capture "trusted-origins" trusted includes
+    (scope,proofs) <- capture "trusted-origins" trusted includes
+    -- Host-built values arrive with TYPE custody but no lexical imports.
+    -- Run the exact reader and hydration path with an empty source search.
+    exact <- forkExactContext environment
+    let operations = exactInterfaceOperations (\action -> runGhc (Just libdir) (setSession exact >> action)) []
+    runExactInterfaceOperation operations $ \initial -> do
+      loaded <- readScopedInterfaces initial scope [artifact | (artifact,_,_) <- scopeInterfaces scope]
+        >>= either fail pure
+      hydrated <- hydrateExactScope initial loaded
+      let selected = scopeCanonicalInterfaces scope
+          resolve = resolveJsonAuthorityWithCanonicalInterfaces (HydratedTypeSources loaded)
+          scientificOwner = ("main","Tidepool.Aeson.Scientific")
+      unavailable <- resolveJsonAuthorityWithCanonicalInterfaces PhysicalSources hydrated selected
+      assert (unavailable == Nothing) "TYPE-only JSON operation unexpectedly exposed a lexical source"
+      authenticated <- resolve hydrated selected
+      assert (authenticated /= Nothing) "exact JSON authority depended on lexical source visibility"
+      missing <- resolve hydrated (Map.delete scientificOwner selected)
+      assert (missing == Nothing) "TYPE-only JSON authority accepted an incomplete proof"
+      substituted <- resolve environment selected
+      assert (substituted == Nothing) "TYPE-only JSON authority borrowed an unselected interface allocation"
     origins <- captureCompletedJsonSourceOrigins environment proofs >>= maybe
       (fail "completed source issuer omitted the JSON pair") pure
     incomplete <- captureCompletedJsonSourceOrigins environment (Map.delete ("main","Tidepool.Aeson.Scientific") proofs)
@@ -372,7 +393,7 @@ verifyCompletedJsonOrigins dir = do
     requireFailure "changed selected Scientific" (\case
       JsonSourceInterfaceMismatch ("main","Tidepool.Aeson.Scientific") expected actual -> expected /= actual
       _ -> False) (resolveJsonAuthorityWithCompletedSources PhysicalSources crossed Map.empty (Just origins))
-    changedProofs <- capture "changed-origins" changed (shadowRoot:includes)
+    (_,changedProofs) <- capture "changed-origins" changed (shadowRoot:includes)
     requireFailure "competing selected Scientific origin" (== JsonSelectedOriginConflict ("main","Tidepool.Aeson.Scientific"))
       (resolveJsonAuthorityWithCompletedSources PhysicalSources environment
         (Map.map ModuleInterfaceAdmission (Map.restrictKeys changedProofs (Set.singleton ("main","Tidepool.Aeson.Scientific"))))
