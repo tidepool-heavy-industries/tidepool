@@ -5184,9 +5184,15 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                 projected = "original_support_new_groups"
                 roster = "checked_memo_roster_reuses"
                 prior = "world.cell.prior_source_preparations"
+                separateStage (_,PlannedPrologue _) = True
+                separateStage (_,PlannedDeclaration _) = True
+                separateStage _ = False
             forM (zip [0 :: Int ..] requests) $ \(index,(label,statements,expectedHits,newGroups)) -> do
-              let executableOffset = length [() | (_,PlannedPrologue _) <- statements]
-                  stageCount = executableOffset + 1 + length [() | (_,PlannedDeclaration _) <- statements]
+              let executableOffset = length (takeWhile separateStage statements)
+                  stageCount = 1 + length (filter separateStage statements)
+                  hasPrologue = case statements of
+                    (_,PlannedPrologue _):_ -> True
+                    _ -> False
               (result,counts,diagnostics) <- captureDiagnosticsWithCounters
                 [(hits,stageCount),(projected,1),(roster,stageCount),(prior,1)]
                 (issue label statements stageCount executableOffset)
@@ -5200,7 +5206,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
               -- Each recipe has a new scaffold. Only the support owner
               -- can hit, and it must satisfy the entire current demand.
               unless (stageCounter executableOffset hits == Just expectedHits
-                  && (executableOffset == 0 || capturedDiagnosticCounterValues counts prior == Just [1])
+                  && (not hasPrologue || capturedDiagnosticCounterValues counts prior == Just [1])
                   && capturedDiagnosticCounterValues counts projected == Just newGroups) $ do
                 hPutStrLn stderr diagnostics
                 fail ("unexpected projection reuse while preparing " ++ label)
@@ -5208,6 +5214,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
       entry = ("let answer = Selection.supportEntry True",PlannedBind 41)
       sibling = ("let otherAnswer = Selection.independent False",PlannedBind 42)
       both = ("let paired = Selection.supportEntry (Selection.independent False)",PlannedBind 41)
+      earlier = ("beforeSelection :: Bool\nbeforeSelection = True",PlannedDeclaration 40)
       later = ("afterSelection :: Bool\nafterSelection = Selection.laterOnly True False",PlannedDeclaration 43)
       imported = [("import qualified Selection as Prior",PlannedPrologue 40)
         ,("let answer = Prior.supportEntry True",PlannedBind 41)
@@ -5217,6 +5224,9 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   [complete@(_,wholeIface,allRows)] <- runHistory [("oracle",[entry,sibling,later],0,[])]
   [separate] <- runHistory [("disjoint-items",[entry,sibling],0,[3])]
   [afterImport] <- runHistory [("imported-items",imported,0,[3])]
+  [afterDeclaration] <- runHistory [("declared-items",[earlier,entry,sibling],0,[])]
+  unless (afterDeclaration == complete)
+    (fail "an earlier declaration was treated as an import prologue")
   [first,joint,otherOnly,expanded,afterComplete] <- runHistory
     [("first",[entry],0,[2]),("grow",[both],0,[1]),("later",[sibling],1,[0])
     ,("complete",[entry,sibling,later],0,[]),("after-complete",[entry],1,[])]
