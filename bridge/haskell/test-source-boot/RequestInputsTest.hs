@@ -123,6 +123,7 @@ import Tidepool.ExactHydration (emptyHydratedInterfaceClosure, ExactIfaceArtifac
 import Tidepool.DeclarationJoin (DeclarationExport(..), ExportIdentity(..), interfaceExports, encodeDeclarationExports, normalizeDeclarationExports)
 import Tidepool.ExactScope
   ( ExactScope, SourceSelectedOriginals(..), revalidateSourceSelectedOriginals, scopeManifestPath, scopeRequestSha256
+  , encodeSourceSelectedOriginals, writeWorldSourceSelection
   , scopeInterfaces, scopeModuleInterfaceProofs, scopeProducerSha256, scopeProducts, ExactProduct(..)
   , canonicalCertificatePath, canonicalCertificateSha256, canonicalCoreArtifact, canonicalInterfaceInput, canonicalSourceImports, canonicalSourceSha256
   , CanonicalInterfaceProof, bindCanonicalProofInputs, captureCanonicalProofs, CanonicalInterfaceUse(..)
@@ -626,22 +627,24 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
       target path selected = DependencyModule "main" "Target" False path
         [DependencyImport qualifier "A" False (Just selected)] ProductReady
       decision selected candidates = DependencyResolution qualifier "A" False (Just selected) candidates
+      resolutions = [decision "1/A.hs" (map LiteralCandidate ["0/A.hs","0/A.lhs","0/A.hsig","0/A.lhsig","1/A.hs"])]
       expected = encodeDependencyEvidence (DependencyEvidence False False [support "1/A.hs"]
-        [decision "1/A.hs" (map LiteralCandidate ["0/A.hs","0/A.lhs","0/A.hsig","0/A.lhsig","1/A.hs"])]
-        ["Prelude"] [node "1/A.hs"])
+        resolutions ["Prelude"] [node "1/A.hs"])
       expectedTarget = encodeDependencyEvidence (DependencyEvidence False False [source "@generated-source"]
         [] [] [target "@generated-source" "1/A.hs"])
       expectedDescriptor = TList [TString "TPCWDEPS1",TBytes (SHA.hash expected),TInt (BS.length expected),
         TInt 1,TInt 0,TBytes expectedTarget,TBytes domain]
+      aliases directory = [directory </> "z",directory </> "a"]
       fixture name = do
         let directory = work </> name
-            roots = [directory </> "z",directory </> "a"]
+            roots = aliases directory
             selected = directory </> "a" </> "A.hs"
             generated = directory </> "Target.hs"
         createDirectory directory
         mapM_ createDirectory roots
         BS.writeFile selected supportBytes
         BS.writeFile generated sourceBytes
+        BS.writeFile (directory </> "z" </> "Target.hs") sourceBytes
         search <- captureDependencySearchPath roots
         let paths = dependencyCandidates search "A" False (Just selected)
             facts = DependencyEvidence False False [support selected,source generated]
@@ -654,7 +657,7 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
                 pure result)
               offers directory domain roots (generated,SHA.hash sourceBytes)
         pure (issue,facts,selected,directory)
-  (cold,initial,_,first) <- fixture "initial"
+  (cold,initial,initialSource,first) <- fixture "initial"
   (descriptor,(path,transfer)) <- cold False mempty initial
   actual <- BS.readFile path
   decoded <- readCodecTerm (first </> "dependencies.cbor")
@@ -662,6 +665,57 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
       && actual == expected && path == first </> (digest expected ++ ".dependencies.cbor"))
     (fail "World dependency descriptor lost its source domain, insertion positions or root-relative rows")
   (warm,moved,selected,second) <- fixture "relocated"
+  -- Exercise both bodies in the same owner. A selected Original, even one
+  -- with identical bytes to the generated target, must name an actual slot.
+  let claims = [(("main","A"),digest "cert A",digest "iface A",digest supportBytes)
+               ,(("main","Target"),digest "cert Target",digest "iface Target",digest sourceBytes)]
+      claimTerms = TList [TList (map (TString . T.pack) [unit,name,cert,iface,sha])
+        | ((unit,name),cert,iface,sha) <- claims]
+      selectionEvidence leaf entry rows = DependencyEvidence True True [support leaf,source entry]
+        rows ["Prelude"] [target entry leaf,node leaf]
+      captured directory leaf facts = SourceSelectedOriginals claims
+        (selectionEvidence leaf (directory </> "z" </> "Target.hs") (dependencyResolutions facts))
+      before = captured first initialSource initial
+      after = captured second selected moved
+      selectionBody = encodeDependencyEvidence (selectionEvidence "1/A.hs" "0/Target.hs" resolutions)
+      selectionFile directory = directory </> (digest selectionBody ++ ".selected.cbor")
+      selectionReceipt scope = TList [claimTerms,TList [TString "TPCWSELECT1",TBytes (SHA.hash selectionBody),
+        TInt (BS.length selectionBody),TBytes scope]]
+      selectionSize = fromIntegral (BS.length selectionBody)
+      selectionOffer = Set.singleton (SHA.hash selectionBody,selectionSize)
+      issueSelection directory scope offers selection = do
+        (encoded,writes) <- writeWorldSourceSelection (Just owner) offers directory scope (aliases directory) selection
+        receipt <- worldFixtureTerm (toStrictByteString encoded)
+        pure (receipt,maybe [] freshOutputSealFacts writes)
+  exact <- worldFixtureTerm (toStrictByteString (encodeSourceSelectedOriginals (Just before)))
+  unless (exact == TList [claimTerms,TString (TE.decodeUtf8 (encodeDependencyEvidence (selectedOriginalEvidence before)))])
+    (fail "exact source selection lost its physical evidence")
+  emptySelection <- issueSelection first domain mempty Nothing
+  unless (emptySelection == (TList [TList [],TNull],[])) (fail "empty World selection issued evidence")
+  (_,baseCharge,_) <- moduleRowRetention owner
+  issued <- issueSelection first domain mempty (Just before)
+  (_,combinedCharge,_) <- moduleRowRetention owner
+  selectedBytes <- BS.readFile (selectionFile first)
+  unless (issued == (selectionReceipt domain,[(selectionFile first,(digest selectionBody,Nothing))])
+      && selectedBytes == selectionBody && combinedCharge > baseCharge + toInteger selectionSize)
+    (fail "selected evidence lost claims, ordered slots, output seal or independent retention charge")
+  forM_ [domain,SHA.hash "another domain"] $ \scope -> do
+    held <- issueSelection second scope selectionOffer (Just after)
+    written <- doesFileExist (selectionFile second)
+    unless (held == (selectionReceipt scope,[(selectionFile second,(digest selectionBody,Just selectionSize))])
+        && not written) (fail "relocated selection rematerialized an offer or lost its current domain")
+  let incomplete = (selectedOriginalEvidence after) {dependencySelectionComplete=False}
+      outside = moved {dependencyCacheSafe=True,dependencySelectionComplete=True}
+  requireUserError "incomplete selection" "World source selection lacks complete dependency evidence"
+    (issueSelection second domain selectionOffer (Just (SourceSelectedOriginals claims incomplete)))
+  requireUserError "generated selected Original" "World dependency path leaves the captured source roots"
+    (issueSelection second domain selectionOffer (Just (SourceSelectedOriginals claims outside)))
+  let negative = second </> "z" </> "A.hs"
+  BS.writeFile negative supportBytes
+  shadowed <- revalidateSourceSelectedOriginals after
+  removeFile negative
+  restored <- revalidateSourceSelectedOriginals after
+  unless (not shadowed && restored) (fail "selected evidence lost the earlier negative candidate")
   let offer = Set.singleton (SHA.hash actual,fromIntegral (BS.length actual))
   (again,(heldPath,delivery)) <- warm True offer moved
   exists <- doesFileExist heldPath
@@ -673,6 +727,9 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
     (warm True offer moved {dependencyModules=dependencyModules moved ++ dependencyModules moved})
   let changed = moved {dependencyResolutions=
         [row {dependencyResolutionPaths=reverse (dependencyResolutionPaths row)} | row <- dependencyResolutions moved]}
+  (changedReceipt,changedFiles) <- issueSelection second domain selectionOffer (Just (captured second selected changed))
+  unless (changedReceipt /= selectionReceipt domain && [Nothing] == map (snd . snd) changedFiles)
+    (fail "reordered selection inherited an offered dependency body")
   (different,(_,reordered)) <- warm False offer changed
   unless (different /= descriptor && not (deliveredByHost reordered))
     (fail "candidate reordering inherited a prior dependency body")
