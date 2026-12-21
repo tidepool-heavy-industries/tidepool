@@ -360,6 +360,12 @@ acquireTypedBindingsWithSiteEnvironment defining = acquireTypedBindingsWithWorke
 data ConstructorWorkerPolicy = IncludeConstructorWorkers | OmitConstructorWorkers
   deriving (Eq, Ord)
 
+-- The authority census and CorePrep must see the same implicit definitions.
+-- In particular an omitted sibling worker can mention a request carrier.
+workerTyCons :: ConstructorWorkerPolicy -> [TyCon] -> [TyCon]
+workerTyCons IncludeConstructorWorkers = filter isDataTyCon
+workerTyCons OmitConstructorWorkers = const []
+
 data FatPreparationUnit = OriginalComponent Int | ConstructorWorkers
   deriving (Eq, Ord)
 
@@ -372,7 +378,8 @@ acquireTypedBindingsWithEntryScope :: Map Name Id -> ConstructorWorkerPolicy
   -> [TyCon] -> Map String Id -> [CoreBind] -> IO PreparedModuleTask
 acquireTypedBindingsWithEntryScope entries workers defining selected coverage env owner location tycons imported bindings = do
   timing <- readTimingEnabled
-  let census = censusPreparedIntrinsics tycons bindings
+  let dataTyCons = workerTyCons workers tycons
+      census = censusPreparedIntrinsics dataTyCons bindings
       ownedSiblings = resolvePreparedSiblings bindings
   acquired <- if intrinsicFree census then pure Nothing else do
     environment <- maybe (timePhase timing "prepared_site_authority" (resolvePreparedSiteEnvironment env))
@@ -398,7 +405,7 @@ acquireTypedBindingsWithEntryScope entries workers defining selected coverage en
   let subset = case coverage of
         CompleteSourceModule -> []
         ExactBodySubset -> recoveredSubsetScope owner rewritten
-  acquireBindingsWithScope resolver workers timing subset entries env owner location tycons
+  acquireBindingsWithScope resolver timing subset entries env owner location dataTyCons
     rewritten coverage ownedSiblings sites preparedSites graph rejections carrier dependencies census
 
 -- | An exact subset can reference other external tops in its defining module.
@@ -833,6 +840,9 @@ issuePreparedUnit :: Maybe Unique -> PreparedUnitKey -> (PreparedModule -> Prepa
   -> PreparedModule -> IO PreparedUnit
 issuePreparedUnit scope key view raw = do
   completed <- evaluate raw
+  unless (preparedUsesSiteAuthority completed == isJust scope
+      && isJust (preparedSiteDependencies completed) == isJust scope)
+    (fail "prepared unit lacks matching site dependency evidence")
   identity <- makeStableName completed
   let issued = view completed
       groups = preparedReferenceGroups (pmModule issued) (map fst (pmBindings issued))
@@ -951,7 +961,7 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
   disabled <- bodyReuseDisabled
   environment <- resolvePreparedSiteEnvironment env
   siteScope <- newUnique
-  acquireSiteComponent <- newPreparedBodyTaskPreparerWithWorkers OmitConstructorWorkers environment env owners stable
+  acquireSite <- newPreparedBodyTaskPreparerWithSiteEnvironment environment env owners stable
   timing <- readTimingEnabled
   pure $ \previous selection -> do
     let version = fatSelectionVersion selection
@@ -978,69 +988,53 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
               Just old | not disabled && preparedComponentVersion old == version
                 && sameOwnerInterfaceContext context (componentsContext old) -> preparedComponentUnitRows old
               _ -> Map.empty
-            classify component = do
-              let ordinal = fatComponentOrdinal component
-                  retained = preparedUnitModule <$> Map.lookup (key (OriginalComponent ordinal)) reusable
-              cached <- fmap (preparedUnitModule . completedFatUnit) <$> Shared.lookupCompletedLoadCache bucket (key (OriginalComponent ordinal))
-              pure $ case retained `orElse` cached of
-                Just prepared -> not (preparedUsesSiteAuthority prepared)
-                Nothing -> intrinsicFree (censusPreparedIntrinsics (ownerInterfaceTyCons context)
-                  (IntMap.elems (fatComponentBindings component)))
             wrap unit action = PreparedUnitTask (key unit) $ do
               outcome <- trySynchronous action
               pure (either (Left . RecoveredModulePreparationFailure owner) Right outcome)
-            acquireCached selected = do
+            acquire selected = do
               let unit = maybe ConstructorWorkers (OriginalComponent . fatComponentOrdinal) selected
                   bindings = maybe [] (IntMap.elems . fatComponentBindings) selected
                   workers = maybe IncludeConstructorWorkers (const OmitConstructorWorkers) selected
+                  spellings = maybe id issueComponentSpellings selected
+                  inputs = workerTyCons workers (ownerInterfaceTyCons context)
               cached <- fmap completedFatUnit <$> Shared.lookupCompletedLoadCache bucket (key unit)
-              case Map.lookup (key unit) reusable of
-                Just prepared | not disabled -> pure (Right (Left (key unit,prepared)))
-                _ -> case cached of
-                  Just prepared | not disabled -> pure (Right (Left (key unit,prepared)))
-                  _ -> do
-                    acquired <- acquireRecoveredWithWorkers workers (Just environment) definingEnvironment owner context bindings
-                    pure $ fmap (\task -> Right (wrap unit $ do
-                      let lower = do
-                            output <- runPreparedModuleTask task
-                            case selected of
-                              Just component -> do
-                                unless (not (preparedUsesSiteAuthority output)) (fail "pure fat component acquired site authority")
-                                emitCount timing "prepared_recover_component_new_groups"
-                                  (fromIntegral (length (fatComponentOrdinals component)))
-                                whenDisabled cached component
-                                pure (issueComponentSpellings component output)
-                              Nothing -> pure output
-                          issue = lower >>= issuePreparedUnit Nothing (key unit) id
-                      if disabled then issue else completedFatUnit <$> Shared.lookupLoadCache bucket (key unit)
-                        (CompletedFatComponent (case packageContext of
-                          Just (PackagePreparationContext identity _) -> Just identity
-                          Nothing -> Nothing) <$> issue))) acquired
-            acquireSite component = do
-              let unit = OriginalComponent (fatComponentOrdinal component)
-              case Map.lookup (key unit) reusable of
-                Just prepared | not disabled && preparedSiteDependenciesMatch environment Map.empty (preparedUnitModule prepared) ->
-                  pure (Right (Left (key unit,prepared)))
+              let old = Map.lookup (key unit) reusable `orElse` cached
+                  pureUnit = maybe (intrinsicFree (censusPreparedIntrinsics inputs bindings))
+                    (not . preparedUsesSiteAuthority . preparedUnitModule) old
+              case old of
+                Just prepared | not disabled
+                  , preparedSiteDependenciesMatch environment Map.empty (preparedUnitModule prepared) ->
+                    pure (Right (Left (key unit,prepared)))
+                _ | pureUnit -> do
+                  acquired <- acquireRecoveredWithWorkers workers (Just environment) definingEnvironment owner context bindings
+                  pure $ fmap (\task -> Right (wrap unit $ do
+                    let issue = do
+                          output <- runPreparedModuleTask task
+                          forM_ selected $ \component -> do
+                            emitCount timing "prepared_recover_component_new_groups"
+                              (fromIntegral (length (fatComponentOrdinals component)))
+                            whenDisabled cached component
+                          issuePreparedUnit Nothing (key unit) spellings output
+                    if disabled then issue else completedFatUnit <$> Shared.lookupLoadCache bucket (key unit)
+                      (CompletedFatComponent (case packageContext of
+                        Just (PackagePreparationContext identity _) -> Just identity
+                        Nothing -> Nothing) <$> issue))) acquired
                 _ -> do
-                  acquired <- acquireSiteComponent (Just version) owner (IntMap.elems (fatComponentBindings component))
+                  acquired <- acquireSite workers (Just version) owner bindings
                   pure $ fmap (\task -> Right (wrap unit $ do
                     raw <- runPreparedBodyTask task >>= either (fail . show) pure
-                    issuePreparedUnit (Just siteScope) (key unit) (issueComponentSpellings component) raw)) acquired
+                    issuePreparedUnit (Just siteScope) (key unit) spellings raw)) acquired
             whenDisabled hit component = case hit of
               Just _ | disabled -> emitCount timing "prepared_recover_component_disabled_groups"
                 (fromIntegral (length (fatComponentOrdinals component)))
               _ -> pure ()
             orElse (Just value) _ = Just value
             orElse Nothing other = other
-        classified <- forM components (\component -> (,) component <$> classify component)
         emitCount timing "prepared_recover_component_demanded_groups" (fromIntegral (fatSelectionDemandedGroupCount selection))
         emitCount timing "prepared_recover_component_prepared_groups" (fromIntegral (fatSelectionPreparedGroupCount selection))
-        plans <- forM classified $ \(component,plain) -> if plain
-          then acquireCached (Just component)
-          else acquireSite component
-        workerPlan <- acquireCached Nothing
+        plans <- mapM acquire (Nothing : map Just components)
         pure $ do
-          units <- sequence (workerPlan:plans)
+          units <- sequence plans
           pure (PreparedComponentTask selection context siteScope
             (Map.fromList [known | Left known <- units]) [task | Right task <- units])
 
@@ -1093,7 +1087,6 @@ checkComponentSelection selection workers units = do
   unless (not (null units)
       && all (isJust . isDataConWorkId_maybe)
         (concatMap (preparedTopBinders . fst) (pmBindings workers))
-      && not (preparedUsesSiteAuthority workers)
       && Map.null (pmStableTopSpellings workers)
       && all ((== version) . fatComponentVersion) (fatSelectionComponents selection)
       && all ((== owner) . pmModule) prepared
@@ -1125,21 +1118,16 @@ newPreparedBodyTaskPreparer :: HscEnv -> OwnerInterfaceCache -> PreparedBodyCach
 newPreparedBodyTaskPreparer env owners bodyCache = do
   environment <- resolvePreparedSiteEnvironment env
   acquire <- newPreparedBodyTaskPreparerWithSiteEnvironment environment env owners bodyCache
-  pure (acquire Nothing)
+  pure (acquire IncludeConstructorWorkers Nothing)
 
 newPreparedBodyTaskPreparerWithSiteEnvironment :: PreparedSiteEnvironment -> HscEnv
   -> OwnerInterfaceCache -> PreparedBodyCache
-  -> IO (Maybe FatOriginalVersion -> Module -> [CoreBind] -> IO (Either RecoveredModuleFailure PreparedBodyTask))
-newPreparedBodyTaskPreparerWithSiteEnvironment = newPreparedBodyTaskPreparerWithWorkers IncludeConstructorWorkers
-
-newPreparedBodyTaskPreparerWithWorkers :: ConstructorWorkerPolicy -> PreparedSiteEnvironment -> HscEnv
-  -> OwnerInterfaceCache -> PreparedBodyCache
-  -> IO (Maybe FatOriginalVersion -> Module -> [CoreBind] -> IO (Either RecoveredModuleFailure PreparedBodyTask))
-newPreparedBodyTaskPreparerWithWorkers workers environment env owners bodyCache = do
+  -> IO (ConstructorWorkerPolicy -> Maybe FatOriginalVersion -> Module -> [CoreBind] -> IO (Either RecoveredModuleFailure PreparedBodyTask))
+newPreparedBodyTaskPreparerWithSiteEnvironment environment env owners bodyCache = do
   disabled <- bodyReuseDisabled
   timing <- readTimingEnabled
   scoped <- newMVar Map.empty
-  pure $ \version owner bindings -> do
+  pure $ \workers version owner bindings -> do
     resolved <- acquireRecoveredContext env owners owner
     case resolved of
       Left failure -> pure (Left failure)
@@ -1276,11 +1264,11 @@ trySynchronous action = do
       Nothing -> pure (Left (displayException (exception :: SomeException)))
     Right value -> pure (Right value)
 
-acquireBindingsWithScope :: IdentityResolver -> ConstructorWorkerPolicy -> Bool -> [Id] -> Map Name Id
+acquireBindingsWithScope :: IdentityResolver -> Bool -> [Id] -> Map Name Id
   -> HscEnv -> Module -> ModLocation -> [TyCon] -> [CoreBind]
   -> PreparedCoverage -> Map String Id -> [YieldSite] -> [PreparedSite] -> TypeGraph
   -> [SiteRejection] -> Maybe TyCon -> Maybe PreparedSiteDependencies -> IntrinsicCensus -> IO PreparedModuleTask
-acquireBindingsWithScope resolver workers timing subsetScope entries hscEnv thisModule location tycons optimizedCore coverage
+acquireBindingsWithScope resolver timing subsetScope entries hscEnv thisModule location dataTyCons optimizedCore coverage
     siblings yieldSites sites graph rejections carrierTyCon dependencies census = do
   let baseFlags = hsc_dflags hscEnv
       preparedFlags =
@@ -1294,9 +1282,6 @@ acquireBindingsWithScope resolver workers timing subsetScope entries hscEnv this
             Opt_DoCoreLinting)
           Opt_DoStgLinting
       logger = hsc_logger hscEnv
-      dataTyCons = case workers of
-        IncludeConstructorWorkers -> filter isDataTyCon tycons
-        OmitConstructorWorkers -> []
       interactiveVars = subsetScope ++ interactiveInScope (hsc_IC hscEnv)
       coreLint = lintCoreBindings preparedFlags CorePrep [] optimizedCore
       stgOptions = initStgPipelineOpts preparedFlags False

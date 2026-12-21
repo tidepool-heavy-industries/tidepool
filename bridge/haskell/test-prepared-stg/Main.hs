@@ -5,9 +5,10 @@ import Tidepool.PreparedStg.Internal (PreparedModule(..))
 import Tidepool.Test.Runner (TestTree, runTests, testCase, testGroup)
 
 import Control.Exception (SomeException, bracket, evaluate, fromException, throwIO, try)
-import Control.Monad (unless, forM_)
+import Control.Monad (unless, forM, forM_)
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString qualified as BS
+import Data.Either (isLeft)
 import Data.Foldable (toList)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IORef (modifyIORef')
@@ -67,6 +68,10 @@ import Tidepool.PreparedStg
   , RecoveredModuleInput(..), prepareRecoveredModule, prepareRecoveredBodies, newPreparedBodyCache, newPreparedBodyPreparer
   , preparedUsesSiteAuthority, filterPreparedBindings, preparedRejectsIntrinsic
   , resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent )
+import Tidepool.PreparedStg qualified as Prepared
+import Tidepool.ArtifactBytes (artifactBytes)
+import Tidepool.FinalizedCore (captureFinalizedCore, attachFinalizedCore)
+import Tidepool.Identity (nameSymbolIdentity)
 import Tidepool.ConstructorIdentity (issuedDataCon)
 import Tidepool.FinalizedModule (FinalizedModule, finalizedHomeModInfo, finalizedTidyGuts)
 import Tidepool.ExactHydration (forkExactContext, ExactIfaceArtifact(..))
@@ -664,6 +669,161 @@ verifyGeneratedComponents context result = do
   assert (all ((`Set.member` issued) . Text.pack) roots && expected == actual)
     ("demand changed generated dictionary or reflection groups " ++ show (Map.keys actual,Map.keys expected))
   putStrLn ("Effects.Core demanded/selected/all Core groups: " ++ show (needed,IntMap.size rows,length groups))
+  verifyDisplayComponents context env original outline eager
+
+-- The hosted display path imports two nullary Console wrappers. Resolve
+-- them from GHC's declarations, then replay incremental demand against the
+-- same finalized Core through the production fat-interface component path.
+verifyDisplayComponents :: Projection.ProjectionContext -> HscEnv -> FinalizedModule
+  -> Outline.CoreOutline FinalizedModule -> PreparedModule -> IO ()
+verifyDisplayComponents context env original outline eager = do
+  let guts = finalizedTidyGuts original
+      owner = cg_module guts
+      home = finalizedHomeModInfo original
+      wrapper occurrence = case
+          [(constructor,identifier)
+          | tycon <- cg_tycons guts, TC.isDataTyCon tycon
+          , occNameString (nameOccName (TC.tyConName tycon)) == "Console"
+          , constructor <- TC.tyConDataCons tycon
+          , occNameString (nameOccName (dataConName constructor)) == occurrence
+          , Just identifier <- [DC.dataConWrapId_maybe constructor]] of
+        [pair] -> pure pair
+        _ -> fail ("missing generated Console wrapper for " ++ occurrence)
+  (conA,a) <- wrapper "DisplayAllowanceWith"
+  (conB,b) <- wrapper "DisplayExpansionInputWith"
+  let roots = Map.fromList [(Projection.preparedRootIdentity binder,con)
+              | (con,binder) <- [(conA,a),(conB,b)]]
+      requested = Set.fromList [varName a,varName b]
+      originalSlots = IntMap.fromList
+        [(index, Projection.preparedRootIdentity binder)
+        | (index,binding) <- zip [0..] (cg_binds guts), binder <- bindersOf binding
+        , Set.member (varName binder) requested]
+      eagerSlots = Set.fromList [index | (index,view) <- preparedBindingGroups eager
+          , (binding,_) <- pmBindings view, binder <- Projection.topBinders binding
+          , Set.member (varName binder) requested]
+      bodyOf group = Schema.projectedBody group
+      checkShape group = case (Schema.projectedBinders group, Schema.projectedBindings body,
+              Schema.projectedConstructorReplies body) of
+        ([symbol], [Schema.NonRecursive (Schema.TopBinding top
+            (Schema.HeapBinding _ (Schema.Constructor slot@(Schema.ConstructorId raw) [])))],
+            [(key,Schema.StaticReply _)])
+          | Just con <- Map.lookup symbol roots, top == symbol, key == slot
+          , decl : _ <- drop (fromIntegral raw) (Schema.projectedConstructors body)
+          , Just constructor <- nameSymbolIdentity "constructor" (dataConName con) ->
+              Schema.constructorSymbol (Schema.constructorIdentity decl) == constructor
+                && null (Schema.constructorFieldReps decl) && null (Schema.projectedGlobals body)
+        _ -> False
+        where body = bodyOf group
+  expected <- requireRight (Projection.projectPreparedModuleGroupsSelected context eager (Just eagerSlots))
+  let byBinder = Map.fromList . map (\g -> (Schema.projectedBinders g,bodyOf g))
+  assert (length expected == 2 && all checkShape expected && Map.size (byBinder expected) == 2)
+    ("unexpected generated Console wrapper shapes " ++ show (map Schema.projectedBinders expected))
+  captured <- captureFinalizedCore original >>= requireRight
+  iface <- attachFinalizedCore env home (artifactBytes captured) >>= requireRight
+  let attached = hscUpdateHPT (\hpt -> addToHpt hpt (moduleName owner) (home { hm_iface = iface })) env
+      select cache ids = do
+        let names = map varName ids
+        (needed,parts) <- maybe (fail "generated wrapper absent from finalized outline") pure
+          (Outline.selectCoreComponents outline names)
+        selection <- Outline.lookupFatIfaceComponents attached cache owner names >>= \case
+          Outline.FatIfaceComponents selected -> pure selected
+          Outline.FatIfaceComponentsMissing reason -> fail (show reason)
+          Outline.FatIfaceComponentsLoadFailure _ reason -> fail reason
+        let rosters = map Outline.fatComponentOrdinals
+            count = Set.size (Set.fromList names)
+        assert (needed == count && length parts == count
+            && Outline.fatSelectionDemandedGroupCount selection == count
+            && Outline.fatSelectionPreparedGroupCount selection == count
+            && rosters parts == rosters (Outline.fatSelectionComponents selection))
+          ("generated wrapper outline changed at decoding " ++ show (needed,rosters parts,
+             rosters (Outline.fatSelectionComponents selection)))
+        pure selection
+      independent = do
+        owners <- newOwnerInterfaceCache
+        bodies <- newPreparedBodyCache
+        Prepared.newPreparedComponentUnitsPreparer attached owners bodies
+      step acquire previous selection pending = do
+        task <- acquire previous selection >>= requireRight
+        let prior = maybe Map.empty Prepared.preparedComponentUnitRows previous
+        assert (length (Prepared.preparedComponentTaskPending task) == pending
+            && Map.isSubmapOfBy Prepared.samePreparedUnit prior (Prepared.preparedComponentTaskKnown task))
+          "Console wrapper growth replaced a completed unit or rescheduled workers"
+        result <- Prepared.runPreparedComponentTask task >>= requireRight
+        Prepared.validatePreparedComponents result
+        pure result
+      inspect result = do
+        let units = Map.elems (Prepared.preparedComponentUnitRows result)
+            workers = [Prepared.preparedUnitModule unit | unit <- units
+              , Prepared.PreparedUnitOrigin _ Prepared.ConstructorWorkers <- [Prepared.preparedUnitOrigin unit]]
+        roster <- case workers of
+          [worker] | preparedUsesSiteAuthority worker -> pure (Projection.preparedTopIdentityBindings [worker])
+          _ -> fail "generated wrapper selection lost its authority-dependent worker unit"
+        let components = [(anchor,unit) | unit <- units
+              , Prepared.PreparedUnitOrigin _ (Prepared.OriginalComponent anchor) <- [Prepared.preparedUnitOrigin unit]]
+        entries <- forM components $ \(anchor,unit) -> do
+          let view = Prepared.preparedUnitModule unit
+          assert (not (preparedUsesSiteAuthority view))
+            "Console wrapper inherited unrelated workers' site authority"
+          groups <- requireRight (Projection.projectPreparedModuleGroups context view)
+          case groups of
+            [group] | checkShape group, Schema.projectedOriginalOrdinal group == 0
+                    , Just binder <- IntMap.lookup anchor originalSlots
+                    , Schema.projectedBinders group == [binder] -> pure (Prepared.preparedUnitOrigin unit,group)
+            _ -> fail ("unexpected Console component outputs " ++ show (map Schema.projectedBinders groups))
+        pure (roster,Map.fromList entries)
+      grow firstSelection both = do
+        acquire <- independent
+        first <- step acquire Nothing firstSelection 2
+        grown <- step acquire (Just first) both 1
+        (workers,single) <- inspect first
+        (after,pair) <- inspect grown
+        assert (not (Map.null workers) && workers == after && Map.size single == 1 && Map.isSubmapOf single pair)
+          "Console demand growth changed worker identities or an issued wrapper"
+        pure (after,single,pair)
+  cache <- Outline.newFatIfaceCache
+  onlyA <- select cache [a]
+  onlyB <- select cache [b]
+  both <- select cache [a,b]
+  (workersA,firstA,fromA) <- grow onlyA both
+  (workersB,firstB,fromB) <- grow onlyB both
+  cold <- Outline.newFatIfaceCache
+  joint <- select cold [b,a,b]
+  owners <- newOwnerInterfaceCache
+  bodies <- newPreparedBodyCache
+  acquire <- Prepared.newPreparedComponentUnitsPreparer attached owners bodies
+  completed <- step acquire Nothing joint 3
+  (workers,full) <- inspect completed
+  assert (workers == workersA && workers == workersB && Map.size full == 2
+      && Map.union firstA firstB == full && fromA == full && fromB == full
+      && byBinder (Map.elems full) == byBinder expected)
+    "generated Console wrapper identities, bodies or dependencies changed with demand history"
+  -- Withhold the carrier's typed details but retain this exact original.
+  -- Only the shared worker unit consumed that authority. Its old completion
+  -- must not fill the pending slot, even with an unchanged owner and key.
+  let carrier = mkModuleName "Tidepool.Internal.RequestSite"
+  current <- maybe (fail "missing generated request carrier") pure (lookupHpt (hsc_HPT attached) carrier)
+  let partial = current { hm_details = (hm_details current) { md_types = emptyTypeEnv } }
+      changed = hscUpdateHPT (\hpt -> addToHpt hpt carrier partial) attached
+      prior = Prepared.preparedComponentUnitRows completed
+      workerKeys = [key | (key,unit) <- Map.toList prior
+        , Prepared.PreparedUnitOrigin _ Prepared.ConstructorWorkers <- [Prepared.preparedUnitOrigin unit]]
+  refresh <- Prepared.newPreparedComponentUnitsPreparer changed owners bodies
+  replacement <- refresh (Just completed) joint >>= requireRight
+  assert (map Prepared.preparedUnitTaskKey (Prepared.preparedComponentTaskPending replacement) == workerKeys
+      && isLeft (Prepared.finishPreparedComponentTask replacement prior))
+    "unavailable carrier kept stale workers or invalidated independent Console wrappers"
+  refreshed <- Prepared.runPreparedComponentTask replacement >>= requireRight
+  Prepared.validatePreparedComponents refreshed
+  assert (and [Prepared.samePreparedUnit old new == (key `notElem` workerKeys)
+              | (key,old) <- Map.toList prior, let new = Prepared.preparedComponentUnitRows refreshed Map.! key])
+    "worker authority replacement changed independent Console components"
+  putStrLn ("Effects.Core Console wrappers (demanded/selected/all Core, worker tops, emitted groups, global dependencies): "
+    ++ show (Outline.fatSelectionDemandedGroupCount joint,Outline.fatSelectionPreparedGroupCount joint,
+         length (cg_binds guts),Map.size workers,Map.size full,
+         sum (map (length . Schema.projectedGlobals . bodyOf) (Map.elems full))))
+  where
+    requireRight :: Show failure => Either failure value -> IO value
+    requireRight = either (fail . show) pure
 
 writePlainConstructorEvidenceFixture :: FilePath -> IO FilePath
 writePlainConstructorEvidenceFixture dir = do
