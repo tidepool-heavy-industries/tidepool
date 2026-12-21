@@ -178,7 +178,9 @@ fn prepare_checked_value_type_pair(
     );
     let world = match kind {
         ValueTypeFixture::SharedNominal | ValueTypeFixture::HistoricalNominal => world,
-        ValueTypeFixture::CapturedNominal => checked_value_successor(&world, &first, row.clone()),
+        ValueTypeFixture::CapturedNominal => {
+            checked_value_successor(&world, &first, 0, row.clone())
+        }
     };
     let operand = CompilerWorldCellOperand::from_checked_host_execution(
         &world,
@@ -1688,13 +1690,14 @@ fn real_host_json_interfaces_reuse_prepared_type_backing_and_compile_a_consumer(
 
 fn checked_value_successor(
     world: &Arc<CompilerWorld>,
-    first: &Arc<crate::checked_cell::CellProgram>,
+    program: &Arc<crate::checked_cell::CellProgram>,
+    index: usize,
     row: Arc<crate::checked_cell::CheckedValueArtifact>,
 ) -> Arc<CompilerWorld> {
-    let binder = &first
+    let binder = &program
         .world_program()
-        .item(0)
-        .expect("actual first World item")
+        .item(index)
+        .expect("actual World item")
         .binders()[0];
     let symbol = tidepool_repr::execution_schema::SymbolIdentity {
         unit: "main".into(),
@@ -1703,10 +1706,10 @@ fn checked_value_successor(
         occurrence: binder.name().into(),
         record_parent: None,
     };
-    first
+    program
         .item_successor(
             world,
-            first.items()[0].checked_item(),
+            program.items()[index].checked_item(),
             [
                 crate::compiler_world::CompilerWorldBinding::from_checked_value(
                     binder.name(),
@@ -1717,7 +1720,7 @@ fn checked_value_successor(
                 ),
             ],
         )
-        .expect("actual completed first World successor")
+        .expect("actual completed World item successor")
         .world()
         .clone()
 }
@@ -1777,7 +1780,7 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
     use tidepool_repr::execution_schema::ModuleProductCoverage;
 
     // ZZZ sorts after the generated target, preventing the closed-prefix
-    // encoding. Both cells must therefore admit selected rows inline.
+    // encoding. Each cell must therefore admit selected rows inline.
     let body = include_str!("../../tests/fixtures/world-native/PriorSourceModule.hs").replacen(
         "module Module ",
         "module ZZZ ",
@@ -1882,7 +1885,7 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
         .unwrap()
         .value_interface_certificate()
         .unwrap();
-    let successor = checked_value_successor(&world, &first, row);
+    let successor = checked_value_successor(&world, &first, 0, row);
     let (_, b) = issue(
         &successor,
         92,
@@ -1892,6 +1895,85 @@ fn fresh_support_slices_link_distinct_exports_across_world_successors() {
     );
     assert_eq!(a.interface_bytes(), b.interface_bytes());
     assert_ne!(a.product_bytes(), b.product_bytes());
+
+    // One typed stage shares the two support groups. The first target has
+    // no Text dependency and neither target needs the third export.
+    let (prepared, admission) = settle(|| {
+        let checked = prepare_checked_with_template(
+            &endpoint,
+            &world,
+            &source,
+            "let leftNumber = ZZZ.plainNumber 7\nlet rightNumber = ZZZ.textNumber \"two\"".into(),
+            None,
+            &[(93, "leftNumber"), (94, "rightNumber")],
+            template.clone(),
+        )?;
+        let [stage] = checked.stages() else {
+            panic!("one executable stage for both bindings")
+        };
+        assert_eq!(stage.ordinals(), &[0, 1]);
+        let support = stage
+            .module_products()
+            .products()
+            .iter()
+            .find(|row| row.module == "ZZZ")
+            .unwrap();
+        assert_eq!(support.coverage(), ModuleProductCoverage::Selected);
+        let exports = support
+            .groups
+            .iter()
+            .flat_map(|group| group.binders())
+            .map(|binder| binder.occurrence.as_str())
+            .collect::<BTreeSet<_>>();
+        assert!(exports.contains("plainNumber") && exports.contains("textNumber"));
+        assert!(!exports.contains("unusedNumber"));
+        prepare_world_cell_program(checked)
+    });
+    let paired = prepared
+        .seal(&admission)
+        .expect("both executable items seal");
+    let mut next = Arc::clone(&world);
+    for (index, expected) in ["plainNumber", "textNumber"].into_iter().enumerate() {
+        let item = &paired.items()[index];
+        let products = item.native_products().unwrap();
+        assert_first_demand_closure(products);
+        let target = products.linked_native_target().unwrap();
+        let mut seen = BTreeSet::new();
+        let mut packages = 0;
+        for acquired in target.acquired() {
+            let NativeCodeBody::Home(home) = acquired.code().body() else {
+                continue;
+            };
+            if home.owner().module != "ZZZ" {
+                continue;
+            }
+            packages += package_children(&acquired).len();
+            for (symbol, _) in home.exported_values() {
+                if matches!(
+                    symbol.occurrence.as_str(),
+                    "plainNumber" | "textNumber" | "unusedNumber"
+                ) {
+                    seen.insert(symbol.occurrence.clone());
+                }
+            }
+        }
+        assert_eq!(seen, BTreeSet::from([expected.to_owned()]));
+        assert_eq!(packages > 0, expected == "textNumber");
+        let row = item
+            .native()
+            .unwrap()
+            .value_interface_certificate()
+            .unwrap();
+        next = checked_value_successor(&next, &paired, index, row);
+    }
+    let (_, later) = issue(
+        &next,
+        95,
+        "laterResult",
+        "ZZZ.unusedNumber (leftNumber + rightNumber)",
+        "unusedNumber",
+    );
+    assert_eq!(later.interface_bytes(), a.interface_bytes());
 }
 
 #[test]
@@ -2274,6 +2356,15 @@ fn same_stage_home_package_history_is_coherent_for_later_demand() {
             assert_eq!(checked.stages()[0].ordinals(), &[0, 1]);
             assert_eq!(checked.stages()[1].ordinals(), &[2]);
             assert_eq!(checked.stages()[2].ordinals(), &[3]);
+            assert!(
+                checked.stages().iter().all(|stage| stage
+                    .module_products()
+                    .products()
+                    .iter()
+                    .all(|row| row.coverage()
+                        == tidepool_repr::execution_schema::ModuleProductCoverage::Complete)),
+                "a later stage can require additional support exports"
+            );
             assert!(checked.runtime_binding_demand().existing().is_empty());
             assert!(checked.runtime_binding_demand().prior_stage().is_empty());
             prepare_world_cell_program_observing_home_contracts(checked, &mut |stage, originals| {
