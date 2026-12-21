@@ -6,8 +6,9 @@ use super::warm_cell_performance::{
 };
 use super::*;
 use harness::model::{CallId, ConversationIdentity, OperationId, RequestId};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Instant;
+use tidepool_extract_cmd::{CompilerTransaction, CompilerTransactionClose, ExtractCmd};
 use tracing_subscriber::prelude::*;
 
 const ACTORS: usize = 8;
@@ -61,6 +62,20 @@ impl Schedule {
     }
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Placement {
+    Same,
+    Switched,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Paused,
+    Cell { actor: usize, sequence: usize },
+    Reply,
+}
+
 struct ActorCell {
     actor: usize,
     sequence: usize,
@@ -78,6 +93,7 @@ struct ChildState {
     ordinal: usize,
     next: usize,
     pending: Option<ActorCell>,
+    replied: bool,
 }
 enum RootStep {
     Setup,
@@ -91,6 +107,7 @@ struct EightActorTransport {
     workloads: Vec<Workload>,
     children: Mutex<HashMap<ConversationIdentity, ChildState>>,
     ready: watch::Sender<bool>,
+    placement: Option<watch::Sender<Gate>>,
     root_step: Mutex<RootStep>,
     displays: mpsc::UnboundedSender<Display>,
     root_displays: mpsc::UnboundedSender<(OperationId, Value)>,
@@ -203,8 +220,17 @@ impl EightActorTransport {
                     .expect("measurement owner releases this actor's next sequential cell");
             }
             {
-                let children = self.children.lock();
+                let mut children = self.children.lock();
                 if children.len() == ACTORS {
+                    if self.placement.is_some() && !*self.ready.borrow() {
+                        // Arrival order is incidental. Assign the fixed workloads
+                        // to stable actor paths before any child is unblocked.
+                        let mut ordered = children.iter_mut().collect::<Vec<_>>();
+                        ordered.sort_by(|(a, _), (b, _)| a.actor().0.cmp(&b.actor().0));
+                        for (index, (_, child)) in ordered.into_iter().enumerate() {
+                            child.ordinal = index;
+                        }
+                    }
                     self.ready.send_replace(true);
                 }
             }
@@ -212,11 +238,29 @@ impl EightActorTransport {
             while !*ready.borrow_and_update() {
                 ready.changed().await.unwrap();
             }
+            let reply = if let Some(gate) = &self.placement {
+                let expected = {
+                    let children = self.children.lock();
+                    let child = &children[&origin];
+                    Gate::Cell {
+                        actor: child.ordinal,
+                        sequence: child.next,
+                    }
+                };
+                let mut step = gate.subscribe();
+                let observed = *step
+                    .wait_for(|step| *step == expected || *step == Gate::Reply)
+                    .await
+                    .unwrap();
+                observed == Gate::Reply
+            } else {
+                false
+            };
             let mut children = self.children.lock();
             let child = children.get_mut(&origin).unwrap();
             let sequence = child.next;
-            child.next += 1;
-            if sequence <= PER_ACTOR {
+            if !reply && sequence <= PER_ACTOR {
+                child.next += 1;
                 // Deliberately reuse these provider IDs across actors.
                 let call = format!("eight-actor-cell-{sequence}");
                 let operation = operation(&call);
@@ -228,7 +272,8 @@ impl EightActorTransport {
                     started: Instant::now(),
                 });
                 haskell_call(&call, &self.workload(child.ordinal, sequence).source)
-            } else if sequence == PER_ACTOR + 1 {
+            } else if !child.replied {
+                child.replied = true;
                 self.clients.issue(&operation("eight-actor-reply"));
                 haskell_call("eight-actor-reply", "respond (42 :: Int)")
             } else {
@@ -315,6 +360,36 @@ async fn production_engine_store_eight_actors_distinct_cells_minimal() {
 }
 
 async fn measure_eight_actors(profile: MeasurementProfile, schedule: Schedule) {
+    measure_campaign(profile, schedule, None).await
+}
+
+#[tokio::test]
+#[ignore = "requires an exclusive owned two-worker full-profile daemon"]
+async fn production_engine_store_captured_actor_same_worker() {
+    measure_campaign(
+        MeasurementProfile::Full,
+        Schedule::Distinct,
+        Some(Placement::Same),
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires an exclusive owned two-worker full-profile daemon"]
+async fn production_engine_store_captured_actor_switched_worker() {
+    measure_campaign(
+        MeasurementProfile::Full,
+        Schedule::Distinct,
+        Some(Placement::Switched),
+    )
+    .await
+}
+
+async fn measure_campaign(
+    profile: MeasurementProfile,
+    schedule: Schedule,
+    placement: Option<Placement>,
+) {
     profile.check_compiler_profile();
     let trace_path = std::path::PathBuf::from(
         std::env::var_os("TIDEPOOL_PERFORMANCE_COMPILER_TRACE").expect("owned daemon trace"),
@@ -334,6 +409,9 @@ async fn measure_eight_actors(profile: MeasurementProfile, schedule: Schedule) {
     require_owned_daemon(&boots[0]);
     assert_eq!(boots[0]["producer"], endpoint.producer_hex());
     let epoch = boots[0]["daemon_epoch"].as_str().unwrap();
+    if placement.is_some() {
+        assert_eq!(boots[0]["workers"], 2);
+    }
     let clients = ClientRequests::for_profile(profile);
     clients
         .subscriber(false)
@@ -348,6 +426,7 @@ async fn measure_eight_actors(profile: MeasurementProfile, schedule: Schedule) {
         workloads: schedule.workloads(),
         children: Mutex::new(HashMap::new()),
         ready,
+        placement: placement.map(|_| watch::channel(Gate::Paused).0),
         root_step: Mutex::new(RootStep::Setup),
         displays,
         root_displays,
@@ -430,10 +509,48 @@ async fn measure_eight_actors(profile: MeasurementProfile, schedule: Schedule) {
     let mut measured = Vec::new();
     let mut next = [0; ACTORS];
     let mut released_at: Option<Instant> = None;
-    for sequence in 0..=PER_ACTOR {
+    let mut completed = HashSet::new();
+    let mut pids = [None; 2];
+    if transport.placement.is_some() {
+        let mut ready = transport.ready.subscribe();
+        tokio::time::timeout(Duration::from_secs(300), ready.wait_for(|r| *r))
+            .await
+            .expect("all captured actors parked at provider")
+            .unwrap();
+        trace.read();
+    }
+    // Each arm starts a fresh daemon and the same captured siblings. Give
+    // worker 1 its own binding history before worker 0 runs the primary prefix.
+    let waves = match placement {
+        None => (0..=PER_ACTOR)
+            .map(|sequence| (sequence, None))
+            .collect::<Vec<_>>(),
+        Some(arm) => vec![
+            (0, Some((1, 1))),
+            (0, Some((0, 0))),
+            (
+                1,
+                Some((0, usize::from(matches!(arm, Placement::Switched)))),
+            ),
+        ],
+    };
+    for (sequence, placement_step) in waves {
+        let lease = if let Some((actor, slot)) = placement_step {
+            let lease = IdleWorker::leave_available(slot, &mut trace, epoch, &mut pids).await;
+            released_at = Some(Instant::now());
+            transport
+                .placement
+                .as_ref()
+                .unwrap()
+                .send_replace(Gate::Cell { actor, sequence });
+            Some(lease)
+        } else {
+            None
+        };
         let mut wave = Vec::new();
         let mut actors = HashSet::new();
-        for _ in 0..ACTORS {
+        let count = if placement_step.is_some() { 1 } else { ACTORS };
+        for _ in 0..count {
             let observed = tokio::time::timeout(Duration::from_secs(300), observations.recv())
                 .await
                 .unwrap()
@@ -451,6 +568,22 @@ async fn measure_eight_actors(profile: MeasurementProfile, schedule: Schedule) {
                 .unwrap()
                 .as_nanos()
         });
+        let mut placement_evidence = if let Some(lease) = lease {
+            let observed = &wave[0];
+            let (actor, slot) = placement_step.unwrap();
+            assert_eq!(observed.cell.actor, actor);
+            let rows = lease.close(&mut trace).await;
+            Some(placement_observation(
+                &rows,
+                &clients.requests(&observed.cell.operation),
+                slot,
+                pids[slot].unwrap(),
+                &boots[0],
+                &mut completed,
+            ))
+        } else {
+            None
+        };
         // All children are held at their actual provider display boundary.
         // Snapshot gauges belong to the exact machine owner, never a global delta.
         let nodes = fixture.context.forest.inspect_host_graph().await.unwrap();
@@ -505,6 +638,20 @@ async fn measure_eight_actors(profile: MeasurementProfile, schedule: Schedule) {
                 .expect("paused measured actor has an idle native owner snapshot");
             if observed.cell.sequence > 0 {
                 timings.retain(&clients, operation);
+            }
+            if let Some(evidence) = placement_evidence.take() {
+                measured.push(json!({
+                    "schema": 1, "arm": placement.unwrap(),
+                    "actor_index": observed.cell.actor, "sequence": observed.cell.sequence,
+                    "measured": observed.cell.sequence > 0, "operation_id": operation,
+                    "elapsed_ns": observed.displayed.duration_since(observed.cell.started).as_nanos(),
+                    "workload": workload.workload, "source": source,
+                    "source_digest": workload.source_digest, "expected": workload.expected,
+                    "compiler_requests": clients.requests(operation), "placement": evidence,
+                    "machine_owner": {"actor":actor,"session":session.0}, "machine": machine,
+                    "producer": boots[0]["producer"], "daemon_epoch": epoch,
+                }));
+            } else if observed.cell.sequence > 0 {
                 let correlations = clients.requests(operation);
                 assert!(!correlations.is_empty());
                 measured.push(json!({
@@ -526,6 +673,9 @@ async fn measure_eight_actors(profile: MeasurementProfile, schedule: Schedule) {
             release.send(()).unwrap();
         }
     }
+    if let Some(gate) = &transport.placement {
+        gate.send_replace(Gate::Reply);
+    }
     let (launch_operation, launch) =
         tokio::time::timeout(Duration::from_secs(300), root_responses.recv())
             .await
@@ -541,16 +691,27 @@ async fn measure_eight_actors(profile: MeasurementProfile, schedule: Schedule) {
         retained_committed_display_text(&store, &root, &launch),
         "True"
     );
-    assert_eq!(transport.children.lock().len(), ACTORS);
-    assert_eq!(next, [PER_ACTOR + 1; ACTORS]);
+    {
+        let children = transport.children.lock();
+        assert_eq!(children.len(), ACTORS);
+        for child in children.values() {
+            assert!(child.replied);
+            assert_eq!(child.next, next[child.ordinal]);
+        }
+    }
+    if placement.is_some() {
+        assert_eq!(next, [2, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(measured.len(), 3);
+    } else {
+        assert_eq!(next, [PER_ACTOR + 1; ACTORS]);
+    }
     let expected = measured
         .iter()
         .flat_map(|row| row["compiler_requests"].as_array().unwrap())
         .map(CompilerInvocation::from_trace)
         .collect::<BTreeSet<_>>();
-    let mut completed = HashSet::new();
     tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+        while completed.len() < expected.len() {
             for row in trace.read() {
                 if row["message"] == "compiler request finished"
                     && expected.contains(&CompilerInvocation::from_trace(&row))
@@ -571,12 +732,15 @@ async fn measure_eight_actors(profile: MeasurementProfile, schedule: Schedule) {
     })
     .await
     .expect("every exact measured operation joins a real compiler completion");
+    assert_eq!(completed.into_iter().collect::<BTreeSet<_>>(), expected);
     fixture
         .stop(&crate::actor_host::hosted_test_context::ScenarioOutcome::Passed)
         .await
         .expect("supervisor and all child owners acknowledge cleanup");
     let gc = transaction_gc_diagnostic();
-    let prefix = if gc {
+    let prefix = if placement.is_some() {
+        "actor-worker-placement"
+    } else if gc {
         "actor-performance-diagnostic"
     } else {
         "actor-performance"
@@ -587,4 +751,182 @@ async fn measure_eight_actors(profile: MeasurementProfile, schedule: Schedule) {
         row["owner_cleanup_confirmed"] = json!(true);
         eprintln!("{prefix} {row}");
     }
+}
+
+// BEGIN can be accepted before the worker dequeues it. Hold both real
+// transactions, then wait for the selected slot's permit to be released.
+// The other transaction issues no compiler request during the measured cell.
+struct IdleWorker {
+    transaction: CompilerTransaction,
+    slot: usize,
+    admission: u64,
+}
+
+impl IdleWorker {
+    async fn through(trace: &mut DaemonTrace, event: impl Fn(&Value) -> bool) -> Vec<Value> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut rows = Vec::new();
+            loop {
+                let batch = trace.read();
+                let seen = batch.iter().any(&event);
+                rows.extend(batch);
+                if seen {
+                    return rows;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("owned daemon observed the transaction barrier")
+    }
+
+    async fn acquire(trace: &mut DaemonTrace, epoch: &str, pids: &mut [Option<u64>; 2]) -> Self {
+        let transaction = tokio::task::spawn_blocking(|| {
+            ExtractCmd::new()
+                .unwrap()
+                .bind_owned()
+                .unwrap()
+                .transaction()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let dequeue = |row: &Value| row["message"] == "compiler job dequeued";
+        let rows = Self::through(trace, dequeue).await;
+        let grants = rows.iter().filter(|row| dequeue(row)).collect::<Vec<_>>();
+        assert_eq!(grants.len(), 1, "exclusive idle transaction");
+        let grant = grants[0];
+        assert_eq!(grant["daemon_epoch"], epoch);
+        assert_eq!(grant["transaction"], true);
+        assert_eq!(grant["compiler_workload"], "foreground");
+        assert_eq!(grant["compiler_jobs"], 2);
+        assert_eq!(grant["compiler_capabilities"], 2);
+        let slot = grant["worker_slot"].as_u64().unwrap() as usize;
+        let pid = grant["worker_pid"].as_u64().unwrap();
+        assert!(pid > 0);
+        assert_eq!(
+            *pids[slot].get_or_insert(pid),
+            pid,
+            "worker rotated during controlled history"
+        );
+        Self {
+            transaction,
+            slot,
+            admission: grant["admission_id"].as_u64().unwrap(),
+        }
+    }
+
+    async fn close(self, trace: &mut DaemonTrace) -> Vec<Value> {
+        let close = tokio::task::spawn_blocking(move || self.transaction.finish())
+            .await
+            .unwrap();
+        assert_eq!(close, CompilerTransactionClose::Clean);
+        Self::through(trace, |row| {
+            row["message"] == "compiler resources released"
+                && row["admission_id"] == self.admission
+                && row["worker_slot"] == self.slot
+        })
+        .await
+    }
+
+    async fn leave_available(
+        slot: usize,
+        trace: &mut DaemonTrace,
+        epoch: &str,
+        pids: &mut [Option<u64>; 2],
+    ) -> Self {
+        let first = Self::acquire(trace, epoch, pids).await;
+        let second = Self::acquire(trace, epoch, pids).await;
+        assert_ne!(first.slot, second.slot);
+        assert_ne!(pids[0], pids[1]);
+        let (selected, idle) = if first.slot == slot {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        selected.close(trace).await;
+        idle
+    }
+}
+
+fn placement_observation(
+    rows: &[Value],
+    requests: &[CompilerInvocation],
+    slot: usize,
+    pid: u64,
+    startup: &Value,
+    completed: &mut HashSet<CompilerInvocation>,
+) -> Value {
+    let mut service = Vec::new();
+    let mut summaries = Vec::new();
+    let mut counts = BTreeMap::<&str, u64>::new();
+    let mut world = Vec::new();
+    for row in rows {
+        if row["message"] == "compiler request finished" {
+            let request = CompilerInvocation::from_trace(row);
+            assert!(
+                requests.contains(&request),
+                "interleaved request {request:?}"
+            );
+            assert!(completed.insert(request));
+            assert_eq!(row["daemon_epoch"], startup["daemon_epoch"]);
+            assert_eq!(row["daemon_pid"], startup["daemon_pid"]);
+            assert_eq!(row["transport"], "daemon");
+            assert_eq!(row["exit_code"], 0);
+            assert_eq!(row["worker"], slot);
+            assert_eq!(row["worker_pid"], pid);
+            assert_eq!(row["compiler_workload"], "foreground");
+            assert_eq!(row["compiler_jobs"], 2);
+            assert_eq!(row["compiler_capabilities"], 2);
+            let mode = row["request_mode"].as_str().unwrap();
+            if matches!(mode, "world_cell_plan" | "world_cell_prepare") {
+                world.push(mode);
+            }
+            service.push(json!({"mode":mode, "elapsed_ns":row["elapsed_ns"], "worker_rss_mb":row["worker_rss_mb"]}));
+        } else if row["message"] == "compiler timing" && row["request_mode"] == "world_cell_prepare"
+        {
+            let line = row["line"].as_str().unwrap();
+            if let Some(raw) = line.strip_prefix("tidepool-compiler-summary ") {
+                assert!(requests.contains(&CompilerInvocation::from_trace(row)));
+                let summary: Value = serde_json::from_str(raw).unwrap();
+                assert_eq!(summary["worker_pid"], pid);
+                summaries.push(summary);
+            } else if let Some(raw) = line.strip_prefix("tidepool-count name=") {
+                let (name, rest) = raw.split_once(" count=").unwrap();
+                // Original input sizes and memo headroom are point-in-time
+                // gauges. Sum only event counts across preparation stages.
+                if name.starts_with("world.cell.")
+                    || matches!(
+                        name,
+                        "original_raw_projected_modules"
+                            | "original_raw_cache_hits"
+                            | "original_prepared_cache_hits"
+                            | "original_prepared_new_modules"
+                            | "original_rebound_group_hits"
+                            | "original_support_new_groups"
+                    )
+                {
+                    assert!(requests.contains(&CompilerInvocation::from_trace(row)));
+                    *counts.entry(name).or_default() += rest
+                        .split_ascii_whitespace()
+                        .next()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap();
+                }
+            }
+        }
+    }
+    assert_eq!(world, ["world_cell_plan", "world_cell_prepare"]);
+    assert_eq!(service.len(), requests.len());
+    assert!(summaries
+        .iter()
+        .any(|s| s["owner"] == "WorldPreparation" && s["allocated_bytes"].is_u64()));
+    assert!(summaries.iter().any(|s| s["owner"] == "WorldProjection"));
+    assert!(
+        counts.contains_key("world.cell.canonical_recovery_roots"),
+        "missing full-profile canonical counts"
+    );
+    json!({"worker_slot":slot, "worker_pid":pid, "jobs":2, "capabilities":2, "service":service,
+        "world_prepare_counts":counts, "world_prepare_summaries":summaries})
 }
