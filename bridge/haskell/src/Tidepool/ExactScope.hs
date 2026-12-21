@@ -98,7 +98,7 @@ import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
 import Tidepool.ExactHydration (ExactIfaceArtifact(..), checkedValueOwner, CheckedTemplateInterface(..), RequestIfaceDecoder, newRequestIfaceDecoder, pruneRequestIfaceDecoder, CapturedInterfaceInputs, readCapturedExactIfaceArtifacts, readCapturedExactIfaceClosureWithCheckedValues, selectVerifiedExactInterfaceProducts, VerifiedExactInterface, verifiedExactInterface, verifiedExactInterfaceBody, capturedInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, admitCheckedValueInterface, admitCheckedValueInputs, HydratedInterfaceClosure, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior)
 import GHC.Unit.Module.ModIface (ModIface)
-import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, DeliveredArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactSha256, checkArtifactSeal)
+import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, DeliveredArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactDigestBytes, artifactSha256, checkArtifactSeal)
 import Tidepool.RequestInputs (RequestOriginalInputs, RequestInputReader, RequestInputTokenReader, withCapturedRequestInputTokens, capturedRequestInputToken, requestInputRetained, requestInputCount, retainRequestEncodedBytes, captureRequestInputs, captureRequestInputTokens, mergeRequestInputs, aliasRequestInputs, capturedRequestInput, CapturedOriginalContent, emptyCapturedOriginalContent, OriginalInputReference(..), continueRequestInputs, selectedOriginalContent, capturedOriginalContentBytes, capturedOriginalContentKeys, mergeCapturedOriginalContent, requestCaptureByteLimit, requestInputBytes, requestInputBodies, transferRequestInputBodies, editDirectRequestInputBodies)
 import Tidepool.Session (Generation(..), SessionModule(..), SessionModuleKind(..), parseSessionModule, isReservedSessionModuleName, sessionModuleString)
 import Tidepool.DeclarationJoin (DeclarationExport(..), decodeDeclarationExports, interfaceExports, normalizeDeclarationExports)
@@ -306,7 +306,7 @@ data CanonicalInterfaceProof = CanonicalInterfaceProof
 -- Opaque terminal evidence issued alongside files by their materialization
 -- owner. Paths and expected bytes come from that same writer; callers cannot
 -- silently reconstruct a fresh-output set from the final scope inventory.
-newtype FreshOutputSeals = FreshOutputSeals [(FilePath,String,OutputLocation)]
+newtype FreshOutputSeals = FreshOutputSeals [(FilePath,BS.ByteString,OutputLocation)]
 
 data OutputLocation = Physical !Int | ReceiverHeld !Int deriving Eq
 
@@ -328,7 +328,7 @@ maxFreshOutputBytes = 4 * 1024 * 1024 * 1024
 emptyFreshOutputSeals :: FreshOutputSeals
 emptyFreshOutputSeals = FreshOutputSeals []
 
-freshOutputSealFacts :: FreshOutputSeals -> [(FilePath,(String,Maybe Word64))]
+freshOutputSealFacts :: FreshOutputSeals -> [(FilePath,(BS.ByteString,Maybe Word64))]
 freshOutputSealFacts (FreshOutputSeals outputs) =
   [(path,(sha,heldSize location)) | (path,sha,location) <- outputs]
   where
@@ -348,8 +348,8 @@ freshOutputSealsFromWrites raw captured
   | otherwise = Right (FreshOutputSeals [(path,sha,location) | (path,(_,sha,location)) <- unique])
   where
     grouped = Map.fromListWith (++)
-      ([(path,[(bytes,digest bytes,Physical (BS.length bytes))]) | (path,bytes) <- raw]
-      ++ [(path,[(bytes,artifactSha256 body,location)]) | (path,delivery) <- captured
+      ([(path,[(bytes,SHA.hash bytes,Physical (BS.length bytes))]) | (path,bytes) <- raw]
+      ++ [(path,[(bytes,artifactDigestBytes body,location)]) | (path,delivery) <- captured
          , let body = deliveredBody delivery
                bytes = artifactBytes body
                location = (if deliveredByHost delivery then ReceiverHeld else Physical) (BS.length bytes)])
@@ -375,7 +375,7 @@ writeFreshOutputStream path expected bytes = do
       pure (next,updated)) (0,SHA.init) (BL.toChunks bytes)
   unless (written == expected) (fail "fresh output stream differed from its measured framing")
   seal <- evaluate (SHA.finalize context)
-  pure (FreshOutputSeals [(path,hexBytes seal,Physical (fromInteger written))],seal)
+  pure (FreshOutputSeals [(path,seal,Physical (fromInteger written))],seal)
 
 appendFreshOutputSeals :: FreshOutputSeals -> FreshOutputSeals -> Either String FreshOutputSeals
 appendFreshOutputSeals (FreshOutputSeals left) (FreshOutputSeals right)
@@ -2478,7 +2478,7 @@ revalidateExactScopesAtWithOutputs reason env scopes (FreshOutputSeals outputs) 
             pure ())
             :: IO (Either IOException ())
           outputOutcome <- try (forM_ outputs $ \(path,sha,location) -> case location of
-            Physical bound -> observeSeal observations path (Just bound) sha "fresh exact output changed before publication"
+            Physical bound -> observeSeal observations path (Just bound) (hexBytes sha) "fresh exact output changed before publication"
             ReceiverHeld _ -> pure ())
             :: IO (Either IOException ())
           observed <- fileObservationTotals observations

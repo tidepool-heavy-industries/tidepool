@@ -122,9 +122,9 @@ import Tidepool.RequestCompletion (Completion, CleanupStage(CapabilitiesRestore)
 
 import qualified Crypto.Hash.SHA256 as SHA256
 import Data.Char (digitToInt)
-import Data.List (intercalate)
+import Data.List (intercalate, stripPrefix)
 import System.Directory (createDirectoryIfMissing, canonicalizePath, makeAbsolute)
-import System.FilePath ((</>), makeRelative, isAbsolute, splitDirectories)
+import System.FilePath ((</>), addTrailingPathSeparator, makeRelative, isAbsolute, splitDirectories)
 import Codec.CBOR.Encoding (Encoding, encodeBytes, encodeListLen, encodeString, encodeWord64, encodeBool, encodeInt, encodeNull)
 import Codec.CBOR.Write (toStrictByteString)
 import GHC.Types.Id (idName)
@@ -1628,13 +1628,16 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
           unless unchanged (throwIO WorldCellUnavailable)
         let (sourcePath,sourceSha) = worldCellSourceSnapshot inputFacts
             commonWrites = (sourcePath,(sourceSha,Nothing))
-              : [(path,(rawWorldID sha,held)) | (path,(sha,held)) <- stagedOriginalOutputFiles staged]
+              : stagedOriginalOutputFiles staged
         owner <- canonicalizePath directory
-        let relativeOutput (path,(sha,held)) = do
-              actual <- case held of
-                Nothing -> canonicalizePath path
-                Just _ -> makeAbsolute path
-              let relative = makeRelative owner actual
+        let prefix = addTrailingPathSeparator owner
+            relativeOutput (path,(sha,held)) = do
+              -- A held file has no physical location to resolve. The writer
+              -- normally supplies its path under the canonical stage root.
+              relative <- case held of
+                Nothing -> makeRelative owner <$> canonicalizePath path
+                Just _ | Just name <- stripPrefix prefix path -> pure name
+                       | otherwise -> makeRelative owner <$> makeAbsolute path
               unless (not (isAbsolute relative) && not (null relative)
                   && all (`notElem` [".",".."]) (splitDirectories relative) && BS.length sha == 32)
                 (throwIO WorldCellCorrupt)

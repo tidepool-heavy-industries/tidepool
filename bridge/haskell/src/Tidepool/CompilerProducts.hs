@@ -555,9 +555,9 @@ validateStagedPriorHomeGroups prior reached
 
 -- The emitter records each logical member and its delivery. Only the
 -- receiver-held bodies carry an explicit length in the common manifest.
-stagedOriginalOutputFiles :: StagedOriginalProducts -> [(FilePath,(String,Maybe Word64))]
+stagedOriginalOutputFiles :: StagedOriginalProducts -> [(FilePath,(BS.ByteString,Maybe Word64))]
 stagedOriginalOutputFiles (StagedOriginalProducts _ certificate bytes outputs _) =
-  (certificate,(shaHex bytes,Nothing)) : freshOutputSealFacts (stagedSemanticSeals outputs)
+  (certificate,(SHA256.hash bytes,Nothing)) : freshOutputSealFacts (stagedSemanticSeals outputs)
 
 stagedRowPackReference :: StagedOriginalProducts -> (FilePath,BS.ByteString)
 stagedRowPackReference (StagedOriginalProducts _ _ _ outputs _) = stagedPackReference outputs

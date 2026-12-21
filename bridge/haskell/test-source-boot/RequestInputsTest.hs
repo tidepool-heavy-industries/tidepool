@@ -6015,7 +6015,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                               publishedBytes <- BS.readFile (captureDirectory </> "certified-products.cbor")
                               unless (not (null (certifiedOriginalProducts published))
                                   && lookup (captureDirectory </> "certified-products.cbor")
-                                    (stagedOriginalOutputFiles staged) == Just (digest publishedBytes,Nothing))
+                                    (stagedOriginalOutputFiles staged) == Just (SHA.hash publishedBytes,Nothing))
                                 (fail "restored World stage did not publish its genuine original certificate")
                               stale <- try (withCompiledWorldStage stage (\_ _ -> pure ()))
                                 :: IO (Either InputRejection ())
