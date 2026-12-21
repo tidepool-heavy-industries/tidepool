@@ -9255,13 +9255,15 @@ impl ArtifactView {
         // Fragments already carry only custody roots and locally selected file
         // owners. Assemble their validated union before projecting physical
         // custody once, preserving contribution order and file eligibility.
-        let selected = retained.inventory().retain(
-            Vec::new(),
-            retained.custody_roots().to_vec(),
-            Vec::new(),
-            Vec::new(),
-        );
-        retained.retain_projected_materializations(selected)
+        retained.finish_ordered_custody_fragments()
+    }
+
+    fn finish_ordered_custody_fragments(self) -> Result<Self, CompileError> {
+        // The merged view already owns each fragment's exact closure and
+        // selected payload acquisitions. Only the ordered file parents remain.
+        let mut physical = Vec::new();
+        self.collect_materializations(&mut physical, &mut BTreeSet::new())?;
+        self.with_projected_materializations(&physical)
     }
 
     fn merge_ordered_custody_fragment(&self, mut selected: Self) -> Result<Self, CompileError> {
@@ -9320,17 +9322,8 @@ impl ArtifactView {
                 .merge_validated_namespace(&selected, BTreeMap::new())
                 .unwrap();
         }
-        let finish = |view: Self| {
-            let selected = view.inventory().retain(
-                Vec::new(),
-                view.custody_roots().to_vec(),
-                Vec::new(),
-                Vec::new(),
-            );
-            view.retain_projected_materializations(selected).unwrap()
-        };
-        let actual = finish(actual);
-        let deduplicated = finish(deduplicated);
+        let actual = actual.finish_ordered_custody_fragments().unwrap();
+        let deduplicated = deduplicated.finish_ordered_custody_fragments().unwrap();
         assert_eq!(actual.selection_snapshot(), expected.selection_snapshot());
         assert!(actual.roots().is_empty() && actual.namespace().is_empty());
         let addresses = |view: &Self| {
@@ -9912,40 +9905,38 @@ impl ArtifactView {
     }
 
     fn retain_projected_materializations(&self, mut retained: Self) -> Result<Self, CompileError> {
-        {
-            let state = self.lease.inventory.0.lock().expect("inventory lock");
-            let nodes = admitted_closure(
-                &state,
-                retained
-                    .roots()
-                    .iter()
-                    .copied()
-                    .chain(retained.custody_roots().iter().copied()),
-            );
-            let selected = artifact_ids(&nodes);
-            if retained.lease.selection.namespace.is_empty() {
-                let namespace = self
-                    .namespace()
-                    .into_iter()
-                    .filter(|(_, binding)| nodes.contains(&InventoryNodeKey::Artifact(*binding)))
-                    .collect();
-                retained.replace_namespace(&namespace);
-            }
-            let lease = Arc::get_mut(&mut retained.lease).expect("new selection lease");
-            lease.payloads = self.lease.payloads.clone();
-            lease.acquired_owner_counts = self.lease.acquired_owner_counts.clone();
-            for id in lease
+        // The inventory issued the narrow selection, but equal payloads may
+        // have different physical acquisitions. Preserve this source's handles.
+        let nodes = retained.known_retained().expect("issued projection");
+        let selected = artifact_ids(nodes);
+        if retained.lease.selection.namespace.is_empty() {
+            let namespace = self
+                .namespace()
+                .into_iter()
+                .filter(|(_, binding)| nodes.contains(&InventoryNodeKey::Artifact(*binding)))
+                .collect();
+            retained.replace_namespace(&namespace);
+        }
+        let lease = Arc::get_mut(&mut retained.lease).expect("new selection lease");
+        if selected.len() != lease.payloads.len() {
+            return Err(failure("projected payloads differ from issued closure"));
+        }
+        for id in selected {
+            let entry = self
+                .lease
                 .payloads
-                .keys()
-                .filter(|id| !selected.contains(id))
-                .copied()
-                .collect::<Vec<_>>()
-            {
-                let removed = lease.payloads.remove(&id).expect("unselected payload");
-                ViewLease::release_payload_owner(
+                .get(&id)
+                .ok_or_else(|| failure("projected payload outside source acquisition"))?;
+            let acquired = lease
+                .payloads
+                .get(&id)
+                .ok_or_else(|| failure("projected payload missing from issued closure"))?;
+            if !Arc::ptr_eq(entry, acquired) {
+                ViewLease::insert_payload(
+                    &mut lease.payloads,
                     &mut lease.acquired_owner_counts,
-                    &removed.descriptor.owner,
-                    removed.payload.artifact_kind(),
+                    id,
+                    Arc::clone(entry),
                 );
             }
         }
@@ -9956,30 +9947,37 @@ impl ArtifactView {
     /// replacing its payload acquisitions or compiler namespace.
     fn retain_materializations_preserving_custody(
         &self,
-        mut retained: Self,
+        retained: Self,
     ) -> Result<Self, CompileError> {
-        {
-            let lease = Arc::get_mut(&mut retained.lease).expect("new selection lease");
-            lease.materialization_sources.clear();
-            lease.materialization.parents = Arc::from([]);
-        }
         let mut materializations = Vec::new();
         if retained.has_retained_nodes() {
             self.collect_materializations(&mut materializations, &mut BTreeSet::new())?;
-            if !materializations.is_empty() {
-                let custody =
-                    crate::declaration_context::RetainedArtifactMaterialization::select_custody_inputs(
-                        &materializations,
-                        &retained.metadata_snapshot(),
-                        &retained.selected_native_binding_rows().1.into_iter().collect(),
-                    )?;
-                Arc::get_mut(&mut retained.lease)
-                    .expect("new selection lease")
-                    .materialization
-                    .fixed = custody.into();
-            }
         }
-        Ok(retained)
+        retained.with_projected_materializations(&materializations)
+    }
+
+    fn with_projected_materializations(
+        mut self,
+        materializations: &[Arc<crate::declaration_context::RetainedArtifactMaterialization>],
+    ) -> Result<Self, CompileError> {
+        {
+            let lease = Arc::get_mut(&mut self.lease).expect("new selection lease");
+            lease.materialization_sources.clear();
+            lease.materialization.parents = Arc::from([]);
+        }
+        if !materializations.is_empty() {
+            let custody =
+                crate::declaration_context::RetainedArtifactMaterialization::select_custody_inputs(
+                    materializations,
+                    &self.metadata_snapshot(),
+                    &self.selected_native_binding_rows().1.into_iter().collect(),
+                )?;
+            Arc::get_mut(&mut self.lease)
+                .expect("new selection lease")
+                .materialization
+                .fixed = custody.into();
+        }
+        Ok(self)
     }
     /// Narrow the compiler namespace using already-issued roles while retaining
     /// every exact historical binding and its physical custody independently.
@@ -11877,6 +11875,8 @@ mod tests {
 
     #[test]
     fn native_availability_custody_batch_preserves_sequential_selection() {
+        use crate::host_work::{HostWorkCounter::*, HostWorkObservation};
+
         for count in [0, 1, 4] {
             let inventory = ArtifactInventory::default();
             let common = Arc::new(entry_in_unit("fixture", "BatchShared", Vec::new()));
@@ -11910,18 +11910,39 @@ mod tests {
             if count > 1 {
                 assert!(contributions >= 2);
                 let artifacts = source.artifacts();
+                let sequential = HostWorkObservation::new();
                 let before = artifacts.inventory().metrics().graph_visits;
-                let old = artifacts
-                    .retain_native_availability_custody_sequential(source.native_availability())
+                let old = sequential
+                    .scope(|| {
+                        artifacts.retain_native_availability_custody_sequential(
+                            source.native_availability(),
+                        )
+                    })
                     .unwrap();
                 let sequential_visits = artifacts.inventory().metrics().graph_visits - before;
+                let batch = HostWorkObservation::new();
                 let before = artifacts.inventory().metrics().graph_visits;
-                let batched = artifacts
-                    .retain_native_availability_custody(source.native_availability())
+                let batched = batch
+                    .scope(|| {
+                        artifacts.retain_native_availability_custody(source.native_availability())
+                    })
                     .unwrap();
                 let batched_visits = artifacts.inventory().metrics().graph_visits - before;
-                assert!(batched_visits < sequential_visits,
-                    "deferred projection must remove graph work: batch {batched_visits}, sequential {sequential_visits}");
+                // Both projections must use issued membership. Count exact
+                // snapshot visits separately from ordered topology expansion.
+                assert_eq!(
+                    (batched_visits, sequential_visits),
+                    (0, 0),
+                    "physical projection must not revisit the inventory graph"
+                );
+                let graph_work = |work: &HostWorkObservation| {
+                    let counts = work.snapshot();
+                    counts.get(ExactSelectionNodeVisit) + counts.get(OrderedCustodyTopologyVisit)
+                };
+                let batched_work = graph_work(&batch);
+                let sequential_work = graph_work(&sequential);
+                assert!(batched_work < sequential_work,
+                    "deferred projection must remove graph work: batch {batched_work}, sequential {sequential_work}");
                 assert!(batched.lease.payloads.contains_key(&common.descriptor.id));
                 assert_eq!(batched.selection_snapshot(), old.selection_snapshot());
             }
@@ -17047,6 +17068,15 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
+        let exhaustive = admitted_closure(
+            &joined.inventory().0.lock().unwrap(),
+            retained
+                .roots()
+                .iter()
+                .chain(retained.custody_roots())
+                .copied(),
+        );
+        assert_eq!(retained.known_retained(), Some(&exhaustive));
         let mut retained = joined.retain_projected_materializations(retained).unwrap();
         retained.replace_namespace(namespace);
         retained
