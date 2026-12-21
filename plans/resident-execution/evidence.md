@@ -152,6 +152,16 @@ Measure those costs separately when comparing selective issuance.
 The prior 50-display one-worker run on the pre-test patch measured 3.803 s
 median and 5.581 s p95 through the next request. Mean elapsed time was
 4.167 s including 2.416 s summed physical compiler service per display.
+For each display, join all four requests to the unique successful
+`compiler request finished` events in `compiler.jsonl` by daemon epoch,
+admission ID, request ordinal and compile request. Subtract the four
+`elapsed_ns` values from the enclosing turn before taking the median.
+Across 200 requests the median compiler service per turn was 2.139 s and
+the median remainder was 1.666 s. The latter includes waits and delivery.
+It does not isolate Rust execution. The eight-actor run on the same host
+and worker binaries used two workers for 80 turns, with a median of
+15.270 s and p95 of 33.514 s. Requests can overlap there.
+
 A separate detailed display had 30 selected and 30 linked HOME groups,
 677 linked package occurrences, 70,579 exact node visits and 36,984 proof
 visits. The 128-binding plus 128-message attempt had a capacity refusal
