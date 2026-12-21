@@ -157,8 +157,10 @@ import GHC.Driver.Session
       ( Opt_WarnMissingFields
       , Opt_WarnIncompletePatterns
       , Opt_WarnIncompleteUniPatterns
+      , Opt_WarnMissingHomeModules
+      , Opt_WarnUnusedPackages
       )
-  , wopt_set
+  , wopt, wopt_set
   , packageFlagsChanged
   , PackageFlag(..), PackageArg(..), ModRenaming(..)
   , PackageDBFlag(..), PkgDbRef(..), ParMakeCount(..) )
@@ -3009,8 +3011,8 @@ offerPhysicalHeaders _ = pure Nothing
 -- Only lend summaries from this operation's own qualification. Cold drivers
 -- still publish their detached headers. A warning-bearing FileArgs result
 -- must run again under the driver's diagnostic hooks.
-qualifiedDriverGraph :: Maybe WorldSourceHeaders -> WorldImportBasis -> IO (Maybe ModuleGraph)
-qualifiedDriverGraph (Just (WorldSourceHeaders _ _ table (Just (WorldPhysicalSweep _ roots observations)))) basis
+qualifiedDriverGraph :: Maybe WorldSourceHeaders -> WorldImportBasis -> [ModuleName] -> IO (Maybe ModuleGraph)
+qualifiedDriverGraph (Just (WorldSourceHeaders _ _ table (Just (WorldPhysicalSweep _ roots observations)))) basis required
   | [batch] <- worldImportValidatedSources basis = do
       headers <- readIORef table
       observed <- readIORef observations
@@ -3028,8 +3030,10 @@ qualifiedDriverGraph (Just (WorldSourceHeaders _ _ table (Just (WorldPhysicalSwe
           eligible _ = False
       pure $ do
         guard (not (null nodes) && length nodes == Map.size validated && all eligible nodes)
+        let names = Set.fromList [ms_mod_name summary | ModuleNode _ summary <- nodes]
+        guard (all (`Set.member` names) required)
         pure graph
-qualifiedDriverGraph _ _ = pure Nothing
+qualifiedDriverGraph _ _ _ = pure Nothing
 
 -- GHC omits edges to excluded modules. Reconnect only a singleton driver
 -- whose actual ordinary imports reach exactly the qualified closure. Retain
@@ -3788,9 +3792,14 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   importBasis <- qualifyWorldImportSources accumulated qualificationHeaders Nothing
     (WorldImportBasis (stageImportTypeInputs pendingImports)
       (Map.map pendingWorldImportCandidate (stageImportCandidates pendingImports)) [])
+  -- The materialized index can veto speculative work on a mixed graph.
+  -- It never selects a source or grants an import.
+  let requests = moduleImportRequests parsedDemand
+      physicalImports = [name | (name,_,_) <- requests, Map.member name materializedNames]
   qualifiedGraph <- case operation of
-    WorldCellSource _ _ (WorldCellPrefix 0 EmptyPrefixHomes _ Nothing _ _ _ _) _ _ _
-      | isNothing operand -> liftIO (qualifiedDriverGraph qualificationHeaders importBasis)
+    WorldCellSource _ _ (WorldCellPrefix 0 EmptyPrefixHomes graph Nothing _ _ _ _) _ _ _
+      | isNothing operand, null (mgModSummaries' graph), all (\(_,_,boot) -> boot == NotBoot) requests ->
+          liftIO (qualifiedDriverGraph qualificationHeaders importBasis physicalImports)
     _ -> pure Nothing
   traceStage "import-sources-qualified" []
   qualified <- getSession
@@ -6722,7 +6731,11 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             physicalSweep (depanalSourceModules excluded)
           pure (graph,Set.empty)
         offer = do
-          guard (isJust headerBasis && isJust capturedTarget && null (mgModSummaries' (hsc_mod_graph previous)))
+          -- GHC checks these diagnostics against the entire downsweep.
+          let flags = hsc_dflags previous
+          guard (isJust headerBasis && isJust capturedTarget && null (mgModSummaries' (hsc_mod_graph previous))
+            && not (wopt Opt_WarnMissingHomeModules flags || wopt Opt_WarnUnusedPackages flags)
+            && Set.null (hiddenModules flags) && null (reexportedModules flags))
           support <- pvWorldSources variant >>= wsibQualifiedGraph
           let summaries = [summary | ModuleNode _ summary <- mgModSummaries' support]
           guard (all ((`notElem` excluded) . ms_mod_name) summaries)

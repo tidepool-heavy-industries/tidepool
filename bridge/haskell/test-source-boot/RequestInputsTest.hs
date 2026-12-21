@@ -4564,6 +4564,22 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           (grown,added,_,_,_) <- issue compiler siblingIdentity reference "slice-sibling-grown" 166 wide
           unless (added == 1 && grown == expanded)
             (fail ("canonical sibling retained unconsumed offers: " ++ show (added,grown == expanded)))
+          -- A fresh direct import must still run through GHC's ordinary
+          -- downsweep even when the canonical part of the graph is warm.
+          let attempts = "world.cell.qualified_driver_attempts"
+              freshHeader = "world.cell.source_headers_parsed.main:SourceCoordinateFamily"
+              qualifiedHeaders = ["world.cell.canonical_headers_physical_reused.main:" ++ name | name <- names]
+              driverHeaders = ["world.cell.source_headers_reused.main:" ++ name | name <- names]
+          (mixed,evidence,diagnostics) <- captureDiagnosticsWithCounters
+            [(key,8) | key <- attempts : freshHeader : qualifiedHeaders ++ driverHeaders] $
+            issueCanonical compiler siblingIdentity reference (rootB </> "slice-mixed") 171
+              ["import qualified CanonicalPartialConsumer","import qualified SourceCoordinateFamily"]
+              ("let answer = if SourceCoordinateFamily.dependent SourceCoordinateFamily.Null then " ++ narrow ++ " else 0")
+              [(0,PlannedBind 171)] (const (pure ()))
+          either (fail . show) pure mixed `onException` hPutStrLn stderr diagnostics
+          actual <- mapM (observed evidence) (attempts : freshHeader : qualifiedHeaders ++ driverHeaders)
+          unless (actual == [] : replicate (1 + 2 * length names) [1])
+            (fail ("mixed source driver did not discover the full graph: " ++ show actual))
       -- Ordinary startup completion and the World have independent source
       -- custody. Reuse must validate the newly admitted World graph, including
       -- a changed dependency of an otherwise byte-identical importer.
@@ -4826,8 +4842,8 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           Right completed -> do
             unless (length completed == length slots) (fail "canonical World fixture lost its ordered stages")
             let work = map preparedCompilationPhasePreparationWork completed
-                expected = case slots of
-                  [(_,PlannedBind _)] -> work == [PhasePreparationWork
+                expected = case (slots,imports) of
+                  ([(_,PlannedBind _)],[_]) -> work == [PhasePreparationWork
                     { passiveCandidateObservations=0, passiveCanonicalObservations=2
                     , checkedPhasePreparations=1, makePhasePreparations=0, passivePhasePreparations=0 }]
                   _ -> sum (map passiveCanonicalObservations work) > 0
