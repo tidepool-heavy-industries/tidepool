@@ -10,7 +10,7 @@ module Tidepool.CompilerProducts
   , certifiedRetainedOriginals, PreparedProductContext, prepareOriginalProducts, prepareOriginalProductsWithExecutor
   , requireOriginalExecutableGlobals, retainPreparedPackageTargets
   , writeCertifiedProductsKeepingWithOriginals
-  , PendingWorldProducts, stageWorldProducts, pendingWorldNative, pendingWorldSourceSelection, worldStageProductIdentity
+  , PendingWorldProducts, stageWorldProducts, pendingWorldNative, pendingWorldSourceReceipt, worldStageProductIdentity
   , CompletedWorldProducts, completeWorldProducts, completedWorldNative, completedWorldPredecessor
   , WorldStageInputs, bindWorldStageInputs, bindWorldStageInputsWithNativeDemand, requireWorldStageInputs, exchangeWorldNativeDemand, worldStagePriorOriginals, withWorldStageBindings, withPreparedWorldStageInputs, withWorldStageCompilation, withWorldStageBasis, newPreparedWorldInterfaceArtifacts
   , StagedOriginalProducts, stagedOriginalEntryOrdinal, stagedFinalizedArtifacts, stagedOriginalOutputFiles, stagedRowPackReference
@@ -19,7 +19,7 @@ module Tidepool.CompilerProducts
   , writeCertifiedSegmentProducts, writeCertifiedSegmentItemProducts, writeCertifiedSegmentItemProductsWithInputs
   , DeclarationPublicationRoots, issueDeclarationPublicationRoots, declarationPublicationBinders
   , stagedDeclarationInputReferences
-  , publishStagedOriginalProducts, validateWorldFreshDependencies, validateWorldSelectedDependencies
+  , publishStagedOriginalProducts
   , prepareCompilerProjectionContext, exactProgramProductVersionFromDigest, productVersionFromDigests
   , OriginalProjectionCollector, newOriginalProjectionCollector, observeOriginalProjection
   , prepareOriginalProductsWithCollector
@@ -295,13 +295,21 @@ certifiedSourceOriginals = Map.map (\(SourceOriginalCapture proof _) -> proof) .
 -- Writing products leaves the compiler cursor at the actual compiled stage.
 -- Only the terminal seal may advance it, after exact execution/publication
 -- inputs and SOURCE decisions have been selected from this operation.
-data PendingWorldProducts = PendingWorldProducts !WorldStageInputs !StagedOriginalProducts ![OriginalVersion] !Encoding
+data PendingWorldProducts = PendingWorldProducts !WorldStageInputs !StagedOriginalProducts ![OriginalVersion] !WorldSourceReceipt
+
+-- The selection is issued only after validating this stage's fresh and
+-- selected dependencies against the same captured World.
+data WorldSourceReceipt = WorldSourceReceipt !WorldSources.VerifiedStageSources !Encoding
 
 pendingWorldNative :: PendingWorldProducts -> StagedOriginalProducts
 pendingWorldNative (PendingWorldProducts _ native _ _) = native
 
-pendingWorldSourceSelection :: PendingWorldProducts -> Encoding
-pendingWorldSourceSelection (PendingWorldProducts _ _ _ selection) = selection
+pendingWorldSourceReceipt :: PendingWorldProducts -> IO (WorldCellInputs,Encoding)
+pendingWorldSourceReceipt (PendingWorldProducts inputs _ _ (WorldSourceReceipt checked selection)) =
+  withPreparedWorldStageInputs inputs $ \_ world _ -> do
+    unchanged <- WorldSources.recheckGeneratedSource checked
+    unless unchanged (throwIO WorldCellUnavailable)
+    pure (world,selection)
 
 data CompletedWorldProducts = CompletedWorldProducts !WorldCompilerCompletion !StagedOriginalProducts
   !(Maybe CompletedWorldProducts) !CompletedWorldStageInputs
@@ -1647,7 +1655,7 @@ writeCertifiedSegmentProducts offered files includes originals directory prepare
 -- only its seal alongside the other logical outputs.
 writeSegmentOutputs
   :: [(BS.ByteString,Word64)] -> FileOffer -> [FilePath] -> OriginalInterfaceArtifacts -> FilePath -> PreparedPipelineResult
-  -> PreparedProductContext -> IO (StagedOriginalProducts,Maybe Encoding)
+  -> PreparedProductContext -> IO (StagedOriginalProducts,Maybe WorldSourceReceipt)
 writeSegmentOutputs offered files includes originals directory prepared rawContext = do
   context <- admitCurrentOriginalProducts originals directory prepared rawContext
   inventory <- maybe (fail "World stage lacks its admitted current original inventory") pure
@@ -1746,22 +1754,19 @@ stagedDeclarationInputReferences prepared (StagedOriginalProducts originals _ _ 
 
 -- The generated target remains a physical output. Every other source and
 -- lookup belongs to the same ordered capture that issued this stage.
-validateWorldFreshDependencies :: WorldCellInputs -> DependencyEvidence -> IO ()
-validateWorldFreshDependencies world evidence = do
+validateWorldDependencies :: WorldCellInputs -> DependencyEvidence -> IO WorldSources.VerifiedStageSources
+validateWorldDependencies world evidence = do
   let sources = worldCellSources world
       (target,sha) = worldCellSourceSnapshot world
-  unchanged <- WorldSources.verifyStageSources sources [(target,digestHex sha)] (dependencySources evidence)
-  unless unchanged (throwIO WorldCellUnavailable)
-  either (const (throwIO WorldCellUnavailable)) pure
-    (WorldSources.verifyResolutions sources (dependencyResolutions evidence))
-
-validateWorldSelectedDependencies :: WorldCellInputs -> IO ()
-validateWorldSelectedDependencies world = forM_ (worldCellSourceSelection world) $ \selection -> do
-  let sources = worldCellSources world
-      evidence = selectedOriginalEvidence selection
+  checked <- WorldSources.verifyStageSources sources (DependencySource target (digestHex sha))
+    (dependencySources evidence) >>= maybe (throwIO WorldCellUnavailable) pure
   either (const (throwIO WorldCellUnavailable)) pure $ do
-    WorldSources.verifySources sources (dependencySources evidence)
     WorldSources.verifyResolutions sources (dependencyResolutions evidence)
+    forM_ (worldCellSourceSelection world) $ \selection -> do
+      let selected = selectedOriginalEvidence selection
+      WorldSources.verifySources sources (dependencySources selected)
+      WorldSources.verifyResolutions sources (dependencyResolutions selected)
+  pure checked
 
 publishStagedOriginalProducts :: PreparedPipelineResult -> StagedOriginalProducts -> IO CertifiedOriginalProducts
 publishStagedOriginalProducts prepared (StagedOriginalProducts certified path bytes files _) = do
@@ -1783,7 +1788,7 @@ data ProductInventory output where
 writeCertifiedProducts
   :: ProductInventory output
   -> [FilePath] -> OriginalInterfaceArtifacts -> FilePath -> PreparedPipelineResult -> Maybe PreparedProductContext
-  -> [(String, WireProgram)] -> IO (CertifiedOriginalProducts, BS.ByteString, FreshOutputSeals, output, Maybe Encoding)
+  -> [(String, WireProgram)] -> IO (CertifiedOriginalProducts, BS.ByteString, FreshOutputSeals, output, Maybe WorldSourceReceipt)
 writeCertifiedProducts delivery includes originalInterfaces outDir prepared productContext targets = do
     let hscEnv = prHscEnv (pprPipelineResult prepared)
         kind :: CertifiedProductKind
@@ -1853,13 +1858,12 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
                   emitCount timing "world_dependency_base_reused" (if hit then 1 else 0)
                   pure result
             unless (domain == WorldSources.sourceDomain sources) (throwIO WorldCellCorrupt)
-            validateWorldFreshDependencies world finalDependencies
-            validateWorldSelectedDependencies world
+            checked <- validateWorldDependencies world finalDependencies
             (descriptor,body) <- writeWorldDependencyEvidence reuse fileOffer outDir domain
               roots (worldCellSourceSnapshot world) finalDependencies
             (receipt,selected) <- writeWorldSourceSelection rowOwner fileOffer outDir domain
               roots (worldCellSourceSelection world)
-            pure ((outDir </> "dependencies.cbor",descriptor),body : maybeToList selected,Just receipt)
+            pure ((outDir </> "dependencies.cbor",descriptor),body : maybeToList selected,Just (WorldSourceReceipt checked receipt))
         _ -> do
           json <- writeDependencyEvidence outDir finalDependencies
           pure ((outDir </> "dependencies.json",json),[],Nothing)

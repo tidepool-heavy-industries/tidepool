@@ -747,6 +747,8 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
     (warm True offer physical)
   requireUserError "physical World selection" "World resolution carries physical search candidates"
     (issueSelection second domain selectionOffer (Just exactSelection))
+  requireUserError "unknown edge leaves capture" "World dependency path leaves the captured source roots"
+    (warm True offer moved {dependencyModules=[target generated (selected ++ "/../A.hs"),node selected]})
   requireUserError "duplicate generated target" "World dependencies lack a unique generated target"
     (warm True offer moved {dependencyModules=dependencyModules moved ++ dependencyModules moved})
   let changed = moved {dependencyResolutions=dependencyResolutions moved ++
@@ -764,12 +766,11 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
   cleared <- moduleRowRetention owner
   unless (cleared == (0,0,0)) (fail "World backing did not displace dependency encoding")
   void (warm False offer changed)
-  let checkSources = WorldSources.verifyStageSources sources [(generated,digest sourceBytes)]
-        (dependencySources moved)
+  Just checked <- WorldSources.verifyStageSources sources (source generated) (dependencySources moved)
   BS.writeFile selected "changed"
-  unchanged <- checkSources
+  unchanged <- WorldSources.recheckGeneratedSource checked
   BS.writeFile generated "changed"
-  tampered <- checkSources
+  tampered <- WorldSources.recheckGeneratedSource checked
   unless (unchanged && not tampered)
     (fail "World source checks confused captured support with the physical target")
   files <- listDirectory second

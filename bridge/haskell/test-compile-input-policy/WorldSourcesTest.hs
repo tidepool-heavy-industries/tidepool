@@ -1,9 +1,10 @@
 module WorldSourcesTest (worldSourcesTests) where
 
 import Control.Exception (bracket)
-import Control.Monad (forM_, unless)
+import Control.Monad (forM_, unless, when)
 import qualified Data.ByteString as BS
 import Data.Either (isLeft, isRight)
+import Data.Maybe (isJust)
 import qualified Data.Map.Strict as Map
 import GHC.Utils.Fingerprint (fingerprintByteString)
 import System.Directory (getTemporaryDirectory, makeAbsolute, removeFile)
@@ -70,8 +71,8 @@ search = do
     Present file | sourceOrdinal file == 1 && sourceRelative file == "A/B.hs" -> pure ()
     _ -> fail "exact label lookup followed module precedence"
   forM_ ["/z3/A/B.hs","/z/../z2/A/B.hs","/z//C.hs","relative"] $ \path ->
-    case lookupPath sources path of
-      Outside -> pure ()
+    case (lookupPath sources path,lookupSource sources path) of
+      (Outside,Nothing) -> pure ()
       _ -> fail ("escaped namespace " ++ show path)
 
 verify :: IO ()
@@ -107,15 +108,23 @@ generated = do
         pure path
   bracket temporary removeFile $ \path -> do
     BS.writeFile path (sourceBytes file)
-    let claims = [(path,hash)]
-        rows = [captured,DependencySource path hash]
-        expect answer expected = do
-          actual <- answer
-          unless (actual == expected) (fail "mixed World source authorization changed")
-    expect (verifyStageSources sources claims rows) True
-    expect (verifyStageSources sources [] rows) False
-    expect (verifyStageSources sources claims [captured]) False
-    expect (verifyStageSources sources [("/z/C.hs",hash)] [captured]) False
-    expect (verifyStageSources sources [] [captured {dependencySourceSha256="wrong"}]) False
+    let target = DependencySource path hash
+        rows = [captured,target]
+        refuse claim inputs = do
+          verified <- verifyStageSources sources claim inputs
+          when (isJust verified) (fail "invalid World stage sources were accepted")
+    Just checked <- verifyStageSources sources target rows
+    unchanged <- recheckGeneratedSource checked
+    unless unchanged (fail "unchanged generated source was refused")
+    refuse target [captured]
+    refuse target (target:rows)
+    refuse captured [captured]
+    let absent = DependencySource "/z/Missing.hs" hash
+    refuse absent [absent]
+    refuse target [captured {dependencySourceSha256="wrong"},target]
+    refuse target [target {dependencySourceSha256="wrong"}]
+    refuse target [target,DependencySource (path ++ ".unknown") hash]
     BS.writeFile path "changed"
-    expect (verifyStageSources sources claims rows) False
+    accepted <- recheckGeneratedSource checked
+    when accepted (fail "changed target survived World publication")
+    refuse target rows

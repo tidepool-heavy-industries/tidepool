@@ -52,8 +52,8 @@ import Tidepool.CompilerExecution
 import Tidepool.CompilerProducts
   ( writeCertifiedSegmentItemProductsWithInputs
   , CertifiedOriginalProducts, writeCertifiedProductsKeepingWithOriginals, newPreparedOriginalInterfaceArtifacts
-  , CompletedWorldProducts, stageWorldProducts, pendingWorldNative, pendingWorldSourceSelection, worldStageProductIdentity
-  , completeWorldProducts, validateWorldFreshDependencies, validateWorldSelectedDependencies
+  , CompletedWorldProducts, stageWorldProducts, pendingWorldNative, pendingWorldSourceReceipt, worldStageProductIdentity
+  , completeWorldProducts
   , WorldStageInputs, exchangeWorldNativeDemand, bindWorldStageInputsWithNativeDemand, requireWorldStageInputs, withWorldStageBasis, worldStagePriorOriginals, withWorldStageBindings, withWorldStageCompilation, newPreparedWorldInterfaceArtifacts
   , stagedOriginalEntryOrdinal, stagedOriginalOutputFiles, stagedRowPackReference, publishStagedOriginalProducts
   , certifiedOriginalProducts, certifiedFinalizedArtifacts
@@ -1541,7 +1541,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         _ <- measureCompilerTimingPhase stageTiming PublishStageProducts (publishStagedOriginalProducts prepared staged)
         identity <- encodeWorldCellStageIdentity . worldProductStageIdentity <$> worldStageProductIdentity inputs
         finishStage stageTiming stageDirectory identity (map (plannedItemOrdinal . typedItemPlan) items)
-          rendered (map fst preparedItemsWithInputs) [typedPlan] completion prepared pendingProducts
+          rendered (map fst preparedItemsWithInputs) [typedPlan] completion pendingProducts
           (concatMap (paDependencyTerminals . worldCellItemArtifact) correlated)
           (Set.unions (map snd preparedItemsWithInputs) `Set.difference`
             Set.fromList (Map.toList producedGenerations))
@@ -1618,15 +1618,12 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         writeMeasuredBytes stageTiming (child </> "world-item.cbor") description
         let item = PreparedWorldCellItem (ordinal,heldWorldCellItemSlot sourceItem,SHA256.hash description) Nothing
         finishStage stageTiming stageDirectory identity [fromIntegral ordinal] (plannedSource original)
-          [item] [] completion prepared pendingProducts [] publicationInputs
-    finishStage stageTiming stageDirectory identity ordinals rendered preparedItems plans completion prepared pendingProducts terminals executionInputs =
+          [item] [] completion pendingProducts [] publicationInputs
+    finishStage stageTiming stageDirectory identity ordinals rendered preparedItems plans completion pendingProducts terminals executionInputs =
       measureCompilerTimingPhase stageTiming ReceiptProduction $ do
         let staged = pendingWorldNative pendingProducts
-        inputFacts <- maybe (fail "world cell completion lost its actual input basis") pure
-          (preparedCompilationWorldInputs completion)
-        measureCompilerTimingPhase stageTiming CompletionEvidence
-          (validateWorldFreshDependencies inputFacts (preparedFreshDependencies prepared))
-        measureCompilerTimingPhase stageTiming CompletionAdmission (validateWorldSelectedDependencies inputFacts)
+        (inputFacts,selection) <- measureCompilerTimingPhase stageTiming CompletionEvidence
+          (pendingWorldSourceReceipt pendingProducts)
         let (sourcePath,sourceSha) = worldCellSourceSnapshot inputFacts
             commonWrites = (sourcePath,(sourceSha,Nothing))
               : stagedOriginalOutputFiles staged
@@ -1662,7 +1659,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
               <> fileRef sourceName <> fileRef (stageName "dependencies.cbor") <> fileRef (stageName "module-package-imports.cbor")
               <> encodeListLen (fromIntegral (length (worldCellExactImports inputFacts)))
               <> foldMap moduleRow (worldCellExactImports inputFacts)
-              <> pendingWorldSourceSelection pendingProducts
+              <> selection
               <> encodeBytes (WorldSources.sourceDomain (worldCellSources inputFacts))
               <> encodeListLen (fromIntegral (length (worldCellSourceImportRoles inputFacts)))
               <> foldMap (\(qualifier,name,boot,unit,role) -> encodeListLen 5

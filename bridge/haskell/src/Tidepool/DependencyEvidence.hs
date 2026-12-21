@@ -337,9 +337,14 @@ relativeWorldEvidence aliases generated evidence = do
   sources <- forM (dependencySources evidence) $ \row -> do
     file <- relative (dependencySourcePath row)
     pure row {dependencySourcePath=file}
-  modules <- mapM moduleRow (dependencyModules evidence)
+  -- Module rows and import edges share the coordinates already checked on
+  -- source rows. References without a source row still require a full check.
+  let labels = Map.fromList (zip (map dependencySourcePath (dependencySources evidence))
+        (map dependencySourcePath sources))
+      coordinate path = maybe (relative path) Right (Map.lookup path labels)
+  modules <- mapM (moduleRow coordinate) (dependencyModules evidence)
   resolutions <- forM (dependencyResolutions evidence) $ \row -> do
-    selected <- traverse relative (dependencyResolutionSelected row)
+    selected <- traverse coordinate (dependencyResolutionSelected row)
     unless (null (dependencyResolutionPaths row))
       (Left "World resolution carries physical search candidates")
     pure row {dependencyResolutionSelected=selected}
@@ -356,10 +361,10 @@ relativeWorldEvidence aliases generated evidence = do
       , normalise suffix == suffix, all (`notElem` [".",".."]) (splitDirectories suffix) =
           Right (prefix ++ suffix)
       | otherwise = Left "World dependency path leaves the captured source roots"
-    moduleRow row = do
-      path <- relative (dependencyModuleSource row)
+    moduleRow coordinate row = do
+      path <- coordinate (dependencyModuleSource row)
       imports <- forM (dependencyModuleImports row) $ \edge -> do
-        selected <- traverse relative (dependencyImportSelected edge)
+        selected <- traverse coordinate (dependencyImportSelected edge)
         pure edge {dependencyImportSelected=selected}
       pure row {dependencyModuleSource=path,dependencyModuleImports=imports}
 

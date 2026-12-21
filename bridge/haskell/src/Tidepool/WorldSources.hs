@@ -6,7 +6,8 @@ module Tidepool.WorldSources
   , sourceLabel, sourceRelative, sourceOrdinal, sourceBytes, sourceFingerprint
   , sourceDigest, sourceSha256, sourceEvidence
   , Lookup(..), lookupSource, lookupPath, lookupModule
-  , VerificationFailure(..), verifySources, verifyResolutions, verifyStageSources
+  , VerificationFailure(..), verifySources, verifyResolutions
+  , VerifiedStageSources, verifyStageSources, recheckGeneratedSource
   ) where
 
 import Control.Monad (forM_, unless)
@@ -94,9 +95,12 @@ worldSources domain inputs = do
 data Lookup = Present WorldSource | Absent | Unavailable | Outside
 
 lookupSource :: WorldSources -> FilePath -> Maybe WorldSource
-lookupSource sources path = case lookupPath sources path of
-  Present file -> Just file
-  _ -> Nothing
+-- Exact membership already proves canonical spelling. Both coordinates
+-- were checked at capture. Only lookupPath needs to classify a miss.
+lookupSource (WorldSources _ _ labels) path = do
+  (prefix,files) <- Map.lookupLE path labels
+  relative <- stripPrefix prefix path
+  Map.lookup relative files
 
 lookupPath :: WorldSources -> FilePath -> Lookup
 lookupPath (WorldSources _ _ labels) path
@@ -176,26 +180,26 @@ verifyResolutions sources = mapM_ $ \row -> do
       Absent -> pure Nothing
   unless (selected == winner) (Left (ChangedResolution name selected winner))
 
--- Only the independently issued generated targets are physical. A captured
--- source or an unknown label cannot acquire permission to read the host.
-verifyStageSources :: WorldSources -> [(FilePath,String)] -> [DependencySource] -> IO Bool
+-- A stage has exactly one physical target. Captured rows are immutable,
+-- so only this independently issued claim needs to survive until publication.
+newtype VerifiedStageSources = VerifiedStageSources DependencySource
+
+verifyStageSources :: WorldSources -> DependencySource -> [DependencySource] -> IO (Maybe VerifiedStageSources)
 verifyStageSources sources generated rows
-  | Map.size targets /= length generated || not (all outside (Map.keys targets)) = pure False
-  | otherwise = check targets rows
+  | isAbsolute target, canonical target, Outside <- lookupPath sources target = check False rows
+  | otherwise = pure Nothing
   where
-    targets = Map.fromList generated
-    outside path = isAbsolute path && canonical path && case lookupPath sources path of
-      Outside -> True
-      _ -> False
-    check pending [] = pure (Map.null pending)
-    check pending (row:rest) =
-      let path = dependencySourcePath row
-      in case Map.lookup path pending of
-        Nothing -> case verifySources sources [row] of
-          Left _ -> pure False
-          Right () -> check pending rest
-        Just expected
-          | dependencySourceSha256 row /= expected -> pure False
-          | otherwise -> do
-              actual <- Dependency.sourceEvidence path
-              if actual == row then check (Map.delete path pending) rest else pure False
+    target = dependencySourcePath generated
+    check seen [] = pure (if seen then Just (VerifiedStageSources generated) else Nothing)
+    check seen (row:rest)
+      | dependencySourcePath row == target =
+          if seen || row /= generated then pure Nothing else do
+            actual <- Dependency.sourceEvidence target
+            if actual == generated then check True rest else pure Nothing
+      | otherwise = case verifySources sources [row] of
+          Left _ -> pure Nothing
+          Right () -> check seen rest
+
+recheckGeneratedSource :: VerifiedStageSources -> IO Bool
+recheckGeneratedSource (VerifiedStageSources generated) =
+  (== generated) <$> Dependency.sourceEvidence (dependencySourcePath generated)

@@ -280,9 +280,10 @@ shared byte allowance.
 World dependency rows use v4 JSON and `<zero-based root ordinal>/<suffix>`
 paths. Only the fresh descriptor can name `@generated-source`. World resolution
 rows keep the import key and selected path with an empty `candidates` array.
-The ordered capture determines the complete search. Use `Tidepool.WorldSources`
-at publication and completion to check support bytes and import winners.
-Recheck the generated target on disk against its issued snapshot.
+The ordered capture determines the complete search. Stage issuance checks
+support bytes and import winners once through `Tidepool.WorldSources`.
+Completion consumes that stage's receipt and rechecks the generated target
+on disk against its issued snapshot.
 Ordinary and exact compilation retain their physical `dependencies.json`.
 Exact source selections still embed physical evidence and recheck earlier
 filesystem candidates.
