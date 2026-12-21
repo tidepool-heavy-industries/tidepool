@@ -6143,9 +6143,9 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                   manifest <- BS.readFile (directory </> "stage-0" </> "module-product-manifest.cbor")
                   certificate <- BS.readFile (directory </> "stage-0" </> "certified-products.cbor")
                   case deserialiseFromBytes decodeTerm (BL.fromStrict certificate) of
-                    Right (remaining,TList [TString "TPCERT",TInt 14,TList
+                    Right (remaining,TList [TString "TPCERT",TInt 17,TList
                       [TString "segment-originals-manifest",TBytes manifestRoot,TList modules,_,_,_,TList
-                        [TString "world-unavailable",TBytes base,TBytes domain,TString "unsupported-source-recipe"],_,TList _,_]])
+                        [TString "world-unavailable",TBytes base,TBytes domain,TString "unsupported-source-recipe"],_,TList [TInt 6,TBytes _,TList [TBytes _,TInt _],_,_,_]]])
                       | BL.null remaining,manifestRoot == SHA.hash manifest,base == worldInputsIdentityBytes facts
                       , domain == worldSourceDomainSha256 (worldInputsSources facts) -> do
                           let freshVersions = [version | TList (TString "fresh":_:_:version:_) <- modules]
