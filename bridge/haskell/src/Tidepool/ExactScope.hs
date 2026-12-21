@@ -97,7 +97,7 @@ import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
 import Tidepool.ExactHydration (ExactIfaceArtifact(..), checkedValueOwner, CheckedTemplateInterface(..), RequestIfaceDecoder, newRequestIfaceDecoder, pruneRequestIfaceDecoder, CapturedInterfaceInputs, readCapturedExactIfaceArtifacts, readCapturedExactIfaceClosureWithCheckedValues, selectVerifiedExactInterfaceProducts, VerifiedExactInterface, verifiedExactInterface, verifiedExactInterfaceBody, capturedInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, admitCheckedValueInterface, admitCheckedValueInputs, HydratedInterfaceClosure, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior)
 import GHC.Unit.Module.ModIface (ModIface)
-import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, FileOffer, DeliveredArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactDigestBytes, artifactSha256, checkArtifactSeal)
+import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, FileOffer, deliverArtifact, DeliveredArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactDigestBytes, artifactSha256, checkArtifactSeal)
 import Tidepool.RequestInputs (RequestOriginalInputs, RequestInputReader, RequestInputTokenReader, withCapturedRequestInputTokens, capturedRequestInputToken, requestInputRetained, requestInputCount, retainRequestEncodedBytes, captureRequestInputs, captureRequestInputTokens, mergeRequestInputs, aliasRequestInputs, capturedRequestInput, CapturedOriginalContent, emptyCapturedOriginalContent, OriginalInputReference(..), continueRequestInputs, selectedOriginalContent, capturedOriginalContentBytes, capturedOriginalContentKeys, mergeCapturedOriginalContent, requestCaptureByteLimit, requestInputBytes, requestInputBodies, transferRequestInputBodies, editDirectRequestInputBodies)
 import Tidepool.Session (Generation(..), SessionModule(..), SessionModuleKind(..), parseSessionModule, isReservedSessionModuleName, sessionModuleString)
 import Tidepool.DeclarationJoin (DeclarationExport(..), decodeDeclarationExports, interfaceExports, normalizeDeclarationExports)
@@ -417,7 +417,10 @@ canonicalCertificateSha256 :: CanonicalInterfaceProof -> String
 canonicalCertificateSha256 = proofCertificateSha256
 
 canonicalCertificateBytes :: CanonicalInterfaceProof -> BS.ByteString
-canonicalCertificateBytes = toStrictByteString . encodeCanonicalModuleCertificate . canonicalFacts
+canonicalCertificateBytes proof = case proofInputCustody proof of
+  CapturedCanonicalInputs bodies
+    | Just body <- Map.lookup (canonicalCertificatePath proof) bodies -> artifactBytes body
+  _ -> toStrictByteString (encodeCanonicalModuleCertificate (canonicalFacts proof))
 
 canonicalCoreArtifact :: CanonicalInterfaceProof -> Maybe CanonicalCoreArtifact
 canonicalCoreArtifact = proofCoreArtifact
@@ -1807,7 +1810,7 @@ readExactScopeWithOwner (ExactInputOwner retentionLimit state) path = do
                  payload <- readVerified artifact (4 * 1024 * 1024) sha
                  memoOriginalFact counts timing "original_inputs.certificate" certificatesState sha
                    (decodeCertificateBytes payload)
-           evidence <- validateInterfaceEvidenceUsing readInput readVerified certificateFacts producer rows interfaceEvidence
+           evidence <- validateInterfaceEvidenceUsing readVerified certificateFacts producer rows interfaceEvidence
            forM_ (Map.elems evidence) $ \entry -> case entry of
              ModuleInterfaceEvidence proof -> forM_ (canonicalCoreArtifact proof) $ \core -> do
                _ <- readVerified (canonicalCorePath core) (32 * 1024 * 1024) (canonicalCoreSha256 core)
@@ -1971,13 +1974,13 @@ validateExecutionSources scope graphs = do
 -- retained subset. Core bytes are decoded only by their demanding recovery owner.
 validateInterfaceEvidenceWith :: RequestInputReader -> String -> [InterfaceRow]
   -> [(InterfaceOwner,ParsedInterfaceEvidence)] -> IO (Map.Map InterfaceOwner ExactInterfaceEvidence)
-validateInterfaceEvidenceWith readInput = validateInterfaceEvidenceUsing readInput (verifyInputWith readInput) (readCertificateWith readInput)
+validateInterfaceEvidenceWith readInput = validateInterfaceEvidenceUsing (verifyInputWith readInput) (readCertificateWith readInput)
 
-validateInterfaceEvidenceUsing :: RequestInputReader -> VerifiedInputReader
+validateInterfaceEvidenceUsing :: VerifiedInputReader
   -> (CanonicalInterfaceDescriptor -> IO CanonicalModuleCertificate) -> String -> [InterfaceRow]
   -> [(InterfaceOwner,ParsedInterfaceEvidence)] -> IO (Map.Map InterfaceOwner ExactInterfaceEvidence)
-validateInterfaceEvidenceUsing readInput verifiedInput readCertificate producer rows offered = do
-  proofs <- validateCanonicalInterfacesUsing readInput verifiedInput readCertificate producer rows Map.empty
+validateInterfaceEvidenceUsing verifiedInput readCertificate producer rows offered = do
+  proofs <- validateCanonicalInterfacesUsing (validateCanonicalRowUsing verifiedInput readCertificate producer) rows Map.empty
     [(key,descriptor) | (key,ParsedModuleEvidence descriptor) <- offered]
   let evidence = Map.fromList [(key,case value of
         ParsedModuleEvidence _ -> ModuleInterfaceEvidence (proofs Map.! key)
@@ -1990,12 +1993,12 @@ validateInterfaceEvidenceUsing readInput verifiedInput readCertificate producer 
 -- Canonical certificates come from actual local compiler captures. The World
 -- owner supplies the producer, inherited interfaces and completed import facts.
 captureSourceOriginals
-  :: String -> [(ExactIfaceArtifact,FilePath,String)]
+  :: FileOffer -> String -> [(ExactIfaceArtifact,FilePath,String)]
   -> [(ExactIfaceArtifact,FilePath,String)] -> Map.Map (String,String) String
   -> [((String,String,Bool),[(DependencyQualifier,String,Bool,String)])]
   -> (String,String) -> FinalizedModuleArtifacts -> DependencyEvidence
-  -> IO (Map.Map (String,String) CanonicalInterfaceProof)
-captureSourceOriginals producer inherited additional inputSeals exactImports target finalized evidence = do
+  -> IO (Map.Map InterfaceOwner CanonicalInterfaceProof,[(FilePath,DeliveredArtifact)])
+captureSourceOriginals fileOffer producer inherited additional inputSeals exactImports target finalized evidence = do
   let local = Map.delete target (finalizedLocalAdmissions finalized)
       -- Declaration products retain their actual local interfaces and seals;
       -- their native issuer, rather than source certification, owns the product.
@@ -2040,8 +2043,10 @@ captureSourceOriginals producer inherited additional inputSeals exactImports tar
         captures = [(path,body),(exactPath iface,localFinalizedInterfaceBody admission)
           ,(packages,localFinalizedPackageBody admission)]
           ++ [(corePath,token) | Just (corePath,_) <- [core], Just token <- [localFinalizedCoreBody admission]]
-    BS.writeFile path (artifactBytes body)
-    pure ((key,descriptor),captures)
+    validateIssuedCertificate certificate
+    unless (BS.length (artifactBytes body) <= 4 * 1024 * 1024)
+      (fail "source original certificate exceeds its input bound")
+    pure ((key,(descriptor,certificate)),captures)
   -- A World stage may transfer finalized payloads by reference. Authenticate
   -- the compiler captures here and carry them into later stages. Physical
   -- outputs still have their independent seal check before publication.
@@ -2052,15 +2057,25 @@ captureSourceOriginals producer inherited additional inputSeals exactImports tar
           unless (artifactSha256 body == expected && BS.length (artifactBytes body) <= bound)
             (fail "source original differs from its captured payload")
           pure (artifactBytes body)
-      readCertificate descriptor = verified (descriptorCertificatePath descriptor)
-        (4*1024*1024) (descriptorCertificateSha256 descriptor) >>= decodeCertificateBytes
       retain proof = let (iface,packages,_) = canonicalInterfaceInput proof
         in if Map.member (exactPath iface) bodies && Map.member packages bodies
           then bindCanonicalBodies bodies proof
           else proof
-  proofs <- validateCanonicalInterfacesUsing readBoundedFile verified readCertificate
-    producer interfaces inputSeals (map fst issued)
-  pure (Map.map retain proofs)
+  proofs <- validateCanonicalInterfacesUsing (validateCanonicalRow verified producer)
+    interfaces inputSeals (map fst issued)
+  let retained = Map.map retain proofs
+  outputs <- forM (Map.elems retained) $ \proof -> do
+    let path = canonicalCertificatePath proof
+        -- An equivalent inherited interface may have different input paths.
+        -- A descriptor-only proof still needs its certificate on disk.
+        offer = case proofInputCustody proof of
+          CapturedCanonicalInputs _ -> fileOffer
+          DescriptorInputs -> mempty
+    body <- maybe (fail "missing issued certificate body") pure (Map.lookup path bodies)
+    either fail pure (checkArtifactSeal (canonicalCertificateSha256 proof) body)
+    output <- deliverArtifact offer body (BS.writeFile path (artifactBytes body))
+    pure (path,output)
+  pure (retained,outputs)
 
 originalSourceImports
   :: [((String,String,Bool),[(DependencyQualifier,String,Bool,String)])]
@@ -2130,19 +2145,6 @@ validateCandidateCanonicalInterfaceProof producer interfaces candidate = do
       , packageSha == candidatePackageImportsSha256 candidate
       , Set.fromList (exactRequirements iface) == Set.fromList (candidateInterfaceRequirements candidate) -> do
           result <- try (do
-            let reader = case candidateInputCustody candidate of
-                  Nothing -> readBoundedFile
-                  Just custody -> \path bound -> do
-                    bytes <- capturedRequestInput custody path (expectedSeal path)
-                    unless (BS.length bytes <= bound) (fail "candidate captured artifact exceeds bound")
-                    pure bytes
-                expectedSeal path
-                  | path == candidateCertificatePath descriptor = candidateCertificateSha256 descriptor
-                  | path == fst (candidateCoreDescriptor descriptor) = snd (candidateCoreDescriptor descriptor)
-                  | otherwise = case [(sha) | (iface,packages,sha) <- interfaces, packages == path] ++
-                      [exactSha256 iface | (iface,_,_) <- interfaces, exactPath iface == path] of
-                      [sha] -> sha
-                      _ -> ""
             let verified path bound sha = case candidateInputCustody candidate of
                   Nothing -> verifyInputWith readBoundedFile path bound sha
                   Just custody -> do
@@ -2151,7 +2153,7 @@ validateCandidateCanonicalInterfaceProof producer interfaces candidate = do
                     pure (artifactBytes token)
                 certificate descriptor' = verified (descriptorCertificatePath descriptor') (4*1024*1024)
                   (descriptorCertificateSha256 descriptor') >>= decodeCertificateBytes
-            proofs <- validateCanonicalInterfacesUsing reader verified certificate producer interfaces Map.empty
+            proofs <- validateCanonicalInterfacesUsing (validateCanonicalRowUsing verified certificate producer) interfaces Map.empty
               [(key,CanonicalInterfaceDescriptor (candidateCertificatePath descriptor)
                 (candidateCertificateSha256 descriptor) (Just (uncurry CanonicalCoreArtifact (candidateCoreDescriptor descriptor))) CandidateCarrier)]
             proof <- maybe (fail "candidate canonical owner disappeared") pure (Map.lookup key proofs)
@@ -2262,15 +2264,13 @@ decodeCertificateBytes bytes = do
     (fail "noncanonical module certificate encoding")
   pure certificate
 
-validateCanonicalInterfacesWithReader readInput = validateCanonicalInterfacesUsing
-  readInput (verifyInputWith readInput) (readCertificateWith readInput)
+validateCanonicalInterfacesWithReader readInput producer = validateCanonicalInterfacesUsing
+  (validateCanonicalRowUsing (verifyInputWith readInput) (readCertificateWith readInput) producer)
 
-validateCanonicalInterfacesUsing :: RequestInputReader -> VerifiedInputReader
-  -> (CanonicalInterfaceDescriptor -> IO CanonicalModuleCertificate) -> String
-  -> [(ExactIfaceArtifact,FilePath,String)] -> Map.Map (String,String) String
-  -> [((String,String),CanonicalInterfaceDescriptor)]
-  -> IO (Map.Map (String,String) CanonicalInterfaceProof)
-validateCanonicalInterfacesUsing _readInput verifiedInput readCertificate producer selectedInterfaces valueSeals descriptors = do
+validateCanonicalInterfacesUsing :: (InterfaceRow -> a -> IO CanonicalInterfaceProof)
+  -> [InterfaceRow] -> Map.Map InterfaceOwner String -> [(InterfaceOwner,a)]
+  -> IO (Map.Map InterfaceOwner CanonicalInterfaceProof)
+validateCanonicalInterfacesUsing validateRow selectedInterfaces valueSeals descriptors = do
   let interfaces = Map.fromList
         [((exactUnit iface,exactModule iface),(iface,packages,packageSha))
         | (iface,packages,packageSha) <- selectedInterfaces]
@@ -2284,8 +2284,7 @@ validateCanonicalInterfacesUsing _readInput verifiedInput readCertificate produc
   proofs <- forM descriptors $ \(key,descriptor) -> do
     (iface,packages,packageSha) <- maybe (fail "canonical proof has no exact interface") pure
       (Map.lookup key interfaces)
-    proof <- validateCanonicalRowUsing verifiedInput readCertificate producer
-      (iface,packages,packageSha) descriptor
+    proof <- validateRow (iface,packages,packageSha) descriptor
     let certificate = canonicalFacts proof
     let requirements = certificateRequirements certificate
     let matchesRequirement (required,seal) = Map.lookup required available == Just seal
@@ -2301,8 +2300,13 @@ validateCanonicalInterfacesUsing _readInput verifiedInput readCertificate produc
 validateCanonicalRowUsing :: VerifiedInputReader
   -> (CanonicalInterfaceDescriptor -> IO CanonicalModuleCertificate)
   -> String -> InterfaceRow -> CanonicalInterfaceDescriptor -> IO CanonicalInterfaceProof
-validateCanonicalRowUsing verifiedInput readCertificate producer row@(iface,packages,packageSha) descriptor = do
+validateCanonicalRowUsing verifiedInput readCertificate producer row descriptor = do
   certificate <- readCertificate descriptor
+  validateCanonicalRow verifiedInput producer row (descriptor,certificate)
+
+validateCanonicalRow :: VerifiedInputReader -> String -> InterfaceRow
+  -> (CanonicalInterfaceDescriptor,CanonicalModuleCertificate) -> IO CanonicalInterfaceProof
+validateCanonicalRow verifiedInput producer row@(iface,packages,packageSha) (descriptor,certificate) = do
   unless (certificateProducer certificate == producer
       && certificateOwner certificate == rowOwner row
       && certificateInterface certificate == exactSha256 iface
@@ -2327,6 +2331,64 @@ validateCanonicalRowUsing verifiedInput readCertificate producer row@(iface,pack
     , canonicalFacts = certificate
     }
 
+-- Local issuance has ordered, distinct home and requirement keys by
+-- construction. Enforce the field constraints of the wire reader, including
+-- rejecting text that encoding would silently replace.
+validateIssuedCertificate :: CanonicalModuleCertificate -> IO ()
+validateIssuedCertificate certificate = do
+  let validText value = not (null value) && all (\c -> c < '\xD800' || c > '\xDFFF') value
+      validOwner (unit,name) = validText unit && validText name
+      requirements = certificateRequirements certificate
+  unless (all isCanonicalDigest [certificateProducer certificate,certificateSource certificate
+        ,certificateInterface certificate,certificatePackages certificate]
+      && maybe True isCanonicalDigest (certificateCore certificate)
+      && all isCanonicalDigest requirements)
+    (fail "invalid canonical digest")
+  unless (all validText (certificateHomeUnits certificate) && validOwner (certificateOwner certificate)
+      && all validOwner (Map.keys requirements))
+    (fail "invalid canonical module name or home unit")
+  case certificateOrigin certificate of
+    SourceOriginal imports -> do
+      unless (length imports <= canonicalImportLimit) (fail "exact scope inventory exceeds bound")
+      forM_ imports $ \(qualifier,name,_,_) -> do
+        unless (validText name) (fail "invalid canonical source import")
+        unless (case qualifier of
+            DependencyUnqualified -> True
+            DependencyThisUnit unit -> validText unit
+            DependencyOtherUnit unit -> validText unit)
+          (fail "invalid canonical source qualifier")
+    NativeAuthoredDeclaration _ -> fail "source issuer cannot certify a native declaration"
+  validateCanonicalFacts certificate
+
+canonicalImportLimit :: Int
+canonicalImportLimit = 4096
+
+validateCanonicalFacts :: MonadFail m => CanonicalModuleCertificate -> m ()
+validateCanonicalFacts certificate = do
+  let homeSet = certificateHomeUnits certificate
+      key = certificateOwner certificate
+      requirements = certificateRequirements certificate
+  unless (Set.member (fst key) homeSet && all (\(unit,_) -> Set.member unit homeSet) (Map.keys requirements)
+      && Map.notMember key requirements)
+    (fail "invalid canonical module requirement inventory")
+  case certificateOrigin certificate of
+    SourceOriginal imports -> do
+      forM_ imports $ \(qualifier,_,_,home) ->
+        unless (case home of
+          Nothing -> case qualifier of
+            DependencyThisUnit _ -> False
+            _ -> True
+          Just importedUnit -> importedUnit `Set.member` homeSet && case qualifier of
+            DependencyUnqualified -> True
+            DependencyThisUnit selectedUnit -> selectedUnit == importedUnit
+            DependencyOtherUnit _ -> False) (fail "invalid canonical source owner")
+      let shapes = [(qualifier,name,boot) | (qualifier,name,boot,_) <- imports]
+      unless (and (zipWith (<) shapes (drop 1 shapes)))
+        (fail "invalid canonical source import order")
+    NativeAuthoredDeclaration gen@(Generation generation) ->
+      unless (generation > 0 && key == ("main",sessionModuleString (SessionModule LibMod gen)))
+        (fail "native canonical origin differs from its reserved identity")
+
 -- Every encoded item consumes at least one byte. The bounded certificate
 -- payload limits list cardinality without imposing the cache's candidate cap.
 decodeCanonicalModuleCertificate :: Int -> Decoder s CanonicalModuleCertificate
@@ -2343,22 +2405,20 @@ decodeCanonicalModuleCertificate payloadBytes = do
   unless (not (null homes) && and (zipWith (<) homes (drop 1 homes)))
     (fail "invalid complete home unit inventory")
   let homeSet = Set.fromDistinctAscList homes
-  key@(unit,_) <- (,) <$> nonempty <*> nonempty
+  key <- (,) <$> nonempty <*> nonempty
   source <- canonicalDigest
   interface <- canonicalDigest
   packages <- canonicalDigest
   token <- peekTokenType
   core <- if token == TypeNull then decodeNull >> pure Nothing else Just <$> canonicalDigest
   requirements <- bounded payloadBytes (array 3 >> ((,) <$> ((,) <$> nonempty <*> nonempty) <*> canonicalDigest))
-  unless (and (zipWith (<) (map fst requirements) (drop 1 (map fst requirements)))
-      && unit `Set.member` homeSet && all ((`Set.member` homeSet) . fst . fst) requirements
-      && key `notElem` map fst requirements)
+  unless (and (zipWith (<) (map fst requirements) (drop 1 (map fst requirements))))
     (fail "invalid canonical module requirement inventory")
   originCount <- decodeListLen
   originTag <- string
   origin <- case (originTag,originCount) of
     ("source-original",2) -> do
-      imports <- bounded 4096 $ do
+      imports <- bounded canonicalImportLimit $ do
         array 4
         rawQualifier <- string
         qualifier <- maybe (fail "invalid canonical source qualifier") pure (parseDependencyQualifier rawQualifier)
@@ -2366,28 +2426,14 @@ decodeCanonicalModuleCertificate payloadBytes = do
         boot <- decodeBool
         token' <- peekTokenType
         home <- if token' == TypeNull then decodeNull >> pure Nothing else Just <$> nonempty
-        unless (case home of
-          Nothing -> case qualifier of
-            DependencyThisUnit _ -> False
-            _ -> True
-          Just importedUnit -> importedUnit `Set.member` homeSet && case qualifier of
-            DependencyUnqualified -> True
-            DependencyThisUnit selectedUnit -> selectedUnit == importedUnit
-            DependencyOtherUnit _ -> False) (fail "invalid canonical source owner")
         pure (qualifier,name,boot,home)
-      let shape (qualifier,name,boot,_) = (qualifier,name,boot)
-      unless (and (zipWith (<) imports (drop 1 imports))
-          && and (zipWith (/=) (map shape imports) (drop 1 (map shape imports))))
-        (fail "invalid canonical source import order")
       pure (SourceOriginal imports)
-    ("native-authored-declaration",2) -> do
-      generation <- decodeWord64
-      let nativeOwner = SessionModule LibMod (Generation generation)
-      unless (generation > 0 && key == ("main",sessionModuleString nativeOwner))
-        (fail "native canonical origin differs from its reserved identity")
-      pure (NativeAuthoredDeclaration (Generation generation))
+    ("native-authored-declaration",2) -> NativeAuthoredDeclaration . Generation <$> decodeWord64
     _ -> fail "unsupported canonical module origin"
-  pure (CanonicalModuleCertificate producer homeSet key source interface packages core (Map.fromList requirements) origin)
+  let certificate = CanonicalModuleCertificate producer homeSet key source interface packages core
+        (Map.fromDistinctAscList requirements) origin
+  validateCanonicalFacts certificate
+  pure certificate
 
 encodeCanonicalModuleCertificate :: CanonicalModuleCertificate -> E.Encoding
 encodeCanonicalModuleCertificate certificate = E.encodeListLen 13

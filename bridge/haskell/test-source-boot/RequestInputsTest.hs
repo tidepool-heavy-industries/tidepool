@@ -5146,7 +5146,8 @@ checkOfferedWorldItem compiler question = do
   held <- case initial of
     TList [TString "TPCWPREP10",_,_,_,_,_,TList common,_,_] -> do
       let payload path = any (\suffix -> T.isSuffixOf suffix path)
-            [".finalized.hi",".finalized.core",".finalized.packages.cbor",".finalized.value.hi",".finalized.value.packages.cbor",".dependencies.cbor"]
+            [".finalized.hi",".finalized.core",".finalized.packages.cbor",".finalized.certificate.cbor"
+            ,".finalized.value.hi",".finalized.value.packages.cbor",".dependencies.cbor",".selected.cbor"]
             || any (\prefix -> T.isPrefixOf prefix path)
               ["stage-0/package-interfaces/","stage-0/package-products/"]
       forM [(path,sha) | TList [TString path,TBytes sha] <- common, payload path] $ \(path,sha) -> do
@@ -5154,8 +5155,8 @@ checkOfferedWorldItem compiler question = do
         unless (SHA.hash bytes == sha) (fail "unoffered World file digest differs from materialized bytes")
         pure (path,sha,BS.length bytes)
     _ -> fail "World offer control lacks its cold file manifest"
-  unless (any (\(path,_,_) -> not (".dependencies.cbor" `T.isSuffixOf` path)) held)
-    (fail "World offer control lacks a finalized or package payload")
+  unless (any (\(path,_,_) -> T.isSuffixOf ".finalized.certificate.cbor" path) held)
+    (fail "World offer control lacks a source certificate")
   dependency <- readCodecTerm (stage </> "dependencies.cbor")
   case dependency of
     TList [TString "TPCWDEPS1",TBytes seal,TInt size,_,_,_,TBytes domain]
@@ -5928,7 +5929,10 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                 (fail "metadata selection accepted only a wrong-version predecessor")
                               unless (either (const True) (const False) (lookupStageGroupMetadata inputs coordinate))
                                 (fail "current-stage metadata was accepted as predecessor metadata")
-                              pendingProducts <- stageWorldProducts [] mempty originals captureDirectory inputs admittedProducts
+                              (pendingProducts,_,stageLog) <- captureDiagnosticsWithCounters
+                                [("exact_scope.certificate_decodes",0)] $
+                                  stageWorldProducts [] mempty originals captureDirectory inputs admittedProducts
+                              hPutStrLn stderr stageLog
                               let staged = pendingWorldNative pendingProducts
                                   certificates = [path | (path,_) <- stagedOriginalOutputFiles staged
                                     , ".finalized.certificate.cbor" `isSuffixOf` path]

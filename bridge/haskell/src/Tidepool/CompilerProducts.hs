@@ -94,7 +94,7 @@ import Tidepool.ExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations
   , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
-  , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), canonicalCertificateBytes, canonicalCertificatePath)
+  , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), canonicalCertificateBytes)
 import Tidepool.ExecutionEncode
   ( ModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductDigest
   , encodeModuleProductInventory, encodePackageGroup
@@ -1911,7 +1911,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
     -- the preparation's Id/details owner. The GHC details knots stay untouched.
     _ <- evaluate (forceHomeNames nativeNames)
     let owner = tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
-    sourceOriginals <- capturePreparedSourceOriginals originalInterfaces prepared
+    (sourceOriginals,certificateOutputs) <- capturePreparedSourceOriginals fileOffer originalInterfaces prepared
       (unitString (moduleUnit owner),moduleNameString (moduleName owner)) finalized finalDependencies
     let previousCaptures = case preparedPriorOriginalProducts =<< productContext of
           Just (StagedOriginalProducts previous _ _ _ _) -> certifiedSourceCaptures previous
@@ -1926,11 +1926,9 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
             (fail "source original conflicts with its earlier captured identity")
           pure known) previousCaptures (Map.toAscList sourceOriginals)
     outputSeals <- either fail pure $ freshOutputSealsFromWrites
-      ([packageInventoryOutput,dependencyOutput]
-        ++ executionOutput
-        ++ [(canonicalCertificatePath proof,canonicalCertificateBytes proof)
-            | proof <- Map.elems sourceOriginals])
-      ((fst productOutput,writtenArtifact (snd productOutput)) : dependencyBases ++ finalizedOutputs ++ packageOutputs ++ packageInterfaceWrites)
+      ([packageInventoryOutput,dependencyOutput] ++ executionOutput)
+      ((fst productOutput,writtenArtifact (snd productOutput))
+        : dependencyBases ++ finalizedOutputs ++ certificateOutputs ++ packageOutputs ++ packageInterfaceWrites)
     case kind of
       SegmentOriginalFacts -> pure ()
       OrdinaryProductFacts -> do
