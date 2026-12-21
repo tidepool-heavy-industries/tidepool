@@ -4325,16 +4325,20 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
       -- Start without any complete projection. The sibling must reissue
       -- checked groups from a partial donor under its own resolver.
       withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> do
-        let issue compiler world reference label generation = do
+        let narrow = "CanonicalPartialConsumer.usePartial 7"
+            wide = "CanonicalPartialConsumer.independent 5 (" ++ narrow ++ ")"
+            issue compiler world reference label generation expression = do
               let projected = "original_support_new_groups"
+                  offered = "original_rebound_group_offers"
                   rebound = "original_rebound_group_hits"
-                  counters = [(projected,64),(rebound,64)]
+                  counters = [(projected,64),(offered,64),(rebound,64)]
                     ++ [("world.cell.source_frontends.main:" ++ name,1) | name <- names]
               (result,evidence,diagnostics) <- captureDiagnosticsWithCounters counters $
-                prepareSlice compiler world reference rootB label generation
+                prepareSlice compiler world reference rootB label generation expression
               requireProducts expected result `onException` hPutStrLn stderr diagnostics
               noSelectedFrontends names evidence
               fresh <- observed evidence projected
+              offers <- observed evidence offered
               reused <- observed evidence rebound
               unless (length fresh == 2) (fail (label ++ " missing support counts: " ++ show fresh))
               rows <- either (fail . show) pure result
@@ -4343,21 +4347,29 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                     , group <- groups]
               unless (independent expected && not (independent rows))
                 (fail "canonical selection did not omit its unrelated exported group")
-              pure (rows,sum fresh,sum reused)
-        first <- runScope (pure ()) $ \compiler -> do
+              pure (rows,sum fresh,sum offers,sum reused)
+        (first,expanded) <- runScope (pure ()) $ \compiler -> do
           reference <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
             >>= requireReady
-          (cold,new,_) <- issue compiler identity reference "slice-cold" 141
-          (warm,additional,_) <- issue compiler identity reference "slice-warm" 151
+          (cold,new,_,_) <- issue compiler identity reference "slice-cold" 141 narrow
+          (warm,additional,_,_) <- issue compiler identity reference "slice-warm" 151 narrow
           unless (new == 3 && additional == 0 && cold == warm)
             (fail ("canonical warm selection changed or reprojected groups: " ++ show (new,additional)))
-          pure cold
+          (grown,added,_,_) <- issue compiler identity reference "slice-grown" 156 wide
+          unless (added == 1 && grown /= cold)
+            (fail ("canonical donor did not acquire one independent group: " ++ show added))
+          pure (cold,grown)
         runScope (pure ()) $ \compiler -> do
           reference <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (CompleteExactInputs siblingPath))
             >>= requireReady
-          (sibling,fresh,reused) <- issue compiler siblingIdentity reference "slice-sibling" 161
-          unless (fresh == 2 && reused == 1 && sibling == first)
-            (fail ("canonical sibling lost selected group evidence: " ++ show (fresh,reused,sibling == first)))
+          (sibling,fresh,offers,reused) <- issue compiler siblingIdentity reference "slice-sibling" 161 narrow
+          unless (fresh == 2 && offers == 2 && reused == 1 && sibling == first)
+            (fail ("canonical sibling lost selected group evidence: " ++ show (fresh,offers,reused,sibling == first)))
+          -- Both relay and independent transferred, but only relay was reached.
+          -- Growing the receiver must prepare independent once under its own resolver.
+          (grown,added,_,_) <- issue compiler siblingIdentity reference "slice-sibling-grown" 166 wide
+          unless (added == 1 && grown == expanded)
+            (fail ("canonical sibling retained unconsumed offers: " ++ show (added,grown == expanded)))
       -- Ordinary startup completion and the World have independent source
       -- custody. Reuse must validate the newly admitted World graph, including
       -- a changed dependency of an otherwise byte-identical importer.
@@ -4553,9 +4565,9 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
               pure (Just (T.unpack name,[row]))
         _ -> pure Nothing
       pure (Map.fromList [entry | Just entry <- rows])
-    prepareSlice compiler identity reference root label generation =
+    prepareSlice compiler identity reference root label generation expression =
       issueCanonical compiler identity reference (root </> label) generation
-        ["import qualified CanonicalPartialConsumer"] "let answer = CanonicalPartialConsumer.usePartial 7"
+        ["import qualified CanonicalPartialConsumer"] ("let answer = " ++ expression)
         [(0,PlannedBind generation)] $ \directory -> do
           products <- readUnofferedWorldProducts (directory </> "stage-0")
           let names = ["CanonicalPartial","CanonicalPartialConsumer"]

@@ -1,4 +1,4 @@
-module CanonicalPartialConsumer (usePartial) where
+module CanonicalPartialConsumer (usePartial, independent) where
 
 import qualified CanonicalPartial
 
@@ -10,3 +10,8 @@ usePartial value = relay (CanonicalPartial.partial (Just value))
 {-# NOINLINE relay #-}
 relay :: Int -> Int
 relay value = value
+
+-- A sibling can offer this group even when only usePartial is reached.
+{-# NOINLINE independent #-}
+independent :: Int -> Int -> Int
+independent _ value = value

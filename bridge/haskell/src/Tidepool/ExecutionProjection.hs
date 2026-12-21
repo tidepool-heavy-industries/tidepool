@@ -175,7 +175,7 @@ import Tidepool.PreparedSites (SiteRejection(..))
 import Tidepool.PreparedSites (PreparedSite(..), requestReplyIndex)
 import Tidepool.PreparedSites
   ( OrderedAlternatives, emptyOrderedAlternatives, singletonOrderedAlternative
-  , orderedAlternativeCandidates, orderedAlternativeCount, mergeOrderedAlternatives )
+  , orderedAlternatives, orderedAlternativeCandidates, orderedAlternativeCount, mergeOrderedAlternatives )
 import Tidepool.EffectSchema qualified as Effect
 import Tidepool.TypePolicy qualified as TypePolicy
 import Tidepool.PreparedFormatting
@@ -527,7 +527,19 @@ thawOriginalProjectionCache (OriginalProjectionSnapshot store entries) = Origina
 
 restrictOriginalProjectionSnapshot :: Set Module -> OriginalProjectionSnapshot -> OriginalProjectionSnapshot
 restrictOriginalProjectionSnapshot owners (OriginalProjectionSnapshot store entries) =
-  OriginalProjectionSnapshot store (Map.restrictKeys entries owners)
+  OriginalProjectionSnapshot store (Map.mapMaybe completed (Map.restrictKeys entries owners))
+  where
+    -- Other contexts may have offered groups that the receiver never looked
+    -- up. Only its own completed alternatives belong in a retained HOME slice.
+    completed known
+      | all issued alternatives = Just known
+      | otherwise = case filter issued alternatives of
+          [] -> Nothing
+          local -> Just (foldr mergeOriginalProjectionAlternatives emptyOrderedAlternatives
+            (map singletonOriginalProjection local))
+      where alternatives = orderedAlternatives known
+    issued (OriginalProjectionEntry _ _ _ _ _ _ _ _ SiblingProjection{}) = False
+    issued _ = True
 
 copyOriginalProjectionCache :: OriginalProjectionCache -> IO OriginalProjectionCache
 copyOriginalProjectionCache cache = freezeOriginalProjectionCache cache >>= thawOriginalProjectionCache
@@ -956,14 +968,18 @@ beginSupportSelection basis cache@(OriginalProjectionCache _ entries) env interf
             raw values token = RawModuleProducts (OriginalModuleSemantics SelectedOriginal owner (Map.elems values)) token
         enabled <- readTimingEnabled
         emitCount enabled "original_support_new_groups" (fromIntegral (Map.size added))
-        when rebound $ emitCount enabled "original_rebound_group_hits"
-          (fromIntegral (Map.size groups - Map.size added))
+        when rebound $ do
+          emitCount enabled "original_rebound_group_offers" (fromIntegral (Map.size saved))
+          emitCount enabled "original_rebound_group_hits" (fromIntegral (Map.size groups - Map.size added))
         observation <- if hit then pure Nothing else newProjectionObservation enabled
         -- A fully reused sibling selection still needs a receiver-owned index.
         when (rebound || not hit) $ do
           _ <- forceRawModuleProducts (raw added observation)
           identity <- evaluate prepared >>= makeStableName
-          let !available = Map.union saved (Map.fromList
+          -- Preserve earlier local demand. A sibling's wider offer is private
+          -- to this attempt until the receiver actually reaches each group.
+          let retained = if rebound then Map.intersection saved groups else saved
+              !available = Map.union retained (Map.fromList
                 [(ordinal,(binders,evidence)) | (ordinal,binders,Right evidence) <- Map.elems added])
               names = projectionInputReferencedNames inputs
               symbols = projectionInputReferencedSymbols inputs
