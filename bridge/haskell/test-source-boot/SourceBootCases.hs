@@ -129,7 +129,7 @@ import GHC.Utils.Fingerprint (fingerprint0)
 import GHC.Iface.Syntax (ifaceDeclImplicitBndrs)
 import GHC.Unit.Module.ModDetails (md_types, md_insts)
 import GHC.Unit.Module.ModGuts (cg_binds)
-import GHC.Unit.Module (Module, mkModule, mkModuleName, moduleName, moduleNameSlashes, moduleNameString, moduleUnit)
+import GHC.Unit.Module (Module, ModuleName, mkModule, mkModuleName, moduleName, moduleNameSlashes, moduleNameString, moduleUnit)
 import GHC.Unit.Types (unitString, unitIdString, stringToUnit, toUnitId, GenWithIsBoot(..), GenUnit(RealUnit), Definite(Definite))
 import Numeric (showHex)
 import System.Directory
@@ -1409,7 +1409,7 @@ activationPreviewOriginalOrphanScope = withTiming $ withScratch $ \work -> do
       requireMissing label action = do
         refused <- sourceFailureDiagnostics action
         case refused of
-          Left diagnostics | any (sourceDiagnosticAt target "No instance for") diagnostics -> pure ()
+          Left diagnostics | any (diagnosticAtPath target "No instance for") diagnostics -> pure ()
           Left diagnostics -> fail (label ++ " failed for another source reason: " ++ show diagnostics)
           Right _ -> fail (label ++ " acquired an orphan outside its original visibility")
   withResidentPipelineSelected [work] $ \compile -> do
@@ -1452,6 +1452,24 @@ activationPreviewOriginalOrphanScope = withTiming $ withScratch $ \work -> do
       (fail "preview orphan visibility did not recover after refusal")
   putStrLn "activation preview orphan scope: original dictionary, graph-present sibling refusal, target-owned orphan, authored SOURCE refusal, ordinary template isolation, recovery"
 
+ownedBindings :: Module -> String -> PreparedPipelineResult -> [(Core.CoreBndr,Core.CoreExpr)]
+ownedBindings owner occurrence prepared =
+  [(identifier,body) | bindings <- maybeToList (finalizedCoreBindings owner prepared)
+    , (identifier,body) <- Core.flattenBinds bindings
+    , nameModule_maybe (idName identifier) == Just owner
+    , nameOccName (idName identifier) == mkVarOcc occurrence]
+
+uniqueBinding :: String -> Module -> String -> PreparedPipelineResult -> IO (Core.CoreBndr,Core.CoreExpr)
+uniqueBinding label owner occurrence prepared = case ownedBindings owner occurrence prepared of
+  [binding] -> pure binding
+  _ -> fail (label ++ ": expected one binding for " ++ occurrence)
+
+boxedInt :: Integer -> Core.CoreExpr -> Bool
+boxedInt expected = \case
+  Core.App (Core.Var constructor) (Core.Lit (LitNumber LitNumInt value)) ->
+    idName constructor == idName (dataConWorkId intDataCon) && value == expected
+  _ -> False
+
 generatedScaffoldImports :: IO ()
 generatedScaffoldImports = withTiming $ withScratch $ \work -> do
   parserFlags <- defaultParserDynFlags
@@ -1472,18 +1490,6 @@ generatedScaffoldImports = withTiming $ withScratch $ \work -> do
   hidden <- readExactScope hiddenPath >>= either fail pure
   let supportModule = mkModule (stringToUnit (fst supportOwner)) (mkModuleName (snd supportOwner))
       answerIdentity = SymbolIdentity "main" "GeneratedScaffoldHomeSupport" "value" "answer" Nothing
-      ownedBindings owner occurrence prepared =
-        [(identifier,body) | bindings <- maybeToList (finalizedCoreBindings owner prepared)
-          , (identifier,body) <- Core.flattenBinds bindings
-          , nameModule_maybe (idName identifier) == Just owner
-          , nameOccName (idName identifier) == mkVarOcc occurrence]
-      uniqueBinding label owner occurrence prepared = case ownedBindings owner occurrence prepared of
-        [binding] -> pure binding
-        _ -> fail (label ++ ": expected one binding for " ++ occurrence)
-      boxedInt expected = \case
-        Core.App (Core.Var constructor) (Core.Lit (LitNumber LitNumInt value)) ->
-          idName constructor == idName (dataConWorkId intDataCon) && value == expected
-        _ -> False
       resultBinding label prepared = uniqueBinding label
         (tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))) "__result" prepared
       bodyFailure label body = fail (label ++ ": " ++ take 2048 (showSDocUnsafe (ppr body)))
@@ -1758,7 +1764,7 @@ generatedScaffoldImports = withTiming $ withScratch $ \work -> do
     metadata <- sourceFailureDiagnostics $
       compile CheckedEnvironment Set.empty GeneralCompile (Just hiddenSession) metadataPath [] Nothing
     case metadata of
-      Left diagnostics | any (\diagnostic -> sourceDiagnosticAt metadataLogicalPath "Not in scope" diagnostic
+      Left diagnostics | any (\diagnostic -> sourceDiagnosticAt (mkModuleName "CellCheck") "Not in scope" diagnostic
           && dFile diagnostic == Just (metadataLogicalPath, 3, 12, 3, 33)
           && "TidepoolResume.settle" `isInfixOf` dMessage diagnostic) diagnostics -> pure ()
       Left diagnostics -> fail ("authored metadata had another source failure: " ++ show diagnostics)
@@ -2260,7 +2266,7 @@ exactExecutionSealedInstance getFixture = withExecutionInstanceFixture getFixtur
     (hidden,diagnostics) <- captureDiagnostics (try (compile CheckedEnvironment Set.empty GeneralCompile
       (Just scope) target [work] Nothing) :: IO (Either SourceError CheckedEnvironmentResult))
     case hidden of
-      Left reason | any (sourceDiagnosticAt target "Not in scope") (diagsFromSourceError reason)
+      Left reason | any (sourceDiagnosticAt (mkModuleName "ExecutionHiddenQuoteTarget") "Not in scope") (diagsFromSourceError reason)
         , counterValues "exact_execution_original_load_owners" diagnostics == [0] -> pure ()
       Left reason -> fail ("hidden quoter failed for another reason: " ++ show reason)
       Right _ -> fail "hidden qualified export acquired an execution recipe"
@@ -2288,7 +2294,7 @@ exactExecutionUnrelatedInstance getFixture = withExecutionInstanceFixture getFix
       writeUnrelatedProvider work oracleProvider
       refused <- sourceFailureDiagnostics (runPipelineSelected (PreparedProducts Nothing) oracleTarget [oracle])
       case refused of
-        Left diagnostics | any (sourceDiagnosticAt oracleProvider "No instance for") diagnostics -> pure ()
+        Left diagnostics | any (sourceDiagnosticAt (mkModuleName "ExecutionExplicitOrphanQuoter") "No instance for") diagnostics -> pure ()
         Left diagnostics -> fail ("ordinary GHC failed for another source reason: " ++ show diagnostics)
         Right _ -> fail "ordinary GHC made a lexically unrelated orphan visible to the provider"
     -- The explicit-import control has the same class and dictionary demand.
@@ -2363,7 +2369,7 @@ exactExecutionUnrelatedInstance getFixture = withExecutionInstanceFixture getFix
     (rejected,diagnostics) <- captureDiagnostics (sourceFailureDiagnostics
       (compile CheckedEnvironment Set.empty GeneralCompile (Just scope) target [work] Nothing))
     case rejected of
-      Left errors | any (sourceDiagnosticAt provider "No instance for") errors
+      Left errors | any (sourceDiagnosticAt (mkModuleName "ExecutionExplicitOrphanQuoter") "No instance for") errors
         , counterValues "exact_execution_original_load_owners" diagnostics == [toInteger (length expectedOriginals)] -> pure ()
       Left errors -> fail ("unrelated provider failed for another source reason: " ++ show errors ++ "\n" ++ diagnostics)
       Right _ -> fail "unrelated provider borrowed an orphan from the execution linker graph"
@@ -2420,7 +2426,7 @@ exactExecutionClassInstance getFixture = withExecutionInstanceFixture getFixture
     (hidden,diagnostics) <- captureDiagnostics (try (compile CheckedEnvironment Set.empty GeneralCompile
       (Just scope) target [work] Nothing) :: IO (Either SourceError CheckedEnvironmentResult))
     case hidden of
-      Left reason | any (sourceDiagnosticAt target "Not in scope") (diagsFromSourceError reason)
+      Left reason | any (sourceDiagnosticAt (mkModuleName "ExecutionClassQuoteHidden") "Not in scope") (diagsFromSourceError reason)
         , counterValues "exact_execution_original_load_owners" diagnostics == [0] -> pure ()
       Left reason -> fail ("hidden class child failed for another reason: " ++ show reason)
       Right _ -> fail "hiding a class parent acquired its child quoter execution capability"
@@ -2444,11 +2450,16 @@ sourceFailureDiagnostics action = (Right <$> action) `catches`
     dependencyFailure (DependencySourceFailure diagnostics) = pure (Left diagnostics)
     dependencyFailure failure = throwIO failure
 
-sourceDiagnosticAt :: FilePath -> String -> Diag -> Bool
-sourceDiagnosticAt path fragment diagnostic = dSeverity diagnostic == DiagError
+sourceDiagnosticAt :: ModuleName -> String -> Diag -> Bool
+sourceDiagnosticAt owner = diagnosticAtPath ("main" </> moduleNameSlashes owner <.> "hs")
+
+-- A generated scaffold is parsed at its supplied location. Authored
+-- module diagnostics instead use the stable unit-qualified name.
+diagnosticAtPath :: FilePath -> String -> Diag -> Bool
+diagnosticAtPath expected fragment diagnostic = dSeverity diagnostic == DiagError
   && fragment `isInfixOf` dMessage diagnostic
   && case dFile diagnostic of
-    Just (actual,_,_,_,_) -> normalise actual == normalise path
+    Just (actual,_,_,_,_) -> actual == expected
     Nothing -> False
 
 loggerLogHookDepth :: Logger -> IO Int
@@ -6549,7 +6560,7 @@ exactTransactionReuse = withTiming $ withScratch $ \work -> do
       let requireRefusal label = do
             (changed,diagnostics) <- captureDiagnostics (sourceFailureDiagnostics (check scope))
             case changed of
-              Left failures | any (\diagnostic -> sourceDiagnosticAt target
+              Left failures | any (\diagnostic -> sourceDiagnosticAt (mkModuleName "MetadataTarget")
                   "No instance for" diagnostic && "Available Int" `isInfixOf` dMessage diagnostic) failures -> pure ()
               Left failures -> fail (label ++ " failed for another reason: " ++ show failures)
               Right _ -> fail (label ++ " borrowed the removed instance")
@@ -6778,7 +6789,7 @@ exactTransactionCandidateReuse = withTiming $ withScratch $ \work -> do
         forM_ ["changed candidate B", "repeated refused candidate B"] $ \label -> do
           (changed,diagnostics) <- captureDiagnostics (sourceFailureDiagnostics check)
           case changed of
-            Left failures | any (\diagnostic -> sourceDiagnosticAt dependencyPath "Bool" diagnostic
+            Left failures | any (\diagnostic -> sourceDiagnosticAt (mkModuleName "MemoReuseDependency") "Bool" diagnostic
                 && "Int" `isInfixOf` dMessage diagnostic) failures -> pure ()
             Left failures -> fail (label ++ " failed for another reason: " ++ show failures)
             Right _ -> fail (label ++ " borrowed the old candidate or importer")
@@ -6848,12 +6859,21 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
   withResidentPipelineSelected [work] $ \compile -> do
     let native session = compile (PreparedProducts Nothing) Set.empty GeneralCompile
           (Just session) target [work] Nothing
+        requireNativeValue label result = do
+          let owner = mkModule (stringToUnit "main") (mkModuleName "CheckedValueConsumer")
+              entry = tcg_mod (prTargetTcGblEnv (pprPipelineResult result))
+          (answer,body) <- uniqueBinding label owner "__result" result
+          (_,root) <- uniqueBinding label entry "__result" result
+          unless (boxedInt 42 body && case root of
+              Core.Var binder -> idName binder == idName answer
+              _ -> boxedInt 42 root) $
+            fail (label ++ ": expected the checked dependency's 42 at the entry, got "
+              ++ take 1024 (showSDocUnsafe (ppr (root,body))))
         seed = do
           (result,diagnostics) <- captureDiagnostics (native scope)
-          unless (hasPreparedIntResultLiteral 42 result
-              && Map.member (mkModuleName "CheckedValueConsumer") (pprFinalizedModules result)
-              && counterValues "transaction_reused_source_products" diagnostics == [0]) $
-            fail "legacy isolation did not compile and finalize its real native dependency"
+          requireNativeValue "legacy isolation" result
+          unless (counterValues "transaction_reused_source_products" diagnostics == [0]) $
+            fail "legacy isolation reused an unauthenticated dependency"
           let completed = pprPipelineResult result
               environment = prHscEnv completed
           captured <- case prInjectedSessionInterfaces completed of
@@ -6906,7 +6926,7 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
             (InterfacePhaseHomeConflict key (PhaseHomeInterfaceAllocationChanged SelectPreKnotHome))
             (hydrateInterfaceInputs replacement completedInputs)
         refuse session = sourceFailureDiagnostics (native session) >>= \case
-          Left diagnostics | any (\diagnostic -> sourceDiagnosticAt consumer "Bool" diagnostic
+          Left diagnostics | any (\diagnostic -> sourceDiagnosticAt (mkModuleName "CheckedValueConsumer") "Bool" diagnostic
               && "Int" `isInfixOf` dMessage diagnostic) diagnostics -> pure ()
           Left diagnostics -> fail ("changed legacy value failed for another reason: " ++ show diagnostics)
           Right _ -> fail "exact reuse borrowed old Int dependency Core after legacy Bool injection"
@@ -6922,8 +6942,8 @@ exactLegacyValueIsolation = withTiming $ withScratch $ \work -> do
     (authenticated,authenticatedDiagnostics) <- captureDiagnostics $
       compile (PreparedProducts Nothing) Set.empty (ExactScopeCompile GeneralCompile admitted)
         (Just scope {ssRoot=alternate,ssExactScope=Just (scopeManifestPath admitted)}) target [work] Nothing
-    unless (hasPreparedIntResultLiteral 42 authenticated
-        && counterValues "transaction_reused_source_products" authenticatedDiagnostics == [1]) $
+    requireNativeValue "authenticated reuse" authenticated
+    unless (counterValues "transaction_reused_source_products" authenticatedDiagnostics == [1]) $
       fail "authenticated checked values lost reuse or consumed the unsealed replacement root"
   putStrLn "exact legacy value isolation: native dependency seeds, same-root interface drift, root substitution and recovery passed"
 
@@ -7012,7 +7032,7 @@ exactLoadedMetadata = withTiming $ withScratch $ \work -> do
     copyFile (fixture "MetadataOwnerWithoutInstance.hs") (work </> "MetadataOwner.hs")
     changed <- sourceFailureDiagnostics (checked "MetadataTarget.hs")
     case changed of
-      Left diagnostics | any (\diagnostic -> sourceDiagnosticAt (work </> "MetadataTarget.hs")
+      Left diagnostics | any (\diagnostic -> sourceDiagnosticAt (mkModuleName "MetadataTarget")
           "No instance for" diagnostic && "Available Int" `isInfixOf` dMessage diagnostic) diagnostics -> pure ()
       Left diagnostics -> fail ("instance removal had another source failure: " ++ show diagnostics)
       Right _ -> fail "fresh exact scope reused the previous source instance"
