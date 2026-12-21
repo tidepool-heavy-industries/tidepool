@@ -1,0 +1,46 @@
+# Resident execution
+
+A warm notebook turn should pay for changed source and the code it uses.
+Keep GHC responsible for language semantics, typed source and lowering.
+Keep values, closures, native execution, effects and publication in Rust.
+Optimize elapsed time through the next model request, then contention across
+actors. GHCi provides a language and latency reference.
+
+**Start with [the executable comparison](evidence.md).** It measures which
+bodies could be avoided. It gives no permission to omit a body. The compiler
+must also establish future publication and recovery obligations.
+
+| Epic | Independently reviewable deliverable | Join |
+| --- | --- | --- |
+| [B1](epics/B1-demand/) | Root and edge discovery checked against emitted programs | B2 |
+| [B2](epics/B2-preparation/) | Demand-independent identities and selective preparation | B1, B3 |
+| [B3](epics/B3-fragments/) | Exact fragment and selection issuance, including cold append | C1 |
+| [C1](epics/C1-admission/) | Authenticate a fragment once and bind each new use | B3, C2 |
+| [C2](epics/C2-compiler-world/) | Incremental successor, invalidation and recovery | C1, C3 |
+| [C3](epics/C3-runtime/) | Install only acquired code and preserve effect order | V |
+| [V](epics/V-verification/) | Independent recomputation, refusal histories and delivered-turn costs | Every join |
+
+Commands assume warm production outputs in an admitted checkout. Check
+[build admission](../../docs/swarm-builds.md) and size storage for the
+actual checkout before a cold build.
+
+Use the [contracts](contracts.md) to exchange results, the
+[execution waves](execution-waves.md) to divide edits and the
+[decision record](decisions.md) to resolve scope. The existing
+[demand-driven design](../demand-driven-native-products.md) describes the
+whole-product assumptions these changes must retire together.
+
+## Why these seams
+
+The current GHC completion observer schedules preparation before all targets
+and declaration obligations are known. The request certifies whole Originals
+to learn which binders the target can import. The linker's eventual selection
+is too late to save that work. Caching the transfer already saves most warm
+pack bytes. B moves demand ahead of preparation. C carries immutable checked
+results through the receiving World and avoids repeating work on unrelated
+owners. Each improvement must reduce real work at its consumer.
+
+The smallest useful deployment is one matched compiler and host passing a
+cold declaration, two disjoint first demands, cancellation and recovery.
+Keep a working integrated revision at every step. A second production
+compiler path would double the invalidation and recovery obligations.

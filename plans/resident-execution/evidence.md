@@ -1,0 +1,134 @@
+# Reproduce the demand comparison
+
+Use the [admitted pinned toolchain](../../docs/swarm-builds.md). The commands
+below use the production profile. Set `capture` to a **fresh absolute path**
+under private development evidence. Size the scratch reservation to current
+headroom. These examples assume warm build outputs.
+
+## Three checks
+
+1. Run the report tests and the compiler catalogue. The catalogue compares
+   current, imported and retained seeds to a separate closure over projected
+   binder and global rows. It requires the recursive dependency to survive.
+
+   ```sh
+   swarm-build --disk-growth-gib 1 -- just --set native_profile production test-compiler-reports
+   swarm-build --disk-growth-gib 1 -- just --set native_profile production test-native \
+     //bridge/haskell:prepared_stg_pipeline_test --pattern '/original product catalogue/'
+   ```
+
+2. Run the first-demand [toolchain and runtime histories](epics/V-verification/).
+   The toolchain case follows the actual checked entry and ordered code imports
+   to a fixed point, compares acquired occurrences and checks the issuer of
+   each selected HOME binding. It separately challenges unselected annotations.
+   Use this history for earlier stages and historical owners.
+
+3. Capture one warmup and two private guarded integer cells. Require one
+   executed test with three correct results and successful cleanup. The
+   bounded case emits one grant observation per cell after compiler END.
+   The 50-cell measurement omits this diagnostic.
+
+   ```sh
+   swarm-build --disk-growth-gib 3 -- just --set native_profile production test-native \
+     //tidepool/runtime:tidepool_runtime_owned_tests --ignored \
+     --exact session::turn::scaling_tests::resident_capture_cells_2_baseline \
+     --expected-count 1 --jobs 1 --retain-artifacts --trace-profile full \
+     --output-dir "$capture"
+   ```
+
+   Pass the three `stage-0` directories from that capture in execution order.
+   The sequential run writes one manifest per transaction. For the untouched
+   local capture use the following Bash commands. The comparison rejects
+   mismatched observation order. Copied timestamps alone cannot establish order.
+
+   ```bash
+   mapfile -t stages < <(find "$capture" -name module-product-manifest.cbor -printf '%T@ %h\n' | sort -n | cut -d' ' -f2-)
+   test "${#stages[@]}" = 3 &&
+     python3 scripts/world-support-report.py --linked-trace "$capture"/*.stderr.*.log "${stages[@]}"
+   ```
+
+The report resolves the exact singleton transfers, then joins TPSTG globals
+and top bindings with the item and group witnesses. It checks the prepared
+program commitment and recomputes the package stage digest. It follows
+recursive groups by original ordinal and package occurrences by stage and
+index. Match the Rust HOME grant on unit, module, singleton digest,
+original ordinal and entry role. The Rust history separately checks
+same issuance and slot order. Only `--linked-trace` supplies actual linked
+counts. Compare existing
+captures without grant observations using `--execution-demand`. The report
+is limited to single-stage, single-item current captures. It cannot validate
+publication, historical authority, retained generations or execution results.
+
+## Observed control
+
+Revision `5c1f66d0f06a1398b072783121d5fa5cb98262f6` plus the existing
+compiler work. The pre-test patch SHA-256 was
+`1ababe14d7bd0f88a12a2f2b7b7a756ae20fdb30be1e268a737ed9ac4f9aefba`.
+The final diagnostic run used the tracked working diff (SHA-256)
+`6423286508e92d87a41ae7ae5664eb953ca7a6e9f4325dd040a8849692fc561f`
+and runtime test executable SHA-256
+`73595e08880d02ec22d7e263db9f96ba65b9dd0da25919e1b10d571a20f7faca`.
+The capture and cold restart each passed once on that binary. All three
+integer cells captured 42. The runner
+confirmed process and compiler cleanup. All three stages gave the same
+counts. Bytes below are group bodies alone.
+
+| HOME set | Groups | Bytes | Constructor rows | Distinct rows | Type nodes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Materialized | 14,098 | 14,417,100 | 43,012 | 1,125 | 40,357 |
+| Projection from local definitions and external imports | 5 | 5,624 | 11 | 4 | 16 |
+| Checked entry and external imports, matched to Rust grants | 2 | 2,147 | 4 | 4 | 4 |
+
+The one external HOME import occupies 469 bytes. Four local HOME roots
+include the checked entry. The fifth local top group is wired in. The
+checked target acquired 13 package occurrences. No group from the 23
+support modules entered the projection. The stage packs were 20,822,954,
+23,158 and 23,165 bytes. The latter two already avoid transferring the
+support bodies. Materialized counts describe logical availability. Measure
+work repeated on each turn separately. The checked rows exclude the
+separate target program.
+
+Changing the entry flag, HOME product digest, package stage or supplying
+the next cell's grants in rotation caused a refusal in every case (12 of
+12 controls). The compiler catalogue and report suite each passed. All 13
+toolchain tests passed on test executable SHA-256
+`e277eb7f3a83ce989665ec90499093c2233642f7a73c6822d831a7f868d15a21`.
+That includes the three histories, repeated promotion and nine neighboring
+recovery, sharing and refusal cases.
+
+## Warm compiler work
+
+Match the requests in each `resident-performance` row to the physical
+worker's `compiler.log` using the daemon epoch, admission and request ordinal.
+Within `WorldPreparation`, check that `CompileCycle`, `WorldProjection`
+and the subsequent `module_products` / `certify` detail have disjoint
+`start_ns` and `end_ns` ranges on that worker. Use process deltas from
+those intervals. Do not add nested phases. The certification detail here
+is separate from the earlier `ProductCertification` inside projection.
+
+| Interval | Warm 1 ms | Warm 2 ms | Warm 1 MB allocated | Warm 2 MB allocated |
+| --- | ---: | ---: | ---: | ---: |
+| CompileCycle | 217 | 280 | 308.1 | 308.4 |
+| WorldProjection | 442 | 543 | 350.3 | 346.6 |
+| module_products / certify | 502 | 509 | 289.1 | 287.0 |
+| WorldPreparation total | 1,346 | 1,519 | 1,190.4 | 1,189.0 |
+
+The private warm turns took 2,525 and 2,651 ms including four physical
+requests each. The table covers the preparation request within each turn.
+Each warm turn had 23 raw module cache hits and one newly projected module.
+The producer reused 23 encoded module rows and encoded one. These counters
+come from the individual `original_*` count records. The allocation numbers
+cover the process during each interval, including package work. They cannot
+tell us how much disappears with a smaller HOME selection. Check the
+[certification cost](epics/B3-fragments/) alongside demand discovery.
+
+## Hosted baseline
+
+The prior 50-display one-worker run on the pre-test patch measured 3.803 s
+median and 5.581 s p95 through the next request. Mean elapsed time was
+4.167 s including 2.416 s summed physical compiler service per display.
+A separate detailed display had 30 selected and 30 linked HOME groups,
+677 linked package occurrences, 70,579 exact node visits and 36,984 proof
+visits. The 128-binding plus 128-message attempt had a capacity refusal
+and supplies no latency observation. Recheck cleanup before reusing that
+environment. Follow [V](epics/V-verification/) for the paired matrix.
