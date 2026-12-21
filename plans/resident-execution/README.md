@@ -6,6 +6,9 @@ Keep values, closures, native execution, effects and publication in Rust.
 Optimize elapsed time through the next model request, then contention across
 actors. GHCi provides a language and latency reference.
 
+[Where a warm display allocates 1.35 GB](allocation.md) breaks down the
+compiler cost by phase and separates diagnostic overhead from ordinary work.
+
 [Selected support and GC measurements](selection.md) compare 50 identical
 display inputs and trace a one-second pause through the resident GHC heap.
 
