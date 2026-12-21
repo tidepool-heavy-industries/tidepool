@@ -139,6 +139,7 @@ import Tidepool.FinalizedModuleArtifacts
 import Tidepool.Timing (readTimingEnabled, readSummaryTimingEnabled, timeDetailPhase, emitCount, withValidationTiming)
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyModule(..), DependencyImport(..), DependencyResolution(..), encodeDependencyEvidence
+  , dependencyResolutionCandidates
   , DependencyQualifier(..), renderDependencyQualifier, parseDependencyQualifier, revalidateDependencyEvidence, revalidateDependencySources )
 
 data ExactScope = ExactScope

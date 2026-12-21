@@ -343,7 +343,7 @@ import Tidepool.RetainedUnfoldings
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..)
   , DependencyModule(..), DependencyImport(..), DependencyQualifier(..), ProductAvailability(..)
-  , captureDependencySearchPath, dependencyCandidates
+  , captureDependencySearchPath, dependencyCandidates, dependencyResolutionCandidates
   , renderDependencyQualifier, sourceEvidenceWithFingerprint, selectedFreshHomeRequirements, revalidateDependencyEvidence )
 import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ExactHydration
@@ -9823,7 +9823,7 @@ dependencyEvidenceFor env (sources, sourcesComplete) graph moduleFacts = do
       , dependencyResolutionModule = moduleNameString imported
       , dependencyResolutionBoot = isBoot
       , dependencyResolutionSelected = chosen
-      , dependencyResolutionCandidates = candidates
+      , dependencyResolutionPaths = candidates
       }
   moduleNodes <- forM (zip graphSummaries summarySources) $ \(summary, sourcePath) -> do
     let name = ms_mod_name summary

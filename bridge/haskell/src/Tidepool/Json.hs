@@ -2,7 +2,7 @@
 -- renderers (see "Tidepool.Binders" and "Tidepool.DiagJson"). No @aeson@
 -- dependency: the escaping need is small and fixed.
 module Tidepool.Json
-  ( jsonString, jsonStringUtf8
+  ( jsonString, jsonStringUtf8, jsonStringContentsUtf8
   ) where
 
 import Data.Char (ord)
@@ -22,7 +22,11 @@ jsonString s = '"' : concatMap esc s ++ "\""
 -- Copy ordinary text in runs. Text.pack applies the same Unicode scalar
 -- replacement as the text and UTF-8 wire encoders used by the compiler.
 jsonStringUtf8 :: String -> B.Builder
-jsonStringUtf8 value = B.char7 '"' <> contents (T.pack value) <> B.char7 '"'
+jsonStringUtf8 value = B.char7 '"' <> jsonStringContentsUtf8 value <> B.char7 '"'
+
+-- Escaping is independent across chunks of the same string.
+jsonStringContentsUtf8 :: String -> B.Builder
+jsonStringContentsUtf8 value = contents (T.pack value)
   where
     contents text =
       let (plain, rest) = T.break needsEscape text

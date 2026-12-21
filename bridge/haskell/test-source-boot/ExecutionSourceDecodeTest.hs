@@ -220,7 +220,7 @@ contextualDependencyChecks = do
       evidence = DependencyEvidence True True
         (DependencySource "@generated-source" (shaHex (TE.encodeUtf8 (T.pack source)))
           : [DependencySource (path name) sha | name <- ["Child","Parent","Wrapper"]])
-        [DependencyResolution DependencyUnqualified "Prelude" False Nothing [path "Absent"]]
+        [DependencyResolution DependencyUnqualified "Prelude" False Nothing [LiteralCandidate (path "Absent")]]
         [] [node "Child" [],node "Parent" ["Child"],node "Wrapper" ["Parent"]]
       recipe = ExecutionSourceRecipe sha Nothing [] (path "Expr",source) evidence
         [ExecutionSourceOwner child True Nothing,ExecutionSourceOwner parent True Nothing,
@@ -317,7 +317,7 @@ executionSourceResolutionBudgetChecks = do
   -- Build the final row directly: it is refused before encoding the graph.
   let excessive = (executionGraphEvidence boundedGraph) {dependencyResolutions=
         dependencyResolutions (executionGraphEvidence boundedGraph) ++
-        [DependencyResolution DependencyUnqualified "Missing16" False Nothing ["/decoder-fixture/Absent.hs"]]}
+        [DependencyResolution DependencyUnqualified "Missing16" False Nothing [LiteralCandidate "/decoder-fixture/Absent.hs"]]}
   case issueExecutionSourceRecipe (recipe excessive) of
     Right Nothing -> pure ()
     _ -> fail "local recipe encoded excessive aggregate candidate paths"

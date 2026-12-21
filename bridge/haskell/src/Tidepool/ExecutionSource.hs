@@ -204,8 +204,8 @@ issueExecutionSourceRecipe recipe
       , length (dependencyPackages evidence), length (recipePackages recipe)
       , length (recipeExactImports recipe)]
       && length (dependencyResolutions evidence) <= 65536
-      && all ((<= 4096) . length . dependencyResolutionCandidates) (dependencyResolutions evidence)
-      && sum (map (toInteger . length . dependencyResolutionCandidates)
+      && all ((<= 4096) . length . dependencyResolutionPaths) (dependencyResolutions evidence)
+      && sum (map (toInteger . length . dependencyResolutionPaths)
         (dependencyResolutions evidence)) <= 65536
       && all ((<= 4096) . length . dependencyModuleImports) (dependencyModules evidence)
       && sum (map (length . dependencyModuleImports) (dependencyModules evidence)) <= 65536
@@ -668,7 +668,7 @@ decodeGraph body = do
     boot <- decodeBool
     selected <- optional sourcePath
     candidates <- bounded (min 4096 remaining) sourcePath
-    pure (DependencyResolution q name boot selected candidates, length candidates)
+    pure (DependencyResolution q name boot selected (map LiteralCandidate candidates), length candidates)
   modules <- withEdgeBudget 4096 65536 $ \remaining -> do
     array 6
     unit <- nonempty

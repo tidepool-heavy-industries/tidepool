@@ -113,6 +113,7 @@ import Tidepool.Binders (analyzeCellWithFlags, cellPlanPrologue, prologueImports
   , preparedTypedSegmentTemplate, preparedTypedSegmentLineOffset, preparedTypedSegmentImports)
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyModule(..)
+  , DependencyCandidate(LiteralCandidate), dependencyResolutionCandidates
   , DependencyImport(..), DependencyQualifier(..), ProductAvailability(..), encodeDependencyEvidence )
 import Tidepool.ExactHydration (emptyHydratedInterfaceClosure, ExactIfaceArtifact(..), hydrateExactScope
   , CheckedTemplateImports(..), captureProtectedTemplateImportsAt, renderProtectedTemplateImports
@@ -630,8 +631,9 @@ sourceEvidenceEquality = do
           makeEvidence offset = DependencyEvidence (fst flags) (snd flags)
             [DependencySource (token offset) (token (offset+1)),DependencySource (token (offset+2)) (token (offset+3))]
             [DependencyResolution qualifier (token (offset+4)) False
-              (if fst flags then Just (token (offset+5)) else Nothing) [token (offset+5),token (offset+6)]
-            ,DependencyResolution anotherQualifier (token (offset+7)) True (Just (token (offset+8))) [token (offset+9),token (offset+8)]]
+              (if fst flags then Just (token (offset+5)) else Nothing) (map LiteralCandidate [token (offset+5),token (offset+6)])
+            ,DependencyResolution anotherQualifier (token (offset+7)) True (Just (token (offset+8)))
+              (map LiteralCandidate [token (offset+9),token (offset+8)])]
             [token (offset+10),token (offset+11)]
             [DependencyModule (token (offset+12)) (token (offset+13)) False (token offset)
               [DependencyImport qualifier (token (offset+4)) False (if snd flags then Just (token (offset+5)) else Nothing)
@@ -658,9 +660,9 @@ sourceEvidenceEquality = do
             ,("resolution_module",resolution (\value -> value {dependencyResolutionModule=changed (dependencyResolutionModule value)}))
             ,("resolution_boot",resolution (\value -> value {dependencyResolutionBoot=not (dependencyResolutionBoot value)}))
             ,("resolution_selected",resolution (\value -> value {dependencyResolutionSelected=optional (dependencyResolutionSelected value)}))
-            ,("resolution_candidates",resolution (\value -> value {dependencyResolutionCandidates=[]}))
-            ,("candidate_order",resolution (\value -> value {dependencyResolutionCandidates=reverse (dependencyResolutionCandidates value)}))
-            ,("candidate_duplicate",resolution (\value -> value {dependencyResolutionCandidates=dependencyResolutionCandidates value ++ dependencyResolutionCandidates value}))
+            ,("resolution_candidates",resolution (\value -> value {dependencyResolutionPaths=[]}))
+            ,("candidate_order",resolution (\value -> value {dependencyResolutionPaths=reverse (dependencyResolutionPaths value)}))
+            ,("candidate_duplicate",resolution (\value -> value {dependencyResolutionPaths=dependencyResolutionPaths value ++ dependencyResolutionPaths value}))
             ,("resolution_order",evidence {dependencyResolutions=reverse (dependencyResolutions evidence)})
             ,("resolution_duplicate",evidence {dependencyResolutions=dependencyResolutions evidence ++ dependencyResolutions evidence})
             ,("packages_empty",evidence {dependencyPackages=[]})

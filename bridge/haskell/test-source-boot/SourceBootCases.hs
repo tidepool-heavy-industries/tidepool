@@ -210,7 +210,7 @@ import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencyModule(..), DependencyImport(..)
   , DependencyResolution(..), ProductAvailability(..), DependencySource(..), sourceEvidence
   , DependencyQualifier(..), renderDependencyQualifier
-  , captureDependencySearchPath, dependencyCandidates
+  , captureDependencySearchPath, dependencyCandidates, DependencyCandidate(LiteralCandidate), dependencyResolutionCandidates
   , selectedFreshHomeRequirements, encodeDependencyEvidence, validateDependencyEvidence )
 import Tidepool.ExactHydration
   ( CheckedTemplateInterface(..), CheckedTemplateImports(..), newOriginalInterfaceArtifacts, newOriginalInterfaceArtifactsWithSessionCaptures, originalInterfaceBytes, originalInterfaceBody, ExactIfaceArtifact(..), freshExactState, noCheckedValueImports, CheckedValueImportAuthority, noGeneratedScaffoldImports, projectExactLexicalGraph, exactInterfaceSummary
@@ -6159,7 +6159,7 @@ freshExecutionRecipeTest = withScratch $ \work -> do
         dependencyModules=[if dependencyModuleName node == "Support"
           then node {dependencyModuleImports=[DependencyImport DependencyUnqualified "Prelude" False Nothing]}
           else node | node <- dependencyModules evidence],
-        dependencyResolutions=[DependencyResolution DependencyUnqualified "Prelude" False Nothing [path]]}}
+        dependencyResolutions=[DependencyResolution DependencyUnqualified "Prelude" False Nothing [LiteralCandidate path]]}}
   firstContext <- issue (contextual firstAbsent)
   secondContext <- issue (contextual secondAbsent)
   let contexts = [firstContext,secondContext]
@@ -8377,8 +8377,8 @@ resolutionSearchOrderHistory = withScratch $ \work -> do
 
 dependencyCandidateOrder :: IO ()
 dependencyCandidateOrder = withScratch $ \work -> withCurrentDirectory work $ do
-  let spellings = [".", work, "./", "first/./", "first", "first/../second", "/"]
-      modules = ["A", "A.B.C", "Mü.Page'", "", ".A", "A..B", "A.", "/Abs", "A//Q"]
+  let spellings = [".", work, "./", "first/./", "first", "first/../second", "/", "λ\"\\\n\t"]
+      modules = ["A", "A.B.C", "Mü.Page'", "", ".A", "A..B", "A.", "/Abs", "A//Q", "Q.λ\"\\\r\SOH"]
   forM_ [[], spellings, reverse spellings] $ \paths -> do
     search <- captureDependencySearchPath paths
     absolute <- mapM makeAbsolute paths
@@ -8391,9 +8391,15 @@ dependencyCandidateOrder = withScratch $ \work -> withCurrentDirectory work $ do
         let expected = case selected of
               Nothing -> allPaths
               Just path -> takeWhile (/= path) allPaths ++ [path]
-            actual = dependencyCandidates search name boot selected
-        unless (actual == expected) $
+            row = DependencyResolution DependencyUnqualified name boot selected
+            factored = row (dependencyCandidates search name boot selected)
+            literal = row (map LiteralCandidate expected)
+            actual = dependencyResolutionCandidates factored
+            encode entry = encodeDependencyEvidence (DependencyEvidence False False [] [entry] [] [])
+        unless (actual == expected && factored == literal && literal == factored) $
           fail ("dependency candidates differ for " ++ show (paths, name, boot, selected, actual, expected))
+        unless (encode factored == encode literal) $
+          fail ("factored dependency JSON differs for " ++ show (paths, name, boot, selected))
 
 -- File-backed Val transport compares the sidecar with the names in the
 -- rehydrated GHC binder type. Original rows are unnecessary for this receipt.

@@ -7,6 +7,7 @@ module Tidepool.DependencyEvidence
   ( DependencyEvidence(..)
   , DependencySource(..)
   , DependencyResolution(..)
+  , DependencyCandidate(LiteralCandidate), dependencyResolutionCandidates
   , DependencyModule(..)
   , DependencyImport(..)
   , DependencyQualifier(..)
@@ -35,7 +36,7 @@ import System.FilePath (addTrailingPathSeparator, isRelative, normalise, pathSep
 import GHC.Fingerprint.Type (Fingerprint)
 import GHC.Utils.Fingerprint (fingerprintByteString)
 
-import Tidepool.Json (jsonStringUtf8)
+import Tidepool.Json (jsonStringUtf8, jsonStringContentsUtf8)
 
 data DependencyEvidence = DependencyEvidence
   { dependencyCacheSafe :: Bool
@@ -104,34 +105,64 @@ data DependencyResolution = DependencyResolution
   , dependencyResolutionModule :: String
   , dependencyResolutionBoot :: Bool
   , dependencyResolutionSelected :: Maybe FilePath
-  , dependencyResolutionCandidates :: [FilePath]
+  , dependencyResolutionPaths :: [DependencyCandidate]
   } deriving (Eq)
+
+-- Keep the original spelling for filesystem operations. The JSON writer can
+-- reuse each escaped root and suffix without constructing their Cartesian
+-- product as lists of characters.
+data PathPiece = PathPiece FilePath B.Builder
+
+pathPiece :: FilePath -> PathPiece
+pathPiece path = PathPiece path (jsonStringContentsUtf8 path)
+
+data DependencyCandidate
+  = LiteralCandidate FilePath
+  | RootedCandidate PathPiece PathPiece
+
+candidatePath :: DependencyCandidate -> FilePath
+candidatePath (LiteralCandidate path) = path
+candidatePath (RootedCandidate (PathPiece root _) (PathPiece file _)) = root ++ file
+
+dependencyResolutionCandidates :: DependencyResolution -> [FilePath]
+dependencyResolutionCandidates = map candidatePath . dependencyResolutionPaths
+
+-- A decoded path and its search-path representation carry the same evidence.
+instance Eq DependencyCandidate where
+  left == right = candidatePath left == candidatePath right
+
+encodeCandidate :: DependencyCandidate -> B.Builder
+encodeCandidate (LiteralCandidate path) = jsonStringUtf8 path
+encodeCandidate (RootedCandidate (PathPiece _ root) (PathPiece _ file)) = "\"" <> root <> file <> "\""
 
 -- | Ordered canonical root prefixes for the current compiler request. Distinct
 -- absolute directories produce distinct candidates for the same relative name.
-newtype DependencySearchPath = DependencySearchPath [FilePath]
+newtype DependencySearchPath = DependencySearchPath [PathPiece]
 
 captureDependencySearchPath :: [FilePath] -> IO DependencySearchPath
 captureDependencySearchPath paths = do
   absolute <- mapM makeAbsolute (nubOrd paths)
-  pure (DependencySearchPath (nubOrd (map (addTrailingPathSeparator . normalise) absolute)))
+  let roots = nubOrd (map (addTrailingPathSeparator . normalise) absolute)
+  pure (DependencySearchPath (map pathPiece roots))
 
-dependencyCandidates :: DependencySearchPath -> String -> Bool -> Maybe FilePath -> [FilePath]
+dependencyCandidates :: DependencySearchPath -> String -> Bool -> Maybe FilePath -> [DependencyCandidate]
 dependencyCandidates (DependencySearchPath roots) name boot selected =
   case selected of
     Nothing -> candidates
-    Just path -> case break (== path) candidates of
-      (higher, _ : _) -> higher ++ [path]
-      _ -> candidates ++ [path]
+    Just path -> takeWhile (not . matches path) candidates ++ [LiteralCandidate path]
   where
+    matches path (LiteralCandidate file) = file == path
+    matches path (RootedCandidate (PathPiece root _) (PathPiece file _)) =
+      stripPrefix root path == Just file
     relative = map (\c -> if c == '.' then pathSeparator else c) name
     extensions = if boot then [".hs-boot", ".lhs-boot"] else [".hs", ".lhs", ".hsig", ".lhsig"]
     files = [normalise (relative ++ ext) | ext <- extensions]
+    suffixes = map pathPiece files
     -- An absolute synthetic name ignores the search root under (</>).
     candidates
       | null roots = []
-      | isRelative relative = [root ++ file | root <- roots, file <- files]
-      | otherwise = files
+      | isRelative relative = [RootedCandidate root file | root <- roots, file <- suffixes]
+      | otherwise = map LiteralCandidate files
 
 -- | Selected fresh-source home imports only. Package imports have no selected
 -- source; an owner is resolved through the same downsweep source selection,
@@ -220,7 +251,7 @@ encodeDependencyEvidence evidence = BL.toStrict $ B.toLazyByteString $
         <> ",\"module\":" <> jsonStringUtf8 (dependencyResolutionModule item)
         <> ",\"boot\":" <> bool (dependencyResolutionBoot item)
         <> ",\"selected\":" <> selected (dependencyResolutionSelected item)
-        <> ",\"candidates\":" <> array jsonStringUtf8 (dependencyResolutionCandidates item) <> "}"
+        <> ",\"candidates\":" <> array encodeCandidate (dependencyResolutionPaths item) <> "}"
     moduleNode item =
       "{\"unit\":" <> jsonStringUtf8 (dependencyModuleUnit item)
         <> ",\"module\":" <> jsonStringUtf8 (dependencyModuleName item)

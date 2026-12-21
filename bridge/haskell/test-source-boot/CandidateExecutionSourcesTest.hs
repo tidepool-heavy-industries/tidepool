@@ -246,8 +246,8 @@ candidateExecutionSourcesTest = withTiming $ withScratch $ \work -> do
       originalEvidence = executionGraphEvidence originalGraph
       alternateGraph = originalGraph {executionGraphBody=captureArtifactBytes (BS.singleton 100),
         executionGraphEvidence=originalEvidence {dependencyResolutions=
-          [if applies row then row {dependencyResolutionCandidates=
-              (work </> "unproven-shadow.hs") : dependencyResolutionCandidates row}
+          [if applies row then row {dependencyResolutionPaths=
+              LiteralCandidate (work </> "unproven-shadow.hs") : dependencyResolutionPaths row}
             else row | row <- dependencyResolutions originalEvidence]}}
   unless (any applies (dependencyResolutions originalEvidence)) $
     fail "shared-recipe fixture lacks applicable negative-resolution witnesses"
