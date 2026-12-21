@@ -4553,11 +4553,12 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                   onlyStructure = "original_structure_only_offers"
                   headerHits = ["world.cell.canonical_headers_physical_reused.main:" ++ name | name <- names]
                   attempts = "world.cell.qualified_driver_attempts"
+                  retained = "world.cell.committed_qualification_reused_modules"
                   shared = "world.cell.qualified_driver_reused_modules"
                   driverHeaders = ["world.cell.source_headers_" ++ event ++ ".main:" ++ name
                     | name <- names, event <- ["parsed","reused"]]
                   counters = [(projected,64),(offered,64),(rebound,64),(structures,64),(onlyStructure,64)]
-                    ++ [(key,8) | key <- attempts : shared : headerHits ++ driverHeaders]
+                    ++ [(key,8) | key <- attempts : retained : shared : headerHits ++ driverHeaders]
                     ++ [("world.cell.source_frontends.main:" ++ name,1) | name <- names]
               (result,evidence,diagnostics) <- captureDiagnosticsWithCounters counters $
                 prepareSlice compiler world reference rootB label generation expression
@@ -4583,6 +4584,9 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
               replayed <- mapM (fmap sum . observed evidence) headerHits
               tried <- observed evidence attempts
               joined <- observed evidence shared
+              borrowed <- observed evidence retained
+              unless (borrowed == joined)
+                (fail (label ++ " missed committed canonical topology: " ++ show (borrowed,joined)))
               driver <- sum . concat <$> mapM (observed evidence) driverHeaders
               let count = toInteger (length names)
                   expectedWork = if all (> 0) replayed then ([1],[count],0) else ([],[],count)
@@ -5280,34 +5284,36 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   -- A source-only dependency gives the checked phase two consecutive
   -- memo hits without adding an executable edge to the selected groups.
   let support = BS8.unlines
-        ["module Selection where","import SelectionEvidence ()"
+        ["{-# OPTIONS_GHC -Wno-orphans #-}","module Selection where","import SelectionEvidence ()"
         ,"{-# NOINLINE supportLeaf #-}", "supportLeaf :: Bool -> Bool", "supportLeaf x = not x"
         ,"{-# NOINLINE independent #-}", "independent :: Bool -> Bool", "independent x = x"
         ,"{-# NOINLINE laterOnly #-}", "laterOnly :: Bool -> Bool -> Bool", "laterOnly x y = if x then y else x"
         ,"{-# NOINLINE supportEntry #-}", "supportEntry :: Bool -> Bool"
         ,"supportEntry x = supportLeaf (supportLeaf x)"]
-      template = unlines
+      template extra = unlines
         ["{-# LANGUAGE DataKinds, FlexibleContexts #-}","{{CELL_PRAGMAS}}"
         ,"module CellCheck where","import Prelude","import Control.Monad.Freer (Eff)"
-        ,"import qualified Selection","{{CELL_IMPORTS}}"
+        ,"import qualified Selection",if extra then "import SelectionExtra ()" else "","{{CELL_IMPORTS}}"
         ,"__tidepoolInEffectRow :: Eff '[] value -> Eff '[] value"
         ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
         ,"__tidepool_cell_check :: Eff '[] ()"
         ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
   (packet,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel
-    (("Selection.hs",support):("SelectionEvidence.hs","module SelectionEvidence where\n"):generated)
+    (("Selection.hs",support):("SelectionEvidence.hs","module SelectionEvidence where\n")
+      :("SelectionExtra.hs","module SelectionExtra where\n"):generated)
   facts <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner packet
   let identity = worldInputsIdentity facts
   directory <- canonicalizePath work
-  let runHistory requests = withRootedCompilerEnvironment directory $ withQuietStdout $
+  let runHistory = runHistoryWith (const False)
+      runHistoryWith extra requests = withRootedCompilerEnvironment directory $ withQuietStdout $
           withResidentCompilerScopes [] $ \scopes -> scopes (pure ()) $ \compiler -> do
             ready <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packet))
             reference <- case ready of
               ExactInputsReady _ realization _ -> pure realization
               other -> fail ("selection fixture could not acquire its World: " ++ show other)
-            let issue label statements stageCount executableOffset = do
+            let issue index label statements stageCount executableOffset = do
                   let output = work </> label
-                      recipe = WorldCellRecipe (unlines (map fst statements)) template []
+                      recipe = WorldCellRecipe (unlines (map fst statements)) (template (extra index)) []
                       planRequest = WorldCellPlanRequest identity reference recipe Nothing (output </> "plan.cbor")
                   createDirectory output
                   planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
@@ -5330,6 +5336,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                 hits = "original_raw_cache_hits"
                 projected = "original_support_new_groups"
                 roster = "checked_memo_roster_reuses"
+                committed = "world.cell.committed_driver_reused_modules"
                 prior = "world.cell.prior_source_preparations"
                 separateStage (_,PlannedPrologue _) = True
                 separateStage (_,PlannedDeclaration _) = True
@@ -5341,11 +5348,16 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                     (_,PlannedPrologue _):_ -> True
                     _ -> False
               (result,counts,diagnostics) <- captureDiagnosticsWithCounters
-                [(hits,stageCount),(projected,1),(roster,stageCount),(prior,1)]
-                (issue label statements stageCount executableOffset)
+                [(hits,stageCount),(projected,1),(roster,stageCount),(prior,1),(committed,stageCount)]
+                (issue index label statements stageCount executableOffset)
               let stageCounter offset counter = case capturedDiagnosticCounterValues counts counter of
                     Just values | length values == stageCount, value:_ <- drop offset values -> Just value
                     _ -> Nothing
+              let sameSupport = index > 0 && extra index == extra (index - 1)
+              case capturedDiagnosticCounterValues counts committed of
+                Just [] | not sameSupport -> pure ()
+                Just [n] | sameSupport && n >= 2 -> pure ()
+                other -> fail ("unexpected committed driver support for " ++ label ++ ": " ++ show other)
               case stageCounter 0 roster of
                 Just 0 | index == 0 -> pure ()
                 Just n | index > 0 && n > 0 -> pure ()
@@ -5377,7 +5389,9 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   [first,joint,otherOnly,expanded,afterComplete] <- runHistory
     [("first",[entry],0,[2]),("grow",[both],0,[1]),("later",[sibling],1,[0])
     ,("complete",[entry,sibling,later],0,[]),("after-complete",[entry],1,[])]
-  [reverseFirst,reverseJoint,reverseOther] <- runHistory
+  -- Grow and then shrink the set of imported HOME modules. Both changes
+  -- require fresh discovery even when all executable selections still hit.
+  [reverseFirst,reverseJoint,reverseOther] <- runHistoryWith (== 1)
     [("reverse",[sibling],0,[1]),("reverse-grow",[both],0,[2]),("reverse-later",[entry],1,[0])]
   unless (complete == expanded && first == afterComplete && first == reverseOther
       && otherOnly == reverseFirst && joint == reverseJoint && joint == separate && joint == afterImport)
