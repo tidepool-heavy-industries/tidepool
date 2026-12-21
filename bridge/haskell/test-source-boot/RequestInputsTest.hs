@@ -4522,13 +4522,14 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             -- allowance; overflow refuses evidence rather than implying reuse.
             parsedHeader = "world.cell.source_headers_parsed.main:FreshCanonicalBridge"
             reusedHeader = "world.cell.source_headers_reused.main:FreshCanonicalBridge"
+            reusedGraph = "world.cell.committed_driver_reused_modules"
             encodings = "finalized_package_encoding_attempts"
             captures = "finalized_module_capture_reuses"
             packageCounters = [(name,512) | name <- ["package_preflight.root_requests"
               ,"package_preflight.physical_reads","package_source.reused","package_source.acquired"
               ,"package_source.unqualified"]]
             nativeCounters = (scanned,64) : frontendCounters ++ packageCounters ++ [(encodings,64),(captures,64),("world.cell.source_frontends.main:FreshCanonicalBridge",32)
-              ,(parsedHeader,32),(reusedHeader,32)
+              ,(reusedGraph,32),(parsedHeader,32),(reusedHeader,32)
               ,("finalized_core_admitted_seeds",64)
               ,("world.cell.canonical_body_cache_hits",64),("original_prepared_cache_hits",64)]
         firstInterface <- runScope (pure ()) $ \compiler -> do
@@ -4608,13 +4609,14 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           firstHeaders <- observed firstEvidence parsedHeader
           warmHeaders <- observed warmEvidence parsedHeader
           warmReuses <- observed warmEvidence reusedHeader
+          warmGraphs <- observed warmEvidence reusedGraph
           firstIdentity <- freshInterface first
           warmIdentity <- freshInterface warm
           unless (warmIdentity == firstIdentity)
             (fail "captured header reuse changed the fresh importer interface")
-          unless (firstHeaders == [1] && null warmHeaders && sum warmReuses > 0)
-            (fail ("generated targets did not share their captured dependency header: "
-              ++ show (firstHeaders,warmHeaders,warmReuses)))
+          unless (firstHeaders == [1] && null warmHeaders && null warmReuses && warmGraphs == [toInteger (1 + length names)])
+            (fail ("generated targets did not borrow the full graph without replaying headers: "
+              ++ show (firstHeaders,warmHeaders,warmReuses,warmGraphs)))
           unless (sum firstBridge == 1 && sum warmBridge == 0)
             (fail "canonical dependency replayed its completed source importer across stages or requests")
           (sequential,_,sequentialDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
