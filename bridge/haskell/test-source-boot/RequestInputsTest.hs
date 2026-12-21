@@ -4733,7 +4733,8 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
               | key <- headerParses ++ headerHits ++ driverParses ++ driverHits]
             qualified = [(attempts,[1]),(shared,[toInteger (length names)])]
             coldWork = (retained,[]) : qualified ++ headers headerParses
-            warmWork = (scanned,[]) : (retained,[toInteger (length names)]) : qualified ++ headers headerHits
+            warmWork = [(scanned,[]),(retained,[toInteger (length names)])
+              ,("world.cell.committed_qualification_homes",[toInteger (length names)])] ++ qualified ++ headers []
             issue expectedHeaders compiler world reference label generation expression = do
               let projected = "original_support_new_groups"
                   offered = "original_rebound_group_offers"

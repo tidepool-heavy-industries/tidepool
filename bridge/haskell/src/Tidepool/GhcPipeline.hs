@@ -2385,11 +2385,13 @@ data WorldSourceHeaders = WorldSourceHeaders
   , worldPackageSource :: !PackageRootSource
   }
 
--- Detached topology only. Summaries, Finder entries, HPT selection, physical
--- witnesses and the generated target belong to the current attempt.
-data WorldSupportNode = WorldSupportNode !Module !FilePath !Fingerprint ![ModuleName]
-data WorldSupportPlan = WorldSupportPlan !WorldDependencyPolicy ![WorldSupportNode]
-data WorldSupportAttempt = WorldSupportAttempt ![ModuleName] !(Maybe WorldSupportPlan) !(IORef (Maybe WorldSupportPlan))
+-- A successful publication selects a target-free graph in the held source
+-- generation. Only a closed, all-primary qualification may lend HOME knots.
+-- The receiver still owns its imports, package checks, Finder and output paths.
+data WorldSupportNode = WorldSupportNode ![NodeKey] !WG.WorldSummary
+data SelectedWorldSupport = SelectedWorldSupport !WorldDependencyPolicy !(Set.Set ModuleName)
+  ![WorldSupportNode] !(Maybe HydratedInterfaceClosure)
+data WorldSupportAttempt = WorldSupportAttempt !CompilerBootContext ![ModuleName] !(Maybe SelectedWorldSupport) !(IORef (Maybe SelectedWorldSupport))
 
 data WorldMaterialization = WorldMaterialization
   { worldMaterializationKey :: !FilePath
@@ -2402,7 +2404,7 @@ data WorldMaterialization = WorldMaterialization
   }
 
 data WorldPreparedModules = WorldPreparedModules HomePackageTable (Map.Map Module WS.WorldSource)
-  (Maybe WorldCompletedDependencies) (Maybe (SegmentDemandScope WorldDemandBinding)) !(Maybe WorldSupportPlan)
+  (Maybe WorldCompletedDependencies) (Maybe (SegmentDemandScope WorldDemandBinding)) !(Maybe SelectedWorldSupport)
 
 type WorldModuleVersions = Map.Map Module (Map.Map MemoSelectionKey (Map.Map MemoValidity CompletedModuleVersion))
 
@@ -2453,7 +2455,7 @@ data WorldCompletedDependencies = WorldCompletedDependencies WorldDependencyPoli
 -- A source can keep its exact installed version and still acquire new
 -- projections. Keep eligible hits private until the worklist demands them.
 data WorldDependencyAdditions = WorldDependencyAdditions
-  !WorldModuleVersions !WorldCanonicalRecovery !(Map.Map Module CompletedModuleVersion) !(Maybe WorldSupportPlan)
+  !WorldModuleVersions !WorldCanonicalRecovery !(Map.Map Module CompletedModuleVersion) !(Maybe SelectedWorldSupport)
 
 data WorldDependencyAttempt = WorldDependencyAttempt
   String IssuedWorldRealization WorldDependencyPolicy !WS.WorldSources
@@ -2576,7 +2578,7 @@ stageHeldWorldDependencies executor
   evictCompilerRecovery recovery (== target)
   _ <- evaluate (Map.size additions)
   support <- case wsibSourceHeaders <$> pvWorldSources variant of
-    Just (WorldSourceHeaders _ _ (Just (WorldSupportAttempt _ _ proposal)) _ _) -> readIORef proposal
+    Just (WorldSourceHeaders _ _ (Just (WorldSupportAttempt _ _ _ proposal)) _ _) -> readIORef proposal
     _ -> pure Nothing
   pending <- newIORef (Just (WorldDependencyAdditions additions emptyWorldCanonicalRecovery reusable support))
   pure (PendingWorldDependencies executor identity reference policy canonicalRecovery recovery packageOwner pending)
@@ -2932,10 +2934,13 @@ retainHeldWorldSuccessor universeRef (HeldCompilerWorld base _ materialized prep
   universe <- readIORef universeRef
   updatedScope <- traverse (updateSegmentDemandScope (universeBootEnvironment universe)
     [(alias,WorldBaseBinding <$> Map.lookup alias (worldInputsBindings facts)) | alias <- Set.toAscList (worldSuccessorChangedAliases successorInputs)]) demandScope
-  prepared <- newIORef (WorldPreparedModules table receipts dependencies updatedScope support)
+  let samePrimary = worldInputsSamePrimary base facts
+      inherited | samePrimary = support
+                | otherwise = Nothing
+  prepared <- newIORef (WorldPreparedModules table receipts dependencies updatedScope inherited)
   unless (Map.member (worldMaterializationKey materialized) (compilerWorldBackingAccounts (universeWorlds universe)))
     (throwIO WorldCellCorrupt)
-  successorMaterialization <- if worldInputsSamePrimary base facts
+  successorMaterialization <- if samePrimary
     then pure materialized
     else do
       primary <- newWorldPrimaryDecoder (universeOriginalInputs universe) facts
@@ -3069,11 +3074,11 @@ worldGraph prefix inputs = WG.WorldSourceGraph
   }
   where namespace = worldNamespace inputs
 
--- A driver may propose topology only for a closed set of captured ordinary
+-- A driver may publish support only for a closed set of captured ordinary
 -- files. Force the detached owner names now so no thunk pins a driver graph.
-stageWorldSupport :: Maybe WorldSourceHeaders -> Module -> ModuleGraph -> IO ()
-stageWorldSupport (Just basis) target graph
-  | Just (WorldSupportAttempt _ _ output) <- worldSupportAttempt basis
+stageWorldSupport :: Maybe WorldSourceHeaders -> Maybe WorldSourceInputBasis -> Module -> ModuleGraph -> IO ()
+stageWorldSupport (Just basis) (Just inputs) target graph
+  | Just (WorldSupportAttempt _ _ _ output) <- worldSupportAttempt basis
   , Just headers <- worldHeaderTable basis = do
       let nodes = mgModSummaries' graph
           members = [node | node@(ModuleNode _ summary) <- nodes, ms_mod summary /= target]
@@ -3088,55 +3093,42 @@ stageWorldSupport (Just basis) target graph
           absent name = case WS.lookupModule (worldNamespace basis) (moduleNameString name) False of
             WS.Absent -> True
             _ -> False
-          detach (ModuleNode edges summary) = do
-            path <- ml_hs_file (ms_location summary)
-            guard (ms_hsc_src summary == HsSrcFile && null (ms_srcimps summary))
-            source <- WS.lookupSource (worldNamespace basis) path
-            guard (WS.sourceFingerprint source == ms_hs_hash summary)
-            children <- traverse (`Map.lookup` names) edges
-            pure $! WorldSupportNode (ms_mod summary) path (ms_hs_hash summary) (force children)
-          detach _ = Nothing
+          detach (ModuleNode edges summary)
+            | all (`Map.member` names) edges = do
+                detached <- WG.detachWorldSummary headers summary
+                pure $! WorldSupportNode edges <$> detached
+          detach _ = pure Nothing
+          selectedHomes = do
+            [batch] <- pure (worldImportValidatedSources (wsibImports inputs))
+            homes <- validatedReusableHomes batch
+            let keys = Map.keysSet (validatedOriginalSourceModules batch)
+                homeKeys = Set.fromList [(exactUnit artifact,exactModule artifact)
+                  | (artifact,_) <- hydratedInterfaceProducts homes]
+            guard (keys == homeKeys && Set.map (mkModuleName . snd) keys == owners
+              && all (worldHasSelectedSource (wsibFacts inputs)) keys)
+            either (const Nothing) (const (Just homes)) (hydratedClosureAsCapturedInputs homes)
       when (not (null members) && length nodes == length members + 1 && length members == Map.size names
-          && all absent omitted) $
-        forM_ (traverse detach members) $ \support -> do
-          clean <- and <$> mapM (WG.cleanWorldSourceSummary headers)
-            [summary | ModuleNode _ summary <- members]
-          when clean $ do
-            let plan = WorldSupportPlan (worldHeaderPolicy basis) support
-            plan `seq` writeIORef output (Just plan)
-stageWorldSupport _ _ _ = pure ()
+          && all absent omitted) $ do
+        support <- sequence <$> mapM detach members
+        forM_ support $ \rows -> do
+          let selected = SelectedWorldSupport (worldHeaderPolicy basis) owners rows selectedHomes
+          selected `seq` writeIORef output (Just selected)
+stageWorldSupport _ _ _ _ = pure ()
 
--- Only the committed HOME set can be offered. The policy binds the entire
--- ordered namespace, including boot partners and prior negative lookups.
--- Reissue every summary in the receiving unit and compare ordered HOME edges.
-rebuildWorldSupport :: String -> Maybe WorldSourceHeaders -> [ModuleName] -> Ghc (Maybe ModuleGraph)
-rebuildWorldSupport prefix (Just basis) excluded
-  | Just (WorldSupportAttempt required (Just (WorldSupportPlan issued rows)) _) <- worldSupportAttempt basis
+-- Source, package configuration and all negative HOME lookups are sealed by
+-- the same closed worker policy. Only locations depend on the new operation.
+selectedWorldGraph :: Maybe WorldSourceHeaders -> [ModuleName] -> Ghc (Maybe ModuleGraph)
+selectedWorldGraph (Just basis) excluded
+  | Just (WorldSupportAttempt _ required (Just (SelectedWorldSupport issued owners rows _)) _) <- worldSupportAttempt basis
   , issued == worldHeaderPolicy basis
   , let WorldDependencyPolicy _ _ _ domain = issued
   , WS.sourceDomain (worldNamespace basis) == domain
   , isJust (worldHeaderTable basis)
-  , let owners = Set.fromList [moduleName owner | WorldSupportNode owner _ _ _ <- rows]
   , all (`Set.member` owners) required, all (`Set.notMember` owners) excluded = do
       env <- getSession
-      let inputs = worldGraph prefix basis
-      restored <- liftIO $ forM rows $ \(WorldSupportNode owner path hash children) -> do
-        current <- WG.rebuildWorldSourceSummary inputs env (moduleName owner) NotBoot
-        pure $ do
-          summary <- current
-          guard (ms_mod summary == owner && ml_hs_file (ms_location summary) == Just path
-            && ms_hs_hash summary == hash && null (ms_srcimps summary))
-          pure (summary,children)
-      pure $ do
-        summaries <- sequence restored
-        let keys = Map.fromList [(ms_mod_name summary,mkNodeKey (ModuleNode [] summary)) | (summary,_) <- summaries]
-            members = Set.fromList (Map.elems keys)
-            attach (summary,children) = do
-              edges <- traverse (`Map.lookup` keys) children
-              guard (filter (`Set.member` members) (sourceImportNodeKeys summary) == edges)
-              pure (ModuleNode edges summary)
-        mkModuleGraph <$> traverse attach summaries
-rebuildWorldSupport _ _ _ = pure Nothing
+      pure $ Just $ mkModuleGraph [ModuleNode edges (WG.bindWorldSummary env summary)
+        | WorldSupportNode edges summary <- rows]
+selectedWorldGraph _ _ = pure Nothing
 
 wholeGraphDiagnostics :: DynFlags -> Bool
 wholeGraphDiagnostics flags = wopt Opt_WarnMissingHomeModules flags || wopt Opt_WarnUnusedPackages flags
@@ -3839,7 +3831,29 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   operandInputs <- either (liftIO . throwIO) pure
     (mergeHydratedInterfaceClosures [priorInputs,hydratedExactInputs operandOwner])
   setSession withOperand
-  declarationInputs <- liftIO (hydrateWorldDeclarationInputs reader operandInputs withOperand facts)
+  headerPolicy <- liftIO (worldDependencyPolicy universe facts)
+  disabled <- liftIO sourceReuseDisabledForRequest
+  let requests = moduleImportRequests parsedDemand
+      hasSource name = case WS.lookupModule namespace (moduleNameString name) False of
+        WS.Present _ -> True
+        _ -> False
+      physicalImports = [name | (name,_,_) <- requests, hasSource name]
+  supportAttempt <- case operation of
+    WorldCellSource _ _ (WorldCellPrefix 0 EmptyPrefixHomes graph Nothing _ _ _ _) _ _ _
+      | not disabled, isNothing operand, null (mgModSummaries' graph), all (\(_,_,boot) -> boot == NotBoot) requests -> liftIO $ do
+          WorldPreparedModules _ _ _ _ previous <- readIORef preparedRef
+          Just . WorldSupportAttempt (universeBoot universe) physicalImports previous <$> newIORef Nothing
+    _ -> pure Nothing
+  -- Lend the immutable allocations before the first declaration can tie a
+  -- different knot. Hydration selects only overlaps from the receiving TYPE
+  -- closure. The offer itself installs no HOME and grants no lexical access.
+  initialInputs <- liftIO $ case supportAttempt of
+    Just (WorldSupportAttempt _ _ (Just (SelectedWorldSupport issued owners _ (Just homes))) _)
+      | issued == headerPolicy -> do
+          emitCount timing "world.cell.committed_qualification_homes" (toInteger (Set.size owners))
+          pure homes
+    _ -> pure operandInputs
+  declarationInputs <- liftIO (hydrateWorldDeclarationInputs reader initialInputs withOperand facts)
   (current,privateInputs,verifiedDeclarations) <- either (\reason -> liftIO $ do
     emitWorldAcquisitionRejection "world declaration type input" path reason
     traceStageIO "declaration-inputs-refused" [("detail", LogText reason)]
@@ -3862,8 +3876,6 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   traceStage "declaration-inputs-propagated" []
   capturedRequests <- either (liftIO . fail) pure
     (capturedImportIntents (moduleDemandCapturedImports parsedDemand))
-  headerPolicy <- liftIO (worldDependencyPolicy universe facts)
-  disabled <- liftIO sourceReuseDisabledForRequest
   let sourceInputs = WorldSourceHeaders namespace (if disabled then Nothing else Just headers) Nothing headerPolicy
         (servicePackageSource (universePackageAssociation universe))
   pendingImports <- withHeldWorldSourceRefusal $ liftIO
@@ -3874,17 +3886,6 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
     WorldCellSource _ _ prefix _ _ _ -> worldCellPrefixLexicalOwners current prefix
     WorldObservationSource {} -> pure (WorldPrefixLexicalOwners Map.empty)
   setSession current
-  let requests = moduleImportRequests parsedDemand
-      hasSource name = case WS.lookupModule namespace (moduleNameString name) False of
-        WS.Present _ -> True
-        _ -> False
-      physicalImports = [name | (name,_,_) <- requests, hasSource name]
-  supportAttempt <- case operation of
-    WorldCellSource _ _ (WorldCellPrefix 0 EmptyPrefixHomes graph Nothing _ _ _ _) _ _ _
-      | isNothing operand, null (mgModSummaries' graph), all (\(_,_,boot) -> boot == NotBoot) requests -> liftIO $ do
-          WorldPreparedModules _ _ _ _ previous <- readIORef preparedRef
-          Just . WorldSupportAttempt physicalImports previous <$> newIORef Nothing
-    _ -> pure Nothing
   let headerTable = sourceInputs {worldSupportAttempt=supportAttempt}
   importBasis <- qualifyWorldImportSources accumulated headerTable Nothing
     (WorldImportBasis (stageImportTypeInputs pendingImports)
@@ -6844,7 +6845,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               case qualified of
                 Just graph -> pure (Just graph)
                 Nothing | null (worldImportEntries (wsibImports inputs)), null excluded ->
-                  rebuildWorldSupport prefix headerBasis excluded
+                  selectedWorldGraph headerBasis excluded
                 _ -> pure Nothing
           _ -> pure Nothing
     physicalGraph <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ case held of
@@ -6878,7 +6879,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     modGraphDownsweep <- timeDetailPhase timing "ghc_setup" "source_locations" $
       stabilizeSourceLocations (capturedSource variant) physicalGraph
     targetOwner <- liftIO (targetModuleFor variant modGraphDownsweep path)
-    liftIO (stageWorldSupport headerBasis targetOwner modGraphDownsweep)
+    liftIO (stageWorldSupport headerBasis (pvWorldSources variant) targetOwner modGraphDownsweep)
     targetSummary <- case [summary | ModuleNode _ summary <- mgModSummaries' modGraphDownsweep
         , ms_mod summary == targetOwner, ms_hsc_src summary == HsSrcFile] of
       [summary] -> pure summary
@@ -12477,6 +12478,7 @@ data ValidatedOriginalSources = ValidatedOriginalSources
   , validatedOriginalSourceModules :: Map.Map (String,String) ValidatedSourceModule
   , validatedOriginalInputs :: HydratedExactInterfaces
   , validatedOriginalArtifacts :: [ExactIfaceArtifact]
+  , validatedReusableHomes :: !(Maybe HydratedInterfaceClosure)
   }
 
 sourceReuseDisabledForRequest :: IO Bool
@@ -12585,7 +12587,7 @@ validateCanonicalSourceInputsWithViews interfaceViews
     Just inputs -> do
       setTargets []
       offered <- if wholeGraphDiagnostics (hsc_dflags initial) then pure Nothing
-        else rebuildWorldSupport prefix headers excluded
+        else selectedWorldGraph headers excluded
       case offered of
         Just graph
           | let actual = [(ownerKey (ms_mod summary),ml_hs_file (ms_location summary))
@@ -12636,7 +12638,24 @@ validateCanonicalSourceInputsWithViews interfaceViews
         , Map.member (unit,moduleNameString (unLoc name)) originals]
   selectedInputs <- either (liftIO . throwIO) pure
     (selectCapturedInterfaceOwners captured (Set.toAscList (selected `Set.union` selectedImports)))
-  hydratedInputs <- liftIO (hydrateInterfaceInputs sourceEnvironment selectedInputs)
+  -- GHC's lazy ModDetails close over the environment in which the knot is
+  -- tied. Only a complete, standalone selection can use the graph-free boot
+  -- context. Rebind the issued homes to this qualification's private Finder.
+  (hydratedInputs,reusableHomes) <- liftIO $ case headers >>= worldSupportAttempt of
+    Just (WorldSupportAttempt (CompilerBootContext boot finderFacts) _ _ _)
+      | Map.keysSet proofs == selected
+      , let selectedNames = Set.map (mkModuleName . snd) selected
+      , all (\name -> isNothing (lookupHpt (hsc_HPT sourceEnvironment) name)) selectedNames
+      , all (\entry -> let (artifact,_) = verifiedExactInterface entry
+                       in (exactUnit artifact,exactModule artifact) `Set.member` selected)
+          (verifiedInterfaceProducts selectedInputs) -> do
+          closed <- forkExactContextWithPackageFacts finderFacts boot
+          tied <- hydrateInterfaceInputs closed selectedInputs
+          restored <- restoreHydratedInterfaceEnvironment tied sourceEnvironment
+          pure (restored,Just (hydratedExactInputs tied))
+    _ -> do
+      scoped <- hydrateInterfaceInputs sourceEnvironment selectedInputs
+      pure (scoped,Nothing)
   let env = hydratedExactEnvironment hydratedInputs
   setSession env
   -- Fresh downsweep excludes admitted source-less owners. Restore only those
@@ -12740,7 +12759,7 @@ validateCanonicalSourceInputsWithViews interfaceViews
   let clean = env {hsc_FC=hsc_FC initial,hsc_targets=hsc_targets initial,hsc_mod_graph=hsc_mod_graph initial}
   closedInputs <- liftIO (restoreHydratedInterfaceEnvironment hydratedInputs clean)
   setSession (hydratedExactEnvironment closedInputs)
-  pure (ValidatedOriginalSources graph current exactImports sourceImports closedInputs inputArtifacts,selected)
+  pure (ValidatedOriginalSources graph current exactImports sourceImports closedInputs inputArtifacts reusableHomes,selected)
 
 
 planExactExecutionLoad

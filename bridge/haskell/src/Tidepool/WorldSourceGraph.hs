@@ -4,7 +4,8 @@
 module Tidepool.WorldSourceGraph
   ( WorldSourceGraph(..), WorldSourceHeaders, newWorldSourceHeaders, worldHeaderCount
   , cleanWorldSourceSummary, homeSourceCoordinate
-  , clearWorldSearch, installWorldFinder, loadWorldSourceGraph, rebuildWorldSourceSummary
+  , clearWorldSearch, installWorldFinder, loadWorldSourceGraph
+  , WorldSummary, detachWorldSummary, bindWorldSummary
   , installWorldDriverGraph
   ) where
 
@@ -18,7 +19,7 @@ import qualified Data.Set as Set
 import Data.Word (Word64)
 import GHC (Ghc, getSession, setSession)
 import GHC.Data.OsPath (unsafeEncodeUtf)
-import GHC.Data.StringBuffer (stringBufferFromByteString)
+import GHC.Data.StringBuffer (StringBuffer, stringBufferFromByteString)
 import GHC.Driver.Config.Diagnostic (initDiagOpts, initPrintConfig)
 import GHC.Driver.Config.Finder (initFinderOpts)
 import GHC.Driver.Config.Parser (initParserOpts)
@@ -157,26 +158,60 @@ homeSourceCoordinate owner path = unitString (moduleUnit owner) </>
   map (\c -> if c == '.' then pathSeparator else c) (moduleNameString (moduleName owner))
     ++ takeExtension path
 
--- A selective warm graph can ask for one validated header without committing
--- to a graph walk. An unobserved or warning-bearing header needs a normal load.
-rebuildWorldSourceSummary :: WorldSourceGraph -> HscEnv -> ModuleName -> IsBootInterface
-  -> IO (Maybe ModSummary)
-rebuildWorldSourceSummary inputs env name boot =
-  resolveWorldSource inputs name boot >>= maybe (pure Nothing) (summaryFor True inputs env name boot)
+-- A clean FileArgs result belongs to the fixed worker and captured source
+-- generation. Keep resolved imports without the issuing session, its Finder,
+-- a parsed module or any of the three per-operation output paths.
+data WorldSummary = WorldSummary !Module !FilePath !Fingerprint !BS.ByteString !DynFlags
+  ![(PkgQual, Located ModuleName)] !Bool
 
-summaryFor :: Bool -> WorldSourceGraph -> HscEnv -> ModuleName -> IsBootInterface
-  -> (FilePath, BS.ByteString, Fingerprint) -> IO (Maybe ModSummary)
-summaryFor warmOnly inputs env name boot (path,bytes,fingerprint) = do
+detachWorldSummary :: WorldSourceHeaders -> ModSummary -> IO (Maybe WorldSummary)
+detachWorldSummary headers@(WorldSourceHeaders table) summary = do
+  clean <- cleanWorldSourceSummary headers summary
+  current <- readIORef table
+  pure $ if clean then detach current else Nothing
+  where
+    detach current = do
+      path <- ml_hs_file (ms_location summary)
+      header <- Map.lookup path current
+      let flags = (ms_hspp_opts summary) {hiDir=Nothing, objectDir=Nothing, stubDir=Nothing}
+          imports = ms_textual_imps summary
+          evaluated = foldr (\(qualifier,name) rest -> qualifier `seq` name `seq` rest) () imports
+      if ms_hsc_src summary == HsSrcFile && null (ms_srcimps summary)
+          && null (importPaths flags) && workingDirectory flags == Nothing
+        then evaluated `seq` pure $! WorldSummary (ms_mod summary) path (ms_hs_hash summary) (headerBytes header)
+          flags imports (ms_ghc_prim_import summary)
+        else Nothing
+
+bindWorldSummary :: HscEnv -> WorldSummary -> ModSummary
+bindWorldSummary env (WorldSummary owner path fingerprint bytes flags imports prim) =
+  capturedSummary env owner NotBoot path fingerprint bytes effective [] imports prim
+  where
+    current = hsc_dflags env
+    effective = flags {hiDir=hiDir current, objectDir=objectDir current, stubDir=stubDir current}
+
+-- The fingerprint covers the complete original bytes, including any BOM.
+sourceBuffer :: BS.ByteString -> StringBuffer
+sourceBuffer bytes = stringBufferFromByteString $
+  if BS.pack [0xef,0xbb,0xbf] `BS.isPrefixOf` bytes then BS.drop 3 bytes else bytes
+
+capturedSummary :: HscEnv -> Module -> IsBootInterface -> FilePath -> Fingerprint -> BS.ByteString
+  -> DynFlags -> [(PkgQual,Located ModuleName)] -> [(PkgQual,Located ModuleName)] -> Bool -> ModSummary
+capturedSummary env owner boot path fingerprint bytes effective sources imports prim = ModSummary
+  { ms_mod=owner,ms_hsc_src=if boot == IsBoot then HsBootFile else HsSrcFile
+  , ms_location=locationFor env (moduleName owner) boot path,ms_hs_hash=fingerprint
+  , ms_obj_date=Nothing,ms_dyn_obj_date=Nothing,ms_iface_date=Nothing,ms_hie_date=Nothing
+  , ms_srcimps=sources,ms_textual_imps=imports,ms_ghc_prim_import=prim,ms_parsed_mod=Nothing
+  , ms_hspp_file=homeSourceCoordinate owner path,ms_hspp_opts=effective,ms_hspp_buf=Just (sourceBuffer bytes) }
+
+summaryFor :: WorldSourceGraph -> HscEnv -> ModuleName -> IsBootInterface
+  -> (FilePath, BS.ByteString, Fingerprint) -> IO ModSummary
+summaryFor inputs env name boot (path,bytes,fingerprint) = do
   let home = hsc_home_unit env
       owner = mkModule (homeUnitAsUnit home) name
       flags = (hsc_dflags env) {dumpPrefix=dropExtension path ++ "."}
       parser = initParserOpts flags
       logical = homeSourceCoordinate owner path
-      -- hGetStringBuffer skips an initial UTF-8 BOM. The source fingerprint
-      -- remains the digest of the complete original file.
-      raw | BS.pack [0xef,0xbb,0xbf] `BS.isPrefixOf` bytes = BS.drop 3 bytes
-          | otherwise = bytes
-      buffer = stringBufferFromByteString raw
+      buffer = sourceBuffer bytes
       valid header = owner == headerOwner header && fingerprint == headerFingerprint header
         && bytes == headerBytes header && optionPolicy flags == headerOptionPolicy header
       lookupHeader (WorldSourceHeaders table) = Map.lookup path <$> readIORef table
@@ -184,64 +219,57 @@ summaryFor warmOnly inputs env name boot (path,bytes,fingerprint) = do
     (fail "captured source summary has an open HOME search path")
   prior <- maybe (pure Nothing) lookupHeader (worldSourceHeaders inputs)
   let seed = prior >>= \header -> if valid header then Just header else Nothing
-  case seed of
-    Nothing | warmOnly -> pure Nothing
-    _ -> do
-      checkWorldSourceFlags inputs path flags flags
-      let (parserMessages,options) = case seed of
-            Just header -> (mempty,headerOptions header)
-            Nothing -> getOptions parser buffer logical
-      (effective0,unhandled,flagMessages) <- parseDynamicFilePragma flags options
-        `finally` setUnsafeGlobalDynFlags (hsc_dflags env)
-      checkProcessArgsResult unhandled
-      checkWorldSourceFlags inputs path flags effective0
-      let effective = gopt_unset effective0 Opt_DiagnosticsShowCaret
-          clean = isEmptyMessages parserMessages && isEmptyMessages flagMessages
-          parserOptions = initParserOpts effective
-          prelude = xopt LangExt.ImplicitPrelude effective
-          reuse = case seed of
-            Just header | clean && importPolicy effective == headerImportPolicy header ->
-              Just (headerImports header)
-            _ -> Nothing
-      when (takeExtension path `notElem` [".hs",".hs-boot",".hsig"]
-          || xopt LangExt.Cpp effective || gopt Opt_Pp effective)
-        (fail "captured source requires an unsupported preprocessor")
-      unless clean $ forM_ (worldSourceHeaders inputs) $ \(WorldSourceHeaders table) ->
-        modifyIORef' table (Map.delete path)
-      case reuse of
-        Nothing | warmOnly -> pure Nothing
-        _ -> do
-          let printMessages = printOrThrowDiagnostics (hsc_logger env)
-                (initPrintConfig effective) (initDiagOpts effective)
-          printMessages (GhcPsMessage <$> parserMessages)
-          printMessages (GhcDriverMessage <$> flagMessages)
-          (sourceImports,ordinaryImports,prim,event) <- case reuse of
-            Just (sources,ordinary,prim) -> pure (sources,ordinary,prim,"reused")
-            Nothing -> do
-              (sources,ordinary,prim,parsed) <- getImports parserOptions prelude buffer logical logical
-                >>= either (throwErrors . fmap GhcDriverMessage . mkMessages
-                      . fmap mkDriverPsHeaderMessage . getMessages) pure
-              unless (unLoc parsed == name) $ throwOneError (mkPlainErrorMsgEnvelope
-                (getLoc parsed) (GhcDriverMessage (DriverFileModuleNameMismatch (unLoc parsed) name)))
-              when (takeExtension path == ".hsig") $ throwOneError (mkPlainErrorMsgEnvelope
-                (getLoc parsed) (GhcDriverMessage (DriverUnexpectedSignature name
-                  (checkBuildingCabalPackage effective) (homeUnitInstantiations home))))
-              when clean $ forM_ (worldSourceHeaders inputs) $ \(WorldSourceHeaders table) ->
-                modifyIORef' table (Map.insert path (Header owner fingerprint bytes (optionPolicy flags)
-                  options (importPolicy effective) (sources,ordinary,prim)))
-              pure (sources,ordinary,prim,"parsed")
-          timing <- readTimingEnabled
-          emitCount timing (worldHeaderPrefix inputs ++ event ++ "." ++ unitString (moduleUnit owner)
-            ++ ":" ++ moduleNameString name) 1
-          let resolve (qualifier,located) =
-                (renameRawPkgQual (hsc_unit_env env) (unLoc located) qualifier,located)
-          pure (Just ModSummary
-            { ms_mod=owner,ms_hsc_src=if boot == IsBoot then HsBootFile else HsSrcFile
-            , ms_location=locationFor env name boot path,ms_hs_hash=fingerprint
-            , ms_obj_date=Nothing,ms_dyn_obj_date=Nothing,ms_iface_date=Nothing,ms_hie_date=Nothing
-            , ms_srcimps=map resolve sourceImports,ms_textual_imps=map resolve ordinaryImports
-            , ms_ghc_prim_import=prim,ms_parsed_mod=Nothing,ms_hspp_file=logical
-            , ms_hspp_opts=effective,ms_hspp_buf=Just buffer })
+  checkWorldSourceFlags inputs path flags flags
+  let responseFile ('@':_) = True
+      responseFile _ = False
+      (parserMessages,options) = case seed of
+        Just header -> (mempty,headerOptions header)
+        Nothing -> getOptions parser buffer logical
+  -- GHC expands @files against the process CWD, outside the sealed sources.
+  when (any (responseFile . unLoc) options) (fail "captured source requires an external options file")
+  (effective0,unhandled,flagMessages) <- parseDynamicFilePragma flags options
+    `finally` setUnsafeGlobalDynFlags (hsc_dflags env)
+  checkProcessArgsResult unhandled
+  checkWorldSourceFlags inputs path flags effective0
+  let effective = gopt_unset effective0 Opt_DiagnosticsShowCaret
+      clean = isEmptyMessages parserMessages && isEmptyMessages flagMessages
+      parserOptions = initParserOpts effective
+      prelude = xopt LangExt.ImplicitPrelude effective
+      reuse = case seed of
+        Just header | clean && importPolicy effective == headerImportPolicy header ->
+          Just (headerImports header)
+        _ -> Nothing
+  when (takeExtension path `notElem` [".hs",".hs-boot",".hsig"]
+      || xopt LangExt.Cpp effective || gopt Opt_Pp effective)
+    (fail "captured source requires an unsupported preprocessor")
+  unless clean $ forM_ (worldSourceHeaders inputs) $ \(WorldSourceHeaders table) ->
+    modifyIORef' table (Map.delete path)
+  let printMessages = printOrThrowDiagnostics (hsc_logger env)
+        (initPrintConfig effective) (initDiagOpts effective)
+  printMessages (GhcPsMessage <$> parserMessages)
+  printMessages (GhcDriverMessage <$> flagMessages)
+  (sourceImports,ordinaryImports,prim,event) <- case reuse of
+    Just (sources,ordinary,prim) -> pure (sources,ordinary,prim,"reused")
+    Nothing -> do
+      (sources,ordinary,prim,parsed) <- getImports parserOptions prelude buffer logical logical
+        >>= either (throwErrors . fmap GhcDriverMessage . mkMessages
+              . fmap mkDriverPsHeaderMessage . getMessages) pure
+      unless (unLoc parsed == name) $ throwOneError (mkPlainErrorMsgEnvelope
+        (getLoc parsed) (GhcDriverMessage (DriverFileModuleNameMismatch (unLoc parsed) name)))
+      when (takeExtension path == ".hsig") $ throwOneError (mkPlainErrorMsgEnvelope
+        (getLoc parsed) (GhcDriverMessage (DriverUnexpectedSignature name
+          (checkBuildingCabalPackage effective) (homeUnitInstantiations home))))
+      when clean $ forM_ (worldSourceHeaders inputs) $ \(WorldSourceHeaders table) ->
+        modifyIORef' table (Map.insert path (Header owner fingerprint bytes (optionPolicy flags)
+          options (importPolicy effective) (sources,ordinary,prim)))
+      pure (sources,ordinary,prim,"parsed")
+  timing <- readTimingEnabled
+  emitCount timing (worldHeaderPrefix inputs ++ event ++ "." ++ unitString (moduleUnit owner)
+    ++ ":" ++ moduleNameString name) 1
+  let resolve (qualifier,located) =
+        (renameRawPkgQual (hsc_unit_env env) (unLoc located) qualifier,located)
+  pure (capturedSummary env owner boot path fingerprint bytes effective
+    (map resolve sourceImports) (map resolve ordinaryImports) prim)
 
 homeDependencies :: HscEnv -> Set.Set ModuleName -> ModSummary -> [(ModuleName,IsBootInterface)]
 homeDependencies env excluded summary =
@@ -319,8 +347,7 @@ loadWorldSourceGraph inputs excluded roots driver = do
               case source of
                 Nothing -> walk seen reached rest
                 Just entry -> do
-                  summary <- summaryFor False inputs env name boot entry >>= maybe
-                    (fail "captured source header was not admitted") pure
+                  summary <- summaryFor inputs env name boot entry
                   register summary
                   let partner = (name,if boot == NotBoot then IsBoot else NotBoot)
                   walk seen (Map.insert next summary reached) (partner : dependencies summary ++ rest)

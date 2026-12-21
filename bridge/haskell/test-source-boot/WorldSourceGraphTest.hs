@@ -6,7 +6,7 @@ import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
 import GHC (GhcLink(NoLink), LoadHowMuch(LoadAllTargets), SuccessFlag(..), getSession
   , getSessionDynFlags, guessTarget, noBackend, runGhc, setSession, setSessionDynFlags, setTargets)
-import GHC.Driver.Env (hsc_dflags, hsc_home_unit, hsc_mod_graph)
+import GHC.Driver.Env (hscSetFlags, hsc_dflags, hsc_home_unit, hsc_mod_graph)
 import GHC.Driver.Make (load')
 import GHC.Driver.Session (DynFlags(..))
 import GHC.Types.Error (mkUnknownDiagnostic)
@@ -69,9 +69,24 @@ worldCapturedSourceGraph = withScratch $ \root -> do
         (fail "captured graph differs from GHC's physical source selection")
       count <- worldHeaderCount headers
       unless (count == 4 && null (importPaths (hsc_dflags env))) (fail "open or incomplete World source graph")
-      rebuilt <- rebuildWorldSourceSummary inputs env rootName NotBoot
-      unless (maybe False ((== "main/A.hs") . ms_hspp_file) rebuilt)
-        (fail "captured source lost its stable parser coordinate")
+      let selected name = case [summary | ModuleNode _ summary <- mgModSummaries' warm
+                            , ms_mod_name summary == name] of
+            [summary] -> pure summary
+            _ -> fail "expected one ordinary captured summary"
+      importer <- selected rootName
+      detachedImporter <- detachWorldSummary headers importer
+      case detachedImporter of
+        Nothing | ms_hspp_file importer == "main/A.hs" -> pure ()
+        _ -> fail "captured SOURCE importer lost its parser coordinate or became reusable"
+      leaf <- selected (mkModuleName "Data.Maybe")
+      detached <- detachWorldSummary headers leaf >>= maybe (fail "captured leaf refused") pure
+      let directory = Just (root </> "another-operation")
+          flags = (hsc_dflags env) {hiDir=directory,objectDir=directory,stubDir=directory}
+          rebound = bindWorldSummary (hscSetFlags flags env) detached
+          effective = ms_hspp_opts rebound
+      unless (ms_hspp_file rebound == "main/Data/Maybe.hs" && ms_hs_hash rebound == ms_hs_hash leaf
+          && all (== directory) [hiDir effective,objectDir effective,stubDir effective])
+        (fail "retained leaf lost its source or aliased the previous output directory")
       let home = hsc_home_unit env
       shadow <- findImportedModule env (mkModuleName "Data.Maybe") NoPkgQual
       package <- findImportedModule env (mkModuleName "Data.List") NoPkgQual
