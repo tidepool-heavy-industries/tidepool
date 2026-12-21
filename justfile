@@ -72,6 +72,9 @@ probe-opacity-check:
 verify:
     python3 scripts/native-workflow.py --profile {{quote(native_profile)}} verify
 
+test-compiler-reports:
+    bash scripts/buck2-run.sh test --local-only -c remote.enabled=false -c {{quote("tidepool.profile=" + native_profile)}} //scripts:compiler_reuse_report_tests
+
 test-toolchain-scripts:
     bash scripts/buck2-run.sh test --local-only -c remote.enabled=false -c {{quote("tidepool.profile=" + native_profile)}} //scripts:toolchain_script_tests
 

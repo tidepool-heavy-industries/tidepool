@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from hashlib import sha256
 from pathlib import Path
 import tempfile
@@ -65,6 +66,128 @@ def stage(directory, split, transfer=False, source=A):
               (("pkg", "B", "path", "seal"),), witnesses, final, (), coordinates, (), (), *tail)
     (directory / "certified-products.cbor").write_bytes(cbor(("TPCERT", 15 if split else 14, fields)))
     return directory
+
+
+class ExecutionDemandTests(unittest.TestCase):
+    def test_recursive_local_roots_and_external_edges_have_distinct_closures(self):
+        def symbol(name):
+            return ("home", "M", "value", name, (1, "Record"))
+
+        def edge(name, ordinal, *, item=False):
+            identity = support.receipt_symbol(symbol(name))
+            owner = ("source", "home", "M", None, ordinal)
+            use = (symbol(name), (), (), False, (0,))
+            return use, (identity, (), (), False, owner + ((identity,) if item else ()))
+
+        def group(names, *edges):
+            binders = tuple(support.receipt_symbol(symbol(name)) for name in names)
+            return support.Group(binders, tuple(e[0] for e in edges), tuple(e[1] for e in edges),
+                                 1, "digest", (("ctor", 1),), 3)
+
+        entry, child, sibling = (("home", "M", i) for i in (3, 9, 12))
+        groups = {
+            entry: group(["x", "y"], edge("z", 9)),
+            child: group(["z"], edge("z", 9)),
+            sibling: group(["unused"]),
+        }
+        self.assertEqual(support.shape_counts(groups, {child, entry}),
+                         {"constructor_rows": 2, "distinct_constructor_rows": 1, "type_nodes": 6})
+        uses, refs = zip(edge("z", 9, item=True), edge("z", 9, item=True))
+        bindings = ((1, ((symbol("x"), (0, ())), (symbol("y"), (1, ())))),
+                    (0, (symbol("unused"), (2, ()))))
+        self.assertEqual(support.home_demand(groups, uses, refs, {}, bindings, 0),
+                         ({child}, {entry, sibling}, set(groups), entry, {entry, child}))
+        groups[child] = group(["z"], edge("x", 3))
+        self.assertEqual(support.home_demand(groups, uses, refs, {}, bindings, 0)[0], {child, entry})
+        groups[child] = group(["z"], edge("x", 12))
+        with self.assertRaisesRegex(ValueError, "misdirected"):
+            support.home_demand(groups, uses, refs, {}, bindings, 0)
+        with self.assertRaisesRegex(ValueError, "retained"):
+            support.home_demand(groups, (uses[0][:4] + ((1, 7),),), refs[:1], {}, bindings, 0)
+
+    def test_package_occurrences_follow_reachable_groups_and_stage_local_indices(self):
+        def links(*children):
+            return tuple(("local", i) for i in children)
+
+        rows = tuple((i, b"", "p", "M", b"", b"", links(*children))
+                     for i, children in enumerate([(1, 1), (0,), (), ()]))
+        home = ((("entry", "u", "A", 3), links(2)), (("entry", "u", "A", 5), links(3)))
+        stage_links = (5, b"s", rows, (("entry", links(0)),), home, (), ())
+        item = (3, b"s", b"p", "entry", links(0), home, ())
+        self.assertEqual(support.package_closure(stage_links, item, {("u", "A", 3)}), [0, 1, 2])
+        with self.assertRaisesRegex(ValueError, "stage mismatch"):
+            support.package_closure(stage_links, (3, b"t", *item[2:]), set())
+        payload = (2, tuple(row[1:] for row in rows), *stage_links[3:])
+        digest = sha256(support.commitment_cbor(payload)).digest()
+        support.check_package_stage((5, digest, rows, *stage_links[3:]))
+        replaced = (rows[0][:-1] + ((),), *rows[1:])
+        with self.assertRaisesRegex(ValueError, "commitment"):
+            support.check_package_stage((5, digest, replaced, *stage_links[3:]))
+        bad = rows[0][:-1] + (links(-1),)
+        with self.assertRaisesRegex(ValueError, "ordinal"):
+            support.package_closure((5, b"s", (bad,), *stage_links[3:]), item, set())
+
+    def test_full_and_delta_packs_require_exact_transfers_and_item_commitments(self):
+        symbol = ("u", "A", "value", "x", (0,))
+        identity = ("u", "A", "value", "x", None)
+        group = cbor(("TPGRP", 2, 0, (symbol,), *((),) * 11, (2, (), ()), (), (), ()))
+        body = cbor(("TPMOD", 1, (("u", "A", b"", (group,)),)))
+        manifest = cbor(("TPMODMAN", 1, (("u", "A", len(body), sha256(body).digest()),)))
+        global_ = (symbol, (), (), 0, (0,))
+        bindings = ((0, (symbol, (0, ()))),)
+        program = cbor(("TPSTG", 19, *((),) * 5, (global_,), (), (), (), bindings, 0, (), (), (), ()))
+        item_ref = (identity, (), (), 0, ("source", "u", "A", None, 0, identity))
+        # Independent canonical encoding of (2, (), (("entry", ()),), (), (), ()).
+        digest = sha256(bytes.fromhex("860280818265656e74727980808080")).digest()
+        selection = (3, digest, sha256(program).digest(), "entry", (), (), ())
+        with tempfile.TemporaryDirectory() as temp:
+            paths = []
+            for name, blobs in [("cold", (body,)), ("warm", ())]:
+                path = Path(temp) / name / "stage-0"
+                item = path.parent / "item-0"
+                path.mkdir(parents=True)
+                item.mkdir()
+                paths.append(path)
+                (path / "module-product-manifest.cbor").write_bytes(manifest)
+                (path / "module-product-pack.cbor").write_bytes(cbor(("TPMODPACK", 1, blobs)))
+                (path / "dependencies.json").write_bytes(b"{}")
+                (path / "module-package-imports.cbor").write_bytes(
+                    cbor(("TPPKGBUNDLES", 1, (("u", "A", b""),))))
+                seals = sha256(manifest).hexdigest(), sha256(b"{}").hexdigest()
+                fields = ("segment-originals-manifest", sha256(manifest).digest(),
+                          (module("A", seals, ()),), (), (),
+                          ("tidepool-ghc-finalized-module-v2", (), (), ()), (), (), (),
+                          (5, digest, (), (("entry", ()),), (), (), ()))
+                (path / "certified-products.cbor").write_bytes(cbor(("TPCERT", 14, fields)))
+                (item / "__prepared.prepared.cbor").write_bytes(program)
+                (item / "certified-products.cbor").write_bytes(cbor(
+                    ("TPCERT", 14, ("segment-item", (item_ref,), (), selection))))
+            cold, warm = support.report(paths, demand=True)["stages"]
+            self.assertEqual(cold["execution_demand"], warm["execution_demand"])
+            self.assertEqual(cold["execution_demand"]["projection_group_bytes"], len(group))
+            grants = Path(temp) / "stderr"
+
+            def grant(entry=True, product=sha256(body).digest()):
+                data = {"home": [["u", "A", 0, entry, list(product)]], "packages": []}
+                return "resident-integer-grants " + json.dumps(data) + "\n"
+
+            row = grant()
+            grants.write_text(row * 2)
+            checked = support.report(paths, linked_trace=grants)["stages"]
+            self.assertEqual(checked[1]["execution_demand"]["linked_home"], 1)
+            for invalid in (grant(entry=False), grant(product=bytes(32))):
+                grants.write_text(row + invalid)
+                with self.assertRaisesRegex(ValueError, "disagree"):
+                    support.report(paths, linked_trace=grants)
+            grants.write_text(row)
+            with self.assertRaisesRegex(ValueError, "one integer grant"):
+                support.report(paths, linked_trace=grants)
+            with self.assertRaisesRegex(ValueError, "preceding singleton"):
+                support.report(paths[1:], demand=True)
+            (item / "__prepared.prepared.cbor").write_bytes(
+                cbor(("TPSTG", 19, *((),) * 15)))
+            with self.assertRaisesRegex(ValueError, "commitment"):
+                support.report(paths, demand=True)
 
 
 class WorldSupportTests(unittest.TestCase):

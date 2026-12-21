@@ -2904,8 +2904,53 @@ fn guarded_integer_capture_rejects_wrong_native_result() {
     );
 }
 
+// Only the bounded diagnostic capture emits grants. Keep the timing series
+// free of per-occurrence traversal and serialization.
+fn report_integer_grants(program: &tidepool_toolchain::checked_cell::CellProgram) {
+    use tidepool_toolchain::linked_native::NativeCodeGrant;
+
+    let mut targets = program
+        .items()
+        .iter()
+        .filter_map(|item| item.native_products());
+    let target = targets.next().unwrap().linked_native_target().unwrap();
+    assert!(targets.next().is_none());
+    let mut home = Vec::new();
+    let mut packages = Vec::new();
+    for code in target.acquired() {
+        match code.grant() {
+            NativeCodeGrant::Home { binding, product } => {
+                let owner = product.owner();
+                home.push((
+                    owner.unit.clone(),
+                    owner.module.clone(),
+                    binding.original_ordinal,
+                    target.entry_occurrence() == Some(code.occurrence()),
+                    owner.product_sha256,
+                ));
+            }
+            NativeCodeGrant::Package {
+                stage_id,
+                occurrence,
+                ..
+            } => {
+                packages.push((*stage_id, occurrence));
+            }
+        }
+    }
+    assert_eq!(home.iter().filter(|row| row.3).count(), 1);
+    eprintln!(
+        "resident-integer-grants {}",
+        serde_json::json!({"home": home, "packages": packages})
+    );
+}
+
 /// Compiler/native attribution only; the packaged Engine/Store gate is separate.
-fn resident_capture_cells(count: usize, durable: bool) {
+fn resident_capture_cells(
+    count: usize,
+    durable: bool,
+    observe: fn(&tidepool_toolchain::checked_cell::CellProgram),
+) {
     tidepool_testing::eval_harness::require_extract();
     assert_ne!(
         std::env::var("TIDEPOOL_EXTRACT_NO_DAEMON").as_deref(),
@@ -2978,7 +3023,7 @@ fn resident_capture_cells(count: usize, durable: bool) {
     let warm_source = guarded_integer_capture_source("42", 42);
     let (warm_result, warm_capture) =
         with_cell_request_capture(&observer, "warmup", "warmup", &warm_source, || {
-            try_execute_cell_with_template_imports_expectation(
+            try_execute_cell_with_template_imports_expectation_observed(
                 &mut resident,
                 public,
                 &effects,
@@ -2991,6 +3036,7 @@ fn resident_capture_cells(count: usize, durable: bool) {
                 AuthorityChecks::Configured,
                 &SourceImports::new(),
                 Some(42),
+                observe,
             )
         });
     let warm_elapsed = warm_result.unwrap().0;
@@ -3024,7 +3070,7 @@ fn resident_capture_cells(count: usize, durable: bool) {
         let label = format!("resident_cell_{index}");
         let (result, captured) =
             with_cell_request_capture(&observer, "measured", &label, &source, || {
-                try_execute_cell_with_template_imports_expectation(
+                try_execute_cell_with_template_imports_expectation_observed(
                     &mut resident,
                     public,
                     &effects,
@@ -3037,6 +3083,7 @@ fn resident_capture_cells(count: usize, durable: bool) {
                     AuthorityChecks::Configured,
                     &SourceImports::new(),
                     Some(42),
+                    observe,
                 )
             });
         let elapsed = result.unwrap().0;
@@ -3070,13 +3117,13 @@ fn resident_capture_cells(count: usize, durable: bool) {
 #[test]
 #[ignore = "requires an admitted real resident compiler and 50 compiled capture cells"]
 fn resident_warm_capture_cells_50() {
-    resident_capture_cells(50, false);
+    resident_capture_cells(50, false, |_| {});
 }
 
 #[test]
 #[ignore = "requires an admitted real resident compiler for a bounded baseline"]
 fn resident_capture_cells_2_baseline() {
-    resident_capture_cells(2, false);
+    resident_capture_cells(2, false, report_integer_grants);
 }
 
 fn simple_cell_vertical(
@@ -4945,7 +4992,7 @@ mod durable_measurements {
     #[test]
     #[ignore = "requires an admitted real resident compiler and retains its durable workspace"]
     fn resident_durable_capture_cells_2_baseline() {
-        resident_capture_cells(2, true);
+        resident_capture_cells(2, true, |_| {});
     }
 
     #[test]

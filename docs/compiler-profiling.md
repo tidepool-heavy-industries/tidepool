@@ -480,6 +480,15 @@ still requires current package and selection validation.
 `OriginalNativeProductByteCopy` counts the bytes copied when
 issuing new Originals. A stable support seal alone establishes none of these hits.
 
+For the private two-cell integer diagnostic, follow the
+[execution demand comparison](../plans/resident-execution/evidence.md).
+`--execution-demand` distinguishes external HOME imports, target-local
+definitions and the checked entry. `--linked-trace` checks the predicted
+HOME coordinates, entry and package occurrences against actual Rust grants
+in the same run. The shape counts describe group bodies only. A distinct
+constructor record is a complete wire row, independent of its issuing
+scope. Never use the diagnostic to authorize reuse.
+
 For each completed target compare `NativeTargetSelectedHomeGroup` with
 `NativeTargetLinkedHomeOccurrence` and `NativeTargetLinkedPackageOccurrence`.
 The first counts selected HOME bindings. The latter two count the transitive

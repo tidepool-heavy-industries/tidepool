@@ -12,6 +12,7 @@ from collections import Counter
 from hashlib import sha256
 import json
 from pathlib import Path
+from typing import NamedTuple
 
 
 def decode(data):
@@ -151,6 +152,8 @@ class Stage:
             for row in support_table(directory, fields[10], backing):
                 support.append(row[1:3])
                 modules.append(row[:6] + digests + row[8:])
+        self.links = fields[9]
+        self.support = set(support)
         self.modules = index((r[1:3], r) for r in modules)
         if {k for k, r in self.modules.items() if r[0] != "cached"} != self.bodies.keys():
             raise ValueError("module inventory mismatch")
@@ -188,6 +191,260 @@ class Stage:
             "logical_singleton_bytes": sum(size for size, _ in self.bodies.values()),
             "pack_bytes": (directory / "module-product-pack.cbor").stat().st_size,
         }
+
+
+def receipt_symbol(symbol):
+    unit, module, namespace, name, parent = symbol
+    if parent == (0,):
+        return unit, module, namespace, name, None
+    if len(parent) == 2 and parent[0] == 1:
+        return unit, module, namespace, name, parent[1]
+    raise ValueError("invalid symbol parent")
+
+
+class Group(NamedTuple):
+    binders: tuple
+    globals: tuple
+    witnesses: tuple
+    size: int
+    digest: str
+    constructors: tuple
+    type_nodes: int
+
+
+def shape_counts(groups, keys):
+    """Equal wire records can still belong to different issuing scopes."""
+    constructors = Counter(row for key in keys for row in groups[key].constructors)
+    return {
+        "constructor_rows": sum(constructors.values()),
+        "distinct_constructor_rows": len(constructors),
+        "type_nodes": sum(groups[key].type_nodes for key in keys),
+    }
+
+
+def unpack_module(blob):
+    magic, version, (module,) = decode(blob)
+    if (magic, version) != ("TPMOD", 1):
+        raise ValueError("unsupported singleton")
+    unit, name, _, groups = module
+    rows = []
+    for raw in groups:
+        group = decode(raw)
+        if len(group) != 19 or group[:2] != ("TPGRP", 2):
+            raise ValueError("unsupported group")
+        ordinal, binders = group[2:4]
+        if type(ordinal) is not int or ordinal < 0 or not binders:
+            raise ValueError("invalid group header")
+        version, nodes, _ = group[15]
+        if version != 2:
+            raise ValueError("unsupported type graph")
+        rows.append((ordinal, Group(tuple(map(receipt_symbol, binders)), group[10], (),
+                                    len(raw), sha256(raw).hexdigest(), group[11], len(nodes))))
+    return (unit, name), index(rows)
+
+
+def materialized(stage, directory, transfers):
+    magic, version, blobs = decode((directory / "module-product-pack.cbor").read_bytes())
+    if (magic, version) != ("TPMODPACK", 1):
+        raise ValueError("unsupported module pack")
+    supplied = index((sha256(blob).digest(), blob) for blob in blobs)
+    if supplied.keys() - {seal for _, seal in stage.bodies.values()}:
+        raise ValueError("pack contains unlisted singleton")
+    for seal, blob in supplied.items():
+        transfers[seal] = len(blob), *unpack_module(blob)
+
+    groups = {}
+    for key, (size, seal) in stage.bodies.items():
+        if seal not in transfers:
+            raise ValueError(f"no preceding singleton transfer for {key}")
+        actual_size, owner, rows = transfers[seal]
+        if (size, key) != (actual_size, owner):
+            raise ValueError("singleton size or owner mismatch")
+        witnesses = index((i, refs) for i, refs, _ in stage.modules[key][8])
+        if rows.keys() != witnesses.keys():
+            raise ValueError("group inventory mismatch")
+        for ordinal, group in rows.items():
+            groups[(*key, ordinal)] = group._replace(witnesses=witnesses[ordinal])
+    return groups
+
+
+def home_demand(groups, uses, witnesses, packages, bindings, entry_id):
+    """Compare external uses with the closure including locally defined HOME roots."""
+    owners = index((symbol, key) for key, row in groups.items() for symbol in row.binders)
+
+    def imports(globals_, refs, *, item=False):
+        for use, witness in zip(globals_, refs, strict=True):
+            symbol = receipt_symbol(use[0])
+            if symbol != witness[0] or use[4] != (0,):
+                raise ValueError("global identity mismatch or retained generation")
+            owner = witness[4]
+            if item:
+                if owner[-1] != symbol:
+                    raise ValueError("item owner symbol mismatch")
+                owner = owner[:-1]
+            if owner[0] == "source":
+                _, unit, module, version, ordinal = owner
+                key = (unit, module, ordinal)
+                if version is not None or owners.get(symbol) != key:
+                    raise ValueError("missing, historical or misdirected HOME binding")
+                yield key
+            elif owner[0] == "package":
+                _, unit, module, seal = owner
+                if (symbol in owners or symbol[:2] != (unit, module)
+                        or packages.get((unit, module)) != seal):
+                    raise ValueError("package owner mismatch")
+            else:
+                raise ValueError("unsupported external owner")
+
+    def follow(roots):
+        pending = list(roots)
+        selected = set()
+        while pending:
+            key = pending.pop()
+            if key not in selected:
+                selected.add(key)
+                group = groups[key]
+                pending.extend(imports(group.globals, group.witnesses))
+        return selected
+
+    units = {key[0] for key in groups}
+    local = set()
+    entries = []
+    for kind, entry in bindings:
+        if kind not in (0, 1):
+            raise ValueError("unsupported top binding")
+        for binder, (value, _) in (entry,) if kind == 0 else entry:
+            symbol = receipt_symbol(binder)
+            if symbol[0] in units:
+                if symbol not in owners:
+                    raise ValueError("missing local HOME definition")
+                local.add(owners[symbol])
+                if value == entry_id:
+                    entries.append(owners[symbol])
+    external = follow(imports(uses, witnesses, item=True))
+    if len(entries) != 1:
+        raise ValueError("expected one HOME entry")
+    return external, local, external | follow(local), entries[0], external | follow(entries)
+
+
+def commitment_cbor(value):
+    """Canonical unsigned integers, byte/text strings and arrays in packageStageIdentity."""
+    def header(major, n):
+        if 0 <= n < 24:
+            return bytes([major * 32 + n])
+        for i, width in enumerate((1, 2, 4, 8)):
+            if 0 <= n < 1 << (8 * width):
+                return bytes([major * 32 + 24 + i]) + n.to_bytes(width, "big")
+        raise ValueError("invalid commitment integer")
+
+    if type(value) is int:
+        return header(0, value)
+    if isinstance(value, bytes):
+        return header(2, len(value)) + value
+    if isinstance(value, str):
+        data = value.encode()
+        return header(3, len(data)) + data
+    if isinstance(value, tuple):
+        return header(4, len(value)) + b"".join(map(commitment_cbor, value))
+    raise ValueError("unsupported package commitment field")
+
+
+def check_package_stage(links):
+    _, stage_id, occurrences, *tables = links
+    for i, row in enumerate(occurrences):
+        if len(row) != 7 or row[0] != i:
+            raise ValueError("invalid package index")
+    payload = (2, tuple(row[1:] for row in occurrences), *tables)
+    if sha256(commitment_cbor(payload)).digest() != stage_id:
+        raise ValueError("package stage commitment mismatch")
+
+
+def compare_grants(demand, issued):
+    home = sorted([row["unit"], row["module"], row["ordinal"], row["entry"],
+                   list(bytes.fromhex(row["product_sha256"]))]
+                  for row in demand["projection_groups"] if row["checked"])
+    packages = [[list(bytes.fromhex(demand["package_stage"])), i]
+                for i in demand["predicted_package_occurrences"]]
+    if sorted(issued["home"]) != home or sorted(issued["packages"]) != packages:
+        raise ValueError(f"acquired grants disagree with prediction for {demand['program_sha256']}")
+    return {"linked_home": len(home), "linked_package": len(packages)}
+
+
+def package_closure(stage_links, selection, selected):
+    version, stage_id, rows, targets, home, originals, _ = stage_links
+    item_version, parent, _, target, roots, item_home, item_originals = selection
+    if (version, item_version) != (5, 3) or stage_id != parent:
+        raise ValueError("package stage mismatch")
+    if originals or item_originals or index(targets) != {target: roots} or home != item_home:
+        raise ValueError("expected a single current package selection")
+
+    def links(refs):
+        for kind, ordinal in refs:
+            if kind != "local" or lookup(rows, ordinal)[0] != ordinal:
+                raise ValueError("invalid package occurrence")
+            yield ordinal
+
+    pending = list(links(roots))
+    for (entry, unit, module, ordinal), refs in index(home).items():
+        if entry != target:
+            raise ValueError("wrong HOME package target")
+        if (unit, module, ordinal) in selected:
+            pending.extend(links(refs))
+    edges = {i: tuple(links(row[6])) for i, row in enumerate(rows)}
+    return sorted(closure(pending, edges))
+
+
+def execution_demand(stage, directory, transfers):
+    transaction = directory.parent
+    item = transaction / "item-0"
+    if (set(transaction.glob("stage-*")) != {directory}
+            or set(transaction.glob("item-*")) != {item}
+            or stage.modules.keys() != stage.bodies.keys()):
+        raise ValueError("expected one stage, one item and no cached modules")
+    program = (item / "__prepared.prepared.cbor").read_bytes()
+    target = decode(program)
+    magic, version, (kind, witnesses, additions, selection) = decode(
+        (item / "certified-products.cbor").read_bytes()
+    )
+    if (len(target) != 17 or target[:2] != ("TPSTG", 19)
+            or (magic, version, kind) != ("TPCERT", 14, "segment-item")
+            or additions or selection[2] != sha256(program).digest()):
+        raise ValueError("unsupported item or program commitment mismatch")
+    groups = materialized(stage, directory, transfers)
+    check_package_stage(stage.links)
+    external, local, selected, entry, checked = home_demand(
+        groups, target[7], witnesses, stage.packages, target[11], target[12]
+    )
+    occurrences = package_closure(stage.links, selection, checked)
+    return {
+        "target": selection[3],
+        "program_sha256": selection[2].hex(),
+        "target_local_binding_groups": len(target[11]),
+        "target_globals": len(target[7]),
+        "materialized_home_groups": len(groups),
+        "materialized_group_bytes": sum(row.size for row in groups.values()),
+        "external_home_groups": len(external),
+        "external_group_bytes": sum(groups[key].size for key in external),
+        "local_home_roots": len(local),
+        "projection_home_groups": len(selected),
+        "projection_support_groups": sum(key[:2] in stage.support for key in selected),
+        "projection_group_bytes": sum(groups[key].size for key in selected),
+        "predicted_checked_home_groups": len(checked),
+        "predicted_checked_group_bytes": sum(groups[key].size for key in checked),
+        "materialized_shape": shape_counts(groups, groups),
+        "projection_shape": shape_counts(groups, selected),
+        "predicted_checked_shape": shape_counts(groups, checked),
+        "projection_groups": [
+            {"unit": key[0], "module": key[1], "ordinal": key[2],
+             "product_sha256": stage.bodies[key[:2]][1].hex(),
+             "checked": key in checked, "entry": key == entry,
+             "external": key in external, "local_root": key in local,
+             "binders": groups[key].binders, "sha256": groups[key].digest}
+            for key in sorted(selected)
+        ],
+        "package_stage": selection[1].hex(),
+        "predicted_package_occurrences": occurrences,
+    }
 
 
 def unchanged(before, after):
@@ -244,12 +501,25 @@ def compare(old, new):
     }
 
 
-def report(paths):
+def report(paths, *, demand=False, linked_trace=None):
+    transfers = {}
+    if linked_trace is not None:
+        demand = True
+        prefix = "resident-integer-grants "
+        with linked_trace.open() as stream:
+            issued = [json.loads(line[len(prefix):]) for line in stream if line.startswith(prefix)]
+        if len(issued) != len(paths):
+            raise ValueError("expected one integer grant observation per stage")
     result = {"stages": [], "transitions": []}
     backing = {}
     previous = None
-    for directory in paths:
+    for position, directory in enumerate(paths):
         current = Stage(directory, backing)
+        if demand:
+            observation = execution_demand(current, directory, transfers)
+            if linked_trace is not None:
+                observation.update(compare_grants(observation, issued[position]))
+            current.summary["execution_demand"] = observation
         result["stages"].append(current.summary)
         if previous is not None:
             result["transitions"].append(compare(previous, current))
@@ -260,10 +530,15 @@ def report(paths):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", type=Path, nargs="+")
+    parser.add_argument("--execution-demand", action="store_true",
+                        help="trace HOME and package demand for single-stage, single-item captures")
+    parser.add_argument("--linked-trace", type=Path,
+                        help="check predictions against the two-cell baseline stderr including warmup")
     args = parser.parse_args()
-    if len(args.stage) < 2:
+    if len(args.stage) < 2 and not (args.execution_demand or args.linked_trace):
         parser.error("supply two or more stage directories")
     try:
-        print(json.dumps(report(args.stage), indent=2))
+        output = report(args.stage, demand=args.execution_demand, linked_trace=args.linked_trace)
+        print(json.dumps(output, indent=2))
     except (OSError, ValueError, TypeError, IndexError, KeyError) as error:
         parser.error(str(error))

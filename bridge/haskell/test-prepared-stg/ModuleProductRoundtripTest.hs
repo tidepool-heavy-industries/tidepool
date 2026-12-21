@@ -28,6 +28,7 @@ import GHC.Iface.Recomp (MaybeValidated(..), checkOldIface)
 import GHC.Types.Id (idName)
 import GHC.Types.Name (nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
+import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Unit.Finder (addHomeModuleToFinder)
 import GHC.Unit.Home.ModInfo (HomeModInfo(..), lookupHpt)
 import GHC.Unit.Module (mkModuleName, moduleNameString, moduleUnit)
@@ -43,6 +44,8 @@ import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), ProjectedGroup(..), ProjectedGroupBody(..)
   , projectPreparedModuleGroups, projectPreparedModuleGroupsSelected, topBinders
   , projectOriginalHomeModuleProducts, preparedModuleProductOutcomes
+  , prepareHomeSelection, homeRecoveryBasis, indexedPreparedSeedUniques, admitReachFacts
+  , projectPreparedPackageProjection, packageProjectionGlobals, packageProjectionDemandSeeds
   , prepareProjection, projectSelected )
 import Tidepool.ExecutionSchema qualified as Schema
 import Tidepool.ExactHydration
@@ -394,16 +397,65 @@ verifyOriginalProductCatalogue work = do
   let native = Products.currentNativeInventory inventory
       packageDemand retained identities = Inventory.requiredAdmittedOriginalPackageDemand native retained
         (map Inventory.ExternalOriginalReference identities)
-      owner = pmModule moduleA
-      coordinate group = (unitString (moduleUnit owner),moduleNameString (moduleName owner),
+      coordinate owner group = (unitString (moduleUnit owner),moduleNameString (moduleName owner),
         fromIntegral (projectedOriginalOrdinal group))
-  (safe,expectedGroup) <- case [(identity,coordinate group)
+  (safe,expectedGroup) <- case [(identity,coordinate (pmModule moduleA) group)
       | identity <- currentSafe, group <- productA, identity `elem` projectedBinders group] of
     [found] -> pure found
     _ -> fail "safe imported global lost its defining original group"
   accepted <- either (fail . show) pure (packageDemand Set.empty [safe])
   unless (expectedGroup `Set.member` Inventory.originalExternalHomeGroups accepted) $
     fail "target's imported global did not select the admitted safe group"
+
+  -- The entry is a local demand even though it never appears in the global
+  -- table. Retaining safeValue changes only its direct seed. The current
+  -- entry's certified dependencies still follow their original owners.
+  let index = Products.currentOriginalHomeIndex inventory
+      entry = projectionEntry currentContext
+  entryGroup <- case [coordinate owner group
+      | (owner, Right groups) <- preparedModuleProductOutcomes products, owner == pmModule moduleB
+      , group <- groups, entry `elem` projectedBinders group] of
+    [found] -> pure found
+    _ -> fail "target lost its defining original group"
+  -- Compute the fixture closure from complete projected edges independently
+  -- of the inventory resolver. Keep all binders of a recursive group together.
+  let suppliers = Map.fromList
+        [(identity, (coordinate owner group, projectedGlobals (projectedBody group)))
+        | (owner, Right groups) <- preparedModuleProductOutcomes products
+        , group <- groups, identity <- projectedBinders group]
+      close seen [] = seen
+      close seen (identity:rest) = case Map.lookup identity suppliers of
+        Just (key, globals) | key `Set.notMember` seen ->
+          close (Set.insert key seen) (map Schema.globalIdentity globals ++ rest)
+        _ -> close seen rest
+      expectedGroups = close Set.empty [entry]
+  unless (entryGroup `Set.member` expectedGroups
+      && any (\group -> length (projectedBinders group) > 1
+          && coordinate (pmModule moduleA) group `Set.member` expectedGroups) productA
+      && Inventory.originalExternalHomeGroups accepted == close Set.empty [safe]) $
+    fail ("expected consumeSafe to reach safeValue and the recursive group " ++ show expectedGroups)
+  forM_ [Nothing, Just 7] $ \generation -> do
+    let generations = maybe Map.empty (Map.singleton safe) generation
+        selected = currentContext { projectionRetainedGenerations = generations }
+        selection = prepareHomeSelection selected index
+        (_, _, baseReach, _) = homeRecoveryBasis selection
+        reach = admitReachFacts (nonDetEltsUniqSet (indexedPreparedSeedUniques selected index))
+          [] baseReach
+    projection <- either (fail . show) pure (projectPreparedPackageProjection
+      (prHscEnv (pprPipelineResult result)) [] (Schema.symbolOccurrence entry) selection [] [] reach)
+    let seeds = packageProjectionDemandSeeds projection
+        safeGenerations = [Schema.globalRequiredGeneration global
+          | global <- packageProjectionGlobals projection, Schema.globalIdentity global == safe]
+    unless (safeGenerations == [generation]
+        && [identity | Inventory.CurrentOriginalDefinition identity <- seeds] == [entry]
+        && Inventory.ExternalOriginalReference entry `notElem` seeds
+        && (Inventory.ExternalOriginalReference safe `elem` seeds) == (generation == Nothing)) $
+      fail ("incorrect local or imported demand seeds " ++ show (generation, safeGenerations, seeds))
+    demand <- either (fail . show) pure
+      (Inventory.requiredAdmittedOriginalPackageDemand native (Map.keysSet generations) seeds)
+    unless (Inventory.originalExternalHomeGroups demand == expectedGroups) $
+      fail ("target demand differs from its defining group and imported closure "
+        ++ show (generation, expectedGroups, Inventory.originalExternalHomeGroups demand))
 
   consumer <- either (fail . show) pure
     (selectedProgram [moduleB] "ModuleProductCatalogB" "consumeDependentProgress")
