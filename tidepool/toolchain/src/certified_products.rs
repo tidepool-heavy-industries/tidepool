@@ -3697,7 +3697,43 @@ pub(crate) fn fixture_decoded_receipt(
     Vec<[u8; 32]>,
     BTreeMap<(String, String), Vec<(u32, Vec<usize>)>>,
 )> {
-    let decoded = decode_receipt_packet_in(bytes, output_dir)?;
+    let operation = InventoryOperation::new(Default::default());
+    let value = decode_receipt_frame(bytes, &operation)?;
+    let header = sized(&value, 3)?;
+    // The source-boot probe holds a physical stage, with no file offer.
+    // Acquire only its named sibling. The World resolver checks the observed
+    // seal and length, then decodes the relation under this receipt's budget.
+    let relation = if string(&header[0])? == "TPCERT" && number(&header[1])? == 17 {
+        let root = output_dir.ok_or(CertificationError::Receipt("World package directory"))?;
+        let descriptor = inline_world_package_descriptor(header)?;
+        let reference = sized(descriptor, 2)?;
+        let digest = bytes32(&reference[0])?;
+        let path = root.join(format!("{}.packages.cbor", hex(&digest)));
+        let remaining =
+            COMPILER_RECEIPT_BYTES_LIMIT.min(operation.limits().max_bytes) - bytes.len();
+        let limit = number(&reference[1])?.min(remaining as u64);
+        let file = crate::compiler_world::WorldOutputFile::fixture(read_bounded_with_operation(
+            &path, limit, &operation,
+        )?);
+        Some(WorldPackageRelation::resolve(
+            descriptor,
+            root,
+            &BTreeMap::from([(path.clone(), *file.sha256())]),
+            &BTreeMap::from([(path, file)]),
+            bytes.len(),
+            &operation,
+        )?)
+    } else {
+        None
+    };
+    let decoded = decode_receipt_value_in(
+        &value,
+        output_dir,
+        &operation,
+        None,
+        None,
+        relation.as_ref(),
+    )?;
     let key = |global: &AcceptedGlobal| -> CertResult<Vec<u8>> {
         let mut bytes = vec![];
         ciborium::ser::into_writer(&value_global(global), &mut bytes)
@@ -3785,6 +3821,11 @@ fn decode_receipt_packet_with_operation(
     output_dir: Option<&Path>,
     operation: &InventoryOperation,
 ) -> CertResult<DecodedReceiptPacket> {
+    let value = decode_receipt_frame(bytes, operation)?;
+    decode_receipt_value_in(&value, output_dir, operation, None, None, None)
+}
+
+fn decode_receipt_frame(bytes: &[u8], operation: &InventoryOperation) -> CertResult<Value> {
     let limit = COMPILER_RECEIPT_BYTES_LIMIT.min(operation.limits().max_bytes);
     if bytes.len() > limit {
         return Err(CertificationError::SizeLimit {
@@ -3795,7 +3836,7 @@ fn decode_receipt_packet_with_operation(
     }
     let value = operation.decode_value(bytes, limit)?;
     operation.charge_value_copies(&value, 3)?;
-    decode_receipt_value_in(&value, output_dir, operation, None, None, None)
+    Ok(value)
 }
 
 fn decode_receipt_value_in(
@@ -4316,6 +4357,14 @@ impl DecodedReceiptPacket {
     }
 }
 
+fn inline_world_package_descriptor(header: &[Value]) -> CertResult<&Value> {
+    let payload = sized(&header[2], 9)?;
+    if string(&payload[0])? != "segment-originals-manifest" {
+        return Err(CertificationError::Receipt("World package receipt kind"));
+    }
+    Ok(&sized(&payload[8], 6)?[2])
+}
+
 /// The actual World owner prepared the stage and immediate predecessor before
 /// parsing. A nominal row in a worker packet cannot construct this witness.
 pub(crate) fn decode_world_segment_originals_with_operation(
@@ -4336,19 +4385,11 @@ pub(crate) fn decode_world_segment_originals_with_operation(
     #[cfg(test)]
     SEGMENT_ORIGINAL_RECEIPT_DECODES.with(|count| count.set(count.get() + 1));
     let limit = COMPILER_RECEIPT_BYTES_LIMIT.min(operation.limits().max_bytes);
-    if bytes.len() > limit {
-        return Err(CertificationError::SizeLimit {
-            format: CertificationFormat::ProductReceipt,
-            actual: bytes.len(),
-            limit,
-        });
-    }
-    let value = operation.decode_value(bytes, limit)?;
-    operation.charge_value_copies(&value, 3)?;
+    let value = decode_receipt_frame(bytes, operation)?;
     let header = sized(&value, 3)?;
-    let resolve = |links: &Value, accounted| {
+    let resolve = |descriptor: &Value, accounted| {
         WorldPackageRelation::resolve(
-            &sized(links, 6)?[2],
+            descriptor,
             namespace,
             program.common_files(),
             program.captured_files(),
@@ -4386,7 +4427,7 @@ pub(crate) fn decode_world_segment_originals_with_operation(
         }
         if let [Value::Integer(version), ..] = array(&payload[8])? {
             if *version == 6.into() {
-                relation = Some(resolve(&payload[8], combined)?);
+                relation = Some(resolve(&sized(&payload[8], 6)?[2], combined)?);
             }
         }
         let rows = program
@@ -4395,11 +4436,10 @@ pub(crate) fn decode_world_segment_originals_with_operation(
             .bind(manifest, evidence_sha256);
         Some((seal, rows))
     } else if string(&header[0])? == "TPCERT" && number(&header[1])? == 17 {
-        let payload = sized(&header[2], 9)?;
-        if string(&payload[0])? != "segment-originals-manifest" {
-            return Err(CertificationError::Receipt("World package receipt kind"));
-        }
-        relation = Some(resolve(&payload[8], bytes.len())?);
+        relation = Some(resolve(
+            inline_world_package_descriptor(header)?,
+            bytes.len(),
+        )?);
         None
     } else {
         None
@@ -43051,10 +43091,39 @@ pub(crate) mod tests {
             |packet: &Value| decode_receipt_value_in(packet, None, &op(), None, None, Some(&again));
         let packet = read(&inline).unwrap();
         assert_eq!(packet.receipt.package_links, held);
-        assert!(decode_receipt_packet_in(&receipt_bytes(&inline), None).is_err());
+        let root = tempfile::tempdir().unwrap();
+        let mut encoded = receipt_bytes(&body);
+        let path = root
+            .path()
+            .join(format!("{}.packages.cbor", hex(&sha(&encoded))));
+        let bytes = receipt_bytes(&inline);
+        let fixture = || fixture_decoded_receipt(&bytes, Some(root.path()));
+        assert!(matches!(
+            fixture(),
+            Err(CertificationError::EvidenceRead { .. })
+        ));
+        std::fs::write(&path, &encoded).unwrap();
+        assert_eq!(fixture().unwrap().0.package_links, held);
+        assert!(decode_receipt_packet_in(&bytes, Some(root.path())).is_err());
+        encoded[0] ^= 1;
+        std::fs::write(&path, &encoded).unwrap();
+        assert!(matches!(
+            fixture(),
+            Err(CertificationError::Mismatch("World package relation"))
+        ));
+        encoded.push(0);
+        std::fs::write(&path, &encoded).unwrap();
+        assert!(matches!(
+            fixture(),
+            Err(CertificationError::EvidenceRead {
+                failure: EvidenceReadFailure::SizeLimit { .. },
+                ..
+            })
+        ));
         let header = inline.as_array_mut().unwrap();
         header[2].as_array_mut().unwrap().push(rows[6].clone());
         assert!(read(&inline).is_err());
+        assert!(fixture_decoded_receipt(&receipt_bytes(&inline), Some(root.path())).is_err());
 
         let mut crossed = stage.clone();
         crossed.as_array_mut().unwrap()[3] = value_array([]);
