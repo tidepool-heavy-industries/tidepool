@@ -20,7 +20,7 @@ module Tidepool.ExactScope
   , canonicalProofMatchesOwner
   , scopeIncludePaths
   , lookupModuleRowDonor, publishModuleRowDonor, moduleRowRetention
-  , SupportEncodingKey, reuseSupportEncoding, reuseWorldPackageEncoding, reuseWorldDependencyEncoding
+  , SupportEncodingKey, reuseSupportEncoding, acquireWorldPackageRelation, reuseWorldDependencyEncoding
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner
   , WorldInputReader, newWorldInputReader, worldIfaceDecoder
   , WorldPrimaryDecoder, newWorldPrimaryDecoder, newWorldAdmissionReader
@@ -125,7 +125,8 @@ import Tidepool.ExecutionSource
 import Tidepool.LocalNativeDeclaration
   ( LocalNativeDeclarationAdmission, localNativeOwner, localNativeProof )
 import Tidepool.PackageWitness
-  ( PackageRootSource, observationPackageSource, PackageOccurrence(..), PackageRelation(..)
+  ( PackageRootSource, observationPackageSource, PackageInputs, PackageRelation, PackageRelationKey
+  , packageRelationKey, issuePackageRelation, packageRelationCharge, packageProductCount, packageProductBytes
   , AdmittedPackageImports, PackageImportEvidence, decodeCapturedPackageImportsWithTiming, emptyAdmittedPackageImports, extendAdmittedPackageImportsWith, extendAdmittedPackageImportsWithFacts
   , revalidateAdmittedPackageImports, validateAdmittedPackageSelection )
 import Tidepool.OwnedInputTransport (OriginalInputKind(..), OriginalInputImage(..), InputAcquisition(..), decodeInputAcquisition)
@@ -315,10 +316,9 @@ data FreshOutputSeals = FreshOutputSeals !Int !Integer [(FilePath,BS.ByteString,
 
 -- The held relation discharges the product paths but still consumes the
 -- logical publication budget, including when the module pack is appended.
-chargeHeldProducts :: [(FilePath,ArtifactBytes)] -> FreshOutputSeals -> Either String FreshOutputSeals
-chargeHeldProducts products = appendFreshOutputSeals (FreshOutputSeals (length products) bytes [])
-  where
-    bytes = sum [toInteger (BS.length (artifactBytes body)) | (_,body) <- products]
+chargeHeldProducts :: PackageRelation -> FreshOutputSeals -> Either String FreshOutputSeals
+chargeHeldProducts relation = appendFreshOutputSeals
+  (FreshOutputSeals (packageProductCount relation) (packageProductBytes relation) [])
 
 data OutputLocation = Physical !Int | ReceiverHeld !Int deriving Eq
 
@@ -583,7 +583,7 @@ type SupportEncoding = (ArtifactBytes, Map.Map RowOwner T.Text)
 data HeldEncoding key body = HeldEncoding !key !body !Integer
 data HeldEncodings = HeldEncodings
   { heldSupport :: !(Maybe (HeldEncoding SupportEncodingKey SupportEncoding))
-  , heldPackage :: !(Maybe (HeldEncoding PackageRelation ArtifactBytes))
+  , heldPackage :: !(Maybe (HeldEncoding PackageRelationKey PackageRelation))
   , heldDependencies :: !(Maybe (HeldEncoding WorldDependencyKey ArtifactBytes))
   , heldSelection :: !(Maybe (HeldEncoding WorldDependencyKey ArtifactBytes))
   }
@@ -628,22 +628,10 @@ reuseSupportEncoding :: Maybe ExactInputOwner -> SupportEncodingKey -> SupportEn
 reuseSupportEncoding = reuseEncoding heldSupport
   (\entry held -> held {heldSupport=Just entry}) supportCharge
 
--- Retain the neutral table only. New grants, root selections and paths to
--- captured interfaces belong to the current certification. Fold every key
--- component before publication so no deferred row holds compiler state.
-reuseWorldPackageEncoding :: Maybe ExactInputOwner -> PackageRelation -> ArtifactBytes
-  -> IO (Bool,ArtifactBytes)
-reuseWorldPackageEncoding = reuseEncoding heldPackage
-  (\entry held -> held {heldPackage=Just entry}) charge
-  where
-    charge (PackageRelation rows products) body = Just $
-      foldl' productBytes (foldl' occurrenceBytes (1024 + bytes (artifactBytes body)) rows) products
-    bytes = toInteger . BS.length
-    text = (4 *) . toInteger . T.length
-    productBytes total (path,seal) = total + 192 + text path + bytes seal
-    occurrenceBytes total (PackageOccurrence envelope unit name iface version children) =
-      foldl' (\n child -> child `seq` (n + 48))
-        (total + 384 + bytes envelope + text unit + text name + bytes iface + bytes version) children
+acquireWorldPackageRelation :: Maybe ExactInputOwner -> PackageInputs -> IO (Bool,PackageRelation)
+acquireWorldPackageRelation owner groups = reuseEncodingWith heldPackage
+  (\entry held -> held {heldPackage=Just entry}) (\key value -> Just (packageRelationCharge key value))
+  owner (packageRelationKey groups) (either fail pure (issuePackageRelation groups))
 
 dependencyCharge :: WorldDependencyKey -> ArtifactBytes -> Maybe Integer
 dependencyCharge key body = Just (worldDependencyKeyCharge key + toInteger (BS.length (artifactBytes body)))
@@ -656,13 +644,20 @@ reuseWorldDependencyEncoding = reuseEncoding heldDependencies
 reuseEncoding :: Eq key => (HeldEncodings -> Maybe (HeldEncoding key body))
   -> (HeldEncoding key body -> HeldEncodings -> HeldEncodings) -> (key -> body -> Maybe Integer)
   -> Maybe ExactInputOwner -> key -> body -> IO (Bool,body)
-reuseEncoding _ _ _ Nothing _ fresh = pure (False,fresh)
-reuseEncoding lookupEntry insertEntry entryCharge (Just (ExactInputOwner _ ref)) key fresh = do
+reuseEncoding lookupEntry insertEntry entryCharge owner key fresh =
+  reuseEncodingWith lookupEntry insertEntry entryCharge owner key (pure fresh)
+
+reuseEncodingWith :: Eq key => (HeldEncodings -> Maybe (HeldEncoding key body))
+  -> (HeldEncoding key body -> HeldEncodings -> HeldEncodings) -> (key -> body -> Maybe Integer)
+  -> Maybe ExactInputOwner -> key -> IO body -> IO (Bool,body)
+reuseEncodingWith _ _ _ Nothing _ build = (,) False <$> build
+reuseEncodingWith lookupEntry insertEntry entryCharge (Just (ExactInputOwner _ ref)) key build = do
   RetainedOriginalInputs _ _ _ _ (RowEntries _ _ _ _ _ held) <- readMVar ref
   case lookupEntry held of
     Just (HeldEncoding previous body _) | key == previous -> pure (True,body)
     _ -> do
       -- Never evaluate a new encoding or traverse a key under the owner lock.
+      fresh <- build
       forM_ (entryCharge key fresh) $ \cost -> do
         charge <- evaluate cost
         modifyMVarMasked ref $ \current@(RetainedOriginalInputs images decoder facts world

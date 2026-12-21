@@ -78,8 +78,8 @@ import qualified Crypto.Hash.SHA256 as SHA256
 import Tidepool.CertifiedProducts
   ( CertifiedProductKind(..), TargetCertificationContext, PackageDelivery(..), targetPackageDelivery, certifiedStageNativeStore, nativeGlobalWitness, historicalNativeRecords, candidateNativeGlobalWitness, validatePriorNativeInputs, encodeCertifiedOriginalProductsWithPrior, certifiedContextBinders, certifiedBinderInputClosure, certifiedOriginalReference, validatePriorHomeGroups
   , selectItemPackage, encodeCertifiedItemProductsWithInputs, readyNativeProductSourceSha256
-  , issuePackageLinkIndex, historicalHomeGroups
-  , PackageLinkIndex, emptyPackageLinkIndex )
+  , bindPackageTargets, packageTargetOwners, issuePackageLinkIndex, historicalHomeGroups
+  , PackageLinkIndex, emptyPackageLinkIndex, packageLinkIndexRelation )
 import Tidepool.OriginalProductRoots
   ( ReconciledOriginalProducts, reconcileOriginalProducts, PriorHomeGroup )
 import Tidepool.DependencyEvidence
@@ -95,12 +95,11 @@ import Tidepool.ExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations
   , SourceSelectedOriginals(selectedOriginalEvidence)
-  , FreshOutputSeals, freshOutputSealsFromWrites, chargeHeldProducts, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
+  , acquireWorldPackageRelation, chargeHeldProducts, FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
   , ShippedSources, scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBody, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
 import Tidepool.ExecutionEncode
   ( ModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductDigest
-  , encodeModuleProductInventory, encodePackageGroup
-  , projectedGroupEncodingInput )
+  , encodeModuleProductInventory )
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), PreparedModuleProducts, OriginalGroupOmission(..)
   , preparedModuleProductGroupMetadata, SettledModuleGroups, settledModuleProductRows, encodeSettledModuleProduct, preparedModuleProductOmissions, resolveTextPackageUnit
@@ -122,7 +121,7 @@ import Tidepool.PlannedDeclaration
   ( PlannedDeclarationInventory, plannedOriginalOwner, plannedInterfaceFingerprint )
 import Tidepool.ExecutionSchema
   ( CertifiedGroupFor(..), Architecture(..), Endianness(..), SymbolIdentity(..), TargetDescriptor(..), WireProgram
-  , GlobalDecl(..), ProjectedGroup(..), ProjectedGroupBody(..), PackageCodeOwner(..) )
+  , GlobalDecl(..), ProjectedGroup(..), PackageCodeOwner(..) )
 import qualified Tidepool.ExecutionSchema as Execution
 import Tidepool.ExecutionSource
   ( WorkerExecutionSource(..), SourceRecipeUnavailable(..), ExecutionSourceRecipe(..)
@@ -152,7 +151,7 @@ import Tidepool.GhcPipeline (WorldCellInputs, worldCellSingleExecutableStage, wo
   , WorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences)
 import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..), candidateExecutionSources)
 import qualified Tidepool.NativeOriginalCensus as Native
-import Tidepool.PackageWitness (PackageImportEvidence(..), PackageImportRoot(..))
+import Tidepool.PackageWitness (packageProducts, PackageImportEvidence(..), PackageImportRoot(..))
 import Tidepool.PreparedFormatting (resolveFormattingAuthority)
 import Tidepool.PreparedJson (JsonAuthority, JsonSourceOrigins, resolveJsonAuthorityWithCompletedSources)
 import Tidepool.PreparedTime (resolveTimeAuthority)
@@ -619,11 +618,11 @@ data PreparedProductContext = PreparedProductContext
   }
 
 data PreparedPackageOutputs = PreparedPackageOutputs
-  ![(FilePath,ArtifactBytes)] !(Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes))
+  !(Map.Map (T.Text,T.Text) (FilePath,ArtifactBytes))
   !PackageLinkIndex ![PreparedPackageTarget]
 
 emptyPreparedPackageOutputs :: PreparedPackageOutputs
-emptyPreparedPackageOutputs = PreparedPackageOutputs [] Map.empty emptyPackageLinkIndex []
+emptyPreparedPackageOutputs = PreparedPackageOutputs Map.empty emptyPackageLinkIndex []
 
 -- The active stage supplies deployment provenance; the paired projection and
 -- its captured interfaces supply code and byte custody. The writer only copies
@@ -638,45 +637,25 @@ retainPreparedPackageTargets provenance targets captures context = do
   do
     let producer = nativeProductProducer provenance
         profile = nativeProductProfile provenance
-        targetGroups = [ (packageTargetName target, group)
-                       | target <- targets
-                       , group <- packageTargetGroups target ]
+        rowOwner = preparedStageInputs context >> (preparedRowCache context >>= originalProjectionRowOwner)
     unless (BS.length producer == 32 && BS.length profile == 32)
       (fail "package product deployment commitments are malformed")
-    unless (length targets == Set.size (Set.fromList (map packageTargetName targets)))
-      (fail "package projections repeat a target")
-    encodings <- forM targetGroups $ \(name, group) -> do
+    inputs <- forM targets $ \target -> forM (packageTargetGroups target) $ \group -> do
       let owner = projectedPackageModule group
       body <- maybe (fail "package product lacks its captured defining interface") pure
         (Map.lookup owner captures)
       unless (artifactDigestBytes body == projectedPackageInterfaceSha256 group)
         (fail "package product differs from its captured defining interface")
-      let provenance' = PackageCodeOwner
+      let code = PackageCodeOwner
             (T.pack (unitString (moduleUnit owner))) (T.pack (moduleNameString (moduleName owner)))
             producer profile (projectedPackageInterfaceSha256 group) (projectedPackageDefiningVersion group)
-          bytes = captureArtifactBytes (encodePackageGroup provenance' (projectedPackageEncoding group))
-      pure (name, group, bytes)
-    ownersByTarget <- Map.fromList <$> forM targets (\target -> do
-      owners <- foldM insertOwner Map.empty
-                [ (binder, fromIntegral index)
-                | (index, (name, group, _)) <- zip [0 :: Int ..] encodings
-                , name == packageTargetName target
-                , binder <- projectedBinders
-                    (projectedGroupEncodingInput (projectedPackageEncoding group)) ]
-      pure (packageTargetName target,owners))
-    occurrenceFacts <- forM encodings $ \(name, group, bytes) -> do
-      imports <- forM
-        [ globalIdentity global
-        | global <- projectedGlobals (projectedBody
-            (projectedGroupEncodingInput (projectedPackageEncoding group))) ]
-        (resolveOwner ownersByTarget name)
-      pure
-        ( artifactDigestBytes bytes
-        , T.pack (unitString (moduleUnit (projectedPackageModule group)))
-        , T.pack (moduleNameString (moduleName (projectedPackageModule group)))
-        , projectedPackageInterfaceSha256 group
-        , projectedPackageDefiningVersion group
-        , imports )
+      pure (code, projectedPackageEncoding group)
+    (hit,relation) <- acquireWorldPackageRelation rowOwner inputs
+    bound <- either fail pure (bindPackageTargets (map packageTargetName targets) relation)
+    forM_ (preparedStageInputs context) $ \_ -> do
+      timing <- readTimingEnabled
+      emitCount timing "world_package_relation_reused" (if hit then 1 else 0)
+    let ownersByTarget = packageTargetOwners bound
     targetRoots <- Map.fromList <$> forM targets (\target -> do
       roots <- mapM (resolveOwner ownersByTarget (packageTargetName target))
         (packageTargetImports target)
@@ -707,23 +686,15 @@ retainPreparedPackageTargets provenance targets captures context = do
           occurrence <- resolveOwner ownersByTarget (packageTargetName target) identity
           pure (identity,occurrence)
         pure ((packageTargetName target,reference,binder),links))
-    let packageWrites = Map.toAscList (Map.fromList
-          [("package-products" </> artifactSha256 bytes ++ ".cbor",bytes)
-          | (_,_,bytes) <- encodings])
-        products = [(path, artifactDigestBytes body) | (path,body) <- packageWrites]
-        interfaces = Map.fromList
+    let interfaces = Map.fromList
           [((T.pack (unitString (moduleUnit owner)),T.pack (moduleNameString (moduleName owner))),
             ("package-interfaces" </> artifactSha256 body ++ ".hi",body))
           | (owner,body) <- Map.toAscList captures]
     links <- either fail pure
-      (issuePackageLinkIndex occurrenceFacts ownersByTarget targetRoots
-        homeRoots expectedHomeRoots priorHomeGroups originalRoots products)
-    pure context {preparedPackageOutputs=PreparedPackageOutputs packageWrites interfaces links targets}
+      (issuePackageLinkIndex bound targetRoots
+        homeRoots expectedHomeRoots priorHomeGroups originalRoots)
+    pure context {preparedPackageOutputs=PreparedPackageOutputs interfaces links targets}
   where
-    insertOwner owners (binder,occurrence)
-      | Map.member binder owners = fail ("package target repeats an exported binder: " ++ show binder)
-      | otherwise = pure (Map.insert binder occurrence owners)
-
     insertHomeRoot owners known (key@(target,_), identities) = do
       links <- mapM (resolveOwner owners target) identities
       if Map.member key known
@@ -1801,8 +1772,9 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
           WorldRowInventory _ files -> files
     timing <- readTimingEnabled
     issued <- traverse (admitCurrentOriginalProducts originalInterfaces outDir prepared) productContext
-    let PreparedPackageOutputs packageWrites packageInterfaces packageLinks validationTargets =
+    let PreparedPackageOutputs packageInterfaces packageLinks validationTargets =
           maybe emptyPreparedPackageOutputs preparedPackageOutputs issued
+        packageWrites = packageProducts (packageLinkIndexRelation packageLinks)
         capturedPackages = Map.map (\(path,body) -> (outDir </> path,body)) packageInterfaces
     let dependencies = preparedFreshDependencies prepared
     capturedFinalization <- case issued >>= preparedCurrentOriginalInventory of
@@ -1981,7 +1953,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
       ((fst productOutput,writtenArtifact (snd productOutput))
         : dependencyBases ++ finalizedOutputs ++ certificateOutputs ++ packageOutputs ++ packageInterfaceWrites)
     outputSeals <- case delivery of
-      HeldPackageRelation -> either fail pure (chargeHeldProducts packageWrites files)
+      HeldPackageRelation -> either fail pure (chargeHeldProducts (packageLinkIndexRelation packageLinks) files)
       IndividualProducts -> pure files
     case kind of
       SegmentOriginalFacts -> pure ()

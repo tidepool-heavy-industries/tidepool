@@ -1,7 +1,10 @@
 -- | Exact package selections shared by authored compiler evidence and joins.
 module Tidepool.PackageWitness
   ( PackageImportRoot(..), PackageImportEvidence(..), CompilerProvidedImport(..)
-  , PackageOccurrence(..), PackageRelation(..)
+  , PackageRelation, packageOccurrenceCount, packageProducts, packageProductCount, packageProductBytes
+  , packageExports, packageRelationEncoding
+  , PackageInputs, PackageRelationKey, packageRelationKey, issuePackageRelation, packageRelationCharge
+  , encodePackageProducts, encodeOccurrences, encodeLink
   , emptyPackageImports, encodeCompilerProvidedImport, packageImportRoot, validatePackageImportRoot
   , sealPackageImports, readPackageImports, revalidatePackageImports, encodePackageImports, decodeCapturedPackageImports
   , decodeCapturedPackageImportsWithTiming
@@ -39,7 +42,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Text.Lazy qualified as LT
 import Data.Text.Lazy.Encoding qualified as LTE
 import Data.Word (Word32)
-import Data.List (groupBy, sortOn)
+import Data.List (groupBy, sortOn, foldl')
 import Data.Bits ((.|.), shiftL)
 import Data.Char (digitToInt)
 import GHC.Data.ShortText qualified as ST
@@ -53,6 +56,11 @@ import GHC.Builtin.Names (gHC_PRIM)
 import GHC.Unit.Module.ModIface (mi_module, mi_usages, mi_deps)
 import GHC.Unit.Module.Deps (Usage(..), Dependencies(..))
 import Tidepool.FatIface (readPackageInterface)
+import Tidepool.ArtifactBytes (ArtifactBytes, artifactBytes, artifactDigestBytes, artifactLength, artifactSha256, captureArtifactBytes)
+import Tidepool.ExecutionEncode
+  ( ProjectedGroupEncoding, encodePackageGroup, projectedGroupEncodingInput, projectedGroupEncodingBytes )
+import Tidepool.ExecutionSchema
+  ( PackageCodeOwner(..), ProjectedGroup(..), ProjectedGroupBody(..), SymbolIdentity(..), globalIdentity )
 import Tidepool.ExtractUtil (shaHex, getLibdir)
 import GHC.Driver.Config.Finder (initFinderOpts)
 import GHC.Driver.Env (HscEnv(..), hsc_HUG, hsc_units, hsc_home_unit_maybe, hsc_home_unit)
@@ -83,12 +91,122 @@ data PackageOccurrence = PackageOccurrence
   , packageOccurrenceImports :: [Word32]
   } deriving (Eq, Show)
 
--- Relative product names and ordered occurrence facts are independent of
--- the stage roots, file offers, and target-specific grants.
+-- One list per target, in stage order. ProjectedGroupEncoding pairs the
+-- complete binder and import order with its neutral bytes. Target names,
+-- HOME roots, captured interface locations and grants are attached afresh.
+type PackageInputs = [[(PackageCodeOwner, ProjectedGroupEncoding)]]
+newtype PackageRelationKey = PackageRelationKey [[(PackageCodeOwner,BS.ByteString)]]
+  deriving (Eq)
+
+packageRelationKey :: PackageInputs -> PackageRelationKey
+packageRelationKey = PackageRelationKey . map (map (fmap projectedGroupEncodingBytes))
+
+-- A single immutable issuance supplies the occurrence space, target-local
+-- exports, physical envelopes and World relation. No GHC value is retained.
 data PackageRelation = PackageRelation
-  { packageOccurrences :: ![PackageOccurrence]
-  , packageProducts :: ![(T.Text,BS.ByteString)]
+  { packageOccurrenceCount :: !Word32
+  , packageOccurrences :: ![PackageOccurrence]
+  , packageProducts :: ![(FilePath,ArtifactBytes)]
+  , packageProductCount :: !Int
+  , packageProductBytes :: !Integer
+  , packageExports :: ![Map.Map SymbolIdentity Word32]
+  , packageRelationEncoding :: ArtifactBytes
   } deriving (Eq, Show)
+
+issuePackageRelation :: PackageInputs -> Either String PackageRelation
+issuePackageRelation targets = do
+  let widths = map length targets
+      total = sum widths
+  when (toInteger total > toInteger (maxBound :: Word32))
+    (Left ("package occurrence count exceeds Word32: " ++ show total))
+  issued <- forM (zip (scanl (+) 0 widths) targets) $ \(offset,groups) -> do
+    exports <- foldM addBinder Map.empty
+      [(binder,fromIntegral ordinal) | (ordinal,(_,group)) <- zip [offset..] groups
+      , binder <- projectedBinders (projectedGroupEncodingInput group)]
+    rows <- forM groups $ \(owner,group) -> do
+      let PackageCodeOwner unit name producer profile interface version = owner
+      unless (not (T.null unit || T.null name)
+          && all ((== 32) . BS.length) [producer,profile,interface,version])
+        (Left "package occurrence contains malformed immutable facts")
+      imports <- forM (projectedGlobals (projectedBody (projectedGroupEncodingInput group))) $ \global ->
+        maybe (Left ("package import lacks its issued occurrence: " ++ show (globalIdentity global)))
+          Right (Map.lookup (globalIdentity global) exports)
+      let body = captureArtifactBytes (encodePackageGroup owner group)
+          row = PackageOccurrence (artifactDigestBytes body) unit name interface version imports
+          path = "package-products" </> artifactSha256 body ++ ".cbor"
+      pure (row,(path,body))
+    pure (exports,rows)
+  let entries = concatMap snd issued
+      occurrences = map fst entries
+      distinct = Map.fromList (map snd entries)
+      products = Map.toAscList distinct
+      size = Map.foldl' (\n body -> n + toInteger (artifactLength body)) 0 distinct
+      encoded = captureArtifactBytes (toStrictByteString
+        (encodeListLen 4 <> encodeString "TPCWPKG" <> encodeWord 1
+          <> encodeOccurrenceRows True occurrences <> encodeProductRows products))
+  pure (PackageRelation (fromIntegral total) occurrences products (Map.size distinct) size
+    (map fst issued) encoded)
+  where
+    addBinder exports (symbol,ordinal)
+      | Map.member symbol exports = Left ("package target repeats an exported binder: " ++ show symbol)
+      | otherwise = Right (Map.insert symbol ordinal exports)
+
+-- Charge and force all retained leaves before installation. The key shares
+-- the neutral bytes with the projected unit and owns no pointer to its Core.
+packageRelationCharge :: PackageRelationKey -> PackageRelation -> Integer
+packageRelationCharge (PackageRelationKey inputs) relation =
+  foldl' (\n rows -> foldl' inputBytes (n + 96) rows)
+    (foldl' (\n owners -> Map.foldlWithKey' exportBytes (n + 96) owners)
+      (foldl' occurrenceBytes (1024 + files + artifactOverhead
+        + bytes (artifactBytes (packageRelationEncoding relation))) (packageOccurrences relation))
+      (packageExports relation))
+    inputs
+  where
+    bytes = toInteger . BS.length
+    text = (4 *) . toInteger . T.length
+    -- A rendered SHA-256 owns 64 boxed characters and the list spine.
+    -- Include the digest and the strict byte-string headers in the charge.
+    artifactOverhead = 64 * 48 + 256
+    files = packageProductBytes relation
+      + toInteger (packageProductCount relation) * (192 + artifactOverhead)
+      + foldl' (\n (path,_) -> n + 48 * toInteger (length path)) 0 (packageProducts relation)
+    inputBytes total (PackageCodeOwner u m p f i v,body) =
+      total + 384 + text u + text m + bytes p + bytes f + bytes i + bytes v + bytes body
+    exportBytes n (SymbolIdentity u m ns ident parent) ordinal = ordinal `seq`
+      n + 320 + text u + text m + text ns + text ident + maybe 0 text parent
+    occurrenceBytes total (PackageOccurrence envelope unit name iface version children) =
+      foldl' (\n child -> child `seq` (n + 48))
+        (total + 384 + bytes envelope + text unit + text name + bytes iface + bytes version) children
+
+encodePackageProducts :: PackageRelation -> Encoding
+encodePackageProducts = encodeProductRows . packageProducts
+
+encodeProductRows :: [(FilePath,ArtifactBytes)] -> Encoding
+encodeProductRows = encodeRows (\(path,body) ->
+  encodeListLen 2 <> encodeString (T.pack path) <> encodeBytes (artifactDigestBytes body))
+
+-- The original stage seal omits occurrence positions. Both wire forms
+-- transmit the explicit ordinal alongside the same ordered occurrence fields.
+encodeOccurrences :: Bool -> PackageRelation -> Encoding
+encodeOccurrences indexed = encodeOccurrenceRows indexed . packageOccurrences
+
+encodeOccurrenceRows :: Bool -> [PackageOccurrence] -> Encoding
+encodeOccurrenceRows indexed occurrences = encodeRows row (zip [0 :: Word32 ..] occurrences)
+  where
+    row (index,occurrence) = encodeListLen (if indexed then 7 else 6)
+      <> (if indexed then encodeWord (fromIntegral index) else mempty)
+      <> encodeBytes (packageOccurrenceEnvelopeSha256 occurrence)
+      <> encodeString (packageOccurrenceUnit occurrence)
+      <> encodeString (packageOccurrenceModule occurrence)
+      <> encodeBytes (packageOccurrenceDefiningInterfaceSha256 occurrence)
+      <> encodeBytes (packageOccurrenceDefiningVersionSha256 occurrence)
+      <> encodeRows encodeLink (packageOccurrenceImports occurrence)
+
+encodeRows :: (a -> Encoding) -> [a] -> Encoding
+encodeRows encode values = encodeListLen (fromIntegral (length values)) <> foldMap encode values
+
+encodeLink :: Word32 -> Encoding
+encodeLink occurrence = encodeListLen 2 <> encodeString "local" <> encodeWord (fromIntegral occurrence)
 
 -- Directness is certified by the authored import evidence owner. This witness
 -- authenticates the actual selected package interface, including unused imports.

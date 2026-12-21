@@ -134,7 +134,7 @@ import Tidepool.ExactScope
   , newWorldPrimaryDecoder, newWorldAdmissionReader, worldInputsSamePrimary
   , newExactInputOwner, newWorldInputReader, worldIfaceDecoder, readExactScopeWithOwner, scopeInterfaceBytes, readScopedInterfaces, reuseWorldDependencyEncoding
   , exactInputRetentionLimits, optionalInputByteLimit, commitWorldInputRetention, publishModuleRowDonor, moduleRowRetention
-  , reuseWorldPackageEncoding
+  , acquireWorldPackageRelation
   , worldInputsLexicalSurface, worldLexicalImportLines, worldLexicalDeclaration
   , WorldObservationProfile(..), worldLexicalObservation, worldObservationProfile
   , worldObservationFragment, worldObservationImports, worldObservationRequestTypes, worldObservationInputType
@@ -169,6 +169,7 @@ import Tidepool.GhcPipeline
   , pprReuseContext, pprModules, pprProductInterfaces, pprFinalizedModules, preparedSegmentProducts, prTargetTcGblEnv
   , preparedExactCompilation, preparedFreshDependencies
   , withResidentCompilerScopes, scopedRunGhc )
+import Tidepool.ExecutionSchema qualified as Schema
 import Tidepool.ExecutionSchema (SymbolIdentity(..), ProjectedGroup(..), sha256HexText)
 import Tidepool.FinalizedModule (finalizedTidyGuts)
 import Tidepool.PlannedDeclaration (plannedModule)
@@ -184,7 +185,9 @@ import Tidepool.ImportAdmission
   ( compilationScope, compilationSourceSelection
   , writeCheckedExactCompilation, writeRetainedExactCompilation
   , ExactCompilationPublication(..), writeRetainedExactCompilationWithOutputsAndPublication )
-import Tidepool.PackageWitness (PackageOccurrence(..), PackageRelation(..), observationPackageSource, PackageImportRoot(..), PackageImportEvidence(..), decodeCapturedPackageImports
+import Tidepool.PackageWitness (issuePackageRelation, packageExports, packageProducts, packageRelationEncoding
+  , packageProductCount, packageProductBytes
+  , observationPackageSource, PackageImportRoot(..), PackageImportEvidence(..), decodeCapturedPackageImports
   , PackageRootSource, packageImportRoot, validatePackageImportRootUsing)
 import Tidepool.PackageWitness (readCompilerPackageBoot, requireObservationPackageEnvironment, captureSupportedPackageProfileWith)
 import Tidepool.ArtifactBytes
@@ -215,7 +218,7 @@ import Tidepool.CompilerProducts (productVersionFromDigests, prepareCompilerProj
   , stagedOriginalReference, stagedOriginalBinders, validateStagedPriorHomeGroups, preparedProductInventory)
 import Tidepool.ExecutionProjection (ProjectionContext(..), ProjectionError(..), preparedModuleProductOutcomes, preparedTopIdentities, preparedTargetReferences)
 import System.Mem.StableName (makeStableName)
-import Tidepool.ExecutionEncode (moduleProductInput, moduleProductSize, prepareModuleProductEncoding,
+import Tidepool.ExecutionEncode (prepareProjectedGroupEncoding, moduleProductInput, moduleProductSize, prepareModuleProductEncoding,
   moduleProductBytes, moduleProductDigest, ModuleProductGroups(..), retainModuleProductDonor)
 import Tidepool.WorldRowInventory (validateWorldRowSizes, writeWorldRowInventory)
 import Tidepool.StageNativeInventory
@@ -5451,34 +5454,67 @@ checkOfferedWorldItem compiler question = do
             when exists (fail "World re-materialized a receiver-held file")
     _ -> fail "offered World receipt differs from the unoffered item's identity"
 
--- Two occurrences may have the same envelope and distinct slot histories.
--- A complete hit must leave the new encoding unevaluated.
+-- The same envelope in two targets has distinct child coordinates. Both
+-- occurrences, their ordered imports and their shared bodies survive a hit.
 packageRelationRetention :: IO ()
 packageRelationRetention = do
   owner <- newExactInputOwner
-  let hold = reuseWorldPackageEncoding (Just owner)
-      row = PackageOccurrence "envelope" "unit" "Module" "interface" "version" [1,0]
-      other = row {packageOccurrenceImports=[0,1]}
-      table = PackageRelation [row,other] [("package-products/a.cbor","seal")]
-      first = captureArtifactBytes "first"
-      second = captureArtifactBytes "second"
+  let hold = acquireWorldPackageRelation (Just owner)
+      seal = BS.replicate 32
+      code = Schema.PackageCodeOwner "unit" "Module" (seal 1) (seal 2) (seal 3) (seal 4)
+      ident name = SymbolIdentity "unit" "Module" "value" name Nothing
+      envelope = Schema.ProgramEnvelope Schema.schemaVersion "test" "toolchain" Schema.executionAbiVersion
+        (Schema.TargetDescriptor Schema.X86_64 Schema.LittleEndian 64 64 "sysv64" [])
+      group name refs = prepareProjectedGroupEncoding (ProjectedGroup 0 [ident name]
+        (Schema.ProjectedGroupBody envelope []
+          [Schema.GlobalDecl (ident dep) Schema.LiftedRefRep Nothing False Nothing | dep <- refs]
+          [] [] [] (Schema.TypeGraph mempty mempty) [] [] Nothing))
+      first = (code, group "A" ["B","A"])
+      second = (code, group "B" [])
+      pair = [first,second]
+      inputs = [pair,pair]
       allowance = optionalInputByteLimit (exactInputRetentionLimits owner)
-      expect expected action = action >>= \actual ->
-        unless (actual == expected) (fail "package relation reuse crossed ordered facts or budget")
-  expect (False,first) (hold table first)
+      shared relation = mapM (\body -> evaluate (artifactBytes body) >>= makeStableName)
+        (packageRelationEncoding relation : map snd (packageProducts relation))
+      miss rows = do
+        (reused,_) <- hold rows
+        when reused (fail "package relation reuse crossed ordered facts or budget")
+  (warm,relation) <- hold inputs
+  let exported = packageExports relation
+      products = packageProducts relation
+  unless (not warm && length products == 2 && packageProductCount relation == 2
+      && packageProductBytes relation == sum [toInteger (artifactLength body) | (_,body) <- products]
+      && map (Map.lookup (ident "A")) exported == [Just 0,Just 2]
+      && map (Map.lookup (ident "B")) exported == [Just 1,Just 3])
+    (fail "package relation collapsed distinct target occurrences")
+  wire <- worldFixtureTerm (artifactBytes (packageRelationEncoding relation))
+  case wire of
+    TList [TString "TPCWPKG",TInt 1,TList rows,_]
+      | [[n | TList [TString "local",TInt n] <- children]
+        | TList [_,_,_,_,_,_,TList children] <- rows] == [[1,0],[],[3,2],[]] -> pure ()
+    _ -> fail "shared envelope imports crossed target boundaries"
   (_,charge,_) <- moduleRowRetention owner
-  unless (charge > toInteger (BS.length (artifactBytes first)) && charge <= allowance)
-    (fail "package relation did not charge its key and file together")
-  expect (True,first) (hold table (error "re-encoded a held package relation"))
-  forM_ [table {packageOccurrences=[other,row]},table {packageOccurrences=[row,row]}
-        ,table {packageOccurrences=[row {packageOccurrenceDefiningVersionSha256="changed"},other]}
-        ,table {packageProducts=[("package-products/a.cbor","changed")]}] $ \changed -> do
-    expect (False,second) (hold changed second)
-    expect (False,first) (hold table first)
+  unless (charge > sum [toInteger (BS.length (artifactBytes body)) |
+      body <- packageRelationEncoding relation : map snd products] && charge <= allowance)
+    (fail "package relation did not charge its key and bodies together")
+  (reused,again) <- hold inputs
+  before <- shared relation
+  after <- shared again
+  unless (reused && before == after) (fail "hit rebuilt immutable package files")
+  forM_ [[reverse pair,pair],[pair],[[],pair,pair],[[first,second],[(code,group "A" ["A","B"]),second]]]
+    (\changed -> miss changed >> miss inputs)
+  forM_ [code {Schema.packageCodeCompilerSha256=seal 5},code {Schema.packageCodeProfileSha256=seal 5}
+        ,code {Schema.packageCodeInterfaceSha256=seal 5},code {Schema.packageCodeDefiningVersionSha256=seal 5}]
+    (\changed -> miss [[(changed,snd first),second],pair] >> miss inputs)
+  forM_ [[[first],[second]],[[second,second]],[[(code {Schema.packageCodeProfileSha256=""},snd second)]]]
+    (\invalid -> case issuePackageRelation invalid of
+      Left _ -> pure ()
+      Right _ -> fail "package relation accepted a missing import, duplicate export or malformed seal")
   commitWorldInputRetention owner allowance (pure ())
-  expect (False,second) (hold table second)
-  expect (False,second) (hold table second)
-  expect (0,0,0) (moduleRowRetention owner)
+  miss inputs
+  miss inputs
+  kept <- moduleRowRetention owner
+  unless (kept == (0,0,0)) (fail "package relation exceeded the optional retention budget")
 
 -- Reconstruct every package owner and import slot from a single target's
 -- physical envelopes. The repeated request receives only the file offer.
@@ -5580,7 +5616,7 @@ worldPackageRelationOffers = withCapturedWorldContext $ \handles work producer p
         exists <- doesFileExist (stage </> file)
         when exists (fail "World rewrote its offered package relation")
       unless (capturedDiagnosticCounterValues counts reuse == Just [0,1])
-        (fail "World package relation did not reuse its neutral encoding")
+        (fail "World package relation did not reuse its sealed products and links")
 
 -- A trailing declaration needs a previously unreached export. Its preceding
 -- executable stage supplies an independent complete inventory for comparison.
