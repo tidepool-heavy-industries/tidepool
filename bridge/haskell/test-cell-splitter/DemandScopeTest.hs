@@ -1,6 +1,6 @@
 module DemandScopeTest (demandScopeChecks) where
 
-import Control.Exception (bracket)
+import Control.Exception (bracket, evaluate)
 import Control.Monad (forM_, unless, foldM)
 import Control.Monad.IO.Class (liftIO)
 import Data.List (sort)
@@ -12,13 +12,17 @@ import GHC
 import GHC.Driver.Backend (noBackend)
 import GHC.Types.Name (nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
+import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import System.Directory
   ( createDirectory, getTemporaryDirectory, removeDirectoryRecursive, removeFile )
 import System.FilePath ((</>))
 import System.IO (hClose, openTempFile)
+import System.Mem.StableName (makeStableName)
 import Tidepool.Binders (sourceModuleFlags)
+import Tidepool.CheckedCell (applyNativeAnnotations, resolveNativeAnnotations)
 import Tidepool.ExactHydration
 import Tidepool.ExtractUtil (getLibdir)
+import Tidepool.ImportSyntax (capturedParsedSource)
 import Tidepool.TypedSegment.Source
 import Tidepool.TypedSegment.Types
 
@@ -41,6 +45,16 @@ demandScopeChecks = do
       liftIO (capturedSourceTextChecks directory initial)
       forM_ controls $ \(name,root,aliases,expected) -> do
         source <- liftIO $ case name of
+          "DemandShadow" -> pure (unlines
+            ["module DemandShadow where", "segmentPure x = x"
+            ,"root = do { let { kept = old }; pure () }"])
+          "MixedBash" -> pure (unlines
+            ["{-# LANGUAGE QuasiQuotes #-}", "module MixedBash where"
+            ,"root = [bash| literal |]", "type T = [bash| type |]"])
+          "BareSplice" -> pure (unlines
+            ["{-# LANGUAGE TemplateHaskell #-}", "module BareSplice where", "root = $(pure undefined)"])
+          "TypedBracket" -> pure (unlines
+            ["{-# LANGUAGE TemplateHaskell #-}", "module TypedBracket where", "root = [|| () ||]"])
           "DeclarationModule" -> pure (unlines
             ["module DeclarationModule where", "data Box = Box Int", "refer = old"])
           "QualifiedOperand" -> pure (unlines
@@ -111,9 +125,11 @@ demandScopeChecks = do
                   pure ()
             Left diagnostic -> fail (name ++ ": wrong capture parsing refusal " ++ diagnostic)
             Right (Left (ModuleDemandQuasiQuoteRejected actualPath quotes))
-              | expected == QuoteRefusal && actualPath == path && quotes == ["doesNotExist"] -> pure ()
+              | expected == QuoteRefusal quotes && actualPath == path -> pure ()
             Right (Left failure) -> fail (name ++ ": wrong demand refusal " ++ show failure)
-            Right (Right _) | expected `elem` [SyntaxRefusal,QuoteRefusal] ->
+            Right (Right _) | QuoteRefusal _ <- expected ->
+              fail (name ++ ": refused source passed the syntax gate")
+            Right (Right _) | SyntaxRefusal <- expected ->
               fail (name ++ ": refused source passed the parser gate")
             Right (Right parsed) -> do
               let sealedPath = capturedGeneratedScaffoldPath captured
@@ -123,6 +139,31 @@ demandScopeChecks = do
                   && not (moduleDemandMatchesSource parsed sealedPath (sealedBytes <> BS.singleton 0)))
                 (fail (name ++ ": quote proof lost its exact source identity"))
               demanded <- moduleInputOccurrences environment scope parsed
+              -- The qualified terminal replaces an actual lexical reference.
+              -- Renaming the lowered root cannot reproduce the demand manifest.
+              if name == "DemandShadow" then do
+                plan <- either (fail . show) pure (typedSegmentPlan (replicate 64 '0') root
+                  [TypedItemPlan 0 "entry" (ValuePlacement 1) (LetItem "marker" ["kept"])])
+                let original = capturedParsedSource (capturedGeneratedImportSyntax (moduleDemandCapturedImports parsed))
+                transformed <- rewriteParsedSegmentRoot (GeneratedSegmentOperations (mkModuleName name)) plan actual original
+                let lowered = showSDocUnsafe (ppr transformed)
+                writeFile path lowered
+                second <- generatedCheckingTemplateRecipe actual (CheckedTemplateImports [] [])
+                  lowered lowered path name >>= either fail pure
+                loweredCapture <- captureGeneratedScaffoldSource second path >>= either fail pure
+                imports <- either fail pure (parseCapturedGeneratedImports actual loweredCapture)
+                loweredDemand <- either (fail . show) pure (prepareModuleDemand imports)
+                after <- moduleInputOccurrences environment scope loweredDemand
+                unless (demanded == Right [("old",0),("pure",1)] && after == Right [("old",0)])
+                  (fail ("shadowed terminal demand changed: " ++ show (demanded,after)))
+                putStrLn ("shadowed terminal demand (lexical,lowered) " ++ show (demanded,after))
+                noSlots <- resolveNativeAnnotations environment Nothing Nothing
+                (unchanged,_) <- applyNativeAnnotations noSlots original
+                before <- evaluate original >>= makeStableName
+                afterSlots <- evaluate unchanged >>= makeStableName
+                unless (before == afterSlots)
+                  (fail "slot-free demand rebuilt the parsed syntax")
+              else pure ()
               if name == "ScopeControl" then do
                 let makePlan checker = either (fail . show) pure
                       (typedSegmentPlan (replicate 64 '0') checker
@@ -245,12 +286,13 @@ observationContributionChecks directory flags = liftIO $ do
       (fail ("wrong observation contribution result " ++ show ordinal ++ ": " ++ show actual))
   putStrLn ("observation contribution: " ++ show (length cases) ++ " physical-boundary controls passed")
 
-data ExpectedDemand = Bindings [String] | SyntaxRefusal | QuoteRefusal | RenameRefusal
+data ExpectedDemand = Bindings [String] | SyntaxRefusal | QuoteRefusal [String] | RenameRefusal
   deriving (Eq, Show)
 
 controls :: [(String,String,[String],ExpectedDemand)]
 controls =
   [ ("ScopeControl","__tidepool_segment_check",["old","id","pure","field"],Bindings ["id","old","pure"])
+  , ("DemandShadow","root",["old","pure"],Bindings ["old","pure"])
   , ("ImportedMethod","root",["old"],Bindings ["old"])
   , ("LocalShadow","root",["old"],Bindings [])
   , ("DuplicateFields","root",["field","old"],Bindings [])
@@ -263,14 +305,18 @@ controls =
   , ("AliasNamespace","root",["versionBranch"],Bindings [])
   , ("AliasSynonyms","root",["first","second"],Bindings ["first","second"])
   , ("RenameError","root",["old"],RenameRefusal)
+  , ("RenameError","root",[],RenameRefusal)
   , ("MissingImport","root",["old"],RenameRefusal)
   , ("MalformedModule","root",[],SyntaxRefusal)
-  , ("ActualQuote","root",[],QuoteRefusal)
+  , ("ActualQuote","root",[],QuoteRefusal ["doesNotExist"])
+  , ("MixedBash","root",[],QuoteRefusal ["bash","bash"])
+  , ("BareSplice","root",[],QuoteRefusal [])
+  , ("TypedBracket","root",[],QuoteRefusal [])
   , ("QualifiedOperand","root",[],Bindings ["input"])
   , ("SameLabelOperand","root",["input"],Bindings ["input","input"])
   , ("UnusedHelperOperand","root",[],Bindings ["input"])
   , ("UnusedOperand","root",[],Bindings [])
   , ("ShadowOperand","root",[],Bindings [])
   , ("DeclarationModule","",["old"],Bindings ["old"])
-  , ("DeclarationQuote","",[],QuoteRefusal)
+  , ("DeclarationQuote","",[],QuoteRefusal ["doesNotExist"])
   ]

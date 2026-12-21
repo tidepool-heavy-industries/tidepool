@@ -390,6 +390,8 @@ resolveNativeAnnotations env request input = resolveNativeSlots env
     ++ maybe [] (\(count, signature) -> [(ActivationInputSlot, count, Just signature)]) input)
 
 applyNativeAnnotations :: ResolvedNativeSlots -> ParsedSource -> IO (ParsedSource, NameSet)
+-- Even a zero-count slot must be checked for unauthorized occurrences.
+applyNativeAnnotations (ResolvedNativeSlots []) source = pure (source,emptyNameSet)
 applyNativeAnnotations (ResolvedNativeSlots resolved) source = do
   counts <- newIORef Map.empty
   let inventory = Map.fromList resolved

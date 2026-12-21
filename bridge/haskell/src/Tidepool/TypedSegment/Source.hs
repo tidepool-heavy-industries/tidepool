@@ -14,7 +14,7 @@ import Control.Monad (forM, foldM, unless)
 import Control.Monad.State.Strict (StateT, runStateT, get, put, liftIO)
 import qualified Data.ByteString as BS
 import Data.Data (Data)
-import Data.Generics (everything, everywhere, everywhereM, mkQ, mkT, mkM, extQ)
+import Data.Generics (everything, everythingBut, everywhere, everywhereM, mkQ, mkT, mkM, extQ)
 import Data.List (intersect, nub, sort, sortOn)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -71,7 +71,7 @@ import Tidepool.ImportSyntax.Internal (mapImportPreservingSource)
 -- demand renamer can load any imported interface. The source may subsequently
 -- receive native type annotations, while the captured imports remain exact.
 data ParsedModuleDemand = ParsedModuleDemand
-  CapturedGeneratedImports ParsedSource [(RdrName,FastString)]
+  CapturedGeneratedImports ParsedSource BashSites
 
 moduleDemandCapturedImports :: ParsedModuleDemand -> CapturedGeneratedImports
 moduleDemandCapturedImports (ParsedModuleDemand captured _ _) = captured
@@ -206,45 +206,35 @@ annotateModuleDemand annotations (ParsedModuleDemand captured parsed sites) = do
 segmentDemandMatchesSource :: ParsedSegmentDemand -> FilePath -> BS.ByteString -> Bool
 segmentDemandMatchesSource = moduleDemandMatchesSource . segmentModuleDemand
 
--- The parser permits only expression-shaped Bash candidates. This spelling
--- filter is not authority: both demand and final scope must resolve every site
--- to the source-authenticated defining Name before lowering can proceed.
-expressionQuoteSites :: Data source => source -> [(RdrName,FastString)]
-expressionQuoteSites = everything (++) (mkQ [] selected)
-  where
-    selected :: HsExpr GhcPs -> [(RdrName,FastString)]
-    selected (HsUntypedSplice _ (HsQuasiQuote _ name source)) = [(name,unLoc source)]
-    selected _ = []
+-- Classify the captured syntax once. A Bash candidate is an opaque
+-- expression here, so its splice cannot be mistaken for a free-standing
+-- splice in a type, pattern or declaration. Both lexical scopes must still
+-- resolve the quoter to the authenticated Name.
+type BashSites = [(RdrName,FastString)]
 
-quoteFreeProbeSyntax :: ParsedSource -> ParsedSource
-quoteFreeProbeSyntax = everywhere (mkT erase)
+checkedQuoteSites :: ParsedSource -> Maybe BashSites
+checkedQuoteSites = everythingBut (liftA2 (++))
+  (mkQ (Just [],False) expression `extQ` splice)
   where
-    erase :: HsExpr GhcPs -> HsExpr GhcPs
-    erase (HsUntypedSplice _ (HsQuasiQuote _ name _)) = HsVar noExtField (noLocA name)
-    erase other = other
-
-hasCompileTimeSyntax :: ParsedSource -> Bool
-hasCompileTimeSyntax = everything (||) (mkQ False splice `extQ` expression)
-  where
-    splice :: HsUntypedSplice GhcPs -> Bool
-    splice _ = True
-    expression :: HsExpr GhcPs -> Bool
-    expression HsTypedSplice{} = True
-    expression HsTypedBracket{} = True
-    expression HsUntypedBracket{} = True
-    expression _ = False
+    expression :: HsExpr GhcPs -> (Maybe BashSites,Bool)
+    expression (HsUntypedSplice _ (HsQuasiQuote _ name source))
+      | occNameString (rdrNameOcc name) == "bash" = (Just [(name,unLoc source)],True)
+    expression HsUntypedSplice{} = (Nothing,True)
+    expression HsTypedSplice{} = (Nothing,True)
+    expression HsTypedBracket{} = (Nothing,True)
+    expression HsUntypedBracket{} = (Nothing,True)
+    expression _ = (Just [],False)
+    splice :: HsUntypedSplice GhcPs -> (Maybe BashSites,Bool)
+    splice _ = (Nothing,True)
 
 prepareModuleDemand :: CapturedGeneratedImports -> Either TypedSegmentFailure ParsedModuleDemand
-prepareModuleDemand captured
-  | all ((== "bash") . occNameString . rdrNameOcc . fst) sites
-      && not (hasCompileTimeSyntax (quoteFreeProbeSyntax parsed)) =
-        Right (ParsedModuleDemand captured parsed sites)
-  | otherwise = Left (ModuleDemandQuasiQuoteRejected path (map (showPpr flags) quotes))
+prepareModuleDemand captured = case checkedQuoteSites parsed of
+  Just sites -> Right (ParsedModuleDemand captured parsed sites)
+  Nothing -> Left (ModuleDemandQuasiQuoteRejected path (map (showPpr flags) quotes))
   where
     flags = capturedGeneratedImportFlags captured
     parsed = capturedParsedSource (capturedGeneratedImportSyntax captured)
     path = capturedGeneratedScaffoldPath (capturedGeneratedImportSource captured)
-    sites = expressionQuoteSites parsed
     quotes = quasiQuoteOccurrences flags parsed
 
 prepareSegmentDemand :: TypedSegmentPlan -> CapturedGeneratedImports
@@ -334,15 +324,17 @@ moduleInputOccurrencesWithBash :: ShippedSources -> HscEnv -> Map.Map (String,St
   -> CapturedInterfaceInputs -> SegmentDemandScope binding -> ParsedModuleDemand
   -> IO (Either TypedSegmentFailure [(String,binding)])
 moduleInputOccurrencesWithBash sources environment admitted capturedInterfaces scope (ParsedModuleDemand captured parsed sites) = do
-  authority <- if null sites then pure Nothing else Just <$> resolveBashQuoteAuthority sources environment admitted capturedInterfaces
+  authority <- if null sites then pure Nothing else do
+    issued <- resolveBashQuoteAuthority sources environment admitted capturedInterfaces
+    pure (Just (issued,sites))
   renameDemandProbe environment scope (capturedGeneratedImportFlags captured) authority parsed
 
 -- Unique Exact markers correlate sites across renaming without relying on
 -- source spans (authored LINE pragmas may duplicate those). Marker Names are
 -- probe-local and never reach the checked or prepared program.
-markQuoteSites :: ParsedSource -> IO (ParsedSource,[Name])
-markQuoteSites parsed = do
-  markers <- forM (expressionQuoteSites parsed) $ \_ -> do
+markQuoteSites :: BashSites -> ParsedSource -> IO (ParsedSource,[Name])
+markQuoteSites sites parsed = do
+  markers <- forM sites $ \_ -> do
     unique <- uniqFromTag 'q'
     pure (mkInternalName unique (mkVarOcc "site") noSrcSpan)
   (marked,remaining) <- runStateT (everywhereM (mkM mark) parsed) markers
@@ -362,11 +354,14 @@ markQuoteSites parsed = do
     mark other = pure other
 
 renameDemandProbe :: HscEnv -> SegmentDemandScope binding -> DynFlags
-  -> Maybe BashQuoteAuthority -> ParsedSource
+  -> Maybe (BashQuoteAuthority,BashSites) -> ParsedSource
   -> IO (Either TypedSegmentFailure [(String,binding)])
 renameDemandProbe environment (SegmentDemandScope aliases bindings) flags authority parsed = do
-  (marked,markers) <- markQuoteSites parsed
-  unless (not (hasCompileTimeSyntax marked)) (throwIO ModuleDemandImportSourceMismatch)
+  -- The only edits permitted to the demand tree are native type slots
+  -- and matched imports. Final checking reclassifies its own lowered tree.
+  (marked,markers) <- case authority of
+    Nothing -> pure (parsed,[])
+    Just (_,sites) -> markQuoteSites sites parsed
   let probeFlags = gopt_set (gopt_unset flags Opt_HelpfulErrors) Opt_DeferOutOfScopeVariables
       probe = hscUpdateFlags (const probeFlags) environment
       syntax = unLoc marked
@@ -388,14 +383,18 @@ renameDemandProbe environment (SegmentDemandScope aliases bindings) flags author
   pure $ case renamed of
     Nothing -> Left (InputDemandRenameRejected (diagsFromMessages (fmap GhcTcRnMessage diagnostics)))
     Just result ->
-      let sites = everything (++) (mkQ [] (quoteReference markers)) result
-          expected = case authority of
-            Nothing -> []
-            Just issued -> [(marker,bashQuoteName issued) | marker <- markers]
-          selected = everything (++) (mkQ [] occurrence) result
+      let validSites = case authority of
+            Nothing -> True
+            Just (issued,_) ->
+              let sites = everything (++) (mkQ [] (quoteReference markers)) result
+                  expected = [(marker,bashQuoteName issued) | marker <- markers]
+              in sortOn fst sites == sortOn fst expected
+          selected
+            | Map.null bindings = []
+            | otherwise = everything (++) (mkQ [] occurrence) result
           demanded = Map.fromList
             [(name,(alias,binding)) | name <- selected, Just (alias,binding) <- [Map.lookup name bindings]]
-      in if sortOn fst sites /= sortOn fst expected
+      in if not validSites
            then Left (ModuleDemandQuasiQuoteRejected "<resolved demand>" ["unproved literal Bash quoter"])
            else Right (sortOn fst (Map.elems demanded))
   where
@@ -421,10 +420,10 @@ lowerModuleBashQuotes sources admitted capturedInterfaces environment (ParsedMod
   | null sites = pure native
   | otherwise = do
       let parsed = pm_parsed_source (refinedParsedModule refined)
-      unless (expressionQuoteSites parsed == sites) (throwIO ModuleDemandImportSourceMismatch)
+      unless (checkedQuoteSites parsed == Just sites) (throwIO ModuleDemandImportSourceMismatch)
       authority <- resolveBashQuoteAuthority sources environment admitted capturedInterfaces
       empty <- newSegmentDemandScope environment (Map.empty :: Map.Map String ())
-      verified <- renameDemandProbe environment empty (capturedGeneratedImportFlags captured) (Just authority) parsed
+      verified <- renameDemandProbe environment empty (capturedGeneratedImportFlags captured) (Just (authority,sites)) parsed
       either throwIO (const (pure ())) verified
       lowered <- mapImportPreservingSource (pure . everywhere (mkT (lower authority))) refined
       pure (NativeParsedModule lowered (unionNameSets [uses,bashQuoteNames authority]))
