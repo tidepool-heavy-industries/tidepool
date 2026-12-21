@@ -3656,6 +3656,7 @@ parsedImportOriginChecks flags = bracket temporary removeDirectoryRecursive $ \d
   let source = "import qualified Data.List\n  as AuthoredList\ndata RoleMarker = RoleMarker\n"
       templates = map ("{-# LANGUAGE UndecidableInstances #-}\n" ++) [checkTemplate
         , "-- π λ before the header\n" ++ checkTemplate
+        , replaceHeader "import qualified Data.Char as First; {- 🍵 -} import qualified Data.Char as Second\n"
         , Text.unpack (Text.replace "import GHC.Generics (Generic)"
             "import GHC.Generics\n  (Generic)" (Text.pack checkTemplate))
         , replaceHeader "{-# LINE 900 \"virtual-role-source.hs\" #-}\n"
@@ -3685,6 +3686,16 @@ parsedImportOriginChecks flags = bracket temporary removeDirectoryRecursive $ \d
       [origin | ("Tidepool.Inspection.Display",origin) <- observations]
     unless (not (null [() | ("GHC.Generics",ProtectedCompiler) <- observations]))
       (fail "role census did not observe the actual generated Generic import")
+    when ("Data.Char as Second" `isInfixOf` template) $ do
+      assertEqual "same-line protected imports" [ProtectedCompiler,ProtectedCompiler]
+        [origin | ("Data.Char",origin) <- observations]
+      let changed = Text.unpack (Text.replace "as Second" "as MovedX" (Text.pack rendered))
+      unless (changed /= rendered) (fail "same-line import control did not change its second occurrence")
+      rejected <- generatedCheckingTemplateRecipeWithImportRendering selected (CheckedTemplateImports [] [])
+        mapped template (literalImportRendering changed) path "CellCheck"
+      case rejected of
+        Left _ -> pure ()
+        Right _ -> fail "same-line import check missed the changed second occurrence"
     incomplete <- generatedCheckingTemplateRecipeWithImportRendering selected (CheckedTemplateImports [] [])
       mapped template (literalImportRendering rendered) path "CellCheck" >>= either fail pure
     missing <- captureGeneratedScaffoldSource incomplete path >>= either fail pure

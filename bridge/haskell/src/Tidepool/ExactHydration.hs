@@ -71,12 +71,12 @@ import Control.Concurrent.MVar (MVar, newMVar, modifyMVar, modifyMVarMasked)
 import Control.Concurrent (myThreadId)
 import GHC.Types.Name.Cache (NameCache(nsNames,nsUniqChar), OrigNameCache)
 import Control.Monad.IO.Class (liftIO)
-import Data.List (mapAccumL)
+import Data.Traversable (mapAccumM)
 import Control.Exception
   ( Exception, IOException, SomeException, SomeAsyncException, bracket, try, fromException, throwIO, evaluate )
 import Data.Char (isHexDigit, toLower)
 import Data.Maybe (isJust)
-import Data.List (nub, sortOn)
+import Data.List (mapAccumL, nub, sortOn)
 import GHC.Data.Strict qualified as Strict
 import qualified Data.ByteString as BS
 import qualified Crypto.Hash.SHA256 as SHA256
@@ -739,6 +739,25 @@ instance Show GeneratedScaffoldRecipe where
   show (GeneratedScaffoldRecipe path name _ line interfaces _ _ role _) =
     "GeneratedScaffoldRecipe " ++ show (path,name,line,interfaces,role)
 
+-- GHC supplies import spans in physical source order. Walk the prefix once
+-- per source, counting decoded characters (including tabs) independently of
+-- logical LINE mappings. Repeated imports can start on the same line.
+data TemplateCursor = TemplateCursor !Int !Int !Int String
+
+templateStart :: String -> TemplateCursor
+templateStart = TemplateCursor 0 1 0
+
+seekTemplate :: (Int -> Int -> Int -> Ordering) -> TemplateCursor -> Maybe TemplateCursor
+seekTemplate compareSite = advance
+  where
+    advance cursor@(TemplateCursor position line column source) = case compareSite position line column of
+      EQ -> Just cursor
+      GT -> Nothing
+      LT -> case source of
+        [] -> Nothing
+        '\n':rest -> advance (TemplateCursor (position+1) (line+1) 0 rest)
+        _:rest -> advance (TemplateCursor (position+1) line (column+1) rest)
+
 captureProtectedTemplateImports :: DynFlags -> String -> Either String ProtectedTemplateImports
 captureProtectedTemplateImports = captureProtectedTemplateImportsAt preambleImportMarker
 
@@ -758,20 +777,21 @@ captureProtectedTemplateImportsAt marker flags source = do
       (stringToStringBuffer headerSource) (mkRealSrcLoc (mkFastString "<protected-template>") 1 1)) of
     PFailed _ -> Left "GHC could not parse the protected template header"
     POk _ header -> Right header
-  occurrences <- forM (hsmodImports (unLoc parsed)) $ \located -> do
-    (start,end) <- case getBufSpan (getLocA located) of
-      Strict.Just span' -> Right (bufPos (bufSpanStart span'),bufPos (bufSpanEnd span'))
-      Strict.Nothing -> Left "protected template import lacks its physical range"
-    unless (0 <= start && start < end && end <= length source)
-      (Left "protected template import leaves its captured source")
-    let before = take start source
-        first = start - length (takeWhile (/= '\n') (reverse before))
-        declaration = unLoc located
-        owner = moduleNameString (unLoc (ideclName declaration))
-        line = 1 + length (filter (== '\n') before)
-        imported = take (end-start) (drop start source)
-    shape <- TemplateImportShape <$> either (Left . show) Right (describeImport declaration)
-    pure (ProtectedTemplateImport owner line (start-first) imported shape)
+  let sourceLength = length source
+      invalid = "protected template import leaves its captured source"
+      capture cursor located = do
+        (start,end) <- case getBufSpan (getLocA located) of
+          Strict.Just span' -> Right (bufPos (bufSpanStart span'),bufPos (bufSpanEnd span'))
+          Strict.Nothing -> Left "protected template import lacks its physical range"
+        unless (0 <= start && start < end && end <= sourceLength) (Left invalid)
+        next@(TemplateCursor _ line column remaining) <- maybe (Left invalid) Right
+          (seekTemplate (\position _ _ -> compare position start) cursor)
+        let declaration = unLoc located
+            owner = moduleNameString (unLoc (ideclName declaration))
+            imported = take (end-start) remaining
+        shape <- TemplateImportShape <$> either (Left . show) Right (describeImport declaration)
+        pure (next,ProtectedTemplateImport owner line column imported shape)
+  (_,occurrences) <- mapAccumM capture (templateStart source) (hsmodImports (unLoc parsed))
   case insertionBoundaries of
     [] -> pure (ProtectedTemplateImports source False occurrences)
     [boundary]
@@ -868,23 +888,20 @@ generatedScaffoldRecipeWithOriginsFor purpose _flags
         [occurrence | occurrence@(owner,_,_,source,_) <- mappedOccurrences
         , owner == templateInterfaceModule interface, source /= compilerImport]
       compilerImportLines = [line | (_,line,_,source,_) <- mappedOccurrences, source == compilerImport]
-      mappedOccurrence (_,line,offset,source,_) = do
-        let first = sum (map ((+1) . length) (take (line-1) (lines rendered))) + offset
-            renderedSource = take (length source) (drop first rendered)
-        unless (renderedSource == source) (Left "checked template interface import is missing, duplicated, or changed")
-      templateOccurrences interface = do
-        let selected = mappedFor interface
-        mapM_ mappedOccurrence selected
-        pure [(interface,line,shape) | (_,line,_,_,shape) <- selected]
+      invalid = "checked template interface import is missing, duplicated, or changed"
+      mappedOccurrence cursor (_,line,offset,source,_) = do
+        next@(TemplateCursor first _ _ remaining) <- maybe (Left invalid) Right
+          (seekTemplate (\_ row column -> compare row line <> compare column offset) cursor)
+        let width = length source
+        unless (take width remaining == source) (Left invalid)
+        pure (next,(first,first+width,ProtectedCompiler))
+      renderedLength = length rendered
   pure $ do
     unless (mappedSource == protectedTemplate)
       (Left "protected template occurrence map belongs to another source")
-    mapM_ mappedOccurrence mappedOccurrences
-    let lineStart line = sum (map ((+1) . length) (take (line-1) (lines rendered)))
-        protectedOrigins = [(lineStart line+offset,lineStart line+offset+length source,ProtectedCompiler)
-          | (_,line,offset,source,_) <- mappedOccurrences]
+    (_,protectedOrigins) <- mapAccumM mappedOccurrence (templateStart rendered) mappedOccurrences
     insertedOrigins <- forM origins $ \(start,end,origin) -> do
-      unless (start >= 0 && end > start && end <= length rendered)
+      unless (start >= 0 && end > start && end <= renderedLength)
         (Left "rendered import occurrence leaves its captured source")
       pure (start,end,origin)
     let census = sortOn (\(start,_,_) -> start) (protectedOrigins ++ insertedOrigins)
@@ -894,10 +911,10 @@ generatedScaffoldRecipeWithOriginsFor purpose _flags
         graphOwners = [(templateInterfaceUnit interface,templateInterfaceModule interface) | interface <- interfaces]
     unless (length roots == Set.size rootSet && all (`elem` graphOwners) roots)
       (Left "checked template roots are duplicated or leave their sealed graph")
-    selected <- concat <$> mapM templateOccurrences
-      [interface | interface <- interfaces
-      , (templateInterfaceUnit interface,templateInterfaceModule interface) `Set.member` rootSet]
-    let key interface = (templateInterfaceUnit interface,templateInterfaceModule interface)
+    let selected = [(interface,line,shape) | interface <- interfaces
+          , (templateInterfaceUnit interface,templateInterfaceModule interface) `Set.member` rootSet
+          , (_,line,_,_,shape) <- mappedFor interface]
+        key interface = (templateInterfaceUnit interface,templateInterfaceModule interface)
         graph = Map.fromList [(key interface,interface) | interface <- interfaces]
         reachable seen [] = Right (Map.elems seen)
         reachable seen (owner:rest)
