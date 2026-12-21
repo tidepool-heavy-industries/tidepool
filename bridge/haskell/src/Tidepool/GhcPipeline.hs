@@ -2403,27 +2403,33 @@ mergeWorldCanonicalRecovery :: WorldCanonicalRecovery -> WorldCanonicalRecovery 
 mergeWorldCanonicalRecovery (WorldCanonicalRecovery additions) (WorldCanonicalRecovery previous) =
   WorldCanonicalRecovery (Map.union additions previous)
 
--- Snapshot only published slices. A later planning request has a ticket
--- but no completed products. It cannot supersede an older donor. Retain
--- neither the cache nor the mutable publication cells in a pending attempt.
-data WorldCanonicalCandidates = WorldCanonicalCandidates !WorldCanonicalRecovery ![WorldCanonicalRecovery]
+-- The first local miss snapshots published slices once for this stage. Only
+-- the live cycle or checked writer can supply the registry. No held World
+-- or mutable publication cell escapes into the pending result.
+data WorldCanonicalCandidates = WorldCanonicalCandidates !WorldCanonicalRecovery
+  !(IORef (Maybe [(Integer,WorldCanonicalRecovery)]))
 
-noWorldCanonicalCandidates :: WorldCanonicalCandidates
-noWorldCanonicalCandidates = WorldCanonicalCandidates emptyWorldCanonicalRecovery []
+noWorldCanonicalRecovery :: OriginalReceiver -> RecoveryWorkspace -> OriginalVersion -> IO ()
+noWorldCanonicalRecovery _ _ _ = pure ()
 
 committedCanonicalSiblings :: CompilerWorldCache -> WorldDependencyPolicy -> IssuedWorldRealization
-  -> IO [WorldCanonicalRecovery]
-committedCanonicalSiblings cache policy current =
-  foldM collect [] (cachedCompilerWorldOrder cache)
+  -> IO [(Integer,WorldCanonicalRecovery)]
+committedCanonicalSiblings cache policy current = do
+  (examined,donors) <- foldM collect (0,[]) (Map.toDescList (cachedCompilerWorldOrder cache))
+  timing <- readTimingEnabled
+  emitCount timing "world.cell.sibling_tickets_examined" examined
+  pure (reverse donors)
   where
-    collect donors root = case lookupCompilerWorld root cache of
+    -- Ranks count all other retained tickets, including uncommitted plans.
+    collect previous@(count,donors) (_,root) = case lookupCompilerWorld root cache of
       Just (HeldCompilerWorld _ issued _ prepared) | issued /= current -> do
+        rank <- evaluate (count + 1)
         WorldPreparedModules _ _ completed _ _ <- readIORef prepared
         case completed of
           Just (WorldCompletedDependencies donor _ recovery@(WorldCanonicalRecovery versions))
-            | donor == policy, not (Map.null versions) -> pure (recovery:donors)
-          _ -> pure donors
-      _ -> pure donors
+            | donor == policy, not (Map.null versions) -> pure (rank,(rank,recovery):donors)
+          _ -> pure (rank,donors)
+      _ -> pure previous
 
 data WorldCompletedDependencies = WorldCompletedDependencies WorldDependencyPolicy WorldModuleVersions !WorldCanonicalRecovery
 
@@ -2491,14 +2497,14 @@ beginHeldWorldDependencyAttempt timing universe
   unless (samePackagePreparationContext expectedPackages actualPackages) (throwIO WorldCellCorrupt)
   recovery <- selectCompilerRecoveryFromCheckpoint timing checkpoint []
   recoveryRef <- newIORef recovery
-  siblings <- if worldInputsPrimaryIsEmpty facts then pure []
-    else committedCanonicalSiblings (universeWorlds universe) policy reference
+  siblings <- if worldInputsPrimaryIsEmpty facts then newIORef (Just []) else newIORef Nothing
   let candidates = WorldCanonicalCandidates canonicalRecovery siblings
   pure (WorldDependencyAttempt (worldInputsIdentity facts) reference policy namespace versions candidates cache memo recoveryRef (universeInterpreter universe) (universeRecovery universe) checkpoint)
 
 worldDependencyCycle :: Bool -> WorldDependencyAttempt -> CompilerUniverse -> IORef InterpreterAttemptState -> CycleState
-worldDependencyCycle timing (WorldDependencyAttempt _ _ _ _ versions canonicalRecovery cache memo recoveryRef _ _ checkpoint) universe attempt =
-  TransactionCycle cache memo Nothing versions (universeSourceVersions universe) canonicalRecovery activate
+worldDependencyCycle timing (WorldDependencyAttempt _ reference policy _ versions candidates cache memo recoveryRef _ _ checkpoint) universe attempt =
+  TransactionCycle cache memo Nothing versions (universeSourceVersions universe)
+    (inheritWorldCanonicalRecovery (universeWorlds universe) policy reference candidates) activate
     (universeInterpreter universe) (universePackageFinder universe) attempt
   where
     activate selected = do
@@ -2640,8 +2646,10 @@ sealWorldCanonicalRecovery (PendingWorldDependencies _ _ _ _ _ recovery _ pendin
   captured <- attachWorldFinalizations artifacts sources reusable
   writeIORef pending (Just (WorldDependencyAdditions captured (mergeWorldCanonicalRecovery additions known) Map.empty support))
 
-inheritWorldCanonicalRecovery :: OriginalReceiver -> WorldCanonicalCandidates -> RecoveryWorkspace -> OriginalVersion -> IO ()
-inheritWorldCanonicalRecovery receiver (WorldCanonicalCandidates (WorldCanonicalRecovery roots) siblings) current version =
+inheritWorldCanonicalRecovery :: CompilerWorldCache -> WorldDependencyPolicy -> IssuedWorldRealization
+  -> WorldCanonicalCandidates -> OriginalReceiver -> RecoveryWorkspace -> OriginalVersion -> IO ()
+inheritWorldCanonicalRecovery cache policy reference
+    (WorldCanonicalCandidates (WorldCanonicalRecovery roots) siblings) receiver current version =
   case Map.lookup version roots of
     Just local -> do
       HomeRecoverySlice owner packages snapshot <- validate local
@@ -2651,24 +2659,32 @@ inheritWorldCanonicalRecovery receiver (WorldCanonicalCandidates (WorldCanonical
         (compilerOriginalProjections current) (compilerOriginalProjections inherited) owner
       timing <- readTimingEnabled
       emitCount timing "world.cell.inherited_raw_projection_alternatives" (fromIntegral added)
-    Nothing -> trySiblings [slice | WorldCanonicalRecovery versions <- siblings
-      , Just slice <- [Map.lookup version versions]]
-  where
-    bodies = compilerPreparedBodies current
-    trySiblings [] = pure ()
-    trySiblings (candidate:rest) = do
-      HomeRecoverySlice _ _ (RecoverySnapshot _ _ prepared raw) <- validate candidate
-      inherited <- inheritOriginalVersion receiver bodies prepared version
-      timing <- readTimingEnabled
+    Nothing -> do
+      donors <- readIORef siblings >>= \case
+        Just offered -> pure offered
+        Nothing -> do
+          offered <- committedCanonicalSiblings cache policy reference
+          writeIORef siblings (Just offered)
+          pure offered
+      inherited <- inheritOriginalVersion receiver bodies version
+        [offer rank slice | (rank,WorldCanonicalRecovery versions) <- donors
+          , Just slice <- [Map.lookup version versions]]
       case inherited of
-        OriginalUnavailable -> do
-          emitCount timing "world.cell.sibling_body_skips" 1
-          trySiblings rest
+        OriginalUnavailable -> pure ()
         OriginalAlreadyPresent -> pure ()
-        OriginalInherited rebound -> do
+        OriginalInherited rebound (rank,raw) -> do
           added <- inheritReboundOriginalProjections (compilerOriginalProjections current) raw rebound
+          timing <- readTimingEnabled
+          let owner = originalVersionOwner version
+          emitCount timing ("world.cell.sibling_donor_rank." ++ unitString (moduleUnit owner)
+            ++ ":" ++ moduleNameString (moduleName owner)) rank
           emitCount timing "world.cell.sibling_canonical_bodies" 1
           emitCount timing "world.cell.sibling_projection_offers" (fromIntegral added)
+  where
+    bodies = compilerPreparedBodies current
+    offer rank candidate = do
+      HomeRecoverySlice _ _ (RecoverySnapshot _ _ prepared raw) <- validate candidate
+      pure (prepared,(rank,raw))
     validate slice@(HomeRecoverySlice owner packages _) = do
       unless (owner == originalVersionOwner version && samePackagePreparationContext packages (compilerPackagePreparation current))
         (throwIO WorldCellCorrupt)
@@ -3257,7 +3273,7 @@ runWorldPublicModule producer universe baseEnv timing
             identity <- liftIO newTimingRequestIdentity
             start <- monotonicTime
             resources <- beginResourceTiming timing
-            let cycle = TransactionCycle cache memo Nothing Map.empty Map.empty noWorldCanonicalCandidates
+            let cycle = TransactionCycle cache memo Nothing Map.empty Map.empty noWorldCanonicalRecovery
                   (const (selectRecoveryWorkspace timing baseEnv (universeRecovery universe) []))
                   (universeInterpreter universe) (universePackageFinder universe) interpreterAttempt
             CheckedPublicModuleResult target compiled evidence _ <- runCompileCycle
@@ -4823,7 +4839,7 @@ data CycleState = TransactionCycle
   -- Ordinary products are candidates only after current World source admission.
   -- They never enter the World's committed inventory without normal completion.
   , cycleFallbackSourceVersions :: WorldModuleVersions
-  , cycleCanonicalRecovery :: WorldCanonicalCandidates
+  , cycleCanonicalRecovery :: OriginalReceiver -> RecoveryWorkspace -> OriginalVersion -> IO ()
   , cycleActivateRecovery :: Map.Map Module CompletedModuleVersion -> IO RecoveryWorkspace
   , cycleInterpreter :: IORef CompilerInterpreterState
   , cyclePackageFinder :: PackageFinderFacts
@@ -8780,7 +8796,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               cache <- maybe newPreparedBodyCache (pure . compilerPreparedBodies) canonicalRecovery
               Just <$> newPreparedCanonicalModuleTaskPreparer canonicalEnvironmentForTasks cache inputs
                 (\receiver version -> forM_ canonicalRecovery $ \recovery ->
-                  inheritWorldCanonicalRecovery receiver (cycleCanonicalRecovery cycleState) recovery version)
+                  cycleCanonicalRecovery cycleState receiver recovery version)
           let prepareCanonical summary input = do
                 prepare <- maybe (liftIO (throwIO WorldCellCorrupt)) pure canonicalPrepare
                 siblings <- liftIO (readIORef preparedSiblingsRef)
@@ -10455,7 +10471,7 @@ worldCompilerCompletionPlannedDeclaration (WorldCompilerCompletion _ _ original)
 -- A live compiled stage retains its actual result only until the paired writer
 -- seals it. The completed predecessor below retains metadata, never this handle.
 data CompiledWorldStage = CompiledWorldStage PreparedPipelineResult WorldCompilerCompletion WorldInputFacts
-  !WorldNativeCoordinates RecoveryWorkspace (IO ())
+  !WorldNativeCoordinates RecoveryWorkspace (IO CompilerWorldCache)
   (FinalizedSourceDependencies -> Map.Map Name FinalizedSourceDependencies -> Map.Map (String,String) CanonicalInterfaceProof -> IO ())
 
 -- Identity facts describe the successfully compiled stage. They grant neither
@@ -10560,7 +10576,7 @@ withCompiledWorldStage (CompiledWorldStage prepared completion _ _ _ guard _) us
 withCompiledWorldStageRecovery :: CompiledWorldStage
   -> (PreparedPipelineResult -> RecoveryWorkspace -> CompilerExecutor -> IO a) -> IO a
 withCompiledWorldStageRecovery (CompiledWorldStage prepared completion _ _ recovery guard _) use = do
-  guard
+  void guard
   let PendingWorldDependencies executor _ _ _ _ _ _ _ = worldCompilerCompletionDependencies completion
   use prepared recovery executor
 
@@ -10574,9 +10590,9 @@ withCompiledWorldNativeCoordinates (CompiledWorldStage _ _ _ (WorldNativeCoordin
 
 inheritCompiledWorldCanonicalRecovery :: CompiledWorldStage -> OriginalReceiver -> OriginalVersion -> IO ()
 inheritCompiledWorldCanonicalRecovery (CompiledWorldStage _ completion _ _ recovery guard _) receiver version = do
-  guard
-  let PendingWorldDependencies _ _ _ _ roots _ _ _ = worldCompilerCompletionDependencies completion
-  inheritWorldCanonicalRecovery receiver roots recovery version
+  cache <- guard
+  let PendingWorldDependencies _ _ reference policy roots _ _ _ = worldCompilerCompletionDependencies completion
+  inheritWorldCanonicalRecovery cache policy reference roots receiver recovery version
 
 requireSameCompiledWorldStage :: CompiledWorldStage -> CompiledWorldStage -> IO ()
 requireSameCompiledWorldStage first second = withCompiledWorldStage first $ \_ actual ->
@@ -10591,7 +10607,7 @@ finishCompiledWorldStage :: CompiledWorldStage -> [OriginalVersion] -> Finalized
   -> Map.Map Name FinalizedSourceDependencies -> Map.Map (String,String) CanonicalInterfaceProof
   -> FinalizedModuleArtifacts -> IO WorldCompilerCompletion
 finishCompiledWorldStage (CompiledWorldStage prepared completion _ _ recovery guard finish) versions sources outputs certified artifacts = do
-  guard
+  void guard
   let target = tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
   evictCompilerRecovery recovery (== target)
   sealWorldCanonicalRecovery (worldCompilerCompletionDependencies completion) versions artifacts
@@ -11140,7 +11156,8 @@ withResidentCompilerScopes baseIncludes useRequests = do
                                   WorldCellPrefix _ _ _ _ _ _ _ currentState <- readIORef prefixRef
                                   case currentState of
                                     WorldStageCompiled _ actual
-                                      | samePendingWorldDependencies actual (worldCompilerCompletionDependencies completion) -> pure ()
+                                      | samePendingWorldDependencies actual (worldCompilerCompletionDependencies completion) ->
+                                          universeWorlds <$> readIORef universe
                                     _ -> throwIO CheckedPurposeMismatch
                             case result of
                               CompletedWorldCompilerResult value recovery fence owner _ -> do
@@ -11404,7 +11421,7 @@ residentCompileOne guard producer selection retained universeRef active interpre
   setSession (hscUpdateFlags flags attempt {hsc_targets=[]})
   result <- runCompileCycle selection
     (TransactionCycle cache memo candidates
-      (universeSourceVersions universe) Map.empty noWorldCanonicalCandidates
+      (universeSourceVersions universe) Map.empty noWorldCanonicalRecovery
       activateRecovery (universeInterpreter universe) (universePackageFinder universe) interpreterAttempt)
     policy incarnation timing requestIdentity sessionT0 resources variant path
   final <- getSession

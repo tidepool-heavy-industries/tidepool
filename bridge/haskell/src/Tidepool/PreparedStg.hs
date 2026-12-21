@@ -571,22 +571,33 @@ reboundOriginalBodies (ReboundOriginal source current) = (source,current)
 
 -- Only a rejected donor can justify trying another. An already selected
 -- body must keep its own projection identity, even when it has no groups.
-data OriginalInheritance
+data OriginalInheritance a
   = OriginalUnavailable
   | OriginalAlreadyPresent
-  | OriginalInherited !ReboundOriginal
+  | OriginalInherited !ReboundOriginal a
 
-inheritOriginalVersion :: OriginalReceiver -> PreparedBodyCache -> PreparedBodySnapshot
-  -> OriginalVersion -> IO OriginalInheritance
-inheritOriginalVersion (OriginalReceiver env sites siblings) target (PreparedBodySnapshot _ originals _) version =
-  case lookupOwnerEntry owner version originals of
-    Nothing -> pure OriginalUnavailable
-    Just alternatives -> tryBodies (Sites.orderedAlternatives alternatives)
+-- Verify offers in order. Return the matching donor's projection evidence
+-- only with the allocation it actually supplied.
+inheritOriginalVersion :: OriginalReceiver -> PreparedBodyCache -> OriginalVersion
+  -> [IO (PreparedBodySnapshot,a)] -> IO (OriginalInheritance a)
+inheritOriginalVersion (OriginalReceiver env sites siblings) target version = tryDonors
   where
     owner = originalVersionOwner version
-    tryBodies [] = pure OriginalUnavailable
-    tryBodies (PreparedOriginalAlternative original prepared:rest)
-      | not (preparedSiteDependenciesMatch sites siblings prepared) = tryBodies rest
+    tryDonors [] = pure OriginalUnavailable
+    tryDonors (offer:rest) = do
+      (PreparedBodySnapshot _ originals _,evidence) <- offer
+      result <- case lookupOwnerEntry owner version originals of
+        Nothing -> pure OriginalUnavailable
+        Just alternatives -> tryBodies evidence (Sites.orderedAlternatives alternatives)
+      case result of
+        OriginalUnavailable -> do
+          timing <- readTimingEnabled
+          emitCount timing "world.cell.sibling_body_skips" 1
+          tryDonors rest
+        _ -> pure result
+    tryBodies _ [] = pure OriginalUnavailable
+    tryBodies evidence (PreparedOriginalAlternative original prepared:rest)
+      | not (preparedSiteDependenciesMatch sites siblings prepared) = tryBodies evidence rest
       | otherwise = do
           resolver <- captureIdentityResolver env (Just (hm_iface (finalizedHomeModInfo original)))
           -- The numeric identities embedded in STG also depend on the exact
@@ -599,7 +610,7 @@ inheritOriginalVersion (OriginalReceiver env sites siblings) target (PreparedBod
                   Right prior -> case encodeTypeSyntaxIdentity resolver graph roots of
                     Right actual -> prior == actual
                     Left _ -> False
-          if not (all sameSyntax (pmPreparedSites prepared)) then tryBodies rest else do
+          if not (all sameSyntax (pmPreparedSites prepared)) then tryBodies evidence rest else do
             token <- evaluate prepared >>= makeStableName
             carrier <- evaluate $ if preparedUsesSiteAuthority prepared
               then Sites.preparedSiteRequestAuthority sites else Nothing
@@ -613,7 +624,7 @@ inheritOriginalVersion (OriginalReceiver env sites siblings) target (PreparedBod
                     preparedSiteDependenciesMatch sites siblings body
               in if any matches available then pure (known,OriginalAlreadyPresent)
                  else pure (insertOriginalAlternative owner version alternative known,
-                            OriginalInherited (ReboundOriginal token current))
+                            OriginalInherited (ReboundOriginal token current) evidence)
 
 preparedBodyHasOriginalVersion :: PreparedBodyCache -> OriginalVersion -> IO Bool
 preparedBodyHasOriginalVersion cache version =

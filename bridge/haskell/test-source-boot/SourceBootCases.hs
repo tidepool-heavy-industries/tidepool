@@ -4850,13 +4850,14 @@ candidateRequestSitedSiblingsAt work = do
     packages <- either fail pure (decodeCapturedPackageImports iface packageBytes)
     pure (proof,packages)
   canonical <- captureCanonicalOriginalInputs (scopeProducerSha256 fullScope) installed proofs
-  forM_ [(siblingsA,True),(siblingsB,False)] $ \(supplied,expectedReuse) -> do
+  [_,incompatible] <- forM [(siblingsA,True),(siblingsB,False)] $ \(supplied,expectedReuse) -> do
     targetBodies <- newPreparedBodyCache
     transfer <- newPreparedCanonicalModuleTaskPreparer (hydratedExactEnvironment installed) targetBodies canonical $ \receiver version -> do
-      inherited <- inheritOriginalVersion receiver targetBodies donor version
-      repeated <- inheritOriginalVersion receiver targetBodies donor version
+      let borrow = inheritOriginalVersion receiver targetBodies version [pure (donor,())]
+      inherited <- borrow
+      repeated <- borrow
       case (expectedReuse,inherited,repeated) of
-        (True,OriginalInherited _,OriginalAlreadyPresent) -> pure ()
+        (True,OriginalInherited _ (),OriginalAlreadyPresent) -> pure ()
         (False,OriginalUnavailable,OriginalUnavailable) -> pure ()
         _ -> fail "canonical sibling ignored the typed helper or replaced an admitted projection key"
     transfer supplied fullOwner >>= \case
@@ -4868,6 +4869,27 @@ candidateRequestSitedSiblingsAt work = do
             && length (pmYieldSites output) == 1 && null (pmSiteRejections output))
           (fail "canonical sibling did not rebind or reprepare the selected typed body")
       Nothing -> fail "canonical sibling lost the admitted typed owner"
+    freezePreparedBodyCache targetBodies
+  -- The newest donor has the exact version but a different typed helper.
+  -- The older compatible body must issue its own projection evidence.
+  targetBodies <- newPreparedBodyCache
+  transfer <- newPreparedCanonicalModuleTaskPreparer (hydratedExactEnvironment installed) targetBodies canonical $ \receiver version -> do
+    examined <- newIORef []
+    let offer tag body = modifyIORef' examined (tag:) >> pure (body,tag)
+        unexpected = fail "canonical sibling continued past a selected allocation"
+        borrow = inheritOriginalVersion receiver targetBodies version
+    inherited <- borrow [offer False incompatible,offer True donor,unexpected]
+    repeated <- borrow [offer True donor,unexpected]
+    order <- readIORef examined
+    case (inherited,repeated,reverse order) of
+      (OriginalInherited _ True,OriginalAlreadyPresent,[False,True,True]) -> pure ()
+      _ -> fail "canonical sibling missed an older compatible site or mixed up its evidence"
+  transfer siblingsA fullOwner >>= \case
+    Just (_,PreparedBodyReused,task) -> do
+      output <- runPreparedModuleTask task
+      unless (preparedSiteDependenciesEquivalent cold output)
+        (fail "canonical sibling selected the incompatible typed body")
+    _ -> fail "canonical sibling failed to reuse the older exact version"
   (changedHit,changedIdentity,changed) <- acquireFull fullBodies siblingsB
   (changedAgainHit,changedAgainIdentity,_) <- acquireFull fullBodies siblingsB
   (restoredHit,restoredIdentity,_) <- acquireFull fullBodies siblingsA

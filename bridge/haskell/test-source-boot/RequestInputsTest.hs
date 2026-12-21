@@ -4437,6 +4437,8 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
       changedFacts <- readWorldInputsWithOwner changedOwner changedPacket
       let changedIdentity = worldInputsIdentity changedFacts
       unless (changedIdentity /= identity) (fail "changed source fixture did not change the actual World identity")
+      let scanned = "world.cell.sibling_tickets_examined"
+          donorRank name = "world.cell.sibling_donor_rank.main:" ++ name
       -- One universe retains the actual native body cache across Worlds.
       firstIdentity <- withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> do
         let typeOnlyCounters = ["world.cell.canonical_body_acquisitions","world.cell.canonical_body_cache_hits"
@@ -4449,7 +4451,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             reusedHeader = "world.cell.source_headers_reused.main:FreshCanonicalBridge"
             encodings = "finalized_package_encoding_attempts"
             captures = "finalized_module_capture_reuses"
-            nativeCounters = frontendCounters ++ [(encodings,64),(captures,64),("world.cell.source_frontends.main:FreshCanonicalBridge",32)
+            nativeCounters = (scanned,64) : frontendCounters ++ [(encodings,64),(captures,64),("world.cell.source_frontends.main:FreshCanonicalBridge",32)
               ,(parsedHeader,32),(reusedHeader,32)
               ,("finalized_core_admitted_seeds",64)
               ,("world.cell.canonical_body_cache_hits",64),("original_prepared_cache_hits",64)]
@@ -4500,6 +4502,9 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           warmSeeds <- observed warmEvidence "finalized_core_admitted_seeds"
           unless (sum bodyHits + sum preparedHits > 0 && sum warmSeeds == 0)
             (fail "repeated native World request did not reuse its decoded canonical body")
+          warmScans <- observed warmEvidence scanned
+          unless (null warmScans)
+            (fail ("local canonical hits searched other Worlds: " ++ show warmScans))
           firstEncodings <- observed firstEvidence encodings
           warmEncodings <- observed warmEvidence encodings
           firstCaptures <- observed firstEvidence captures
@@ -4557,10 +4562,17 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           siblingRef <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (CompleteExactInputs siblingPath))
             >>= requireReady
           (sibling,evidence,diagnostics) <- captureDiagnosticsWithCounters
-            ([("world.cell.sibling_canonical_bodies",64),("world.cell.sibling_projection_offers",64)
+            ([(donorRank name,64) | name <- names] ++
+             [("world.cell.sibling_canonical_bodies",64),("world.cell.sibling_projection_offers",64)
               ,("original_rebound_group_hits",64)] ++ nativeCounters)
             (prepare compiler siblingIdentity siblingRef rootB "native-sibling" 131)
           requireProducts expected sibling `onException` hPutStrLn stderr diagnostics
+          examined <- observed evidence scanned
+          newest <- observed evidence (donorRank "CanonicalPartial")
+          oldest <- observed evidence (donorRank "CanonicalPartialConsumer")
+          -- Ranks include the three intervening plans, excluding the receiver.
+          unless (examined == [5] && newest == [1] && oldest == [5])
+            (fail ("canonical recovery used the wrong donors: " ++ show (examined,newest,oldest)))
           borrowed <- observed evidence "world.cell.sibling_canonical_bodies"
           offered <- observed evidence "world.cell.sibling_projection_offers"
           rawHits <- observed evidence "original_rebound_group_hits"
@@ -4595,13 +4607,17 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         ready <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
         reference <- requireReady ready
         let coldCounters = [("world.cell.source_frontends.main:" ++ name,1) | name <- names]
-              ++ [("finalized_core_admitted_seeds",64)]
+              ++ [(scanned,64),("world.cell.sibling_canonical_bodies",64),("finalized_core_admitted_seeds",64)]
         (cold,coldEvidence,coldDiagnostics) <- captureDiagnosticsWithCounters coldCounters
           (prepare compiler identity reference rootB "native-cold" 101)
         requireProducts expected cold `onException` hPutStrLn stderr coldDiagnostics
         coldIdentity <- freshInterface cold
         unless (firstIdentity == coldIdentity)
           (fail "identical captured sources changed interface across independent World materializations")
+        coldScans <- observed coldEvidence scanned
+        coldDonations <- observed coldEvidence "world.cell.sibling_canonical_bodies"
+        unless (coldScans == [0] && null coldDonations)
+          (fail ("restarted compiler retained canonical donors: " ++ show (coldScans,coldDonations)))
         coldSeeds <- observed coldEvidence "finalized_core_admitted_seeds"
         unless (sum coldSeeds > 0)
           (fail "cold native World request did not decode its retained canonical Core")
@@ -4627,7 +4643,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
               | key <- headerParses ++ headerHits ++ driverParses ++ driverHits]
             qualified = [(attempts,[1]),(shared,[toInteger (length names)])]
             coldWork = (retained,[]) : qualified ++ headers headerParses
-            warmWork = (retained,[toInteger (length names)]) : qualified ++ headers headerHits
+            warmWork = (scanned,[]) : (retained,[toInteger (length names)]) : qualified ++ headers headerHits
             issue expectedHeaders compiler world reference label generation expression = do
               let projected = "original_support_new_groups"
                   offered = "original_rebound_group_offers"
