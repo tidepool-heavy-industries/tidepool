@@ -115,6 +115,37 @@ impl CertifiedPackageInterface {
         &self.bytes
     }
 
+    #[cfg(test)]
+    pub(crate) fn assert_world_pin(
+        program: &crate::compiler_world::CheckedWorldCellProgram,
+        owner: &(String, String),
+        witness: &PackageInterfaceWitness,
+        captured: &Arc<[u8]>,
+    ) {
+        use crate::recovery_artifacts::RecoveryArtifactError;
+        let output = crate::artifacts::invocation_output::CapturedNativeOutput::from_world(program);
+        let issue = |witness: &PackageInterfaceWitness| {
+            let mut validation =
+                PackageInterfaceValidation::with_inventory(Arc::clone(output.operation()));
+            let before = output.operation().work_usage().unwrap().0;
+            let token =
+                Self::from_native_output(&output, &owner.0, &owner.1, witness, &mut validation);
+            assert!(output.operation().work_usage().unwrap().0 - before >= captured.len());
+            assert_eq!(validation.work().hash_bytes, 0);
+            token
+        };
+        let token = issue(witness).unwrap();
+        assert!(Arc::ptr_eq(token.bytes(), captured));
+        let mut crossed = witness.clone();
+        crossed.sha256[0] ^= 1;
+        assert!(matches!(
+            issue(&crossed),
+            Err(CertificationError::CapturedModulePayload(
+                RecoveryArtifactError::DigestMismatch(path)
+            )) if path == witness.selected_path
+        ));
+    }
+
     fn from_native_output(
         program: &crate::artifacts::invocation_output::CapturedNativeOutput<'_>,
         unit: &str,
@@ -137,15 +168,15 @@ impl CertifiedPackageInterface {
                 "package interface output path",
             ));
         }
-        let bytes = program
-            .bytes(relative)
+        let file = program
+            .file(relative)
             .map_err(|error| CertificationError::OriginalClosure(Box::new(error)))?;
-        validation
-            .verify_captured(
+        let bytes = validation
+            .verify_captured_file(
                 &witness.selected_path,
                 &program.physical_directory().join(relative),
                 &witness.sha256,
-                bytes,
+                file,
             )
             .map_err(package_validation_error)?;
         validation.inventory.reserve::<Self>(1)?;

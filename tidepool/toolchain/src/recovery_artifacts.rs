@@ -1317,6 +1317,22 @@ pub(crate) fn package_interface_io() -> (u64, u64) {
     PACKAGE_INTERFACE_IO.with(std::cell::Cell::get)
 }
 
+/// World capture already authenticated the exact immutable bytes. Other
+/// captures still need their own digest, even at a previously observed path.
+pub(crate) enum CapturedFile<'a> {
+    World(&'a crate::compiler_world::WorldOutputFile),
+    Unverified(&'a Arc<[u8]>),
+}
+
+impl<'a> CapturedFile<'a> {
+    pub(crate) fn bytes(&self) -> &'a Arc<[u8]> {
+        match *self {
+            Self::World(file) => file.bytes(),
+            Self::Unverified(bytes) => bytes,
+        }
+    }
+}
+
 pub(crate) struct PackageInterfaceValidation {
     pub(crate) native_group_rows: crate::certified_products::NativeGroupRowAssembly,
     pub(crate) inventory: Arc<tidepool_repr::execution_schema::InventoryOperation>,
@@ -1470,6 +1486,23 @@ impl PackageInterfaceValidation {
         expected_sha256: &[u8; 32],
         bytes: &Arc<[u8]>,
     ) -> Result<(), RecoveryArtifactError> {
+        self.verify_captured_file(
+            path,
+            physical_path,
+            expected_sha256,
+            CapturedFile::Unverified(bytes),
+        )
+        .map(|_| ())
+    }
+
+    pub(crate) fn verify_captured_file<'a>(
+        &mut self,
+        path: &Path,
+        physical_path: &Path,
+        expected_sha256: &[u8; 32],
+        file: CapturedFile<'a>,
+    ) -> Result<&'a Arc<[u8]>, RecoveryArtifactError> {
+        let bytes = file.bytes();
         if !path.is_absolute()
             || !physical_path.is_absolute()
             || bytes.len() as u64 > PACKAGE_INTERFACE_LIMIT
@@ -1482,7 +1515,18 @@ impl PackageInterfaceValidation {
         self.inventory
             .charge(bytes.len())
             .map_err(accounting_charge_error)?;
-        let sha256 = self.verify_bytes(path, physical_path, bytes, expected_sha256, true)?;
+        let sha256 = match file {
+            CapturedFile::World(pin) => *pin.sha256(),
+            CapturedFile::Unverified(_) => self.digest(bytes),
+        };
+        self.verify_digest(
+            path,
+            physical_path,
+            bytes.len(),
+            sha256,
+            expected_sha256,
+            true,
+        )?;
         if !self.captured.contains_key(path) {
             self.inventory
                 .reserve::<CapturedPackageInterface>(1)
@@ -1498,7 +1542,7 @@ impl PackageInterfaceValidation {
                 },
             );
         }
-        Ok(())
+        Ok(bytes)
     }
 
     pub(crate) fn capture_owned_package_interface(
@@ -1568,15 +1612,15 @@ impl PackageInterfaceValidation {
         Ok(())
     }
 
-    fn verify_bytes(
+    fn verify_digest(
         &mut self,
         path: &Path,
         physical_path: &Path,
-        bytes: &[u8],
+        len: usize,
+        sha256: [u8; 32],
         expected_sha256: &[u8; 32],
         owned: bool,
-    ) -> Result<[u8; 32], RecoveryArtifactError> {
-        let sha256 = self.digest(bytes);
+    ) -> Result<(), RecoveryArtifactError> {
         if &sha256 != expected_sha256
             || self
                 .captured
@@ -1585,8 +1629,7 @@ impl PackageInterfaceValidation {
         {
             return Err(RecoveryArtifactError::DigestMismatch(path.to_path_buf()));
         }
-        self.record_observed(physical_path, sha256, bytes.len() as u64, owned)?;
-        Ok(sha256)
+        self.record_observed(physical_path, sha256, len as u64, owned)
     }
 
     fn verify_with_budget(
@@ -1655,7 +1698,8 @@ impl PackageInterfaceValidation {
                 path.to_path_buf(),
             ));
         }
-        let sha256 = self.verify_bytes(path, path, &bytes, expected_sha256, false)?;
+        let sha256 = self.digest(&bytes);
+        self.verify_digest(path, path, bytes.len(), sha256, expected_sha256, false)?;
         if bytes.len() <= retain_limit.saturating_sub(self.retained_bytes) {
             self.retained_bytes += bytes.len();
             self.captured.insert(
@@ -4858,6 +4902,7 @@ mod tests {
         let (_, observations) =
             PackageInterfaceValidation::capture_entry(root.path(), operation, |validation| {
                 validation.verify_captured(&issuing_path, &physical_path, &expected, &bytes)?;
+                assert_eq!(validation.work().hash_bytes, bytes.len() as u64);
                 validation.verify(&issuing_path, &expected)?;
                 validation.retained_bytes = PACKAGE_VALIDATION_RETAIN_LIMIT;
                 let uncached = root.path().join("another-issuing-output/package.hi");

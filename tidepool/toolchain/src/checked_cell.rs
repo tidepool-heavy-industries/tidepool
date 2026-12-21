@@ -2299,16 +2299,19 @@ pub(crate) fn world_output_bytes<'a>(
     program: &'a crate::compiler_world::CheckedWorldCellProgram,
     relative: &Path,
 ) -> Result<&'a Arc<[u8]>, CompileError> {
-    program
-        .captured_files()
-        .get(relative)
-        .map(|file| file.bytes())
-        .ok_or_else(|| {
-            failure(format!(
-                "checked World output is missing {}",
-                relative.display()
-            ))
-        })
+    Ok(world_output_file(program, relative)?.bytes())
+}
+
+pub(crate) fn world_output_file<'a>(
+    program: &'a crate::compiler_world::CheckedWorldCellProgram,
+    relative: &Path,
+) -> Result<&'a crate::compiler_world::WorldOutputFile, CompileError> {
+    program.captured_files().get(relative).ok_or_else(|| {
+        failure(format!(
+            "checked World output is missing {}",
+            relative.display()
+        ))
+    })
 }
 
 struct CapturedValueInterfaceOutput {

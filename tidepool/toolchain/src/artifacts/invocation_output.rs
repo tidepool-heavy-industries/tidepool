@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tidepool_repr::execution_schema::{DecodeLimits, InventoryOperation};
 
 use super::{certified_products, compiler_evidence_failure, CompileError, RawTargetOutput};
+use crate::recovery_artifacts::CapturedFile;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Artifact {
@@ -452,11 +453,11 @@ impl<'a> CapturedNativeOutput<'a> {
                     ))
                 })?;
             validation
-                .verify_captured(
+                .verify_captured_file(
                     &witness.selected_path,
                     &self.physical_directory().join(relative),
                     &witness.sha256,
-                    self.bytes(relative)?,
+                    self.file(relative)?,
                 )
                 .map_err(|error| {
                     compiler_evidence_failure(certified_products::package_validation_error(error))
@@ -480,6 +481,10 @@ impl<'a> CapturedNativeOutput<'a> {
     }
 
     pub(crate) fn bytes(&self, relative: &Path) -> Result<&Arc<[u8]>, CompileError> {
+        Ok(self.file(relative)?.bytes())
+    }
+
+    pub(crate) fn file(&self, relative: &Path) -> Result<CapturedFile<'_>, CompileError> {
         if relative.as_os_str().is_empty()
             || relative
                 .components()
@@ -491,11 +496,12 @@ impl<'a> CapturedNativeOutput<'a> {
         }
         match &self.owner {
             NativeOutputOwner::World(program) => {
-                crate::checked_cell::world_output_bytes(program, relative)
+                crate::checked_cell::world_output_file(program, relative).map(CapturedFile::World)
             }
             NativeOutputOwner::Finite(output, _) => output
                 .files
                 .get(relative)
+                .map(CapturedFile::Unverified)
                 .ok_or_else(|| CompileError::MissingOutput(output.root.join(relative))),
         }
     }

@@ -10347,10 +10347,21 @@ mod answer_tests {
             assert!(settled.belongs_to(&settled.action().output.origin));
             let checked = Arc::try_unwrap(settled.into_outcome().action).ok().unwrap();
             let checked = assert_literal_transport_certificate(checked, self);
-            let program = crate::artifacts::prepare_world_cell_program(Arc::new(checked))
-                .unwrap()
-                .seal(&admission)
-                .unwrap();
+            let mut interfaces = BTreeMap::new();
+            let program = crate::artifacts::prepare_world_cell_program_observing_home_contracts(
+                Arc::new(checked),
+                &mut |_, originals| {
+                    for (owner, witness) in &originals.receipt().packages {
+                        interfaces.insert(
+                            witness.selected_path.clone(),
+                            (owner.clone(), witness.clone()),
+                        );
+                    }
+                },
+            )
+            .unwrap()
+            .seal(&admission)
+            .unwrap();
             let hot = program.world_program();
             assert!(Arc::ptr_eq(self.reservation(), hot.reservation()));
             let warm = physical_stage_rows(hot);
@@ -10382,6 +10393,12 @@ mod answer_tests {
                         reused_core += 1;
                     }
                     if path.iter().any(|part| part == "package-interfaces") {
+                        if reused_package == 0 {
+                            let (owner, witness) = &interfaces[&hot.directory().path().join(path)];
+                            crate::certified_products::CertifiedPackageInterface::assert_world_pin(
+                                hot, owner, witness, captured,
+                            );
+                        }
                         reused_package += 1;
                     }
                 } else {
