@@ -1483,6 +1483,39 @@ impl ExactSelectionSnapshot {
         &self,
         seeds: impl IntoIterator<Item = ArtifactBindingNode>,
     ) -> Result<std::collections::BTreeSet<ArtifactBindingNode>, SnapshotError> {
+        let mut selected = std::collections::BTreeSet::new();
+        self.walk_nodes(seeds, |node| selected.insert(node))?;
+        Ok(selected)
+    }
+
+    /// Extend a completed closure in the same immutable scope proofs. Already
+    /// closed nodes include every dependency, including scoped group carriers.
+    pub(crate) fn extend_closed_nodes(
+        &self,
+        mut selected: imbl::OrdSet<ArtifactBindingNode>,
+        seeds: impl IntoIterator<Item = ArtifactBindingNode>,
+    ) -> Result<imbl::OrdSet<ArtifactBindingNode>, SnapshotError> {
+        let pending = seeds
+            .into_iter()
+            .filter(|node| !selected.contains(node))
+            .collect::<Vec<_>>();
+        if !pending.is_empty() {
+            self.walk_nodes(pending, |node| {
+                if selected.contains(&node) {
+                    return false;
+                }
+                selected.insert(node);
+                true
+            })?;
+        }
+        Ok(selected)
+    }
+
+    fn walk_nodes(
+        &self,
+        seeds: impl IntoIterator<Item = ArtifactBindingNode>,
+        mut insert: impl FnMut(ArtifactBindingNode) -> bool,
+    ) -> Result<(), SnapshotError> {
         use crate::host_work::{HostWorkBatch, HostWorkCounter::*};
         let mut work = HostWorkBatch::new([
             ExactSelectionWalkVisit,
@@ -1492,12 +1525,11 @@ impl ExactSelectionSnapshot {
             ExactSelectionDuplicateVisit,
         ]);
         work.add(ExactSelectionWalkVisit, 1);
-        let mut selected = std::collections::BTreeSet::new();
         let mut pending: Vec<_> = seeds.into_iter().collect();
         work.add(ExactSelectionSeedVisit, pending.len() as u64);
         while let Some(node) = pending.pop() {
             work.add(ExactSelectionNodeVisit, 1);
-            if !selected.insert(node) {
+            if !insert(node) {
                 work.add(ExactSelectionDuplicateVisit, 1);
                 continue;
             }
@@ -1522,7 +1554,7 @@ impl ExactSelectionSnapshot {
                     }),
             );
         }
-        Ok(selected)
+        Ok(())
     }
 
     /// Candidate raw artifacts reached by newly selected roots or byte custody.

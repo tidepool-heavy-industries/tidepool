@@ -13,7 +13,7 @@ pub(crate) struct OrderedCustodyAssembly {
 
 struct CustodyPrefix {
     selection: ExactSelectionSnapshot,
-    nodes: BTreeSet<InventoryNodeKey>,
+    nodes: imbl::OrdSet<InventoryNodeKey>,
     payloads: imbl::OrdMap<ArtifactId, Arc<ArtifactEntry>>,
     selected_groups: BTreeSet<NativeGroupBinding>,
     physical: Vec<Arc<RetainedArtifactMaterialization>>,
@@ -156,9 +156,7 @@ impl OrderedCustodyAssembly {
                 &custody,
                 &[],
             );
-            let nodes = selection
-                .retained_nodes()
-                .expect("issued receiving selection");
+            let nodes = self.receiver.retained_nodes(&state).clone();
             drop(state);
             let ids = nodes
                 .iter()
@@ -261,9 +259,10 @@ impl OrderedCustodyAssembly {
             while let Some(node) = seeds.pop() {
                 crate::host_work::checkpoint()?;
                 work.add(HostWorkCounter::OrderedCustodyTopologyVisit, 1);
-                if !prefix.nodes.insert(node) {
+                if prefix.nodes.contains(&node) {
                     continue;
                 }
+                prefix.nodes.insert(node);
                 let proof = prefix.selection.scopes[&node.selection()].proof();
                 assert!(
                     proof.nodes.binary_search(&node).is_ok(),
@@ -337,6 +336,15 @@ impl OrderedCustodyAssembly {
             },
             ids,
         );
-        Ok(ArtifactView::from_custody(lease))
+        // Pushes change custody only. The receiver's typed executable closure
+        // remains valid even when an incoming scope uses the same payloads.
+        if let Some(selected) = self.receiver.lease.membership.selected_nodes.get() {
+            lease
+                .membership
+                .selected_nodes
+                .set(selected.clone())
+                .expect("fresh custody");
+        }
+        Ok(ArtifactView::from_custody_with_nodes(lease, prefix.nodes))
     }
 }

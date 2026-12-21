@@ -159,6 +159,16 @@ pub struct ArtifactGraphSelection {
 }
 
 impl ArtifactGraphSelection {
+    fn from_view_membership(
+        snapshot: &ExactSelectionSnapshot,
+        nodes: &imbl::OrdSet<InventoryNodeKey>,
+    ) -> Self {
+        let proofs = snapshot
+            .scope_proofs_for_nodes(nodes.iter().copied())
+            .expect("held selected graph retains exact scope ancestry");
+        Self::from_closed_nodes(snapshot, nodes, proofs)
+    }
+
     fn from_closed_nodes(
         snapshot: &ExactSelectionSnapshot,
         nodes: &imbl::OrdSet<InventoryNodeKey>,
@@ -230,6 +240,7 @@ pub(crate) struct ExactArtifactSelectionDigest([u8; 32]);
 #[derive(Debug)]
 struct ExactArtifactSelectionFacts {
     snapshot: Arc<crate::exact_context::ExactSelectionSnapshot>,
+    issued: Option<Arc<ViewMembership>>,
     graph: OnceLock<ArtifactGraphSelection>,
     observation: OnceLock<ExactArtifactSelectionDigest>,
 }
@@ -260,6 +271,20 @@ impl ExactArtifactSelection {
     /// Consumers still validate these facts against authenticated live custody.
     pub fn graph_selection(&self) -> &ArtifactGraphSelection {
         self.0.graph.get_or_init(|| {
+            if let Some(nodes) = self
+                .0
+                .issued
+                .as_ref()
+                .and_then(|membership| membership.retained_nodes.get())
+            {
+                let graph = ArtifactGraphSelection::from_view_membership(&self.0.snapshot, nodes);
+                assert_eq!(
+                    graph.namespace.len(),
+                    self.0.snapshot.namespace.len(),
+                    "issued namespace outside exact selection"
+                );
+                return graph;
+            }
             self.0
                 .snapshot
                 .graph_selection()
@@ -275,13 +300,19 @@ impl ExactArtifactSelection {
             Arc::new(crate::exact_context::ExactSelectionSnapshot::from_graph_selection(&graph));
         Self(Arc::new(ExactArtifactSelectionFacts {
             snapshot,
+            issued: None,
             graph: OnceLock::from(graph),
             observation: OnceLock::new(),
         }))
     }
 
     pub(crate) fn capture(view: &ArtifactView) -> Self {
-        Self::from_snapshot(view.selection_snapshot().clone())
+        Self(Arc::new(ExactArtifactSelectionFacts {
+            snapshot: Arc::clone(view.selection_snapshot()),
+            issued: Some(Arc::clone(&view.lease.membership)),
+            graph: OnceLock::new(),
+            observation: OnceLock::new(),
+        }))
     }
 
     pub(crate) fn from_snapshot(
@@ -289,6 +320,7 @@ impl ExactArtifactSelection {
     ) -> Self {
         Self(Arc::new(ExactArtifactSelectionFacts {
             snapshot,
+            issued: None,
             graph: OnceLock::new(),
             observation: OnceLock::new(),
         }))
@@ -3238,7 +3270,7 @@ impl InventoryState {
     fn register_view(
         &mut self,
         selection: &Arc<ExactSelectionSnapshot>,
-        issued_retained: Option<imbl::OrdSet<InventoryNodeKey>>,
+        membership: Arc<ViewMembership>,
     ) -> Arc<ViewReadCache> {
         // Each registration retires at most once. Remove just those slots,
         // leaving live readers and the bounded observational census alone.
@@ -3258,7 +3290,7 @@ impl InventoryState {
         let key = self.next_view;
         self.next_view = key.checked_add(1).expect("view registration overflow");
         let reads = Arc::new(ViewReadCache {
-            issued_retained,
+            membership,
             _registration: Some(ViewRegistration {
                 key,
                 retired: Arc::downgrade(&self.retired_views),
@@ -4527,7 +4559,8 @@ impl ArtifactInventory {
             // executable closure can introduce payloads in this successor.
             let lease = ViewLease::from_issued_draft(draft, artifact_ids(&selected));
             let view = ArtifactView::from_custody(lease);
-            view.reads
+            view.lease
+                .membership
                 .selected_nodes
                 .set(selected)
                 .expect("fresh target");
@@ -6629,6 +6662,7 @@ fn native_groups_in_custody(
 }
 
 struct ViewLease {
+    membership: Arc<ViewMembership>,
     /// This admission’s issued group choice is distinct from inherited demand.
     admission_roots: imbl::OrdSet<InventoryNodeKey>,
     selection: Arc<ExactSelectionSnapshot>,
@@ -6859,17 +6893,23 @@ fn target_selection_snapshot_for_lease(
     snapshot
 }
 
+/// Issued typed membership survives reopening the lease. A custody-only node
+/// can extend retained membership but cannot initiate executable demand.
+/// These sets own no acquisitions, payloads or views.
+#[derive(Debug, Default)]
+struct ViewMembership {
+    retained_nodes: OnceLock<imbl::OrdSet<InventoryNodeKey>>,
+    selected_nodes: OnceLock<imbl::OrdSet<InventoryNodeKey>>,
+}
+
 /// Only explicitly held views retain their derived read projections.
 #[derive(Default)]
 struct ViewReadCache {
     _registration: Option<ViewRegistration>,
-    /// Exact payload membership already computed at admission. Custody-only
-    /// members must never seed the executable projection.
-    issued_retained: Option<imbl::OrdSet<InventoryNodeKey>>,
+    membership: Arc<ViewMembership>,
     canonical_roots: OnceLock<Vec<InventoryNodeKey>>,
     canonical_custody_roots: OnceLock<Vec<ArtifactBindingNode>>,
     read_projection: OnceLock<ViewReadProjection>,
-    selected_nodes: OnceLock<imbl::OrdSet<InventoryNodeKey>>,
     inherited_materializations:
         OnceLock<Vec<Arc<crate::declaration_context::RetainedArtifactMaterialization>>>,
 }
@@ -7157,6 +7197,7 @@ impl ViewLease {
                 .insert(parent.materialization.id(), parent.materialization.clone());
         }
         let lease = Arc::new(ViewLease {
+            membership: Arc::default(),
             admission_roots: admission_roots.into_iter().collect(),
             selection: lease.selection,
             payloads,
@@ -7965,26 +8006,55 @@ impl ArtifactView {
     }
 
     fn new(lease: ViewDraft) -> Self {
-        let introduced = lease
+        // Preserve a parent's closure only when all of its seeds survive.
+        // A target may move execution roots to custody or introduce new seeds.
+        let mut closed = imbl::OrdSet::new();
+        for parent in &lease.parents {
+            let Some(known) = parent.membership.retained_nodes.get() else {
+                continue;
+            };
+            if parent
+                .selection
+                .roots
+                .keys()
+                .chain(parent.selection.custody_roots.keys())
+                .all(|seed| {
+                    lease.selection.roots.contains_key(seed)
+                        || lease.selection.custody_roots.contains_key(seed)
+                })
+            {
+                closed = if closed.is_empty() {
+                    known.clone()
+                } else {
+                    closed.union(known.clone())
+                };
+            }
+        }
+        let seeds = lease
             .selection
-            .artifact_ids_introduced(
-                lease
-                    .parents
-                    .first()
-                    .map(|parent| parent.selection.as_ref()),
-            )
+            .roots
+            .keys()
+            .chain(lease.selection.custody_roots.keys())
+            .copied();
+        let nodes = lease
+            .selection
+            .extend_closed_nodes(closed, seeds)
             .expect("issued selection");
-        Self::from_custody(ViewLease::from_issued_draft(lease, introduced))
-    }
-
-    fn from_custody(lease: Arc<ViewLease>) -> Self {
-        Self::from_custody_with_nodes(lease, None)
+        let introduced = artifact_ids(&nodes);
+        Self::from_custody_with_nodes(ViewLease::from_issued_draft(lease, introduced), nodes)
     }
 
     fn from_custody_with_nodes(
         lease: Arc<ViewLease>,
-        issued_retained: Option<imbl::OrdSet<InventoryNodeKey>>,
+        nodes: imbl::OrdSet<InventoryNodeKey>,
     ) -> Self {
+        if let Err(nodes) = lease.membership.retained_nodes.set(nodes) {
+            debug_assert_eq!(lease.membership.retained_nodes.get(), Some(&nodes));
+        }
+        Self::from_custody(lease)
+    }
+
+    fn from_custody(lease: Arc<ViewLease>) -> Self {
         crate::host_work::record_host_work(
             crate::host_work::HostWorkCounter::ArtifactViewConstruction,
             1,
@@ -7994,36 +8064,29 @@ impl ArtifactView {
             .0
             .lock()
             .expect("inventory lock")
-            .register_view(&lease.selection, issued_retained);
+            .register_view(&lease.selection, Arc::clone(&lease.membership));
         Self { lease, reads }
     }
 
     fn known_retained(&self) -> Option<&imbl::OrdSet<InventoryNodeKey>> {
-        self.reads.issued_retained.as_ref().or_else(|| {
-            self.reads
-                .read_projection
-                .get()
-                .map(|projection| &projection.nodes)
-        })
+        self.lease.membership.retained_nodes.get()
     }
 
-    // Closure and dependency initializers receive an already locked inventory. Nothing
-    // initialized under either OnceLock acquires that mutex, so concurrent first
-    // reads and admission always take inventory -> projection in that order.
+    // Neither initializer takes the inventory mutex. Only the custody-free
+    // selection can consume retained membership, never the reverse inference.
     fn selected_nodes(&self, state: &InventoryState) -> &imbl::OrdSet<InventoryNodeKey> {
-        self.reads.selected_nodes.get_or_init(|| {
-            if self.custody_roots().is_empty() {
-                if let Some(nodes) = self.known_retained() {
-                    return nodes.clone();
-                }
+        self.lease.membership.selected_nodes.get_or_init(|| {
+            if self.lease.selection.custody_roots.is_empty() {
+                return self.retained_nodes(state).clone();
             }
             let nodes = self
                 .lease
                 .selection
-                .nodes_from_seeds(self.lease.selection.roots.keys().copied())
-                .expect("issued selected roots")
-                .into_iter()
-                .collect::<imbl::OrdSet<_>>();
+                .extend_closed_nodes(
+                    Default::default(),
+                    self.lease.selection.roots.keys().copied(),
+                )
+                .expect("issued selected roots");
             state
                 .graph_visits
                 .fetch_add(nodes.len() as u64, Ordering::Relaxed);
@@ -8031,37 +8094,35 @@ impl ArtifactView {
         })
     }
 
+    fn retained_nodes(&self, state: &InventoryState) -> &imbl::OrdSet<InventoryNodeKey> {
+        self.lease.membership.retained_nodes.get_or_init(|| {
+            let selection = &self.lease.selection;
+            let closed = self
+                .lease
+                .membership
+                .selected_nodes
+                .get()
+                .cloned()
+                .unwrap_or_default();
+            let previous = closed.len();
+            let seeds = selection
+                .roots
+                .keys()
+                .chain(selection.custody_roots.keys())
+                .copied();
+            let nodes = selection
+                .extend_closed_nodes(closed, seeds)
+                .expect("issued retained roots");
+            state
+                .graph_visits
+                .fetch_add((nodes.len() - previous) as u64, Ordering::Relaxed);
+            nodes
+        })
+    }
+
     fn read_projection(&self, state: &InventoryState) -> &ViewReadProjection {
         self.reads.read_projection.get_or_init(|| {
-            // An already closed selection also covers retained custody iff
-            // every custody seed belongs to it. Never infer the converse.
-            let nodes = self
-                .reads
-                .issued_retained
-                .as_ref()
-                .or_else(|| {
-                    self.reads.selected_nodes.get().filter(|selected| {
-                        self.lease
-                            .selection
-                            .custody_roots
-                            .keys()
-                            .all(|seed| selected.contains(seed))
-                    })
-                })
-                .cloned()
-                .unwrap_or_else(|| {
-                    let nodes = self
-                        .lease
-                        .selection
-                        .retained_nodes()
-                        .expect("issued retained roots")
-                        .into_iter()
-                        .collect::<imbl::OrdSet<_>>();
-                    state
-                        .graph_visits
-                        .fetch_add(nodes.len() as u64, Ordering::Relaxed);
-                    nodes
-                });
+            let nodes = self.retained_nodes(state).clone();
             let ids = artifact_ids(&nodes);
             let mut entries = ids
                 .iter()
@@ -8436,18 +8497,16 @@ impl ArtifactView {
     }
     pub fn capture_graph_selection(&self) -> ArtifactGraphSelection {
         let state = self.lease.inventory.0.lock().expect("inventory lock");
-        let nodes = &self.read_projection(&state).nodes;
-        let snapshot = &self.lease.selection;
-        let proofs = snapshot
-            .scope_proofs_for_nodes(nodes.iter().copied())
-            .expect("held selected graph retains exact scope ancestry");
-        ArtifactGraphSelection::from_closed_nodes(snapshot, nodes, proofs)
+        ArtifactGraphSelection::from_view_membership(
+            &self.lease.selection,
+            self.retained_nodes(&state),
+        )
     }
     pub fn binding_dependencies(
         &self,
     ) -> Vec<(ArtifactBindingNode, ArtifactBindingNode, ArtifactDependency)> {
         let state = self.lease.inventory.0.lock().expect("inventory lock");
-        let nodes = &self.read_projection(&state).nodes;
+        let nodes = self.retained_nodes(&state);
         nodes
             .iter()
             .flat_map(|source| {
@@ -9711,7 +9770,10 @@ impl ArtifactView {
         // The budgeted walk already produced the exact selected closure.
         // Custody seeds above are a subset of it. Keep the narrow payload
         // ledger instead of copying the source ledger and pruning it again.
-        let mut retained = Self::from_custody(ViewLease::from_issued_draft(draft, introduced));
+        let mut retained = Self::from_custody_with_nodes(
+            ViewLease::from_issued_draft(draft, introduced),
+            nodes.clone(),
+        );
         if namespace.is_empty() {
             let inherited = nodes
                 .iter()
@@ -9727,7 +9789,8 @@ impl ArtifactView {
             retained.replace_namespace(&inherited);
         }
         retained
-            .reads
+            .lease
+            .membership
             .selected_nodes
             .set(nodes)
             .expect("fresh demanded view");
@@ -9814,7 +9877,7 @@ impl ArtifactView {
             materialization: Mutex::new(BTreeMap::new()),
         };
         let retained =
-            Self::from_custody_with_nodes(ViewLease::from_issued_draft(draft, ids), Some(nodes));
+            Self::from_custody_with_nodes(ViewLease::from_issued_draft(draft, ids), nodes);
         self.retain_materializations_preserving_custody(retained)
     }
 
@@ -10806,7 +10869,7 @@ impl ArtifactView {
             },
             ids,
         );
-        Ok(Self::from_custody_with_nodes(lease, Some(nodes)))
+        Ok(Self::from_custody_with_nodes(lease, nodes))
     }
 
     /// Retain issued private offers in order. A validated prefix can defer a
@@ -11629,6 +11692,7 @@ mod tests {
             .unwrap();
         let altered = |selection, payloads| {
             ArtifactView::from_custody(Arc::new(ViewLease {
+                membership: Arc::default(),
                 admission_roots: live.lease.admission_roots.clone(),
                 selection: Arc::new(selection),
                 payloads,
@@ -24834,7 +24898,7 @@ mod tests {
         assert_eq!(cold.encoded_proofs, 0);
         assert!(cold.unencoded_proofs > 0);
         assert!(first.reads.read_projection.get().is_none());
-        assert!(first.reads.selected_nodes.get().is_none());
+        assert!(first.lease.membership.selected_nodes.get().is_none());
         assert_eq!(
             observer
                 .snapshot()

@@ -228,6 +228,7 @@ fn custody_merge_rejects_foreign_corrupt_proofs_without_changing_receiver() {
         // Corrupt raw immutable evidence at the receiving validation boundary;
         // no production issuer or authority constructor is added.
         let corrupted = ArtifactView::from_custody(Arc::new(ViewLease {
+            membership: Arc::default(),
             admission_roots: live.lease.admission_roots.clone(),
             selection: Arc::new(selection),
             payloads: live.lease.payloads.clone(),
@@ -405,18 +406,32 @@ fn ordered_custody_batch_matches_independent_union_and_releases_overlapping_hist
             expected_custody.extend(graph.roots.into_iter().filter(|root| !roots.contains(root)));
             inputs.push(view);
         }
-        let mut assembly = OrderedCustodyAssembly::begin(&receiver).unwrap();
-        for index in (0..width).chain((0..width).rev()).chain(0..width) {
-            assembly = assembly.push(&inputs[index]).unwrap();
-        }
-        let actual = assembly.finish().unwrap();
+        let work = crate::host_work::HostWorkObservation::new();
+        let actual = work.scope(|| {
+            let mut assembly = OrderedCustodyAssembly::begin(&receiver).unwrap();
+            for index in (0..width).chain((0..width).rev()).chain(0..width) {
+                assembly = assembly.push(&inputs[index]).unwrap();
+            }
+            assembly.finish().unwrap()
+        });
         if width == 0 {
             assert!(
                 Arc::ptr_eq(&actual.lease, &receiver.lease),
                 "empty assembly preserves its exact receiver"
             );
         }
-        let graph = actual.capture_graph_selection();
+        let graph = work.scope(|| {
+            let graph = actual.capture_graph_selection();
+            let reopened = ArtifactView::from_custody(Arc::clone(&actual.lease));
+            assert_eq!(reopened.capture_graph_selection(), graph);
+            assert!(reopened.selected_native_groups().is_empty());
+            graph
+        });
+        assert_eq!(
+            work.snapshot()
+                .get(crate::host_work::HostWorkCounter::ExactSelectionWalkVisit),
+            0
+        );
         assert_eq!(graph.namespace, initial.namespace);
         assert_eq!(graph.roots.into_iter().collect::<BTreeSet<_>>(), roots);
         assert_eq!(

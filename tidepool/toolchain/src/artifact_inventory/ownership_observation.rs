@@ -149,7 +149,7 @@ impl ArtifactInventory {
                 continue;
             };
             census.live_views += 1;
-            if let Some(nodes) = reads.selected_nodes.get() {
+            if let Some(nodes) = reads.membership.selected_nodes.get() {
                 census.initialized_selected_nodes += 1;
                 census.logical_selected_nodes += nodes.len();
             }

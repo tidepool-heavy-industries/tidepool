@@ -3630,6 +3630,7 @@ impl ArtifactView {
             self.lease.materialization.clone(),
         );
         let lease = Arc::new(ViewLease {
+            membership: Arc::default(),
             admission_roots: self.lease.admission_roots.clone(),
             selection: Arc::new(selection),
             payloads,

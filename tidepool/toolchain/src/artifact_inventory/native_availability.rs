@@ -669,6 +669,7 @@ impl LocalOffer {
             );
         }
         let lease = Arc::new(ViewLease {
+            membership: Arc::default(),
             admission_roots: Default::default(),
             selection: Arc::clone(&self.selection),
             payloads,
@@ -2173,7 +2174,7 @@ impl NativeOfferCustody {
     // Converting issuance roots to custody roots preserves the retained
     // closure. The executable selection remains empty on this view.
     fn view(&self) -> ArtifactView {
-        ArtifactView::from_custody_with_nodes(Arc::clone(&self.lease), Some(self.reachable.clone()))
+        ArtifactView::from_custody_with_nodes(Arc::clone(&self.lease), self.reachable.clone())
     }
 
     fn from_checked_nodes(
@@ -2312,6 +2313,7 @@ impl NativeOfferCustody {
                 &available_groups,
             )?;
         let lease = Arc::new(ViewLease {
+            membership: Arc::default(),
             admission_roots: lease.admission_roots.clone(),
             selection: Arc::clone(&lease.selection),
             payloads: lease.payloads.clone(),
@@ -3311,6 +3313,7 @@ impl IssuedNativeOffer {
                 );
             }
             let lease = Arc::new(ViewLease {
+                membership: Arc::default(),
                 admission_roots: Default::default(),
                 selection: Arc::new(custody_selection),
                 payloads,
@@ -3338,6 +3341,7 @@ impl IssuedNativeOffer {
                     original,
                     selection: ExactArtifactSelection(Arc::new(ExactArtifactSelectionFacts {
                         snapshot: selected,
+                        issued: None,
                         graph: OnceLock::from(graph),
                         observation: OnceLock::new(),
                     })),
