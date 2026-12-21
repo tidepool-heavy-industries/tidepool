@@ -94,7 +94,7 @@ import Tidepool.ExactScope
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations
   , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
-  , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), canonicalCertificateBytes)
+  , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBytes, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
 import Tidepool.ExecutionEncode
   ( ModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductDigest
   , encodeModuleProductInventory, encodePackageGroup
@@ -1922,7 +1922,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
       case Map.lookup key known of
         Nothing -> pure (Map.insert key (SourceOriginalCapture proof capture) known)
         Just (SourceOriginalCapture old _) -> do
-          unless (canonicalCertificateBytes old == canonicalCertificateBytes proof)
+          unless (sameCanonicalCertificate old proof)
             (fail "source original conflicts with its earlier captured identity")
           pure known) previousCaptures (Map.toAscList sourceOriginals)
     outputSeals <- either fail pure $ freshOutputSealsFromWrites

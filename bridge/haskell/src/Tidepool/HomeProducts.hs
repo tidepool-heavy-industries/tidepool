@@ -84,7 +84,7 @@ import Tidepool.ExactScope
   ( ExactScope , scopeProducerSha256, scopeInterfaces, CanonicalInterfaceProof, CapturedCanonicalMetadata, capturedCanonicalMetadataProof, CanonicalInterfaceAdmission(..)
   , admittedInterfaceCore, admittedInterfaceHomeUnits, admittedInterfaceRequirements
   , scopeModuleInterfaceProofs, canonicalOrigin, isSourceOriginal, canonicalCoreArtifact
-  , canonicalCoreSha256, canonicalCertificatePath, canonicalCertificateSha256, canonicalCertificateBytes, canonicalRequirements, validateExactScopeEnvironment, admittedInterfaceCoreBytes, admittedInterfaceCoreBody
+  , canonicalCoreSha256, canonicalCertificatePath, canonicalCertificateSha256, sameCanonicalCertificate, canonicalRequirements, validateExactScopeEnvironment, admittedInterfaceCoreBytes, admittedInterfaceCoreBody
   , canonicalInterfaceInput, canonicalProofInterfaceBody, canonicalProofOriginalBody
   , captureCanonicalMetadata, captureCanonicalProofs, CanonicalInterfaceUse(..)
   , canonicalProofMatchesOwner )
@@ -174,8 +174,7 @@ validateCanonicalOriginalInputs previous (Just (CanonicalOriginalInputs current)
     let oldProof = canonicalOriginalProof old
         proof = canonicalOriginalProof input
     unless (canonicalOriginalOwner old == owner && canonicalOriginalOwner input == owner
-        && canonicalCertificateSha256 oldProof == canonicalCertificateSha256 proof
-        && canonicalCertificateBytes oldProof == canonicalCertificateBytes proof
+        && sameCanonicalCertificate oldProof proof
         && canonicalOriginalVersion old == canonicalOriginalVersion input
         && canonicalOriginalPackages old == canonicalOriginalPackages input
         && mi_iface_hash (mi_final_exts (hm_iface (canonicalOriginalHome old)))

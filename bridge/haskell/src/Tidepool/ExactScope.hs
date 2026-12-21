@@ -14,7 +14,7 @@ module Tidepool.ExactScope
   , captureSourceOriginals, originalSourceImports
   , validateCanonicalInterfaceProof, validateCandidateCanonicalInterfaceProof
   , validateCandidateNativeCensus, CandidateNativeCensusFailure(..)
-  , canonicalCertificatePath, canonicalCertificateSha256, canonicalCertificateBytes, canonicalCoreArtifact, canonicalInterfaceInput
+  , canonicalCertificatePath, canonicalCertificateSha256, sameCanonicalCertificate, canonicalCoreArtifact, canonicalInterfaceInput
   , canonicalCorePath, canonicalCoreSha256, canonicalHomeUnits, canonicalSourceSha256
   , canonicalRequirements, canonicalOrigin, canonicalSourceImports, isSourceOriginal, normalizeInterfaceEvidence
   , canonicalProofMatchesOwner
@@ -402,9 +402,8 @@ data CanonicalInputCustody = DescriptorInputs | CapturedCanonicalInputs (Map.Map
 -- comparison into another full byte traversal.
 instance Eq CanonicalInterfaceProof where
   a == b = proofCertificatePath a == proofCertificatePath b
-    && proofCertificateSha256 a == proofCertificateSha256 b
     && proofCoreArtifact a == proofCoreArtifact b
-    && canonicalFacts a == canonicalFacts b
+    && sameCanonicalCertificate a b
 
 instance Show CanonicalInterfaceProof where
   show proof = "CanonicalInterfaceProof " ++ show
@@ -416,11 +415,11 @@ canonicalCertificatePath = proofCertificatePath
 canonicalCertificateSha256 :: CanonicalInterfaceProof -> String
 canonicalCertificateSha256 = proofCertificateSha256
 
-canonicalCertificateBytes :: CanonicalInterfaceProof -> BS.ByteString
-canonicalCertificateBytes proof = case proofInputCustody proof of
-  CapturedCanonicalInputs bodies
-    | Just body <- Map.lookup (canonicalCertificatePath proof) bodies -> artifactBytes body
-  _ -> toStrictByteString (encodeCanonicalModuleCertificate (canonicalFacts proof))
+-- Every field has a unique canonical encoding. Custody paths can change
+-- when a successor stage takes ownership of the same certificate.
+sameCanonicalCertificate :: CanonicalInterfaceProof -> CanonicalInterfaceProof -> Bool
+sameCanonicalCertificate a b = canonicalCertificateSha256 a == canonicalCertificateSha256 b
+  && canonicalFacts a == canonicalFacts b
 
 canonicalCoreArtifact :: CanonicalInterfaceProof -> Maybe CanonicalCoreArtifact
 canonicalCoreArtifact = proofCoreArtifact
