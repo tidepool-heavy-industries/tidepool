@@ -1,6 +1,6 @@
 -- | Compiler-owned prepared representation. Structural projection tests may
 -- inspect malformed IR here; this data issues no source or execution admission.
-module Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..), PreparedEntryContext(..)) where
+module Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..), BindingRoster(..), PreparedEntryContext(..)) where
 
 import Data.Map.Strict (Map)
 import Data.Set (Set)
@@ -24,6 +24,10 @@ import Tidepool.TypePolicy (TypeGraph)
 data PreparedCoverage = CompleteSourceModule | ExactBodySubset
   deriving (Eq, Show)
 
+-- Source coverage governs missing-top diagnostics even on a filtered view.
+-- Only the original STG roster can issue module-relative group ordinals.
+data BindingRoster = OriginalRoster | BindingView deriving (Eq)
+
 -- Direct typed Core adapters may carry provisional entries. Canonical units
 -- retain their exact declaring owner; assembly never accepts provisional maps.
 data PreparedEntryContext
@@ -35,6 +39,7 @@ data PreparedModule = PreparedModule
   { preparedModule :: Module
   , preparedIdentityResolver :: IdentityResolver
   , preparedCoverage :: PreparedCoverage
+  , preparedRoster :: !BindingRoster
   , preparedBindings :: [(CgStgTopBinding, IdSet)]
   -- | Exact top Names before CorePrep can introduce floated bindings.
   , preparedOriginalTopNames :: Set Name

@@ -19,7 +19,8 @@ module Tidepool.ExecutionProjection
   , projectedPackageConstructors, projectedPackageYieldSites
   , PreparedModuleProducts, OriginalGroupOmission(..), OriginalGroupOmissionReason(..)
   , projectPreparedModuleProducts, projectOriginalHomeModuleProducts
-  , projectOriginalHomeModuleProductDemand
+  , projectOriginalHomeModuleProductDemand, projectSelectedOriginalHomeGroups
+  , ProjectedGroupEvidence, projectedGroupWire
   , RawModuleProducts, projectRawOriginalHomeModuleProducts, forceRawModuleProducts
   , OriginalProjectionSnapshot, freezeOriginalProjectionCache, thawOriginalProjectionCache, restrictOriginalProjectionSnapshot
   , OriginalProjectionCache, newOriginalProjectionCache, newOriginalProjectionCacheWithRowOwner, emptyOriginalProjectionCacheLike, originalProjectionRowOwner, originalProjectionRowRetention, copyOriginalProjectionCache, mergeOriginalProjectionCaches, selectOriginalProjectionCaches
@@ -156,7 +157,7 @@ import Tidepool.Identity (nameSymbolWithFallback)
 import Tidepool.ConstructorIdentity (ResolverCensus(..), censusIssuedResolvers, IdentityResolver, unionIdentityResolvers, resolveTypeIdentity, ResolvedTypeIdentity, resolvedTypeIdentity, resolveTypeIdentityEvidence, TypeIdentityFailure, IssuedConstructor, issuedDataCon, issuedConstructorIdentity, issuedConstructorHostId, issuedIdentityResolver, issueConstructor, issueConstructorWithFamily)
 import Tidepool.FatIface (fatOriginalOwner, fatOriginalFingerprints)
 import Tidepool.PreparedStg
-  ( PreparedModule, PreparedCoverage(..), pmModule, pmCoverage, pmBindings
+  ( PreparedModule, PreparedCoverage(..), pmModule, pmCoverage, pmHasOriginalRoster, pmBindings
   , ReboundOriginal, reboundOriginalBodies
   , pmIdentityResolver, pmTypeGraph, pmPreparedSites, pmSiteRejections, pmRequestSiteTyCon, pmStableTopSpellings, pmOriginalTopNames
   , preparedBindingGroups, filterPreparedBindings, preparedRejectsIntrinsic, preparedExpectedEntry
@@ -669,26 +670,25 @@ projectCachedOriginalWithTops :: StageNativeInputBasis -> OriginalProjectionCach
   -> Map ModuleName ModIface -> ProjectionContext -> PreparedModule
   -> IO (Bool,(RawModuleProducts,Set SymbolIdentity))
 projectCachedOriginalWithTops basis cache@(OriginalProjectionCache _ entries) env interfaces targetContext prepared = do
-  hit <- lookupOriginalProjection basis cache env interfaces context prepared
+  hit <- lookupOriginalProjection basis cache env interfaces targetContext prepared
   case hit of
     Just (CompleteProjection raw,tops) -> pure (True,(raw,tops))
     Just (SiblingProjection groups,_) -> project groups
     Nothing -> project Map.empty
  where
-  context = targetContext {projectionCurrentOriginals = basisOriginalBindings basis}
   project reusable = do
     identity <- evaluate prepared >>= makeStableName
     let owner = pmModule prepared
         homes = hsc_all_home_unit_ids env
         hasInterface = maybe False ((== owner) . mi_module) (Map.lookup (moduleName owner) interfaces)
-        inputs = originalProjectionInputs prepared
+        (inputs,normalized) = originalProjectionBasis basis targetContext prepared
         names = projectionInputReferencedNames inputs
         symbols = projectionInputReferencedSymbols inputs
         tops = projectionInputTopSymbols inputs
-        normalized = normalizeOriginalProjectionContext names symbols tops context
     enabled <- readTimingEnabled
     observation <- newProjectionObservation enabled
-    let RawModuleProducts semantics _ = projectOriginalHomeModuleInputs basis env interfaces normalized inputs reusable
+    let RawModuleProducts semantics _ = projectOriginalHomeModuleInputs basis env interfaces normalized inputs
+          (WholeModuleProjection reusable)
     raw <- forceRawModuleProducts (RawModuleProducts semantics observation)
     when (enabled && not (Map.null reusable)) $ case semantics of
       OriginalModuleSemantics _ groups ->
@@ -700,36 +700,69 @@ projectCachedOriginalWithTops basis cache@(OriginalProjectionCache _ entries) en
         (() <$ homeModuleProjectionScope basis owner) (CompleteProjection raw))))
     pure (False,(raw,tops))
 
-projectRawOriginalHomeModuleProducts :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
-  -> ProjectionContext -> PreparedModule -> RawModuleProducts
-projectRawOriginalHomeModuleProducts basis env interfaces suppliedContext prepared =
+originalProjectionBasis :: StageNativeInputBasis -> ProjectionContext -> PreparedModule
+  -> (OriginalProjectionInputs, ProjectionContext)
+originalProjectionBasis basis suppliedContext prepared =
   let inputs = originalProjectionInputs prepared
       context = normalizeOriginalProjectionContext
         (projectionInputReferencedNames inputs) (projectionInputReferencedSymbols inputs)
         (projectionInputTopSymbols inputs)
         (suppliedContext {projectionCurrentOriginals = basisOriginalBindings basis})
-  in projectOriginalHomeModuleInputs basis env interfaces context inputs Map.empty
+  in (inputs,context)
+
+projectRawOriginalHomeModuleProducts :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
+  -> ProjectionContext -> PreparedModule -> RawModuleProducts
+projectRawOriginalHomeModuleProducts basis env interfaces suppliedContext prepared =
+  let (inputs,context) = originalProjectionBasis basis suppliedContext prepared
+  in projectOriginalHomeModuleInputs basis env interfaces context inputs (WholeModuleProjection Map.empty)
+
+-- Selected groups have no complete module census. They cannot enter the
+-- original cache or settlement, even when every requested ordinal succeeds.
+data OriginalProjectionRequest result where
+  WholeModuleProjection :: ReboundGroups -> OriginalProjectionRequest RawModuleProducts
+  SelectedHomeGroups :: Set Word32 -> OriginalProjectionRequest (Either ProjectionError [ProjectedGroupEvidence])
+
+projectSelectedOriginalHomeGroups :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
+  -> ProjectionContext -> PreparedModule -> Set Word32 -> Either ProjectionError [ProjectedGroupEvidence]
+projectSelectedOriginalHomeGroups basis env interfaces suppliedContext prepared ordinals =
+  let (inputs,context) = originalProjectionBasis basis suppliedContext prepared
+  in projectOriginalHomeModuleInputs basis env interfaces context inputs (SelectedHomeGroups ordinals)
 
 projectOriginalHomeModuleInputs :: StageNativeInputBasis -> HscEnv -> Map ModuleName ModIface
-  -> ProjectionContext -> OriginalProjectionInputs -> ReboundGroups -> RawModuleProducts
-projectOriginalHomeModuleInputs basis env interfaces context inputs reusable =
-  RawModuleProducts (case original of
-    Just (Left reason) -> RejectedOriginalModule owner (NativeInventoryProjectionError reason)
-    Just (Right groups) -> OriginalModuleSemantics owner groups
-    Nothing -> ExecutableModuleSemantics owner executable) Nothing
+  -> ProjectionContext -> OriginalProjectionInputs -> OriginalProjectionRequest result -> result
+projectOriginalHomeModuleInputs basis env interfaces context inputs request = case request of
+  WholeModuleProjection reusable -> RawModuleProducts (case original of
+    Left reason -> RejectedOriginalModule owner reason
+    Right (Just purpose) -> OriginalModuleSemantics owner (lower purpose reusable Nothing)
+    Right Nothing -> ExecutableModuleSemantics owner executable) Nothing
+  SelectedHomeGroups ordinals -> do
+    purpose <- original >>= maybe (Left (InvalidPreparedRepresentation
+      "selected HOME groups require complete source and a matching home interface")) Right
+    groups <- traverse (\(_,_,result) -> result)
+      (lower purpose Map.empty (Just ordinals))
+    unless (map (projectedOriginalOrdinal . projectedGroupWire) groups == Set.toAscList ordinals) $
+      Left (InvalidPreparedRepresentation "selected HOME ordinal is absent or imported")
+    pure groups
   where
     prepared = projectionInputPreparedModule inputs
     owner = pmModule prepared
     isHome modul = toUnitId (moduleUnit modul) `Set.member` hsc_all_home_unit_ids env
-    original = case Map.lookup (moduleName owner) interfaces of
-      Just interface | pmCoverage prepared == CompleteSourceModule && isHome owner
-        && mi_module interface == owner -> Just $ do
-          scope <- homeModuleProjectionScope basis owner
-          pure (lower (OriginalHomeProduct scope isHome) reusable)
-      _ -> Nothing
-    executable = traverse (\(_,_,result) -> result) (lower ExecutableTarget Map.empty)
+    original = do
+      -- Imported owners cannot emit even when the supplied view is empty.
+      purpose <- case Map.lookup (moduleName owner) interfaces of
+        Just interface | pmCoverage prepared == CompleteSourceModule && isHome owner
+          && mi_module interface == owner -> do
+            scope <- either (Left . NativeInventoryProjectionError) Right (homeModuleProjectionScope basis owner)
+            pure (Just (OriginalHomeProduct scope isHome))
+        _ -> pure Nothing
+      -- Settlement can later receive a matching interface even for a row
+      -- projected without one. Neither path can assign ordinals to a view.
+      unless (pmHasOriginalRoster prepared) $
+        Left (InvalidPreparedRepresentation "HOME ordinals require the original binding roster")
+      pure purpose
+    executable = traverse (\(_,_,result) -> result) (lower ExecutableTarget Map.empty Nothing)
     lower purpose inherited = projectPreparedModuleGroupResultsWithIdentities purpose context inherited
-      (projectionInputTopIdentities inputs) id prepared Nothing
+      (projectionInputTopIdentities inputs) id prepared
 
 -- Force the local lowering on its executor worker, before incorporation.
 -- Failed groups remain values; only infrastructure exceptions abort the batch.
@@ -899,10 +932,12 @@ settleOriginalHomeModuleProductsWithoutOwners env externalBinders withdrawn rows
             let affected = Set.map fst blockedHome
                 seeds = Set.fromList [key | key@(owner,_) <- Map.elems groupOwners, Set.member owner affected]
             in closeUnavailableOriginalModules dependencies groupOwners seeds
+      -- Withdrawal can remove available bodies. It cannot turn an invalid
+      -- owner into a missing dependency eligible for executable recovery.
+      finish (RawModuleProducts (RejectedOriginalModule owner reason) _) = (owner, Left reason, [])
       finish raw | rawOriginalProductOwner raw `Set.member` withdrawn =
         (rawOriginalProductOwner raw, Left (UnavailableOriginalHomeDependencies
           (Set.toAscList (rawOriginalProductBinders raw))), [])
-      finish (RawModuleProducts (RejectedOriginalModule owner reason) _) = (owner, Left reason, [])
       finish (RawModuleProducts (ExecutableModuleSemantics owner executable) _) =
         (owner, executable, [])
       finish raw@(RawModuleProducts (OriginalModuleSemantics _ outcomes) _)

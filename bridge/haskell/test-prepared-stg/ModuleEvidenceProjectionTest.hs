@@ -1,6 +1,6 @@
 module ModuleEvidenceProjectionTest (verifyModuleEvidenceProjection) where
 
-import Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..), PreparedEntryContext(..))
+import Tidepool.PreparedStg.Internal (PreparedModule(..), PreparedCoverage(..), BindingRoster(..), PreparedEntryContext(..))
 import Tidepool.ConstructorIdentity (unionIdentityResolvers)
 import Control.Monad (forM_, unless)
 import Control.Monad.State.Strict (runStateT)
@@ -198,6 +198,7 @@ verifyModuleEvidenceProjection = do
     { preparedModule = owner
     , preparedIdentityResolver = unionIdentityResolvers []
     , preparedCoverage = CompleteSourceModule
+    , preparedRoster = OriginalRoster
     , preparedBindings = [(StgTopStringLit binder_ "fixture", emptyVarSet)
                    | binder_ <- [alpha, beta, gamma]]
     , preparedOriginalTopNames = Set.fromList (map varName [alpha,beta,gamma])
@@ -298,6 +299,7 @@ verifyGroupSelection context prepared = do
     assert (sort (map unique (nonDetEltsUniqSet free)) == sort (map unique owners))
       "singleton view lost the original IdSet"
     assert (pmModule view == pmModule metadata && pmCoverage view == pmCoverage metadata
+      && preparedRoster view == BindingView
       && Map.map unique (pmSitedSiblings view) == Map.map unique (pmSitedSiblings metadata)
       && pmYieldSites view == pmYieldSites metadata
       && pmRequestSiteTyCon view == pmRequestSiteTyCon metadata

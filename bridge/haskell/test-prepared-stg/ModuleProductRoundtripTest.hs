@@ -45,8 +45,8 @@ import Tidepool.ExtractUtil (getLibdir)
 import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), ProjectedGroup(..), ProjectedGroupBody(..)
   , projectPreparedModuleGroups, projectPreparedModuleGroupsSelected, topBinders
-  , projectOriginalHomeModuleProducts, preparedModuleProductOutcomes
-  , prepareHomeIndex, preparedModuleReachFacts
+  , projectOriginalHomeModuleProducts, projectSelectedOriginalHomeGroups, preparedModuleProductOutcomes
+  , prepareHomeIndex, preparedModuleReachFacts, preparedRootIdentity, projectedGroupWire
   , prepareHomeSelection, homeRecoveryBasis, indexedPreparedSeedUniques, admitReachFacts
   , projectPreparedPackageProjection, packageProjectionGlobals, packageProjectionDemandSeeds
   , prepareProjection, projectSelected )
@@ -58,7 +58,7 @@ import Tidepool.GhcPipeline
   ( prHscEnv, PipelineSelection(..), pprPipelineResult, pprModules, pprProductInterfaces, pprFinalizedModules
   , pprAcceptedCandidates, runPipelineSelected )
 import Tidepool.PreparedSites (SiteRejection(..))
-import Tidepool.PreparedStg (pmModule, pmBindings, pmSiteRejections, preparedBindingGroups)
+import Tidepool.PreparedStg (pmModule, pmBindings, pmSiteRejections, preparedBindingGroups, filterPreparedBindings)
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
 import Tidepool.ModuleCandidates (candidateModule)
 import Tidepool.Test.GenuineCandidate
@@ -300,8 +300,9 @@ catalogueKey owner ordinal = (unitString (moduleUnit owner),
   moduleNameString (moduleName owner),fromIntegral ordinal)
 
 projectCatalogueDemand :: [PreparedModule] -> ProjectionContext
+  -> (PreparedModule -> Set.Set Word32 -> Either ProjectionError [ProjectedGroup])
   -> Either ProjectionError (Map.Map CatalogueGroup ProjectedGroup)
-projectCatalogueDemand modules context = do
+projectCatalogueDemand modules context projectHome = do
   case Set.toList (Set.fromList [key | root <- seeds [], Just (key,_) <- [resolve root]]) of
     [] -> Left (MissingPreparedEntry (projectionEntry context))
     [_] -> pure ()
@@ -316,11 +317,15 @@ projectCatalogueDemand modules context = do
     index = prepareHomeIndex modules
     seeds auxiliaries = nonDetEltsUniqSet (indexedPreparedSeedUniques
       (context { projectionAuxiliaryRoots = auxiliaries }) index)
+    terminal binder = Map.member (idName binder) (projectionCurrentOriginals context)
+      || Map.member (preparedRootIdentity binder) (projectionRetainedGenerations context)
     owners = Map.fromList
       [(getKey (varUnique binder), (catalogueKey (pmModule prepared) ordinal, edges))
       | prepared <- modules, (ordinal, group) <- preparedBindingGroups prepared
+      , (binding,_) <- pmBindings group, let peers = topBinders binding
+      , not (all terminal peers)
       , let edges = concatMap snd (preparedModuleReachFacts context group)
-      , (binding,_) <- pmBindings group, binder <- topBinders binding]
+      , binder <- peers]
     resolve unique = Map.lookup (getKey unique) owners
     close seen [] = seen
     close seen (unique:rest) = case resolve unique of
@@ -329,9 +334,12 @@ projectCatalogueDemand modules context = do
     lower selected prepared = do
       let ordinals = Set.fromList [ordinal | (ordinal,_) <- preparedBindingGroups prepared
             , Set.member (catalogueKey (pmModule prepared) ordinal) selected]
-      groups <- if Set.null ordinals then pure []
-        else projectPreparedModuleGroupsSelected context prepared (Just ordinals)
-      pure [(catalogueKey (pmModule prepared) (projectedOriginalOrdinal group),group) | group <- groups]
+      if Set.null ordinals then pure [] else do
+        groups <- projectHome prepared ordinals
+        executable <- projectPreparedModuleGroupsSelected context prepared (Just ordinals)
+        unless (groups == executable) $
+          Left (InvalidPreparedRepresentation "fresh catalogue differs between Original and executable projection")
+        pure [(catalogueKey (pmModule prepared) (projectedOriginalOrdinal group),group) | group <- groups]
 
 verifyOriginalProductCatalogue :: FilePath -> IO ()
 verifyOriginalProductCatalogue work = do
@@ -389,14 +397,27 @@ verifyOriginalProductCatalogue work = do
           Left (RejectedTypedSite _) -> pure ()
           other -> ioError (userError (label ++ " was not rejected: " ++ show other))
   let targetContext = contextFor "ModuleProductCatalogB" "consumeSafe"
+      projectHome = projectSelectedOriginalHomeGroups (pprNativeInputBasis result)
+        (prHscEnv (pprPipelineResult result)) (pprProductInterfaces result)
       predict selection = projectCatalogueDemand (pprModules result) (selection
         { projectionCurrentOriginals = Inventory.basisOriginalBindings (pprNativeInputBasis result) })
+        (\prepared ordinals -> map projectedGroupWire <$> projectHome selection prepared ordinals)
       helper = contextFor "ModuleProductCatalogA" "safeValue"
       sibling = contextFor "ModuleProductCatalogB" "independentValue"
       absent = contextFor "ModuleProductCatalogB" "missingEntry"
       rejected = contextFor "ModuleProductCatalogB" "consumeDependentProgress"
   predicted <- either (fail . show) pure (predict targetContext)
   external <- either (fail . show) pure (predict helper)
+  -- Neither a singleton with a shifted ordinal nor a view which happens to
+  -- retain every binder may issue its own original coordinates.
+  shifted <- case [group | (ordinal,group) <- preparedBindingGroups moduleA, ordinal /= 0
+      , Map.member (catalogueKey (pmModule moduleA) ordinal) external] of
+    group : _ -> pure group
+    [] -> fail "catalogue fixture lacks a demanded nonzero ordinal"
+  forM_ [shifted, filterPreparedBindings (const True) moduleA] $ \view ->
+    case projectHome helper view (Set.singleton 0) of
+      Left (InvalidPreparedRepresentation _) -> pure ()
+      _ -> fail "a filtered view issued an original HOME coordinate"
   separate <- either (fail . show) pure (predict sibling)
   let joint = targetContext { projectionAuxiliaryRoots = [projectionEntry sibling, projectionEntry helper] }
   together <- either (fail . show) pure (predict joint)
@@ -505,6 +526,14 @@ verifyOriginalProductCatalogue work = do
         , group <- groups]
       expectedRows = Map.restrictKeys (eagerRows products) expectedGroups
       jointRows = Map.restrictKeys (eagerRows (eager joint)) (close Set.empty [entry,projectionEntry sibling])
+  let retainedContext = targetContext { projectionRetainedGenerations = Map.singleton safe 7 }
+      retainedEntry = Map.restrictKeys (eagerRows (eager retainedContext)) (Set.singleton entryGroup)
+  retainedRows <- either (fail . show) pure (predict retainedContext)
+  unless (retainedRows == retainedEntry
+      && [Schema.globalRequiredGeneration global | group <- Map.elems retainedRows
+          , global <- projectedGlobals (projectedBody group), Schema.globalIdentity global == safe] == [Just 7]) $
+    fail ("catalogue traversed a retained reference or lost its generation "
+      ++ show (Map.keys retainedRows, Map.keys retainedEntry))
   -- Auxiliary roots carry their answer types. Equal coordinates alone do
   -- not authorize reuse across a change of role, even for a known helper.
   unless (together == jointRows && changed together combined == Set.toAscList

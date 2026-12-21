@@ -7,7 +7,7 @@
 -- internal compiler adapter, not the future serialized program model.
 module Tidepool.PreparedStg
   ( PreparedModule, PreparedCoverage(..)
-  , pmModule, pmIdentityResolver, pmCoverage, pmBindings, pmOriginalTopNames, pmStableTopSpellings, pmTagSigs, pmSitedSiblings, pmYieldSites, pmPreparedSites, pmTypeGraph, pmSiteRejections, pmRequestSiteTyCon
+  , pmModule, pmIdentityResolver, pmCoverage, pmHasOriginalRoster, pmBindings, pmOriginalTopNames, pmStableTopSpellings, pmTagSigs, pmSitedSiblings, pmYieldSites, pmPreparedSites, pmTypeGraph, pmSiteRejections, pmRequestSiteTyCon
   , preparedBindingGroups, filterPreparedBindings, preparedRejectsIntrinsic, preparedUsesSiteAuthority, preparedExpectedEntry
   , prepareModule, PreparedModuleTask, acquirePreparedModule, runPreparedModuleTask
   , PreparedSiteEnvironment, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent
@@ -141,6 +141,9 @@ pmModule = preparedModule
 pmCoverage :: PreparedModule -> PreparedCoverage
 pmCoverage = preparedCoverage
 
+pmHasOriginalRoster :: PreparedModule -> Bool
+pmHasOriginalRoster = (== OriginalRoster) . preparedRoster
+
 pmBindings :: PreparedModule -> [(CgStgTopBinding, IdSet)]
 pmBindings = preparedBindings
 
@@ -170,8 +173,10 @@ pmRequestSiteTyCon = preparedRequestSiteTyCon
 
 -- | Projection can select existing groups; it cannot introduce bodies or sites.
 filterPreparedBindings :: ((CgStgTopBinding, IdSet) -> Bool) -> PreparedModule -> PreparedModule
-filterPreparedBindings keep prepared = prepared
-  { preparedBindings = filter keep (preparedBindings prepared) }
+filterPreparedBindings keep prepared = bindingView prepared (filter keep (preparedBindings prepared))
+
+bindingView :: PreparedModule -> [(CgStgTopBinding, IdSet)] -> PreparedModule
+bindingView prepared items = prepared { preparedRoster = BindingView, preparedBindings = items }
 
 pmOriginalTopNames :: PreparedModule -> Set.Set Name
 pmOriginalTopNames = preparedOriginalTopNames
@@ -181,7 +186,7 @@ pmOriginalTopNames = preparedOriginalTopNames
 -- Identity assignment must still use the complete module before selection.
 preparedBindingGroups :: PreparedModule -> [(Word32, PreparedModule)]
 preparedBindingGroups prepared =
-  [ (fromIntegral ordinal, prepared { preparedBindings = [item] })
+  [ (fromIntegral ordinal, bindingView prepared [item])
   | (ordinal, item) <- zip [0 :: Int ..] (preparedBindings prepared) ]
 
 -- | Intrinsics use original GHC Names, independently of their diagnostic text.
@@ -1283,6 +1288,7 @@ acquireBindingsWithScope resolver workers timing subsetScope entries hscEnv this
           { preparedIdentityResolver = resolver
           , preparedModule = thisModule
           , preparedCoverage = coverage
+          , preparedRoster = OriginalRoster
           , preparedBindings = stgBindings
           , preparedOriginalTopNames = originalTopNames
           , preparedStableTopSpellings = Map.empty

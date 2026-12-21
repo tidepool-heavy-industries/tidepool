@@ -166,7 +166,8 @@ import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), projectPreparedModuleGroups, projectPreparedModuleGroupsSelected
   , projectPreparedModuleProducts, projectOriginalHomeModuleProducts, preparedModuleProductOutcomes, preparedModuleProductConstructors, preparedModuleProductYieldSites, settleOriginalHomeModuleProductsWithoutOwners, closeUnavailableOriginalGroups, closeUnavailableOriginalModules, preparedTopIdentities, topBinders
   , ReferenceFact(..), preparedModuleReferenceFacts, preparedRootIdentity, projectPrepared, projectPreparedTarget
-  , projectRawOriginalHomeModuleProducts, rawOriginalProductBinders, rawOriginalProductDemands )
+  , projectRawOriginalHomeModuleProducts, projectSelectedOriginalHomeGroups, projectedGroupWire
+  , rawOriginalProductBinders, rawOriginalProductDemands )
 import Tidepool.ExecutionProjection (packageTargetGroups, packageTargetLocalHomeBindings, projectedPackageModule, projectedPackageInterfaceBody)
 import Tidepool.ExecutionProjection (newOriginalProjectionCacheWithRowOwner, freezeOriginalProjectionCache, thawOriginalProjectionCache, originalProjectionRowRetention, settledModuleProductRows, encodeSettledModuleProduct)
 import Tidepool.ExecutionProjection (OriginalGroupOmission(..), OriginalGroupOmissionReason(..), resolveTextPackageUnit, inheritOriginalProjectionOwner, lookupCachedOriginalHomeModuleProducts, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions, newOriginalProjectionCache)
@@ -3057,6 +3058,35 @@ originalPackageProjection = withScratch $ \work -> do
     fail "original package projection changed home ownership or kept live package generations"
   unless (normalized == sourceProducts && all (isNothing . globalRequiredGeneration) (globals coldProducts)) $
     fail "original purpose changed native body, ordinals or reference shape beyond package requirement issuance"
+  -- A selected original must shed a live package generation even when
+  -- projecting the same ordinal as executable code would retain it.
+  (provider,liveGroup) <- case
+      [(prepared,group) | prepared <- modules, Just (Right groups) <- [lookup (pmModule prepared) executable]
+      , group <- groups, any (isJust . globalRequiredGeneration) (projectedGlobals (projectedBody group))] of
+    first : _ -> pure first
+    [] -> fail "package fixture has no retained executable import"
+  let ordinal = projectedOriginalOrdinal liveGroup
+      selected interfaces ordinals = map projectedGroupWire <$> projectSelectedOriginalHomeGroups (pprNativeInputBasis original)
+        env interfaces retained provider ordinals
+      selectOne interfaces = selected interfaces (Set.singleton ordinal)
+      expected = normalize liveGroup
+  unless (selectOne (pprProductInterfaces original) == Right [expected] && expected /= liveGroup) $
+    fail "selected original retained a package generation or changed the projected group"
+  forM_ [selectOne Map.empty, selected (pprProductInterfaces original) (Set.singleton maxBound)] $ \result ->
+    case result of
+      Left (InvalidPreparedRepresentation _) -> pure ()
+      _ -> fail "selected original accepted a missing interface or absent ordinal"
+  let view = filterPreparedBindings (const True) provider
+  viewCache <- newOriginalProjectionCache
+  forM_ [Map.empty, pprProductInterfaces original] $ \interfaces -> do
+    forM_ [False, True] $ \expectedHit -> do
+      (hit,raw) <- projectCachedOriginalHomeModuleProducts (pprNativeInputBasis original)
+        viewCache env interfaces retained view
+      let (settled,_) = settleOriginalHomeModuleProductsWithoutOwners env Set.empty Set.empty [raw]
+      case preparedModuleProductOutcomes settled of
+        [(owner,Left (InvalidPreparedRepresentation _))]
+          | hit == expectedHit && owner == pmModule provider -> pure ()
+        _ -> fail "whole-module projection admitted a view or lost its refusal on reuse"
   let packageGlobals = filter ((`Set.member` packageSet) . globalIdentity) (globals executable)
   unless (any (isJust . globalEntrySignature) packageGlobals
       && all ((/= "Nothing") . symbolOccurrence . globalIdentity) packageGlobals
@@ -5411,13 +5441,14 @@ candidateGhcLoad = withTiming $ withScratch $ \work -> do
             emptyCache <- newOriginalProjectionCache
             let cacheEmpty basis = projectCachedOriginalHomeModuleProducts basis emptyCache
                   (prHscEnv (pprPipelineResult original)) (pprProductInterfaces original) originalContext emptyPrepared
-                settleEmpty raw = fst (settleOriginalHomeModuleProductsWithoutOwners
-                  (prHscEnv (pprPipelineResult original)) Set.empty Set.empty [raw])
+                settleEmpty withdrawn raw = fst (settleOriginalHomeModuleProductsWithoutOwners
+                  (prHscEnv (pprPipelineResult original)) Set.empty withdrawn [raw])
             (freshHit,_) <- cacheEmpty (pprNativeInputBasis original)
             (crossedHit,crossedRaw) <- cacheEmpty (pprNativeInputBasis reused)
             (warmHit,warmRaw) <- cacheEmpty (pprNativeInputBasis reused)
             unless (not freshHit && not crossedHit && warmHit
-                && refusesImported (settleEmpty crossedRaw) && refusesImported (settleEmpty warmRaw)) $
+                && and [refusesImported (settleEmpty withdrawn raw)
+                  | raw <- [crossedRaw,warmRaw], withdrawn <- [Set.empty,Set.singleton (pmModule helperPrepared)]]) $
               fail "empty HOME cache lost imported eligibility or its typed refusal on reuse"
             targetPrepared <- case [prepared | prepared <- pprModules original
                 , moduleName (pmModule prepared) == mkModuleName "MetadataQuoter"] of
