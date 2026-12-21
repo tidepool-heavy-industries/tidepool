@@ -903,6 +903,11 @@ fn placement_observation(
                             | "original_prepared_cache_hits"
                             | "original_prepared_new_modules"
                             | "original_rebound_group_hits"
+                            | "original_structure_hits"
+                            | "original_structure_misses"
+                            | "original_structure_only_offers"
+                            | "world_selected_evidence_reused"
+                            | "exact_scope.certificate_decodes"
                             | "original_support_new_groups"
                     )
                 {
