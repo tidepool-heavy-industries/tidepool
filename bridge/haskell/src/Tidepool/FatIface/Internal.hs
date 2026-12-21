@@ -6,14 +6,20 @@ module Tidepool.FatIface.Internal
   , evictLoadCache, lookupLoadCache, lookupCompletedLoadCache, adjustCompletedLoad, mergeLoadCachesWith
   , privateComponents, withCapturedIface
   , OwnerInterfaceContext(..), issueOwnerInterfaceContext
+  , CapturedPackage(..), PackageDeclarationCatalog(..), packageDeclarationCatalog, packageWiredGlobals
   ) where
 
 import Data.Unique (Unique, newUnique)
 import GHC.Core.TyCon (TyCon)
-import GHC.Types.Name (Name)
+import GHC.Types.Name (Name, getName, nameModule_maybe, nameOccName, wiredInNameTyThing_maybe)
+import GHC.Types.Name.Cache (NameCache(..), OrigNameCache)
+import GHC.Types.Name.Occurrence (OccName, isVarOcc)
+import GHC.Types.Avail (availNames)
+import GHC.Types.TyThing (TyThing(..), implicitTyThings)
+import GHC.Iface.Syntax (IfaceDecl(..), ifaceDeclImplicitBndrs)
 import GHC.Types.Var (Id)
 import GHC.Unit.Types (Module)
-import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_iface_hash, mi_final_exts, mi_extra_decls, set_mi_extra_decls)
+import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_decls, mi_exports, mi_iface_hash, mi_final_exts, mi_extra_decls, set_mi_extra_decls)
 import GHC.Iface.Recomp.Binary (computeFingerprint, putNameLiterally)
 import GHC.Unit.Module.Location (ModLocation)
 import GHC.Utils.Fingerprint (Fingerprint)
@@ -39,15 +45,55 @@ data OwnerInterfaceContext = OwnerInterfaceContext
   , ownerInterfaceVersion :: !(Module, Fingerprint)
   , ownerInterfaceModIface :: ModIface
   , ownerInterfaceLocation :: ModLocation
-  , ownerInterfaceBytes :: Maybe ArtifactBytes
+  , ownerInterfacePackage :: !(Maybe CapturedPackage)
   , ownerInterfaceCapturedCore :: Maybe Fingerprint
   , ownerInterfaceTyCons :: [TyCon]
   , ownerInterfaceEntries :: Map.Map Name Id
   }
 
+-- The immutable declaring interface owns its lazy index. It shares the
+-- stripped declaration view, never the extra Core or a consuming HscEnv.
+data CapturedPackage = CapturedPackage !Char !(MVar OrigNameCache) !ArtifactBytes PackageDeclarationCatalog
+
+data PackageDeclarationCatalog = PackageDeclarationCatalog
+  { catalogOwner :: Module
+  , catalogParents :: Map.Map OccName [Name]
+  , catalogWiredGlobals :: Map.Map OccName (Map.Map Name TyThing)
+  }
+
+-- The captured interface owns canonical parent Names and wired exports. Index
+-- their occurrences once; loading a demanded parent still uses GHC's interface
+-- loader and never reconstructs a Name from its spelling.
+packageDeclarationCatalog :: Module -> ModIface -> PackageDeclarationCatalog
+packageDeclarationCatalog owner iface = PackageDeclarationCatalog owner parents wired
+  where
+    owned name = nameModule_maybe name == Just owner
+    parents = Map.fromListWith (flip (++))
+      [ (occurrence, [ifName declaration])
+      | (_, declaration) <- mi_decls iface
+      , owned (ifName declaration)
+      , occurrence <- Set.toAscList (Set.fromList
+          (nameOccName (ifName declaration) : ifaceDeclImplicitBndrs declaration))
+      , isVarOcc occurrence ]
+    wired = Map.fromListWith Map.union
+      [ (nameOccName name, Map.singleton name thing)
+      | (name, thing) <- packageWiredGlobals owner iface ]
+
+packageWiredGlobals :: Module -> ModIface -> [(Name, TyThing)]
+packageWiredGlobals owner iface =
+  [ (name, thing)
+  | available <- mi_exports iface, exported <- availNames available
+  , owned exported
+  , parent <- maybe [] pure (wiredInNameTyThing_maybe exported)
+  , thing@(AnId _) <- parent : implicitTyThings parent
+  , let name = getName thing
+  , owned name, isVarOcc (nameOccName name) ]
+  where
+    owned name = nameModule_maybe name == Just owner
+
 -- Typechecking can retain its input through lazy declarations. Give it the
 -- same interface as the cache and fingerprint package Core on the original.
-issueOwnerInterfaceContext :: ModIface -> ModLocation -> Maybe ArtifactBytes
+issueOwnerInterfaceContext :: ModIface -> ModLocation -> Maybe (NameCache, ArtifactBytes)
   -> (ModIface -> IO ([TyCon], Map.Map Name Id)) -> IO OwnerInterfaceContext
 issueOwnerInterfaceContext iface location capturedBytes loadDetails = do
   defining <- case capturedBytes of
@@ -59,7 +105,11 @@ issueOwnerInterfaceContext iface location capturedBytes loadDetails = do
     Just _ -> traverse (computeFingerprint putNameLiterally) (mi_extra_decls iface)
   identity <- newUnique
   let version = (mi_module defining, mi_iface_hash (mi_final_exts defining))
-  pure (OwnerInterfaceContext identity version defining location capturedBytes core tycons entries)
+      package = case capturedBytes of
+        Nothing -> Nothing
+        Just (names,body) -> Just $! CapturedPackage (nsUniqChar names) (nsNames names) body
+          (packageDeclarationCatalog (mi_module defining) defining)
+  pure (OwnerInterfaceContext identity version defining location package core tycons entries)
 
 data Entry value = Cached value | Loading (MVar (Maybe value))
 data Selection value = UseCached value | AwaitLoad (MVar (Maybe value)) | StartLoad (MVar (Maybe value))

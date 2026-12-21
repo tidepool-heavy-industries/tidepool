@@ -1303,7 +1303,8 @@ acquireRecoveredContext hscEnv ownerCache owner = do
         Left (ExactInterfaceReadFailure reason) ->
           pure (Left (RecoveredModuleInterfaceFailure owner reason))
         Right (iface, location, capturedBytes) -> do
-          issued <- trySynchronous (Shared.issueOwnerInterfaceContext iface location capturedBytes
+          issued <- trySynchronous (Shared.issueOwnerInterfaceContext iface location
+            (fmap (\body -> (hsc_NC hscEnv,body)) capturedBytes)
             (loadDefiningDetails hscEnv))
           case issued of
             Left reason -> pure (Left (RecoveredModuleInterfaceFailure owner reason))

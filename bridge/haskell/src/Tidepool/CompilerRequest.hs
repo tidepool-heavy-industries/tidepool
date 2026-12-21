@@ -1036,7 +1036,8 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
             modifyIORef' finalProjections (Map.insert entry final)
             pure []
           else do
-            identifiers <- resolvePackageGlobals (pprPackageSource prepared) hscEnv additions >>= either (ioError . userError) pure
+            identifiers <- resolvePackageGlobals (compilerOwnerIface recoveryCaches)
+              (pprPackageSource prepared) hscEnv additions >>= either (ioError . userError) pure
             unless (map preparedRootIdentity identifiers == additions) $
               ioError (userError "package recovery root differs from canonical original global")
             pure identifiers

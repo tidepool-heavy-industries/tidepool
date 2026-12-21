@@ -38,7 +38,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
 import GHC.Driver.Env (HscEnv, hsc_all_home_unit_ids)
 import GHC.Unit.Module (Module, ModuleName, mkModule, mkModuleName, moduleUnit, moduleName)
-import GHC.Unit.Module.ModIface (ModIface, mi_decls, mi_exports, mi_module)
+import GHC.Unit.Module.ModIface (ModIface, mi_decls, mi_module)
 import GHC.Unit.Module.Location (ml_hi_file)
 import GHC.Unit.Types (stringToUnit, toUnitId)
 import GHC.Iface.Syntax (IfaceDecl(..), ifaceDeclImplicitBndrs)
@@ -47,7 +47,6 @@ import GHC.Tc.Utils.Monad (initIfaceLoad)
 import GHC.Types.Id (Id)
 import GHC.Types.Name (Name, getName, nameModule_maybe, nameOccName, wiredInNameTyThing_maybe)
 import GHC.Types.Name.Occurrence (OccName, mkVarOcc, isVarOcc)
-import GHC.Types.Avail (availNames)
 import GHC.Types.TyThing (TyThing(..), implicitTyThings)
 import GHC.Data.Maybe (MaybeErr(..))
 import Numeric (showHex)
@@ -92,7 +91,9 @@ import Tidepool.PackageWitness
   ( PackageOccurrence(..), PackageRelation(..), PackageImportRoot(..), PackageImportEvidence(..), PackageRootSource, observationPackageSource
   , packageImportRootUsing, validatePackageImportRootUsing
   , decodeCapturedPackageImports )
-import Tidepool.FatIface (readPackageInterface, readHomeInterface)
+import Tidepool.FatIface
+  ( readPackageInterface, readHomeInterface, OwnerInterfaceCache, lookupOwnerPackageCatalog
+  , PackageDeclarationCatalog(..), packageDeclarationCatalog, packageWiredGlobals )
 import Tidepool.ExactHydration
   ( ExactIfaceArtifact(..), OriginalInterfaceArtifacts, originalInterfaceSha256 )
 import Tidepool.FinalizedModule (homeInterfaceUsageOwners)
@@ -1993,62 +1994,29 @@ captureCandidatePackageEvidence candidate = do
           [])
         (artifactBytes packageBody)
 
-data PackageDeclarationCatalog = PackageDeclarationCatalog
-  { catalogOwner :: Module
-  , catalogParents :: Map.Map OccName [Name]
-  , catalogWiredGlobals :: Map.Map OccName (Map.Map Name TyThing)
-  }
-
--- The captured interface owns canonical parent Names and wired exports. Index
--- their occurrences once; loading a demanded parent still uses GHC's interface
--- loader and never reconstructs a Name from its spelling.
-packageDeclarationCatalog :: Module -> ModIface -> PackageDeclarationCatalog
-packageDeclarationCatalog owner iface = PackageDeclarationCatalog owner parents wired
-  where
-    owned name = nameModule_maybe name == Just owner
-    parents = Map.fromListWith (flip (++))
-      [ (occurrence, [ifName declaration])
-      | (_, declaration) <- mi_decls iface
-      , owned (ifName declaration)
-      , occurrence <- Set.toAscList (Set.fromList
-          (nameOccName (ifName declaration) : ifaceDeclImplicitBndrs declaration))
-      , isVarOcc occurrence ]
-    wired = Map.fromListWith Map.union
-      [ (nameOccName name, Map.singleton name thing)
-      | (name, thing) <- packageWiredGlobals owner iface ]
-
-packageWiredGlobals :: Module -> ModIface -> [(Name, TyThing)]
-packageWiredGlobals owner iface =
-  [ (name, thing)
-  | available <- mi_exports iface, exported <- availNames available
-  , owned exported
-  , parent <- maybe [] pure (wiredInNameTyThing_maybe exported)
-  , thing@(AnId _) <- parent : implicitTyThings parent
-  , let name = getName thing
-  , owned name, isVarOcc (nameOccName name) ]
-  where
-    owned name = nameModule_maybe name == Just owner
-
 type PackageGlobalLookup = OccName -> IO (MaybeErr () TyThing)
 
--- Catalogs belong to one environment and one operation. Never carry a
--- declaration lookup across a recovery frontier or into publication.
+-- A declaration index belongs to an exact interface. A lookup closes over
+-- the consuming HscEnv and must never cross a recovery frontier.
 type PackageCatalogLoader = Module -> IO (Either String (PackageGlobalLookup, PackageImportRoot))
 
-newPackageCatalogLoader :: PackageRootSource -> HscEnv -> IO (PackageCatalogLoader, IO (Integer,Integer))
-newPackageCatalogLoader source env = do
+newPackageCatalogLoader :: Maybe OwnerInterfaceCache -> PackageRootSource -> HscEnv -> IO (PackageCatalogLoader, IO (Integer,Integer))
+newPackageCatalogLoader owners source env = do
   catalogs <- newIORef Map.empty
   let load owner = do
         interfaces <- readIORef catalogs
         case Map.lookup owner interfaces of
           Just value -> pure value
           Nothing -> do
-            loaded <- loadPackageInterface source env owner
+            loaded <- loadPackageDeclaration source env owner (\witness ->
+              case owners of
+                Nothing -> pure Nothing
+                Just cache -> lookupOwnerPackageCatalog env cache owner
+                  (packagePath witness) (packageSha256 witness)) (packageDeclarationCatalog owner)
             value <- case loaded of
               Left reason -> pure (Left reason)
-              Right (iface, witness) -> do
+              Right (catalog, witness) -> do
                 unchanged <- validatePackageImportRootUsing source env witness
-                let catalog = packageDeclarationCatalog owner iface
                 pure ((canonicalPackageGlobal env catalog, witness) <$ unchanged)
             modifyIORef' catalogs (Map.insert owner value)
             pure value
@@ -2064,7 +2032,7 @@ newPackageCatalogLoader source env = do
 newPackageWitnessResolver :: PackageRootSource -> Bool -> HscEnv
   -> IO (PackageWitnessResolver, IO (Integer, Integer, Integer, Integer))
 newPackageWitnessResolver source timing env = do
-  (load,catalogCounts) <- newPackageCatalogLoader source env
+  (load,catalogCounts) <- newPackageCatalogLoader Nothing source env
   witnesses <- newIORef Map.empty
   requests <- newIORef 0
   resolutions <- newIORef 0
@@ -2089,9 +2057,9 @@ newPackageWitnessResolver source timing env = do
 
 -- Recovery consumes the actual canonical Id for each root in request order.
 -- Recheck each selected owner once after all lookup-induced interface loads.
-resolvePackageGlobals :: PackageRootSource -> HscEnv -> [SymbolIdentity] -> IO (Either String [Id])
-resolvePackageGlobals source env identities = do
-  (load,counts) <- newPackageCatalogLoader source env
+resolvePackageGlobals :: OwnerInterfaceCache -> PackageRootSource -> HscEnv -> [SymbolIdentity] -> IO (Either String [Id])
+resolvePackageGlobals ownersCache source env identities = do
+  (load,counts) <- newPackageCatalogLoader (Just ownersCache) source env
   let go selected acc [] = do
         checked <- foldM validate (Right ()) (Map.elems selected)
         pure (reverse acc <$ checked)
@@ -2131,16 +2099,32 @@ resolvePackageGlobal env identity = do
 
 loadPackageInterface :: PackageRootSource -> HscEnv -> Module
   -> IO (Either String (ModIface, PackageImportRoot))
-loadPackageInterface source env owner = do
+loadPackageInterface source env owner =
+  loadPackageDeclaration source env owner (const (pure Nothing)) id
+
+-- Observe the consuming route before consulting a completed defining owner.
+-- A stale or unrelated context contributes no Names to the fresh read.
+loadPackageDeclaration :: PackageRootSource -> HscEnv -> Module
+  -> (PackageImportRoot -> IO (Maybe a)) -> (ModIface -> a)
+  -> IO (Either String (a, PackageImportRoot))
+loadPackageDeclaration source env owner reuse project = do
   found <- packageImportRootUsing source env owner
   case found of
     Left reason -> pure (Left reason)
     Right witness -> do
-      exact <- readPackageInterface env owner
-      case exact of
-        Right (iface, location) | ml_hi_file location == packagePath witness ->
-          pure (Right (iface, witness))
-        _ -> pure (Left "selected package interface is unavailable or changed")
+      previous <- reuse witness
+      timing <- readTimingEnabled
+      case previous of
+        Just value -> do
+          emitCount timing "package_declaration.catalog_reused" 1
+          pure (Right (value, witness))
+        Nothing -> do
+          emitCount timing "package_declaration.interface_read" 1
+          exact <- readPackageInterface env owner
+          case exact of
+            Right (iface, location) | ml_hi_file location == packagePath witness ->
+              pure (Right (project iface, witness))
+            _ -> pure (Left "selected package interface is unavailable or changed")
 
 resolvePackageGlobalUsing :: PackageCatalogLoader
   -> PackageGlobalResolver

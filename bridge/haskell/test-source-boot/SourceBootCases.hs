@@ -172,7 +172,7 @@ import Tidepool.ExecutionProjection (packageTargetGroups, packageTargetLocalHome
 import Tidepool.ExecutionProjection (newOriginalProjectionCacheWithRowOwner, freezeOriginalProjectionCache, thawOriginalProjectionCache, originalProjectionRowRetention, settledModuleProductRows, encodeSettledModuleProduct)
 import Tidepool.ExecutionProjection (OriginalGroupOmission(..), OriginalGroupOmissionReason(..), resolveTextPackageUnit, inheritOriginalProjectionOwner, lookupCachedOriginalHomeModuleProducts, projectCachedOriginalHomeModuleProducts, preparedModuleProductEncodings, preparedModuleProductOmissions, newOriginalProjectionCache)
 import Tidepool.PreparedStg
-  ( filterPreparedBindings, newPreparedBodyCache, PreparedBodyReuse(..), pmIdentityResolver, pmSitedSiblings, newPreparedOriginalModuleTaskPreparer
+  ( capturePreparedPackageInterfaces, filterPreparedBindings, newPreparedBodyCache, PreparedBodyReuse(..), pmIdentityResolver, pmSitedSiblings, newPreparedOriginalModuleTaskPreparer
   , acquirePreparedModuleWithSiteEnvironment, resolvePreparedSiteEnvironment
   , runPreparedModuleTask, copyPreparedBodyCache, selectPreparedBodyCaches
   , freezePreparedBodyCache, OriginalInheritance(..), inheritOriginalVersion, newPreparedCanonicalModuleTaskPreparer
@@ -254,7 +254,7 @@ import Tidepool.PackageWitness (observationPackageSource, PackageImportEvidence(
   , packageImportRoot, validatePackageImportRoot, withPackageRootObservations
   , packageImportRootWithin, validatePackageImportRootWithin)
 import Tidepool.PreparedStg (pmModule, pmCoverage, pmBindings, pmOriginalTopNames, pmYieldSites, pmSiteRejections)
-import Tidepool.FatIface (readPackageInterface)
+import Tidepool.FatIface (readPackageInterface, newOwnerInterfaceCache, lookupOwnerPackageCatalog)
 import Tidepool.Session (SessionScope(..), emptySessionScope, capturedSessionCompilerProduct, injectSessionScopeWithCaptures, renderSessionModule
   , preparedResumeTargetName, preparedApplyEntryTargetName, preparedApplyValueTargetName)
 import Tidepool.RetainedUnfoldings (scopeRetainedSummaryHscEnv)
@@ -8249,13 +8249,27 @@ verifyPackageAndRetainedWitnesses prepared = withScratch $ \component -> do
   withTiming $ do
     let repeatedImplicit = replicate 32 implicit
         ordered = identities ++ repeatedImplicit
+    owners <- newOwnerInterfaceCache
     (batch, batchLog) <- captureDiagnostics
-      (resolvePackageGlobals observationPackageSource producer ordered >>= either fail pure)
+      (resolvePackageGlobals owners observationPackageSource producer ordered >>= either fail pure)
     unless (map preparedRootIdentity batch == ordered
         && count "prepared_recover_package_owner_loads" batchLog == 3
         && all ((== implicitName) . idName) (drop 5 batch)) $
       fail "recovery did not resolve ordered roots through one catalog per defining owner"
-    resolvePackageGlobals observationPackageSource producer (ordered ++ [synthetic]) >>= \case
+    unless (count "package_declaration.interface_read" batchLog == 3) $
+      fail "fresh catalog control did not acquire all three defining interfaces"
+    let modules = Set.toAscList (Set.fromList
+          [mkModule (stringToUnit (T.unpack (symbolUnit ident)))
+            (mkModuleName (T.unpack (symbolModule ident))) | ident <- identities])
+    _ <- capturePreparedPackageInterfaces producer owners [(owner,Nothing) | owner <- modules]
+      >>= either (fail . show) pure
+    (cached, reuseLog) <- captureDiagnostics
+      (resolvePackageGlobals owners observationPackageSource producer (reverse ordered) >>= either fail pure)
+    unless (map idName cached == reverse (map idName batch)
+        && count "package_declaration.catalog_reused" reuseLog == 3
+        && count "package_declaration.interface_read" reuseLog == 0) $
+      fail "held declaring contexts lost wired or implicit Names, or reopened a matched interface"
+    resolvePackageGlobals owners observationPackageSource producer (ordered ++ [synthetic]) >>= \case
       Left _ -> pure ()
       Right _ -> fail "a prior successful owner lookup admitted an absent package binder"
     (forward, forwardLog) <- captureDiagnostics
@@ -8370,6 +8384,16 @@ verifyChangedPackageInterface producer identity encodeIn global = withScratch $ 
         pure captured
   first <- encode >>= either fail pure
   (firstId, firstRoot) <- resolvePackageGlobal environment identity >>= either fail pure
+  owners <- newOwnerInterfaceCache
+  _ <- capturePreparedPackageInterfaces environment owners [(owner,Nothing)] >>= either (fail . show) pure
+  let names = hsc_NC environment
+      catalog env = lookupOwnerPackageCatalog env owners owner path (packageSha256 firstRoot)
+  alternate <- readMVar (nsNames names) >>= newMVar
+  same <- catalog environment
+  different <- catalog (environment { hsc_NC = names { nsNames = alternate } })
+  rerouted <- lookupOwnerPackageCatalog environment owners owner (ml_hi_file location) (packageSha256 firstRoot)
+  unless (isJust same && isNothing different && isNothing rerouted)
+    (fail "package catalog did not preserve its exact issuing NameCache and selected route")
   captured <- capture "first" Map.empty firstRoot >>= either fail requireBytes
   (do
       BS.writeFile path "invalid interface"
@@ -8380,7 +8404,7 @@ verifyChangedPackageInterface producer identity encodeIn global = withScratch $ 
       encode >>= \case
         Left _ -> pure ()
         Right _ -> fail "fresh structural certification reused an owner after origin drift"
-      resolvePackageGlobals observationPackageSource environment [identity,identity] >>= \case
+      resolvePackageGlobals owners observationPackageSource environment [identity,identity] >>= \case
         Left _ -> pure ()
         Right _ -> fail "fresh recovery batch reused a changed interface"
       resolvePackageGlobal environment identity >>= \case
