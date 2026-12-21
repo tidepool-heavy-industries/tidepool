@@ -5248,6 +5248,7 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                     -- runtime-template tests remain the end-to-end oracle.
                     forM_
                       [("imports","import Data.Maybe (Maybe(..))",[(0,PlannedPrologue 11)],["prologue"])
+                      ,("type-only","type OwnedAlias = Int",[(0,PlannedDeclaration 12)],["declaration"])
                       ,("declaration",unlines ["data OwnedStage = OwnedStage Int"
                           ,"class OwnedStageClass value where ownedStageMethod :: value -> Int"
                           ,"instance OwnedStageClass OwnedStage where ownedStageMethod (OwnedStage value) = value"
@@ -5401,6 +5402,15 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                           PlannedBind _ -> pure ()
                           PlannedExpression -> pure ()
                           _ -> do
+                            -- Publishing an interface can need native bodies later. It has no
+                            -- executable package target, including for the private checking root.
+                            receipt <- BS.readFile (ownDirectory </> ("stage-" ++ show ordinal) </> "certified-products.cbor")
+                            case deserialiseFromBytes decodeTerm (BL.fromStrict receipt) of
+                              Right (remaining,TList [TString "TPCERT",TInt version,TList
+                                  (TString "segment-originals-manifest":fields)])
+                                | BL.null remaining, version `elem` [14,15]
+                                , TList []:TList [TInt 5,TBytes _,TList [],TList [],TList [],TList [],TList []]:_ <- drop 7 fields -> pure ()
+                              _ -> fail ("declaration acquired an executable package target: " ++ label)
                             bytes <- BS.readFile (ownDirectory </> ("item-" ++ show ordinal) </> "world-item.cbor")
                             case deserialiseFromBytes decodeTerm (BL.fromStrict bytes) of
                               Right (remaining,TList (TString "TPCWORIGINAL1":fields))

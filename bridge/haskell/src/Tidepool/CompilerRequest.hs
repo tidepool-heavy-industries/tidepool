@@ -58,11 +58,11 @@ import Tidepool.CompilerProducts
   , stagedOriginalEntryOrdinal, stagedOriginalOutputFiles, stagedRowPackReference, publishStagedOriginalProducts
   , certifiedOriginalProducts, certifiedFinalizedArtifacts
   , stagedOriginalBinders, stagedOriginalReference, withWorldStageInputs
-  , issueDeclarationPublicationRoots, stagedDeclarationInputReferences
+  , issueDeclarationPublicationRoots, declarationPublicationBinders, stagedDeclarationInputReferences
   , OriginalProductWorklist, observeOriginalProjectionWithRecovery, PreparedProductContext
   , prepareOriginalProductsWithCacheAndReuse, prepareOriginalProductsWithWorklist
   , prepareCompilerProjectionContext, requireOriginalExecutableGlobals, admitCurrentOriginalProducts, retainPreparedPackageTargets
-  , preparedCurrentOriginalInventory, preparedProductInventory, currentOriginalBinders
+  , CurrentOriginalInventory, preparedCurrentOriginalInventory, preparedProductInventory, currentOriginalBinders
   , currentNativeInventory, currentOriginalHomeIndex
   , currentOriginalGroupMetadata, lookupStageGroupMetadata )
 import Tidepool.StageNativeInventory (TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings, requiredAdmittedOriginalPackageDemand
@@ -588,11 +588,28 @@ bindPreparedWorldInputs completion prior = withPreparedCompilation completion $ 
 
 -- Projection inputs may legitimately change entry/generation/host authority.
 -- The actual compiler environment, cache references and worklist cannot change.
-prepareCompilationOriginals :: PreparedCompilation -> Maybe WorldStageInputs -> ProjectionContext -> Set.Set SymbolIdentity
-  -> IO ([PreparedModule],PreparedProductContext)
-prepareCompilationOriginals completion prior context external =
-  withPreparationInputs completion prior $ \prepared recovery executor worklist ->
-    prepareOriginals prepared recovery executor worklist prior context external
+admitCompilationOriginals :: CompilerTiming -> PreparedCompilation -> Maybe WorldStageInputs
+  -> OriginalInterfaceArtifacts -> FilePath -> ProjectionContext
+  -> IO (PreparedProductContext,CurrentOriginalInventory,Set.Set SymbolIdentity)
+admitCompilationOriginals projectionTiming completion prior interfaces directory context =
+  withPreparationInputs completion prior $ \prepared recovery executor worklist -> do
+    unless (preparedCompilationOutputIntent completion == NativeOriginals) (throwIO CheckedPurposeMismatch)
+    timing <- readTimingEnabled
+    let exact = compilationScope <$> preparedExactCompilation prepared
+        external = Set.unions
+          [maybe Set.empty stagedOriginalBinders (prior >>= worldStagePriorOriginals)
+          ,Map.keysSet (pprOriginalReferences prepared)
+          ,Set.fromList ([binder | exactProduct <- maybe [] scopeAvailableOriginalProducts exact
+              , group <- originalGroups exactProduct, binder <- originalBinders group]
+            ++ [binder | candidate <- pprAcceptedCandidates prepared, group <- candidateGroups candidate
+              , binder <- candidateGroupBinders group])]
+    (_,raw) <- timePhase timing "prepared_original_demand" $
+      prepareOriginals prepared recovery executor worklist prior context external
+    products <- measureCompilerTimingPhase projectionTiming ProductCertification $
+      admitCurrentOriginalProducts interfaces directory prepared (withWorldStageInputs prior raw)
+    inventory <- maybe (fail "current original admission did not issue its inventory") pure
+      (preparedCurrentOriginalInventory products)
+    pure (products,inventory,Set.union external (currentOriginalBinders inventory))
 
 prepareOriginals :: PreparedPipelineResult -> RecoveryWorkspace -> CompilerExecutor
   -> Maybe OriginalProductWorklist -> Maybe WorldStageInputs -> ProjectionContext -> Set.Set SymbolIdentity
@@ -805,6 +822,25 @@ prepareArtifactsWithProjection project (PreparedCompilationInterfaces completion
   (artifacts,context) <- prepareArtifactsWithProjectionIntent Nothing project interfaces directory completion targets auxiliary retained hostBindings
   pure (artifacts,PreparedCompilationProductContext (compilationIdentity completion) <$> context)
 
+projectionBasis :: CompilerTiming -> PreparedPipelineResult -> Maybe WorldStageInputs
+  -> Map.Map SymbolIdentity Word64 -> String -> [String] -> [HostBindingRepresentation]
+  -> IO (PreparedModule,ProjectionContext)
+projectionBasis projectionTiming prepared prior retainedGenerations firstTarget auxiliaryRoots hostBindings = do
+  timing <- readTimingEnabled
+  let targetModule = tcg_mod (prTargetTcGblEnv (pprPipelineResult prepared))
+      matching = [preparedModule | preparedModule <- pprModules prepared,
+        pmModule preparedModule == targetModule]
+  preparedModule <- case matching of
+    [value] -> pure value
+    values -> ioError (userError ("prepared target module selection was not unique: " ++ show (length values)))
+  baseContext <- measureCompilerTimingPhase projectionTiming Projection $ prepareCompilerProjectionContext prepared retainedGenerations (pmModule preparedModule)
+    firstTarget auxiliaryRoots (case mapMaybe hostBindingRepresentationJsonAuthority hostBindings of
+      authority : _ -> Just authority
+      [] -> Nothing)
+  firstContext <- timeDetailPhase timing "world_projection" "stage_bindings" $
+    maybe (pure baseContext) (\inputs -> withWorldStageBindings inputs baseContext) prior
+  pure (preparedModule,firstContext)
+
 prepareArtifactsWithProjectionIntent
   :: Maybe WorldStageInputs -> (forall a. Either ProjectionError a -> IO a)
   -> OriginalInterfaceArtifacts -> FilePath -> PreparedCompilation
@@ -822,28 +858,12 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
         modules = pprModules prepared
         candidates = pprAcceptedCandidates prepared
         exactScope = compilationScope <$> preparedExactCompilation prepared
-        targetModule = tcg_mod (prTargetTcGblEnv result)
-        matching = [preparedModule | preparedModule <- modules,
-          pmModule preparedModule == targetModule]
-    preparedModule <- case matching of
-      [value] -> pure value
-      values -> ioError (userError ("prepared target module selection was not unique: " ++ show (length values)))
-    baseContext <- measureCompilerTimingPhase projectionTiming Projection $ prepareCompilerProjectionContext prepared retainedGenerations (pmModule preparedModule)
-      firstTarget auxiliaryRoots (case mapMaybe hostBindingRepresentationJsonAuthority hostBindings of
-        authority : _ -> Just authority
-        [] -> Nothing)
-    let priorNative = prior >>= worldStagePriorOriginals
-    firstContext <- timeDetailPhase timing "world_projection" "stage_bindings" $
-      maybe (pure baseContext) (\inputs -> withWorldStageBindings inputs baseContext) prior
-    let contextFor target = firstContext
+        priorNative = prior >>= worldStagePriorOriginals
+    (preparedModule,firstContext) <- projectionBasis projectionTiming prepared prior retainedGenerations
+      firstTarget auxiliaryRoots hostBindings
+    let targetModule = pmModule preparedModule
+        contextFor target = firstContext
           { projectionEntry = (projectionEntry firstContext) {symbolOccurrence = T.pack target} }
-    let exactProducts = maybe [] scopeAvailableOriginalProducts exactScope
-        externalOriginalBinders = Set.unions
-          [maybe Set.empty stagedOriginalBinders priorNative, Map.keysSet (pprOriginalReferences prepared), Set.fromList
-          ([binder | exactProduct <- exactProducts, group <- originalGroups exactProduct
-            , binder <- originalBinders group]
-           ++ [binder | candidate <- candidates, group <- candidateGroups candidate
-            , binder <- candidateGroupBinders group])]
     (homeIndex,productContext,originalBindings,admittedOriginalBinders,
       originalGroupMetadata,originalPackageGlobals) <- case intent of
       PortableExecutable -> do
@@ -853,15 +873,10 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
         pure (prepareHomeIndex modules,Nothing,Map.empty,Set.empty,Map.empty
           ,const (Right emptyOriginalExternalDemand))
       NativeOriginals -> do
-        (_,rawProductContext) <- timePhase timing "prepared_original_demand" $
-          prepareCompilationOriginals completion prior (contextFor firstTarget) externalOriginalBinders
-        productContext <- measureCompilerTimingPhase projectionTiming ProductCertification $ admitCurrentOriginalProducts originalInterfaces outDir prepared
-          (withWorldStageInputs prior rawProductContext)
-        inventory <- maybe (fail "current original admission did not issue its inventory") pure
-          (preparedCurrentOriginalInventory productContext)
+        (productContext,inventory,admittedOriginalBinders) <- admitCompilationOriginals
+          projectionTiming completion prior originalInterfaces outDir firstContext
         let outputRoots = ExecutableOutputRoots (projectionEntry (contextFor firstTarget))
               (map (projectionEntry . contextFor) (tail targets)) (projectionAuxiliaryRoots firstContext)
-            admittedOriginalBinders = Set.union externalOriginalBinders (currentOriginalBinders inventory)
             stage = currentNativeInventory inventory
             roots = map (projectionEntry . contextFor) targets
         (originalBindings, rootAdmission) <- case targetProjectionScope stage outputRoots of
@@ -1540,7 +1555,6 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
       createDirectoryIfMissing True stageDirectory
       (_,(submitted,completion)) <- checkCellInstances compile initial
       withPreparedCompilation completion $ \prepared _ _ _ -> do
-        let result = pprPipelineResult prepared
         (original,inventory) <- maybe (fail "world declaration lost its actual certified stage inventory") pure
           (preparedCompilationPlannedDeclaration completion)
         unless (plannedModule original == reserved && plannedSource original == plannedSource submitted)
@@ -1551,11 +1565,19 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         inputs <- bindPreparedWorldInputs completion prior
         interfaces <- newPreparedWorldInterfaceArtifacts inputs stageDirectory
         generations <- projectionInputGenerations completion earlierSelected
-        -- The existing original writer uses its real checking root to obtain
-        -- the native inventory. No executable item or target packet is emitted.
-        (artifacts,context) <- measureCompilerTimingPhase stageTiming Projection $ prepareArtifactsWithProjectionIntent (Just inputs) requireProjection
-          interfaces stageDirectory completion [scaffoldTargetName] [] generations []
-        products <- maybe (fail "world declaration has no actual original inventory") pure context
+        -- The private checking binding supplies no executable demand. Publish
+        -- the authored interface and its implementation roots, even when empty.
+        products <- measureCompilerTimingPhase stageTiming Projection $
+          withCompilerTiming WorldProjection $ \projectionTiming -> do
+            (_,context) <- projectionBasis projectionTiming prepared (Just inputs) generations scaffoldTargetName [] []
+            (products,current,_) <- admitCompilationOriginals projectionTiming completion (Just inputs)
+              interfaces stageDirectory context
+            let roots = DeclarationOutputRoots (Set.toAscList (declarationPublicationBinders publicationRoots))
+            case targetProjectionScope (currentNativeInventory current) roots of
+              Left reason -> do
+                emitWorldAcquisitionRejection "world declaration native publication" stageDirectory (show reason)
+                throwIO WorldCellUnsupported
+              Right _ -> pure products
         pendingProducts <- measureCompilerTimingPhase stageTiming StageOriginalProducts $
           stageWorldProducts (worldCellPrepareRowOffer question) offeredFiles interfaces stageDirectory inputs products
         let staged = pendingWorldNative pendingProducts
@@ -1589,7 +1611,7 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
         writeMeasuredBytes stageTiming (child </> "world-item.cbor") description
         let item = PreparedWorldCellItem (ordinal,heldWorldCellItemSlot sourceItem,SHA256.hash description) Nothing
         finishStage stageTiming stageDirectory identity [fromIntegral ordinal] (plannedSource original)
-          [item] [] completion prepared pendingProducts (concatMap paDependencyTerminals artifacts) publicationInputs
+          [item] [] completion prepared pendingProducts [] publicationInputs
     finishStage stageTiming stageDirectory identity ordinals rendered preparedItems plans completion prepared pendingProducts terminals executionInputs =
       measureCompilerTimingPhase stageTiming ReceiptProduction $ do
         let staged = pendingWorldNative pendingProducts

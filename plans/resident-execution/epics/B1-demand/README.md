@@ -10,6 +10,7 @@ source and binder keys with [B2](../B2-preparation/) before sharing results.
 
 ```sh
 swarm-build --disk-growth-gib 3 -- just --set native_profile production test-native //bridge/haskell:prepared_stg_pipeline_test --pattern '/original product catalogue/'
+swarm-build --disk-growth-gib 1 -- just --set native_profile production test-native //bridge/haskell:source_boot_product_reuse_test --pattern '/world cell admission parses one recipe/ || /original package projection/ || /candidate GHC load/ || /original product projection/'
 swarm-build --disk-growth-gib 3 -- just --set native_profile production test-native //bridge/haskell:planned_declaration_test --pattern '/certified original declaration lifecycle/'
 ```
 
@@ -21,9 +22,15 @@ unrelated sibling and makes the existing helper an auxiliary. Both acquire
 answer-type evidence. Preserve this role in projection reuse keys and
 compare complete groups under matching roles.
 
-This check uses executable lowering on fresh prepared modules. Extend it
-to the actual Original HOME scope, retained owners and publication roots
-before switching production issuance.
+The catalogue uses Original HOME lowering and compares the resulting groups
+to eager output. A retained helper terminates discovery at the recorded
+generation. A separate package case checks where executable and Original
+generations differ. A filtered view keeps its source diagnostics but cannot
+issue HOME ordinals, even if the filter kept every binder. Selected group
+evidence cannot populate the complete-module cache.
+
+Extend discovery to imported owners and declaration publication roots.
+Compare lowered metadata as well as wire groups before switching issuance.
 Drop one transitive edge and add an unrelated group in separate controls.
 Verify both differences are detected. The declaration case exercises implicit
 instance, default method and pattern synonym implementations.
@@ -39,15 +46,15 @@ then certifies the inventory to learn which groups belong to the target.
    auxiliaries against compiler-issued outlines. A missing required root
    refuses. Preserve the whole recursive group of each local definition.
    Distinguish prospective imports from admitted executable bindings.
-2. Carry the actual `issueDeclarationPublicationRoots` result issued from the
-   completed interface into discovery and reuse it in
-   `stagedDeclarationInputReferences`. The checking scaffold supplies no
-   authored exports. A purely structural declaration still publishes its
-   interface and source even with zero native groups.
-3. Change `projectOriginalHomeModuleInputs` to pass selected ordinals into
-   `projectPreparedModuleGroupResultsWithIdentities`. Preserve HOME ownership
-   checks and the original ordinal. Package projection uses a neutral code
-   ordinal that would collapse distinct HOME groups. Feed new HOME
+2. Declaration and prologue stages now bypass executable recovery and
+   target encoding. They check the completed interface's publication roots
+   against the current native inventory and reuse them in
+   `stagedDeclarationInputReferences`. Move those roots ahead of projection.
+   The private checking binding remains until B3 and C1 can issue and
+   receive an owned Original with zero groups for a structural declaration.
+3. Connect `projectSelectedOriginalHomeGroups` to the worklist. Preserve
+   its compiler evidence and original ordinals. Package projection uses a
+   neutral code ordinal that would collapse distinct HOME groups. Feed new HOME
    edges back into the same worklist until closed. Preserve exact historical
    edges, retained generations, package occurrence order and World callbacks.
    Keep target-specific roots and ordered uses separate from stage-wide work.
