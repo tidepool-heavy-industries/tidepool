@@ -48,18 +48,28 @@ boundaries, not disjoint timing phases.
 missing configuration refuses. [CanonicalProducerIdentity](../tidepool/toolchain/src/artifact_inventory.rs)
 is SHA-256 of stable producer bytes, distinct from endpoint identity. The current
 matched readers accept TPCERT versions 13 through 15 and TPHOMEOWNERS versions 6
-and 7. Live World preparation uses TPCWSOURCE4 and TPCWPREP10 over
+and 7. Live World preparation uses TPCWSOURCE5 and TPCWPREP10 over
 [worker request v33](../tidepool/extract-cmd/src/request.rs). The ordered stage
 manifest identifies every selected module singleton. The request pins which
 bodies the host can supply. The compiler writes the remaining bodies into a
-separately authenticated pack. A second offer pins finalized and package
-payloads by digest and size. A common output receipt identifies physical files
+separately authenticated pack. A second offer pins finalized outputs, package
+payloads, support tables and dependency bases by digest and size. A common output receipt identifies physical files
 by path and digest, adding the offered length when the receiver supplies the
 bytes. Both routes charge the logical file size and enter the same artifact
 validation. Only a fully admitted cell's final stage can
 supply a subsequent offer. Ordinary archives retain their self-contained
 TPMOD1 inventory. [World row resolution](../tidepool/repr/src/execution_schema/world_modules.rs)
 owns transfer validation and accounting.
+
+Each live stage commits to its own TPCWDEPS1 descriptor. This names one
+immutable base, the two insertion positions for the generated source and
+module, their rows, and the captured source domain. The base preserves
+ordered candidate lists and represents paths relative to ordered alias
+slots. A receiver supplies its own aliases and validates the source and
+import roles. A warm transfer can omit the base through the existing file
+offer. Neither endpoint needs to retain a chain of previous descriptors.
+The compiler and host must upgrade together. Finite compilation and cold
+recovery continue to use their own self-contained evidence.
 
 A standalone executable item keeps its whole scaffold. Fresh support and
 support recovered from the admitted canonical interface and Core contribute
@@ -69,6 +79,15 @@ It keeps recursive groups intact and assigns ordinals before filtering.
 Retained generations terminate the walk. Prior-stage and exact-input
 recovery still require whole products, as do declarations and multi-item
 cells.
+
+A held HOME projection can supply an alternative to a sibling selection.
+Only reached groups enter the receiver's local projection. A prepared
+package unit may lend its encoded site-free groups when the current
+symbol assignments, authorities and envelope still match. The receiving
+selection determines the order, roots and grants. The native linker can
+also reuse a closed component rooted in an issued HOME binding. It checks
+each local and external import slot, including its export and occurrence.
+An ambiguous mapping or a changed edge follows the ordinary linker.
 
 Package recovery takes its local HOME groups from the same target selection.
 It keeps the full defining identities and module context. Admitted nonlocal
