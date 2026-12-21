@@ -4691,14 +4691,22 @@ fn native_input_generation_retains_original_type_owner_after_source_readers_drop
     drop(retained);
     assert!(inventory.node_count() > 0);
 
+    let before = resident
+        .compile_view_in(resident.public_scope())
+        .unwrap()
+        .exact_compile_context()
+        .expect("the receiver has already published its protocol");
     let (owner, compiled) = issued_captured_input(&mut resident, input);
     let prototype = Arc::downgrade(compiled.prototype());
     let mounted = mount_original(&mut resident, owner, compiled);
     let view = resident.compile_view_in(resident.public_scope()).unwrap();
     assert!(
-        view.exact_compile_context().is_none(),
-        "a mounted type interface grants no notebook source namespace",
+        view.exact_compile_context()
+            .unwrap()
+            .same_authenticated_context(&before),
+        "mounting a type interface must preserve the receiver's exact source context",
     );
+    drop(before);
     assert!(
         Arc::ptr_eq(
             prototype
