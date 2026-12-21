@@ -19,8 +19,8 @@ module Tidepool.CompilerProducts
   , writeCertifiedSegmentProducts, writeCertifiedSegmentItemProducts, writeCertifiedSegmentItemProductsWithInputs
   , DeclarationPublicationRoots, issueDeclarationPublicationRoots, declarationPublicationBinders
   , stagedDeclarationInputReferences
-  , publishStagedOriginalProducts
-  , prepareCompilerProjectionContext, prepareCompilerProjectionContextForEnvironment, exactProgramProductVersionFromDigest, productVersionFromDigests
+  , publishStagedOriginalProducts, validateWorldFreshDependencies, validateWorldSelectedDependencies
+  , prepareCompilerProjectionContext, exactProgramProductVersionFromDigest, productVersionFromDigests
   , OriginalProjectionCollector, newOriginalProjectionCollector, observeOriginalProjection
   , prepareOriginalProductsWithCollector
   , prepareOriginalProductsWithCache, prepareOriginalProductsWithCacheAndReuse, prepareOriginalProductsForRoots
@@ -83,6 +83,7 @@ import Tidepool.CertifiedProducts
 import Tidepool.OriginalProductRoots
   ( ReconciledOriginalProducts, reconcileOriginalProducts, PriorHomeGroup )
 import Tidepool.DependencyEvidence
+import qualified Tidepool.WorldSources as WorldSources
 import Tidepool.ExactHydration
   ( OriginalInterfaceArtifacts, ExactIfaceArtifact(..), sameExactInterfaceIdentity, originalInterfaceBody, originalRetainedInterfaceCaptures, newOriginalInterfaceArtifactsWithReader, newOriginalInterfaceArtifactsWithLookup, exactInterfaceSummary )
 import Tidepool.ImportAdmission
@@ -93,8 +94,9 @@ import Tidepool.ExactScope
   ( WorldOriginalReference, WorldInputFacts, worldInputsProducer, worldInputsProfile, ExactScope , scopeProducerSha256, scopeSemanticSha256, scopeProducts, scopeRecipeOriginals, scopeExecutionOwners, scopeInterfaces, ExactScopeOriginal(..), ExactProduct(..), ExactOriginalGroup(..), scopeValueInterfaces
   , ExactScopeValidationReason(..), revalidateExactScopesAtWithOutputs
   , originalCarrier, scopeHistoricalSourceRequirements, scopeAvailableNativeGroupObservations
+  , SourceSelectedOriginals(selectedOriginalEvidence)
   , FreshOutputSeals, freshOutputSealsFromWrites, freshOutputSealFacts, appendFreshOutputSeals, reuseWorldDependencyEncoding, writeWorldSourceSelection
-  , scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBody, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
+  , ShippedSources, scopeInterfaceToken, canonicalProofInterfaceBody, canonicalProofOriginalBody, CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureRecompiledMetadata, originalGroupFromProjected, ExactInterfaceEvidence(..), sameCanonicalCertificate)
 import Tidepool.ExecutionEncode
   ( ModuleProductEncoding, moduleProductInput, moduleProductBytes, moduleProductDigest
   , encodeModuleProductInventory, encodePackageGroup
@@ -138,7 +140,7 @@ import Tidepool.GhcPipeline
   , NativeProductProvenance, nativeProductProducer, nativeProductProfile
   , WorldCellRefusal(..), CompiledWorldStage, RecoveryWorkspace, WorldCompilerCompletion, compiledWorldFinalizations, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, worldCompilerCompletionInputs, requireWorldProductInputs
   , PreparedPipelineResult, pprPipelineResult, pprModules, pprFrozenSiblings, pprProductInterfaces, pprFinalizedModules, pprNativeInputBasis
-  , preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprAcceptedCandidates, prHscEnv, prCanonicalInterfaceAdmissions
+  , preparedJsonSourceOrigins, pprCanonicalOriginalInputs, pprAcquiredCanonicalOriginals, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprOriginalReferences, pprAcceptedCandidates, prHscEnv, prShippedSources, prCanonicalInterfaceAdmissions
   , prInjectedSessionInterfaces, prProducedSessionInterfaces, prTargetTcGblEnv, PreparedModuleObserver(..)
   , PreparedModuleCompletionInputs(..), PreparedSourceRoute(..), preparedSourceRoute
   , acquireCompiledWorldSourceBody, acquireWorldSourceOriginal, worldSourceOriginalFinalization, worldSourceOriginalPackages, capturePreparedSourceOriginals
@@ -146,7 +148,7 @@ import Tidepool.GhcPipeline
   , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots
   , revalidatePreparedCandidateInputs )
 import Tidepool.GhcPipeline (WorldCellInputs, worldCellSingleExecutableStage, worldCellTypeInterfaces, worldCellDependencyBasis
-  , worldCellSourceSnapshot, worldCellSourceRootAliases, worldCellSourceSelection
+  , worldCellSourceSnapshot, worldCellSources, worldCellSourceSelection
   , WorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences)
 import Tidepool.ModuleCandidates (ModuleCandidate(..), CandidateGroup(..), CandidateGlobal(..), candidateExecutionSources)
 import qualified Tidepool.NativeOriginalCensus as Native
@@ -182,29 +184,24 @@ prepareCompilerProjectionContext
   -> Maybe JsonAuthority -> IO ProjectionContext
 prepareCompilerProjectionContext prepared retainedGenerations owner target auxiliaryRoots hostJsonAuthority = do
   context <- prepareProjectionContextWithCompletedSources
+    (prShippedSources (pprPipelineResult prepared))
     (prHscEnv (pprPipelineResult prepared))
     (prCanonicalInterfaceAdmissions (pprPipelineResult prepared))
     retainedGenerations owner target auxiliaryRoots hostJsonAuthority (preparedJsonSourceOrigins prepared)
   pure context {projectionCurrentOriginals = pprOriginalBindings prepared}
 
-prepareCompilerProjectionContextForEnvironment
-  :: HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission -> Map.Map SymbolIdentity Word64 -> Module -> String -> [String]
-  -> Maybe JsonAuthority -> IO ProjectionContext
-prepareCompilerProjectionContextForEnvironment environment canonicalInterfaces retainedGenerations owner target auxiliaryRoots hostJsonAuthority =
-  prepareProjectionContextWithCompletedSources environment canonicalInterfaces retainedGenerations owner target auxiliaryRoots hostJsonAuthority Nothing
-
 prepareProjectionContextWithCompletedSources
-  :: HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission -> Map.Map SymbolIdentity Word64 -> Module -> String -> [String]
+  :: ShippedSources -> HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission -> Map.Map SymbolIdentity Word64 -> Module -> String -> [String]
   -> Maybe JsonAuthority -> Maybe JsonSourceOrigins -> IO ProjectionContext
-prepareProjectionContextWithCompletedSources environment canonicalInterfaces retainedGenerations owner target auxiliaryRoots hostJsonAuthority origins = do
+prepareProjectionContextWithCompletedSources sources environment canonicalInterfaces retainedGenerations owner target auxiliaryRoots hostJsonAuthority origins = do
   timing <- readTimingEnabled
   let symbol occurrence = SymbolIdentity (T.pack (unitString (moduleUnit owner)))
         (T.pack (moduleNameString (moduleName owner))) "value" (T.pack occurrence) Nothing
-  formattingAuthority <- timePhase timing "formatting_authority" $ resolveFormattingAuthority environment
-  timeAuthority <- timePhase timing "time_authority" $ resolveTimeAuthority environment
+  formattingAuthority <- timePhase timing "formatting_authority" $ resolveFormattingAuthority sources environment
+  timeAuthority <- timePhase timing "time_authority" $ resolveTimeAuthority sources environment
   jsonAuthority <- timePhase timing "json_authority" $ case hostJsonAuthority of
     Just authority -> pure (Just authority)
-    Nothing -> resolveJsonAuthorityWithCompletedSources environment canonicalInterfaces origins
+    Nothing -> resolveJsonAuthorityWithCompletedSources sources environment canonicalInterfaces origins
   textAuthority <- timePhase timing "text_authority" $ resolveTextPackageUnit environment
   (architecture, abi) <- case SystemInfo.arch of
     "x86_64" -> pure (X86_64, "sysv64")
@@ -241,7 +238,8 @@ observeOriginalProjection :: OriginalProjectionCollector
   -> PreparedModuleCompletionInputs -> IO PreparedModuleObserver
 observeOriginalProjection completed retained auxiliaryRoots json
     environment interfaces owner _exact inputs = do
-  baseContext <- prepareProjectionContextWithCompletedSources environment (completionCanonicalInterfaces inputs) retained owner
+  baseContext <- prepareProjectionContextWithCompletedSources (completionShippedSources inputs) environment
+    (completionCanonicalInterfaces inputs) retained owner
     "__original_projection" auxiliaryRoots json (completionJsonSourceOrigins inputs)
   let context = baseContext {projectionCurrentOriginals = basisOriginalBindings (completionNativeInputBasis inputs)}
       observe prepared = do
@@ -1182,7 +1180,8 @@ observeOriginalProjectionWithRecovery :: OriginalProjectionCollector -> Prepared
   -> PreparedModuleCompletionInputs -> IO (PreparedModuleObserver,OriginalProductWorklist)
 observeOriginalProjectionWithRecovery collector cache executor retained auxiliaryRoots json
     env interfaces owner exact inputs = do
-  baseContext <- prepareProjectionContextWithCompletedSources env (completionCanonicalInterfaces inputs) retained owner
+  baseContext <- prepareProjectionContextWithCompletedSources (completionShippedSources inputs) env
+    (completionCanonicalInterfaces inputs) retained owner
     "__original_projection" auxiliaryRoots json (completionJsonSourceOrigins inputs)
   let context = baseContext {projectionCurrentOriginals = basisOriginalBindings (completionNativeInputBasis inputs)}
   worklist <- newOriginalProductWorklist (completionNativeInputBasis inputs) collector cache executor (Just (completionReuseContext inputs)) env exact interfaces context
@@ -1745,6 +1744,25 @@ stagedDeclarationInputReferences prepared (StagedOriginalProducts originals _ _ 
       (certifiedTargetContext originals)
     certifiedBinderInputClosure context roots
 
+-- The generated target remains a physical output. Every other source and
+-- lookup belongs to the same ordered capture that issued this stage.
+validateWorldFreshDependencies :: WorldCellInputs -> DependencyEvidence -> IO ()
+validateWorldFreshDependencies world evidence = do
+  let sources = worldCellSources world
+      (target,sha) = worldCellSourceSnapshot world
+  unchanged <- WorldSources.verifyStageSources sources [(target,digestHex sha)] (dependencySources evidence)
+  unless unchanged (throwIO WorldCellUnavailable)
+  either (const (throwIO WorldCellUnavailable)) pure
+    (WorldSources.verifyResolutions sources (dependencyResolutions evidence))
+
+validateWorldSelectedDependencies :: WorldCellInputs -> IO ()
+validateWorldSelectedDependencies world = forM_ (worldCellSourceSelection world) $ \selection -> do
+  let sources = worldCellSources world
+      evidence = selectedOriginalEvidence selection
+  either (const (throwIO WorldCellUnavailable)) pure $ do
+    WorldSources.verifySources sources (dependencySources evidence)
+    WorldSources.verifyResolutions sources (dependencyResolutions evidence)
+
 publishStagedOriginalProducts :: PreparedPipelineResult -> StagedOriginalProducts -> IO CertifiedOriginalProducts
 publishStagedOriginalProducts prepared (StagedOriginalProducts certified path bytes files _) = do
   outputs <- either fail pure (appendFreshOutputSeals (stagedSemanticSeals files) (stagedPackSeals files))
@@ -1834,14 +1852,19 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
         (SegmentOriginalFacts,PreparedWorldSource _ domain) -> do
           inputs <- maybe (fail "World dependencies lack their issuing stage") pure (issued >>= preparedStageInputs)
           withPreparedWorldStageInputs inputs $ \_ world _ -> do
-            let reuse key fresh = do
+            let sources = worldCellSources world
+                roots = WorldSources.sourceRoots sources
+                reuse key fresh = do
                   result@(hit,_) <- reuseWorldDependencyEncoding rowOwner key fresh
                   emitCount timing "world_dependency_base_reused" (if hit then 1 else 0)
                   pure result
+            unless (domain == WorldSources.sourceDomain sources) (throwIO WorldCellCorrupt)
+            validateWorldFreshDependencies world finalDependencies
+            validateWorldSelectedDependencies world
             (descriptor,body) <- writeWorldDependencyEvidence reuse fileOffer outDir domain
-              (worldCellSourceRootAliases world) (worldCellSourceSnapshot world) finalDependencies
+              roots (worldCellSourceSnapshot world) finalDependencies
             (receipt,selected) <- writeWorldSourceSelection rowOwner fileOffer outDir domain
-              (worldCellSourceRootAliases world) (worldCellSourceSelection world)
+              roots (worldCellSourceSelection world)
             pure ((outDir </> "dependencies.cbor",descriptor),body : maybeToList selected,Just receipt)
         _ -> do
           json <- writeDependencyEvidence outDir finalDependencies

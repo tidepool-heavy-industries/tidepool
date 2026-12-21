@@ -62,11 +62,21 @@ diagnostics in private producer scratch. EntryPreparation preserves original
 entry output in its reserved stage, and inspection keeps its own raw output;
 those owners report their existing paths without diagnostic copies.
 
-The worker emits versioned `dependencies.json` with consumed SHA-256 source
-evidence, selected home modules and absent higher-priority import candidates.
-Cache safety and test-selection completeness are separate fields. Source and
-negative resolution witnesses are validated by their semantic consumer before
-reuse or publication; package selection requires its owning compiler proof.
+Ordinary and exact compilation emit versioned `dependencies.json` with
+consumed SHA-256 source evidence, selected home modules and absent
+higher-priority import candidates. Cache safety and test-selection completeness
+are separate fields. Validate source and negative resolution witnesses before
+reuse or publication. Package selection requires its owning compiler proof.
+
+World preparation binds fresh and selected evidence to the ordered capture's
+seal. Each home coordinate is a root ordinal and a canonical relative name.
+Keep those coordinates out of filesystem calls and interface search paths.
+`CapturedCompilerSources::lookup_module` owns the ordered search for both
+receipts and inspection. A boot lookup uses the ordinary winner's companion.
+A directory at a candidate or a file above it prevents a closed-domain miss.
+The wire carries an empty candidate array. Validate the complete search against
+the capture once per immutable proof and check each receiving stage's claims.
+The generated target remains a separate, named stage output.
 
 Completed compiler output uses `CompletedSourceEvidence` to retain validated
 consumed bytes, import owners and negative resolution witnesses even when
@@ -368,7 +378,10 @@ remains independent of this automatic-capture choice.
 `CompilerDiagnosticCapture` records bounded hashes and consumed-source copies
 before consumers execute; raw compiler products stay at their original paths.
 The hash walk covers at most 128 MiB, 4096 entries and depth 16; the existing
-source diagnostic owner separately bounds copied sources to 128 MiB. Reports
+source diagnostic owner separately bounds copied sources to 128 MiB. For
+World transactions, preserve the captured source owner and the transaction's
+file offer through diagnostic completion. Include both fresh and selected
+inputs. Only an absent proof file can be satisfied from the offer. Reports
 mark omissions. Original outputs are the workload's compiler outputs rather
 than duplicate success copies, and are retained intact until the consuming case
 settles. Diagnostics neither authorize imports nor relocate certificates.

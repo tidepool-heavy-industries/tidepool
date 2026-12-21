@@ -2,7 +2,7 @@
 -- public read-only admission facade. Importing this module is an issuer
 -- obligation: constructors must never be re-exported by a caller adapter.
 module Tidepool.ImportAdmission.Internal
-  ( CapturedImportAdmission(..), ImportAdmissionContext(..)
+  ( CapturedImportAdmission(..), OrdinaryImportSource(..), ImportAdmissionContext(..)
   , ImportAttempt(..), ScopedImportAdmission(..)
   , MatchedImportDriver(..), ImportDriverOccurrence(..)
   , ResolvedImportAdmission(..), ResolvedImportOccurrence(..)
@@ -26,12 +26,19 @@ import Tidepool.DependencyEvidence (DependencyQualifier)
 import Tidepool.ImportSyntax (DriverImportSyntax, ImportOccurrenceId)
 import Tidepool.Binders (ImportIntent)
 import Tidepool.TurnSource (ImportOrigin)
+import qualified Tidepool.WorldSources as WS
 
 -- Ordinary source deliberately has no raw import census: CPP and other
 -- admitted preprocessing select its imports in the actual driver buffer.
 data CapturedImportAdmission
   = GeneratedImportCapture CapturedGeneratedImports
-  | OrdinaryImportCapture FilePath ArtifactBytes Fingerprint
+  | OrdinaryImportCapture OrdinaryImportSource
+
+-- The captured file owns its bytes throughout admission. Only physical
+-- inputs need another observation when compilation completes.
+data OrdinaryImportSource
+  = PhysicalImportSource ArtifactBytes Fingerprint
+  | WorldImportSource WS.WorldSource
 
 -- These are the issuing operation's already admitted prerequisites. World
 -- carriage keeps only the actual selected lexical rows and existing identity

@@ -4856,7 +4856,8 @@ impl RuntimeCellAdmission {
             let settlement = compiler_settlement
                 .as_deref_mut()
                 .ok_or(SessionError::StaleStagedDeclaration)?;
-            let includes = item.include_paths();
+            // The World stage already sealed its HOME interface closure. Neither
+            // family inspection nor projection needs a source search path.
             let prior = match basis.take() {
                 Some(prior) => prior,
                 None => self
@@ -4864,14 +4865,14 @@ impl RuntimeCellAdmission {
                     .basis
                     .as_ref()
                     .ok_or(SessionError::StaleStagedDeclaration)?
-                    .resolve(includes, settlement)?,
+                    .resolve(&[], settlement)?,
             };
             let projection = super::lexical_projection::prepare_authored_projection(
                 &prior,
                 generation,
                 evidence.clone(),
                 &[],
-                includes,
+                &[],
                 &self.declarations.root,
                 settlement,
             )?;

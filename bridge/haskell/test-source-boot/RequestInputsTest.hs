@@ -86,7 +86,6 @@ import GHC.Core.Ppr ()
 import GHC.Core (flattenBinds, maybeUnfoldingTemplate)
 import GHC.Core.FVs (exprSomeFreeVars)
 import GHC.Unit.Module.ModGuts (cg_binds)
-import GHC.Unit.Module.Location (ml_hs_file)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import GHC.Builtin.Types (intTy, boolTy)
 import GHC.Types.Var (varName, isId)
@@ -111,6 +110,7 @@ import Tidepool.Binders (analyzeCellWithFlags, cellPlanPrologue, prologueImports
   , CellSourcePlan(..), CellAnalysisItem(..), TurnKind(..), StmtBinders(..), cellInferenceSegments
   , prepareTypedSegmentSource, preparedTypedSegmentPlan, preparedTypedSegmentSource, preparedTypedSegmentOperations
   , preparedTypedSegmentTemplate, preparedTypedSegmentLineOffset, preparedTypedSegmentImports)
+import qualified Tidepool.WorldSources as WorldSources
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyModule(..)
   , DependencyCandidate(LiteralCandidate), dependencyResolutionCandidates
@@ -160,7 +160,7 @@ import Tidepool.GhcPipeline
   , compiledWorldProductIdentity, worldProductIdentityDigests
   , completedCompilerWorldStage, compilerPreparedBodies, compilerOriginalProjections, withCompiledWorldStage
   , completedCompilerResult, completedCompilerWorldCompletion, worldCompilerCompletionInputs
-  , worldCellExactImports, worldCellTypeInterfaces, worldCellSelectedInterfaces, worldCellSourceSelection, pprOriginalBindings, pprOriginalReferences
+  , worldCellExactImports, worldCellTypeInterfaces, worldCellSelectedInterfaces, worldCellSourceSelection, worldCellSources, pprOriginalBindings, pprOriginalReferences
   , heldWorldCellStagePath, heldWorldCellStageTypedSource, heldWorldCellStageOriginal
   , heldWorldCellQuestion, heldWorldCellPlan, heldWorldCellSlots
   , WorldCellRefusal(..), CompilerTransactionFailure(..), emitWorldAcquisitionRejection
@@ -628,12 +628,12 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
       target path selected = DependencyModule "main" "Target" False path
         [DependencyImport qualifier "A" False (Just selected)] ProductReady
       decision selected candidates = DependencyResolution qualifier "A" False (Just selected) candidates
-      resolutions = [decision "1/A.hs" (map LiteralCandidate ["0/A.hs","0/A.lhs","0/A.hsig","0/A.lhsig","1/A.hs"])]
+      resolutions = [decision "1/A.hs" []]
       expected = encodeDependencyEvidence (DependencyEvidence False False [support "1/A.hs"]
         resolutions ["Prelude"] [node "1/A.hs"])
       expectedTarget = encodeDependencyEvidence (DependencyEvidence False False [source "@generated-source"]
         [] [] [target "@generated-source" "1/A.hs"])
-      expectedDescriptor = TList [TString "TPCWDEPS1",TBytes (SHA.hash expected),TInt (BS.length expected),
+      expectedDescriptor = TList [TString "TPCWDEPS2",TBytes (SHA.hash expected),TInt (BS.length expected),
         TInt 1,TInt 0,TBytes expectedTarget,TBytes domain]
       aliases directory = [directory </> "z",directory </> "a"]
       fixture name = do
@@ -646,10 +646,8 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
         BS.writeFile selected supportBytes
         BS.writeFile generated sourceBytes
         BS.writeFile (directory </> "z" </> "Target.hs") sourceBytes
-        search <- captureDependencySearchPath roots
-        let paths = dependencyCandidates search "A" False (Just selected)
-            facts = DependencyEvidence False False [support selected,source generated]
-              [decision selected paths] ["Prelude"] [target generated selected,node selected]
+        let facts = DependencyEvidence False False [support selected,source generated]
+              [decision selected []] ["Prelude"] [target generated selected,node selected]
             issue hit offers = writeWorldDependencyEvidence
               (\key fresh -> do
                 result@(actual,_) <- reuseWorldDependencyEncoding (Just owner) key
@@ -681,7 +679,7 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
       after = captured second selected moved
       selectionBody = encodeDependencyEvidence (selectionEvidence "1/A.hs" "0/Target.hs" resolutions)
       selectionFile directory = directory </> (digest selectionBody ++ ".selected.cbor")
-      selectionReceipt scope rows = TList [claimTerms rows,TList [TString "TPCWSELECT1",TBytes (SHA.hash selectionBody),
+      selectionReceipt scope rows = TList [claimTerms rows,TList [TString "TPCWSELECT2",TBytes (SHA.hash selectionBody),
         TInt (BS.length selectionBody),TBytes scope]]
       selectionSize = fromIntegral (BS.length selectionBody)
       selectionOffer = Set.singleton (SHA.hash selectionBody,selectionSize)
@@ -691,8 +689,12 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
         seals <- either fail pure (freshOutputSealsFromWrites [] (maybe [] pure writes))
         let storage = BSI.toForeignPtr . artifactBytes . deliveredBody . snd <$> writes
         pure ((receipt,freshOutputSealFacts seals),storage)
-  exact <- worldFixtureTerm (toStrictByteString (encodeSourceSelectedOriginals (Just before)))
-  unless (exact == TList [claimTerms claims,TString (TE.decodeUtf8 (encodeDependencyEvidence (selectedOriginalEvidence before)))])
+  search <- captureDependencySearchPath (aliases second)
+  let paths = dependencyCandidates search "A" False (Just selected)
+      physical = moved {dependencyResolutions=[decision selected paths]}
+      exactSelection = captured second selected physical
+  exact <- worldFixtureTerm (toStrictByteString (encodeSourceSelectedOriginals (Just exactSelection)))
+  unless (exact == TList [claimTerms claims,TString (TE.decodeUtf8 (encodeDependencyEvidence (selectedOriginalEvidence exactSelection)))])
     (fail "exact source selection lost its physical evidence")
   emptySelection <- issueSelection first domain mempty Nothing
   unless (emptySelection == ((TList [TList [],TNull],[]),Nothing)) (fail "empty World selection issued evidence")
@@ -716,28 +718,42 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
   requireUserError "generated selected Original" "World dependency path leaves the captured source roots"
     (issueSelection second domain selectionOffer (Just (SourceSelectedOriginals claims outside)))
   let negative = second </> "z" </> "A.hs"
+      generated = second </> "Target.hs"
+      namespace seal extra = either fail pure $ WorldSources.worldSources seal
+        [(second </> "z", Map.insert "Target.hs" sourceBytes extra)
+        ,(second </> "a", Map.singleton "A.hs" supportBytes)]
+  sources <- namespace domain Map.empty
+  earlier <- namespace (SHA.hash "shadow domain") (Map.singleton "A.hs" supportBytes)
+  let verifySelection capture = do
+        WorldSources.verifySources capture (dependencySources (selectedOriginalEvidence after))
+        WorldSources.verifyResolutions capture (dependencyResolutions (selectedOriginalEvidence after))
   BS.writeFile negative supportBytes
-  shadowed <- revalidateSourceSelectedOriginals after
+  shadowed <- revalidateSourceSelectedOriginals exactSelection
+  unless (verifySelection sources == Right ()
+      && verifySelection earlier == Left (WorldSources.ChangedResolution "A" (Just selected) (Just negative)))
+    (fail "implicit World search lost the captured earlier candidate")
   removeFile negative
-  restored <- revalidateSourceSelectedOriginals after
-  unless (not shadowed && restored) (fail "selected evidence lost the earlier negative candidate")
+  restored <- revalidateSourceSelectedOriginals exactSelection
+  unless (not shadowed && restored) (fail "exact selection lost the earlier physical negative candidate")
   let offer = Set.singleton (SHA.hash actual,fromIntegral (BS.length actual))
   (again,(heldPath,delivery)) <- warm True offer moved
   exists <- doesFileExist heldPath
   unless (again == descriptor && deliveredByHost delivery && not exists)
     (fail "relocated World changed the descriptor or wrote an offered base")
-  requireUserError "candidate outside World" "World dependency path leaves the captured source roots"
-    (warm True offer moved {dependencyResolutions=[decision selected [LiteralCandidate (second </> "absent.hs")]]})
+  requireUserError "physical World search" "World resolution carries physical search candidates"
+    (warm True offer physical)
+  requireUserError "physical World selection" "World resolution carries physical search candidates"
+    (issueSelection second domain selectionOffer (Just exactSelection))
   requireUserError "duplicate generated target" "World dependencies lack a unique generated target"
     (warm True offer moved {dependencyModules=dependencyModules moved ++ dependencyModules moved})
-  let changed = moved {dependencyResolutions=
-        [row {dependencyResolutionPaths=reverse (dependencyResolutionPaths row)} | row <- dependencyResolutions moved]}
+  let changed = moved {dependencyResolutions=dependencyResolutions moved ++
+        [DependencyResolution (DependencyOtherUnit "base") "Prelude" False Nothing []]}
   ((changedReceipt,changedFiles),replaced) <- issueSelection second domain selectionOffer (Just (captured second selected changed))
   unless (changedReceipt /= selectionReceipt domain claims && [Nothing] == map (snd . snd) changedFiles && replaced /= storage)
-    (fail "reordered selection inherited an offered dependency body")
+    (fail "changed selection inherited an offered dependency body")
   (different,(_,reordered)) <- warm False offer changed
   unless (different /= descriptor && not (deliveredByHost reordered))
-    (fail "candidate reordering inherited a prior dependency body")
+    (fail "changed resolutions inherited a prior dependency body")
   (_,used,limit) <- moduleRowRetention owner
   unless (used > toInteger (BS.length expected) && used <= limit)
     (fail "retention charge omitted the World dependency key or exceeded its allowance")
@@ -745,9 +761,14 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
   cleared <- moduleRowRetention owner
   unless (cleared == (0,0,0)) (fail "World backing did not displace dependency encoding")
   void (warm False offer changed)
+  let checkSources = WorldSources.verifyStageSources sources [(generated,digest sourceBytes)]
+        (dependencySources moved)
   BS.writeFile selected "changed"
-  requireUserError "World support changed" "source changed while compiler artifacts were being published"
-    (warm False offer moved)
+  unchanged <- checkSources
+  BS.writeFile generated "changed"
+  tampered <- checkSources
+  unless (unchanged && not tampered)
+    (fail "World source checks confused captured support with the physical target")
   files <- listDirectory second
   when ("dependencies.json" `elem` files) (fail "World delivery wrote a second dependency inventory")
 
@@ -3638,7 +3659,8 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                                 , dependencyResolutionModule resolution == name
                                 , dependencyResolutionBoot resolution == boot] of
                               [resolution] | dependencyResolutionSelected resolution == Just source
-                                , source `elem` dependencyResolutionCandidates resolution -> pure ()
+                                , null (dependencyResolutionCandidates resolution)
+                                , WorldSources.verifyResolutions (worldCellSources current) [resolution] == Right () -> pure ()
                               _ -> fail ("incoming canonical import omitted its resolution witness: " ++ name)
                           pure incoming
                     unless (any (any (\(_,name,_,_) -> name == "CanonicalPartialFacadeAgain")) selections)
@@ -4047,17 +4069,19 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                             Just _ -> withFixtureEnvironment "TIDEPOOL_DISABLE_SOURCE_REUSE" (if iteration == 0 then "1" else "0")
                       qualify $ void $ compileDeclarationWith (\completed -> do
                         inspectReceipt selected completed
-                        unless (all (`elem` omitted) ["Tidepool/Command/Types.hs","Tidepool/Data/Text.hs"]) $ do
-                          finder <- initFinderCache
-                          let environment = (prHscEnv (pprPipelineResult (completedCompilerResult completed))) {hsc_FC=finder}
-                          forM_ [name | (name,path) <- recipeSources,name /= "Tidepool.QQ.Bash",path `notElem` omitted] $ \name -> do
-                            found <- findImportedModule environment (mkModuleName name) NoPkgQual
-                            case found of
-                              Found location actual | actual == actualOwner name -> do
-                                source <- maybe (fail "disk Bash control lost its source location") pure (ml_hs_file location)
-                                present <- doesFileExist source
-                                unless present (fail "disk Bash control lost its actual source file")
-                              _ -> fail "disk Bash control did not observe its actual HOME source")
+                        completion <- maybe (fail "Bash input check lost its World completion") pure
+                          (completedCompilerWorldCompletion completed)
+                        let sources = worldCellSources (worldCompilerCompletionInputs completion)
+                        unless (WorldSources.sourceDomain sources == worldSourceDomainSha256 (worldInputsSources selected))
+                          (fail "Bash input check changed its captured source domain")
+                        forM_ recipeSources $ \(name,path) -> unless (path `elem` omitted) $ do
+                          shipped <- maybe (fail ("missing shipped Bash source " ++ path)) pure
+                            (lookup (BS8.pack path) libraryFiles)
+                          case WorldSources.lookupModule sources name False of
+                            WorldSources.Present source
+                              | WorldSources.sourceRelative source == path
+                              , WorldSources.sourceBytes source == shipped -> pure ()
+                            _ -> fail ("Bash input check lost its captured HOME source " ++ name))
                         currentCompiler selected selectedReference directory template Nothing
                           caseLabel (401 + fromIntegral iteration) expression
                   let rejection required = filter (\entry -> all (`isInfixOf` entry) required) (lines diagnostics)
@@ -4101,7 +4125,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
                   hPutStrLn stderr ("Bash input control passed: " ++ label
                     ++ if expected == BashInputAccepted then " (first/repeated resident invocation)" else " (refused)")
           physicalReceipts <- newIORef Nothing
-          checkWithReceipt "carried-and-disk" carried [] [] [] quoted BashInputAccepted allSelected
+          checkWithReceipt "carried-and-captured" carried [] [] [] quoted BashInputAccepted allSelected
             (inspectRecipeReceipt physicalReceipts scope SelectedPhysicalRecipeReceipt)
           -- The carried facade is source-less. Reach the physical recipe in
           -- the driver's source graph so preparation must observe all three
@@ -4121,7 +4145,7 @@ worldCarriedImportFixture fixtureCase = withTiming $ withScratch $ \work ->
             (_,negativeParcel) <- writeGenuineExecutionScopeWithContext (filter (/= name) nativeNames)
               [last facadeNames] rootA negativeCapture
             negativeLexical <- lexical [carriedLine] negativeParcel
-            forM_ [("-no-disk",omittedLibrary),("-disk",[])] $ \(suffix,omitted) -> do
+            forM_ [("-sourceless",omittedLibrary),("-captured",[])] $ \(suffix,omitted) -> do
               check ("missing-native-" ++ short ++ suffix) negativeLexical omitted [] [] quoted (BashInputNativeRefused name) $ \selected ->
                 unless (worldHasSelectedPrimary selected ("main",name)
                     && isNothing (worldOriginalReferenceFor selected (actualOwner name)))
@@ -4370,7 +4394,8 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
       (fail ("fresh canonical importer GHC oracle failed: " ++ oracleValue ++ oracleErrors))
     (packetPath,_) <- writeWorldCellAdmissionPacketWithSources handles rootB producer profile contextParcel
       (("SourceCoordinateFamily.hs",coordinateSource):("SourceCoordinateDependent.hs",dependentSource)
-        :("FreshCanonicalBridge.hs",bridgeSource):sources)
+        :("FreshCanonicalBridge.hs",bridgeSource):("Obstructed.hs/Child.hs","module Child where")
+        :("SignatureOnly.hsig","signature SignatureOnly where"):sources)
     owner <- newExactInputOwner
     facts <- readWorldInputsWithOwner owner packetPath
     let identity = worldInputsIdentity facts
@@ -4417,12 +4442,10 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             -- allowance; overflow refuses evidence rather than implying reuse.
             parsedHeader = "world.cell.source_headers_parsed.main:FreshCanonicalBridge"
             reusedHeader = "world.cell.source_headers_reused.main:FreshCanonicalBridge"
-            preprocessed = "world.cell.source_headers_preprocessed.main:FreshCanonicalBridge"
-            physicalReuse = "world.cell.source_headers_physical_reused.main:FreshCanonicalBridge"
             encodings = "finalized_package_encoding_attempts"
             captures = "finalized_module_capture_reuses"
             nativeCounters = frontendCounters ++ [(encodings,64),(captures,64),("world.cell.source_frontends.main:FreshCanonicalBridge",32)
-              ,(parsedHeader,32),(reusedHeader,32),(preprocessed,32),(physicalReuse,32)
+              ,(parsedHeader,32),(reusedHeader,32)
               ,("finalized_core_admitted_seeds",64)
               ,("world.cell.canonical_body_cache_hits",64),("original_prepared_cache_hits",64)]
         firstInterface <- runScope (pure ()) $ \compiler -> do
@@ -4446,6 +4469,17 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             values <- observed queryEvidence counter
             unless (sum values == 0)
               (fail ("TYPE-only World query acquired or encoded native Core: " ++ counter))
+          forM_ [("Obstructed",1),("SignatureOnly",0)] $ \(owner,reason) -> do
+            let inspection = StructuredInspection (StructuredPublicModule owner)
+                  StructuredValueName "value" (InspectionProvenance 1 "captured-public-search")
+                question = WorldQueryRequest identity reference
+                  (WorldPublicModuleQuery (WorldPublicType inspection)) (rootB </> owner ++ ".answer")
+            args <- decodeWorldArgs [WorldQuery question]
+            answer <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) runBoundWorldQuery
+            case deserialiseFromBytes decodeTerm (BL.fromStrict (BS.drop 12 answer)) of
+              Right (remaining,TList [_,TBytes actual,TInt 1,_,_,TList [TString "rejected",TInt code],_,_])
+                | BL.null remaining,actual == worldInputsIdentityBytes facts,code == reason -> pure ()
+              _ -> fail ("public inspection treated a blocked source as absent: " ++ owner)
           worldCoordinateIdentity Nothing firstCoordinate compiler facts reference rootB
           (first,firstEvidence,firstDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
             (prepare compiler identity reference rootB "native-first" 81)
@@ -4477,18 +4511,11 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           firstHeaders <- observed firstEvidence parsedHeader
           warmHeaders <- observed warmEvidence parsedHeader
           warmReuses <- observed warmEvidence reusedHeader
-          firstPreprocessing <- observed firstEvidence preprocessed
-          warmPreprocessing <- observed warmEvidence preprocessed
-          warmPhysical <- observed warmEvidence physicalReuse
-          unless (sum firstPreprocessing == 1 && sum warmPreprocessing == 0
-              && sum warmPhysical == sum warmReuses && sum warmPhysical > 0)
-            (fail ("physical dependency summaries did not avoid GHC preprocessing: "
-              ++ show (firstPreprocessing,warmPreprocessing,warmPhysical,warmReuses)))
           firstIdentity <- freshInterface first
           warmIdentity <- freshInterface warm
           unless (warmIdentity == firstIdentity)
-            (fail "physical summary reuse changed the fresh importer interface")
-          unless (sum firstHeaders == 1 && sum warmHeaders == 0 && sum warmReuses > 0)
+            (fail "captured header reuse changed the fresh importer interface")
+          unless (firstHeaders == [1] && null warmHeaders && sum warmReuses > 0)
             (fail ("generated targets did not share their captured dependency header: "
               ++ show (firstHeaders,warmHeaders,warmReuses)))
           unless (sum firstBridge == 1 && sum warmBridge == 0)
@@ -4513,8 +4540,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           decoded <- observed evidence "finalized_core_admitted_seeds"
           fresh <- observed evidence "world.cell.source_frontends.main:FreshCanonicalBridge"
           siblingHeaders <- observed evidence parsedHeader
-          siblingPreprocessing <- observed evidence preprocessed
-          unless (sum siblingHeaders == 1 && sum siblingPreprocessing == 1)
+          unless (siblingHeaders == [1])
             (fail "an independent materialization did not parse its own dependency header")
           unless (sum borrowed > 0 && sum decoded == 0 && sum fresh == 1)
             (fail ("independent World reused private source or missed canonical bodies: "
@@ -4556,20 +4582,31 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
       withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> do
         let narrow = "CanonicalPartialConsumer.usePartial 7"
             wide = "CanonicalPartialConsumer.independent 5 (" ++ narrow ++ ")"
-            issue compiler world reference label generation expression = do
+            headerKeys phase event = ["world.cell." ++ phase ++ "_headers_" ++ event ++ ".main:" ++ name | name <- names]
+            headerHits = headerKeys "canonical" "reused"
+            headerParses = headerKeys "canonical" "parsed"
+            driverHits = headerKeys "source" "reused"
+            driverParses = headerKeys "source" "parsed"
+            attempts = "world.cell.qualified_driver_attempts"
+            shared = "world.cell.qualified_driver_reused_modules"
+            retained = "world.cell.committed_qualification_reused_modules"
+            requireHeaders label evidence counters = forM_ counters $ \(key,values) -> do
+              actual <- observed evidence key
+              unless (actual == values)
+                (fail (label ++ " expected " ++ key ++ " " ++ show values ++ ", got " ++ show actual))
+            headers active = [(key,if key `elem` active then [1] else [])
+              | key <- headerParses ++ headerHits ++ driverParses ++ driverHits]
+            qualified = [(attempts,[1]),(shared,[toInteger (length names)])]
+            coldWork = (retained,[]) : qualified ++ headers headerParses
+            warmWork = (retained,[toInteger (length names)]) : qualified ++ headers headerHits
+            issue expectedHeaders compiler world reference label generation expression = do
               let projected = "original_support_new_groups"
                   offered = "original_rebound_group_offers"
                   rebound = "original_rebound_group_hits"
                   structures = "original_rebound_structure_hits"
                   onlyStructure = "original_structure_only_offers"
-                  headerHits = ["world.cell.canonical_headers_physical_reused.main:" ++ name | name <- names]
-                  attempts = "world.cell.qualified_driver_attempts"
-                  retained = "world.cell.committed_qualification_reused_modules"
-                  shared = "world.cell.qualified_driver_reused_modules"
-                  driverHeaders = ["world.cell.source_headers_" ++ event ++ ".main:" ++ name
-                    | name <- names, event <- ["parsed","reused"]]
                   counters = [(projected,64),(offered,64),(rebound,64),(structures,64),(onlyStructure,64)]
-                    ++ [(key,8) | key <- attempts : retained : shared : headerHits ++ driverHeaders]
+                    ++ [(key,8) | (key,_) <- expectedHeaders]
                     ++ [("world.cell.source_frontends.main:" ++ name,1) | name <- names]
               (result,evidence,diagnostics) <- captureDiagnosticsWithCounters counters $
                 prepareSlice compiler world reference rootB label generation expression
@@ -4592,60 +4629,41 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
                     , group <- groups]
               unless (independent expected && not (independent rows))
                 (fail "canonical selection did not omit its unrelated exported group")
-              replayed <- mapM (fmap sum . observed evidence) headerHits
-              tried <- observed evidence attempts
-              joined <- observed evidence shared
-              borrowed <- observed evidence retained
-              unless (borrowed == joined)
-                (fail (label ++ " missed committed canonical topology: " ++ show (borrowed,joined)))
-              driver <- sum . concat <$> mapM (observed evidence) driverHeaders
-              let count = toInteger (length names)
-                  expectedWork = if all (> 0) replayed then ([1],[count],0) else ([],[],count)
-              unless ((tried,joined,driver) == expectedWork)
-                (fail (label ++ " unexpected canonical driver work: " ++ show (tried,joined,driver,replayed)))
-              pure (rows,sum fresh,sum offers,sum reused,replayed)
+              requireHeaders label evidence expectedHeaders
+              pure (rows,sum fresh,sum offers,sum reused)
         (first,expanded) <- runScope (pure ()) $ \compiler -> do
           reference <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
             >>= requireReady
-          (cold,new,_,_,coldHeaders) <- issue compiler identity reference "slice-cold" 141 narrow
-          (warm,additional,_,_,warmHeaders) <- issue compiler identity reference "slice-warm" 151 narrow
-          unless (all (== 0) coldHeaders && all (> 0) warmHeaders)
-            (fail ("canonical headers did not follow the held backing: " ++ show (coldHeaders,warmHeaders)))
+          (cold,new,_,_) <- issue coldWork compiler identity reference "slice-cold" 141 narrow
+          (warm,additional,_,_) <- issue warmWork compiler identity reference "slice-warm" 151 narrow
           unless (new == 3 && additional == 0 && cold == warm)
             (fail ("canonical warm selection changed or reprojected groups: " ++ show (new,additional)))
-          (grown,added,_,_,_) <- issue compiler identity reference "slice-grown" 156 wide
+          (grown,added,_,_) <- issue warmWork compiler identity reference "slice-grown" 156 wide
           unless (added == 1 && grown /= cold)
             (fail ("canonical donor did not acquire one independent group: " ++ show added))
           pure (cold,grown)
         runScope (pure ()) $ \compiler -> do
           reference <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (CompleteExactInputs siblingPath))
             >>= requireReady
-          (sibling,fresh,offers,reused,siblingHeaders) <- issue compiler siblingIdentity reference "slice-sibling" 161 narrow
-          unless (all (== 0) siblingHeaders)
-            (fail "a separate materialization borrowed another World's canonical headers")
+          (sibling,fresh,offers,reused) <- issue coldWork compiler siblingIdentity reference "slice-sibling" 161 narrow
           unless (fresh == 2 && offers == 2 && reused == 1 && sibling == first)
             (fail ("canonical sibling lost selected group evidence: " ++ show (fresh,offers,reused,sibling == first)))
           -- Both relay and independent transferred, but only relay was reached.
           -- Growing the receiver must prepare independent once under its own resolver.
-          (grown,added,_,_,_) <- issue compiler siblingIdentity reference "slice-sibling-grown" 166 wide
+          (grown,added,_,_) <- issue warmWork compiler siblingIdentity reference "slice-sibling-grown" 166 wide
           unless (added == 1 && grown == expanded)
             (fail ("canonical sibling retained unconsumed offers: " ++ show (added,grown == expanded)))
-          -- A fresh direct import must still run through GHC's ordinary
-          -- downsweep even when the canonical part of the graph is warm.
-          let attempts = "world.cell.qualified_driver_attempts"
-              freshHeader = "world.cell.source_headers_parsed.main:SourceCoordinateFamily"
-              qualifiedHeaders = ["world.cell.canonical_headers_physical_reused.main:" ++ name | name <- names]
-              driverHeaders = ["world.cell.source_headers_reused.main:" ++ name | name <- names]
-          (mixed,evidence,diagnostics) <- captureDiagnosticsWithCounters
-            [(key,8) | key <- attempts : freshHeader : qualifiedHeaders ++ driverHeaders] $
+          -- A fresh direct import still requires discovery of the full graph
+          -- even when the canonical part is warm.
+          let freshHeader = "world.cell.source_headers_parsed.main:SourceCoordinateFamily"
+              mixedWork = [(freshHeader,[1]),(attempts,[]),(shared,[]),(retained,[])] ++ headers (headerHits ++ driverHits)
+          (mixed,evidence,diagnostics) <- captureDiagnosticsWithCounters [(key,8) | (key,_) <- mixedWork] $
             issueCanonical compiler siblingIdentity reference (rootB </> "slice-mixed") 171
               ["import qualified CanonicalPartialConsumer","import qualified SourceCoordinateFamily"]
               ("let answer = if SourceCoordinateFamily.dependent SourceCoordinateFamily.Null then " ++ narrow ++ " else 0")
               [(0,PlannedBind 171)] (const (pure ()))
           either (fail . show) pure mixed `onException` hPutStrLn stderr diagnostics
-          actual <- mapM (observed evidence) (attempts : freshHeader : qualifiedHeaders ++ driverHeaders)
-          unless (actual == [] : replicate (1 + 2 * length names) [1])
-            (fail ("mixed source driver did not discover the full graph: " ++ show actual))
+          requireHeaders "slice-mixed" evidence mixedWork
       -- Ordinary startup completion and the World have independent source
       -- custody. Reuse must validate the newly admitted World graph, including
       -- a changed dependency of an otherwise byte-identical importer.
@@ -5251,7 +5269,7 @@ checkOfferedWorldItem compiler question = do
     (fail "World offer control lacks a source certificate")
   dependency <- readCodecTerm (stage </> "dependencies.cbor")
   case dependency of
-    TList [TString "TPCWDEPS1",TBytes seal,TInt size,_,_,_,TBytes domain]
+    TList [TString "TPCWDEPS2",TBytes seal,TInt size,_,_,_,TBytes domain]
       | [(seal,size)] == [(sha,n) | (path,sha,n) <- held, ".dependencies.cbor" `T.isSuffixOf` path]
       , BS.length domain == 32 -> pure ()
     _ -> fail "World file offer lacks one committed dependency base"
@@ -5725,8 +5743,9 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                             _ -> fail "World stage omitted its file reference"
                           source <- BS.readFile (directory </> "stage-0" </> "world-source.cbor")
                           case deserialiseFromBytes decodeTerm (BL.fromStrict source) of
-                            Right (tailBytes,TList (TString "TPCWSOURCE6":_:_:_:actualIdentity:_))
-                              | BL.null tailBytes,actualIdentity == identity -> pure ()
+                            Right (tailBytes,TList [TString "TPCWSOURCE7",_,_,_,actualIdentity,_,_,_,_,_,TBytes domain,_])
+                              | BL.null tailBytes,actualIdentity == identity
+                              , domain == worldSourceDomainSha256 (worldInputsSources facts) -> pure ()
                             _ -> fail "World stage source receipt changed its issued identity"
                           pure sha
                     _ -> fail "real world preparation omitted its exact item and typed segment manifest"
@@ -6126,8 +6145,8 @@ worldCellAdmissionParse = withCapturedWorldContext $ \handles work producer prof
                                 (fail "metadata control lost its actual successor stage") pure
                               successorSource <- maybe (fail "metadata control lost its typed successor plan") pure
                                 (heldWorldCellStageTypedSource successorIssued)
-                              let prepareSuccessor environment admissions segment = do
-                                    batch <- prepareTypedSegmentSessionBindings environment admissions segment
+                              let prepareSuccessor sources environment admissions segment = do
+                                    batch <- prepareTypedSegmentSessionBindings sources environment admissions segment
                                       (metadataDirectory </> "successor-typed-session")
                                     pure (typedSegmentSessionEnvironment batch, typedSegmentSessionGlobals batch,
                                       typedSegmentSessionInterfaces batch)
@@ -6473,7 +6492,10 @@ worldResidencyHistories handles work producer profile parcel scopePath = do
         createDirectory directory
         (path,_) <- writeWorldCellAdmissionPacketWithSources handles directory producer profile parcel files
         facts <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner path
-        pure (path,worldInputsIdentity facts,snd (worldInputsRetainedCharge facts))
+        let captured = Map.unions (map worldSourceFiles (worldSourceRoots (worldInputsSources facts)))
+        unless (all (\(name,bytes) -> Map.lookup (BS8.unpack name) captured == Just bytes) files)
+          (fail "World source admission lost a captured residency file")
+        pure (path,worldInputsIdentity facts,worldInputsRetainedCharge facts)
       directories = Set.fromList . filter ("world." `isPrefixOf`) <$> listDirectory work
       ready expectedRoot expectedResidency outcome = case outcome of
         ExactInputsReady root reference residency | root == expectedRoot && expectedResidency residency -> pure reference
@@ -6483,8 +6505,8 @@ worldResidencyHistories handles work producer profile parcel scopePath = do
       requireMiss root outcome = case outcome of
         ExactInputsNeedsAcquisition missing WorldNotResidentOnThisWorker | missing == root -> pure ()
         other -> fail ("nonresident World did not request acquisition: " ++ show other)
-  (firstPath,firstRoot,firstEntries) <- create "residency-first" largeFiles
-  (secondPath,secondRoot,_) <- create "residency-second" (largeFiles ++ [("residency/second.txt","different captured source")])
+  (firstPath,firstRoot,(firstCharge,firstEntries)) <- create "residency-first" largeFiles
+  (secondPath,secondRoot,(secondCharge,_)) <- create "residency-second" (largeFiles ++ [("residency/second.txt","different captured source")])
   unless (firstEntries > 4096 && firstRoot /= secondRoot)
     (fail "residency history lacks distinct genuine Worlds above the former mixed entry limit")
   -- Exercise the actual default, independent of the launcher's optional override.
@@ -6501,11 +6523,12 @@ worldResidencyHistories handles work producer profile parcel scopePath = do
           >>= ready firstRoot retained
       after <- directories
       backing <- case Set.toList (after Set.\\ before) of
-        [directory] -> pure (work </> directory </> "root-0" </> "residency")
-        _ -> fail "retained World did not own exactly one new source backing"
-      copied <- listDirectory backing
-      unless (length copied == length largeFiles)
-        (fail "large source history did not actually retain its captured files")
+        [directory] -> pure (work </> directory)
+        _ -> fail "retained World did not own exactly one new scratch directory"
+      children <- listDirectory backing
+      products <- listDirectory (backing </> "products")
+      unless (children == ["products"] && null products)
+        (fail "resident World wrote captured sources into scratch")
       runScope (pure ()) $ \compiler -> do
         same <- scopedEnsureWorld compiler (ExactInputsRequest firstRoot (ResidentExactInputs reference))
           >>= ready firstRoot retained
@@ -6527,18 +6550,19 @@ worldResidencyHistories handles work producer profile parcel scopePath = do
             ++ show (retainedImages,reservedWorld,certificateHits,sharedCharges)))
       unchanged <- directories
       unless (unchanged == after)
-        (fail "resident reuse rematerialized the retained World source backing")
+        (fail "resident reuse replaced the retained World scratch directory")
   -- A valid oversized World remains usable through the current attempt; END
   -- retires it. Its typed reason supplies the actual reservation for the FIFO
   -- boundary below, rather than a fixture-derived budget guess.
   (firstBytes,secondBytes) <- withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" "0" $ do
     before <- directories
-    sizes <- withResidentCompilerScopes [] $ \runScope -> forM [(firstPath,firstRoot),(secondPath,secondRoot)] $ \(path,root) -> do
+    let acquisitions = [(firstPath,firstRoot,firstCharge),(secondPath,secondRoot,secondCharge)]
+    sizes <- withResidentCompilerScopes [] $ \runScope -> forM acquisitions $ \(path,root,charge) -> do
       (reference,required) <- runScope (pure ()) $ \compiler -> do
         result <- scopedEnsureWorld compiler (ExactInputsRequest root (CompleteExactInputs path))
         (reference,required) <- case result of
           ExactInputsReady actual reference (WorldActiveOnly (WorldStorageAllowanceExceeded required limit))
-            | actual == root && required > 0 && limit == 0 -> pure (reference,required)
+            | actual == root && required == charge && required > 0 && limit == 0 -> pure (reference,required)
           other -> fail ("zero optional allowance changed valid World acquisition: " ++ show other)
         held <- scopedEnsureWorld compiler (ExactInputsRequest root (ResidentExactInputs reference))
         _ <- ready root (== WorldActiveOnly (WorldStorageAllowanceExceeded required 0)) held
@@ -6608,7 +6632,7 @@ worldResidencyHistories handles work producer profile parcel scopePath = do
         check nextRoot second (limit == exact)
         check forkRoot third True
         shared <- directories
-        unless (shared == before) (fail "passive fork lost its inherited source backing")
+        unless (shared == before) (fail "passive fork lost its inherited scratch directory")
         -- A new complete acquisition with equal compiler inputs pays in
         -- full, forcing the last passive payload and directory to retire.
         replacement <- runScope (pure ()) $ \compiler ->
@@ -6668,6 +6692,9 @@ worldRecoveryCustody = withCapturedWorldContext $ \handles work producer profile
     (packet,_) <- writeWorldCellAdmissionPacketWithSources handles directory producer profile parcel
       [("recovery-proof.txt",marker)]
     facts <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner packet
+    unless ([bytes | root <- worldSourceRoots (worldInputsSources facts)
+        , Just bytes <- [Map.lookup "recovery-proof.txt" (worldSourceFiles root)]] == [marker])
+      (fail "World recovery control lost its captured source proof")
     withFixtureEnvironment "TIDEPOOL_RETAINED_ORIGINAL_INPUT_BYTES" "0" $
       withRootedCompilerEnvironment directory $ withQuietStdout $
         withResidentCompilerScopes [] $ \runScope -> do
@@ -6693,8 +6720,11 @@ worldRecoveryCustody = withCapturedWorldContext $ \handles work producer profile
               backing <- case Set.toList (after Set.\\ before) of
                 [child] -> pure (directory </> child)
                 _ -> fail "World recovery control did not acquire one exact physical backing"
-              bytes <- BS.readFile (backing </> "root-0" </> "recovery-proof.txt")
-              unless (bytes == marker) (fail "actual World backing lacks its captured proof file")
+              children <- listDirectory backing
+              unless (children == ["products"]) (fail "World recovery acquired unexpected scratch inputs")
+              -- A real pending product must survive failed recovery even
+              -- though captured inputs have no filesystem representation.
+              BS.writeFile (backing </> "products" </> "recovery-proof.txt") marker
               writeIORef backingRef (Just backing)
               failed <- captureCompletion (scopedRunGhc compiler (liftIO $
                 if poisoned then throwIO CompilerTransactionPoisoned else throwIO WorldGuardedFailure) :: IO ())
@@ -6717,7 +6747,7 @@ worldRecoveryCustody = withCapturedWorldContext $ \handles work producer profile
           let healthy = mode == HealthyWorldRecovery
           unless (alive /= healthy) (fail ("World recovery made the wrong physical release: " ++ show mode))
           when alive $ do
-            bytes <- BS.readFile (backing </> "root-0" </> "recovery-proof.txt")
+            bytes <- BS.readFile (backing </> "products" </> "recovery-proof.txt")
             unless (bytes == marker) (fail "failed World recovery changed its retained physical backing")
           let owners = counterValues "worlds.backing_realization_owners" diagnostics
               retained = counterValues "worlds.retained_worlds" diagnostics
@@ -7170,8 +7200,8 @@ compilerTimingRoundtrip = withTiming $ withScratch $ \work -> do
     completedBatch <- newIORef Nothing
     let path = work </> "TelemetryTyped.hs"
         plan = preparedTypedSegmentPlan source
-        prepare environment admissions segment = do
-          batch <- prepareTypedSegmentSessionBindings environment admissions segment (work </> "typed-stage")
+        prepare sources environment admissions segment = do
+          batch <- prepareTypedSegmentSessionBindings sources environment admissions segment (work </> "typed-stage")
           writeIORef completedBatch (Just batch)
           pure (typedSegmentSessionEnvironment batch, typedSegmentSessionGlobals batch,
             typedSegmentSessionInterfaces batch)

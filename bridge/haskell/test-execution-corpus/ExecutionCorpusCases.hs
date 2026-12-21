@@ -41,7 +41,7 @@ import Tidepool.ExecutionSchema
   ( Architecture(..), Endianness(..), SymbolIdentity(..), TargetDescriptor(..) )
 import Tidepool.FatIface (newFatIfaceCache, newOwnerInterfaceCache)
 import Tidepool.GhcPipeline
-  ( prBindingFacts, bindingHasIO, prHscEnv, prCapturedType, prWarnings, PreparedPipelineResult, pprPipelineResult
+  ( prBindingFacts, bindingHasIO, prShippedSources, prHscEnv, prCapturedType, prWarnings, PreparedPipelineResult, pprPipelineResult
   , pprModules, preparedFreshDependencies )
 import Tidepool.PreparedRecovery
   ( RecoveryFailure, RecoveredClosure(..), newPreparedRecovery )
@@ -96,9 +96,9 @@ runProbe compile rawArguments = do
         ioError (userError "source changed while corpus artifacts were being published")
       BS.writeFile (outputDir </> "dependencies.json")
         (encodeDependencyEvidence (preparedFreshDependencies prepared))
-      formattingAuthority <- resolveFormattingAuthority
-        (prHscEnv (pprPipelineResult prepared))
-      timeAuthority <- resolveTimeAuthority (prHscEnv (pprPipelineResult prepared))
+      let sources = prShippedSources (pprPipelineResult prepared)
+      formattingAuthority <- resolveFormattingAuthority sources (prHscEnv (pprPipelineResult prepared))
+      timeAuthority <- resolveTimeAuthority sources (prHscEnv (pprPipelineResult prepared))
       textAuthority <- resolveTextPackageUnit (prHscEnv (pprPipelineResult prepared))
       enumerated <- trySync (evaluate (forceIdentities
         (preparedTopIdentities (pprModules prepared))))

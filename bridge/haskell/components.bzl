@@ -229,6 +229,7 @@ def declare_haskell_components():
         "Tidepool/FinalizedCore.hs": "src/Tidepool/FinalizedCore.hs",
         "Tidepool/GhcPipeline.hs": "src/Tidepool/GhcPipeline.hs",
         "Tidepool/WorldImportBasis.hs": "src/Tidepool/WorldImportBasis.hs",
+        "Tidepool/WorldSourceGraph.hs": "src/Tidepool/WorldSourceGraph.hs",
         "Tidepool/ExactHydration.hs": "src/Tidepool/ExactHydration.hs",
         "Tidepool/ArtifactBytes.hs": "src/Tidepool/ArtifactBytes.hs",
         "Tidepool/RequestInputs.hs": "src/Tidepool/RequestInputs.hs",
@@ -284,6 +285,7 @@ def declare_haskell_components():
         "Tidepool/TurnSource.hs": "src/Tidepool/TurnSource.hs",
         "Tidepool/ImportSyntax.hs": "src/Tidepool/ImportSyntax.hs",
         "Tidepool/ImportAdmission.hs": "src/Tidepool/ImportAdmission.hs",
+        "Tidepool/WorldSources.hs": "src/Tidepool/WorldSources.hs",
         "Tidepool/ExactHydration/Phase/Internal.hs": "src/Tidepool/ExactHydration/Phase/Internal.hs",
         "Tidepool/FinalizedModule/Internal.hs": "src/Tidepool/FinalizedModule/Internal.hs",
         "Tidepool/ImportSyntax/Internal.hs": "src/Tidepool/ImportSyntax/Internal.hs",
@@ -386,6 +388,7 @@ def declare_haskell_components():
         "Tidepool/FinalizedCore.hs": "src/Tidepool/FinalizedCore.hs",
         "Tidepool/GhcPipeline.hs": "src/Tidepool/GhcPipeline.hs",
         "Tidepool/WorldImportBasis.hs": "src/Tidepool/WorldImportBasis.hs",
+        "Tidepool/WorldSourceGraph.hs": "src/Tidepool/WorldSourceGraph.hs",
         "Tidepool/ExactHydration.hs": "src/Tidepool/ExactHydration.hs",
         "Tidepool/ArtifactBytes.hs": "src/Tidepool/ArtifactBytes.hs",
         "Tidepool/RequestInputs.hs": "src/Tidepool/RequestInputs.hs",
@@ -441,6 +444,7 @@ def declare_haskell_components():
         "Tidepool/TurnSource.hs": "src/Tidepool/TurnSource.hs",
         "Tidepool/ImportSyntax.hs": "src/Tidepool/ImportSyntax.hs",
         "Tidepool/ImportAdmission.hs": "src/Tidepool/ImportAdmission.hs",
+        "Tidepool/WorldSources.hs": "src/Tidepool/WorldSources.hs",
         "Tidepool/ExactHydration/Phase/Internal.hs": "src/Tidepool/ExactHydration/Phase/Internal.hs",
         "Tidepool/FinalizedModule/Internal.hs": "src/Tidepool/FinalizedModule/Internal.hs",
         "Tidepool/ImportSyntax/Internal.hs": "src/Tidepool/ImportSyntax/Internal.hs",
@@ -3776,6 +3780,7 @@ def declare_haskell_components():
         "Tidepool/Test/Runner.hs": "test-support/Tidepool/Test/Runner.hs",
         "SourceBootCases.hs": "test-source-boot/SourceBootCases.hs",
         "RequestInputsTest.hs": "test-source-boot/RequestInputsTest.hs",
+        "WorldSourceGraphTest.hs": "test-source-boot/WorldSourceGraphTest.hs",
         "PhysicalExecutableEpochTest.hs": "test-source-boot/PhysicalExecutableEpochTest.hs",
         "CompilerRequestTest.hs": "test-source-boot/CompilerRequestTest.hs",
         "BoundedReadTest.hs": "test-source-boot/BoundedReadTest.hs",
@@ -3979,6 +3984,7 @@ def declare_haskell_components():
         "test-source-boot/SourceBootCases.hs": "test-source-boot/SourceBootCases.hs",
         "test-source-boot/SourceBootChildMain.hs": "test-source-boot/SourceBootChildMain.hs",
         "test-source-boot/SourceBootFixtureSupport.hs": "test-source-boot/SourceBootFixtureSupport.hs",
+        "test-source-boot/WorldSourceGraphTest.hs": "test-source-boot/WorldSourceGraphTest.hs",
         "test-source-boot/fixtures/AuthoredScopeG1.hs": "test-source-boot/fixtures/AuthoredScopeG1.hs",
         "test-source-boot/fixtures/BoundPreparedA.hs": "test-source-boot/fixtures/BoundPreparedA.hs",
         "test-source-boot/fixtures/BoundPreparedB.hs": "test-source-boot/fixtures/BoundPreparedB.hs",
@@ -4569,7 +4575,8 @@ def declare_haskell_components():
         name = "compile_input_policy_test_bin",
         srcs = {
         "Main.hs": "test-compile-input-policy/Main.hs",
-        "Tidepool/Test/Runner.hs": "test-support/Tidepool/Test/Runner.hs"
+        "Tidepool/Test/Runner.hs": "test-support/Tidepool/Test/Runner.hs",
+        "WorldSourcesTest.hs": "test-compile-input-policy/WorldSourcesTest.hs"
     },
         deps = [
         ":tidepool_extract_internal"
@@ -4577,6 +4584,9 @@ def declare_haskell_components():
         link_style = "static_pic",
         _haskell_toolchain = "toolchains//:haskell_tests",
         compiler_flags = haskell_component_flags([
+        "bytestring",
+        "containers",
+        "directory",
         "ghc",
         "tasty",
         "tasty-hunit"
@@ -4728,6 +4738,7 @@ def declare_haskell_components():
         "lib/Tidepool/View.hs": "lib/Tidepool/View.hs",
         "lib/Tidepool/Worktree.hs": "lib/Tidepool/Worktree.hs",
         "test-compile-input-policy/Main.hs": "test-compile-input-policy/Main.hs",
+        "test-compile-input-policy/WorldSourcesTest.hs": "test-compile-input-policy/WorldSourcesTest.hs",
         "test-support/Tidepool/Test/CandidateCodec.hs": "test-support/Tidepool/Test/CandidateCodec.hs",
         "test-support/Tidepool/Test/FixturePacket.hs": "test-support/Tidepool/Test/FixturePacket.hs",
         "test-support/Tidepool/Test/GenuineCandidate.hs": "test-support/Tidepool/Test/GenuineCandidate.hs",

@@ -1509,7 +1509,6 @@ pub struct HostBindingPrototype {
     code: Arc<TurnCode<'static>>,
     representation: HostRepresentation,
     authority_digest: [u8; 32],
-    include_paths: Vec<std::path::PathBuf>,
     _source_owner: super::admission::RuntimeHostPrototypeSource,
 }
 
@@ -1519,9 +1518,6 @@ impl HostBindingPrototype {
     }
     pub fn authority_digest(&self) -> [u8; 32] {
         self.authority_digest
-    }
-    pub fn include_paths(&self) -> &[std::path::PathBuf] {
-        &self.include_paths
     }
 }
 
@@ -7767,7 +7763,6 @@ where
             code: Arc::new(code),
             representation: carrier.representation,
             authority_digest: receipt.authority_digest,
-            include_paths: admission.item().include_paths().to_vec(),
             _source_owner: receipt.source,
         });
         self.host_binding_prototypes

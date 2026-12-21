@@ -5,6 +5,7 @@ import Tidepool.Test.Runner (TestTree, runTests, testCase, testGroup)
 import Control.Monad (unless)
 import GHC.Driver.Plugins.External (ExternalPluginSpec(..))
 import GHC.Unit.Module (mkModuleName)
+import WorldSourcesTest (worldSourcesTests)
 import Tidepool.CompileInputPolicy (pluginInputIssuesFor)
 
 main :: IO ()
@@ -12,7 +13,8 @@ main = runTests tests
 
 tests :: TestTree
 tests = testGroup "compile-input-policy"
-  [ testCase "no plugin flags stay eligible" $ check "no plugin flags stay eligible" []
+  [ worldSourcesTests
+  , testCase "no plugin flags stay eligible" $ check "no plugin flags stay eligible" []
     (pluginInputIssuesFor [] [] [])
   , testCase "the owning static retained plugin option stays eligible" $ check "the owning static retained plugin option stays eligible" []
     (pluginInputIssuesFor []

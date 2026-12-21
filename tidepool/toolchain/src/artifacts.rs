@@ -58,13 +58,12 @@ pub fn host_binding_interface_request_count() -> u64 {
 }
 
 /// Issue one fresh type-only binding interface from original compiler type evidence.
-/// This session-specific artifact is never cached or compiled as authored source.
+/// The prototype supplies all HOME interfaces. No source search path participates.
 pub fn issue_host_binding_interface(
     prototype: Arc<crate::checked_cell::ExactHostBindingPrototype>,
     admission: [u8; 32],
     generation: u64,
     binding: &str,
-    includes: &[PathBuf],
     settlement: &mut dyn FnMut(tidepool_extract_cmd::CompilerTransactionClose),
 ) -> Result<Arc<crate::checked_cell::ExactHostBindingInterface>, CompileError> {
     let _span = tracing::debug_span!("host_binding_interface", generation, binding).entered();
@@ -84,7 +83,6 @@ pub fn issue_host_binding_interface(
     std::fs::write(&manifest, &offer.encoded)?;
     command
         .input(&manifest)
-        .includes(includes)
         .session_artifacts(&offer.request.manifest)
         .declaration_join(&manifest)
         .declaration_join_out(&receipt);

@@ -460,9 +460,28 @@ again by the compiler. `original_pack_rows` counts bodies the recipient needed.
 A new worker can encode a singleton that the recipient already holds.
 Compare `original_manifest_written_bytes` and `original_pack_written_bytes`
 with the host's authenticated `manifest_bytes` and `pack_bytes`. The host's
-`expanded_bytes` covers every selected singleton. Contextual module-version
-hashing still consumes singleton bytes. Correlate resource observations with
-successful Store publication when scoring whole displays.
+`expanded_bytes` covers every selected singleton. For a closed fresh support
+prefix, `version_reused_singleton_bytes` measures bytes skipped by the Rust
+module version computation. A transfer hit alone says nothing about hashing.
+Correlate resource observations with successful Store publication when
+scoring whole displays.
+
+Compare these observations on the same driver, worker and source domain.
+
+* Pair `exact_iface_decode_reads` with `exact_iface_decode_reuse` by owner.
+  A live admission can share a decode across consumers of the same sealed
+  input in one NameCache. Each consumer still supplies its own input token.
+* `world.cell.committed_driver_reused_modules` counts a successful join with
+  previously committed topology. `world.cell.qualified_driver_reused_modules`
+  counts a join with this operation's canonical qualification. That
+  qualification may itself borrow topology. Never add these counts to
+  `world.cell.committed_qualification_reused_modules` as distinct modules.
+  Header reuse measures syntax, independently of frontend or body reuse.
+* Compare `finalized_package_encoding_attempts` with
+  `finalized_module_capture_reuses` for the same set of finalized owners.
+  Count generated drivers, validation-only imports, and body promotions
+  separately. An unchanged total with fewer encodings demonstrates a
+  change in work per owner.
 
 Use `python3 scripts/world-support-report.py STAGE0 STAGE1 ...` on retained
 World stage directories in execution order, starting with the cold transfer.
@@ -498,10 +517,12 @@ stages down by unit and module. A linked group can remain unevaluated.
 
 When support hits disappear, compare `original_module_row_memo_charged_bytes`
 with `original_module_row_memo_residual_budget` at the preceding preparation.
-A successor shares the captured source and materialized directory through
-their backing lease. Compare `worlds.live_backing_bytes` with the indexed
-cache charge and retained World count. Each independently acquired backing
-reserves its own capture. Passive successors also share their authenticated
+A successor shares its immutable source namespace and directory lease.
+`worlds.live_backing_bytes` measures source copies in worker scratch and
+should be zero. `worlds.live_backing_nodes` counts two directories per live
+backing including active-only leases. These counters exclude generated
+drivers, temporary products, GHC heap and the retained capture. The indexed
+cache charges the captured source bytes once for each distinct backing. Passive successors also share their authenticated
 compiler payload until its last indexed owner leaves. Each realization still
 reserves its own demand index. `world.cell.sibling_canonical_bodies` counts
 eligible bodies imported from another resident World. Compare

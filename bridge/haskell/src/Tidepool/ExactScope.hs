@@ -9,7 +9,7 @@ module Tidepool.ExactScope
   , ActivationPreviewAdmission(..), scopeActivationPreview
   , ExactInterfaceEvidence(..), CanonicalOrigin(..), CanonicalInterfaceProof, CanonicalSourceImport, bindCanonicalProofInputs, CanonicalCoreArtifact
   , CanonicalInterfaceAdmission(ModuleInterfaceAdmission, LocalInterfaceAdmission), scopeCanonicalInterfaces, scopeSourceOriginalInterfaces, scopeModuleInterfaceProofs
-  , admittedInterfaceHomeUnits, admittedInterfaceSourceSha256, resolveShippedHomeModule, resolveShippedHomeModuleWithEvidence, ShippedHomeModuleRefusal(..), ShippedHomeModuleOrigin(..), CanonicalAdmissionKind(..)
+  , admittedInterfaceHomeUnits, admittedInterfaceSourceSha256, ShippedSources(..), resolveShippedHomeModule, resolveShippedHomeModuleWithEvidence, ShippedHomeModuleRefusal(..), ShippedHomeModuleOrigin(..), CanonicalAdmissionKind(..)
   , admittedInterfaceRequirements, admittedInterfaceCore, captureCanonicalProofs, CanonicalInterfaceUse(..), CapturedCanonicalMetadata, captureCanonicalMetadata, captureRecompiledMetadata, capturedCanonicalMetadataProof, canonicalProofInterfaceBytes, canonicalProofInterfaceBody, canonicalProofOriginalBytes, canonicalProofOriginalBody, relocateCanonicalInterfaceProof, revalidateCanonicalProofInputs
   , captureSourceOriginals, originalSourceImports
   , validateCanonicalInterfaceProof, validateCandidateCanonicalInterfaceProof
@@ -80,7 +80,8 @@ import qualified Data.Text.Encoding as TE
 import Data.Bits (shiftL, testBit, popCount)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import GHC.Driver.Env (HscEnv, hsc_home_unit)
+import GHC.Driver.Env (HscEnv, hsc_home_unit, hsc_HPT)
+import GHC.Unit.Home.ModInfo (lookupHpt, hm_iface)
 import GHC.Types.PkgQual (PkgQual(NoPkgQual))
 import GHC.Unit.Finder (FindResult(..), findImportedModule)
 import GHC.Unit.Home (homeUnitAsUnit)
@@ -90,14 +91,14 @@ import GHC.Unit.Types (unitString)
 import Data.Unique (Unique, newUnique)
 import Data.Word (Word32, Word64)
 import Numeric (showHex)
-import System.FilePath (isAbsolute, normalise, hasTrailingPathSeparator, takeDirectory, splitDirectories, (</>))
+import System.FilePath (isAbsolute, takeDirectory, (</>))
 import Tidepool.BoundedRead (readFileAtMost, FileObservations, FileObservation(..), withFileObservations, observeFile, fileObservationTotals)
 import System.IO (IOMode(WriteMode), withBinaryFile)
 import System.IO.Error (isUserError)
 import System.Environment (lookupEnv)
 import Text.Read (readMaybe)
-import Tidepool.ExactHydration (ExactIfaceArtifact(..), checkedValueOwner, CheckedTemplateInterface(..), RequestIfaceDecoder, newRequestIfaceDecoder, newAdmissionIfaceDecoder, pruneRequestIfaceDecoder, CapturedInterfaceInputs, readCapturedExactIfaceArtifacts, readCapturedExactIfaceClosureWithCheckedValues, selectVerifiedExactInterfaceProducts, VerifiedExactInterface, verifiedExactInterface, verifiedExactInterfaceBody, capturedInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, admitCheckedValueInterface, admitCheckedValueInputs, HydratedInterfaceClosure, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior)
-import GHC.Unit.Module.ModIface (ModIface)
+import Tidepool.ExactHydration (ExactIfaceArtifact(..), sameExactInterfaceIdentity, checkedValueOwner, CheckedTemplateInterface(..), RequestIfaceDecoder, newRequestIfaceDecoder, newAdmissionIfaceDecoder, pruneRequestIfaceDecoder, CapturedInterfaceInputs, readCapturedExactIfaceArtifacts, readCapturedExactIfaceClosureWithCheckedValues, selectVerifiedExactInterfaceProducts, VerifiedExactInterface, verifiedExactInterface, verifiedExactInterfaceBody, capturedInterfaceInputs, hydratedExactEnvironment, hydratedExactInputs, admitCheckedValueInterface, admitCheckedValueInputs, HydratedInterfaceClosure, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior)
+import GHC.Unit.Module.ModIface (ModIface, mi_module)
 import Tidepool.ArtifactBytes (ArtifactBytes, captureArtifactBytes, FileOffer, deliverArtifact, DeliveredArtifact, deliveredBody, deliveredByHost, artifactBytes, artifactDigestBytes, artifactSha256, checkArtifactSeal)
 import Tidepool.RequestInputs (RequestOriginalInputs, RequestInputReader, RequestInputTokenReader, withCapturedRequestInputTokens, capturedRequestInputToken, requestInputRetained, requestInputCount, retainRequestEncodedBytes, captureRequestInputs, captureRequestInputTokens, mergeRequestInputs, aliasRequestInputs, capturedRequestInput, CapturedOriginalContent, emptyCapturedOriginalContent, OriginalInputReference(..), continueRequestInputs, selectedOriginalContent, capturedOriginalContentBytes, capturedOriginalContentKeys, mergeCapturedOriginalContent, requestCaptureByteLimit, requestInputBytes, requestInputBodies, transferRequestInputBodies, editDirectRequestInputBodies)
 import Tidepool.Session (Generation(..), SessionModule(..), SessionModuleKind(..), parseSessionModule, isReservedSessionModuleName, sessionModuleString)
@@ -105,7 +106,7 @@ import Tidepool.DeclarationJoin (DeclarationExport(..), decodeDeclarationExports
 import Tidepool.CheckedCell
   ( CheckedSignature(..), RequestTypeSignatures, RequestHelperRecipe(..), decodeCheckedSignature, decodeRequestTypeSignatures, encodeCheckedSignature, encodeRequestTypeSignatures
   , validateCheckedTypeWitnessBytes )
-import System.Mem.StableName (StableName, eqStableName)
+import System.Mem.StableName (StableName, eqStableName, makeStableName)
 import Tidepool.ExecutionEncode (ModuleProductDonor, moduleProductDonorCharge)
 import qualified Tidepool.ExecutionSchema as Schema
 import Tidepool.ExecutionSchema
@@ -137,6 +138,8 @@ import Tidepool.FinalizedModuleArtifacts
   , localFinalizedSourceSha256, localFinalizedRequirements, localFinalizedCore, localFinalizedInterfaceBody, localFinalizedPackageBody, localFinalizedCoreBody
   , revalidateLocalFinalizedAdmission )
 import Tidepool.Timing (readTimingEnabled, readSummaryTimingEnabled, timeDetailPhase, emitCount, withValidationTiming)
+import Tidepool.WorldSources (validateSourceFiles)
+import qualified Tidepool.WorldSources as World
 import Tidepool.DependencyEvidence
   ( DependencyEvidence(..), DependencySource(..), DependencyModule(..), DependencyImport(..), encodeDependencyEvidence
   , revalidateDependencyResolutions, WorldDependencyKey, worldDependencyKeyCharge, writeWorldSelectedEvidence
@@ -1249,8 +1252,19 @@ data CanonicalAdmissionKind
   | LocalNativeDeclarationOrigin
   deriving (Eq, Show)
 
+-- GHC selects the owner and source label. Only the compiling operation's
+-- source namespace can interpret that label, even when the path also exists
+-- on the host.
+data ShippedSources
+  = PhysicalSources
+  | CapturedSources !World.WorldSources
+  -- An exact host request hydrates selected TYPE interfaces with no lexical
+  -- imports. Bind the proof to that same decoded interface in the HPT.
+  | HydratedTypeSources ![(ExactIfaceArtifact,ModIface)]
+
 data ShippedHomeModuleOrigin
   = ShippedPhysicalSource
+  | ShippedCapturedSource
   | ShippedCanonicalSource CanonicalAdmissionKind String
   deriving (Eq, Show)
 
@@ -1260,60 +1274,90 @@ data ShippedHomeModuleRefusal
   | ShippedModulePackageUnavailable String
   | ShippedModuleOutsideHome (String,String)
   | ShippedSourceReadFailed (String,String) FilePath IOException
+  | ShippedCapturedSourceAbsent (String,String) FilePath
+  | ShippedCapturedSourceUnavailable (String,String) FilePath
+  | ShippedSourceOutsideCapture (String,String) FilePath
   | ShippedSourceMismatch (String,String) String String
+  | ShippedTypeInterfaceMismatch (String,String)
   | ShippedSourceProofMissing (String,String)
   | ShippedSourceProofOwnerMismatch (String,String) (String,String)
   | ShippedSourceProofMismatch (String,String) CanonicalAdmissionKind String String
   deriving (Show)
 
--- | Authenticate one selected home owner against shipped source. A virtual
--- finder location uses the selected interface's admitted source-origin proof.
-resolveShippedHomeModule :: HscEnv
-  -> Map.Map (String,String) CanonicalInterfaceAdmission
+-- Formatting and time require current source. Only providers that also
+-- authenticate virtual interfaces supply admissions to the resolver below.
+resolveShippedHomeModule :: ShippedSources -> HscEnv
   -> String -> BS.ByteString -> IO (Maybe Module)
-resolveShippedHomeModule env admitted name expected =
+resolveShippedHomeModule sources env name expected =
   fmap (either (const Nothing) (Just . fst))
-    (resolveShippedHomeModuleWithEvidence env admitted name expected)
+    (resolveShippedHomeModuleWithEvidence sources env Map.empty name expected)
 
-resolveShippedHomeModuleWithEvidence :: HscEnv
+resolveShippedHomeModuleWithEvidence :: ShippedSources -> HscEnv
   -> Map.Map (String,String) CanonicalInterfaceAdmission
   -> String -> BS.ByteString
   -> IO (Either ShippedHomeModuleRefusal (Module,ShippedHomeModuleOrigin))
-resolveShippedHomeModuleWithEvidence env admitted name expected = do
-  found <- findImportedModule env (mkModuleName name) NoPkgQual
-  case found of
-    Found location exactHome
-      | moduleUnit exactHome /= homeUnitAsUnit (hsc_home_unit env) ->
-          pure (Left (ShippedModuleOutsideHome (owner exactHome)))
-      | otherwise -> case ml_hs_file location of
-          Just source -> do
-            actual <- try (BS.readFile source) :: IO (Either IOException BS.ByteString)
-            pure $ case actual of
-              Left failure -> Left (ShippedSourceReadFailed (owner exactHome) source failure)
-              Right bytes | bytes == expected -> Right (exactHome,ShippedPhysicalSource)
-              Right bytes -> Left (ShippedSourceMismatch (owner exactHome) (digest expected) (digest bytes))
-          Nothing -> pure $ case Map.lookup (owner exactHome) admitted of
-            Nothing -> Left (ShippedSourceProofMissing (owner exactHome))
-            Just proof -> do
-              let (artifact,_,_) = case proof of
-                    ModuleInterfaceAdmission original -> canonicalInterfaceInput original
-                    LocalInterfaceAdmission original -> localFinalizedInterface original
-                  actualOwner = (exactUnit artifact,exactModule artifact)
-                  kind = case proof of
-                    ModuleInterfaceAdmission original -> case canonicalOrigin original of
-                      SourceOriginal _ -> CanonicalSourceOrigin
-                      NativeAuthoredDeclaration generation -> CanonicalAuthoredDeclarationOrigin generation
-                    LocalInterfaceAdmission _ -> LocalNativeDeclarationOrigin
-                  actual = admittedInterfaceSourceSha256 proof
-              unless (actualOwner == owner exactHome)
-                (Left (ShippedSourceProofOwnerMismatch (owner exactHome) actualOwner))
-              unless (actual == digest expected)
-                (Left (ShippedSourceProofMismatch (owner exactHome) kind (digest expected) actual))
-              Right (exactHome,ShippedCanonicalSource kind actual)
-    FoundMultiple _ -> pure (Left (ShippedModuleAmbiguous name))
-    NoPackage _ -> pure (Left (ShippedModulePackageUnavailable name))
-    NotFound {} -> pure (Left (ShippedModuleNotFound name))
+resolveShippedHomeModuleWithEvidence sources env admitted name expected = case sources of
+  PhysicalSources -> fromFinder $ \exactHome source -> do
+    actual <- try (BS.readFile source)
+    pure $ case actual of
+      Left failure -> Left (ShippedSourceReadFailed (owner exactHome) source failure)
+      Right bytes -> verify exactHome ShippedPhysicalSource bytes
+  CapturedSources captured -> fromFinder $ \exactHome source ->
+    pure $ case World.lookupPath captured source of
+      World.Present file -> verify exactHome ShippedCapturedSource (World.sourceBytes file)
+      World.Absent -> Left (ShippedCapturedSourceAbsent (owner exactHome) source)
+      World.Unavailable -> Left (ShippedCapturedSourceUnavailable (owner exactHome) source)
+      World.Outside -> Left (ShippedSourceOutsideCapture (owner exactHome) source)
+  HydratedTypeSources loaded -> case lookupHpt (hsc_HPT env) requested of
+    Nothing -> pure (Left (ShippedModuleNotFound name))
+    Just home -> do
+      let interface = hm_iface home
+          exactHome = mi_module interface
+          mismatch = Left (ShippedTypeInterfaceMismatch (owner exactHome))
+      case canonical exactHome of
+        Left refusal -> pure (Left refusal)
+        Right (proof,origin) -> case [iface | (artifact,iface) <- loaded, sameExactInterfaceIdentity proof artifact] of
+          [selected] -> do
+            issued <- evaluate selected >>= makeStableName
+            installed <- evaluate interface >>= makeStableName
+            pure $ if issued == installed && moduleName exactHome == requested && inHome exactHome
+              then Right (exactHome,origin) else mismatch
+          _ -> pure mismatch
   where
+    requested = mkModuleName name
+    inHome exactHome = moduleUnit exactHome == homeUnitAsUnit (hsc_home_unit env)
+    fromFinder readSource = do
+      found <- findImportedModule env requested NoPkgQual
+      case found of
+        Found location exactHome
+          | not (inHome exactHome) -> pure (Left (ShippedModuleOutsideHome (owner exactHome)))
+          | otherwise -> case ml_hs_file location of
+              Just source -> readSource exactHome source
+              Nothing -> pure $ (\(_,origin) -> (exactHome,origin)) <$> canonical exactHome
+        FoundMultiple _ -> pure (Left (ShippedModuleAmbiguous name))
+        NoPackage _ -> pure (Left (ShippedModulePackageUnavailable name))
+        NotFound {} -> pure (Left (ShippedModuleNotFound name))
+    canonical exactHome = case Map.lookup (owner exactHome) admitted of
+      Nothing -> Left (ShippedSourceProofMissing (owner exactHome))
+      Just proof -> do
+        let (artifact,_,_) = case proof of
+              ModuleInterfaceAdmission original -> canonicalInterfaceInput original
+              LocalInterfaceAdmission original -> localFinalizedInterface original
+            actualOwner = (exactUnit artifact,exactModule artifact)
+            kind = case proof of
+              ModuleInterfaceAdmission original -> case canonicalOrigin original of
+                SourceOriginal _ -> CanonicalSourceOrigin
+                NativeAuthoredDeclaration generation -> CanonicalAuthoredDeclarationOrigin generation
+              LocalInterfaceAdmission _ -> LocalNativeDeclarationOrigin
+            actual = admittedInterfaceSourceSha256 proof
+        unless (actualOwner == owner exactHome)
+          (Left (ShippedSourceProofOwnerMismatch (owner exactHome) actualOwner))
+        unless (actual == digest expected)
+          (Left (ShippedSourceProofMismatch (owner exactHome) kind (digest expected) actual))
+        Right (artifact,ShippedCanonicalSource kind actual)
+    verify exactHome origin bytes
+      | bytes == expected = Right (exactHome,origin)
+      | otherwise = Left (ShippedSourceMismatch (owner exactHome) (digest expected) (digest bytes))
     owner value = (unitString (moduleUnit value),moduleNameString (moduleName value))
 
 admittedInterfaceRequirements :: CanonicalInterfaceAdmission -> Map.Map (String,String) String
@@ -4673,15 +4717,13 @@ decodeWorldSources bytes = do
         files <- worldCounted 8 $ do
           pathBytes <- worldFrame
           path <- either (const (lift (Left "source path is not UTF-8"))) (pure . T.unpack) (TE.decodeUtf8' pathBytes)
-          unless (not (null path) && not (isAbsolute path) && '\0' `notElem` path
-            && normalise path == path && not (hasTrailingPathSeparator path)
-            && all (\part -> not (null part) && part /= "." && part /= "..") (splitDirectories path))
-            (lift (Left "captured source path escapes its root"))
           body <- worldFrame
           pure (path,body)
         unless (and (zipWith (<) (map fst files) (drop 1 (map fst files))))
           (lift (Left "captured source paths are not strictly sorted"))
-        pure (WorldSourceRoot (Map.fromDistinctAscList files))
+        let ordered = Map.fromDistinctAscList files
+        lift (validateSourceFiles ordered)
+        pure (WorldSourceRoot ordered)
       pure (origin,roots)
 
 worldTake :: Int -> WorldSourceParser BS.ByteString

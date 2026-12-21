@@ -42,8 +42,8 @@ import GHC.Unit.Module (moduleName, moduleNameString)
 import SourceBootFixtureSupport (hasIntResultLiteral, withScratch, captureDiagnostics
   , withTiming, captureDiagnosticsWithCounters, capturedDiagnosticCounterValues
   , withRootedCompilerEnvironment, withQuietStdout)
-import System.Directory (copyFile, createDirectory, doesDirectoryExist, doesFileExist, getFileSize, getPermissions, setPermissions, listDirectory, removeFile, Permissions(..))
-import System.FilePath ((</>), takeFileName, takeDirectory)
+import System.Directory (copyFile, createDirectory, doesDirectoryExist, doesFileExist, getPermissions, setPermissions, listDirectory, removeFile, Permissions(..))
+import System.FilePath ((</>), isAbsolute, takeFileName, takeDirectory)
 import Test.QuickCheck
 import Tidepool.CompilerProducts
   ( prepareCompilerProjectionContext, prepareOriginalProducts, newPreparedOriginalInterfaceArtifacts
@@ -57,7 +57,8 @@ import qualified Tidepool.ExecutionSchema as Wire
 import Tidepool.ExecutionSchema (WireProgram(..), SymbolIdentity(..), Group(..), TopBinding(..))
 import Tidepool.DependencyEvidence (DependencyEvidence(..), DependencyModule(..))
 import Tidepool.PackageWitness (requireObservationPackageEnvironment)
-import Tidepool.ExactScope (decodeWorldSources)
+import Tidepool.ExactScope (decodeWorldSources, worldSourceDomainSha256)
+import qualified Tidepool.WorldSources as World
 import Tidepool.ExactHydration (CheckedTemplateImports(..), generatedCheckingTemplateRecipe)
 import Tidepool.DiagJson (InputRejection(..))
 import Tidepool.CertifiedProducts
@@ -370,11 +371,19 @@ worldMaterializationBoundaries = do
   forM_ [["first","second"],["second","first"]] $ \bodies -> withScratch $ \parent -> do
     sources <- sourceRootsFixture [[("Same.hs",body)] | body <- bodies]
     materialized <- materializeWorldSources parent sources Set.empty pure
+    let domain = worldMaterializationSources materialized
+        roots = World.sourceRoots domain
+    unless (World.sourceDomain domain == worldSourceDomainSha256 sources
+        && length roots == length bodies && all isAbsolute roots)
+      (fail "World realization changed the captured source domain or root roster")
+    forM_ (zip roots bodies) $ \(root,expected) ->
+      requireBytes domain (root </> "Same.hs") expected
+    case (bodies,World.lookupModule domain "Same" False) of
+      (first:_,World.Present selected) | World.sourceOrdinal selected == 0
+        && World.sourceBytes selected == first -> pure ()
+      _ -> fail "World module lookup did not follow the captured root order"
     child <- onlyChild parent
-    forM_ (zip [0 :: Int ..] bodies) $ \(ordinal,expected) -> do
-      actual <- BS.readFile (parent </> child </> ("root-" ++ show ordinal) </> "Same.hs")
-      unless (actual == expected)
-        (fail "World source root reordering changed its coordinate or captured bytes")
+    requireScratch (parent </> child) materialized
     _ <- releaseWorldMaterialization materialized
     requireEmpty parent
   withScratch $ \parent -> do
@@ -382,7 +391,7 @@ worldMaterializationBoundaries = do
     materialized <- materializeWorldSources parent sources Set.empty pure
     child <- onlyChild parent
     let directory = parent </> child
-    -- Three direct realized owners share exactly one physical source tree.
+    -- Three direct realized owners share exactly one scratch directory.
     retainWorldMaterialization materialized
     retainWorldMaterialization materialized
     owners <- worldMaterializationOwners materialized
@@ -393,9 +402,7 @@ worldMaterializationBoundaries = do
       owners <- worldMaterializationOwners materialized
       unless (not removed && alive && owners == Just remaining)
         (fail "dropping a predecessor removed surviving successor backing")
-      measured <- measureBacking directory
-      unless (measured == worldMaterializationCharge materialized)
-        (fail "shared source backing changed its once-issued physical charge")
+      requireScratch directory materialized
     removed <- releaseWorldMaterialization materialized
     alive <- doesDirectoryExist directory
     owners <- worldMaterializationOwners materialized
@@ -415,12 +422,10 @@ worldMaterializationBoundaries = do
       _ -> fail "independent cold acquisitions did not keep distinct physical backing"
     firstOwners <- worldMaterializationOwners first
     secondOwners <- worldMaterializationOwners second
-    firstCharge <- measureBacking (parent </> firstChild)
-    secondCharge <- measureBacking (parent </> secondChild)
-    unless (firstOwners == Just 1 && secondOwners == Just 1
-        && firstCharge == worldMaterializationCharge first
-        && secondCharge == worldMaterializationCharge second)
-      (fail "equal source bytes substituted sharing for actual physical acquisitions")
+    requireScratch (parent </> firstChild) first
+    requireScratch (parent </> secondChild) second
+    unless (firstOwners == Just 1 && secondOwners == Just 1)
+      (fail "equal source bytes substituted sharing for independent scratch acquisitions")
     _ <- releaseWorldMaterialization first
     remaining <- doesDirectoryExist (parent </> secondChild)
     unless remaining (fail "independent acquisition lost backing when its equal peer retired")
@@ -430,12 +435,12 @@ worldMaterializationBoundaries = do
     sources <- sourceFixture [("A.hs","module A where\n")]
     materialized <- materializeWorldSources parent sources Set.empty pure
     child <- onlyChild parent
-    let directory = parent </> child
-        root = directory </> "root-0"
-    permissions <- getPermissions root
-    setPermissions root (permissions {readable=False,writable=False,searchable=False})
+    let products = parent </> child </> "products"
+    BS.writeFile (products </> "pending") "unfinished"
+    permissions <- getPermissions products
+    setPermissions products (permissions {readable=False,writable=False,searchable=False})
     failed <- try (releaseWorldMaterialization materialized) :: IO (Either SomeException Bool)
-    setPermissions root permissions
+    setPermissions products permissions
     unless (either (const True) (const False) failed)
       (fail "unreadable backing unexpectedly reported successful cleanup")
     owners <- worldMaterializationOwners materialized
@@ -449,26 +454,29 @@ worldMaterializationBoundaries = do
   withScratch $ \parent -> do
     sources <- sourceFixture [("A.hs","module A where\nanswer = 1\n")
       ,("Nested/B.hs","module Nested.B where\n")]
-    charged <- materializeWorldSources parent sources Set.empty (pure . worldMaterializationCharge)
+    materialized <- materializeWorldSources parent sources Set.empty pure
     child <- onlyChild parent
-    bytes <- BS.readFile (parent </> child </> "root-0" </> "A.hs")
-    unless (bytes == "module A where\nanswer = 1\n")
-      (fail "successful world materialization removed or changed its issued files")
-    -- Independent cold-test filesystem oracle, never a production hit scan.
-    measured <- measureBacking (parent </> child)
-    unless (charged == measured) (fail ("world backing issuance charge differs: " ++ show (charged,measured)))
+    let domain = worldMaterializationSources materialized
+    [root] <- pure (World.sourceRoots domain)
+    requireBytes domain (root </> "A.hs") "module A where\nanswer = 1\n"
+    requireBytes domain (root </> "Nested/B.hs") "module Nested.B where\n"
+    requireScratch (parent </> child) materialized
+    _ <- releaseWorldMaterialization materialized
+    requireEmpty parent
   withScratch $ \parent -> do
-    -- A file/parent collision deterministically fails after the first copy.
-    sources <- sourceFixture [("A","copied"),("A/B.hs","module A.B where\n")]
+    sources <- sourceFixture [("A.hs","module A where\n")]
+    let obstruction = parent </> "blocked"
+    BS.writeFile obstruction "file"
     entered <- newIORef False
-    outcome <- try (materializeWorldSources parent sources Set.empty
+    outcome <- try (materializeWorldSources obstruction sources Set.empty
       (const (writeIORef entered True))) :: IO (Either SomeException ())
     case outcome of
       Left failure | Just (_ :: IOException) <- fromException failure -> pure ()
       Left failure -> throwIO failure
-      Right () -> fail "world materializer accepted a file/directory collision"
+      Right () -> fail "world scratch creation succeeded inside a regular file"
     published <- readIORef entered
-    unless (not published) (fail "failed source copy entered world publication")
+    unless (not published) (fail "failed scratch creation entered world publication")
+    removeFile obstruction
     requireEmpty parent
   withScratch $ \parent -> do
     sources <- sourceFixture [("A.hs","module A where\n")]
@@ -481,7 +489,10 @@ worldMaterializationBoundaries = do
     ready <- newEmptyMVar
     blocked <- newEmptyMVar
     done <- newEmptyMVar
-    let action = materializeWorldSources parent sources Set.empty $ \_ -> do
+    let action = materializeWorldSources parent sources Set.empty $ \materialized -> do
+          child <- onlyChild parent
+          requireScratch (parent </> child) materialized
+          BS.writeFile (parent </> child </> "products" </> "pending") "unfinished"
           putMVar ready ()
           readMVar blocked
         retire thread = bounded "world materialization child retirement"
@@ -499,13 +510,14 @@ worldMaterializationBoundaries = do
     recovery <- newIORef Nothing
     completed <- captureCompletion $ materializeWorldSources parent sources Set.empty $ \_ -> do
       child <- onlyChild parent
-      let root = parent </> child </> "root-0"
-      permissions <- getPermissions root
-      writeIORef recovery (Just (root,permissions))
-      setPermissions root (permissions {readable=False,writable=False,searchable=False})
+      let products = parent </> child </> "products"
+      BS.writeFile (products </> "pending") "unfinished"
+      permissions <- getPermissions products
+      writeIORef recovery (Just (products,permissions))
+      setPermissions products (permissions {readable=False,writable=False,searchable=False})
       throwIO policy
     restore <- readIORef recovery
-    forM_ restore $ \(root,permissions) -> setPermissions root permissions
+    forM_ restore $ \(products,permissions) -> setPermissions products permissions
     case completionResult completed of
       BodyFailed failure -> requirePolicy (Left failure)
       _ -> fail "failed world cleanup lost its original policy refusal"
@@ -531,15 +543,15 @@ worldMaterializationBoundaries = do
         [child] -> pure child
         _ -> fail ("expected one owned world directory, got " ++ show children)
     bounded label action = timeout 5000000 action >>= maybe (fail (label ++ " timed out")) pure
-    measureBacking path = do
-      directory <- doesDirectoryExist path
-      if directory then do
-        children <- listDirectory path
-        charges <- mapM (measureBacking . (path </>)) children
-        pure (sum (map fst charges),1 + sum (map snd charges))
-      else do
-        bytes <- getFileSize path
-        pure (bytes,1)
+    requireBytes domain path expected = unless
+      ((World.sourceBytes <$> World.lookupSource domain path) == Just expected)
+      (fail ("World source lookup changed its coordinate or captured bytes for " ++ path))
+    requireScratch directory materialized = do
+      children <- listDirectory directory
+      products <- listDirectory (directory </> "products")
+      unless (children == ["products"] && null products && worldMaterializationCharge materialized == (0,2))
+        (fail ("World scratch must charge only its two empty directories: "
+          ++ show (children,products,worldMaterializationCharge materialized)))
     sourceFixture files = sourceRootsFixture [files]
     sourceRootsFixture roots = either fail pure (decodeWorldSources
       ("TPCSRC01" <> frame "fixture-generation" <> word32 (length roots)

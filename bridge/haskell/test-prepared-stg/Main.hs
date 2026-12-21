@@ -63,7 +63,7 @@ import GHC.Types.SourceError (SourceError)
 import Tidepool.DiagJson (Diag(..), DiagSeverity(..), diagsFromSourceError)
 import Tidepool.GhcPipeline
   ( PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules, pprFinalizedModules
-  , CompilePurpose(..), prHscEnv, prCanonicalInterfaceAdmissions, runPipelineSelected
+  , CompilePurpose(..), prHscEnv, prShippedSources, prCanonicalInterfaceAdmissions, runPipelineSelected
   , withResidentPipelineSelected )
 import Tidepool.PreparedStg
   ( PreparedCoverage(..), preparedBindingGroups, pmModule, pmCoverage, pmBindings, pmYieldSites, pmPreparedSites, pmTypeGraph, pmSiteRejections
@@ -77,7 +77,8 @@ import Tidepool.Identity (nameSymbolIdentity)
 import Tidepool.ConstructorIdentity (issuedDataCon)
 import Tidepool.FinalizedModule (FinalizedModule, finalizedHomeModInfo, finalizedTidyGuts)
 import Tidepool.ExactHydration (forkExactContext, ExactIfaceArtifact(..))
-import Tidepool.ExactScope (readExactScope, scopeCanonicalInterfaces, CanonicalInterfaceAdmission(..), canonicalInterfaceInput, canonicalProofInterfaceBody)
+import Tidepool.WorldSources (worldSources)
+import Tidepool.ExactScope (ShippedSources(..), readExactScope, scopeCanonicalInterfaces, CanonicalInterfaceAdmission(..), canonicalInterfaceInput, canonicalProofInterfaceBody)
 import Tidepool.HomeProducts.Internal (withCompilerInterfaceViews, materializeCapturedInterfaceView, registerBackedInterface)
 import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), captureCompilerFixture, writeGenuineMetadataScope)
 import Tidepool.FatIface.Internal (issueOwnerInterfaceContext)
@@ -238,7 +239,7 @@ verifyJsonDependencyAuthority dir = do
       shadowRoot = dir </> "json-shadow"
       shadowDirectory = shadowRoot </> "Tidepool" </> "Aeson"
   trusted <- runPipelineSelected PreparedStg fixture ["test-prepared-stg", "lib", effects]
-  trustedAuthority <- resolveJsonAuthority (prHscEnv (pprPipelineResult trusted))
+  trustedAuthority <- resolveJsonAuthority (prShippedSources (pprPipelineResult trusted)) (prHscEnv (pprPipelineResult trusted))
   assert (trustedAuthority /= Nothing) "shipped JSON dependency graph lacks authority"
   trustedOwner <- maybe (ioError (userError "installed JSON owners did not resolve")) pure
     trustedAuthority
@@ -252,7 +253,7 @@ verifyJsonDependencyAuthority dir = do
   writeUtf8Source (shadowDirectory </> "Scientific.hs") shadow
   substituted <- runPipelineSelected PreparedStg fixture
     [shadowRoot, "test-prepared-stg", "lib", effects]
-  substitutedAuthority <- resolveJsonAuthority (prHscEnv (pprPipelineResult substituted))
+  substitutedAuthority <- resolveJsonAuthority (prShippedSources (pprPipelineResult substituted)) (prHscEnv (pprPipelineResult substituted))
   assert (substitutedAuthority == Nothing)
     "JSON authority admitted a same-shaped Scientific dependency with changed semantics"
   let eitherRoot = dir </> "json-either-shadow"
@@ -279,7 +280,7 @@ verifyJsonDependencyAuthority dir = do
     ])
   shadowedEither <- runPipelineSelected PreparedStg eitherFixture
     [eitherRoot, "test-prepared-stg", "lib"]
-  shadowedEitherAuthority <- resolveJsonAuthority
+  shadowedEitherAuthority <- resolveJsonAuthority (prShippedSources (pprPipelineResult shadowedEither))
     (prHscEnv (pprPipelineResult shadowedEither))
   authority <- maybe (ioError (userError "installed JSON owners did not resolve")) pure
     shadowedEitherAuthority
@@ -329,6 +330,11 @@ verifyCompletedJsonOrigins dir = do
       (fail "completed source issuer omitted the JSON pair") pure
     incomplete <- captureCompletedJsonSourceOrigins environment (Map.delete ("main","Tidepool.Aeson.Scientific") proofs)
     assert (case incomplete of Nothing -> True; _ -> False) "partial JSON source pair granted authority"
+    closed <- either fail (pure . CapturedSources) (worldSources (BS.replicate 32 0) [])
+    diskAuthority <- resolveJsonAuthority PhysicalSources environment
+    assert (diskAuthority /= Nothing) "trusted JSON control lacks its current source"
+    unavailable <- resolveJsonAuthorityWithCompletedSources closed environment Map.empty (Just origins)
+    assert (unavailable == Nothing) "completed JSON proof replaced an unavailable current source"
     forked <- forkExactContext environment
     runGhc (Just libdir) $ do
       setSession forked
@@ -341,13 +347,15 @@ verifyCompletedJsonOrigins dir = do
             (lookupHpt (hsc_HPT forked) (mkModuleName name))
           view <- materializeCapturedInterfaceView views (hm_iface home) body
           registerBackedInterface forked (mi_module (hm_iface home)) (exactSha256 artifact) view
-        missing <- resolveJsonAuthority forked
+        missing <- resolveJsonAuthority PhysicalSources forked
         assert (missing == Nothing) "virtual JSON control unexpectedly retained a physical source proof"
-        carried <- resolveJsonAuthorityWithCompletedSources forked Map.empty (Just origins)
+        carried <- resolveJsonAuthorityWithCompletedSources PhysicalSources forked Map.empty (Just origins)
         assert (carried /= Nothing) "completed JSON origins were lost at the virtual interface view"
+        virtual <- resolveJsonAuthorityWithCompletedSources closed forked Map.empty (Just origins)
+        assert (virtual == carried) "virtual JSON origins depended on current source availability"
         let absent = hscUpdateHPT (\table -> delFromHpt table (mkModuleName "Tidepool.Aeson.Scientific")) forked
         requireFailure "missing selected Scientific" (== JsonSourceHomeMissing ("main","Tidepool.Aeson.Scientific"))
-          (resolveJsonAuthorityWithCompletedSources absent Map.empty (Just origins))
+          (resolveJsonAuthorityWithCompletedSources PhysicalSources absent Map.empty (Just origins))
     source <- readUtf8Source "lib/Tidepool/Aeson/Scientific.hs"
     let shadowRoot = dir </> "version-shadow"
         shadowDirectory = shadowRoot </> "Tidepool" </> "Aeson"
@@ -363,21 +371,21 @@ verifyCompletedJsonOrigins dir = do
     let crossed = hscUpdateHPT (\table -> addToHpt table (mkModuleName "Tidepool.Aeson.Scientific") scientific) environment
     requireFailure "changed selected Scientific" (\case
       JsonSourceInterfaceMismatch ("main","Tidepool.Aeson.Scientific") expected actual -> expected /= actual
-      _ -> False) (resolveJsonAuthorityWithCompletedSources crossed Map.empty (Just origins))
+      _ -> False) (resolveJsonAuthorityWithCompletedSources PhysicalSources crossed Map.empty (Just origins))
     changedProofs <- capture "changed-origins" changed (shadowRoot:includes)
     requireFailure "competing selected Scientific origin" (== JsonSelectedOriginConflict ("main","Tidepool.Aeson.Scientific"))
-      (resolveJsonAuthorityWithCompletedSources environment
+      (resolveJsonAuthorityWithCompletedSources PhysicalSources environment
         (Map.map ModuleInterfaceAdmission (Map.restrictKeys changedProofs (Set.singleton ("main","Tidepool.Aeson.Scientific"))))
         (Just origins))
     let mixed = Map.union (Map.restrictKeys changedProofs (Set.singleton ("main","Tidepool.Aeson.Scientific"))) proofs
     requireFailure "crossed Scientific requirement" (\case JsonScientificRequirementMismatch _ _ -> True; _ -> False)
       (captureCompletedJsonSourceOrigins environment mixed)
     changedOrigins <- captureCompletedJsonSourceOrigins current changedProofs >>= maybe (fail "changed source pair absent") pure
-    refusedShadow <- resolveJsonAuthorityWithCompletedSources current Map.empty (Just changedOrigins)
+    refusedShadow <- resolveJsonAuthorityWithCompletedSources PhysicalSources current Map.empty (Just changedOrigins)
     assert (refusedShadow == Nothing) "carried metadata admitted a non-shipped Scientific source"
     foreignEnvironment <- runGhc (Just libdir) getSession
     requireFailure "foreign compiler issuer" (== JsonSourceIssuerMismatch)
-      (resolveJsonAuthorityWithCompletedSources foreignEnvironment Map.empty (Just origins))
+      (resolveJsonAuthorityWithCompletedSources PhysicalSources foreignEnvironment Map.empty (Just origins))
 
 verifyJsonLayoutDemand :: JsonAuthority -> PreparedPipelineResult -> IO ()
 verifyJsonLayoutDemand authority result = do
@@ -407,7 +415,7 @@ verifyJsonLayoutDemand authority result = do
   textType <- bindingType "result"
   jobType <- bindingType "hostJob"
   ordinaryType <- bindingType "unrelated"
-  authorities <- resolveHostBindingAuthorities [jsonType, textType, jobType] (prHscEnv pipeline)
+  authorities <- resolveHostBindingAuthorities (prShippedSources pipeline) [jsonType, textType, jobType] (prHscEnv pipeline)
     (prCanonicalInterfaceAdmissions pipeline)
   jsonRepresentation <- maybe (ioError (userError "Value lacks a complete host representation")) pure
     (hostBindingRepresentationForType authorities jsonType)
@@ -526,7 +534,7 @@ verifyNominalJsonConstructorDemand dir = do
     , "answer = receive @Value \"json\""
     ])
   result <- runPipelineSelected PreparedStg source [dir, "lib"]
-  authority <- resolveJsonAuthority (prHscEnv (pprPipelineResult result))
+  authority <- resolveJsonAuthority (prShippedSources (pprPipelineResult result)) (prHscEnv (pprPipelineResult result))
     >>= maybe (ioError (userError "nominal JSON fixture lacks authority")) pure
   let valueTyCons = [ tc | prepared <- pprModules result
         , Schema.TypeDeclaration tc _ _ _ <- IntMap.elems (TypePolicy.tgNodes (pmTypeGraph prepared))

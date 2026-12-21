@@ -490,7 +490,6 @@ pub(crate) fn certify_world_stage_planned_declaration(
     originals: &crate::certified_products::SelectedOriginalClosure,
     output: &crate::declaration_context::IssuedOriginalOutput,
     admission: &ExactProductAdmission<'_>,
-    includes: &[PathBuf],
 ) -> Result<CertifiedAuthoredDeclaration, CompileError> {
     let authored = NativeAuthoredDeclarationAdmission::from_world_stage(
         program,
@@ -540,7 +539,7 @@ pub(crate) fn certify_world_stage_planned_declaration(
         normalized_source,
         program.producer_identity_bytes(),
         admission,
-        includes,
+        &[],
     )?;
     certify_admitted_planned_declaration(
         module,
@@ -549,7 +548,7 @@ pub(crate) fn certify_world_stage_planned_declaration(
         originals,
         output,
         admission,
-        includes,
+        &[],
         proof.inventory_json().as_bytes(),
     )
 }
@@ -565,7 +564,7 @@ fn validate_planned_declaration_source(
     if module.kind != SessionModuleKind::Lib
         || module.gen.0 == 0
         || producer_identity.is_empty()
-        || includes.is_empty()
+        || (!admission.is_world_compilation() && includes.is_empty())
         || !witness.source_path().is_absolute()
         || !witness.matches_source(witness.source_path(), normalized_source)
     {

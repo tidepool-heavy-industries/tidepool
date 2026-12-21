@@ -5,7 +5,6 @@ module Tidepool.PreparedFormatting
   , FormattingError(..), classifyFormatting, resolveFormattingAuthority
   ) where
 
-import Control.Exception (IOException, try)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Text (Text)
@@ -21,13 +20,11 @@ import GHC.Types.Id (Id, idType, isDeadEndId)
 import GHC.Types.Name (isExternalName, nameModule_maybe, nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.Var (varName)
-import GHC.Unit.Module (Module, mkModuleName, moduleName, moduleNameString)
-import GHC.Unit.Finder (FindResult(..), findImportedModule)
-import GHC.Unit.Module.Location (ml_hs_file)
-import GHC.Types.PkgQual (PkgQual(NoPkgQual))
+import GHC.Unit.Module (Module, moduleName, moduleNameString)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import Language.Haskell.TH.Syntax (addDependentFile, lift, loc_filename, location, runIO)
 import System.FilePath (takeDirectory, (</>))
+import Tidepool.ExactScope (ShippedSources, resolveShippedHomeModule)
 
 -- | Pin the exact shipped implementation at extractor build time. Its explicit
 -- package imports keep the Text and Prelude dependencies independent of home
@@ -51,16 +48,9 @@ instance Show FormattingAuthority where
 -- shipped implementation byte for byte. Module identity alone cannot exclude
 -- a same-named source in the home unit. Source-less package interfaces remain
 -- ordinary recovery, and an unreadable source never gains authority.
-resolveFormattingAuthority :: HscEnv -> IO (Maybe FormattingAuthority)
-resolveFormattingAuthority env = do
-  found <- findImportedModule env (mkModuleName "Tidepool.Double") NoPkgQual
-  case found of
-    Found modLocation owner | Just source <- ml_hs_file modLocation -> do
-      actual <- try (BS.readFile source) :: IO (Either IOException ByteString)
-      pure $ case actual of
-        Right bytes | bytes == shippedDoubleSource -> Just (FormattingAuthority owner)
-        _ -> Nothing
-    _ -> pure Nothing
+resolveFormattingAuthority :: ShippedSources -> HscEnv -> IO (Maybe FormattingAuthority)
+resolveFormattingAuthority sources env =
+  fmap FormattingAuthority <$> resolveShippedHomeModule sources env "Tidepool.Double" shippedDoubleSource
 
 data FormattingIntrinsic = RenderDouble | RenderDoublePrec deriving stock (Eq, Show)
 data FormattingSpec = FormattingSpec

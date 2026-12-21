@@ -256,25 +256,29 @@ logical inventory budget. Package and source evidence still belong to the
 current stage. The program-wide
 union of selected references is derived only for native preparation. A transitive reference may reuse only an exact earlier selected
 capture, preserving its original witness. The table grants no runtime
-value permission. The private `TPCWSOURCE6` receipt carries the same closed stage
-identity and the completion's ordered materialized root aliases as transport
-DATA. Their positions map back to the captured source domain;
-they neither identify logical worlds nor authorize later filesystem reads.
-Each live World stage seals `dependencies.cbor` as its fresh dependency evidence.
-Its `TPCWDEPS1` descriptor binds the source domain, generated source and module
-rows with their insertion positions, and the digest and length of one
-`<sha256>.dependencies.cbor` file. Both parts carry v4 JSON evidence. The base
-holds the remaining rows, ordered resolutions including negative candidates,
-and package names. Paths use `<zero-based alias ordinal>/<suffix>` or
-`@generated-source`. The receipt keeps current selected Original claims beside
-`null` for an empty selection or a `TPCWSELECT1` descriptor binding digest, length
-and source domain. Its `<sha256>.selected.cbor` holds complete v4 JSON evidence
-with only alias-relative paths. Both bodies use the common file offer. The
-input owner may reuse their encodings independently after comparing all
-ordered facts under its shared byte allowance. Every publication checks
-consumed sources and selected negative candidates against the current completion.
+value permission.
+
+The private `TPCWSOURCE7` receipt binds the stage identity and the 32-byte
+captured source domain seal at field 10 (zero-based). Worker-local root labels
+stay inside the compiler. Each live stage seals `dependencies.cbor` as its
+fresh dependency evidence. Its `TPCWDEPS2` descriptor binds the source domain,
+generated source and module rows with their insertion positions, and the
+digest and length of one `<sha256>.dependencies.cbor` base. The receipt keeps
+current selected Original claims beside `null` for an empty selection or a
+`TPCWSELECT2` descriptor binding a `<sha256>.selected.cbor` body by digest,
+length and source domain. Both bodies use the common file offer. The input
+owner can reuse either encoding after comparing all ordered facts under its
+shared byte allowance.
+
+World dependency rows use v4 JSON and `<zero-based root ordinal>/<suffix>`
+paths. Only the fresh descriptor can name `@generated-source`. World resolution
+rows keep the import key and selected path with an empty `candidates` array.
+The ordered capture determines the complete search. Use `Tidepool.WorldSources`
+at publication and completion to check support bytes and import winners.
+Recheck the generated target on disk against its issued snapshot.
 Ordinary and exact compilation retain their physical `dependencies.json`.
-Exact source selections still embed their physical evidence.
+Exact source selections still embed physical evidence and recheck earlier
+filesystem candidates.
 The matched `TPCWORLD` version 6 carrier exports three compiler roots:
 selected primary rows, occurrences and lexical surface. Its `TPCWREST` version 6
 commitment binds these roots, the captured source seal, producer, profile and
@@ -332,7 +336,7 @@ select an interface or authorize an ambient/package replacement.
 Unpublished world directories are released on failure or cancellation through
 the existing completion owner, retaining both the primary and cleanup failures.
 The masked final publication performs only preforced owner writes. Published
-backing files remain with their actual world/worker owner until safe release;
+product directories remain with their actual world/worker owner until safe release;
 dropping an index entry does not establish release of global GHC state.
 Effective source flags preserve the operation's fixed output policy, including
 directories, explicit filenames and suffixes. World queries refuse dump files,
@@ -460,20 +464,30 @@ candidate selection and retained-context cleanup. Before a generated source has
 such a summary, parse its header with GHC under the effective request/template
 flags; a malformed header is a refusal, not a basename fallback.
 
-All source downsweeps use `depanalSourceModules`. Exact interface summaries have
-no source path and belong to admitted instance/linker graphs; the source boundary
-preserves their home interfaces. CPP summaries require fresh preprocessing so
-changed include files cannot survive in a retained source summary.
+Use `depanalSourceModules` for physical sources and the isolated generated
+driver. GHC 9.12 flushes HOME Finder entries during downsweep and probes files
+even for cached summaries. Keep captured support out of that walk. For a World,
+`WorldSourceGraph` admits GHC headers from held buffers, follows HOME edges and
+boot siblings in the captured namespace, and installs those locations in a
+Finder with an empty HOME search path. The captured labels are compiler
+coordinates. Carry this Finder across TYPE hydration and restore the admitted
+lexical views on top. Only an unobstructed namespace miss permits a package
+lookup. A committed support graph must cover every active HOME edge of the
+current driver, including imports that were absent on the previous turn.
+Exact interface summaries belong to the admitted instance and linker graphs.
+Physical CPP sources require fresh preprocessing to observe changed includes.
 
-Fresh HOME parsers use unit/module coordinates with the selected source suffix,
-independent of physical custody and search-root position. Finder paths and source
-revalidation use the physical files. Generated error literals participate in GHC family
-fingerprints, so ordinary and World compilation share this coordinate issuer.
-Retained interfaces are never rewritten. The actual preprocessed buffer preserves
-authored LINE labels, CPP `__FILE__` values and preprocessing markers; relocation
-invariance is therefore qualified for plain source, not literate or CPP input.
-Warnings belong to the actual target summary and its preprocessing lineage,
-never to a filename match. Diagnostic labels are not remapped to physical paths.
+Fresh HOME parsers use unit/module coordinates with the selected source suffix.
+Generated error literals participate in GHC family fingerprints, so ordinary
+and World compilation share the coordinate issuer. Preserve authored LINE
+labels and preprocessing markers. Relocation invariance applies to plain source.
+Warnings belong to the actual target summary and its preprocessing lineage.
+
+Captured source lookup and diagnostics must never reopen HOME aliases. Disable
+filesystem caret rendering in this context. GHC 9.12's parser can still probe
+file existence for explicit LINE labels when collecting extra source files.
+These labels carry no selection authority. Reject external file usages during
+recompilation checks and keep this distinction in filesystem trace assertions.
 
 Installed packages belong to the matched pinned immutable compiler universe.
 Their exact resolution is checked in each consuming environment, with fresh
@@ -559,9 +573,9 @@ Fresh-source and retained exact imports form one canonical set-valued lexical
 row through `preparedHomeRequirements`. Their provenance partition and authored
 order do not change adjacency. Ordered source search roots remain a separate
 selection contract.
-The current GHC session's Finder roots own that search order. Reused module
-summaries may keep preprocessing flags from an earlier request; their historical
-include paths do not grant current lookup authority or invalidate its sealed roots.
+Use the ordered captured roots for a World and the current GHC session's
+Finder roots for physical sources. A reused summary's historical preprocessing
+flags never grant lookup authority or invalidate the current sealed roots.
 Checking publishes its exact receipt at checked completion. Prepared results
 retain the typed `ExactCompilation` and current source proof; product certification
 publishes their receipt. Observe each operation through its own result and
@@ -718,8 +732,9 @@ share the native thin writer and emit no prepared products or source compilation
 ## Compiler-issued execution recipes
 
 `TPCERT` uses version 13 for data-only targets and version 14 for native
-targets with typed sites. Version 15 factors a closed World support table
-into a digest-named common file with independent witness indices. Its fresh rows
+targets with typed sites and inline witnesses. Version 16 factors a closed
+World support table into a digest-named common file with independent witness
+indices. Its package linkage table owns the package product list. Its fresh rows
 leave the manifest and dependency fields empty for the receiving stage to bind.
 The stage retains the actual target and current source evidence. Both physical
 delivery and a file offer use the same certificate. See

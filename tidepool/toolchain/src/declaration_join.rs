@@ -3307,6 +3307,9 @@ mod authored_tests {
             )
             .unwrap(),
         );
+        // Keep the compiler input for diagnostics but remove it from the
+        // module namespace before inspecting or joining the issued interfaces.
+        std::fs::rename(&path, path.with_extension("hs.retained")).unwrap();
         let surface = original
             .extend_source_surface(&AdmittedDeclarationSurface::default())
             .unwrap();
@@ -3317,6 +3320,13 @@ mod authored_tests {
             unit: original.product().owner().unit.clone(),
             module: module.module_name(),
         };
+        let families = crate::artifacts::test_support::with_settlement(|settlement| {
+            context
+                .declaration_join_inputs(Arc::new(tempfile::tempdir()?))?
+                .inspect_family_closure(&[], settlement)
+        })
+        .unwrap();
+        assert_eq!(families.as_slice(), original.family_closure());
         let facade_module = "Tidepool.Actor.Surface.Shared";
         let issue = |occurrence: &str| {
             let export = original
@@ -3344,13 +3354,13 @@ mod authored_tests {
                     module: facade_module.into(),
                     path: scratch.path().join("projection.hi"),
                 },
-                family_closure: original.family_closure().to_vec(),
+                family_closure: families.clone(),
                 expected_exports: vec![export.clone()],
                 expected_instances: original.instances().clone(),
             };
             let CertifiedPublicationJoin::Accepted(publication) =
                 crate::artifacts::test_support::with_settlement(|settlement| {
-                    certify_publication_join(spec, inputs, &includes, root.path(), settlement)
+                    certify_publication_join(spec, inputs, &[], scratch.path(), settlement)
                 })
                 .unwrap()
             else {

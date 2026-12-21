@@ -55,7 +55,7 @@ import Tidepool.ExactScope
   , canonicalInterfaceInput, canonicalOrigin, canonicalRequirements
   , admittedInterfaceSourceSha256
   , captureCanonicalMetadata, capturedCanonicalMetadataProof
-  , ShippedHomeModuleRefusal, resolveShippedHomeModuleWithEvidence )
+  , ShippedSources, ShippedHomeModuleRefusal, resolveShippedHomeModuleWithEvidence )
 import Tidepool.ExtractUtil (trySynchronous)
 import Tidepool.FinalizedModuleArtifacts (localFinalizedInterface)
 import Tidepool.Logging (LogValue(..), LogField, readLogger, logTrace)
@@ -138,12 +138,12 @@ checkedJsonSourceOrigins environment (JsonSourceOrigins issuer value scientific)
       (throwIO (JsonSourceInterfaceMismatch key (exactSha256 selected) actual))
   pure (Map.fromList [(owner (artifact proof),ModuleInterfaceAdmission proof) | proof <- [value,scientific]])
 
-resolveJsonAuthorityWithCompletedSources :: HscEnv
+resolveJsonAuthorityWithCompletedSources :: ShippedSources -> HscEnv
   -> Map.Map (String,String) CanonicalInterfaceAdmission -> Maybe JsonSourceOrigins
   -> IO (Maybe JsonAuthority)
-resolveJsonAuthorityWithCompletedSources environment selected Nothing =
-  resolveJsonAuthorityWithCanonicalInterfaces environment selected
-resolveJsonAuthorityWithCompletedSources environment selected (Just origins) = do
+resolveJsonAuthorityWithCompletedSources sources environment selected Nothing =
+  resolveJsonAuthorityWithCanonicalInterfaces sources environment selected
+resolveJsonAuthorityWithCompletedSources sources environment selected (Just origins) = do
   completed <- checkedJsonSourceOrigins environment origins
   forM_ (Map.toAscList completed) $ \(owner,proof) ->
     forM_ (Map.lookup owner selected) $ \existing ->
@@ -151,7 +151,7 @@ resolveJsonAuthorityWithCompletedSources environment selected (Just origins) = d
         (throwIO (JsonSelectedOriginConflict owner))
   -- This proof view is private to intrinsic authentication. It cannot widen
   -- the caller's SOURCE selection or native product inventory.
-  resolveJsonAuthorityWithCanonicalInterfaces environment (Map.union selected completed)
+  resolveJsonAuthorityWithCanonicalInterfaces sources environment (Map.union selected completed)
   where
     sourceFacts admission =
       let (artifact,_,packages) = case admission of
@@ -172,17 +172,17 @@ jsonAuthorityLayout (JsonAuthority _ _ _ layout) = layout
 jsonAuthorityModules :: JsonAuthority -> (Module, Unit, Module)
 jsonAuthorityModules (JsonAuthority owner textUnit eitherOwner _) = (owner,textUnit,eitherOwner)
 
-resolveJsonAuthority :: HscEnv -> IO (Maybe JsonAuthority)
-resolveJsonAuthority env = resolveJsonAuthorityWithCanonicalInterfaces env Map.empty
+resolveJsonAuthority :: ShippedSources -> HscEnv -> IO (Maybe JsonAuthority)
+resolveJsonAuthority sources env = resolveJsonAuthorityWithCanonicalInterfaces sources env Map.empty
 
 -- Source authentication covers the numeric interpretation as well as the
 -- outer Value carrier. Package dependencies must come from the selected
 -- installed owners; a same-shaped home shadow does not grant intrinsic authority.
-resolveJsonAuthorityWithCanonicalInterfaces :: HscEnv
+resolveJsonAuthorityWithCanonicalInterfaces :: ShippedSources -> HscEnv
   -> Map.Map (String,String) CanonicalInterfaceAdmission -> IO (Maybe JsonAuthority)
-resolveJsonAuthorityWithCanonicalInterfaces env admitted = do
-  valueOwner <- resolveShippedHomeModuleWithEvidence env admitted "Tidepool.Aeson.Value" shippedValueSource
-  scientificOwner <- resolveShippedHomeModuleWithEvidence env admitted "Tidepool.Aeson.Scientific" shippedScientificSource
+resolveJsonAuthorityWithCanonicalInterfaces sources env admitted = do
+  valueOwner <- resolveShippedHomeModuleWithEvidence sources env admitted "Tidepool.Aeson.Value" shippedValueSource
+  scientificOwner <- resolveShippedHomeModuleWithEvidence sources env admitted "Tidepool.Aeson.Scientific" shippedScientificSource
   textOwner <- installed JsonText
   mapOwner <- installed JsonMap
   primitiveOwner <- installed JsonPrimitive

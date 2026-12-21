@@ -22,7 +22,7 @@ use crate::declaration_join::ExactModuleIdentity;
 use crate::CompileError;
 
 pub(crate) const GRAPH_BYTES_LIMIT: usize = 64 << 20;
-const SOURCE_BYTES_LIMIT: usize = 32 << 20;
+pub(crate) const SOURCE_BYTES_LIMIT: usize = 32 << 20;
 const OWNER_LIMIT: usize = 4096;
 const EDGE_LIMIT: usize = 65536;
 const PROFILE: &str = "tidepool-ghc-pipeline-v1";
@@ -108,12 +108,12 @@ pub(crate) fn validate_world_source_selected_originals_with_validation(
     claims: Vec<SourceSelectedOriginalClaim>,
     base: &crate::declaration_context::WorldDependencyBase,
     context: SourceSelectionContext<'_>,
-    domain: &crate::compiler_world::WorldSourcePathDomain<'_>,
+    domain: &crate::compiler_world::CapturedCompilerSources,
     package_validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
 ) -> Result<BTreeMap<ExactModuleIdentity, SourceSelectedOriginal>, CompileError> {
-    if context.include != domain.aliases() {
+    if !context.include.is_empty() {
         return Err(failure(
-            "world source roots differ from the bound alias domain",
+            "World source selection has filesystem search roots",
         ));
     }
     validate_source_selected_originals_in_domain(
@@ -130,7 +130,7 @@ fn validate_source_selected_originals_in_domain(
     evidence: &DependencyEvidence,
     context: SourceSelectionContext<'_>,
     package_validation: &mut crate::recovery_artifacts::PackageInterfaceValidation,
-    captured: Option<&crate::compiler_world::WorldSourcePathDomain<'_>>,
+    captured: Option<&crate::compiler_world::CapturedCompilerSources>,
 ) -> Result<BTreeMap<ExactModuleIdentity, SourceSelectedOriginal>, CompileError> {
     let refused = |detail: &str| failure(&format!("current source selection: {detail}"));
     if claims.is_empty()
@@ -247,16 +247,13 @@ fn validate_source_selected_originals_in_domain(
             || node.product != ProductAvailability::InterfaceOnly
             || !paths.insert(node.source.clone())
             || sources.get(&node.source).copied() != Some(&hex(&claim.source_sha256))
-            || !node.source.is_absolute()
+            || (captured.is_none() && !node.source.is_absolute())
         {
             return Err(refused("current source owner, path or digest changed"));
         }
-        if let Some(domain) = captured {
-            let (digest, length) = domain.selected_source(&key.module, &node.source)?;
-            if length > SOURCE_BYTES_LIMIT || digest != claim.source_sha256 {
-                return Err(refused("selected original differs from captured source"));
-            }
-        } else {
+        // The immutable selected base already checked each captured body and
+        // winner. The current claims must still reach every selected node.
+        if captured.is_none() {
             let file = std::fs::File::open(&node.source)?;
             let metadata = file.metadata()?;
             if !metadata.is_file() || metadata.len() > SOURCE_BYTES_LIMIT as u64 {
@@ -351,10 +348,20 @@ fn validate_source_selected_originals_in_domain(
                 {
                     return Err(refused("home source import has another package qualifier"));
                 }
-                imports.insert(ExactModuleIdentity {
+                let owner = ExactModuleIdentity {
                     unit: key.unit.clone(),
                     module: edge.module.clone(),
-                });
+                };
+                if captured.is_some()
+                    && edge.selected.as_ref().is_some_and(|path| {
+                        modules.get(&owner).is_none_or(|node| &node.source != path)
+                    })
+                {
+                    return Err(refused(
+                        "World selected import differs from its captured owner",
+                    ));
+                }
+                imports.insert(owner);
             } else {
                 if !package_proof.roots().keys().any(|(unit, module)| {
                     module == &edge.module
@@ -513,20 +520,57 @@ fn validate_source_selected_originals_in_domain(
     Ok(selected)
 }
 
+/// A World resolution commits to the selected slot (or a complete miss).
+/// Replay the ordered search in the immutable capture without constructing
+/// or retaining the root × extension × import Cartesian product.
 pub(crate) fn validate_world_search_order(
-    aliases: &[PathBuf],
+    domain: &crate::compiler_world::CapturedCompilerSources,
     resolutions: &[ResolutionEvidence],
-) -> Result<(), CompileError> {
-    if aliases.len() > OWNER_LIMIT || !resolution_candidates_fit(resolutions) {
-        return Err(failure(
-            "current source selection: invalid or incomplete selection evidence",
-        ));
+    selected: bool,
+    operation: &tidepool_repr::execution_schema::InventoryOperation,
+) -> Result<usize, CompileError> {
+    // Only selected originals use the graph's owner and edge limits. Fresh
+    // requests charge each actual lookup to the shared inventory operation.
+    if selected && (domain.roots().len() > OWNER_LIMIT || resolutions.len() > EDGE_LIMIT) {
+        return Err(failure(&format!(
+            "World selection has {} roots and {} resolutions, limits {OWNER_LIMIT} and {EDGE_LIMIT}",
+            domain.roots().len(),
+            resolutions.len(),
+        )));
     }
+    let mut work = 0usize;
     for resolution in resolutions {
         crate::host_work::checkpoint()?;
-        validate_search_order(aliases, resolution)?;
+        if !resolution.candidates.is_empty() {
+            return Err(failure("World source search carries explicit candidates"));
+        }
+        if matches!(resolution.qualifier, ImportQualifier::OtherUnit(_)) {
+            if resolution.selected.is_some() {
+                return Err(failure("World package import selected a home source"));
+            }
+            continue;
+        }
+        let selected = resolution
+            .selected
+            .as_deref()
+            .map(|p| domain.coordinate(p))
+            .transpose()?;
+        let winner = domain.lookup_module(&resolution.module, resolution.boot, |cost| {
+            operation
+                .charge(cost)
+                .map_err(|e| CompileError::CompilerEvidence(Box::new(e.into())))?;
+            work = work
+                .checked_add(cost)
+                .ok_or_else(|| failure("World source search accounting overflow"))?;
+            Ok(())
+        })?;
+        if winner != selected {
+            return Err(failure(
+                "World resolution differs from the captured search winner",
+            ));
+        }
     }
-    Ok(())
+    Ok(work)
 }
 
 fn validate_search_order(
@@ -563,7 +607,7 @@ fn validate_search_order(
     let extensions: &[&str] = if boot {
         &["hs-boot", "lhs-boot"]
     } else {
-        &["hs", "lhs", "hsig", "lhsig"]
+        crate::cache::SOURCE_EXTENSIONS
     };
     // Match each issued path in place. A short witness or an early selection
     // must not allocate a complete search for every root and extension.

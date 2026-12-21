@@ -41,7 +41,7 @@ import System.FilePath (takeDirectory, (</>))
 import Tidepool.ExactScope
   ( CanonicalInterfaceAdmission(..), canonicalInterfaceInput, canonicalOrigin, isSourceOriginal, admittedInterfaceSourceSha256, ShippedHomeModuleOrigin(..), CanonicalAdmissionKind(..)
   , CanonicalInterfaceProof, captureCanonicalMetadata, capturedCanonicalMetadataProof
-  , canonicalProofInterfaceBody, relocateCanonicalInterfaceProof, resolveShippedHomeModuleWithEvidence )
+  , canonicalProofInterfaceBody, relocateCanonicalInterfaceProof, ShippedSources, resolveShippedHomeModuleWithEvidence )
 import Tidepool.ArtifactBytes (captureArtifactBytes, artifactSha256)
 
 -- These files are declared native compiler inputs. Changing the implementation
@@ -211,14 +211,15 @@ bashQuoteName authority = bqaRetainedInterfaces authority `seq` bqaQuoterName au
 bashQuoteNames :: BashQuoteAuthority -> NameSet
 bashQuoteNames authority = mkNameSet [bqaQuoterName authority,bqaCommandName authority,bqaTextPackName authority]
 
-resolveBashQuoteAuthority :: HscEnv
+resolveBashQuoteAuthority :: ShippedSources -> HscEnv
   -> Map.Map (String,String) CanonicalInterfaceAdmission -> CapturedInterfaceInputs -> IO BashQuoteAuthority
-resolveBashQuoteAuthority env admitted captured = do
+resolveBashQuoteAuthority sources env admitted captured = do
   selected <- forM bashQuoteRecipe $ \(owner,occurrence,source) -> do
-      resolved <- resolveShippedHomeModuleWithEvidence env admitted owner source
+      resolved <- resolveShippedHomeModuleWithEvidence sources env admitted owner source
       let refuse detail = fail ("literal Bash source authority refused: " ++ owner ++ ": " ++ detail)
       actual <- case resolved of
         Right (actual,ShippedPhysicalSource) -> pure actual
+        Right (actual,ShippedCapturedSource) -> pure actual
         Right (actual,ShippedCanonicalSource CanonicalSourceOrigin _) -> pure actual
         Right (_,origin) -> refuse ("unsupported origin " ++ show origin)
         Left cause -> refuse (show cause)

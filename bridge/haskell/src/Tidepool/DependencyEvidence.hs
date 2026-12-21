@@ -327,8 +327,8 @@ worldDependencyParts aliases (generated,sha) evidence = do
       _ -> Left "World dependencies lack a unique generated target"
 
 -- The ordinal names an alias in the completion's original order. Require
--- component boundaries and preserve every candidate, including absences.
--- Only fresh evidence can refer to a generated target outside these roots.
+-- component boundaries. The sealed domain and the import key determine
+-- the complete search. Only fresh evidence can name the generated target.
 relativeWorldEvidence :: [FilePath] -> Maybe FilePath -> DependencyEvidence -> Either String DependencyEvidence
 relativeWorldEvidence aliases generated evidence = do
   unless (all isAbsolute aliases && Map.size roots == length aliases
@@ -340,8 +340,9 @@ relativeWorldEvidence aliases generated evidence = do
   modules <- mapM moduleRow (dependencyModules evidence)
   resolutions <- forM (dependencyResolutions evidence) $ \row -> do
     selected <- traverse relative (dependencyResolutionSelected row)
-    candidates <- mapM candidate (dependencyResolutionPaths row)
-    pure row {dependencyResolutionSelected=selected,dependencyResolutionPaths=candidates}
+    unless (null (dependencyResolutionPaths row))
+      (Left "World resolution carries physical search candidates")
+    pure row {dependencyResolutionSelected=selected}
   pure evidence {dependencySources=sources,dependencyModules=modules,dependencyResolutions=resolutions}
   where
     roots = Map.fromList [(addTrailingPathSeparator alias,show i ++ "/")
@@ -355,13 +356,6 @@ relativeWorldEvidence aliases generated evidence = do
       , normalise suffix == suffix, all (`notElem` [".",".."]) (splitDirectories suffix) =
           Right (prefix ++ suffix)
       | otherwise = Left "World dependency path leaves the captured source roots"
-    candidate (RootedCandidate (PathPiece root _ _) (PathPiece suffix _ _)) =
-      -- These suffixes are produced by dependencyCandidates. Avoid expanding
-      -- every absent candidate under a potentially long physical root.
-      case Map.lookup root roots of
-        Just prefix -> Right (LiteralCandidate (prefix ++ suffix))
-        Nothing -> Left "World dependency candidate has an unknown search root"
-    candidate (LiteralCandidate path) = LiteralCandidate <$> relative path
     moduleRow row = do
       path <- relative (dependencyModuleSource row)
       imports <- forM (dependencyModuleImports row) $ \edge -> do
@@ -388,19 +382,18 @@ writeWorldSelectedEvidence reuse offered directory domain aliases evidence = do
     (fail "World source selection lacks complete dependency evidence")
   relative <- either fail pure (relativeWorldEvidence aliases Nothing evidence)
   (reference,output) <- writeWorldDependencyBody reuse offered directory ".selected.cbor" (WorldDependencyKey relative)
-  pure (E.encodeListLen 4 <> E.encodeString "TPCWSELECT1" <> reference <> E.encodeBytes domain,output)
+  pure (E.encodeListLen 4 <> E.encodeString "TPCWSELECT2" <> reference <> E.encodeBytes domain,output)
 
 writeWorldDependencyEvidence
   :: ReuseWorldEncoding
   -> FileOffer -> FilePath -> BS.ByteString -> [FilePath] -> (FilePath,BS.ByteString)
   -> DependencyEvidence -> IO (BS.ByteString,(FilePath,DeliveredArtifact))
 writeWorldDependencyEvidence reuse offered directory domain aliases generated evidence = do
-  validateDependencyEvidence evidence
   unless (BS.length domain == 32) (fail "World dependency source domain is malformed")
   (key,si,mi,target) <- either fail pure
     (worldDependencyParts aliases generated evidence)
   (reference,output) <- writeWorldDependencyBody reuse offered directory ".dependencies.cbor" key
-  let descriptor = toStrictByteString (E.encodeListLen 7 <> E.encodeString "TPCWDEPS1" <> reference
+  let descriptor = toStrictByteString (E.encodeListLen 7 <> E.encodeString "TPCWDEPS2" <> reference
         <> E.encodeInt si <> E.encodeInt mi <> E.encodeBytes (encodeDependencyEvidence target)
         <> E.encodeBytes domain)
   BS.writeFile (directory </> "dependencies.cbor") descriptor

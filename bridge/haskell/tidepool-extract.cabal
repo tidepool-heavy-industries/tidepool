@@ -103,6 +103,7 @@ library tidepool-extract-internal
     Tidepool.FinalizedCore
     Tidepool.GhcPipeline
     Tidepool.WorldImportBasis
+    Tidepool.WorldSourceGraph
     Tidepool.ExactHydration
     Tidepool.ArtifactBytes
     Tidepool.RequestInputs
@@ -158,6 +159,7 @@ library tidepool-extract-internal
     Tidepool.TurnSource
     Tidepool.ImportSyntax
     Tidepool.ImportAdmission
+    Tidepool.WorldSources
   other-modules:   Tidepool.ExactHydration.Phase.Internal
                    Tidepool.FinalizedModule.Internal
                    Tidepool.ImportSyntax.Internal
@@ -482,6 +484,7 @@ test-suite source-boot-product-reuse-test
   hs-source-dirs:   test-source-boot
   other-modules:    SourceBootCases
                     RequestInputsTest
+                    WorldSourceGraphTest
                     PhysicalExecutableEpochTest
                     CompilerRequestTest
                     BoundedReadTest
@@ -549,7 +552,11 @@ test-suite compile-input-policy-test
   type:             exitcode-stdio-1.0
   main-is:          Main.hs
   hs-source-dirs:   test-compile-input-policy
+  other-modules:    WorldSourcesTest
   build-depends:
+    bytestring,
+    containers,
+    directory,
     base >= 4.20 && < 5,
     ghc >= 9.12 && < 9.13,
     tidepool-extract-internal

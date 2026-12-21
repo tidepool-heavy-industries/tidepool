@@ -53,7 +53,7 @@ import Tidepool.CompilerProducts
   ( writeCertifiedSegmentItemProductsWithInputs
   , CertifiedOriginalProducts, writeCertifiedProductsKeepingWithOriginals, newPreparedOriginalInterfaceArtifacts
   , CompletedWorldProducts, stageWorldProducts, pendingWorldNative, pendingWorldSourceSelection, worldStageProductIdentity
-  , completeWorldProducts
+  , completeWorldProducts, validateWorldFreshDependencies, validateWorldSelectedDependencies
   , WorldStageInputs, exchangeWorldNativeDemand, bindWorldStageInputsWithNativeDemand, requireWorldStageInputs, withWorldStageBasis, worldStagePriorOriginals, withWorldStageBindings, withWorldStageCompilation, newPreparedWorldInterfaceArtifacts
   , stagedOriginalEntryOrdinal, stagedOriginalOutputFiles, stagedRowPackReference, publishStagedOriginalProducts
   , certifiedOriginalProducts, certifiedFinalizedArtifacts
@@ -145,6 +145,7 @@ import Tidepool.ExecutionEncode (encodeSymbol)
 import Tidepool.Metadata (metadataForConstructors)
 import Tidepool.TypePolicy (nominalHeadsOfType)
 import Tidepool.ExtractUtil (shaHex, trySynchronous)
+import qualified Tidepool.WorldSources as WorldSources
 import Tidepool.DependencyEvidence (validateDependencyEvidence, renderDependencyQualifier, writeDependencyEvidence)
 import Tidepool.CompileInput (writeCompileInputProof)
 import Tidepool.PlannedDeclaration
@@ -1437,8 +1438,8 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
             writeIORef preparedBatch Nothing
             let stagingRoot = stageDirectory </> "typed-session-" ++ show index
                 typedPlan = preparedTypedSegmentPlan authored
-                prepare environment admissions typed = do
-                  batch <- prepareTypedSegmentSessionBindings environment admissions typed stagingRoot
+                prepare sources environment admissions typed = do
+                  batch <- prepareTypedSegmentSessionBindings sources environment admissions typed stagingRoot
                   writeIORef preparedBatch (Just batch)
                   pure (typedSegmentSessionEnvironment batch,typedSegmentSessionGlobals batch,typedSegmentSessionInterfaces batch)
             completed <- compilePreparedWorldSegmentRequest bound
@@ -1620,12 +1621,11 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
     finishStage stageTiming stageDirectory identity ordinals rendered preparedItems plans completion prepared pendingProducts terminals executionInputs =
       measureCompilerTimingPhase stageTiming ReceiptProduction $ do
         let staged = pendingWorldNative pendingProducts
-        measureCompilerTimingPhase stageTiming CompletionEvidence (validateDependencyEvidence (preparedFreshDependencies prepared))
         inputFacts <- maybe (fail "world cell completion lost its actual input basis") pure
           (preparedCompilationWorldInputs completion)
-        measureCompilerTimingPhase stageTiming CompletionAdmission $ forM_ (worldCellSourceSelection inputFacts) $ \selected -> do
-          unchanged <- revalidateSourceSelectedOriginals selected
-          unless unchanged (throwIO WorldCellUnavailable)
+        measureCompilerTimingPhase stageTiming CompletionEvidence
+          (validateWorldFreshDependencies inputFacts (preparedFreshDependencies prepared))
+        measureCompilerTimingPhase stageTiming CompletionAdmission (validateWorldSelectedDependencies inputFacts)
         let (sourcePath,sourceSha) = worldCellSourceSnapshot inputFacts
             commonWrites = (sourcePath,(sourceSha,Nothing))
               : stagedOriginalOutputFiles staged
@@ -1655,15 +1655,14 @@ prepareWorldCellQuestion bound question = withCompilerTiming WorldPreparation $ 
             moduleRow ((unit,name,boot),edges) = encodeListLen 4
               <> text unit <> text name <> encodeBool boot
               <> encodeListLen (fromIntegral (length edges)) <> foldMap importRow edges
-            sourceEnvelope = toStrictByteString (encodeListLen 12 <> text "TPCWSOURCE6"
+            sourceEnvelope = toStrictByteString (encodeListLen 12 <> text "TPCWSOURCE7"
               <> encodeBytes base <> encodeBytes planDigest <> encodeBytes admission
               <> identity
               <> fileRef sourceName <> fileRef (stageName "dependencies.cbor") <> fileRef (stageName "module-package-imports.cbor")
               <> encodeListLen (fromIntegral (length (worldCellExactImports inputFacts)))
               <> foldMap moduleRow (worldCellExactImports inputFacts)
               <> pendingWorldSourceSelection pendingProducts
-              <> encodeListLen (fromIntegral (length (worldCellSourceRootAliases inputFacts)))
-              <> foldMap text (worldCellSourceRootAliases inputFacts)
+              <> encodeBytes (WorldSources.sourceDomain (worldCellSources inputFacts))
               <> encodeListLen (fromIntegral (length (worldCellSourceImportRoles inputFacts)))
               <> foldMap (\(qualifier,name,boot,unit,role) -> encodeListLen 5
                 <> text qualifier <> text name <> encodeBool boot <> text unit <> encodeInt role)

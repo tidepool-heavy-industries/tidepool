@@ -46,8 +46,10 @@ import GHC.Types.Var.Set (unionVarSet)
 import Tidepool.PreparedFacts (PreparedFacts(..), extractPreparedFacts)
 import Tidepool.ExecutionProjection
 import Tidepool.ExecutionSchema
+import Tidepool.ExactScope (ShippedSources(..))
+import Tidepool.WorldSources (worldSources)
 import Tidepool.GhcPipeline
-  ( PipelineSelection(PreparedStg), PreparedPipelineResult, pprPipelineResult, pprModules, prHscEnv
+  ( PipelineSelection(PreparedStg), PreparedPipelineResult, pprPipelineResult, pprModules, prShippedSources, prHscEnv
   , CompilePurpose(..), runPipelineSelected, runPipelineSelectedRetaining, withResidentPipelineSelected )
 import Tidepool.PreparedFormatting
   (FormattingAuthority(..), classifyFormatting, resolveFormattingAuthority)
@@ -1010,7 +1012,7 @@ verifyPreparedFormatting = do
   verifyFormattingSourceAuthority
   prepared <- runPipelineSelected PreparedStg
     "test-prepared-stg/FormattingContract.hs" ["test-prepared-stg", "lib"]
-  authority <- resolveFormattingAuthority (prHscEnv (pprPipelineResult prepared))
+  authority <- resolveFormattingAuthority (prShippedSources (pprPipelineResult prepared)) (prHscEnv (pprPipelineResult prepared))
   unless (authority /= Nothing)
     (ioError (userError "W5_FORMATTING: shipped module was not resolved"))
   let context entry = ProjectionContext { projectionProfile = "ghc-9.12-prepared-stg", projectionToolchain = "ghc-9.12.2", projectionTarget = (TargetDescriptor X86_64 LittleEndian 64 64 "sysv64" []), projectionRetainedGenerations = mempty, projectionCurrentOriginals = mempty, projectionEntry = (SymbolIdentity "main" "FormattingContract" "value" entry Nothing), projectionAuxiliaryRoots = [], projectionFormattingAuthority = authority, projectionTimeAuthority = Nothing, projectionTextUnit = Nothing, projectionJsonAuthority = Nothing }
@@ -1103,7 +1105,7 @@ verifyFormattingSourceAuthority = do
   let fixture = "test-prepared-stg/FormattingContract.hs"
       check source expected = do
         prepared <- runPipelineSelected PreparedStg fixture [source, "test-prepared-stg", "lib"]
-        actual <- resolveFormattingAuthority (prHscEnv (pprPipelineResult prepared))
+        actual <- resolveFormattingAuthority (prShippedSources (pprPipelineResult prepared)) (prHscEnv (pprPipelineResult prepared))
         unless ((actual /= Nothing) == expected)
           (ioError (userError ("W5_FORMATTING source authority mismatch: " <> source)))
   check "test-prepared-stg/formatting-shadow" False
@@ -1115,7 +1117,7 @@ verifyFormattingDependencyShadow = do
   prepared <- runPipelineSelected PreparedStg
     "test-prepared-stg/FormattingDependencyShadow.hs"
     ["test-prepared-stg/formatting-dependency-shadow", "test-prepared-stg", "lib"]
-  authority <- resolveFormattingAuthority (prHscEnv (pprPipelineResult prepared))
+  authority <- resolveFormattingAuthority (prShippedSources (pprPipelineResult prepared)) (prHscEnv (pprPipelineResult prepared))
   let homeShadow = [pmModule modul | modul <- pprModules prepared
         , moduleNameString (moduleName (pmModule modul)) == "Data.Text"]
       wrappers = [binder | modul <- pprModules prepared
@@ -1155,7 +1157,7 @@ verifyPreparedTime = do
   let fixture = "test-prepared-stg/TimeIntrinsicContract.hs"
       includes = ["test-prepared-stg", "lib"]
   prepared <- runPipelineSelected PreparedStg fixture includes
-  authority <- resolveTimeAuthority (prHscEnv (pprPipelineResult prepared))
+  authority <- resolveTimeAuthority (prShippedSources (pprPipelineResult prepared)) (prHscEnv (pprPipelineResult prepared))
   unless (authority /= Nothing)
     (ioError (userError "prepared time: shipped module was not resolved"))
   let context entry = ProjectionContext
@@ -1198,7 +1200,7 @@ verifyPreparedTime = do
     _ -> ioError (userError "prepared time could not isolate parser and authority")
   shadowed <- runPipelineSelected PreparedStg fixture
     ["test-prepared-stg/time-shadow", "test-prepared-stg", "lib"]
-  shadowAuthority <- resolveTimeAuthority (prHscEnv (pprPipelineResult shadowed))
+  shadowAuthority <- resolveTimeAuthority (prShippedSources (pprPipelineResult shadowed)) (prHscEnv (pprPipelineResult shadowed))
   unless (shadowAuthority == Nothing)
     (ioError (userError "prepared time granted authority to shadowed source"))
   verifyTimeDependencyShadow
@@ -1212,7 +1214,7 @@ verifyTimeDependencyShadow = do
   prepared <- runPipelineSelected PreparedStg
     "test-prepared-stg/TimeDependencyShadow.hs"
     ["test-prepared-stg/time-dependency-shadow", "test-prepared-stg", "lib"]
-  authority <- resolveTimeAuthority (prHscEnv (pprPipelineResult prepared))
+  authority <- resolveTimeAuthority (prShippedSources (pprPipelineResult prepared)) (prHscEnv (pprPipelineResult prepared))
   let homeShadows = [pmModule modul | modul <- pprModules prepared
         , moduleNameString (moduleName (pmModule modul)) == "Data.Text"]
       parsers = [binder | modul <- pprModules prepared
@@ -1266,6 +1268,11 @@ verifyTimeEitherShadow :: IO ()
 verifyTimeEitherShadow = bracket scratch removePathForcibly $ \directory -> do
   let eitherDirectory = directory </> "GHC" </> "Internal" </> "Data"
       fixture = directory </> "TimeEitherAuthorityContract.hs"
+      relative = "Tidepool/Data/Time.hs"
+      current = directory </> relative
+  shipped <- BS.readFile ("lib" </> relative)
+  createDirectoryIfMissing True (directory </> "Tidepool/Data")
+  BS.writeFile current shipped
   createDirectoryIfMissing True eitherDirectory
   writeFile (eitherDirectory </> "Either.hs") (unlines
     [ "{-# LANGUAGE NoImplicitPrelude #-}"
@@ -1286,8 +1293,22 @@ verifyTimeEitherShadow = bracket scratch removePathForcibly $ \directory -> do
     , "result = parseISO8601"
     ])
   prepared <- runPipelineSelected PreparedStg fixture [directory, "lib"]
-  authority <- resolveTimeAuthority (prHscEnv (pprPipelineResult prepared))
+  let pipeline = pprPipelineResult prepared
+      resolve sources = resolveTimeAuthority sources (prHscEnv pipeline)
+      captured roots = either fail (resolve . CapturedSources) (worldSources (BS.replicate 32 0) roots)
+  authority <- resolve (prShippedSources pipeline)
   trusted <- maybe (fail "time Either shadow lost authenticated source authority") pure authority
+  -- The real Finder points at matching bytes on disk. A closed namespace
+  -- must still refuse an absent, obstructed, outside or substituted source.
+  forM_ [[], [(directory,Map.empty)], [(directory,Map.singleton "Tidepool" shipped)]
+        ,[(directory,Map.singleton relative (shipped <> "\n"))]] $ \roots -> do
+    refused <- captured roots
+    unless (refused == Nothing) (fail "time authority escaped the captured source namespace")
+  removeFile current
+  fromDisk <- resolve PhysicalSources
+  fromCapture <- captured [(directory,Map.singleton relative shipped)]
+  unless (fromDisk == Nothing && fromCapture == Just trusted)
+    (fail "captured time authority depended on the physical source")
   parser <- case [binder | modul <- pprModules prepared
       , moduleNameString (moduleName (pmModule modul)) == "Tidepool.Data.Time"
       , (binding, _) <- pmBindings modul, binder <- topBindersForTest binding

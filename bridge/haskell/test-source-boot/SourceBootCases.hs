@@ -236,7 +236,7 @@ import Tidepool.HomeProducts (hydrateCandidateHomeProducts, admittedOriginalProo
 import Tidepool.GhcPipeline
   ( PipelineSelection(..), PreparedPipelineResult, pprPipelineResult, pprModules, pprProductInterfaces
   , pprFinalizedModules, pprPackageImports, pprCandidateAdmissions, pprOriginalBindings, pprAcceptedCandidates
-  , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots, prHscEnv, prCanonicalInterfaceAdmissions, prResultType, prCapturedType, prCheckedBinderPins, prWarnings
+  , preparedCandidateOriginal, preparedCandidateProof, preparedCandidateRoots, prHscEnv, prShippedSources, prCanonicalInterfaceAdmissions, prResultType, prCapturedType, prCheckedBinderPins, prWarnings
   , prTargetTcGblEnv, prInjectedSessionInterfaces, CheckedEnvironmentResult(..)
   , preparedFreshDependencies, preparedExactCompilation, preparedHomeRequirements
   , finalizedTidyGuts, FinalizedExecutionFailure(..)
@@ -621,6 +621,7 @@ nativeGraphSchedulingEquality = withTiming $ withScratch $ \work -> do
           releaseFirst <- newEmptyMVar
           let inputs = PreparedModuleCompletionInputs Nothing
                 (Set.fromList (map pmModule queue)) siblings (pprNativeInputBasis produced) (ReuseContext 0 "scheduling-fixture") Map.empty Map.empty Nothing
+                (prShippedSources (pprPipelineResult produced))
               firstOwner = pmModule (head queue)
               secondOwner = pmModule (queue !! 1)
           (observer,worklist) <- observeOriginalProjectionWithRecovery rawCache bodyCache executor
@@ -3186,9 +3187,10 @@ originalPackageCohort coreRoot output = do
     Nothing target [output,coreRoot,"lib"] Nothing
   let env = prHscEnv (pprPipelineResult original)
       modules = pprModules original
-  formatting <- resolveFormattingAuthority env
-  time <- resolveTimeAuthority env
-  json <- resolveJsonAuthority env
+  let sources = prShippedSources (pprPipelineResult original)
+  formatting <- resolveFormattingAuthority sources env
+  time <- resolveTimeAuthority sources env
+  json <- resolveJsonAuthority sources env
   text <- resolveTextPackageUnit env
   let context = ProjectionContext "ghc-9.12-prepared-stg" "ghc-9.12.2"
         (TargetDescriptor X86_64 LittleEndian 64 64 "sysv64" []) Map.empty Map.empty
@@ -4604,6 +4606,7 @@ originalProjectionProductsWithRequest compiler work request = do
     let inputs = PreparedModuleCompletionInputs Nothing
           (Set.fromList (map pmModule (pprModules paired)))
           (Map.unions (map pmSitedSiblings (pprModules paired))) (pprNativeInputBasis paired) (ReuseContext 0 "fixture") (prCanonicalInterfaceAdmissions (pprPipelineResult paired)) Map.empty Nothing
+          (prShippedSources (pprPipelineResult paired))
         completionOrder = [consumer,ownerModule,provider,independent]
     (observer,pendingWorklist) <- observeOriginalProjectionWithRecovery pendingRawCache
       pendingBodyCache executor Map.empty [] Nothing pairedEnv pairedInterfaces
@@ -4671,6 +4674,7 @@ originalProjectionProductsWithRequest compiler work request = do
     let inputs = PreparedModuleCompletionInputs Nothing
           (Set.fromList (map pmModule (pprModules captured)))
           (Map.unions (map pmSitedSiblings (pprModules captured))) (pprNativeInputBasis captured) (ReuseContext 0 "fixture") (scopeCanonicalInterfaces capturedScope) Map.empty Nothing
+          (prShippedSources (pprPipelineResult captured))
     (observer,earlyWorklist) <- observeOriginalProjectionWithRecovery rawCache bodyCache executor
       Map.empty [] Nothing capturedEnv (pprProductInterfaces captured) (pmModule consumer)
       (Just capturedScope) inputs

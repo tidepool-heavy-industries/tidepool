@@ -36,7 +36,7 @@ import GHC.Unit.Info (PackageName(..))
 import GHC.Unit.State (lookupPackageName)
 import GHC.Data.FastString (fsLit)
 import Tidepool.ExactScope
-  ( CanonicalInterfaceAdmission )
+  ( CanonicalInterfaceAdmission, ShippedSources )
 import Tidepool.Logging (LogLevel(..), LogValue(..), readLogger, logEvent)
 import Tidepool.PreparedJson
   ( JsonAuthority, jsonAuthorityLayout, jsonValueLayoutForType, resolveJsonAuthorityWithCanonicalInterfaces )
@@ -59,13 +59,13 @@ data HostBindingAuthorities = HostBindingAuthorities
 hostBindingOriginsRequired :: [Type] -> Bool
 hostBindingOriginsRequired = any (hasRoot "Tidepool.Aeson.Value" "Value")
 
-resolveHostBindingAuthorities :: [Type] -> HscEnv
+resolveHostBindingAuthorities :: ShippedSources -> [Type] -> HscEnv
   -> Map.Map (String,String) CanonicalInterfaceAdmission -> IO HostBindingAuthorities
-resolveHostBindingAuthorities roots env admitted = do
+resolveHostBindingAuthorities sources roots env admitted = do
   let needsJson = any (hasRoot "Tidepool.Aeson.Value" "Value") roots
       needsText = any (hasRoot "Data.Text.Internal" "Text") roots
   jsonValueAuthority <- if needsJson
-    then resolveJsonAuthorityWithCanonicalInterfaces env admitted
+    then resolveJsonAuthorityWithCanonicalInterfaces sources env admitted
     else pure Nothing
   textModule <- if needsText then resolveTextModule env else pure (Left HostTextNotRequested)
   pure HostBindingAuthorities { jsonValueAuthority, textModule }

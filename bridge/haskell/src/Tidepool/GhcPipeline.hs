@@ -19,7 +19,7 @@ module Tidepool.GhcPipeline
   , NativeProductConfigurationUnavailable(..), scopedNativeProductProvenance
   , captureSupportedPackageProfile
   , CompilePurpose(..), CompilePurposeConflict(..), normalizeCompilePurpose
-  , PipelineResult, prBindingFacts, BindingFacts, bindingGroupCount, bindingHasIO, bindingHasName, prHscEnv, prInjectedSessionInterfaces, prProducedSessionInterfaces
+  , PipelineResult, prBindingFacts, BindingFacts, bindingGroupCount, bindingHasIO, bindingHasName, prHscEnv, prShippedSources, prInjectedSessionInterfaces, prProducedSessionInterfaces
   , prCanonicalInterfaceAdmissions, prCapturedType, prCheckedBinderPins, prResultType, prWarnings, prWarningDiagnostics
   , prTargetRdrEnv, prTargetTcGblEnv
   , generatedScaffoldRecipe
@@ -46,14 +46,14 @@ module Tidepool.GhcPipeline
   , WorldCellRefusal(..)
   , WorldCellStageIdentity(..), encodeWorldCellStageIdentity, worldProductContextDigest
   , WorldProductIdentity, worldProductIdentityDigests, worldProductStageIdentity, compiledWorldProductIdentity
-  , materializeWorldSources, worldMaterializationCharge, retainWorldMaterialization, releaseWorldMaterialization
+  , WorldMaterialization, worldMaterializationSources, materializeWorldSources, worldMaterializationCharge, retainWorldMaterialization, releaseWorldMaterialization
   , worldMaterializationOwners, emitWorldAcquisitionRejection
   , CompletedCompilerResult, completedCompilerResult, completedCompilerRecovery, completedCompilerGuard
   , PendingRecoveryPublication, ClaimedRecoveryPublication, completedCompilerPublication
   , claimRecoveryTerminal
   , claimRecoveryPublication, publishRecoveryPublication, publishCompilerOnlyRecovery, publishCompilerOnlyPreparation
   , completedCompilerWorldCompletion, completedCompilerWorldStage, CompiledWorldStage, acquireCompiledWorldSourceBody, compiledWorldFinalizations, withCompiledWorldStage, withCompiledWorldStageRecovery, withCompiledWorldInputs, withCompiledWorldNativeCoordinates, inheritCompiledWorldCanonicalRecovery, requireSameCompiledWorldStage, finishCompiledWorldStage, compiledWorldStageCompletion, WorldCompilerCompletion, worldCompilerCompletionInputs, worldCompilerCompletionDependencies, worldCompilerCompletionPlannedDeclaration, requireWorldProductPredecessor, requireWorldProductInputs
-  , WorldCellInputs, worldCellSingleExecutableStage, worldCellDependencyBasis, worldCellRetainedGenerations, worldCellCompilerInputReferences, worldCellSourceSnapshot, worldCellSourceImportRoles, worldCellExactImports, worldCellSourceSelection, worldCellSourceRootAliases, worldCellTypeInterfaces, worldCellSelectedInterfaces
+  , WorldCellInputs, worldCellSingleExecutableStage, worldCellDependencyBasis, worldCellRetainedGenerations, worldCellCompilerInputReferences, worldCellSourceSnapshot, worldCellSourceImportRoles, worldCellExactImports, worldCellSourceSelection, worldCellSources, worldCellTypeInterfaces, worldCellSelectedInterfaces
   , WorldCellInputReference, encodeWorldCellInputReference, worldCellInputReferenceBinding, selectWorldCellExecutionInputReferences
   , PendingWorldDependencies
   , CompilerScopeRunner, withResidentCompilerScopes
@@ -83,8 +83,6 @@ import GHC.Driver.Pipeline.Execute (runPhase)
 import GHC.Driver.Pipeline.Phases (TPhase(..), PhaseHook(..))
 import GHC.Driver.Hooks (Hooks, hscCompileCoreExprHook, hscFrontendHook, runPhaseHook, runMetaHook)
 import GHC.Data.StringBuffer (stringToStringBuffer, hGetStringBuffer)
-import GHC.Data.OsPath (unsafeEncodeUtf)
-import qualified GHC.Data.StringBuffer as Buffer
 import qualified GHC.Data.Maybe as MaybeErr
 import GHC.Driver.Backend (backendGeneratesCode, backendWritesFiles, backendCanReuseLoadedCode)
 import GHC.Driver.Env (hscUpdateFlags, hscUpdateHPT, hsc_HPT, hsc_home_unit, runHsc')
@@ -98,7 +96,6 @@ import GHC.Driver.Config.Diagnostic (initDiagOpts, initPrintConfig)
 import GHC.Driver.Errors (printOrThrowDiagnostics)
 import GHC.Iface.Load (loadInterface, WhereFrom(..))
 import GHC.Rename.Names (renameRawPkgQual)
-import GHC.Types.PkgQual (RawPkgQual(..))
 import GHC.Driver.Make (load', ModIfaceCache, newIfaceCache, filterModIfaceCache, addHmiToCache)
 import qualified GHC.Linker.Loader as Linker
 import GHC.Linker.Types (Linkable(..), linkableObjs, linkableLibs)
@@ -116,16 +113,16 @@ import GHC.Iface.Recomp (MaybeValidated(..), checkOldIface)
 import GHC.Unit.Finder (initFinderCache)
 import GHC.Unit.Module.ModIface (set_mi_extra_decls, mi_iface_hash)
 import GHC.Unit.Module.Deps (imp_mods)
-import GHC.Unit.Finder (FindResult(..), findImportedModule, mkHomeModLocation)
-import GHC.Driver.Config.Finder (initFinderOpts)
+import GHC.Unit.Finder (FindResult(..), findImportedModule)
 import Codec.CBOR.Encoding qualified as WorldEncoding
+import qualified Tidepool.WorldSources as WS
+import qualified Tidepool.WorldSourceGraph as WG
 import Codec.CBOR.Write (toStrictByteString)
 import GHC.Iface.Tidy (mkBootModDetailsTc)
 import GHC.Types.SourceFile (HscSource(..))
-import GHC.Types.Error (MessageClass(..), mkLocMessage, getMessages, mkMessages, isEmptyMessages, errMsgDiagnostic, errMsgSeverity, unionMessages)
+import GHC.Types.Error (MessageClass(..), mkLocMessage, getMessages, mkMessages, errMsgDiagnostic, errMsgSeverity, unionMessages)
 import GHC.Types.SourceError (SourceError, srcErrorMessages, throwErrors)
-import GHC.Parser.Header (getImports, getOptions)
-import GHC.Parser.Lexer (pExtsBitmap)
+import GHC.Parser.Header (getImports)
 import GHC.Driver.Config.Parser (initParserOpts)
 import GHC.Driver.Errors.Types (GhcMessage(..))
 import GHC.Tc.Errors.Types
@@ -149,10 +146,11 @@ import GHC.Utils.Fingerprint (fingerprintByteString, fingerprint0)
 import GHC.Unit.Module.Graph (mgModSummaries', ModuleGraphNode(..), NodeKey(..), ModNodeKeyWithUid(..), mkNodeKey, nodeDependencies)
 import GHC.Unit.Home (homeUnitAsUnit, homeUnitId, isHomeUnit)
 import GHC.Unit.Env (UnitEnv(..))
+import GHC.Types.PkgQual (RawPkgQual(NoRawPkgQual))
 import GHC.Unit.Types (unitString, unitIdString, stringToUnit, toUnitId, GenWithIsBoot(..), IsBootInterface(..))
 import GHC.Data.Graph.Directed (flattenSCCs)
 import GHC.Driver.Session
-  ( updOptLevel, gopt_set, gopt_unset, xopt, parseDynamicFilePragma, setUnsafeGlobalDynFlags
+  ( updOptLevel, gopt_set, gopt_unset, xopt
   , WarningFlag
       ( Opt_WarnMissingFields
       , Opt_WarnIncompletePatterns
@@ -173,7 +171,6 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Internal as BSI
 import qualified Data.ByteString.Char8 as BS8
 import qualified Crypto.Hash.SHA256 as SHA256
 import Data.Char (digitToInt, ord)
@@ -230,7 +227,7 @@ import Tidepool.Metadata (BindingFacts, bindingGroupCount, bindingHasIO, binding
 import Control.Concurrent (myThreadId)
 import Control.Exception
   ( Exception, SomeException, SomeAsyncException, fromException, finally, onException, bracket, mask, mask_, try, catch, throw, throwIO, IOException, evaluate )
-import Data.Maybe (fromMaybe, isJust, isNothing, catMaybes, mapMaybe, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, catMaybes, mapMaybe)
 import Data.Bits ((.|.))
 import Data.List (find, isInfixOf, isPrefixOf, nub, nubBy, sort, sortOn, intercalate, foldl')
 import Data.Containers.ListUtils (nubOrd)
@@ -346,10 +343,10 @@ import Tidepool.RetainedUnfoldings
   , installRetainedUnfoldingsPlugin
   , scopeRetainedModuleGraph, scopeRetainedSummaryHscEnv )
 import Tidepool.DependencyEvidence
-  ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..), DependencyCandidate(LiteralCandidate)
+  ( DependencyEvidence(..), DependencySource(..), DependencyResolution(..)
   , DependencyModule(..), DependencyImport(..), DependencyQualifier(..), ProductAvailability(..)
   , captureDependencySearchPath, dependencyCandidates, dependencyResolutionCandidates, revalidateDependencyResolutions
-  , renderDependencyQualifier, sourceEvidenceWithFingerprint, selectedFreshHomeRequirements, revalidateDependencyEvidence )
+  , renderDependencyQualifier, sourceEvidenceWithFingerprint, selectedFreshHomeRequirements, revalidateDependencySources )
 import Tidepool.ExactHydration.Phase.Internal
 import Tidepool.ExactHydration
   ( parseCapturedGeneratedImports, OriginalInterfaceArtifacts, originalInterfaceSha256, ExactIfaceArtifact(..), depanalSourceModules, PackageFinderFacts, newPackageFinderFacts, forkExactContextWithPackageFacts, retainClosedHomeContext, hydrateInterfaceInputs, hydrateInterfaceInputsForPhase, hydrateInterfaceInputsWithPriorForPhase, restoreCompletedInterfaceInputsForPhase, restoreHydratedInterfacePhase, bindHydratedInterfacePhase, bindAndMergeHydratedInterfacePhases, retainPhaseSelectedInterfaceInputs, installCompletedInterfaceInputsForPhase, advancePhaseHomeAuthority, advancePhaseAuthorityEnvironment, admitInjectedSessionPhase, hydratedExactEnvironment, hydratedExactInputs, hydratedExactInterfaces, hydratedOrdinaryInterfaces, restoreHydratedInterfaceEnvironment, hydratedInterfaceProduct, HydratedExactInterfaces, HydratedInterfaceClosure, emptyHydratedInterfaceClosure, hydratedClosureAsCapturedInputs, closureSelectionInputs, hydratedInterfaceProducts, selectHydratedInterfaceInputs, mergeHydratedInterfaceClosures, hydrateInterfaceInputsWithPrior, InterfaceInputFailure(..), PhaseHomeOperation(..), PhaseHomeConflictReason(..), phaseHomeMetadata, CapturedInterfaceInputs, capturedInterfaceInputs, captureCompletedInterfaceInputs, selectCapturedInterfaceInputs, selectCapturedInterfaceOwners, mergeCapturedInterfaceInputs, capturedSessionInterfaceFor, verifiedInterfaceProducts, verifiedExactInterface, verifiedExactInterfaceBody, exactInterfaceSummary, serializeOriginalInterface, exactHomeInstancesFor
@@ -369,7 +366,7 @@ import Tidepool.ExactHydration
 import Tidepool.TurnSource (importRenderingSource, ImportOrigin(..))
 import Tidepool.ImportAdmission (ExactCompilation, compilationScope, compilationExactImports, IssuedSourceImports, sourceImportsSnapshot, sourceImportsHomeRoles, writeCheckedExactCompilation)
 import Tidepool.ImportAdmission.Internal
-  ( ExactCompilation(..), CapturedImportAdmission(..), ImportAdmissionContext(..)
+  ( ExactCompilation(..), CapturedImportAdmission(..), OrdinaryImportSource(..), ImportAdmissionContext(..)
   , ImportAttempt(..), ScopedImportAdmission(..), ResolvedImportAdmission(..), MatchedImportDriver(..), ImportDriverOccurrence(..)
   , ResolvedImportOccurrence(..), PreparedImportAdmission(..), CompletedImportAdmission(..)
   , CompletedFiniteImportAdmission(..), CompletedWorldImportAdmission(..), WorldImportCompletionIdentity(..), IssuedSourceImports(..) )
@@ -380,7 +377,7 @@ import Tidepool.ImportSyntax.Internal
   ( LocatedImport(..), ImportOccurrenceId(..), DriverImportSyntax(..)
   , ImportOccurrenceRoot(..), importOccurrenceRoot, rootImportId, sameImportSourcePolicy )
 import Tidepool.ExactScope
-  ( ExactScope , scopeManifestPath, scopeProducerSha256, scopeLexical, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes, scopeSourceSelectedOwners, scopeCompletedSourceOriginals, scopeInterfaces, scopeInterfaceEvidence, ExactScopePurpose(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), revalidateSourceSelectedOriginals, extendSourceSelectedOriginals, readExactScope, validateExactScopeEnvironment, scopeInterfaceBytes, scopeOriginalBytes, readScopedInterfaceClosure, scopeValueInterfaces
+  ( ExactScope , scopeManifestPath, scopeProducerSha256, scopeLexical, scopeExecutionGraphs, scopeExecutionOwners, scopePurpose, scopeRequestTypes, scopeSourceSelectedOwners, scopeCompletedSourceOriginals, scopeInterfaces, scopeInterfaceEvidence, ExactScopePurpose(..), ExactProduct(..), ExactOriginalGroup(..), SourceSelectedOriginals(..), extendSourceSelectedOriginals, readExactScope, validateExactScopeEnvironment, scopeInterfaceBytes, scopeOriginalBytes, readScopedInterfaceClosure, scopeValueInterfaces
   , scopeAvailableOriginalProducts
   , ExactInputOwner, newExactInputOwner, readExactScopeWithOwner, validateExactScopeRequest
   , WorldInputReader, newWorldInputReader, worldIfaceDecoder
@@ -401,7 +398,7 @@ import Tidepool.ExactScope
   , scopeIncludePaths
   , scopeExecutionNativeOwners, ExactInterfaceEvidence(..), CanonicalOrigin(..), canonicalOrigin, normalizeInterfaceEvidence )
 import Tidepool.ExactScope
-  ( CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureSourceOriginals, canonicalInterfaceInput, scopeCanonicalInterfaces
+  ( ShippedSources(..), CanonicalInterfaceProof, CanonicalInterfaceAdmission(..), captureSourceOriginals, canonicalInterfaceInput, scopeCanonicalInterfaces
   , scopeSourceOriginalInterfaces, admittedInterfaceRequirements
   , validateCandidateCanonicalInterfaceProof, validateCandidateNativeCensus, captureCanonicalProofs, CanonicalInterfaceUse(..), canonicalProofInterfaceBytes, revalidateCanonicalProofInputs
   , canonicalCertificateSha256, scopeModuleInterfaceProofs, canonicalSourceSha256, canonicalSourceImports, isSourceOriginal )
@@ -446,7 +443,7 @@ data PipelineSelection result where
 
 -- The Session owner emits and hydrates all captures as one private batch. The
 -- returned actual globals replace earlier capture parameters before simplify.
-type TypedSegmentPreparation = HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission
+type TypedSegmentPreparation = ShippedSources -> HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission
   -> PendingTypedSegment -> IO (HscEnv, [(Id,Id)], [CapturedSessionInterface])
 
 data PreparedSegmentProductsResult = PreparedSegmentProductsResult
@@ -473,6 +470,7 @@ data PreparedModuleCompletionInputs = PreparedModuleCompletionInputs
   , completionCanonicalInterfaces :: Map.Map (String,String) CanonicalInterfaceAdmission
   , completionAcquiredCanonicalOriginals :: Map.Map Module AdmittedFinalizedOriginal
   , completionJsonSourceOrigins :: Maybe JsonSourceOrigins
+  , completionShippedSources :: !ShippedSources
   }
 
 data PreparedModuleObserver = PreparedModuleObserver
@@ -854,6 +852,7 @@ dependencyExchangeFor _ = Nothing
 data PipelineResult = PipelineResult
   { ownedPrBindingFacts :: !BindingFacts
   , ownedPrHscEnv :: HscEnv
+  , ownedPrShippedSources :: !ShippedSources
   -- | Actual thin-interface bytes selected by session injection.
   -- These authorize type-dependency seals, not source or native products.
   , ownedPrInjectedSessionInterfaces :: [CapturedSessionInterface]
@@ -900,6 +899,9 @@ prBindingFacts = ownedPrBindingFacts
 
 prHscEnv :: PipelineResult -> HscEnv
 prHscEnv = ownedPrHscEnv
+
+prShippedSources :: PipelineResult -> ShippedSources
+prShippedSources = ownedPrShippedSources
 
 prInjectedSessionInterfaces :: PipelineResult -> [CapturedSessionInterface]
 prInjectedSessionInterfaces = ownedPrInjectedSessionInterfaces
@@ -1222,15 +1224,30 @@ rejectedCellInstances recipe authority failure = nub
       , nameUnique (fi_fam instance') == repTyConKey, ty <- fi_tys instance']
     rejectedTypes _ = []
 
+-- A public World target must already belong to the admitted namespace.
+-- Failure to find its label cannot turn it into a physical file request.
+capturedImportRoot :: PipelineVariant -> FilePath -> IO (Maybe WS.WorldSource)
+capturedImportRoot variant path = case (pvImportCapture variant,pvWorldNamespace variant) of
+  (OrdinaryRootImports,Just headers) ->
+    case WS.lookupSource (worldNamespace headers) path of
+      Just source | captured && WS.sourceLabel source == path -> pure (Just source)
+      _ -> throwIO WorldQueryCorrupt
+  _ | captured -> throwIO WorldCellCorrupt
+    | otherwise -> pure Nothing
+  where captured = capturedSource variant path
+
 -- | Select the target identity issued by the source downsweep. Source paths
 -- distinguish the requested module from its dependencies; header spelling,
 -- CPP and the implicit Main owner remain GHC's decisions.
-targetModuleFor :: ModuleGraph -> FilePath -> IO Module
-targetModuleFor graph path = do
-  requested <- canonicalizePath path
+targetModuleFor :: PipelineVariant -> ModuleGraph -> FilePath -> IO Module
+targetModuleFor variant graph path = do
+  captured <- capturedImportRoot variant path
+  requested <- maybe (canonicalizePath path) (pure . WS.sourceLabel) captured
   matches <- filterM (\summary -> case ml_hs_file (ms_location summary) of
     Nothing -> pure False
-    Just source -> (== requested) <$> canonicalizePath source)
+    Just source
+      | isJust captured || capturedSource variant source -> pure (path == source)
+      | otherwise -> (== requested) <$> canonicalizePath source)
     [summary | ModuleNode _ summary <- mgModSummaries' graph
       , ms_hsc_src summary == HsSrcFile]
   case matches of
@@ -1323,7 +1340,10 @@ pvGeneratedScaffold variant = case pvImportCapture variant of
 
 -- Fresh SOURCE observations precede any interface-backed Finder entries.
 -- Constructors stay with the adapters that own actual GHC/source admission.
-data SourceGraphObservation = SourceGraphObservation ModuleGraph DependencyEvidence
+data SourceInputs = DiskInputs | HeldInputs !WS.WorldSources !(Maybe FilePath)
+
+-- Only the issued generated file can change within a held graph.
+data SourceGraphObservation = SourceGraphObservation ModuleGraph DependencyEvidence [DependencySource]
 
 data InterfaceInstallationFailure
   = InterfaceSourceObservationIncomplete
@@ -1333,16 +1353,19 @@ data InterfaceInstallationFailure
   deriving Show
 instance Exception InterfaceInstallationFailure
 
-observeSourceGraph :: HscEnv -> ModuleGraph -> IO SourceGraphObservation
-observeSourceGraph environment graph = do
-  captured <- captureDependencySources graph
+observeSourceGraph :: SourceInputs -> HscEnv -> ModuleGraph -> IO SourceGraphObservation
+observeSourceGraph inputs environment graph = do
+  captured <- captureDependencySources inputs graph
   unless (snd captured) (throwIO InterfaceSourceObservationIncomplete)
-  evidence <- dependencyEvidenceFor environment captured graph []
-  pure (SourceGraphObservation graph evidence)
+  evidence <- dependencyEvidenceFor inputs environment captured graph []
+  let mutable = case inputs of
+        DiskInputs -> dependencySources evidence
+        HeldInputs _ generated -> filter ((== generated) . Just . dependencySourcePath) (dependencySources evidence)
+  pure (SourceGraphObservation graph evidence mutable)
 
 requireSourceObservation :: SourceGraphObservation -> ModuleGraph -> IO ()
-requireSourceObservation (SourceGraphObservation graph evidence) phase = do
-  unchanged <- revalidateDependencyEvidence evidence
+requireSourceObservation (SourceGraphObservation graph _ mutable) phase = do
+  unchanged <- revalidateDependencySources mutable
   unless unchanged (throwIO InterfaceSourceObservationChanged)
   let sourceKey summary = (ms_mod summary,ms_hsc_src summary)
       observed = Map.fromList [(sourceKey summary,summary)
@@ -1442,16 +1465,12 @@ data PipelineVariant = PipelineVariant
   , pvPurpose :: CompilePurpose
     -- ^ Original request purpose, shared by all compile variants.
   , pvExactScope :: Maybe ExactScope
-  , pvCapturedSourcePaths :: Set.Set FilePath
-    -- ^ Exact World materialization members require their captured downsweep buffer.
-  , pvWorldOnly :: Bool
+  , pvSourceRoute :: SourceRoute
   , pvWorldOriginalBindings :: Map.Map Name SymbolIdentity
   , pvWorldCompletedDependencies :: Maybe WorldPrivateCompletion
   , pvDependencyBasis :: Maybe CompilerDependencyBasis
   , pvWorldOperand :: Maybe WorldCellOperandInputs
     -- ^ Operation-local exact input; never a sealed reusable SOURCE owner.
-  , pvWorldSources :: Maybe WorldSourceInputBasis
-    -- ^ Admitted immutable declaration owners, independent of live values.
   , pvHostBindingTypeInputs :: Maybe WorldSourceInputBasis -> IO [WorldTypeClosureEntry]
     -- ^ This operation's selected TYPE inputs, resolved before the target callback.
   , pvCompilerProducer :: Maybe CompilerProducerIdentity
@@ -1465,6 +1484,27 @@ data PipelineVariant = PipelineVariant
   , pvGeneratedInstanceCheck :: Maybe GeneratedInstanceRecipe
   , pvTransformParsed :: Maybe WorldSourceInputBasis -> Map.Map (String,String) CanonicalInterfaceAdmission -> ModuleName -> HscEnv -> ModSummary -> NativeParsedModule -> IO NativeParsedModule
   }
+
+-- Only a held route has a source namespace. The cell route additionally
+-- owns its lexical inputs and the single place to issue a selected receipt.
+data SourceRoute = FilesystemRoute | PublicRoute !WorldSourceHeaders | CellRoute !WorldSourceInputBasis
+
+pvWorldNamespace :: PipelineVariant -> Maybe WorldSourceHeaders
+pvWorldNamespace variant = case pvSourceRoute variant of
+  FilesystemRoute -> Nothing
+  PublicRoute sources -> Just sources
+  CellRoute inputs -> Just (wsibSourceHeaders inputs)
+
+pvWorldSources :: PipelineVariant -> Maybe WorldSourceInputBasis
+pvWorldSources variant = case pvSourceRoute variant of
+  CellRoute inputs -> Just inputs
+  _ -> Nothing
+
+isWorldCell :: PipelineVariant -> Bool
+isWorldCell = isJust . pvWorldSources
+
+capturedSource :: PipelineVariant -> FilePath -> Bool
+capturedSource variant path = isJust (pvWorldNamespace variant >>= \h -> WS.lookupSource (worldNamespace h) path)
 
 -- Operation-local source admission reuses the actual held facts. Only its
 -- explicit selected-source receipt leaves the compile; no callback owns a world.
@@ -1552,7 +1592,7 @@ worldVirtualImportGraph = worldLexicalImportGraph . filter (\case
 -- nodes. Only source-less rows receive captured interface views in Finder.
 projectWorldLexicalGraph :: SourceGraphObservation -> ModuleGraph -> [WorldLexicalImport] -> CheckedValueImportAuthority -> HscEnv
   -> Either String (HscEnv,[(ExactIfaceArtifact,[(String,String)])])
-projectWorldLexicalGraph (SourceGraphObservation observedGraph _) sourceGraph lexical checked environment = do
+projectWorldLexicalGraph (SourceGraphObservation observedGraph _ _) sourceGraph lexical checked environment = do
   let qualified = [value | WorldQualifiedSourceLexicalImports value <- lexical]
       physicalRows = concat [rows | WorldQualifiedSourceImports _ _ rows <- qualified]
       physicalOwners = Set.fromList [mkModule (stringToUnit (exactUnit artifact)) (mkModuleName (exactModule artifact))
@@ -1609,18 +1649,19 @@ projectWorldLexicalGraph (SourceGraphObservation observedGraph _) sourceGraph le
     _ -> Right node
   pure (selected {hsc_mod_graph=mkModuleGraph nodes},worldVirtualImportGraph lexical)
 
-readWorldImportBasis :: WorldInputReader -> HscEnv -> WorldInputFacts
+readWorldImportBasis :: WorldSourceHeaders -> WorldInputReader -> HscEnv -> WorldInputFacts
   -> [VerifiedWorldDeclarationSurface] -> [ImportIntent] -> ParsedModuleDemand -> IO WorldImportStageInputs
 readWorldImportBasis = readWorldImportBasisWithRoots Set.empty
 
-readWorldImportBasisWithRoots :: Set.Set (String,String) -> WorldInputReader -> HscEnv -> WorldInputFacts
+readWorldImportBasisWithRoots :: Set.Set (String,String) -> WorldSourceHeaders -> WorldInputReader -> HscEnv -> WorldInputFacts
   -> [VerifiedWorldDeclarationSurface] -> [ImportIntent] -> ParsedModuleDemand -> IO WorldImportStageInputs
-readWorldImportBasisWithRoots graphDemandedRoots owner environment facts declarations intents parsed = do
+readWorldImportBasisWithRoots graphDemandedRoots headers owner environment facts declarations intents parsed = do
   -- Exact TYPE hydration registers source-less locations in its Finder. Source
   -- presence must instead be observed under the actual captured search roots;
   -- the subsequent canonical validator checks bytes, imports and package facts.
   finder <- initFinderCache
-  let sourceEnvironment = environment {hsc_FC=finder}
+  sourceEnvironment <- WG.installWorldFinder (worldGraph "world.cell.source_headers_" headers)
+    environment {hsc_FC=finder}
   forM_ (moduleImportRequests parsed) $ \(name,raw,boot) -> do
     let qualifier = renameRawPkgQual (hsc_unit_env environment) name raw
         home = homeUnitId (hsc_home_unit environment)
@@ -1802,7 +1843,7 @@ readWorldImportBasisWithRoots graphDemandedRoots owner environment facts declara
 worldImportEntries :: WorldImportBasis -> [WorldTypeClosureEntry]
 worldImportEntries = Map.elems . worldImportTypeInputs
 
-qualifyWorldImportSources :: IORef HydratedInterfaceClosure -> Maybe WorldSourceHeaders -> Maybe ModuleGraph
+qualifyWorldImportSources :: IORef HydratedInterfaceClosure -> WorldSourceHeaders -> Maybe ModuleGraph
   -> WorldImportBasis -> Ghc WorldImportBasis
 qualifyWorldImportSources accumulated headers actual initial = do
   reached <- either (liftIO . throwIO . WorldInputsFailure WorldInputsCorrupt) pure
@@ -1851,11 +1892,11 @@ qualifyWorldImportSources accumulated headers actual initial = do
 -- Complete their selected physical parents after downsweep, using the same
 -- captured TYPE and source classifier as the initial basis. Prior candidate
 -- classifications remain authoritative when the graph reaches them again.
-completeWorldImportBasis :: IORef HydratedInterfaceClosure -> WorldInputReader -> HscEnv
+completeWorldImportBasis :: WorldSourceHeaders -> IORef HydratedInterfaceClosure -> WorldInputReader -> HscEnv
   -> WorldInputFacts -> [VerifiedWorldDeclarationSurface] -> [ImportIntent]
   -> ParsedModuleDemand -> WorldImportBasis -> HydratedExactInterfaces -> ModuleGraph
   -> Ghc (WorldImportBasis, HydratedExactInterfaces)
-completeWorldImportBasis accumulated owner sourceEnvironment facts declaration intents parsed initial initialHydrated graph = do
+completeWorldImportBasis headers accumulated owner sourceEnvironment facts declaration intents parsed initial initialHydrated graph = do
   let home = homeUnitId (hsc_home_unit sourceEnvironment)
       graphRoots = Set.fromList
         [ (unitString home,moduleNameString (unLoc name))
@@ -1868,7 +1909,7 @@ completeWorldImportBasis accumulated owner sourceEnvironment facts declaration i
       newRoots = Set.filter (worldHasSelectedPrimary facts) graphRoots
         `Set.difference` Map.keysSet (worldImportCandidates initial)
   expanded <- if Set.null newRoots then pure initial else do
-    discovered <- liftIO (readWorldImportBasisWithRoots newRoots owner sourceEnvironment
+    discovered <- liftIO (readWorldImportBasisWithRoots newRoots headers owner sourceEnvironment
       facts declaration intents parsed)
     entries <- either (liftIO . throwIO . WorldInputsFailure WorldInputsCorrupt) pure
       (mergeWorldTypeInputs [] [worldImportTypeInputs initial,stageImportTypeInputs discovered])
@@ -1876,9 +1917,13 @@ completeWorldImportBasis accumulated owner sourceEnvironment facts declaration i
       (mergeWorldImportCandidates (worldImportCandidates initial)
         (Map.map pendingWorldImportCandidate (stageImportCandidates discovered)))
     pure initial {worldImportTypeInputs=entries,worldImportCandidates=candidates}
-  completed <- qualifyWorldImportSources accumulated Nothing (Just graph) expanded
+  completed <- qualifyWorldImportSources accumulated headers (Just graph) expanded
   if Set.null newRoots && length (worldImportValidatedSources completed) == length (worldImportValidatedSources initial)
-    then pure (completed,initialHydrated)
+    then do
+      -- Hydration predates driver discovery. Keep the selected TYPE inputs
+      -- in the environment that now owns the closed Finder and source graph.
+      restored <- liftIO (restoreHydratedInterfaceEnvironment initialHydrated sourceEnvironment)
+      pure (completed,restored)
     else do
       current <- getSession
       private <- liftIO (readIORef accumulated)
@@ -1976,8 +2021,8 @@ projectWorldImportBasis actual basis = do
       | not (Set.null batchKeys)]
   pure (declarations ++ sourceless ++ concat physical)
 
-worldQualifiedSourceGraph :: WorldImportBasis -> ModuleGraph -> IO ModuleGraph
-worldQualifiedSourceGraph basis actual = do
+worldQualifiedSourceGraph :: WS.WorldSources -> WorldImportBasis -> ModuleGraph -> IO ModuleGraph
+worldQualifiedSourceGraph sources basis actual = do
   lexical <- either (throwIO . WorldInputsFailure WorldInputsCorrupt) pure
     (worldImportBasisLexicalFor actual basis)
   timing <- readTimingEnabled
@@ -1985,8 +2030,7 @@ worldQualifiedSourceGraph basis actual = do
     [length rows | WorldQualifiedSourceLexicalImports (WorldQualifiedSourceImports _ _ rows) <- lexical]))
   let qualified = [(graph,evidence) | WorldQualifiedSourceLexicalImports (WorldQualifiedSourceImports graph evidence _) <- lexical]
   forM_ qualified $ \(_,evidence) -> do
-    unchanged <- revalidateDependencyEvidence evidence
-    unless unchanged (throwIO WorldCellUnavailable)
+    unless (WS.verifySources sources (dependencySources evidence) == Right ()) (throwIO WorldCellUnavailable)
   let current = mgModSummaries' actual
       key summary = (ms_mod summary,ms_hsc_src summary)
       initial = Map.fromList [(key summary,summary) | ModuleNode _ summary <- current]
@@ -2003,10 +2047,10 @@ worldQualifiedSourceGraph basis actual = do
   (_,selected) <- foldM insert (initial,[]) additional
   pure (mkModuleGraph (current ++ selected))
 
-observeCompletedWorldSourceGraph :: WorldImportBasis -> HscEnv -> ModuleGraph -> IO SourceGraphObservation
-observeCompletedWorldSourceGraph basis environment schedulingGraph = do
-  reached <- worldQualifiedSourceGraph basis schedulingGraph
-  observeSourceGraph environment reached
+observeCompletedWorldSourceGraph :: WS.WorldSources -> FilePath -> WorldImportBasis -> HscEnv -> ModuleGraph -> IO SourceGraphObservation
+observeCompletedWorldSourceGraph sources path basis environment schedulingGraph = do
+  reached <- worldQualifiedSourceGraph sources basis schedulingGraph
+  observeSourceGraph (HeldInputs sources (Just path)) environment reached
 
 accumulateHydratedInterfaces :: IORef HydratedInterfaceClosure -> HydratedInterfaceClosure -> IO ()
 accumulateHydratedInterfaces reference addition = do
@@ -2035,7 +2079,7 @@ restoreWorldImportBasis views observation previous checkedValues basis environme
 
 worldImportBasisLexicalInputs :: SourceGraphObservation -> CheckedValueImportAuthority -> WorldImportBasis
   -> HscEnv -> IO LexicalInstallInputs
-worldImportBasisLexicalInputs observation@(SourceGraphObservation observedGraph _) checkedValues basis environment = do
+worldImportBasisLexicalInputs observation@(SourceGraphObservation observedGraph _ _) checkedValues basis environment = do
   lexical <- either (throwIO . WorldInputsFailure WorldInputsCorrupt) pure
     (worldImportBasisLexicalFor observedGraph basis)
   let graph = worldVirtualImportGraph lexical
@@ -2318,37 +2362,29 @@ data HeldCompilerWorld = HeldCompilerWorld WorldInputFacts IssuedWorldRealizatio
 -- after the fresh executor and phase checks have succeeded.
 data HeldWorldQueryBinding = HeldWorldQueryBinding !String !IssuedWorldRealization
 
-data WorldHomeSource = WorldHomeSource Int FilePath FilePath BS.ByteString
-
--- One raw logical header per selected physical file, scoped to its backing.
--- Never retain a ModSummary, output paths, a resolved package or an HscEnv.
--- Physical path and owner determine the logical filename. The lexer bitmap
--- and implicit Prelude bit determine the grammar under this worker's compiler.
-data WorldHeaderInput = WorldHeaderInput !Module !Word64 !Bool deriving Eq
-data WorldSourceHeader = WorldSourceHeader !WorldHeaderInput
-  ![(RawPkgQual, Located ModuleName)] ![(RawPkgQual, Located ModuleName)]
-  !(Maybe WorldPhysicalHeader)
--- Physical spans precede the logical parser-coordinate rewrite. GHC owns
--- both sets of spans. The two ordered import lists are checked at admission.
-data WorldPhysicalHeader = WorldPhysicalHeader !WorldDependencyPolicy !Fingerprint !Bool
-  ![SrcSpan] ![SrcSpan] ![Located String]
-type WorldHeaderTable = IORef (Map.Map FilePath WorldSourceHeader)
-data WorldSourceHeaders = WorldSourceHeaders !CapturedWorldSources !(Map.Map FilePath WorldHomeSource) !WorldHeaderTable
-  !(Maybe WorldSupportAttempt) !(Maybe WorldPhysicalSweep)
+data WorldSourceHeaders = WorldSourceHeaders
+  { worldNamespace :: !WS.WorldSources
+  , worldHeaderTable :: !(Maybe WG.WorldSourceHeaders)
+  , worldSupportAttempt :: !(Maybe WorldSupportAttempt)
+  , worldHeaderPolicy :: !WorldDependencyPolicy
+  }
 
 -- Detached topology only. Summaries, Finder entries, HPT selection, physical
 -- witnesses and the generated target belong to the current attempt.
 data WorldSupportNode = WorldSupportNode !Module !FilePath !Fingerprint ![ModuleName]
-data WorldSupportPlan = WorldSupportPlan !WorldDependencyPolicy ![FilePath] ![WorldSupportNode]
+data WorldSupportPlan = WorldSupportPlan !WorldDependencyPolicy ![WorldSupportNode]
 data WorldSupportAttempt = WorldSupportAttempt ![ModuleName] !(Maybe WorldSupportPlan) !(IORef (Maybe WorldSupportPlan))
 
--- Per-operation FileArgs observations distinguish GHC's own cache hits
--- from fallback, including warnings that must be re-issued on every load.
-data WorldPhysicalSweep = WorldPhysicalSweep !WorldDependencyPolicy ![FilePath] !(IORef (Map.Map FilePath Bool))
+data WorldMaterialization = WorldMaterialization
+  { worldMaterializationKey :: !FilePath
+  , worldProductDirectory :: !FilePath
+  , worldMaterializationSources :: !WS.WorldSources
+  , worldSourceHints :: !(Set.Set String)
+  , worldBackingLease :: !WorldBackingLease
+  , worldBackingHeaders :: !WG.WorldSourceHeaders
+  }
 
-data WorldMaterialization = WorldMaterialization FilePath FilePath [FilePath]
-  (Map.Map ModuleName WorldHomeSource) (Map.Map FilePath WorldHomeSource) (Set.Set String) !Integer !Int WorldBackingLease !WorldHeaderTable
-data WorldPreparedModules = WorldPreparedModules HomePackageTable (Map.Map Module WorldHomeSource)
+data WorldPreparedModules = WorldPreparedModules HomePackageTable (Map.Map Module WS.WorldSource)
   (Maybe WorldCompletedDependencies) (Maybe (SegmentDemandScope WorldDemandBinding)) !(Maybe WorldSupportPlan)
 
 type WorldModuleVersions = Map.Map Module (Map.Map MemoSelectionKey (Map.Map MemoValidity CompletedModuleVersion))
@@ -2396,7 +2432,7 @@ data WorldDependencyAdditions = WorldDependencyAdditions
   !WorldModuleVersions !WorldCanonicalRecovery !(Map.Map Module CompletedModuleVersion) !(Maybe WorldSupportPlan)
 
 data WorldDependencyAttempt = WorldDependencyAttempt
-  String IssuedWorldRealization WorldDependencyPolicy (Map.Map FilePath WorldHomeSource)
+  String IssuedWorldRealization WorldDependencyPolicy !WS.WorldSources
   WorldModuleVersions !WorldCanonicalCandidates ModIfaceCache (IORef GutsMemo) (IORef RecoveryWorkspace)
   (IORef CompilerInterpreterState) !PackageRecoveryOwner !PackageRecoveryCheckpoint
 
@@ -2422,15 +2458,15 @@ worldDependencyPolicy universe facts = case universePackageAssociation universe 
           (worldSourceDomainSha256 (worldInputsSources facts)))
   _ -> throwIO WorldCellCorrupt
 
-heldWorldCellFlags :: HscEnv -> FilePath -> [FilePath] -> DynFlags
-heldWorldCellFlags baseEnv directory roots = foldl' gopt_unset ((hsc_dflags baseEnv)
-  {backend=noBackend,ghcLink=NoLink,importPaths=roots,workingDirectory=Nothing
+heldWorldCellFlags :: HscEnv -> FilePath -> DynFlags
+heldWorldCellFlags baseEnv directory = foldl' gopt_unset ((hsc_dflags baseEnv)
+  {backend=noBackend,ghcLink=NoLink,importPaths=[],workingDirectory=Nothing
   ,hiDir=Just directory,objectDir=Just directory,stubDir=Just directory})
   [Opt_WriteInterface,Opt_WriteIfSimplifiedCore,Opt_ByteCode,Opt_ByteCodeAndObjectCode]
 
 beginHeldWorldDependencyAttempt :: Bool -> CompilerUniverse -> HeldCompilerWorld -> Maybe WorldPrivateCompletion -> IO WorldDependencyAttempt
 beginHeldWorldDependencyAttempt timing universe
-    (HeldCompilerWorld facts reference (WorldMaterialization _ _ _ _ paths _ _ _ _ _) preparedRef) private = do
+    (HeldCompilerWorld facts reference (WorldMaterialization {worldMaterializationSources=namespace}) preparedRef) private = do
   policy <- worldDependencyPolicy universe facts
   WorldPreparedModules _ _ completed _ _ <- readIORef preparedRef
   committed <- case completed of
@@ -2456,7 +2492,7 @@ beginHeldWorldDependencyAttempt timing universe
   recoveryRef <- newIORef recovery
   sibling <- committedCanonicalSibling (universeWorlds universe) policy reference
   let candidates = WorldCanonicalCandidates canonicalRecovery sibling
-  pure (WorldDependencyAttempt (worldInputsIdentity facts) reference policy paths versions candidates cache memo recoveryRef (universeInterpreter universe) (universeRecovery universe) checkpoint)
+  pure (WorldDependencyAttempt (worldInputsIdentity facts) reference policy namespace versions candidates cache memo recoveryRef (universeInterpreter universe) (universeRecovery universe) checkpoint)
 
 worldDependencyCycle :: Bool -> WorldDependencyAttempt -> CompilerUniverse -> IORef InterpreterAttemptState -> CycleState
 worldDependencyCycle timing (WorldDependencyAttempt _ _ _ _ versions canonicalRecovery cache memo recoveryRef _ _ checkpoint) universe attempt =
@@ -2474,8 +2510,8 @@ worldDependencyRecovery (WorldDependencyAttempt _ _ _ _ _ _ _ _ recoveryRef _ _ 
 
 stageHeldWorldDependencies :: CompilerExecutor -> WorldDependencyAttempt -> PipelineVariant -> HscEnv -> FilePath -> IO PendingWorldDependencies
 stageHeldWorldDependencies executor
-    (WorldDependencyAttempt identity reference policy paths previous canonicalRecovery _ memo recoveryRef interpreter packageOwner _) variant final path = do
-  target <- targetModuleFor (hsc_mod_graph final) path
+    (WorldDependencyAttempt identity reference policy namespace previous canonicalRecovery _ memo recoveryRef interpreter packageOwner _) variant final path = do
+  target <- targetModuleFor variant (hsc_mod_graph final) path
   recovery <- readIORef recoveryRef
   recoverySnapshot <- freezeRecoverySnapshot recovery
   snapshot <- readIORef memo
@@ -2487,7 +2523,7 @@ stageHeldWorldDependencies executor
         , ms_mod summary /= target
         , not (isReservedSessionModuleName (moduleNameString (ms_mod_name summary)))
         , Just physical <- [normalise <$> ml_hs_file (ms_location summary)]
-        , Just source <- [Map.lookup physical paths]]
+        , Just source <- [WS.lookupSource namespace physical]]
       eligible = Map.fromList
         [(owner,entry) | entry <- Map.elems (admittedSourceMemoSnapshot variant final snapshot)
         , let owner = payloadOwner (gmePayload entry), Map.member owner sourceOwners]
@@ -2515,7 +2551,7 @@ stageHeldWorldDependencies executor
   evictCompilerRecovery recovery (== target)
   _ <- evaluate (Map.size additions)
   support <- case wsibSourceHeaders <$> pvWorldSources variant of
-    Just (WorldSourceHeaders _ _ _ (Just (WorldSupportAttempt _ _ proposal)) _) -> readIORef proposal
+    Just (WorldSourceHeaders _ _ (Just (WorldSupportAttempt _ _ proposal)) _) -> readIORef proposal
     _ -> pure Nothing
   pending <- newIORef (Just (WorldDependencyAdditions additions emptyWorldCanonicalRecovery reusable support))
   pure (PendingWorldDependencies executor identity reference policy canonicalRecovery recovery packageOwner pending)
@@ -2670,14 +2706,14 @@ data WorldBackingState
   | WorldBackingQuarantined
 newtype WorldBackingLease = WorldBackingLease (IORef WorldBackingState)
 -- Live owners and indexed owners have different release boundaries. Only the
--- indexed budget includes both the capture and its materialized directory.
+-- indexed budget charges captured bytes. Each lease owns two scratch nodes.
 data WorldBackingAccounting = WorldBackingAccounting !Int !Int !WorldBackingSize
-data WorldBackingSize = WorldBackingSize !Integer !Int !Integer !Int deriving Eq
+data WorldBackingSize = WorldBackingSize !Integer !Int deriving Eq
 
 indexedBackingCharge :: WorldBackingSize -> (Integer,Int)
-indexedBackingCharge (WorldBackingSize bytes nodes captured files) = (bytes+captured,nodes+files)
+indexedBackingCharge (WorldBackingSize captured files) = (captured,files+scratchNodes)
 
--- Payloads and materialized sources have separate lifetimes. An edited
+-- Payloads and source namespaces have separate lifetimes. An edited
 -- successor has a new payload even when its directory lease is unchanged.
 -- Only authenticated inheritance can put two Worlds under one payload key.
 data CachedCompilerWorld = CachedCompilerWorld !Integer !Integer !Int HeldCompilerWorld
@@ -2689,12 +2725,10 @@ data CompilerWorldCache = CompilerWorldCache
   , compilerWorldRetainedNodes :: !Int
   , compilerWorldPayloadOwners :: !(Map.Map WorldInputPayload Int)
   , compilerWorldBackingAccounts :: Map.Map FilePath WorldBackingAccounting
-  , compilerWorldLiveBackingBytes :: !Integer
-  , compilerWorldLiveBackingNodes :: !Int
   }
 
 emptyCompilerWorldCache :: CompilerWorldCache
-emptyCompilerWorldCache = CompilerWorldCache Map.empty Map.empty 0 0 0 Map.empty Map.empty 0 0
+emptyCompilerWorldCache = CompilerWorldCache Map.empty Map.empty 0 0 0 Map.empty Map.empty
 
 lookupCompilerWorld :: String -> CompilerWorldCache -> Maybe HeldCompilerWorld
 lookupCompilerWorld root cache =
@@ -2704,7 +2738,7 @@ compilerWorldCacheCharge :: CompilerWorldCache -> (Integer,Int)
 compilerWorldCacheCharge cache = (compilerWorldRetainedBytes cache,compilerWorldRetainedNodes cache)
 
 compilerWorldLiveCharge :: CompilerWorldCache -> (Integer,Int)
-compilerWorldLiveCharge cache = (compilerWorldLiveBackingBytes cache,compilerWorldLiveBackingNodes cache)
+compilerWorldLiveCharge cache = (0,scratchNodes * Map.size (compilerWorldBackingAccounts cache))
 
 compilerWorldCharge :: HeldCompilerWorld -> (Integer,Int)
 compilerWorldCharge (HeldCompilerWorld facts _ materialized _) =
@@ -2720,18 +2754,17 @@ worldAdmissionResidency limit world
   | otherwise = WorldRetainedAtAdmission
   where required = fst (compilerWorldCharge world)
 
-worldMaterializationCharge :: WorldMaterialization -> (Integer,Int)
-worldMaterializationCharge (WorldMaterialization _ _ _ _ _ _ copies nodes _ _) = (copies,nodes)
+-- Scratch contains only the lease directory and its product directory.
+scratchNodes :: Int
+scratchNodes = 2
 
-worldMaterializationKey :: WorldMaterialization -> FilePath
-worldMaterializationKey (WorldMaterialization directory _ _ _ _ _ _ _ _ _) = directory
+worldMaterializationCharge :: WorldMaterialization -> (Integer,Int)
+worldMaterializationCharge _ = (0,scratchNodes)
 
 registerWorldBacking :: HeldCompilerWorld -> CompilerWorldCache -> CompilerWorldCache
 registerWorldBacking (HeldCompilerWorld facts _ materialized _) cache = case Map.lookup key (compilerWorldBackingAccounts cache) of
   Nothing -> cache
-    {compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting 1 0 size) (compilerWorldBackingAccounts cache)
-    ,compilerWorldLiveBackingBytes=compilerWorldLiveBackingBytes cache+bytes
-    ,compilerWorldLiveBackingNodes=compilerWorldLiveBackingNodes cache+nodes}
+    {compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting 1 0 size) (compilerWorldBackingAccounts cache)}
   Just (WorldBackingAccounting live resident previous)
     | previous == size -> cache
         {compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting (live+1) resident size)
@@ -2739,23 +2772,20 @@ registerWorldBacking (HeldCompilerWorld facts _ materialized _) cache = case Map
     | otherwise -> throw WorldQueryCorrupt
   where
     key = worldMaterializationKey materialized
-    (bytes,nodes) = worldMaterializationCharge materialized
     (captured,files) = capturedSourceCharge (worldInputCharges facts)
-    size = WorldBackingSize bytes nodes captured files
+    size = WorldBackingSize captured files
 
 -- Called only after one actual lease hold has been released successfully. An
 -- index removal never calls this and cannot report physical backing released.
 releaseWorldBackingAccounting :: WorldMaterialization -> Bool -> CompilerWorldCache -> CompilerWorldCache
 releaseWorldBackingAccounting materialized removed cache =
   case Map.lookup key (compilerWorldBackingAccounts cache) of
-    Just (WorldBackingAccounting live resident size@(WorldBackingSize bytes nodes _ _))
+    Just (WorldBackingAccounting live resident size)
       | live > 1 && not removed -> cache
           {compilerWorldBackingAccounts=Map.insert key (WorldBackingAccounting (live-1) resident size)
             (compilerWorldBackingAccounts cache)}
       | live == 1 && resident == 0 && removed -> cache
-          {compilerWorldBackingAccounts=Map.delete key (compilerWorldBackingAccounts cache)
-          ,compilerWorldLiveBackingBytes=compilerWorldLiveBackingBytes cache-bytes
-          ,compilerWorldLiveBackingNodes=compilerWorldLiveBackingNodes cache-nodes}
+          {compilerWorldBackingAccounts=Map.delete key (compilerWorldBackingAccounts cache)}
     _ -> throw WorldQueryCorrupt
   where key = worldMaterializationKey materialized
 
@@ -2817,14 +2847,14 @@ admitCompilerWorld byteLimit root world@(HeldCompilerWorld facts _ materialized 
           Nothing -> throw WorldQueryCorrupt
 
 retainWorldMaterialization :: WorldMaterialization -> IO ()
-retainWorldMaterialization (WorldMaterialization _ _ _ _ _ _ _ _ (WorldBackingLease lease) _) = mask $ \_ -> do
+retainWorldMaterialization (WorldMaterialization {worldBackingLease=WorldBackingLease lease}) = mask $ \_ -> do
   state <- readIORef lease
   case state of
     WorldBackingLive count | count > 0 -> writeIORef lease (WorldBackingLive (count+1))
     _ -> throwIO WorldCellCorrupt
 
 worldMaterializationOwners :: WorldMaterialization -> IO (Maybe Int)
-worldMaterializationOwners (WorldMaterialization _ _ _ _ _ _ _ _ (WorldBackingLease lease) _) = do
+worldMaterializationOwners (WorldMaterialization {worldBackingLease=WorldBackingLease lease}) = do
   state <- readIORef lease
   pure $ case state of
     WorldBackingLive count -> Just count
@@ -2832,7 +2862,7 @@ worldMaterializationOwners (WorldMaterialization _ _ _ _ _ _ _ _ (WorldBackingLe
     _ -> Nothing
 
 releaseWorldMaterialization :: WorldMaterialization -> IO Bool
-releaseWorldMaterialization (WorldMaterialization directory _ _ _ _ _ _ _ (WorldBackingLease lease) _) = mask $ \restore -> do
+releaseWorldMaterialization (WorldMaterialization {worldMaterializationKey=directory,worldBackingLease=WorldBackingLease lease}) = mask $ \restore -> do
   state <- readIORef lease
   case state of
     WorldBackingLive count | count > 1 -> writeIORef lease (WorldBackingLive (count-1)) >> pure False
@@ -2864,9 +2894,9 @@ retainHeldWorldSuccessor universeRef (HeldCompilerWorld base _ materialized prep
   prepared <- newIORef (WorldPreparedModules table receipts dependencies updatedScope support)
   unless (Map.member (worldMaterializationKey materialized) (compilerWorldBackingAccounts (universeWorlds universe)))
     (throwIO WorldCellCorrupt)
-  let WorldMaterialization directory products roots names paths baseHints bytes nodes lease headers = materialized
+  let baseHints = worldSourceHints materialized
       hints = if worldInputsSamePrimary base facts then baseHints else worldInputsSourceModuleHints facts
-      successorMaterialization = WorldMaterialization directory products roots names paths hints bytes nodes lease headers
+      successorMaterialization = materialized {worldSourceHints=hints}
       successor = HeldCompilerWorld facts reference successorMaterialization prepared
   charged <- evaluate (registerWorldBacking successor (universeWorlds universe))
   next <- evaluate (universe {universeWorlds=charged})
@@ -2917,7 +2947,7 @@ observeCompilerWorld timing universe event root reference world =
   forM_ (universePackageAssociation universe) $ \association -> do
     let limits = exactInputRetentionLimits (universeOriginalInputs universe)
         backing = (\(HeldCompilerWorld _ _ materialized _) -> worldMaterializationCharge materialized) <$> world
-        directory = (\(HeldCompilerWorld _ _ (WorldMaterialization path _ _ _ _ _ _ _ _ _) _) -> path) <$> world
+        directory = (\(HeldCompilerWorld _ _ (WorldMaterialization {worldMaterializationKey=path}) _) -> path) <$> world
     emitWorldRetention timing event root (hexBytes (servicePackageWorkerInstance association)) reference
       (compilerWorldCharge <$> world) backing (compilerWorldCacheCharge (universeWorlds universe))
       (optionalInputByteLimit limits,originalImageCountLimit limits) directory
@@ -2967,200 +2997,128 @@ materializeWorldSourcesWithRelease release parent sources hints publish = mask $
     build directory = do
       let products = directory </> "products"
       createDirectory products
-      roots <- forM (zip [0..] (worldSourceRoots sources)) $ \(ordinal,root) -> do
-        let physicalRoot = directory </> ("root-" ++ show (ordinal :: Int))
-        createDirectory physicalRoot
-        entries <- forM (Map.toAscList (worldSourceFiles root)) $ \(relative,bytes) -> do
-          let physical = physicalRoot </> relative
-          createDirectoryIfMissing True (takeDirectory physical)
-          BS.writeFile physical bytes
-          sha <- evaluate (SHA256.hash bytes)
-          pure (relative,WorldHomeSource ordinal relative physical sha)
-        pure (physicalRoot,entries)
-      let sourceNames entries = Map.fromList
-            [(mkModuleName (map (\c -> if c == pathSeparator then '.' else c) (dropExtension relative)),source)
-            | (relative,source) <- reverse entries, takeExtension relative `elem` [".hs",".lhs"]]
-          names = foldr (Map.union . sourceNames . snd) Map.empty roots
-          paths = Map.fromList [(physical,source) | (_,entries) <- roots
-            , (_,source@(WorldHomeSource _ _ physical _)) <- entries]
-      -- Complete cold indexes before publication, never enumerate passive
-      -- custody on a resident query or select an interface from these hints.
-      let copiedBytes = sum [toInteger (BS.length body)
-            | root <- worldSourceRoots sources, body <- Map.elems (worldSourceFiles root)]
-          sourceDirectories relative = case takeDirectory relative of
-            "." -> []
-            parent -> parent : sourceDirectories parent
-          sourceNodes entries = length entries + 1 + Set.size (Set.fromList
-            [parent | (relative,_) <- entries, parent <- sourceDirectories relative])
-          nodes = 2 + sum [sourceNodes entries | (_,entries) <- roots]
-      _ <- evaluate (Set.size hints + Map.size names + Map.size paths + length roots + nodes)
-      _ <- evaluate copiedBytes
+      let domain = worldSourceDomainSha256 sources
+          label i = "/__tidepool_world__" </> hexBytes domain </> show (i :: Int)
+      namespace <- either fail pure (WS.worldSources domain
+        [(label i,worldSourceFiles root) | (i,root) <- zip [0..] (worldSourceRoots sources)])
       lease <- WorldBackingLease <$> newIORef (WorldBackingLive 1)
-      headers <- newIORef Map.empty
-      evaluate (WorldMaterialization directory products (map fst roots) names paths hints copiedBytes nodes lease headers)
+      headers <- WG.newWorldSourceHeaders
+      evaluate (WorldMaterialization directory products namespace hints lease headers)
 
-worldHeaderBytes :: WorldSourceHeaders -> FilePath -> Maybe BS.ByteString
-worldHeaderBytes (WorldSourceHeaders sources paths _ _ _) physical = do
-  WorldHomeSource ordinal relative _ _ <- Map.lookup physical paths
-  root <- listToMaybe (drop ordinal (worldSourceRoots sources))
-  Map.lookup relative (worldSourceFiles root)
-
--- FileArgs already admitted these exact bytes. Only replay warning-free
--- LANGUAGE flags and known diagnostic suppressions. Keep neither DynFlags nor
--- GHC's post-downsweep codegen and temporary output overrides.
-physicalHeader :: WorldDependencyPolicy -> DynFlags -> ModSummary -> Buffer.StringBuffer
-  -> FilePath -> Maybe WorldPhysicalHeader
-physicalHeader policy flags summary buffer physical = do
-  guard (ms_hsc_src summary == HsSrcFile && takeExtension physical == ".hs"
-    && ms_hspp_file summary == physical && ms_hs_hash summary == Buffer.fingerprintStringBuffer buffer)
-  let (messages,options) = getOptions (initParserOpts flags) buffer physical
-  let replayable option = "-X" `isPrefixOf` option || option `elem`
-        ["-Wno-orphans","-Wno-simplifiable-class-constraints","-Wno-name-shadowing"
-        ,"-Wno-unused-imports","-Wno-missing-fields"]
-  guard (isEmptyMessages messages && all (replayable . unLoc) options)
-  let spans = force . map (getLoc . snd)
-  pure $! WorldPhysicalHeader policy (ms_hs_hash summary) (ms_ghc_prim_import summary)
-    (spans (ms_srcimps summary)) (spans (ms_textual_imps summary)) (force options)
-
--- GHC 9.12 re-runs Finder, checks exclusions and hashes each reached file
--- before accepting an old summary by (unit,path). It refreshes timestamps but
--- keeps the offered location and flags. Build both in this attempt and let
--- depanal derive all graph edges and any backend overrides from scratch.
-offerPhysicalHeaders :: Maybe WorldSourceHeaders -> Ghc (Maybe WorldPhysicalSweep)
-offerPhysicalHeaders basis = do
-  (sweep,seeds) <- replayPhysicalHeaders basis Nothing
-  unless (null seeds) $ do
-    env <- getSession
-    setSession env {hsc_mod_graph=mkModuleGraph seeds}
-  pure sweep
-
-replayPhysicalHeaders :: Maybe WorldSourceHeaders -> Maybe (Set.Set FilePath)
-  -> Ghc (Maybe WorldPhysicalSweep,[ModuleGraphNode])
-replayPhysicalHeaders (Just basis@(WorldSourceHeaders _ _ table _ (Just sweep@(WorldPhysicalSweep policy roots _)))) selected = do
-  env <- getSession
-  let flags = hsc_dflags env
-      resolve span' (qualifier,L _ name) = (renameRawPkgQual (hsc_unit_env env) name qualifier,L span' name)
-      offer (physical,WorldSourceHeader key@(WorldHeaderInput owner _ _) sources ordinary
-          (Just (WorldPhysicalHeader issued fingerprint prim srcSpans ordinarySpans options)))
-        | issued == policy, moduleUnit owner == homeUnitAsUnit (hsc_home_unit env)
-        , Just bytes <- worldHeaderBytes basis physical = do
-            let name = moduleName owner
-                location = mkHomeModLocation (initFinderOpts flags) name (unsafeEncodeUtf physical)
-                local = flags {dumpPrefix=dropExtension physical ++ "."}
-            (effective,unhandled,messages) <- parseDynamicFilePragma local options
-            let current = WorldHeaderInput owner (pExtsBitmap (initParserOpts effective))
-                  (xopt LangExt.ImplicitPrelude effective)
-            pure $ do
-              guard (null unhandled && isEmptyMessages messages && current == key
-                && ml_hs_file location == Just physical)
-              pure (ModuleNode [] ModSummary
-                {ms_mod=owner,ms_hsc_src=HsSrcFile,ms_location=location,ms_hs_hash=fingerprint
-                ,ms_obj_date=Nothing,ms_dyn_obj_date=Nothing,ms_iface_date=Nothing,ms_hie_date=Nothing
-                ,ms_srcimps=zipWith resolve srcSpans sources,ms_textual_imps=zipWith resolve ordinarySpans ordinary
-                ,ms_ghc_prim_import=prim,ms_parsed_mod=Nothing,ms_hspp_file=physical
-                ,ms_hspp_opts=effective,ms_hspp_buf=Just (Buffer.stringBufferFromByteString bytes)})
-      offer _ = pure Nothing
-  seeds <- if null (mgModSummaries' (hsc_mod_graph env)) && importPaths flags == roots
-      && isNothing (workingDirectory flags) && not (gopt Opt_ForceRecomp flags)
-      && not (enableTimeStats flags) && isNothing (ghcHeapSize flags) then do
-    headers <- liftIO (readIORef table)
-    let requested = maybe headers (Map.restrictKeys headers) selected
-    -- parseDynamicFilePragma also sets GHC's global diagnostic flags.
-    liftIO (mapM offer (Map.toList requested) `finally` setUnsafeGlobalDynFlags flags)
-    else pure []
-  pure (Just sweep,catMaybes seeds)
-replayPhysicalHeaders _ _ = pure (Nothing,[])
+worldGraph :: String -> WorldSourceHeaders -> WG.WorldSourceGraph
+worldGraph prefix inputs = WG.WorldSourceGraph
+  { WG.resolveWorldSource = \name boot ->
+      case WS.lookupModule namespace (moduleNameString name) (boot == IsBoot) of
+        WS.Present file -> pure (Just (WS.sourceLabel file,WS.sourceBytes file,WS.sourceFingerprint file))
+        WS.Absent -> pure Nothing
+        WS.Unavailable -> throwIO (WorldInputsFailure WorldInputsUnavailable
+          ("inaccessible World module " ++ moduleNameString name))
+        WS.Outside -> throwIO WorldCellCorrupt
+  , WG.worldSourceCandidates = WS.moduleCandidates namespace . moduleNameString
+  , WG.checkWorldSourceFlags = \path admitted effective -> do
+      when (takeExtension path `elem` [".lhs",".lhs-boot",".lhsig"])
+        (throwIO (WorldModulePolicyFailure path WorldLiterateSource))
+      when (xopt LangExt.Cpp effective || gopt Opt_Pp effective)
+        (throwIO (WorldModulePolicyFailure path WorldPreprocessing))
+      requireWorldHeaderPolicy WorldAfterFileArguments path admitted effective
+  , WG.worldSourceHeaders = worldHeaderTable inputs
+  , WG.worldHeaderPrefix = prefix
+  }
+  where namespace = worldNamespace inputs
 
 -- A driver may propose topology only for a closed set of captured ordinary
 -- files. Force the detached owner names now so no thunk pins a driver graph.
 stageWorldSupport :: Maybe WorldSourceHeaders -> Module -> ModuleGraph -> IO ()
-stageWorldSupport (Just (WorldSourceHeaders _ paths table (Just (WorldSupportAttempt _ _ output))
-    (Just (WorldPhysicalSweep policy roots _)))) target graph = do
-  headers <- readIORef table
-  let nodes = mgModSummaries' graph
-      members = [node | node@(ModuleNode _ summary) <- nodes, ms_mod summary /= target]
-      names = Map.fromList [(mkNodeKey node,ms_mod_name summary) | node@(ModuleNode _ summary) <- members]
-      detach (ModuleNode edges summary) = do
-        path <- ml_hs_file (ms_location summary)
-        guard (Map.member path paths && ms_hsc_src summary == HsSrcFile && null (ms_srcimps summary))
-        WorldSourceHeader (WorldHeaderInput owner _ _) _ _
-          (Just (WorldPhysicalHeader issued hash _ _ _ _)) <- Map.lookup path headers
-        guard (issued == policy && owner == ms_mod summary && hash == ms_hs_hash summary)
-        children <- traverse (`Map.lookup` names) edges
-        pure $! WorldSupportNode owner path hash (force children)
-      detach _ = Nothing
-  when (not (null members) && length nodes == length members + 1 && length members == Map.size names) $
-    forM_ (traverse detach members) $ \support -> do
-      let plan = WorldSupportPlan policy roots support
-      plan `seq` writeIORef output (Just plan)
+stageWorldSupport (Just basis) target graph
+  | Just (WorldSupportAttempt _ _ output) <- worldSupportAttempt basis
+  , Just headers <- worldHeaderTable basis = do
+      let nodes = mgModSummaries' graph
+          members = [node | node@(ModuleNode _ summary) <- nodes, ms_mod summary /= target]
+          names = Map.fromList [(mkNodeKey node,ms_mod_name summary) | node@(ModuleNode _ summary) <- members]
+          -- A borrowed qualification may have excluded lexical bindings.
+          -- Never lend that omission to a driver where HOME would win.
+          owners = Set.fromList (Map.elems names)
+          omitted = Set.fromList [unLoc name | ModuleNode _ summary <- members
+            , (qualifier,name) <- ms_textual_imps summary
+            , case qualifier of OtherPkg _ -> False; _ -> True
+            , unLoc name `Set.notMember` owners]
+          absent name = case WS.lookupModule (worldNamespace basis) (moduleNameString name) False of
+            WS.Absent -> True
+            _ -> False
+          detach (ModuleNode edges summary) = do
+            path <- ml_hs_file (ms_location summary)
+            guard (ms_hsc_src summary == HsSrcFile && null (ms_srcimps summary))
+            source <- WS.lookupSource (worldNamespace basis) path
+            guard (WS.sourceFingerprint source == ms_hs_hash summary)
+            children <- traverse (`Map.lookup` names) edges
+            pure $! WorldSupportNode (ms_mod summary) path (ms_hs_hash summary) (force children)
+          detach _ = Nothing
+      when (not (null members) && length nodes == length members + 1 && length members == Map.size names
+          && all absent omitted) $
+        forM_ (traverse detach members) $ \support -> do
+          clean <- and <$> mapM (WG.cleanWorldSourceSummary headers)
+            [summary | ModuleNode _ summary <- members]
+          when clean $ do
+            let plan = WorldSupportPlan (worldHeaderPolicy basis) support
+            plan `seq` writeIORef output (Just plan)
 stageWorldSupport _ _ _ = pure ()
 
--- The bounds are the exact previous HOME set, never the union of cached
--- headers. This check admits discovery only; it issues no interface or body.
--- Finder positive selections are checked separately by the driver or by the
--- canonical root selection. GHC probes every ordinary file's own boot partner
--- even without SOURCE imports, so textual lookup evidence alone is insufficient.
-rebuildWorldSupport :: Maybe WorldSourceHeaders -> [ModuleName] -> Ghc (Maybe ModuleGraph)
-rebuildWorldSupport basis@(Just selected@(WorldSourceHeaders _ _ _
-    (Just (WorldSupportAttempt required (Just (WorldSupportPlan issued ordered rows)) _))
-    (Just (WorldPhysicalSweep policy roots _)))) excluded
-  | issued == policy, roots == ordered
+-- Only the committed HOME set can be offered. The policy binds the entire
+-- ordered namespace, including boot partners and prior negative lookups.
+-- Reissue every summary in the receiving unit and compare ordered HOME edges.
+rebuildWorldSupport :: String -> Maybe WorldSourceHeaders -> [ModuleName] -> Ghc (Maybe ModuleGraph)
+rebuildWorldSupport prefix (Just basis) excluded
+  | Just (WorldSupportAttempt required (Just (WorldSupportPlan issued rows)) _) <- worldSupportAttempt basis
+  , issued == worldHeaderPolicy basis
+  , let WorldDependencyPolicy _ _ _ domain = issued
+  , WS.sourceDomain (worldNamespace basis) == domain
+  , isJust (worldHeaderTable basis)
   , let owners = Set.fromList [moduleName owner | WorldSupportNode owner _ _ _ <- rows]
   , all (`Set.member` owners) required, all (`Set.notMember` owners) excluded = do
       env <- getSession
-      let files = Set.fromList [path | WorldSupportNode _ path _ _ <- rows]
-      (_,seeds) <- replayPhysicalHeaders basis (Just files)
-      let summaries = Map.fromList [(ms_mod_name summary,summary) | ModuleNode _ summary <- seeds]
-          key name = mkNodeKey . ModuleNode [] <$> Map.lookup name summaries
-          attach (WorldSupportNode owner path hash children) = do
-            summary <- Map.lookup (moduleName owner) summaries
-            guard (ms_mod summary == owner && ml_hs_file (ms_location summary) == Just path
-              && ms_hs_hash summary == hash && null (ms_srcimps summary))
-            edges <- traverse key children
-            pure (ModuleNode edges summary)
-          current path = case worldHeaderBytes selected path of
-            Nothing -> pure False
-            Just expected -> do
-              readResult <- try (BS.readFile path) :: IO (Either IOException BS.ByteString)
-              pure (readResult == Right expected)
-          boot = [DependencyResolution DependencyUnqualified (moduleNameString (moduleName owner)) True
-                  Nothing [LiteralCandidate (path ++ "-boot")] | WorldSupportNode owner path _ _ <- rows]
-      case traverse attach rows of
-        Nothing -> pure Nothing
-        Just nodes -> do
-          let graph = mkModuleGraph nodes
-          evidence <- liftIO (dependencyEvidenceFor env ([],True) graph [])
-          absent <- liftIO (revalidateDependencyResolutions (boot ++ dependencyResolutions evidence))
-          unchanged <- liftIO (and <$> mapM current (Set.toList files))
-          pure (if absent && unchanged then Just graph else Nothing)
-rebuildWorldSupport _ _ = pure Nothing
+      let inputs = worldGraph prefix basis
+      restored <- liftIO $ forM rows $ \(WorldSupportNode owner path hash children) -> do
+        current <- WG.rebuildWorldSourceSummary inputs env (moduleName owner) NotBoot
+        pure $ do
+          summary <- current
+          guard (ms_mod summary == owner && ml_hs_file (ms_location summary) == Just path
+            && ms_hs_hash summary == hash && null (ms_srcimps summary))
+          pure (summary,children)
+      pure $ do
+        summaries <- sequence restored
+        let keys = Map.fromList [(ms_mod_name summary,mkNodeKey (ModuleNode [] summary)) | (summary,_) <- summaries]
+            members = Set.fromList (Map.elems keys)
+            attach (summary,children) = do
+              edges <- traverse (`Map.lookup` keys) children
+              guard (filter (`Set.member` members) (sourceImportNodeKeys summary) == edges)
+              pure (ModuleNode edges summary)
+        mkModuleGraph <$> traverse attach summaries
+rebuildWorldSupport _ _ _ = pure Nothing
 
 wholeGraphDiagnostics :: DynFlags -> Bool
 wholeGraphDiagnostics flags = wopt Opt_WarnMissingHomeModules flags || wopt Opt_WarnUnusedPackages flags
   || not (Set.null (hiddenModules flags) && null (reexportedModules flags))
 
--- Only lend summaries from this operation's own qualification. Cold drivers
--- still publish their detached headers. A warning-bearing FileArgs result
--- must run again under the driver's diagnostic hooks.
+-- Lend only this operation's canonical qualification. A warning-bearing
+-- FileArgs result must run again under the driver's diagnostic hooks.
 qualifiedDriverGraph :: Maybe WorldSourceHeaders -> WorldImportBasis -> [ModuleName] -> IO (Maybe ModuleGraph)
-qualifiedDriverGraph (Just (WorldSourceHeaders _ _ table _ (Just (WorldPhysicalSweep _ roots observations)))) basis required
-  | [batch] <- worldImportValidatedSources basis = do
-      headers <- readIORef table
-      observed <- readIORef observations
+qualifiedDriverGraph (Just inputs) basis required
+  | Just headers <- worldHeaderTable inputs
+  , [batch] <- worldImportValidatedSources basis = do
       let graph = validatedOriginalGraph batch
           nodes = mgModSummaries' graph
           validated = validatedOriginalSourceModules batch
           eligible (ModuleNode _ summary)
-            | Just physical <- ml_hs_file (ms_location summary)
-            , Just (WorldSourceHeader (WorldHeaderInput owner _ _) _ _ seed) <- Map.lookup physical headers =
-                owner == ms_mod summary && ms_hsc_src summary == HsSrcFile
-                && null (ms_srcimps summary) && isJust (ms_hspp_buf summary)
-                && importPaths (ms_hspp_opts summary) == roots
-                && Map.member (unitString (moduleUnit owner),moduleNameString (moduleName owner)) validated
-                && Map.findWithDefault (isJust seed) physical observed
-          eligible _ = False
+            | ms_hsc_src summary == HsSrcFile
+            , null (ms_srcimps summary), isJust (ms_hspp_buf summary)
+            , null (importPaths (ms_hspp_opts summary))
+            , let owner = ms_mod summary
+            , Map.member (unitString (moduleUnit owner),moduleNameString (moduleName owner)) validated =
+                WG.cleanWorldSourceSummary headers summary
+          eligible _ = pure False
+      clean <- and <$> mapM eligible nodes
       pure $ do
-        guard (not (null nodes) && length nodes == Map.size validated && all eligible nodes)
+        guard (not (null nodes) && length nodes == Map.size validated && clean)
         let names = Set.fromList [ms_mod_name summary | ModuleNode _ summary <- nodes]
         guard (all (`Set.member` names) required)
         pure graph
@@ -3182,91 +3140,41 @@ joinQualifiedDriver support driver = do
     && dependencyClosure edges (Set.fromList imports) == Map.keysSet edges)
   pure (mkModuleGraph (sortOn mkNodeKey (ModuleNode imports summary : nodes)))
 
--- Only the driver's sweep publishes new header facts for later turns.
--- Qualification borrows detached headers with its own FileArgs observations.
-data WorldHeaderPass = DriverHeaders (Set.Set ModuleName) | QualificationHeaders
-
--- Parser coordinates enter generated error literals and therefore GHC's nominal
--- type fingerprints. Fresh HOME parsing starts at unit/module-based coordinates,
--- independently of physical custody and ordered search roots.
--- Finder/source receipts remain physical; the actual preprocessed buffer keeps
--- authored LINE pragmas and preprocessor-produced contents/line markers intact.
--- Those explicit coordinates can still make literate/CPP source path-dependent.
--- Captured World members must already own their downsweep buffer; only ordinary
--- sources may acquire a missing buffer from the actual preprocessed file.
-stabilizeSourceLocations :: Bool -> Set.Set FilePath -> WorldHeaderPass -> Maybe WorldSourceHeaders -> ModuleGraph -> Ghc ModuleGraph
-stabilizeSourceLocations timing captured pass basis graph = do
+-- Captured summaries already use logical coordinates. Ordinary and generated
+-- files still enter through GHC's preprocessing pipeline.
+stabilizeSourceLocations :: (FilePath -> Bool) -> ModuleGraph -> Ghc ModuleGraph
+stabilizeSourceLocations captured graph = do
   environment <- getSession
   nodes <- forM (mgModSummaries' graph) $ \node -> case node of
-    ModuleNode _ summary | DriverHeaders qualified <- pass, ms_mod_name summary `Set.member` qualified -> pure node
     ModuleNode edges summary -> case ml_hs_file (ms_location summary) of
       Nothing -> pure node
+      Just physical | captured physical -> do
+        when (isNothing (ms_hspp_buf summary)) (liftIO (throwIO WorldCellCorrupt))
+        pure node
       Just physical -> do
-        when (physical `Set.member` captured && isNothing (ms_hspp_buf summary))
-          (liftIO (throwIO WorldCellCorrupt))
         buffer <- maybe (liftIO (hGetStringBuffer (ms_hspp_file summary))) pure (ms_hspp_buf summary)
         let owner = ms_mod summary
-            logical = unitString (moduleUnit owner) </>
-              map (\c -> if c == '.' then pathSeparator else c) (moduleNameString (moduleName owner))
-                ++ takeExtension physical
+            logical = WG.homeSourceCoordinate owner physical
         -- Downsweep's header spans use the original parser coordinates. Parse
         -- the same immutable buffer under the new coordinates, preserving LINE
         -- and CPP markers, then require the same ordered qualified import edges.
         -- A filename-only rewrite would also alter explicit authored locations.
         let parserOptions = initParserOpts (ms_hspp_opts summary)
             preludeEnabled = xopt LangExt.ImplicitPrelude (ms_hspp_opts summary)
-            headerInput = WorldHeaderInput owner (pExtsBitmap parserOptions) preludeEnabled
-            table = do
-              selected <- basis
-              bytes <- worldHeaderBytes selected physical
-              -- Check the actual parser input, including preprocessing effects.
-              -- This view is consumed here and never stored in the table.
-              if Buffer.cur buffer == 0
-                  && BSI.fromForeignPtr (Buffer.buf buffer) 0 (Buffer.len buffer) == bytes
-                then Just selected else Nothing
-            counterName = case pass of
-              DriverHeaders _ -> "world.cell.source_headers_"
-              QualificationHeaders -> "world.cell.canonical_headers_"
-            counter event = emitCount timing (counterName ++ event ++ "."
-              ++ unitString (moduleUnit owner) ++ ":" ++ moduleNameString (moduleName owner)) 1
-        prior <- liftIO $ case table of
-          Nothing -> pure Nothing
-          Just (WorldSourceHeaders _ _ headers _ _) -> Map.lookup physical <$> readIORef headers
-        (sourceImports, ordinaryImports, parsedName, reused) <- case prior of
-          Just (WorldSourceHeader previous sources ordinary _) | previous == headerInput ->
-            pure (sources, ordinary, moduleName owner, True)
-          _ -> do
-            (sources, ordinary, _, name) <- liftIO
-              (getImports parserOptions preludeEnabled buffer logical logical)
-              >>= either (liftIO . throwErrors . fmap GhcPsMessage) pure
-            pure (sources, ordinary, unLoc name, False)
+        (sourceImports,ordinaryImports,_,parsedName) <- liftIO
+          (getImports parserOptions preludeEnabled buffer logical logical)
+          >>= either (liftIO . throwErrors . fmap GhcPsMessage) pure
         let resolved = map (\(qualifier, name) ->
               (renameRawPkgQual (hsc_unit_env environment) (unLoc name) qualifier, name))
             sources = resolved sourceImports
             ordinary = resolved ordinaryImports
             sameEdges before after = map (\(qualifier,name) -> (qualifier,unLoc name)) before
               == map (\(qualifier,name) -> (qualifier,unLoc name)) after
-        unless (parsedName == ms_mod_name summary
+        unless (unLoc parsedName == ms_mod_name summary
             && sameEdges (ms_srcimps summary) sources
             && sameEdges (ms_textual_imps summary) ordinary) $
           liftIO (throwIO (ExecutionSourceIncomplete
             (unitString (moduleUnit owner),moduleNameString (moduleName owner))))
-        liftIO $ forM_ table $ \(WorldSourceHeaders _ _ headers _ sweep) -> do
-          counter (if reused then "reused" else "parsed")
-          let publish seed = case pass of
-                QualificationHeaders -> pure ()
-                DriverHeaders _ -> modifyIORef' headers (Map.insert physical
-                  (WorldSourceHeader headerInput sourceImports ordinaryImports seed))
-          case sweep of
-            Nothing -> unless reused (publish Nothing)
-            Just (WorldPhysicalSweep policy _ observations) -> do
-              observed <- Map.lookup physical <$> readIORef observations
-              case observed of
-                Nothing | reused -> counter "physical_reused"
-                Just clean -> do
-                  counter "preprocessed"
-                  publish (if clean then physicalHeader policy (hsc_dflags environment) summary buffer physical else Nothing)
-                Nothing -> unless reused (publish Nothing)
         pure (ModuleNode edges summary
           {ms_hspp_file=logical,ms_hspp_buf=Just buffer,ms_parsed_mod=Nothing
           ,ms_srcimps=sources,ms_textual_imps=ordinary})
@@ -3296,7 +3204,9 @@ sourceLocationMap graph = foldM add Map.empty
 runWorldPublicModule :: Maybe CompilerProducerIdentity -> CompilerUniverse -> HscEnv -> Bool
   -> HeldCompilerWorld -> CompilerExecutionGrant -> CompilerExecutor -> WorldPublicQuestion -> Ghc BS.ByteString
 runWorldPublicModule producer universe baseEnv timing
-    (HeldCompilerWorld facts _ (WorldMaterialization _ products roots sources paths sourceHints _ _ _ _) preparedRef) grant executor question =
+    (HeldCompilerWorld facts _ (WorldMaterialization
+      {worldProductDirectory=products,worldMaterializationSources=namespace,worldSourceHints=sourceHints
+      ,worldBackingHeaders=headers}) preparedRef) grant executor question =
   handleWorldQueryFailure facts question $ do
     requested <- case structuredScope (publicQuestionInspection question) of
       StructuredPublicModule name | not (isReservedSessionModuleName name) -> pure name
@@ -3307,8 +3217,12 @@ runWorldPublicModule producer universe baseEnv timing
         fresh = (hscUpdateHPT (const table) (hscUpdateFlags (const flags) borrowed))
           {hsc_hooks=hsc_hooks baseEnv,hsc_logger=hsc_logger baseEnv,hsc_targets=[]}
     setSession fresh
-    resolved <- case Map.lookup (mkModuleName requested) sources of
-      Just source@(WorldHomeSource _ _ physical _) ->
+    resolved <- case WS.lookupModule namespace requested False of
+      WS.Outside -> liftIO (throwIO WorldQueryUnsupported)
+      WS.Unavailable -> liftIO (throwIO WorldQueryUnavailable)
+      WS.Present source | takeExtension (WS.sourceRelative source) `elem` [".hsig",".lhsig"] ->
+        liftIO (throwIO WorldQueryUnsupported)
+      WS.Present source ->
         case lookupHpt table (mkModuleName requested) of
           Just home -> do
             let owner = mi_module (hm_iface home)
@@ -3322,11 +3236,12 @@ runWorldPublicModule producer universe baseEnv timing
             -- This metadata route retains the actual in-memory HMI. No lazy
             -- realization may depend on a generated home interface file.
             let compileFlags = foldl' gopt_unset ((hsc_dflags baseEnv)
-                  {importPaths=roots,workingDirectory=Nothing,hiDir=Just products,objectDir=Just products})
+                  {importPaths=[],workingDirectory=Nothing,hiDir=Just products,objectDir=Just products})
                   [Opt_WriteInterface,Opt_WriteIfSimplifiedCore]
             setSession ((hscUpdateHPT (const emptyHomePackageTable)
               (hscUpdateFlags (const compileFlags) compileEnv))
                 {hsc_hooks=hsc_hooks baseEnv,hsc_logger=hsc_logger baseEnv,hsc_targets=[]})
+            policy <- liftIO (worldDependencyPolicy universe facts)
             variant <- liftIO (normalVariant GeneralCompile)
             cache <- liftIO newIfaceCache
             memo <- liftIO (newIORef Map.empty)
@@ -3340,8 +3255,8 @@ runWorldPublicModule producer universe baseEnv timing
             CheckedPublicModuleResult target compiled evidence _ <- runCompileCycle
               (WithCompilerExecution grant executor CheckedPublicModule) cycle (retainedContext Set.empty)
               Nothing timing identity start resources variant
-                {pvCompilerProducer=producer,pvCapturedSourcePaths=Map.keysSet paths} physical
-            selected <- liftIO (validateWorldHomeEvidence paths compiled evidence)
+                {pvCompilerProducer=producer,pvSourceRoute=PublicRoute (WorldSourceHeaders namespace (Just headers) Nothing policy)} (WS.sourceLabel source)
+            selected <- liftIO (validateWorldHomeEvidence namespace compiled evidence)
             let owner = mi_module (hm_iface target)
             unless (moduleNameString (moduleName owner) == requested
                 && maybe False (sameWorldSource source) (Map.lookup owner selected))
@@ -3350,7 +3265,7 @@ runWorldPublicModule producer universe baseEnv timing
                   table (eltsHpt compiled)
                 completed = WorldPreparedModules combined (Map.union selected receipts) dependencies demandScope support
             pure (Just (owner,completed))
-      Nothing -> do
+      WS.Absent -> do
         -- A known source name without a captured finder-representable path
         -- cannot become a package answer or an asserted closed-domain miss.
         when (Set.member requested sourceHints) (liftIO (throwIO WorldQueryUnavailable))
@@ -3382,32 +3297,34 @@ runWorldPublicModule producer universe baseEnv timing
         liftIO (writeIORef preparedRef completed)
         pure bytes
 
-sameWorldSource :: WorldHomeSource -> WorldHomeSource -> Bool
-sameWorldSource (WorldHomeSource root path _ sha) (WorldHomeSource root' path' _ sha') =
-  root == root' && path == path' && sha == sha'
+sameWorldSource :: WS.WorldSource -> WS.WorldSource -> Bool
+sameWorldSource source other =
+  WS.sourceOrdinal source == WS.sourceOrdinal other
+    && WS.sourceRelative source == WS.sourceRelative other
+    && WS.sourceDigest source == WS.sourceDigest other
 
-validateWorldHomeEvidence :: Map.Map FilePath WorldHomeSource -> HomePackageTable -> DependencyEvidence
-  -> IO (Map.Map Module WorldHomeSource)
-validateWorldHomeEvidence paths table evidence = do
+validateWorldHomeEvidence :: WS.WorldSources -> HomePackageTable -> DependencyEvidence
+  -> IO (Map.Map Module WS.WorldSource)
+validateWorldHomeEvidence namespace table evidence = do
   unless (dependencyCacheSafe evidence && dependencySelectionComplete evidence)
     (throwIO WorldQueryUnsupported)
-  forM_ (dependencySources evidence) $ \source -> case Map.lookup (normalise (dependencySourcePath source)) paths of
-    Just (WorldHomeSource _ _ _ sha) | hexBytes sha == dependencySourceSha256 source -> pure ()
-    _ -> throwIO WorldQueryCorrupt
+  unless (WS.verifySources namespace (dependencySources evidence) == Right ()
+      && WS.verifyResolutions namespace (dependencyResolutions evidence) == Right ())
+    (throwIO WorldQueryCorrupt)
   pairs <- forM (eltsHpt table) $ \home -> do
     let owner = mi_module (hm_iface home)
     case [source | node <- dependencyModules evidence, not (dependencyModuleBoot node)
       , dependencyModuleUnit node == unitString (moduleUnit owner)
       , dependencyModuleName node == moduleNameString (moduleName owner)
-      , Just source <- [Map.lookup (normalise (dependencyModuleSource node)) paths]] of
+      , Just source <- [WS.lookupSource namespace (dependencyModuleSource node)]] of
       [source] -> pure (owner,source)
       _ -> throwIO WorldQueryCorrupt
   pure (Map.fromList pairs)
 
-data WorldModuleReceipt = WorldModuleReceipt Module (Maybe WorldHomeSource)
+data WorldModuleReceipt = WorldModuleReceipt Module (Maybe WS.WorldSource)
 data WorldResolution = WorldResolved WorldModuleReceipt | WorldAbsent | WorldRejected WorldQueryFailure
 
-worldModuleReceipt :: HscEnv -> Map.Map Module WorldHomeSource -> Module -> IO WorldModuleReceipt
+worldModuleReceipt :: HscEnv -> Map.Map Module WS.WorldSource -> Module -> IO WorldModuleReceipt
 worldModuleReceipt env selected owner
   | isReservedSessionModuleName (moduleNameString (moduleName owner)) = throwIO WorldQueryUnsupported
   | Just source <- Map.lookup owner selected = pure (WorldModuleReceipt owner (Just source))
@@ -3444,8 +3361,9 @@ encodeWorldQueryResult facts question resolution defining payload =
     encodeReceiptWith tag (WorldModuleReceipt owner source) = WorldEncoding.encodeListLen 4 <> word tag
       <> word (unitString (moduleUnit owner)) <> word (moduleNameString (moduleName owner)) <> origin source
     origin Nothing = WorldEncoding.encodeListLen 2 <> word "package" <> WorldEncoding.encodeBytes (worldInputsProfile facts)
-    origin (Just (WorldHomeSource ordinal relative _ sha)) = WorldEncoding.encodeListLen 4 <> word "home"
-      <> WorldEncoding.encodeInt ordinal <> word relative <> WorldEncoding.encodeBytes sha
+    origin (Just source) = WorldEncoding.encodeListLen 4 <> word "home"
+      <> WorldEncoding.encodeInt (WS.sourceOrdinal source) <> word (WS.sourceRelative source)
+      <> WorldEncoding.encodeBytes (WS.sourceDigest source)
 
 -- A missing scope hold is a typed refusal; it does not fabricate world facts
 -- or turn failure to acquire a world into a closed module absence.
@@ -3667,13 +3585,13 @@ data WorldObservationStage = WorldObservationStage WorldObservationScaffold Worl
 prepareWorldObservationStage :: CompilerUniverse -> HscEnv -> Bool -> HeldCompilerWorld
   -> WorldObservationQuery -> IO WorldObservationStage
 prepareWorldObservationStage universe baseEnv timing
-    world@(HeldCompilerWorld facts _ (WorldMaterialization realization _ roots _ _ _ _ _ _ _) _) query = do
+    world@(HeldCompilerWorld facts _ (WorldMaterialization {worldMaterializationKey=realization}) _) query = do
   scaffold <- maybe (throwIO WorldQueryUnsupported) pure
     (worldLexicalObservation (worldInputsLexicalSurface facts))
   let owner = generatedScaffoldModuleName ["held-world-observation-v1",worldInputsCompilerIdentity facts]
       directory = realization </> "observation"
       path = directory </> owner ++ ".hs"
-      flags = heldWorldCellFlags baseEnv directory roots
+      flags = heldWorldCellFlags baseEnv directory
       lexical = worldInputsLexicalSurface facts
       declarationImports = case worldLexicalDeclaration lexical of
         Nothing -> []
@@ -3769,7 +3687,8 @@ withHeldWorldInputFailures operation action = reifyGhc $ \session ->
 runHeldWorldSource :: IO () -> Maybe CompilerProducerIdentity -> CompilerUniverse -> HscEnv -> Bool -> IORef InterpreterAttemptState
   -> HeldCompilerWorld -> CompilerExecutionGrant -> CompilerExecutor -> WorldSourceOperation result -> Ghc result
 runHeldWorldSource guard producer universe baseEnv timing attempt
-    world@(HeldCompilerWorld facts _ (WorldMaterialization _ _ roots materializedNames paths sourceHints _ _ _ headers) preparedRef) grant executor operation = withHeldWorldInputFailures operation $ do
+    world@(HeldCompilerWorld facts _ (WorldMaterialization
+      {worldMaterializationSources=namespace,worldSourceHints=sourceHints,worldBackingHeaders=headers}) preparedRef) grant executor operation = withHeldWorldInputFailures operation $ do
   setupObservation <- beginResourceTiming timing
   let (purpose,path,operationDirectory,offset,retained) = case operation of
         WorldCellSource question _ _ stage _ selected ->
@@ -3807,7 +3726,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
       [("resolved_target", LogText target),("directory", LogText directory)]
     throwIO WorldCellCorrupt)
   borrowed <- liftIO (forkExactContextWithPackageFacts (universePackageFinder universe) (universeBootEnvironment universe))
-  let flags = heldWorldCellFlags baseEnv directory roots
+  let flags = heldWorldCellFlags baseEnv directory
       nativeDeclarationOwner = case (operation,worldPlannedDeclaration purpose) of
         (WorldCellSource {},Just planned) -> Just
           (mkModule (homeUnitAsUnit (hsc_home_unit borrowed)) (mkModuleName (plannedModule planned)))
@@ -3894,8 +3813,11 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
   traceStage "declaration-inputs-propagated" []
   capturedRequests <- either (liftIO . fail) pure
     (capturedImportIntents (moduleDemandCapturedImports parsedDemand))
+  headerPolicy <- liftIO (worldDependencyPolicy universe facts)
+  disabled <- liftIO sourceReuseDisabledForRequest
+  let sourceInputs = WorldSourceHeaders namespace (if disabled then Nothing else Just headers) Nothing headerPolicy
   pendingImports <- withHeldWorldSourceRefusal $ liftIO
-    (readWorldImportBasis reader current facts verifiedDeclarations
+    (readWorldImportBasis sourceInputs reader current facts verifiedDeclarations
       capturedRequests parsedDemand)
   traceStage "import-basis-issued" []
   prefixImports <- liftIO $ case operation of
@@ -3903,28 +3825,22 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
     WorldObservationSource {} -> pure (WorldPrefixLexicalOwners Map.empty)
   setSession current
   let requests = moduleImportRequests parsedDemand
-      physicalImports = [name | (name,_,_) <- requests, Map.member name materializedNames]
+      hasSource name = case WS.lookupModule namespace (moduleNameString name) False of
+        WS.Present _ -> True
+        _ -> False
+      physicalImports = [name | (name,_,_) <- requests, hasSource name]
   supportAttempt <- case operation of
     WorldCellSource _ _ (WorldCellPrefix 0 EmptyPrefixHomes graph Nothing _ _ _ _) _ _ _
       | isNothing operand, null (mgModSummaries' graph), all (\(_,_,boot) -> boot == NotBoot) requests -> liftIO $ do
           WorldPreparedModules _ _ _ _ previous <- readIORef preparedRef
           Just . WorldSupportAttempt physicalImports previous <$> newIORef Nothing
     _ -> pure Nothing
-  let headerTable = WorldSourceHeaders (worldInputsSources facts) paths headers supportAttempt
-  qualificationHeaders <- case operation of
-    WorldCellSource {} -> liftIO $ do
-      disabled <- sourceReuseDisabledForRequest
-      empty <- Map.null <$> readIORef headers
-      if disabled || empty then pure Nothing else do
-        headerPolicy <- worldDependencyPolicy universe facts
-        sweep <- WorldPhysicalSweep headerPolicy roots <$> newIORef Map.empty
-        pure (Just (headerTable (Just sweep)))
-    WorldObservationSource {} -> pure Nothing
-  importBasis <- qualifyWorldImportSources accumulated qualificationHeaders Nothing
+  let headerTable = sourceInputs {worldSupportAttempt=supportAttempt}
+  importBasis <- qualifyWorldImportSources accumulated headerTable Nothing
     (WorldImportBasis (stageImportTypeInputs pendingImports)
       (Map.map pendingWorldImportCandidate (stageImportCandidates pendingImports)) [])
   qualifiedGraph <- if isJust supportAttempt
-    then liftIO (qualifiedDriverGraph qualificationHeaders importBasis physicalImports)
+    then liftIO (qualifiedDriverGraph (Just headerTable) importBasis physicalImports)
     else pure Nothing
   traceStage "import-sources-qualified" []
   qualified <- getSession
@@ -3949,22 +3865,17 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         WorldCellSource _ _ (WorldCellPrefix _ _ _ previous _ _ _ _) _ _ _ -> previous
         WorldObservationSource {} -> Nothing
   dependencies <- liftIO (beginHeldWorldDependencyAttempt timing universe world privateDependencies)
-  physicalSweep <- case operation of
-    WorldCellSource {} -> do
-      let WorldDependencyAttempt _ _ policy _ _ _ _ _ _ _ _ _ = dependencies
-      Just . WorldPhysicalSweep policy roots <$> liftIO (newIORef Map.empty)
-    WorldObservationSource {} -> pure Nothing
   identity <- liftIO newTimingRequestIdentity
   start <- monotonicTime
   resources <- beginResourceTiming timing
   let cycle = worldDependencyCycle timing dependencies universe attempt
-      discoveryNames = Map.keysSet materializedNames `Set.intersection` Set.map mkModuleName sourceHints
+      discoverable name = Set.member (moduleNameString name) sourceHints && hasSource name
       withAliases = variant
-        { pvCompilerProducer=producer,pvWorldOnly=True,pvCapturedSourcePaths=Map.keysSet paths
+        { pvCompilerProducer=producer
         , pvDownsweepExcludes=maybe [] (pure . mkModuleName . exactModule . worldCellOperandInterface) operand
             ++ [name | entry <- worldImportEntries importBasis
               ,let name=mkModuleName (exactModule (worldTypeEntryArtifact entry))
-              ,name `Set.notMember` discoveryNames]
+              ,not (discoverable name)]
             ++ case operation of
               WorldCellSource _ _ prefix _ _ _ -> map ms_mod_name (worldCellPrefixOriginalSummaries prefix)
               WorldObservationSource {} -> []
@@ -3975,9 +3886,9 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
             _ -> Nothing
         , pvDependencyBasis=dependencyBasis
         , pvWorldOperand=operand
-        , pvWorldSources=Just WorldSourceInputBasis
+        , pvSourceRoute=CellRoute WorldSourceInputBasis
             {wsibOwner=reader,wsibFacts=facts,wsibReceipt=importsRef
-            ,wsibSourceHeaders=headerTable physicalSweep,wsibQualifiedGraph=qualifiedGraph
+            ,wsibSourceHeaders=headerTable,wsibQualifiedGraph=qualifiedGraph
             ,wsibDemand=parsedDemand,wsibAccumulated=accumulated,wsibImports=importBasis
             ,wsibPrefix=prefixImports,wsibDeclarations=verifiedDeclarations,wsibIntents=capturedRequests
             ,wsibHydratedImports=importHydrated}
@@ -4005,8 +3916,8 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
               declared <- refineDeclarationImports environment annotated
               aliased <- transformCompletedValueAliases (worldResolvedAliases resolved) environment declared
               (quoteAdmissions,quoteCaptures) <- quoteInputs admitted
-              lowerModuleBashQuotes quoteAdmissions quoteCaptures environment parsedDemand aliased
-        , pvPlan = \sourceBasis directory enabled target observation@(SourceGraphObservation graph _) loadGraph exact matched -> do
+              lowerModuleBashQuotes (CapturedSources namespace) quoteAdmissions quoteCaptures environment parsedDemand aliased
+        , pvPlan = \sourceBasis directory enabled target observation@(SourceGraphObservation graph _ _) loadGraph exact matched -> do
             completed <- liftIO (requireWorldSourceInputBasis sourceBasis)
             let importBasis = wsibImports completed
                 importHydrated = wsibHydratedImports completed
@@ -4038,6 +3949,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                   , wmpImportHydrated=importHydrated,wmpOperandImports=operandImports
                   , wmpImportBasis=importBasis,wmpOperand=operandProjection
                   , wmpTarget=target,wmpSourceOwners=sourceOwners,wmpMatched=matched
+                  , wmpNamespace=namespace
                   , wmpInputOwner=reader,wmpFacts=facts
                   , wmpAccumulated=accumulated,wmpPath=path,wmpOffset=offset
                   , wmpPurpose=purpose,wmpDeclarationImports=declarationImports
@@ -4059,8 +3971,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
           throwIO WorldCellCorrupt) pure)
         let WorldSourceSelection sourceSelection _ _ _ _ = selected
         timeDetailPhase timing "world_completion" "source_revalidation" $ forM_ sourceSelection $ \value -> do
-          unchanged <- liftIO (revalidateSourceSelectedOriginals value)
-          unless unchanged (liftIO (throwIO WorldCellUnavailable))
+          liftIO (verifyWorldSelection namespace value)
         pure (pending,recovery,selected,sourceImports)
   endResourceTiming setupObservation "world_stage_setup" "before_compile_cycle"
   case operation of
@@ -4109,7 +4020,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
                 , worldCellRetainedGenerations=worldResolvedGenerations resolved
                 , worldCellCompilerInputReferences=worldResolvedReferences resolved
                 , worldCellImportCompletion=sourceImports,worldCellExactImports=imports
-                , worldCellSourceSelection=sourceSelection,worldCellSourceRootAliases=roots
+                , worldCellSourceSelection=sourceSelection,worldCellSources=namespace
                 , worldCellHydratedInterfaces=selectedInterfaces,worldCellSelectedInterfaces=selectedPhase
                 , worldCellSelectedTypeInterfaces=selectedTypes,worldCellDependencyBasis=frozenDependencies }
               pending original) Nothing)) session
@@ -4286,7 +4197,7 @@ restoreWorldCellPrefixFor views observation basis summary environment prefix = d
 
 worldCellPrefixLexicalDemand :: SourceGraphObservation -> WorldImportBasis -> ModSummary -> HscEnv -> WorldCellPrefix
   -> IO (Maybe (CapturedInterfaceInputs,LexicalInstallInputs))
-worldCellPrefixLexicalDemand observation@(SourceGraphObservation observedGraph _) basis summary ready
+worldCellPrefixLexicalDemand observation@(SourceGraphObservation observedGraph _ _) basis summary ready
     (WorldCellPrefix _ prefixHomes graph _ _ _ _ _) = do
   let captured = prefixHydratedInputs prefixHomes
   lexical <- either (throwIO . WorldInputsFailure WorldInputsCorrupt) pure
@@ -4739,12 +4650,12 @@ resolveWorldTargetAliases acquired selected phase = do
 
 data WorldSourceDemand = WorldCellInputDemand | WorldObservationInputDemand
 
-acquireWorldCellInputs :: WorldInputReader -> WorldInputFacts -> IORef HydratedInterfaceClosure -> FilePath -> Int -> Set.Set (String,String)
+acquireWorldCellInputs :: WS.WorldSources -> WorldInputReader -> WorldInputFacts -> IORef HydratedInterfaceClosure -> FilePath -> Int -> Set.Set (String,String)
   -> PhaseHomeAuthority -> Map.Map (String,String) CanonicalInterfaceAdmission -> CapturedInterfaceInputs -> SegmentDemandScope WorldDemandBinding -> ParsedModuleDemand -> WorldSourceDemand
   -> IO (PhaseHomeAuthority,AcquiredWorldTargetInputs)
-acquireWorldCellInputs owner facts accumulated path consumer sourceOwners authority admitted capturedInterfaces scope parsedDemand mode = do
+acquireWorldCellInputs namespace owner facts accumulated path consumer sourceOwners authority admitted capturedInterfaces scope parsedDemand mode = do
   let environment = phaEnvironment authority
-  demand <- moduleInputOccurrencesWithBash environment admitted capturedInterfaces scope parsedDemand
+  demand <- moduleInputOccurrencesWithBash (CapturedSources namespace) environment admitted capturedInterfaces scope parsedDemand
   demanded <- either (\failure -> case failure of
     InputDemandRenameRejected diagnostics -> throwIO (SourceDiagnostics diagnostics)
     _ -> do
@@ -5020,12 +4931,16 @@ scopedImportAdmission
   :: PipelineVariant -> Word64 -> Maybe String -> Module -> ModSummary
   -> ImportAdmissionContext -> Ghc ScopedImportAdmission
 scopedImportAdmission variant request incarnation root summary context = do
-  path <- maybe (liftIO (fail "import admission root lacks a source path"))
-    (liftIO . canonicalizePath) (ml_hs_file (ms_location summary))
+  label <- maybe (liftIO (fail "import admission root lacks a source path"))
+    pure (ml_hs_file (ms_location summary))
+  capturedRoot <- liftIO (capturedImportRoot variant label)
+  path <- liftIO (maybe (canonicalizePath label) (pure . WS.sourceLabel) capturedRoot)
   captured <- case pvImportCapture variant of
-    OrdinaryRootImports -> liftIO $ do
-      bytes <- BS.readFile path
-      pure (OrdinaryImportCapture path (captureArtifactBytes bytes) (fingerprintByteString bytes))
+    OrdinaryRootImports -> liftIO $ case capturedRoot of
+      Just source -> pure (OrdinaryImportCapture (WorldImportSource source))
+      Nothing -> do
+        bytes <- BS.readFile path
+        pure (OrdinaryImportCapture (PhysicalImportSource (captureArtifactBytes bytes) (fingerprintByteString bytes)))
     GeneratedRootImports recipe -> case pvWorldSources variant of
       Just (WorldSourceInputBasis {wsibDemand=demand}) -> do
         let whole = moduleDemandCapturedImports demand
@@ -5038,7 +4953,8 @@ scopedImportAdmission variant request incarnation root summary context = do
         whole <- either fail pure (parseCapturedGeneratedImports (ms_hspp_opts summary) source)
         pure (GeneratedImportCapture whole)
   let observed = case captured of
-        OrdinaryImportCapture _ _ fingerprint -> fingerprint
+        OrdinaryImportCapture (PhysicalImportSource _ fingerprint) -> fingerprint
+        OrdinaryImportCapture (WorldImportSource source) -> WS.sourceFingerprint source
         GeneratedImportCapture whole -> fingerprintByteString
           (capturedGeneratedScaffoldBytes (capturedGeneratedImportSource whole))
   unless (ms_mod summary == root && ms_hs_hash summary == observed) $
@@ -5046,13 +4962,19 @@ scopedImportAdmission variant request incarnation root summary context = do
   pure (ScopedImportAdmission captured context
     (ImportAttempt request incarnation root path observed))
 
+-- A label stays in the captured namespace even if the driver presents a
+-- different path. Physical roots retain the canonical path comparison.
+importDriverPath :: CapturedImportAdmission -> FilePath -> IO FilePath
+importDriverPath (OrdinaryImportCapture (WorldImportSource _)) = pure
+importDriverPath _ = canonicalizePath
+
 -- This is the driver's actual parse, not a caller-provided AST plus labels.
 -- Current-source qualification consumes this matched syntax and its origins.
 -- Exact selected owners are resolved later, after selective interface hydration.
 matchImportAdmission :: ScopedImportAdmission -> ParsedModule -> HscEnv -> IO MatchedImportDriver
 matchImportAdmission scoped@(ScopedImportAdmission captured _
     (ImportAttempt _ _ root path fingerprint)) parsed environment = do
-  actualPath <- traverse canonicalizePath (ml_hs_file (ms_location summary))
+  actualPath <- traverse (importDriverPath captured) (ml_hs_file (ms_location summary))
   unless (ms_mod summary == root && ms_hs_hash summary == fingerprint && actualPath == Just path) $
     fail "import driver belongs to another captured root"
   (driver,origins) <- case captured of
@@ -5061,7 +4983,7 @@ matchImportAdmission scoped@(ScopedImportAdmission captured _
       pure (driver,[(importOccurrenceId (capturedGeneratedImportOccurrenceSyntax occurrence),
         capturedGeneratedImportOccurrenceOrigin occurrence)
         | occurrence <- capturedGeneratedImportOccurrences whole])
-    OrdinaryImportCapture _ _ _ -> do
+    OrdinaryImportCapture _ -> do
       syntax <- either (fail . show) pure (captureImportSyntax (pm_parsed_source parsed))
       driver <- either (fail . show) pure (matchDriverImports syntax parsed)
       pure (driver,[(importOccurrenceId occurrence,AuthoredCurrent)
@@ -5122,13 +5044,13 @@ matchedImportIntents (MatchedImportDriver _ _ selected _) =
 
 -- Root-specific compiler planning borrows the same parsed body. A changed
 -- root summary refuses instead of silently substituting another parse.
-parseModuleWithImportRoot :: Maybe ParsedModule -> ModSummary -> Ghc ParsedModule
-parseModuleWithImportRoot owned summary = case owned of
+parseModuleWithImportRoot :: (FilePath -> IO FilePath) -> Maybe ParsedModule -> ModSummary -> Ghc ParsedModule
+parseModuleWithImportRoot resolvePath owned summary = case owned of
   Just parsed | ms_mod (pm_mod_summary parsed) == ms_mod summary
       && ms_hsc_src (pm_mod_summary parsed) == ms_hsc_src summary -> do
     let admitted = pm_mod_summary parsed
-    oldPath <- liftIO (traverse canonicalizePath (ml_hs_file (ms_location admitted)))
-    newPath <- liftIO (traverse canonicalizePath (ml_hs_file (ms_location summary)))
+    oldPath <- liftIO (traverse resolvePath (ml_hs_file (ms_location admitted)))
+    newPath <- liftIO (traverse resolvePath (ml_hs_file (ms_location summary)))
     unless (oldPath == newPath && ms_hs_hash admitted == ms_hs_hash summary
         && sameImportSourcePolicy (ms_hspp_opts admitted) (ms_hspp_opts summary)) $
       liftIO (fail "compiler planning changed its owned import root")
@@ -5141,8 +5063,8 @@ parseModuleWithImportRoot owned summary = case owned of
 prepareImportAdmission :: PipelineVariant -> Map.Map (String,String) CanonicalInterfaceAdmission -> ModuleName -> HscEnv -> ModSummary
   -> CheckedValueImportAuthority -> MatchedImportDriver -> IO PreparedImportAdmission
 prepareImportAdmission variant canonicalAdmissions target environment actual checkedValues matched@(MatchedImportDriver
-    (ScopedImportAdmission _ _ (ImportAttempt _ _ root path fingerprint)) driver demands _) = do
-  actualPath <- traverse canonicalizePath (ml_hs_file (ms_location actual))
+    (ScopedImportAdmission captured _ (ImportAttempt _ _ root path fingerprint)) driver demands _) = do
+  actualPath <- traverse (importDriverPath captured) (ml_hs_file (ms_location actual))
   let admitted = pm_mod_summary (driverParsedModule driver)
   unless (ms_mod actual == root && ms_hs_hash actual == fingerprint
       && actualPath == Just path && sameImportSourcePolicy (ms_hspp_opts actual) (ms_hspp_opts admitted)) $
@@ -5154,7 +5076,7 @@ prepareImportAdmission variant canonicalAdmissions target environment actual che
       _ -> do
         let detail = boundedDiagnosticText 4096 ("import frontend lacks its admitted selected module: "
               ++ moduleNameString requested ++ " (" ++ show (dependencyQualifier qualifier) ++ ")")
-        if pvWorldOnly variant then do
+        if isWorldCell variant then do
           emitWorldAcquisitionRejection "world import resolution" path detail
           throwIO WorldCellUnavailable
         else fail detail
@@ -5214,12 +5136,18 @@ completeImportAdmission :: PreparedImportAdmission -> [(String,String,Bool,Strin
 completeImportAdmission (PreparedImportAdmission (ResolvedImportAdmission
     (MatchedImportDriver (ScopedImportAdmission captured context attempt@(ImportAttempt _ _ root path fingerprint))
       _ _ sourceSelection) selected) _ _ checkedValues) consumedHome = do
+  let recheck bytes = do
+        current <- BS.readFile path
+        unless (current == bytes && fingerprintByteString current == fingerprint) $
+          fail "completed import source changed after its frontend"
+        pure bytes
   bytes <- case captured of
-    GeneratedImportCapture whole -> pure (capturedGeneratedScaffoldBytes (capturedGeneratedImportSource whole))
-    OrdinaryImportCapture _ body _ -> pure (artifactBytes body)
-  current <- BS.readFile path
-  unless (current == bytes && fingerprintByteString current == fingerprint) $
-    fail "completed import source changed after its frontend"
+    GeneratedImportCapture whole -> recheck (capturedGeneratedScaffoldBytes (capturedGeneratedImportSource whole))
+    OrdinaryImportCapture (PhysicalImportSource body _) -> recheck (artifactBytes body)
+    OrdinaryImportCapture (WorldImportSource source) -> do
+      unless (WS.sourceLabel source == path && WS.sourceFingerprint source == fingerprint) $
+        throwIO WorldQueryCorrupt
+      pure (WS.sourceBytes source)
   let role AuthoredCurrent = 1
       role InheritedLexical = 2
       role ProtectedCompiler = 4
@@ -5385,6 +5313,7 @@ data WorldPhasePlan result = WorldPhasePlan
   , wmpTarget :: ModuleName
   , wmpSourceOwners :: Set.Set (String,String)
   , wmpMatched :: MatchedImportDriver
+  , wmpNamespace :: WS.WorldSources
   , wmpInputOwner :: WorldInputReader
   , wmpFacts :: WorldInputFacts
   , wmpAccumulated :: IORef HydratedInterfaceClosure
@@ -5423,7 +5352,7 @@ afterLoadPhaseEnvironment plan admitted authority = case pepRegime plan of
         >>= either (liftIO . fail) pure
       setSession (phaEnvironment settled)
   WorldPhaseEnvironment world -> do
-    let observation@(SourceGraphObservation graph _) = wmpObservation world
+    let observation@(SourceGraphObservation graph _ _) = wmpObservation world
     liftIO (requireSourceObservation observation graph)
     sourceAuthority <- liftIO (advancePhaseAuthorityEnvironment authority
       ((phaEnvironment authority) {hsc_mod_graph=graph}))
@@ -5731,7 +5660,7 @@ resolveWorldModuleInputs plan authority support admitted = do
           projectRefinedDemandImports whole driver (nativeImportSyntax declared) annotatedDemand
         _ -> throwIO WorldCellCorrupt
       (quoteAdmissions,quoteCaptures) <- quoteInputs admitted
-      (selectedAuthority,acquired) <- acquireWorldCellInputs (wmpInputOwner plan) facts accumulated path
+      (selectedAuthority,acquired) <- acquireWorldCellInputs (wmpNamespace plan) (wmpInputOwner plan) facts accumulated path
         offset sourceOwners authority quoteAdmissions quoteCaptures demandScope refinedDemand (case operation of
           WorldCellSource {} -> WorldCellInputDemand
           WorldObservationSource {} -> WorldObservationInputDemand)
@@ -6354,7 +6283,7 @@ elideUnusedQuasiQuoteCodegen timing target graph
   | any (isNothing . ms_hspp_buf) quoteSummaries = pure graph
   | otherwise = do
       parsed <- forM quoteSummaries $ \summary ->
-        parseModuleWithImportRoot (Just target) summary
+        parseModuleWithImportRoot canonicalizePath (Just target) summary
       if any (not . null . occurrences) parsed
         then pure graph
         else do
@@ -6391,7 +6320,7 @@ admitWorldQuoteFreeModuleGraph timing targetProof driverRoot graph = do
       _ -> do
         when (isNothing (ms_hspp_buf summary))
           (liftIO (throwIO (WorldModulePolicyFailure (ms_hspp_file summary) WorldUntrackedOptions)))
-        parsed <- parseModuleWithImportRoot driverRoot summary
+        parsed <- parseModuleWithImportRoot pure driverRoot summary
         unless (classifyQuasiQuoteUse parsed == NoQuasiQuotes)
           (liftIO (throwIO (WorldModulePolicyFailure (ms_hspp_file summary) WorldUntrackedOptions)))
   -- Downsweep propagates the target's executable-backend requirement to
@@ -6815,14 +6744,20 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
       either (liftIO . ioError . userError) pure verified
     capturedTarget <- forM (pvGeneratedScaffold variant) $ \recipe ->
       liftIO (captureGeneratedScaffoldSource recipe path) >>= either (liftIO . fail) pure
-    target <- guessTarget path Nothing Nothing
-    capturedTargetInput <- case capturedTarget of
-      Nothing -> pure target
-      Just captured -> do
-        now <- liftIO (getModificationTime path)
-        pure target {targetContents=Just
-          (stringToStringBuffer (Text.unpack (capturedGeneratedScaffoldText captured)),now)}
-    setTargets [capturedTargetInput]
+    let held = pvWorldNamespace variant
+        capturedRoot = capturedSource variant path
+        provenance = case held of
+          Nothing -> DiskInputs
+          Just inputs -> HeldInputs (worldNamespace inputs) (if capturedRoot then Nothing else Just path)
+    if capturedRoot then setTargets [] else do
+      target <- guessTarget path Nothing Nothing
+      capturedTargetInput <- case capturedTarget of
+        Nothing -> pure target
+        Just captured -> do
+          now <- liftIO (getModificationTime path)
+          pure target {targetContents=Just
+            (stringToStringBuffer (Text.unpack (capturedGeneratedScaffoldText captured)),now)}
+      setTargets [capturedTargetInput]
     -- Install diagnostic capture before load/typecheck. Target warnings become
     -- part of a successful result; all source errors remain available if 'load'' reports
     -- only a 'Failed' flag rather than throwing a 'SourceError'.
@@ -6849,71 +6784,63 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     -- before any shared package interface is demanded. Package unfoldings and
     -- home type identities remain available without an EPS flush.
     previous <- getSession
-    let headerBasis = if sourceReuseDisabled then Nothing else wsibSourceHeaders <$> pvWorldSources variant
+    let headerBasis = if sourceReuseDisabled then Nothing else held
         excluded = pvDownsweepExcludes variant
-        ordinary = do
-          physicalSweep <- offerPhysicalHeaders headerBasis
-          graph <- withSourcePreprocessing (checksPublicModule selection || pvWorldOnly variant) path (Just warnRef)
-            physicalSweep (depanalSourceModules excluded)
-          pure (graph,Set.empty)
-        -- Canonical qualification has already stabilized its logical spans.
-        -- A committed ordinary plan first replays the physical headers.
         qualified = pvWorldSources variant >>= wsibQualifiedGraph
+        prefix = "world.cell.source_headers_"
         offer = case pvWorldSources variant of
           Just inputs | isJust headerBasis, isJust capturedTarget
             , null (mgModSummaries' (hsc_mod_graph previous)), not (wholeGraphDiagnostics (hsc_dflags previous)) ->
               case qualified of
                 Just graph -> pure (Just graph)
                 Nothing | null (worldImportEntries (wsibImports inputs)), null excluded ->
-                  rebuildWorldSupport headerBasis excluded
+                  rebuildWorldSupport prefix headerBasis excluded
                 _ -> pure Nothing
           _ -> pure Nothing
-        select graph = do
-          let summaries = [summary | ModuleNode _ summary <- mgModSummaries' graph]
-          guard (all ((`notElem` excluded) . ms_mod_name) summaries)
-          pure (graph,summaries)
-    (physicalGraph,reusedHeaders) <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ do
-      offered <- offer
-      case offered >>= select of
-       Nothing -> ordinary
-       Just (support,summaries) -> do
+    physicalGraph <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ case held of
+      Nothing -> withSourcePreprocessing (checksPublicModule selection) path (Just warnRef)
+        (depanalSourceModules excluded)
+      Just inputs | capturedRoot -> do
+        file <- maybe (liftIO (throwIO WorldQueryCorrupt)) pure (WS.lookupSource (worldNamespace inputs) path)
+        let name = mkModuleName (map (\c -> if c == pathSeparator then '.' else c)
+                     (dropExtension (WS.sourceRelative file)))
+        WG.loadWorldSourceGraph (worldGraph prefix inputs) excluded [name] (mkModuleGraph [])
+      Just inputs -> do
+        let sourceGraph = worldGraph prefix inputs
+        liftIO (WG.clearWorldSearch previous) >>= setSession
+        driver <- withSourcePreprocessing True path (Just warnRef) (depanalSourceModules excluded)
+        offered <- offer
         let counter = if isJust qualified then "world.cell.qualified_driver_" else "world.cell.committed_driver_"
-        liftIO (emitCount timing (counter ++ "attempts") 1)
-        let names = map ms_mod_name summaries
-        driver <- withSourcePreprocessing True path (Just warnRef) Nothing
-          (depanalSourceModules (names ++ excluded))
-        -- Qualification's temporary Finder is gone. Resolve every owner in
-        -- the driver's current search view before using its physical summary.
-        current <- getSession
-        sameOwners <- liftIO $ forM summaries $ \summary -> do
-          found <- findImportedModule current (ms_mod_name summary) NoPkgQual
-          pure $ case found of
-            Found location owner -> owner == ms_mod summary && ml_hs_file location == ml_hs_file (ms_location summary)
-            _ -> False
-        case joinQualifiedDriver support driver of
-          Just graph | and sameOwners -> do
-            liftIO (emitCount timing (counter ++ "reused_modules") (toInteger (length names)))
-            pure (graph,if isJust qualified then Set.fromList names else Set.empty)
-          _ -> do
-            setSession previous
-            liftIO (writeIORef warnRef [] >> writeIORef errorRef [])
-            ordinary
+            join support = do
+              let names = [ms_mod_name summary | ModuleNode _ summary <- mgModSummaries' support]
+              guard (all (`notElem` excluded) names)
+              joined <- joinQualifiedDriver support driver
+              pure (joined,length names)
+        liftIO $ forM_ offered $ \_ -> emitCount timing (counter ++ "attempts") 1
+        case offered >>= join of
+          Just (graph,count) -> do
+            installed <- WG.installWorldDriverGraph sourceGraph excluded driver graph
+            if installed then do
+              liftIO (emitCount timing (counter ++ "reused_modules") (toInteger count))
+              pure graph
+            else WG.loadWorldSourceGraph sourceGraph excluded [] driver
+          Nothing -> WG.loadWorldSourceGraph sourceGraph excluded [] driver
     modGraphDownsweep <- timeDetailPhase timing "ghc_setup" "source_locations" $
-      stabilizeSourceLocations timing (pvCapturedSourcePaths variant) (DriverHeaders reusedHeaders) headerBasis physicalGraph
-    targetOwner <- liftIO (targetModuleFor modGraphDownsweep path)
+      stabilizeSourceLocations (capturedSource variant) physicalGraph
+    targetOwner <- liftIO (targetModuleFor variant modGraphDownsweep path)
     liftIO (stageWorldSupport headerBasis targetOwner modGraphDownsweep)
     targetSummary <- case [summary | ModuleNode _ summary <- mgModSummaries' modGraphDownsweep
         , ms_mod summary == targetOwner, ms_hsc_src summary == HsSrcFile] of
       [summary] -> pure summary
       _ -> liftIO (fail "import admission lacks its unique actual root summary")
-    when (checksPublicModule selection || pvWorldOnly variant) $ liftIO $
+    when (checksPublicModule selection || isWorldCell variant) $ liftIO $
       requireWorldHeaderPolicy WorldDownsweepGraph (ms_hspp_file targetSummary)
         (hsc_dflags previous) (ms_hspp_opts targetSummary)
     driverTarget <- timeDetailPhase timing "ghc_setup" "target_parse" $
       withTargetWarningCollector path warnRef errorRef $
         parseModule (targetSummary {ms_hspp_opts=canonicalizeDFlags (ms_hspp_opts targetSummary)})
     discoveryEnvironment <- getSession
-    policyTarget <- if pvWorldOnly variant && isJust capturedTarget
+    policyTarget <- if isWorldCell variant && isJust capturedTarget
       then pure (Just targetOwner)
       else pure Nothing
     targetQuoteProof <- case (pvWorldSources variant,capturedTarget,policyTarget) of
@@ -6924,20 +6851,21 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         | otherwise -> liftIO (throwIO WorldCellCorrupt)
       (Nothing,_,_) -> pure Nothing
       _ -> liftIO (throwIO WorldCellCorrupt)
-    modGraphRaw <- timeDetailPhase timing "ghc_setup" "graph_policy" $ if checksPublicModule selection || pvWorldOnly variant
+    modGraphRaw <- timeDetailPhase timing "ghc_setup" "graph_policy" $ if checksPublicModule selection || isWorldCell variant
       then admitWorldQuoteFreeModuleGraph timing targetQuoteProof (Just driverTarget) modGraphDownsweep
       else elideUnusedQuasiQuoteCodegen timing driverTarget modGraphDownsweep
     completedWorldSources <- timeDetailPhase timing "ghc_setup" "world_import_basis" $ forM (pvWorldSources variant) $ \inputs -> withHeldWorldSourceRefusal $ do
-      (completed,hydrated) <- completeWorldImportBasis (wsibAccumulated inputs) (wsibOwner inputs)
+      (completed,hydrated) <- completeWorldImportBasis (wsibSourceHeaders inputs) (wsibAccumulated inputs) (wsibOwner inputs)
         discoveryEnvironment (wsibFacts inputs) (wsibDeclarations inputs) (wsibIntents inputs)
         (wsibDemand inputs) (wsibImports inputs) (wsibHydratedImports inputs) modGraphRaw
       setSession (hydratedExactEnvironment hydrated)
       pure inputs {wsibImports=completed,wsibHydratedImports=hydrated}
-    let completedVariant = variant {pvWorldSources=completedWorldSources}
+    let completedVariant = variant {pvSourceRoute=maybe (pvSourceRoute variant) CellRoute completedWorldSources}
+        shippedSources = maybe PhysicalSources (CapturedSources . worldNamespace) (pvWorldNamespace variant)
     importEnvironment <- getSession
     sourceObservation <- timeDetailPhase timing "ghc_setup" "source_observation" $ liftIO $ case completedWorldSources of
-      Nothing -> observeSourceGraph importEnvironment modGraphRaw
-      Just inputs -> observeCompletedWorldSourceGraph (wsibImports inputs) importEnvironment modGraphRaw
+      Nothing -> observeSourceGraph provenance importEnvironment modGraphRaw
+      Just inputs -> observeCompletedWorldSourceGraph (worldNamespace (wsibSourceHeaders inputs)) path (wsibImports inputs) importEnvironment modGraphRaw
     importContext <- case (pvExactScope completedVariant,pvWorldSources completedVariant) of
           (Just scope,Nothing) -> pure (FiniteImportContext scope)
           (Nothing,Just (WorldSourceInputBasis {wsibFacts=facts,wsibImports=imports,wsibPrefix=WorldPrefixLexicalOwners prefix})) -> do
@@ -6950,7 +6878,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           _ -> liftIO (throwIO CheckedPurposeMismatch)
     scopedImports <- scopedImportAdmission completedVariant requestIdentity incarnation targetOwner targetSummary importContext
     matchedImports0 <- timeDetailPhase timing "ghc_setup" "import_matching" $ liftIO (matchImportAdmission scopedImports driverTarget importEnvironment)
-    when (checksPublicModule selection || pvWorldOnly completedVariant) $
+    when (checksPublicModule selection || isWorldCell completedVariant) $
       forM_ [summary | ModuleNode _ summary <- mgModSummaries' modGraphRaw] $ \summary -> liftIO $ do
         requireWorldHeaderPolicy WorldDownsweepGraph (ms_hspp_file summary) (hsc_dflags previous) (ms_hspp_opts summary)
         when (isReservedSessionModuleName (moduleNameString (ms_mod_name summary))
@@ -6975,7 +6903,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               let roots = [stabilizeEffectRows (typedCaptureType captured)
                     | item <- pendingSegmentItems segment, captured <- typedItemCaptures item]
               admitted <- if hostBindingOriginsRequired roots then originAdmissions else pure Map.empty
-              prepare env admitted segment)
+              prepare shippedSources env admitted segment)
               `catch` \(failure :: SomeException) -> do
                 recordLoadFailure loadFailureOwner (TypedTargetPreparation targetName)
                   (case fromException failure :: Maybe SomeAsyncException of
@@ -7297,10 +7225,10 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     let sourceOrder = [summary
           | ModuleNode _ summary <- flattenSCCs (topSortModuleGraph True modGraphRaw Nothing)
           , ms_hsc_src summary == HsSrcFile]
-    worldSources <- timeDetailPhase timing "ghc_setup" "world_source_selection" $ forM (pvWorldSources completedVariant) $ \(WorldSourceInputBasis {wsibFacts=facts,wsibAccumulated=privateInputs,wsibImports=imports,wsibPrefix=prefixImports}) -> do
+    worldSources <- timeDetailPhase timing "ghc_setup" "world_source_selection" $ forM (pvWorldSources completedVariant) $ \(WorldSourceInputBasis {wsibSourceHeaders=headers,wsibFacts=facts,wsibAccumulated=privateInputs,wsibImports=imports,wsibPrefix=prefixImports}) -> do
       when (isJust (pvExactScope completedVariant)) (liftIO (throwIO WorldCellCorrupt))
       withHeldWorldSourceRefusal $
-        captureHeldWorldSourceSelection (not sourceReuseDisabled) facts privateInputs imports prefixImports
+        captureHeldWorldSourceSelection headers (not sourceReuseDisabled) facts privateInputs imports prefixImports
           (matchedImportDriver matchedImports0) sourceObservation
     sourceSelection <- timeDetailPhase timing "ghc_setup" "exact_source_selection" $ case pvExactScope completedVariant of
       Nothing -> pure Nothing
@@ -7513,7 +7441,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             , ms_mod summary /= targetOwner
             , not (isReservedSessionModuleName (moduleNameString (ms_mod_name summary)))
             , Just physical <- [normalise <$> ml_hs_file (ms_location summary)]
-            , physical `Set.member` pvCapturedSourcePaths completedVariant
+            , capturedSource completedVariant physical
             , ms_mod_name summary `Map.notMember` normalCandidates
             , isNothing (canonicalOriginalFor summary)]
         fallbackVersions = Map.withoutKeys
@@ -7930,7 +7858,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
         refuseHome site owner = do
           emitCount timing ("phase_home_refusal." ++ site ++ "."
             ++ unitString (moduleUnit owner) ++ ":" ++ moduleNameString (moduleName owner)) 1
-          if pvWorldOnly completedVariant then throwIO WorldCellCorrupt
+          if isWorldCell completedVariant then throwIO WorldCellCorrupt
             else throwIO (CompletedModuleHomeMismatch owner)
         phaseLabel = \case
           MakeModuleFrontend _ -> "make"
@@ -7965,7 +7893,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
           unless (name == moduleName owner && mi_hsc_src iface == HsSrcFile
               && moduleUnit owner == homeUnitAsUnit (hsc_home_unit environment)
               && (case admission of
-                CurrentSourceAdmission -> not (pvWorldOnly completedVariant) || length summaries == 1
+                CurrentSourceAdmission -> not (isWorldCell completedVariant) || length summaries == 1
                 CompletedPrefixAdmission -> True)) (refuseHome ("metadata." ++ phaseLabel phase) owner)
           case lookupHpt (hsc_HPT environment) name of
             Nothing -> case phase of
@@ -8279,7 +8207,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     (Map.insert (ms_mod summaryC) (quotes, current) known, ()))
                   when (ms_mod_name summaryC == targetName) (writeIORef targetEnvironmentRef (Just tcg))
                   reuseEvent SourceFrontend ReuseWork Absent summaryC
-                  when (pvWorldOnly completedVariant) $ emitCount timing
+                  when (isWorldCell completedVariant) $ emitCount timing
                     ("world.cell.source_frontends." ++ unitString (moduleUnit (ms_mod summaryC))
                       ++ ":" ++ moduleNameString (ms_mod_name summaryC)) 1
                   when timing $ hPutStrLn stderr $
@@ -8583,7 +8511,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                     liftIO (validateCompilationFamilies familyEnvironment tcg)
                     pure (tcg, quotes)
                 liftIO (reuseEvent SourceFrontend ReuseWork Absent modSum)
-                when (pvWorldOnly completedVariant) $ liftIO $ emitCount timing
+                when (isWorldCell completedVariant) $ liftIO $ emitCount timing
                   ("world.cell.source_frontends." ++ unitString (moduleUnit (ms_mod modSum))
                     ++ ":" ++ moduleNameString (ms_mod_name modSum)) 1
                 when (ms_mod_name modSum == targetName) $
@@ -8790,7 +8718,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                           Just (WorldPrivateCompletion _ _ _ _ origins _) -> origins
                           Nothing -> Nothing
                         inputs = PreparedModuleCompletionInputs recovery sourceOwners siblings nativeInputs reuseContext selectedCanonicalInterfaces
-                          acquiredCanonical jsonOrigins
+                          acquiredCanonical jsonOrigins shippedSources
                     liftIO (factory (env {hsc_logger = loweringLogger}) interfaces
                       targetOwner (pvExactScope completedVariant) inputs)
               lowerTasks preparedNormallyReusable observer tasks = liftIO $ timePhase timing "prepared_graph" $ do
@@ -9278,6 +9206,7 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   , ownedPrInjectedSessionInterfaces = injectedBaseline
                   , ownedPrProducedSessionInterfaces = injectedTyped
                   , ownedPrCanonicalInterfaceAdmissions = selectedCanonicalInterfaces
+                  , ownedPrShippedSources = shippedSources
                   , ownedPrCapturedType = targetCaptureDisplay targetCapture
                   , ownedPrCheckedBinderPins = targetCapturePins targetCapture
                   , ownedPrResultType   = targetCaptureResultType targetCapture
@@ -9286,8 +9215,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                   , ownedPrTargetTcGblEnv = targetEnvironment
                   }
             dependencies <- liftIO $ measureCompilerTimingPhase workTiming CompletionEvidence $ do
-              captured <- captureDependencySources sourceCaptureGraph
-              evidence <- dependencyEvidenceFor hscFinal captured freshGraph
+              captured <- captureDependencySources provenance sourceCaptureGraph
+              evidence <- dependencyEvidenceFor provenance hscFinal captured freshGraph
                 (zip (map (ms_mod_name . observationSummary) observations) moduleFacts)
               pure evidence
             productInterfaces <- liftIO (readIORef productInterfacesRef)
@@ -9445,9 +9374,9 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 "accepted metadata candidate changed before checked receipt"
               exactCompilation <- liftIO completeActualImports
               evidence <- if isJust exactCompilation then do
-                captured <- liftIO (captureDependencySources sourceCaptureGraph)
+                captured <- liftIO (captureDependencySources provenance sourceCaptureGraph)
                 checkedFacts <- liftIO (readIORef checkedFactsRef)
-                Just <$> liftIO (dependencyEvidenceFor env captured freshGraph checkedFacts)
+                Just <$> liftIO (dependencyEvidenceFor provenance env captured freshGraph checkedFacts)
                 else pure Nothing
               forM_ exactCompilation $ \compilation -> forM_ evidence $ \observed ->
                 liftIO (writeCheckedExactCompilation env compilation observed)
@@ -9537,8 +9466,8 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
             home <- case lookupHpt (hsc_HPT environment) targetName of
               Just selected | mi_module (hm_iface selected) == actualTarget -> pure selected
               _ -> liftIO (fail "checked public module target interface is absent")
-            captured <- liftIO (captureDependencySources sourceCaptureGraph)
-            evidence <- liftIO (dependencyEvidenceFor environment captured freshGraph facts)
+            captured <- liftIO (captureDependencySources provenance sourceCaptureGraph)
+            evidence <- liftIO (dependencyEvidenceFor provenance environment captured freshGraph facts)
             unless (dependencyCacheSafe evidence && dependencySelectionComplete evidence)
               (liftIO (throwIO (WorldModulePolicyFailure path WorldUncapturedDependency)))
             pure (CheckedPublicModuleResult home (hsc_HPT environment) evidence (crWarnings checked))
@@ -9581,8 +9510,8 @@ compilePurposeLabel purpose = case purpose of
 -- | Hash every source and compare it with the fingerprint captured by GHC's
 -- downsweep. A mismatch makes the evidence incomplete; publication re-hashes
 -- the SHA-256 evidence once more before exposing the artifact bundle.
-captureDependencySources :: ModuleGraph -> IO ([DependencySource], Bool)
-captureDependencySources graph = do
+captureDependencySources :: SourceInputs -> ModuleGraph -> IO ([DependencySource], Bool)
+captureDependencySources inputs graph = do
   captured <- forM [summary | ModuleNode _ summary <- mgModSummaries' graph] $ \summary ->
     case ml_hs_file (ms_location summary) of
       Nothing -> pure (Nothing, False)
@@ -9591,7 +9520,12 @@ captureDependencySources graph = do
         -- GHC's summary fingerprint covers the source read during downsweep.
         -- Both hashes come from this same read, so no race can associate the
         -- compiler fingerprint for one version with SHA-256 for another.
-        (evidence, fingerprint) <- sourceEvidenceWithFingerprint absolute
+        (evidence, fingerprint) <- case inputs of
+          DiskInputs -> sourceEvidenceWithFingerprint absolute
+          HeldInputs sources generated -> case WS.lookupPath sources absolute of
+            WS.Present file -> pure (WS.sourceEvidence file,WS.sourceFingerprint file)
+            WS.Outside | Just absolute == generated -> sourceEvidenceWithFingerprint absolute
+            _ -> throwIO InterfaceSourceObservationIncomplete
         pure (Just evidence, fingerprint == ms_hs_hash summary)
   let complete = all (\(item, matchesSummary) -> isJust item && matchesSummary) captured
       unique = Map.fromList
@@ -9642,7 +9576,7 @@ certifyModuleCandidates
   -> Ghc (Map.Map ModuleName AdmittedSourceCandidate)
 certifyModuleCandidates interfaceViews requestIdentity forkContext expectedProducer exactScope sourceFreeOwners captured manifest graph targetName = do
   sourceEnvironment <- getSession
-  sourceObservation <- liftIO (observeSourceGraph sourceEnvironment graph)
+  sourceObservation <- liftIO (observeSourceGraph DiskInputs sourceEnvironment graph)
   timing <- liftIO readTimingEnabled
   observations <- liftIO (newIORef Map.empty)
   let boundedDetail detail = case splitAt 192 detail of
@@ -9663,7 +9597,7 @@ certifyModuleCandidates interfaceViews requestIdentity forkContext expectedProdu
       pure Map.empty
     Right candidates -> do
       env <- getSession
-      current <- liftIO (dependencyEvidenceFor env ([], True) graph [])
+      current <- liftIO (dependencyEvidenceFor DiskInputs env ([], True) graph [])
       let summaries = Map.fromList
             [ (ms_mod_name summary, summary)
             | ModuleNode _ summary <- mgModSummaries' graph
@@ -10114,10 +10048,13 @@ sourceEvidenceGraphFor exactOwners sourceOwners graph =
     strip node = node
 
 dependencyEvidenceFor
-  :: HscEnv -> ([DependencySource], Bool) -> ModuleGraph -> [(ModuleName, ModuleFacts)]
+  :: SourceInputs -> HscEnv -> ([DependencySource], Bool) -> ModuleGraph -> [(ModuleName, ModuleFacts)]
   -> IO DependencyEvidence
-dependencyEvidenceFor env (sources, sourcesComplete) graph moduleFacts = do
-  let graphSummaries = [summary | ModuleNode _ summary <- mgModSummaries' graph]
+dependencyEvidenceFor inputs env (sources, sourcesComplete) graph moduleFacts = do
+  let held = case inputs of
+        DiskInputs -> False
+        HeldInputs {} -> True
+      graphSummaries = [summary | ModuleNode _ summary <- mgModSummaries' graph]
       factsByName = Map.fromList moduleFacts
   summarySources <- forM graphSummaries $ \summary ->
     case ml_hs_file (ms_location summary) of
@@ -10153,7 +10090,7 @@ dependencyEvidenceFor env (sources, sourcesComplete) graph moduleFacts = do
     (if any (\(qualifier, _, _) -> homeLookup qualifier) allImports then roots else [])
   absoluteCandidates <- forM allImports $ \(qualifier, imported, isBoot) -> do
     let chosen = homeSelection qualifier imported isBoot
-        candidates = if homeLookup qualifier
+        candidates = if not held && homeLookup qualifier
           then dependencyCandidates searchPath (moduleNameString imported) isBoot chosen
           else []
     pure DependencyResolution
@@ -10195,7 +10132,7 @@ dependencyEvidenceFor env (sources, sourcesComplete) graph moduleFacts = do
       hasUntrackedExecution = any untrackedExecution graphSummaries
       complete = sourcesComplete && not (any (moduleFactHasDependentFiles . snd) moduleFacts)
         && not hasUntrackedExecution
-        && all (\resolution -> not (null (dependencyResolutionCandidates resolution))
+        && all (\resolution -> held || not (null (dependencyResolutionCandidates resolution))
               || case dependencyResolutionQualifier resolution of
                   DependencyOtherUnit _ -> True
                   _ -> False)
@@ -10454,7 +10391,7 @@ data WorldCellInputs = WorldCellInputs
   , worldCellSourceSelection :: Maybe SourceSelectedOriginals
   -- Ordered physical aliases from this completion's held source backing.
   -- They retain no lease and grant no source identity or filesystem authority.
-  , worldCellSourceRootAliases :: [FilePath]
+  , worldCellSources :: WS.WorldSources
   , worldCellHydratedInterfaces :: HydratedInterfaceClosure
   , worldCellSelectedInterfaces :: HydratedExactInterfaces
   , worldCellSelectedTypeInterfaces :: HydratedInterfaceClosure
@@ -11463,7 +11400,7 @@ residentCompileOne guard producer selection retained universeRef active interpre
       activateRecovery (universeInterpreter universe) (universePackageFinder universe) interpreterAttempt)
     policy incarnation timing requestIdentity sessionT0 resources variant path
   final <- getSession
-  targetOwner <- liftIO (targetModuleFor (hsc_mod_graph final) path)
+  targetOwner <- liftIO (targetModuleFor variant (hsc_mod_graph final) path)
   recovery <- liftIO (readIORef recoveryRef)
   recoverySnapshot <- liftIO (freezeRecoverySnapshot recovery)
   let context = ActiveCompilerAttempt final
@@ -11813,13 +11750,11 @@ normalVariant purpose = do
    { pvLabel = "runPipeline"
    , pvPurpose = purpose
    , pvExactScope = Nothing
-   , pvCapturedSourcePaths = Set.empty
-   , pvWorldOnly = False
+   , pvSourceRoute = FilesystemRoute
    , pvWorldOriginalBindings = Map.empty
    , pvWorldCompletedDependencies = Nothing
    , pvDependencyBasis = Nothing
    , pvWorldOperand = Nothing
-   , pvWorldSources = Nothing
    , pvHostBindingTypeInputs = \_ -> pure []
    , pvCompilerProducer = Nothing
    , pvImportCapture = captureRoute
@@ -11955,8 +11890,8 @@ withCycleHooks action = reifyGhc $ \session -> bracket
 -- GHC's summary walk reaches this phase hook for every actually demanded
 -- source. FileArgs parses the module's real LANGUAGE/OPTIONS before either
 -- preprocessing phase can run; a frontend-only check would be too late.
-withSourcePreprocessing :: Bool -> FilePath -> Maybe (IORef [(String,Diag)]) -> Maybe WorldPhysicalSweep -> Ghc a -> Ghc a
-withSourcePreprocessing enabled path warnings sweep action
+withSourcePreprocessing :: Bool -> FilePath -> Maybe (IORef [(String,Diag)]) -> Ghc a -> Ghc a
+withSourcePreprocessing enabled path warnings action
   | not enabled && isNothing warnings = action
   | otherwise = reifyGhc $ \session -> do
       targetInputs <- newIORef (Set.singleton path)
@@ -11998,9 +11933,6 @@ withSourcePreprocessing enabled path warnings sweep action
               when enabled (requireWorldHeaderPolicy WorldBeforeFileArguments source admitted (hsc_dflags sourceEnv))
               result@(effective,parserWarnings,flagWarnings) <- delegate phase
               when enabled (requireWorldHeaderPolicy WorldAfterFileArguments source admitted effective)
-              forM_ sweep $ \(WorldPhysicalSweep _ _ observations) ->
-                modifyIORef' observations (Map.insert source
-                  (isEmptyMessages parserWarnings && isEmptyMessages flagWarnings))
               selected <- Set.member source <$> readIORef targetInputs
               let messages = unionMessages (GhcPsMessage <$> parserWarnings) (GhcDriverMessage <$> flagWarnings)
                   visible = mkMessages (listToBag [message | message <- toList (getMessages messages)
@@ -12210,7 +12142,7 @@ selectCurrentSourceOriginals admitted resolved recipe sourceGraph = do
             relevant resolution = (dependencyResolutionQualifier resolution,dependencyResolutionModule resolution,
               dependencyResolutionBoot resolution) `Set.member`
                 (relevantImports `Set.difference` validatedOriginalExactImports validation)
-        (sources,complete) <- liftIO (captureDependencySources selectedGraph)
+        (sources,complete) <- liftIO (captureDependencySources DiskInputs selectedGraph)
         unless complete $ liftIO (throwIO (ExecutionSourceChangedDuring root CurrentSourceSelectionIncomplete))
         let resolutions = filter relevant (dependencyResolutions current)
         absent <- liftIO (revalidateDependencyResolutions resolutions)
@@ -12256,7 +12188,7 @@ withHeldWorldSourceRefusal action = reifyGhc $ \session ->
 matchedWorldQualification :: SourceValidationInputs -> WorldImportBasis
   -> SourceGraphObservation -> Maybe (ValidatedOriginalSources,[DependencySource])
 matchedWorldQualification (SourceValidationInputs (WorldSourceValidation _) captured proofs _) basis
-    (SourceGraphObservation graph observed) = do
+    (SourceGraphObservation graph observed _) = do
   [batch] <- pure (worldImportValidatedSources basis)
   let selected = Map.keysSet proofs
       issued = validatedOriginalEvidence batch
@@ -12296,11 +12228,18 @@ matchedWorldQualification (SourceValidationInputs (WorldSourceValidation _) capt
   pure (batch {validatedOriginalEvidence=issued {dependencyResolutions=dependencyResolutions observed}},sources)
 matchedWorldQualification _ _ _ = Nothing
 
-captureHeldWorldSourceSelection :: Bool -> WorldInputFacts -> IORef HydratedInterfaceClosure
+verifyWorldSelection :: WS.WorldSources -> SourceSelectedOriginals -> IO ()
+verifyWorldSelection sources (SourceSelectedOriginals _ evidence) =
+  case WS.verifySources sources (dependencySources evidence) >>
+       WS.verifyResolutions sources (dependencyResolutions evidence) of
+    Left _ -> throwIO WorldCellUnavailable
+    Right () -> pure ()
+
+captureHeldWorldSourceSelection :: WorldSourceHeaders -> Bool -> WorldInputFacts -> IORef HydratedInterfaceClosure
   -> WorldImportBasis -> WorldPrefixLexicalOwners -> ParsedModule -> SourceGraphObservation
   -> Ghc WorldSourceSelection
-captureHeldWorldSourceSelection reuse facts accumulated imported (WorldPrefixLexicalOwners prefixOwners) driverRoot
-    observation@(SourceGraphObservation graph _) = do
+captureHeldWorldSourceSelection headers reuse facts accumulated imported (WorldPrefixLexicalOwners prefixOwners) driverRoot
+    observation@(SourceGraphObservation graph _ _) = do
   environment <- getSession
   let ownerKey owner = (unitString (moduleUnit owner),moduleNameString (moduleName owner))
       home = unitString (homeUnitId (hsc_home_unit environment))
@@ -12332,7 +12271,7 @@ captureHeldWorldSourceSelection reuse facts accumulated imported (WorldPrefixLex
         "demanded source lacks a validated physical candidate"
       throwIO WorldCellUnsupported
     private <- liftIO (readIORef accumulated)
-    inputs <- either (liftIO . throwIO) pure (hydratedClosureAsCapturedInputs private >>= \captured -> worldSourceValidationInputs Nothing typeEntries captured proofs)
+    inputs <- either (liftIO . throwIO) pure (hydratedClosureAsCapturedInputs private >>= \captured -> worldSourceValidationInputs headers typeEntries captured proofs)
     -- The selected SOURCE roots bring their entire exact TYPE requirement
     -- closure. The shared validator derives source-less Finder locations and
     -- downsweep exclusions from every noncanonical artifact in that closure.
@@ -12383,7 +12322,7 @@ captureHeldWorldSourceSelection reuse facts accumulated imported (WorldPrefixLex
     sources <- case observedSources of
       Just rows -> pure rows
       Nothing -> do
-        (rows,complete) <- liftIO (captureDependencySources selectedGraph)
+        (rows,complete) <- liftIO (captureDependencySources (HeldInputs (worldNamespace headers) Nothing) selectedGraph)
         unless complete (liftIO (throwIO WorldCellUnavailable))
         pure rows
     selectedPhysical <- forM (Map.toAscList (Map.restrictKeys proofs selectedKeys)) $ \(key,proof) -> do
@@ -12406,10 +12345,7 @@ captureHeldWorldSourceSelection reuse facts accumulated imported (WorldPrefixLex
           (Map.restrictKeys proofs selectedKeys)
     let closure = validatedOriginalInputs validation
         selection = SourceSelectedOriginals claims evidence
-    -- Even an exact projection must freshly check all selected logical
-    -- paths and every earlier lookup candidate before admitting the closure.
-    unchanged <- liftIO (revalidateSourceSelectedOriginals selection)
-    unless unchanged (liftIO (throwIO WorldCellUnavailable))
+    liftIO (verifyWorldSelection (worldNamespace headers) selection)
     when (isJust observedSources) $ liftIO $ do
       timing <- readTimingEnabled
       emitCount timing "world.cell.reused_source_qualifications" (toInteger (Set.size demanded))
@@ -12439,7 +12375,7 @@ data ValidatedOriginalSources = ValidatedOriginalSources
 sourceReuseDisabledForRequest :: IO Bool
 sourceReuseDisabledForRequest = (== Just "1") <$> lookupEnv "TIDEPOOL_DISABLE_SOURCE_REUSE"
 
-data SourceValidationPolicy = WorldSourceValidation (Maybe WorldSourceHeaders) | FiniteSourceValidation
+data SourceValidationPolicy = WorldSourceValidation WorldSourceHeaders | FiniteSourceValidation
 
 data SourcePackageInputs = ExactScopeSourcePackages ExactScope
   | WorldSourcePackages (Map.Map (String,String) PackageImportEvidence)
@@ -12447,7 +12383,7 @@ data SourcePackageInputs = ExactScopeSourcePackages ExactScope
 data SourceValidationInputs = SourceValidationInputs SourceValidationPolicy CapturedInterfaceInputs
   (Map.Map (String,String) CanonicalInterfaceProof) SourcePackageInputs
 
-worldSourceValidationInputs :: Maybe WorldSourceHeaders -> Map.Map (String,String) WorldTypeClosureEntry
+worldSourceValidationInputs :: WorldSourceHeaders -> Map.Map (String,String) WorldTypeClosureEntry
   -> CapturedInterfaceInputs -> Map.Map (String,String) CanonicalInterfaceProof
   -> Either InterfaceInputFailure SourceValidationInputs
 worldSourceValidationInputs headers entries private proofs = do
@@ -12508,7 +12444,7 @@ validateCanonicalSourceInputsWithViews
 validateCanonicalSourceInputsWithViews interfaceViews
     (SourceValidationInputs policy captured proofs packages) driverRoot sourceGraph roots = do
   let (worldOnly,headers) = case policy of
-        WorldSourceValidation offered -> (True,offered)
+        WorldSourceValidation offered -> (True,Just offered)
         FiniteSourceValidation -> (False,Nothing)
       interfaces = map verifiedExactInterface (verifiedInterfaceProducts captured)
       inputArtifacts = map fst interfaces
@@ -12519,52 +12455,49 @@ validateCanonicalSourceInputsWithViews interfaceViews
       excluded = [mkModuleName (exactModule artifact) | artifact <- inputArtifacts
         , Map.notMember (exactUnit artifact,exactModule artifact) proofs]
   finder <- liftIO initFinderCache
-  setSession initial {hsc_FC=finder}
-  currentEnv <- getSession
-  targets <- forM roots $ \key@(_,name) -> do
+  let prefix = "world.cell.canonical_headers_"
+      isolated = initial {hsc_FC=finder}
+  currentEnv <- case headers of
+    Nothing -> pure isolated
+    Just inputs -> liftIO (WG.installWorldFinder (worldGraph prefix inputs) isolated)
+  setSession currentEnv
+  resolved <- forM roots $ \key@(_,name) -> do
     unless (Map.member key proofs && not ("Tidepool.Session." `isPrefixOf` name)) $
       liftIO (throwIO (ExecutionSourceIncomplete key))
     found <- liftIO (findImportedModule currentEnv (mkModuleName name) NoPkgQual)
-    source <- case found of
-      Found location owner | ownerKey owner == key -> maybe
-        (liftIO (throwIO (ExecutionSourceUnavailable key))) pure (ml_hs_file location)
+    case found of
+      Found location owner | ownerKey owner == key, Just source <- ml_hs_file location -> pure (key,source)
       _ -> liftIO (throwIO (ExecutionSourceUnavailable key))
-    target <- guessTarget source Nothing Nothing
-    pure target {targetAllowObjCode=False}
-  -- The World driver has already passed header and quote admission. Qualify
-  -- only canonical roots here: its session/operand imports belong to the
-  -- operation-local view, not to the canonical SOURCE closure.
-  setTargets (if worldOnly then targets else hsc_targets initial ++ targets)
-  offered <- if wholeGraphDiagnostics (hsc_dflags initial) then pure Nothing
-    else rebuildWorldSupport headers excluded
-  physicalGraph <- case offered of
-    Just graph
-      | let summaries = [summary | ModuleNode _ summary <- mgModSummaries' graph]
-      , sort (map (ownerKey . ms_mod) summaries) == sort roots
-      , all (\summary -> any (\target -> case targetId target of
-            TargetFile path _ -> ml_hs_file (ms_location summary) == Just path
-            _ -> False) targets) summaries -> do
-          timing <- liftIO readTimingEnabled
-          liftIO (emitCount timing "world.cell.committed_qualification_reused_modules" (toInteger (length roots)))
-          withSourcePreprocessing True "<canonical source qualification>" Nothing Nothing (pure graph)
-    _ -> do
-      physicalSweep <- offerPhysicalHeaders headers
-      withSourcePreprocessing worldOnly "<canonical source qualification>" Nothing
-        physicalSweep (depanalSourceModules excluded)
-  let capturedPaths = case headers of
-        Just (WorldSourceHeaders _ paths _ _ _) -> Map.keysSet paths
-        Nothing -> if worldOnly then Set.fromList
-          [physical | ModuleNode _ summary <- mgModSummaries' sourceGraph
-            , Just physical <- [ml_hs_file (ms_location summary)]] else Set.empty
-  timing <- liftIO readTimingEnabled
-  swept <- stabilizeSourceLocations timing capturedPaths QualificationHeaders headers physicalGraph
+  swept <- case headers of
+    Nothing -> do
+      targets <- forM resolved $ \(_,source) -> do
+        target <- guessTarget source Nothing Nothing
+        pure target {targetAllowObjCode=False}
+      setTargets (hsc_targets initial ++ targets)
+      depanalSourceModules excluded >>= stabilizeSourceLocations (const False)
+    Just inputs -> do
+      setTargets []
+      offered <- if wholeGraphDiagnostics (hsc_dflags initial) then pure Nothing
+        else rebuildWorldSupport prefix headers excluded
+      case offered of
+        Just graph
+          | let actual = [(ownerKey (ms_mod summary),ml_hs_file (ms_location summary))
+                          | ModuleNode _ summary <- mgModSummaries' graph]
+          , sort actual == sort [(key,Just path) | (key,path) <- resolved] -> do
+              timing <- liftIO readTimingEnabled
+              liftIO (emitCount timing "world.cell.committed_qualification_reused_modules" (toInteger (length roots)))
+              setSession currentEnv {hsc_mod_graph=graph}
+              pure graph
+        _ -> WG.loadWorldSourceGraph (worldGraph prefix inputs) excluded
+          (map (mkModuleName . snd) roots) (mkModuleGraph [])
   let summaries = Map.fromList [(ownerKey (ms_mod summary),summary)
         | ModuleNode _ summary <- mgModSummaries' swept, ms_hsc_src summary == HsSrcFile]
       callerSummaries = Map.fromList [(ownerKey (ms_mod summary),summary)
         | ModuleNode _ summary <- mgModSummaries' sourceGraph,ms_hsc_src summary == HsSrcFile]
+  let canonicalPath = if worldOnly then pure else canonicalizePath
   forM_ (Map.toList callerSummaries) $ \(key,old) -> forM_ (Map.lookup key summaries) $ \now -> do
-    oldPath <- liftIO (traverse canonicalizePath (ml_hs_file (ms_location old)))
-    nowPath <- liftIO (traverse canonicalizePath (ml_hs_file (ms_location now)))
+    oldPath <- liftIO (traverse canonicalPath (ml_hs_file (ms_location old)))
+    nowPath <- liftIO (traverse canonicalPath (ml_hs_file (ms_location now)))
     unless (ms_mod old == ms_mod now && oldPath == nowPath && ms_hs_hash old == ms_hs_hash now) $
       liftIO (throwIO (ExecutionSourceIncomplete key))
   graph <- if worldOnly then admitWorldQuoteFreeModuleGraph False Nothing driverRoot swept else pure swept
@@ -12578,7 +12511,7 @@ validateCanonicalSourceInputsWithViews interfaceViews
           , ms_hsc_src summary == HsSrcFile
           , Map.notMember (ownerKey (ms_mod summary)) summaries])
   sourceEnvironment <- getSession
-  current <- liftIO (dependencyEvidenceFor sourceEnvironment ([],True) evidenceGraph [])
+  current <- liftIO (dependencyEvidenceFor (maybe DiskInputs (\h -> HeldInputs (worldNamespace h) Nothing) headers) sourceEnvironment ([],True) evidenceGraph [])
   let modules = Map.fromList [((dependencyModuleUnit node,dependencyModuleName node),node)
         | node <- dependencyModules current, not (dependencyModuleBoot node)]
       selectedClosure selectedOwners =
@@ -12613,7 +12546,7 @@ validateCanonicalSourceInputsWithViews interfaceViews
         , exactModule artifact `Set.member` importedExactNames
         , Map.notMember (exactUnit artifact,exactModule artifact) proofs
         , exactUnit artifact == unitString (homeUnitId (hsc_home_unit env))]
-  let observation = SourceGraphObservation graph current
+  let observation = SourceGraphObservation graph current []
   liftIO $ forM_ [summary | ModuleNode _ summary <- mgModSummaries' graph
       , Map.member (ownerKey (ms_mod summary)) proofs] $ \summary -> do
     let key = ownerKey (ms_mod summary)
@@ -12636,13 +12569,18 @@ validateCanonicalSourceInputsWithViews interfaceViews
     proof <- maybe (liftIO (throwIO (ExecutionSourceIncomplete key))) pure (Map.lookup key proofs)
     summary <- maybe (liftIO (throwIO (ExecutionSourceIncomplete key))) pure (Map.lookup key summaries)
     node <- maybe (liftIO (throwIO (ExecutionSourceIncomplete key))) pure (Map.lookup key modules)
-    source <- liftIO (canonicalizePath (dependencyModuleSource node))
-    (sourceProof,fingerprint) <- liftIO (sourceEvidenceWithFingerprint source)
+    source <- liftIO (canonicalPath (dependencyModuleSource node))
+    (sourceProof,fingerprint) <- case headers of
+      Nothing -> liftIO (sourceEvidenceWithFingerprint source)
+      Just inputs -> case WS.lookupSource (worldNamespace inputs) source of
+        Nothing -> liftIO (throwIO (ExecutionSourceUnavailable key))
+        Just file -> pure (WS.sourceEvidence file,WS.sourceFingerprint file)
     unless (dependencySourceSha256 sourceProof == canonicalSourceSha256 proof && fingerprint == ms_hs_hash summary) $
       liftIO (throwIO (ExecutionSourceChangedDuring key
         (OriginalSourceBytesChanged source (canonicalSourceSha256 proof) (dependencySourceSha256 sourceProof))))
     quotes <- if xopt LangExt.QuasiQuotes (ms_hspp_opts summary)
-      then quasiQuoteOccurrences (ms_hspp_opts summary) . pm_parsed_source <$> parseModuleWithImportRoot driverRoot summary
+      then quasiQuoteOccurrences (ms_hspp_opts summary) . pm_parsed_source
+        <$> parseModuleWithImportRoot (if worldOnly then pure else canonicalizePath) driverRoot summary
       else pure []
     unless (not (hasUnconditionallyUntrackedCompileTimeExecution (ms_hspp_opts summary))
         && not (gopt Opt_Pp (ms_hspp_opts summary)) && not (xopt LangExt.StaticPointers (ms_hspp_opts summary))
@@ -12704,7 +12642,7 @@ planExactExecutionLoad directory admitted interfaces checkedInterfaces targetNam
   initial <- getSession
   parsed <- forM [summary | ModuleNode _ summary <- mgModSummaries' sourceGraph
     , xopt LangExt.QuasiQuotes (ms_hspp_opts summary)] $ \summary ->
-      parseModuleWithImportRoot (Just driverRoot) summary
+      parseModuleWithImportRoot canonicalizePath (Just driverRoot) summary
   let quoted = [(parsedModule, occurrences)
         | parsedModule <- parsed
         , let occurrences = quasiQuoteOccurrences (ms_hspp_opts (pm_mod_summary parsedModule)) (pm_parsed_source parsedModule)
@@ -12807,13 +12745,11 @@ sessionVariant purpose scope = do
    { pvLabel = "runSessionPipeline"
    , pvPurpose = purpose
    , pvExactScope = exact
-   , pvCapturedSourcePaths = Set.empty
-   , pvWorldOnly = False
+   , pvSourceRoute = FilesystemRoute
    , pvWorldOriginalBindings = Map.empty
    , pvWorldCompletedDependencies = Nothing
    , pvDependencyBasis = Nothing
    , pvWorldOperand = Nothing
-   , pvWorldSources = Nothing
    , pvHostBindingTypeInputs = \_ -> pure []
    , pvCompilerProducer = Nothing
    , pvImportCapture = captureRoute

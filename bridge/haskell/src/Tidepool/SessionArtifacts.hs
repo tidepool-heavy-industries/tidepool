@@ -57,7 +57,7 @@ import System.Posix.Files (createLink)
 
 import Tidepool.Binders (BoundBinder(..), ValueTier(..))
 import Tidepool.GhcPipeline
-  ( PipelineResult, prHscEnv, prCanonicalInterfaceAdmissions, prResultType, prTargetTcGblEnv, isClosureType
+  ( PipelineResult, prHscEnv, prShippedSources, prCanonicalInterfaceAdmissions, prResultType, prTargetTcGblEnv, isClosureType
   , renderType, stripMonadHead, splitTupleType )
 import Tidepool.ConstructorIdentity
   ( IdentityResolver, TypeIdentityFailure, captureIdentityResolver, resolveTypeIdentity )
@@ -77,7 +77,7 @@ import Tidepool.ExactHydration
   ( ExactIfaceArtifact(..), ExactInterfaceOperations, runExactInterfaceOperation, hydrateExactScope
   , newOriginalInterfaceArtifactsWithReader )
 import Tidepool.ExactScope
-  ( CanonicalInterfaceAdmission, ExactScope , scopeManifestPath, scopeProducerSha256, scopeInterfaces, revalidateExactScope, scopeCanonicalInterfaces, readScopedInterfaces, scopeInterfaceToken, validateExactScopeEnvironment )
+  ( CanonicalInterfaceAdmission, ShippedSources(..), ExactScope , scopeManifestPath, scopeProducerSha256, scopeInterfaces, revalidateExactScope, scopeCanonicalInterfaces, readScopedInterfaces, scopeInterfaceToken, validateExactScopeEnvironment )
 import Tidepool.CheckedCell (resolveCheckedSignature
   , captureCheckedTypeWitness, sealCheckedTypeWitness, encodeCheckedTypeWitness
   , validateOriginalInputTypeWitness, validateCheckedTypeWitnessBytes)
@@ -112,7 +112,7 @@ prepareSessionBindings bindNames result = do
         | otherwise -> error $ "multi-bind has " ++ show (length bindNames)
             ++ " names but its result has " ++ show (length types) ++ " fields"
   let persistedTypes = map stabilizeEffectRows componentTypes
-  authorities <- resolveHostBindingAuthorities persistedTypes (prHscEnv result)
+  authorities <- resolveHostBindingAuthorities (prShippedSources result) persistedTypes (prHscEnv result)
     (prCanonicalInterfaceAdmissions result)
   forM_ (zip bindNames persistedTypes) $ \(name,ty) ->
     observeHostBindingDecision name authorities ty
@@ -225,9 +225,9 @@ typedSegmentSessionBindingRepresentations (PreparedTypedSegmentBindings _ _ repr
 -- Complete the batch transport before returning any hydrated global. The
 -- staging root belongs to this request; it must not be the public session root.
 prepareTypedSegmentSessionBindings
-  :: HscEnv -> Map.Map (String, String) CanonicalInterfaceAdmission
+  :: ShippedSources -> HscEnv -> Map.Map (String, String) CanonicalInterfaceAdmission
   -> PendingTypedSegment -> FilePath -> IO PreparedTypedSegmentBindings
-prepareTypedSegmentSessionBindings initial admitted segment stagingRoot = do
+prepareTypedSegmentSessionBindings sources initial admitted segment stagingRoot = do
   let items = pendingSegmentItems segment
       captures = concatMap typedItemCaptures items
       persisted capture = stabilizeEffectRows (typedCaptureType capture)
@@ -239,7 +239,7 @@ prepareTypedSegmentSessionBindings initial admitted segment stagingRoot = do
   unless (length modules == length (nub modules))
     (fail "typed segment repeats a session generation")
   forM_ outputs refuseExisting
-  authorities <- resolveHostBindingAuthorities (map persisted captures) initial admitted
+  authorities <- resolveHostBindingAuthorities sources (map persisted captures) initial admitted
   forM_ items $ \item -> forM_ (typedItemCaptures item) $ \capture -> do
     owner <- itemModule item
     observeHostBindingDecision
@@ -363,7 +363,7 @@ emitHostBindingInterface operations scope input = runExactInterfaceOperation ope
   (ty, _) <- resolveCheckedSignature hydrated signature
   (representation, issuedPurpose) <- case purpose of
     HostBuilt -> do
-      authorities <- resolveHostBindingAuthorities [ty] hydrated (scopeCanonicalInterfaces scope)
+      authorities <- resolveHostBindingAuthorities (HydratedTypeSources loaded) [ty] hydrated (scopeCanonicalInterfaces scope)
       observeHostBindingDecision name authorities ty
       representation <- case classifyHostBinding authorities ty of
         HostBindingAccepted value -> pure value

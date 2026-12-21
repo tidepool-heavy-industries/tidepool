@@ -241,7 +241,6 @@ impl CheckedExecution {
                     admission.digest(),
                     admission.generation().0,
                     admission.binding(),
-                    prototype.include_paths(),
                     report,
                 )
             })

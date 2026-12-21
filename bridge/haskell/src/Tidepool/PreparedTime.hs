@@ -5,7 +5,6 @@ module Tidepool.PreparedTime
   , classifyTime, resolveTimeAuthority
   ) where
 
-import Control.Exception (IOException, try)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.List (find)
@@ -22,17 +21,17 @@ import GHC.Types.Id (Id, idType, isDeadEndId)
 import GHC.Types.Name (isExternalName, nameModule_maybe, nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Data.FastString (fsLit)
-import GHC.Types.PkgQual (PkgQual(NoPkgQual, OtherPkg))
+import GHC.Types.PkgQual (PkgQual(OtherPkg))
 import GHC.Types.Var (varName)
 import GHC.Unit.Finder (FindResult(..), findImportedModule)
 import GHC.Unit.Module (Module, mkModuleName)
-import GHC.Unit.Module.Location (ml_hs_file)
 import GHC.Unit.Env (ue_units)
 import GHC.Unit.Info (PackageName(..))
 import GHC.Unit.State (lookupPackageName)
 import GHC.Utils.Outputable (ppr, showSDocUnsafe)
 import Language.Haskell.TH.Syntax (addDependentFile, lift, loc_filename, location, runIO)
 import System.FilePath (takeDirectory, (</>))
+import Tidepool.ExactScope (ShippedSources, resolveShippedHomeModule)
 
 shippedTimeSource :: ByteString
 shippedTimeSource = BS.pack $(do
@@ -45,19 +44,16 @@ data TimeAuthority = TimeAuthority Module Module Module deriving stock (Eq)
 instance Show TimeAuthority where
   show (TimeAuthority owner _ _) = showSDocUnsafe (ppr owner)
 
-resolveTimeAuthority :: HscEnv -> IO (Maybe TimeAuthority)
-resolveTimeAuthority env = do
+resolveTimeAuthority :: ShippedSources -> HscEnv -> IO (Maybe TimeAuthority)
+resolveTimeAuthority sources env = do
   textOwner <- installed "text" "Data.Text.Internal"
   eitherOwner <- installed "ghc-internal" "GHC.Internal.Data.Either"
-  found <- findImportedModule env (mkModuleName "Tidepool.Data.Time") NoPkgQual
   -- Authenticating the source does not authenticate an unqualified Prelude
   -- dependency. Retain each selected installed owner through classification.
-  case (textOwner, eitherOwner, found) of
-    (Just text, Just either_, Found modLocation owner) | Just source <- ml_hs_file modLocation -> do
-      actual <- try (BS.readFile source) :: IO (Either IOException ByteString)
-      pure $ case actual of
-        Right bytes | bytes == shippedTimeSource -> Just (TimeAuthority owner text either_)
-        _ -> Nothing
+  case (textOwner, eitherOwner) of
+    (Just text, Just either_) -> do
+      owner <- resolveShippedHomeModule sources env "Tidepool.Data.Time" shippedTimeSource
+      pure ((\selected -> TimeAuthority selected text either_) <$> owner)
     _ -> pure Nothing
   where
     installed package name = case lookupPackageName

@@ -62,7 +62,7 @@ import Tidepool.CheckedCell (ResolvedNativeSlots, applyNativeAnnotations)
 import Tidepool.CheckedPrefixImports (parsedDeclarationOccurrences)
 import Tidepool.QuasiQuoteOccurrences (quasiQuoteOccurrences)
 import Tidepool.BashQuote
-import Tidepool.ExactScope (CanonicalInterfaceAdmission)
+import Tidepool.ExactScope (CanonicalInterfaceAdmission, ShippedSources(..))
 import Tidepool.CheckedCell.Internal (NativeParsedModule(..))
 import Tidepool.ImportSyntax.Internal (mapImportPreservingSource)
 
@@ -325,16 +325,16 @@ moduleInputOccurrences :: HscEnv -> SegmentDemandScope binding -> ParsedModuleDe
   -> IO (Either TypedSegmentFailure [(String,binding)])
 moduleInputOccurrences environment scope demand = do
   captured <- either throwIO pure (capturedInterfaceInputs [])
-  moduleInputOccurrencesWithBash environment Map.empty captured scope demand
+  moduleInputOccurrencesWithBash PhysicalSources environment Map.empty captured scope demand
 
 moduleDemandHasBashQuotes :: ParsedModuleDemand -> Bool
 moduleDemandHasBashQuotes (ParsedModuleDemand _ _ sites) = not (null sites)
 
-moduleInputOccurrencesWithBash :: HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission
+moduleInputOccurrencesWithBash :: ShippedSources -> HscEnv -> Map.Map (String,String) CanonicalInterfaceAdmission
   -> CapturedInterfaceInputs -> SegmentDemandScope binding -> ParsedModuleDemand
   -> IO (Either TypedSegmentFailure [(String,binding)])
-moduleInputOccurrencesWithBash environment admitted capturedInterfaces scope (ParsedModuleDemand captured parsed sites) = do
-  authority <- if null sites then pure Nothing else Just <$> resolveBashQuoteAuthority environment admitted capturedInterfaces
+moduleInputOccurrencesWithBash sources environment admitted capturedInterfaces scope (ParsedModuleDemand captured parsed sites) = do
+  authority <- if null sites then pure Nothing else Just <$> resolveBashQuoteAuthority sources environment admitted capturedInterfaces
   renameDemandProbe environment scope (capturedGeneratedImportFlags captured) authority parsed
 
 -- Unique Exact markers correlate sites across renaming without relying on
@@ -414,15 +414,15 @@ renameDemandProbe environment (SegmentDemandScope aliases bindings) flags author
     isLambda (L _ (HsPar _ inner)) = isLambda inner
     isLambda _ = False
 
-lowerModuleBashQuotes :: Map.Map (String,String) CanonicalInterfaceAdmission
+lowerModuleBashQuotes :: ShippedSources -> Map.Map (String,String) CanonicalInterfaceAdmission
   -> CapturedInterfaceInputs -> HscEnv -> ParsedModuleDemand -> NativeParsedModule -> IO NativeParsedModule
-lowerModuleBashQuotes admitted capturedInterfaces environment (ParsedModuleDemand captured _ sites)
+lowerModuleBashQuotes sources admitted capturedInterfaces environment (ParsedModuleDemand captured _ sites)
     native@(NativeParsedModule refined uses)
   | null sites = pure native
   | otherwise = do
       let parsed = pm_parsed_source (refinedParsedModule refined)
       unless (expressionQuoteSites parsed == sites) (throwIO ModuleDemandImportSourceMismatch)
-      authority <- resolveBashQuoteAuthority environment admitted capturedInterfaces
+      authority <- resolveBashQuoteAuthority sources environment admitted capturedInterfaces
       empty <- newSegmentDemandScope environment (Map.empty :: Map.Map String ())
       verified <- renameDemandProbe environment empty (capturedGeneratedImportFlags captured) (Just authority) parsed
       either throwIO (const (pure ())) verified

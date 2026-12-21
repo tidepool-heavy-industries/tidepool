@@ -47,8 +47,8 @@ boundaries, not disjoint timing phases.
 `CompilerScope`'s process producer and validated service-package association;
 missing configuration refuses. [CanonicalProducerIdentity](../tidepool/toolchain/src/artifact_inventory.rs)
 is SHA-256 of stable producer bytes, distinct from endpoint identity. The current
-matched readers accept TPCERT versions 13 through 15 and TPHOMEOWNERS versions 6
-and 7. Live World preparation uses TPCWSOURCE6 and TPCWPREP10 over
+matched readers accept TPCERT versions 13, 14 and 16 and TPHOMEOWNERS versions 6
+and 7. Live World preparation uses TPCWSOURCE7 and TPCWPREP10 over
 [worker request v33](../tidepool/extract-cmd/src/request.rs). The ordered stage
 manifest identifies every selected module singleton. The request pins which
 bodies the host can supply. The compiler writes the remaining bodies into a
@@ -62,26 +62,31 @@ supply a subsequent offer. Ordinary archives retain their self-contained
 TPMOD1 inventory. [World row resolution](../tidepool/repr/src/execution_schema/world_modules.rs)
 owns transfer validation and accounting.
 
-Each live stage commits to its own TPCWDEPS1 descriptor. This names one
-immutable base, the two insertion positions for the generated source and
-module, their rows, and the captured source domain. The base preserves
-ordered candidate lists and represents paths relative to ordered alias
-slots. A receiver supplies its own aliases and validates the source and
-import roles.
+Each live stage names its captured source domain by a 32-byte seal in
+TPCWSOURCE7. TPCWDEPS2 identifies the same domain, an immutable base and
+the two rows and insertion positions for the generated source and module.
+A stage selecting source Originals keeps the current owner, certificate,
+interface and source claims in its receipt. TPCWSELECT2 identifies their
+evidence by digest, length and source domain. An empty selection carries
+no descriptor. Both the fresh base and selected body can travel through the
+file offer. Their paths use a zero-based root ordinal and a relative suffix.
+Only the fresh descriptor includes a generated target.
 
-A stage selecting source Originals keeps each current owner, certificate,
-interface and source claim in the receipt. TPCWSELECT1 identifies the
-selection's complete evidence by digest, length and captured source domain.
-An empty selection carries no descriptor. The selected evidence uses the same
-ordered alias slots as the fresh base and has no generated target. Both files
-can travel through the existing offer. A retained parse must match the file
-role, captured domain and ordered aliases. The host checks ordered searches
-and absent candidates when admitting the immutable evidence. It checks the
-current claims, source choices, import graph and roles on every request.
+A World resolution records the import qualifier, module, boot flag and
+selected path. Its candidate list must be empty. The compiler checks the
+winner against [the captured sources](../bridge/haskell/src/Tidepool/WorldSources.hs).
+The host [derives the search](../tidepool/toolchain/src/execution_source.rs)
+independently. Within each root it tries `.hs`, `.lhs`, `.hsig` and `.lhsig`
+in order. A SOURCE import uses the boot companion of the ordinary winner.
+An explicit external package import skips HOME search. A retained search
+proof requires the same file pin, role and captured domain. The host charges
+its logical search work and checks current claims, source choices, graph
+and roles on every request.
 
-Each request still rechecks the selected bytes and earlier physical
-candidates. Search roots and suffixes share their encoded paths. A failed
-lookup other than a missing path or a non-directory component propagates.
+Publication and completion recheck the generated target on disk. The
+captured namespace owns support bytes and negative lookups for the life of
+the World. Exact requests outside a World keep physical candidate lists
+and filesystem checks.
 When canonical qualification supplies an exact, diagnostic-free HOME
 closure for one isolated driver, the driver can join its own downsweep to
 those same summaries after confirming the current Finder owners. Other

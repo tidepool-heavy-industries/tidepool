@@ -523,7 +523,6 @@ pub struct ExactCheckedCell {
     receipt_digest: [u8; 32],
     checked_source: Arc<str>,
     observations: Arc<[u8]>,
-    include: Vec<std::path::PathBuf>,
     planned_declarations: BTreeMap<usize, PlannedCheckedDeclaration>,
     typed_segments: Vec<CheckedTypedSegmentPlan>,
     value_inputs: Arc<CheckedValueInputs>,
@@ -540,7 +539,6 @@ impl std::fmt::Debug for ExactCheckedCell {
             .field("receipt_digest", &self.receipt_digest)
             .field("checked_source", &self.checked_source)
             .field("observations", &self.observations)
-            .field("include", &self.include)
             .field("planned_declarations", &self.planned_declarations)
             .field("typed_segments", &self.typed_segments)
             .field("value_inputs", &self.value_inputs)
@@ -3692,9 +3690,6 @@ impl ExactCheckedItem {
             .expect("exact checked World item belongs to its program")
             .selected_runtime_inputs()
     }
-    pub fn include_paths(&self) -> &[std::path::PathBuf] {
-        &self.cell.include
-    }
     pub fn input_work(&self) -> CheckedInputWork {
         self.cell.value_inputs.work()
     }
@@ -4355,7 +4350,6 @@ pub(crate) fn admit_world_cell(
     if stages.len() != program.stages().len() {
         return Err(failure("World checked cell lacks its sealed stages"));
     }
-    let mut aliases = std::collections::BTreeSet::new();
     let mut planned_declarations = BTreeMap::new();
     let mut stage_native_products = Vec::with_capacity(stages.len());
     let mut items = Vec::with_capacity(program.items().len());
@@ -4427,7 +4421,6 @@ pub(crate) fn admit_world_cell(
             }
         }
         stage_native_products.push(native_products);
-        aliases.extend(source.aliases);
     }
     if items.len() != program.items().len() {
         return Err(failure("World sealed stages do not cover reserved items"));
@@ -4447,7 +4440,6 @@ pub(crate) fn admit_world_cell(
             receipt_digest: *program.certificate_sha256(),
             checked_source: program.checked_source().clone(),
             observations: program.observations().clone(),
-            include: aliases.into_iter().collect(),
             planned_declarations,
             typed_segments: program
                 .segments()

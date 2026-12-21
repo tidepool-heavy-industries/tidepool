@@ -1679,27 +1679,24 @@ fn issued_input(
     resident: &mut TestSession,
     hole: &ResidentHole,
     site: u64,
-    recipe: Arc<InputRecipe>,
 ) -> (RuntimeActivationInputAdmission, InputInterface) {
     let realm = resident.parked_realm(hole).expect("original parked realm");
     let input = resident
         .capture_activation_input(hole, realm, site)
         .expect("claim original input and authenticated canonical type");
-    issued_captured_input(resident, input, recipe)
+    issued_captured_input(resident, input)
 }
 
 fn issued_captured_input(
     resident: &mut TestSession,
     input: RuntimeActivationInput,
-    recipe: Arc<InputRecipe>,
 ) -> (RuntimeActivationInputAdmission, InputInterface) {
-    issued_captured_input_with_private(resident, input, recipe, None)
+    issued_captured_input_with_private(resident, input, None)
 }
 
 fn issued_captured_input_with_private(
     resident: &mut TestSession,
     input: RuntimeActivationInput,
-    recipe: Arc<InputRecipe>,
     private: Option<(
         &Arc<crate::session::PrivateExecutionAdmission>,
         &Arc<crate::session::PrivatePreparationSnapshot>,
@@ -1728,7 +1725,6 @@ fn issued_captured_input_with_private(
             reservation.digest(),
             reservation.generation().0,
             reservation.binding(),
-            &recipe.include,
             settlement,
         )
     })
@@ -3871,7 +3867,7 @@ fn activation_ownerless_heap_text_mounts_and_reads_through_issued_interface() {
         engine.owner_of_handle(handle).is_none(),
         "fixture must be an evaluated heap constructor without a descriptor owner"
     );
-    let (owner, interface) = issued_captured_input(&mut resident, input, fixture.recipe.clone());
+    let (owner, interface) = issued_captured_input(&mut resident, input);
     let mounted = mount_original(&mut resident, owner, interface);
     assert!(matches!(
         fixture.resume_activation(&mut resident, activation),
@@ -3945,7 +3941,7 @@ fn activation_ownerless_constructor_retains_nested_closure_after_callers_and_col
         engine.owner_of_handle(handle).is_none(),
         "the outer constructor must be ownerless even though its nested closure needs native code"
     );
-    let (owner, interface) = issued_captured_input(&mut resident, input, fixture.recipe.clone());
+    let (owner, interface) = issued_captured_input(&mut resident, input);
     let mounted = mount_original(&mut resident, owner, interface);
     assert!(matches!(
         fixture.resume_activation(&mut resident, activation),
@@ -3993,7 +3989,7 @@ fn activation_mount_refuses_a_released_live_handle_before_reservation_consumptio
         .capture_activation_input(&activation, realm, site)
         .unwrap();
     let raw = input.custody.handle.unwrap();
-    let (owner, interface) = issued_captured_input(&mut resident, input, fixture.recipe.clone());
+    let (owner, interface) = issued_captured_input(&mut resident, input);
     let reservation = owner.reservation().clone();
     let visibility = resident
         .public_visibility_snapshot_in(resident.public_scope())
@@ -4079,7 +4075,7 @@ fn activation_function_input_preserves_value_across_repeated_checked_mounts() {
                 .unwrap(),
             before
         );
-        let (owner, compiled) = issued_input(&mut resident, &hole, site, fixture.recipe.clone());
+        let (owner, compiled) = issued_input(&mut resident, &hole, site);
         let mounted = mount_original(&mut resident, owner, compiled);
         original_value_probe(
             &mut resident,
@@ -4295,7 +4291,7 @@ fn activation_opaque_input_native_owner_survives_same_spelling_source_shadow() {
         original_head, shadow_head,
         "ROOT publication advanced after lawful declaration shadow"
     );
-    let (owner, compiled) = issued_captured_input(&mut resident, input, fixture.recipe.clone());
+    let (owner, compiled) = issued_captured_input(&mut resident, input);
     mount_original(&mut resident, owner, compiled);
     original_value_probe(
         &mut resident,
@@ -4657,24 +4653,6 @@ fn native_input_generation_retains_original_type_owner_after_source_readers_drop
         .unwrap();
     let evidence = input.type_evidence().clone();
     let original_type_interfaces = input.type_prototype().type_interfaces().clone();
-    let recipe = Arc::new(InputRecipe::capture(
-        fixture
-            .recipe
-            .preamble
-            .lines()
-            .filter(|line| !line.contains("ActivationInputOriginal"))
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n",
-        fixture.recipe.row.clone(),
-        fixture
-            .recipe
-            .include
-            .iter()
-            .filter(|path| !path.join("ActivationInputOriginal.hs").is_file())
-            .cloned()
-            .collect(),
-    ));
     let original_home = fixture
         .recipe
         .include
@@ -4713,7 +4691,7 @@ fn native_input_generation_retains_original_type_owner_after_source_readers_drop
     drop(retained);
     assert!(inventory.node_count() > 0);
 
-    let (owner, compiled) = issued_captured_input(&mut resident, input, recipe);
+    let (owner, compiled) = issued_captured_input(&mut resident, input);
     let prototype = Arc::downgrade(compiled.prototype());
     let mounted = mount_original(&mut resident, owner, compiled);
     let view = resident.compile_view_in(resident.public_scope()).unwrap();
@@ -4845,7 +4823,7 @@ fn activation_preview_keeps_original_display_with_retained_prefix_and_refuses_ex
         .capture_activation_input(&hole, RealmId::ROOT, site)
         .unwrap();
     resident.set_run_context(resident.public_context()).unwrap();
-    let (owner, interface) = issued_captured_input(&mut resident, input, fixture.recipe.clone());
+    let (owner, interface) = issued_captured_input(&mut resident, input);
     let mounted = mount_original(&mut resident, owner, interface);
     let view = resident
         .compile_view_in(resident.public_scope())
@@ -5368,7 +5346,7 @@ fn activation_preview_package_only_input_preserves_original_producer_and_renders
         .type_interfaces()
         .same_authenticated_interfaces(&package_types));
     assert_ne!(producer, [0; 32]);
-    let (owner, interface) = issued_captured_input(&mut resident, input, fixture.recipe.clone());
+    let (owner, interface) = issued_captured_input(&mut resident, input);
     assert_eq!(interface.prototype().producer(), producer);
     assert!(interface
         .prototype()
@@ -5427,7 +5405,7 @@ fn display_owner_shares_specialization_across_two_child_machines_after_parent_fa
             .unwrap(),
         );
         let site = parked_site(&mut child, &hole);
-        let (input, interface) = issued_input(&mut child, &hole, site, fixture.recipe.clone());
+        let (input, interface) = issued_input(&mut child, &hole, site);
         let mounted = mount_original(&mut child, input, interface);
         let view = child
             .compile_view_in(child.public_scope())
@@ -5615,7 +5593,7 @@ fn activation_preview_revoked_original_lease_refuses_before_spend() {
             .unwrap(),
         );
         let site = parked_site(&mut child, &hole);
-        let (input, interface) = issued_input(&mut child, &hole, site, fixture.recipe.clone());
+        let (input, interface) = issued_input(&mut child, &hole, site);
         let mounted = mount_original(&mut child, input, interface);
         let view = child
             .compile_view_in(child.public_scope())
@@ -5711,7 +5689,7 @@ fn activation_preview_failed_execution_admission_after_spend_stays_consumed() {
     let input = resident
         .capture_activation_input(&hole, RealmId::ROOT, site)
         .unwrap();
-    let (owner, interface) = issued_captured_input(&mut resident, input, fixture.recipe.clone());
+    let (owner, interface) = issued_captured_input(&mut resident, input);
     let mounted = mount_original(&mut resident, owner, interface);
     let view = resident
         .compile_view_in(resident.public_scope())
@@ -5826,7 +5804,7 @@ fn display_owner_preserves_checked_segment_capture_demand_across_value_prefix() 
         let reservation = fixture.start(&mut source);
         let (submission, hole) = fixture.deliver(&mut source, reservation, index as i64 + 1);
         let site = parked_site(&mut source, &hole);
-        let (input, interface) = issued_input(&mut source, &hole, site, recipe.clone());
+        let (input, interface) = issued_input(&mut source, &hole, site);
         let mounted = mount_original(&mut source, input, interface);
         let view = source
             .compile_view_in(execution.private_scope())
@@ -6025,13 +6003,13 @@ fn activation_preview_earlier_output_ignores_later_display_instance() {
             if rejected == site && contexts == expected_contexts
     ));
     resident.set_run_context(resident.public_context()).unwrap();
-    let (owner, interface) = issued_captured_input(&mut resident, earlier, recipe.clone());
+    let (owner, interface) = issued_captured_input(&mut resident, earlier);
     assert_eq!(
         execute_mounted_input_preview(&mut resident, owner, interface, &recipe),
         serde_json::json!(["<opaque>", false]),
         "the earlier output retains its original instance environment",
     );
-    let (owner, interface) = issued_captured_input(&mut resident, later, recipe.clone());
+    let (owner, interface) = issued_captured_input(&mut resident, later);
     assert_eq!(
         execute_mounted_input_preview(&mut resident, owner, interface, &recipe),
         serde_json::json!(["later display 42", false]),
@@ -6168,7 +6146,7 @@ fn display_owner_preserves_later_family_evidence_without_a_new_display_dictionar
     assert!(!Arc::ptr_eq(&earlier.renderer_owner, &later.renderer_owner));
     resident.set_run_context(resident.public_context()).unwrap();
     for input in [earlier, later] {
-        let (owner, interface) = issued_captured_input(&mut resident, input, recipe.clone());
+        let (owner, interface) = issued_captured_input(&mut resident, input);
         assert_eq!(
             execute_mounted_input_preview(&mut resident, owner, interface, &recipe),
             serde_json::json!(["<opaque>", false])
@@ -6401,7 +6379,7 @@ fn activation_task_input_preserves_parent_action_row_across_child_facade() {
         child_effects.include_paths().to_vec(),
     ));
     assert_ne!(child_recipe.row, fixture.recipe.row);
-    let (owner, interface) = issued_captured_input(&mut resident, input, child_recipe.clone());
+    let (owner, interface) = issued_captured_input(&mut resident, input);
     mount_original(&mut resident, owner, interface);
     original_value_probe(
         &mut resident,
@@ -6502,7 +6480,7 @@ fn parked_input_owner(
     let reservation = fixture.start(resident);
     let (_, hole) = fixture.deliver(resident, reservation, 1);
     let site = parked_site(resident, &hole);
-    issued_input(resident, &hole, site, fixture.recipe.clone())
+    issued_input(resident, &hole, site)
 }
 
 #[test]
@@ -6736,7 +6714,6 @@ fn durable_activation_binding_retains_private_authored_source_after_retirement_a
     let (input, interface) = issued_captured_input_with_private(
         &mut resident,
         captured,
-        recipe.clone(),
         Some((&activation_execution, snapshot.facts())),
     );
     let mounted = source_action(&mut resident, |resident, settlement| {
@@ -7633,7 +7610,6 @@ fn private_host_preparation_preserves_active_frontier_across_hidden_refusal_and_
             admission.digest(),
             admission.generation().0,
             admission.binding(),
-            prototype.include_paths(),
             settlement,
         )
     })
@@ -9802,7 +9778,6 @@ fn frozen_activation_replays_same_input_and_refuses_second_private_input() {
     let (input, interface) = issued_captured_input_with_private(
         &mut resident,
         first,
-        fixture.recipe.clone(),
         Some((&execution, snapshot.facts())),
     );
     let mounted = source_action(&mut resident, |resident, settlement| {

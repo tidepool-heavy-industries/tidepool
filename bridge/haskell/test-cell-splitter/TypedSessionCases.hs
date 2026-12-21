@@ -27,7 +27,6 @@ import GHC.Unit.Finder (FindResult(..), findImportedModule)
 import GHC.Unit.Home.ModInfo (lookupHpt, hm_iface)
 import GHC.Unit.Home (homeUnitAsUnit)
 import GHC.Unit.Module (moduleName, moduleNameString, moduleUnit)
-import GHC.Unit.Module.Location (ml_hi_file)
 import GHC.Unit.Module.ModIface (mi_fixities, mi_extra_decls)
 import GHC.Unit.Types (unitString)
 import Numeric (showHex)
@@ -57,14 +56,14 @@ import Tidepool.FinalizedModuleArtifacts
 import Tidepool.CheckedCell (captureCheckedSignature, resolveCheckedSignature)
 import Tidepool.ConstructorIdentity (captureIdentityResolver)
 import Tidepool.GhcPipeline
-  ( PipelineSelection(..), withResidentPipelineSelectedRequests
-  , preparedSegmentCaptures )
+  ( PipelineSelection(..), CompilePurpose(GeneralCompile), withResidentPipelineSelectedRequests
+  , preparedSegmentCaptures, pprPipelineResult, prInjectedSessionInterfaces )
 import Tidepool.Identity (stableVarId)
 import Tidepool.Session
   ( Generation(..), SessionModule(..), SessionModuleKind(..), SessionScope(..)
   , CapturedSessionInterface, capturedSessionInterface, capturedSessionInterfaceEvidence
   , injectSessionIfaceWithBindings, injectSessionScopeWithCaptures
-  , mkThinSessionIface, renderSessionModule, sessionHiPath, writeSessionIface )
+  , mkThinSessionIface, renderSessionModule, sessionModuleString, sessionHiPath, writeSessionIface )
 import Tidepool.SessionArtifacts
 import Tidepool.Test.Runner (requiredInput)
 import TypedSegmentCases (typedSegmentFixturePurpose)
@@ -188,7 +187,7 @@ acquirePrefixFixture = do
       purpose <- typedSegmentFixturePurpose flags source target "TypedSessionDelayedCapture"
       prepared <- withResidentPipelineSelectedRequests includes $ \runRequest -> do
         observed <- newIORef Nothing
-        let complete initial admitted typed = do
+        let complete sources initial admitted typed = do
               let items = pendingSegmentItems typed
                   actual = [(plannedItemOrdinal (typedItemPlan item), map (occurrence . typedCaptureIdentifier)
                     (typedItemCaptures item)) | item <- items]
@@ -197,7 +196,7 @@ acquirePrefixFixture = do
               let delayed = typedCaptureIdentifier (head (typedItemCaptures (items !! 3)))
               unless (delayed `elem` map typedInputCapture (typedItemInputs (items !! 5)))
                 (fail "later reader does not depend on the original delayed capture")
-              batch <- prepareTypedSegmentSessionBindings initial admitted typed (root </> "stage")
+              batch <- prepareTypedSegmentSessionBindings sources initial admitted typed (root </> "stage")
               let snapshots = typedSegmentSessionInterfaces batch
                   unit = T.pack (unitString (homeUnitAsUnit (hsc_home_unit initial)))
                   owners = [(unit, T.pack (moduleNameString (renderSessionModule (SessionModule ValMod (Generation generation)))))
@@ -273,10 +272,10 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
   withResidentPipelineSelectedRequests includes $ \runRequest -> do
     let acquire staging afterHydration = runRequest (pure ()) $ \compiler -> do
           observed <- newIORef Nothing
-          let complete initial admitted typed = do
-                prepared <- prepareTypedSegmentSessionBindings initial admitted typed staging
+          let complete sources initial admitted typed = do
+                prepared <- prepareTypedSegmentSessionBindings sources initial admitted typed staging
                 verifyBatch owners typed prepared
-                writeIORef observed (Just (initial, admitted, typed, prepared))
+                writeIORef observed (Just (sources, initial, admitted, typed, prepared))
                 afterHydration prepared
                 pure (typedSegmentSessionEnvironment prepared,
                   typedSegmentSessionGlobals prepared, typedSegmentSessionInterfaces prepared)
@@ -288,11 +287,11 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
             _ -> fail "Session control did not receive two compiler-issued items"
           readIORef observed >>= maybe (fail "typed preparation callback did not execute") pure
 
-    (initial, admitted, typed, prepared) <- acquire (root </> "positive-stage") (const (pure ()))
+    (sources, initial, admitted, typed, prepared) <- acquire (root </> "positive-stage") (const (pure ()))
     verifyOutputProjection root prepared
     verifySigmaTransport initial (root </> "sigma-transport")
-    forM_ owners (assertNoStagingFinder initial (root </> "positive-stage"))
-    forM_ owners (assertNoStagingFinder (typedSegmentSessionEnvironment prepared) (root </> "positive-stage"))
+    forM_ owners (assertNoSessionFinder initial)
+    forM_ owners (assertNoSessionFinder (typedSegmentSessionEnvironment prepared))
 
     -- The first real interface hydrates successfully; corruption of the
     -- second file must be a decoder refusal, with no partial finder grant.
@@ -304,9 +303,9 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
     refused <- try (void (injectSessionIfaceWithBindings faultRoot secondOwner firstHydrated))
       :: IO (Either IOException ())
     case refused of Left _ -> pure (); Right _ -> fail "corrupt second interface hydrated"
-    forM_ owners (assertNoStagingFinder initial faultRoot)
-    forM_ owners (assertNoStagingFinder firstHydrated faultRoot)
-    recovered <- prepareTypedSegmentSessionBindings initial admitted typed (root </> "decoder-retry")
+    forM_ owners (assertNoSessionFinder initial)
+    forM_ owners (assertNoSessionFinder firstHydrated)
+    recovered <- prepareTypedSegmentSessionBindings sources initial admitted typed (root </> "decoder-retry")
     verifyBatch owners typed recovered
 
     -- Refusal and cancellation occur after both actual hydrations, inside
@@ -320,7 +319,7 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
       (\_ -> throwIO ThreadKilled))) :: IO (Either AsyncException ())
     unless (cancelledCompletion == Left ThreadKilled)
       (fail "hydration cancellation did not propagate")
-    (_, _, retryTyped, retryPrepared) <- acquire (root </> "request-retry") (const (pure ()))
+    (_, _, _, retryTyped, retryPrepared) <- acquire (root </> "request-retry") (const (pure ()))
     verifyBatch owners retryTyped retryPrepared
 
     -- An unrelated real thin interface is already present. Neither a
@@ -393,18 +392,17 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
       unless (not exists) (fail "second-owner refusal left partial sidecars")
 
     withTypedSegmentSessionPublication liveRoot retryPrepared (pure ())
-    -- Discard the inputs after success. Future scope hydration must select
-    -- the published root, with the same actual types and nondefault fixity.
+    -- After staging disappears, TYPE hydration must recover the published
+    -- bytes and sidecars without granting lexical access.
     removeDirectoryRecursive (root </> "request-retry")
-    (live, snapshots) <- injectSessionScopeWithCaptures
-      (SessionScope liveRoot owners Nothing Nothing) initial
-    unless (length snapshots == 2) (fail "retry lost a published interface")
+    let liveScope = SessionScope liveRoot owners Nothing Nothing
+        payloads captures = sort [(capturedSessionInterface item, capturedSessionInterfaceEvidence item)
+          | item <- captures]
+        published = payloads (typedSegmentSessionInterfaces retryPrepared)
+    (live, snapshots) <- injectSessionScopeWithCaptures liveScope initial
+    unless (payloads snapshots == published) (fail "retry changed a published interface or its evidence")
     assertFixities live owners
-    forM_ owners $ \owner -> do
-      found <- findImportedModule live (renderSessionModule owner) NoPkgQual
-      case found of
-        Found location _ | ml_hi_file location == sessionHiPath liveRoot owner -> pure ()
-        _ -> fail "future request did not resolve the published interface root"
+    forM_ owners (assertNoSessionFinder live)
     forM_ owners $ \owner -> do
       (_, globals, _) <- injectSessionIfaceWithBindings liveRoot owner initial
       global <- case globals of
@@ -418,6 +416,21 @@ typedSessionHydrationPublicationChecks = bracket temporary removeDirectoryRecurs
         _ -> fail "published retry lost its unique original capture"
       unless (eqType (idType original) (idType global))
         (fail "published retry changed its original capture type")
+
+    -- A later source request imports both exact values through the compiler's
+    -- lexical installation path.
+    let consumer = root </> "PublishedConsumer.hs"
+    writeFile consumer (unlines
+      [ "module PublishedConsumer where"
+      , "import " ++ sessionModuleString firstOwner ++ " (minus)"
+      , "import " ++ sessionModuleString secondOwner ++ " (answer)"
+      , "result :: Int"
+      , "result = answer `minus` 3 `minus` 1"
+      ])
+    next <- runRequest (pure ()) $ \compiler ->
+      compiler (PreparedProducts Nothing) mempty GeneralCompile (Just liveScope) consumer includes Nothing
+    unless (payloads (prInjectedSessionInterfaces (pprPipelineResult next)) == published)
+      (fail "future source imports did not select the published session interfaces")
 
 -- Distinct native binders can have the same OccName before GHC tidies an
 -- interface. Exercise both one telescope and a nested scope through the real
@@ -521,13 +534,12 @@ assertFixities env owners = forM_ (zip owners [[(mkVarOcc "minus", Fixity 4 Infi
     (lookupHpt (hsc_HPT env) (renderSessionModule owner))
   unless (mi_fixities (hm_iface hmi) == expected) (fail "hydrated interface changed its actual fixities")
 
-assertNoStagingFinder :: HscEnv -> FilePath -> SessionModule -> IO ()
-assertNoStagingFinder env staging owner = do
+assertNoSessionFinder :: HscEnv -> SessionModule -> IO ()
+assertNoSessionFinder env owner = do
   found <- findImportedModule env (renderSessionModule owner) NoPkgQual
   case found of
-    Found location _ | ml_hi_file location == sessionHiPath staging owner ->
-      fail "private staging location leaked into the finder"
-    _ -> pure ()
+    NotFound {} -> pure ()
+    _ -> fail ("TYPE hydration exposed a Finder entry for " ++ sessionModuleString owner)
 
 copySnapshots :: FilePath -> [SessionModule] -> [CapturedSessionInterface] -> IO ()
 copySnapshots root owners snapshots = do

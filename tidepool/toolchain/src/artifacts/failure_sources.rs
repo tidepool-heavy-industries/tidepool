@@ -1,5 +1,6 @@
 //! Bounded diagnostic custody of declared compiler inputs, never admission.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
@@ -44,8 +45,13 @@ struct Manifest {
     sources: Vec<SourceCapture>,
 }
 
+pub(super) struct WorldInputs {
+    pub(super) files: crate::compiler_world::WorldFileOffer,
+    pub(super) sources: std::sync::Arc<crate::compiler_world::CapturedCompilerSources>,
+}
+
 struct Retention<'a> {
-    world_files: Option<&'a crate::compiler_world::WorldFileOffer>,
+    world: Option<&'a WorldInputs>,
     remaining: u64,
     entries: usize,
     declarations: usize,
@@ -76,7 +82,7 @@ impl std::fmt::Display for ReadFailure {
     }
 }
 
-impl Retention<'_> {
+impl<'a> Retention<'a> {
     fn read(&mut self, path: &Path, limit: u64) -> Result<Vec<u8>, ReadFailure> {
         use std::os::unix::fs::OpenOptionsExt;
         let file = fs::OpenOptions::new()
@@ -101,7 +107,32 @@ impl Retention<'_> {
         Ok(bytes)
     }
 
-    fn capture(&mut self, root: &Path, inventory: &Path, source: SourceEvidence) -> io::Result<()> {
+    fn source_bytes(&mut self, path: &Path, captured: bool) -> Result<Cow<'a, [u8]>, ReadFailure> {
+        if captured {
+            let world = self
+                .world
+                .ok_or_else(|| io::Error::other("no captured World source domain"))?;
+            let bytes = world.sources.source_body(path).map_err(io::Error::other)?;
+            self.remaining = self
+                .remaining
+                .checked_sub(bytes.len() as u64)
+                .ok_or(ReadFailure::Bound)?;
+            Ok(Cow::Borrowed(bytes))
+        } else {
+            if !path.is_absolute() {
+                return Err(io::Error::other("declared source path is not absolute").into());
+            }
+            self.read(path, BYTE_LIMIT).map(Cow::Owned)
+        }
+    }
+
+    fn capture(
+        &mut self,
+        root: &Path,
+        inventory: &Path,
+        source: SourceEvidence,
+        captured: bool,
+    ) -> io::Result<()> {
         self.declarations = self
             .declarations
             .checked_sub(1)
@@ -125,36 +156,29 @@ impl Retention<'_> {
             "diagnostics.source_capture",
             "read_hash_copy_and_capture_row",
         );
-        let capture = if !source.path.is_absolute() {
-            Capture::Unavailable {
-                reason: "declared source path is not absolute".into(),
-            }
-        } else {
-            match self.read(&source.path, BYTE_LIMIT) {
-                Ok(bytes) => {
-                    tracing::debug!(target: "exomonad_harness::timing", bytes = bytes.len(), "diagnostic source bytes read");
-                    let observed_sha256 = crate::checked_cell::hash(&bytes);
-                    if observed_sha256 != source.sha256 {
-                        Capture::Drift { observed_sha256 }
-                    } else {
-                        let retained_path =
-                            PathBuf::from("consumed-sources").join(&observed_sha256);
-                        match fs::write(root.join(&retained_path), bytes) {
-                            Ok(()) => Capture::Matching { retained_path },
-                            Err(error) => Capture::Unavailable {
-                                reason: error.to_string(),
-                            },
-                        }
+        let capture = match self.source_bytes(&source.path, captured) {
+            Ok(bytes) => {
+                tracing::debug!(target: "exomonad_harness::timing", bytes = bytes.len(), "diagnostic source bytes read");
+                let observed_sha256 = crate::checked_cell::hash(&bytes);
+                if observed_sha256 != source.sha256 {
+                    Capture::Drift { observed_sha256 }
+                } else {
+                    let retained_path = PathBuf::from("consumed-sources").join(&observed_sha256);
+                    match fs::write(root.join(&retained_path), bytes) {
+                        Ok(()) => Capture::Matching { retained_path },
+                        Err(error) => Capture::Unavailable {
+                            reason: error.to_string(),
+                        },
                     }
                 }
-                Err(ReadFailure::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                    Capture::Missing
-                }
-                Err(ReadFailure::Bound) => Capture::Bound,
-                Err(error) => Capture::Unavailable {
-                    reason: error.to_string(),
-                },
             }
+            Err(ReadFailure::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                Capture::Missing
+            }
+            Err(ReadFailure::Bound) => Capture::Bound,
+            Err(error) => Capture::Unavailable {
+                reason: error.to_string(),
+            },
         };
         self.sources.insert(
             key,
@@ -169,15 +193,39 @@ impl Retention<'_> {
         Ok(())
     }
 
+    fn world_body(&mut self, path: &Path, digest: &[u8; 32]) -> Result<Cow<'a, [u8]>, ReadFailure> {
+        // Only an absent member may be satisfied by this transaction's offer.
+        let limit = 4 << 20;
+        match self.read(path, limit) {
+            Ok(bytes) => Ok(Cow::Owned(bytes)),
+            Err(ReadFailure::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                let bytes = self
+                    .world
+                    .and_then(|world| world.files.diagnostic_bytes(digest))
+                    .ok_or(error)?;
+                if bytes.len() as u64 > limit.min(self.remaining) {
+                    return Err(ReadFailure::Bound);
+                }
+                self.remaining -= bytes.len() as u64;
+                Ok(Cow::Borrowed(bytes))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn world_sources(
         &mut self,
         directory: &Path,
         descriptor_bytes: &[u8],
     ) -> Result<Vec<SourceEvidence>, ReadFailure> {
         use crate::declaration_context::{
-            decode_world_source_aliases, world_source_header, WorldDependencyDescriptor,
+            world_source_header, WorldDependencyDescriptor, WorldSelectedDescriptor,
         };
         use tidepool_repr::execution_schema::InventoryOperation;
+        let world = self
+            .world
+            .ok_or_else(|| io::Error::other("no captured World source domain"))?;
+        let domain = world.sources.as_ref();
         let operation = InventoryOperation::new(Default::default());
         let descriptor = WorldDependencyDescriptor::decode(descriptor_bytes, &operation)
             .map_err(io::Error::other)?;
@@ -188,9 +236,7 @@ impl Retention<'_> {
         let value = operation
             .decode_value(&receipt, receipt.len())
             .map_err(io::Error::other)?;
-        let header = world_source_header(&value).map_err(io::Error::other)?;
-        let aliases =
-            decode_world_source_aliases(&header[10], &operation).map_err(io::Error::other)?;
+        let header = world_source_header(&value, domain.seal()).map_err(io::Error::other)?;
         let target = header[5]
             .as_array()
             .and_then(|fields| fields.first())
@@ -202,38 +248,45 @@ impl Retention<'_> {
             })
             .and_then(Path::file_name)
             .ok_or_else(|| io::Error::other("generated source is not a stage file"))?;
-
-        // A held base may be omitted physically. Consult only this transaction's
-        // offer and only for absence. A broken physical file stays observable.
-        let limit = 4 << 20;
-        let physical;
-        let base = match self.read(&directory.join(descriptor.base_name()), limit) {
-            Ok(bytes) => {
-                physical = bytes;
-                physical.as_slice()
-            }
-            Err(ReadFailure::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                let bytes = self
-                    .world_files
-                    .and_then(|files| files.diagnostic_bytes(&descriptor.base_digest))
-                    .ok_or(error)?;
-                if bytes.len() as u64 > limit.min(self.remaining) {
-                    return Err(ReadFailure::Bound);
-                }
-                self.remaining -= bytes.len() as u64;
-                bytes
-            }
-            Err(error) => return Err(error),
-        };
+        let base = self.world_body(
+            &directory.join(descriptor.base_name()),
+            &descriptor.base_digest,
+        )?;
         let mut sources = descriptor
-            .diagnostic_sources(base, &aliases, &operation)
+            .diagnostic_sources(&base, domain, &operation)
             .map_err(io::Error::other)?;
+        let selection = header[9]
+            .as_array()
+            .filter(|fields| fields.len() == 2)
+            .ok_or_else(|| io::Error::other("invalid World selection"))?;
+        let claims = selection[0]
+            .as_array()
+            .ok_or_else(|| io::Error::other("invalid World claims"))?;
+        if claims.is_empty() {
+            if selection[1] != ciborium::value::Value::Null {
+                return Err(io::Error::other("unexpected World selection body").into());
+            }
+        } else {
+            let selected =
+                WorldSelectedDescriptor::decode(&selection[1], receipt.len(), domain, &operation)
+                    .map_err(io::Error::other)?;
+            let bytes = self.world_body(&directory.join(selected.name()), &selected.digest)?;
+            let selected_sources = selected
+                .diagnostic_sources(&bytes, &operation)
+                .map_err(io::Error::other)?;
+            if selected_sources.len() != claims.len() {
+                return Err(io::Error::other("World selection source count differs").into());
+            }
+            sources.extend(selected_sources);
+        }
         if sources.len() > ENTRY_LIMIT {
             return Err(io::Error::other("declared source inventory exceeds 4096").into());
         }
         for source in &mut sources {
-            if source.path == Path::new("@generated-source") {
+            if source.path.as_os_str() == crate::cache::GENERATED_SOURCE {
                 source.path = directory.join(target);
+            } else {
+                domain.coordinate(&source.path).map_err(io::Error::other)?;
             }
         }
         Ok(sources)
@@ -289,7 +342,8 @@ impl Retention<'_> {
                 inventory_timing.advance("capture_consumed_sources");
                 self.inventories_decoded += 1;
                 for source in sources {
-                    self.capture(root, relative, source)?;
+                    let captured = world && source.path.is_relative();
+                    self.capture(root, relative, source, captured)?;
                 }
             }
             Err(error) => self.issues.push(format!("{}: {error}", relative.display())),
@@ -328,22 +382,22 @@ impl Retention<'_> {
 }
 
 pub(super) fn retain(root: &Path, prior_issues: Vec<String>) -> io::Result<()> {
-    retain_with_files(root, prior_issues, None)
+    retain_with_world(root, prior_issues, None)
 }
 
-pub(super) fn retain_with_files(
+pub(super) fn retain_with_world(
     root: &Path,
     prior_issues: Vec<String>,
-    world_files: Option<&crate::compiler_world::WorldFileOffer>,
+    world: Option<&WorldInputs>,
 ) -> io::Result<()> {
-    retain_with_limit(root, BYTE_LIMIT, prior_issues, world_files)
+    retain_with_limit(root, BYTE_LIMIT, prior_issues, world)
 }
 
 fn retain_with_limit(
     root: &Path,
     byte_limit: u64,
     prior_issues: Vec<String>,
-    world_files: Option<&crate::compiler_world::WorldFileOffer>,
+    world: Option<&WorldInputs>,
 ) -> io::Result<()> {
     let mut retention_timing = crate::timing::InvocationTiming::start_scoped(
         "diagnostics.consumed_sources",
@@ -351,7 +405,7 @@ fn retain_with_limit(
     );
     fs::create_dir(root.join("consumed-sources"))?;
     let mut retention = Retention {
-        world_files,
+        world,
         remaining: byte_limit,
         entries: ENTRY_LIMIT,
         declarations: 65536,
