@@ -5,6 +5,7 @@ import Control.Monad.IO.Class (liftIO)
 import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar)
 import Control.Exception (AsyncException(ThreadKilled), bracket, fromException)
+import Data.Either (isLeft)
 import Data.IntMap.Strict qualified as IntMap
 import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
@@ -78,10 +79,11 @@ verifySiteComponentHistories directory = do
       fat <- newFatIfaceCache
       owners <- newOwnerInterfaceCache
       bodies <- newPreparedBodyCache
-      let select roots = lookupFatIfaceComponents environment fat
+      let selectFrom cache roots = lookupFatIfaceComponents environment cache
             (maybe (error "site root has no defining owner") id (nameModule_maybe rootA)) roots >>= \case
               FatIfaceComponents selected -> pure selected
               other -> fail ("genuine site component selection failed: " ++ describe other)
+          select = selectFrom fat
       selectionA <- select [rootA]
       selectionB <- select [rootB]
       selectionAB <- select [rootA,rootB]
@@ -100,6 +102,12 @@ verifySiteComponentHistories directory = do
         [unit] -> pure unit
         _ -> fail "site growth did not expose exactly its actual B task"
       completedB <- cancelAfterPreparation pending
+      let known = preparedComponentTaskKnown grownTask
+          completeWith unit = finishPreparedComponentTask grownTask
+            (Map.insert (preparedUnitTaskKey pending) unit known)
+      _ <- requireRight (completeWith completedB)
+      assert (not (Map.null known) && all (isLeft . completeWith) (Map.elems known))
+        "an already completed A or worker supplied the new B coordinate"
       retryTask <- acquire (Just first) selectionAB >>= requireRight
       grown <- runPreparedComponentTask retryTask >>= requireRight
       assert (maybe False (samePreparedUnit completedB)
@@ -153,9 +161,13 @@ verifySiteComponentHistories directory = do
         "B to A+B scheduled a completed component or its shared workers"
       fromB <- finish reverseTask
       assertPreserved "growth replaced B or its shared workers" firstB fromB
+      -- Re-decode the defining interface. Reusing the same Core Ids would
+      -- let process-local identity leak into the comparison undetected.
+      coldCache <- newFatIfaceCache
+      jointSelection <- selectFrom coldCache [rootB,rootA,rootB]
       cold <- independent
-      joint <- cold Nothing selectionAB >>= requireRight >>= finish
-      full <- roster selectionAB joint
+      joint <- cold Nothing jointSelection >>= requireRight >>= finish
+      full <- roster jointSelection joint
       onlyA <- roster selectionA first
       onlyB <- roster selectionB firstB
       let singles = Map.union onlyA onlyB
@@ -174,16 +186,53 @@ verifySiteComponentHistories directory = do
       (early,late) <- case map fatComponentOrdinal (fatSelectionComponents selectionAB) of
         [x,y] | x < y -> pure (x,y)
         _ -> fail "expected two ordered HOME component ordinals"
-      let later = Map.filterWithKey (\(part,_) _ -> part == Just late) singles
-          renumbered = Map.mapKeys (\(_,index) -> (Just early,index)) later
+      let part = PreparedUnitOrigin (fatSelectionVersion selectionAB) . OriginalComponent
+          later = Map.filterWithKey (\(origin,_) _ -> origin == part late) singles
+          renumbered = Map.mapKeys (\(_,index) -> (part early,index)) later
       assert (not (Map.null later) && Map.isSubmapOf later full && not (Map.isSubmapOf renumbered full))
         "roster comparison missed renumbering after filtering"
-      eagerTops <- Set.fromList <$> requireRight (Projection.preparedTopIdentities [eager])
-      jointTops <- Set.fromList <$> requireRight (Projection.preparedTopIdentities (preparedComponentModules joint))
-      let difference a b = map Wire.symbolOccurrence (Set.toList (Set.difference a b))
-      putStrLn ("HOME Core groups=" ++ show (length groups) ++ " STG groups=" ++ show (Map.size full)
-        ++ " eager-only=" ++ show (difference eagerTops jointTops)
-        ++ " component-only=" ++ show (difference jointTops eagerTops))
+      let projected = fmap concat . mapM (Projection.projectPreparedModuleGroups context)
+          preparedGraph views =
+            let names = Projection.preparedTopIdentityBindings views
+                byUnique = Map.mapKeys (getKey . nameUnique) names
+                private = Set.fromList [symbol | (name,symbol) <- Map.toList names, not (isExternalName name)]
+                local = Map.fromList
+                  [ (names Map.! varName binder,[target | ref <- refs, Just target <- [Map.lookup (getKey ref) byUnique]])
+                  | view <- views, (binder,refs) <- Projection.preparedModuleReachFacts context view ]
+            in (private,local)
+      eagerGroups <- requireRight (projected [eager])
+      jointGroups <- requireRight (projected (preparedComponentModules joint))
+      let jointGraph = preparedGraph (preparedComponentModules joint)
+          equivalent = sameGroups (preparedGraph [eager]) jointGraph eagerGroups
+      assert (length eagerGroups == Map.size full)
+        ("HOME group count mismatch " ++ show (length eagerGroups,Map.size full))
+      either fail pure (equivalent jointGroups)
+      let privateEdges = Set.toList (fst jointGraph)
+          redirect before after group =
+            let body = Wire.projectedBody group
+                swap ref | Wire.globalIdentity ref == before = ref { Wire.globalIdentity = after }
+                         | otherwise = ref
+            in group { Wire.projectedBody =
+                 body { Wire.projectedGlobals = map swap (Wire.projectedGlobals body) } }
+          redirected = [changed | before <- privateEdges, after <- privateEdges, before /= after
+                       , let changed = map (redirect before after) jointGroups, changed /= jointGroups]
+      assert (not (null redirected) && all (isLeft . equivalent) redirected)
+        "comparison missed a redirected private reference"
+      let alterSites f group =
+            let body = Wire.projectedBody group
+            in if null (Wire.projectedSites body) then group
+               else group { Wire.projectedBody = body { Wire.projectedTypes = f (Wire.projectedTypes body) } }
+          redirectTemplate Wire.TypeConstructorTemplate{} = Wire.TypeConstructorTemplate (Wire.ConstructorId 0)
+          redirectTemplate node = node
+          changedSlots graph = graph { Wire.typeGraphNodes = fmap redirectTemplate (Wire.typeGraphNodes graph) }
+          changedOrder graph = graph { Wire.typeGraphEdges = fmap reverse (Wire.typeGraphEdges graph) }
+      forM_ [changedSlots,changedOrder] $ \mutate ->
+        assert (isLeft (equivalent (map (alterSites mutate) jointGroups)))
+          "comparison missed redirected constructor slots or reordered type edges"
+      forM_ [first,firstB,grown,fromB] $ \result -> do
+        actual <- requireRight (projected (preparedComponentModules result))
+        assert (all (`elem` jointGroups) actual)
+          "an independently prepared group changed its body or qualified references"
 
       nextRequest <- newPreparedComponentUnitsPreparer environment owners bodies
       nextTask <- nextRequest Nothing selectionAB >>= requireRight
@@ -209,8 +258,14 @@ verifySiteComponentHistories directory = do
     replacedB <- liftIO $ do
       acquire <- newPreparedComponentUnitsPreparer changedB owners bodies
       task <- acquire (Just grown) selectionAB >>= requireRight
-      assert (length (preparedComponentTaskPending task) == 1)
-        "changed B authority broadly invalidated A or reused stale B"
+      key <- case preparedComponentTaskPending task of
+        [pendingB] -> pure (preparedUnitTaskKey pendingB)
+        _ -> fail "changed B authority broadly invalidated A or reused stale B"
+      stale <- maybe (fail "authority edit changed B's source or declaring context") pure
+        (Map.lookup key (preparedComponentUnitRows grown))
+      let substitute = Map.insert key stale (preparedComponentTaskKnown task)
+      assert (isLeft (finishPreparedComponentTask task substitute))
+        "an old B body completed a pending B under changed site authority"
       current <- runPreparedComponentTask task >>= requireRight
       assertPreserved "changed B authority replaced A" first current
       assertReplaced "changed B authority retained the old actual unit" grown current
@@ -239,11 +294,13 @@ verifySiteComponentHistories directory = do
   where
     requireRight :: Show failure => Either failure value -> IO value
     requireRight = either (fail . show) pure
-    -- Candidate coordinates only. Resolve GHC uniques against the entire
-    -- prepared roster before comparing runs. Nothing denotes shared workers.
+    -- Resolve GHC uniques against the entire prepared roster before comparing runs.
     roster selection completed = do
       validatePreparedComponents completed
-      let parts = Nothing : map (Just . fatComponentOrdinal) (fatSelectionComponents selection)
+      let origin = PreparedUnitOrigin (fatSelectionVersion selection)
+          parts = origin ConstructorWorkers : map (origin . OriginalComponent . fatComponentOrdinal)
+            (fatSelectionComponents selection)
+          units = Map.elems (preparedComponentUnitRows completed)
           modules = preparedComponentModules completed
           identities = Projection.preparedTopIdentityBindings modules
           byUnique = Map.mapKeys (getKey . nameUnique) identities
@@ -252,14 +309,14 @@ verifySiteComponentHistories directory = do
                                , Set.fromList (map Projection.referenceSymbol external)))
             | unit <- Map.elems (preparedComponentUnitRows completed)
             , (binder,refs,external) <- concat (preparedUnitReferences unit) ]
-      assert (length parts == length modules)
-        "prepared HOME module count differs from workers and selected components"
+      assert (length parts == length units && Set.fromList parts == Set.fromList (map preparedUnitOrigin units))
+        "prepared HOME origins differ from workers and selected components"
       pure (Map.fromList
         [ ((part,index), [(identities Map.! name, edges Map.! name)
                          | (binding,_) <- pmBindings view, binder <- Projection.topBinders binding
                          , let name = varName binder])
-        | (part,prepared) <- zip parts modules
-        , (index,view) <- preparedBindingGroups prepared ])
+        | unit <- units, let part = preparedUnitOrigin unit
+        , (index,view) <- preparedBindingGroups (preparedUnitModule unit) ])
     -- Cancellation occurs after the actual authority-validated body-cache
     -- commit and before its result can enter recovery. The real executor joins
     -- the blocked child; no prepared unit or consumed witness is manufactured.
@@ -296,8 +353,8 @@ verifySiteComponentHistories directory = do
       (length [() | (key,unit) <- Map.toList (preparedComponentUnitRows previous)
         , Just next <- [Map.lookup key (preparedComponentUnitRows current)]
         , not (samePreparedUnit unit next)] == 1) message
-    project modules = Projection.projectPreparedTarget
-      Projection.ProjectionContext
+    project = Projection.projectPreparedTarget context
+    context = Projection.ProjectionContext
         { Projection.projectionProfile = "ghc-9.12-prepared-stg"
         , Projection.projectionToolchain = "ghc-9.12.2"
         , Projection.projectionTarget = Wire.TargetDescriptor Wire.X86_64 Wire.LittleEndian 64 64 "sysv64" []
@@ -308,4 +365,134 @@ verifySiteComponentHistories directory = do
         , Projection.projectionFormattingAuthority = Nothing
         , Projection.projectionTimeAuthority = Nothing
         , Projection.projectionJsonAuthority = Nothing
-        , Projection.projectionTextUnit = Nothing } modules
+        , Projection.projectionTextUnit = Nothing }
+
+-- Resolve private names by following actual ordered STG references from
+-- public binders, including uses that disappear from projected slots.
+-- Compare the complete projected bodies under the resulting bijection.
+type PreparedGraph = (Set.Set Wire.SymbolIdentity,Map.Map Wire.SymbolIdentity [Wire.SymbolIdentity])
+
+sameGroups :: PreparedGraph -> PreparedGraph
+  -> [Wire.ProjectedGroup] -> [Wire.ProjectedGroup] -> Either String ()
+sameGroups (privateA,stgA) (privateB,stgB) as bs = do
+  unless (unique as a && unique bs b) (Left "duplicate projected binder")
+  unless (public == Map.keysSet b Set.\\ privateB)
+    (Left ("public anchor mismatch " ++ show (public,Map.keysSet b Set.\\ privateB)))
+  walk Map.empty [(symbol,symbol) | symbol <- Set.toList public]
+  where
+    byBinder groups = Map.fromList [(name,g) | g <- groups, name <- Wire.projectedBinders g]
+    unique groups m = Map.size m == sum (map (length . Wire.projectedBinders) groups)
+    a = byBinder as
+    b = byBinder bs
+    public = Map.keysSet a Set.\\ privateA
+    edges = map Wire.globalIdentity . Wire.projectedGlobals . Wire.projectedBody
+    refs stg name g = (Wire.projectedBinders g,stg Map.! name,edges g)
+    graph = map (\g -> (map Wire.symbolOccurrence (Wire.projectedBinders g),map Wire.symbolOccurrence (edges g)))
+    mismatch known why = Left (why ++ "\nmatched " ++ show (Map.toList known)
+      ++ "\neager " ++ show (graph as) ++ "\ncomponent " ++ show (graph bs))
+    walk known ((x,y):rest)
+      | Just found <- Map.lookup x known =
+          if found == y then walk known rest else mismatch known ("conflicting reference " ++ show (x,y,found))
+      | Just left <- Map.lookup x a, Just right <- Map.lookup y b =
+          let (bindersA,localA,slotsA) = refs stgA x left
+              (bindersB,localB,slotsB) = refs stgB y right
+              pairs = [(bindersA,bindersB),(localA,localB),(slotsA,slotsB)]
+          in if Set.member x privateA == Set.member y privateB && all (\(l,r) -> length l == length r) pairs
+             then walk (Map.insert x y known) (concatMap (uncurry zip) pairs ++ rest)
+             else mismatch known ("visibility or slot mismatch " ++ show (left,right,pairs))
+      | x == y && Map.notMember x a && Map.notMember y b = walk known rest
+      | otherwise = mismatch known ("unresolved global " ++ show (x,y))
+    walk known [] = do
+      unless (Map.keysSet known == Map.keysSet a && Map.size known == Map.size b
+        && Set.fromList (Map.elems known) == Map.keysSet b) (mismatch known "incomplete correspondence")
+      forM_ as $ \g -> do
+        let expected = rename known g
+            actual = [eraseOrdinal h | h <- bs, Wire.projectedBinders h == Wire.projectedBinders expected]
+        unless (map (sameBody expected) actual == [True]) (mismatch known
+          ("group mismatch for " ++ show (Wire.projectedBinders expected)))
+    eraseOrdinal g = g { Wire.projectedOriginalOrdinal = 0 }
+    rename known g =
+      let symbol x = Map.findWithDefault x x known
+          top (Wire.TopBinding name binding) = Wire.TopBinding (symbol name) binding
+          group (Wire.NonRecursive x) = Wire.NonRecursive (top x)
+          group (Wire.Recursive xs) = Wire.Recursive (map top xs)
+          reference row = row { Wire.globalIdentity = symbol (Wire.globalIdentity row) }
+          body = Wire.projectedBody g
+      in (eraseOrdinal g)
+           { Wire.projectedBinders = map symbol (Wire.projectedBinders g)
+           , Wire.projectedBody = body
+               { Wire.projectedGlobals = map reference (Wire.projectedGlobals body)
+               , Wire.projectedBindings = map group (Wire.projectedBindings body) } }
+
+-- Whole-module and component projections allocate local constructor and
+-- type tables in different orders. Only the lifted site carriers in this
+-- fixture need rebasing. Constrain their shape so every slot is accounted
+-- for, including the executable constructor and the reply table.
+sameBody :: Wire.ProjectedGroup -> Wire.ProjectedGroup -> Bool
+sameBody left right = left == right ||
+  case (Wire.projectedBindings a,Wire.projectedBindings b) of
+    ([Wire.NonRecursive (Wire.TopBinding x u)], [Wire.NonRecursive (Wire.TopBinding y v)]) ->
+      x == y && sameHeap u v
+      && not (null (Wire.projectedSites a)) && null (Wire.projectedOperations a)
+      && Wire.projectedJsonLayout a == Nothing
+      && sortOn Wire.constructorIdentity ca == sortOn Wire.constructorIdentity cb
+      && Set.size (Set.fromList (map Wire.constructorIdentity ca)) == length ca
+      && length ra == length rb && and (zipWith sameReply ra rb)
+      && sameTypes sameCtor roots (Wire.projectedTypes a) (Wire.projectedTypes b)
+      && left { Wire.projectedBody = a
+           { Wire.projectedBindings = Wire.projectedBindings b
+           , Wire.projectedConstructors = cb
+           , Wire.projectedConstructorReplies = rb
+           , Wire.projectedTypes = Wire.projectedTypes b } } == right
+    _ -> False
+  where
+    a = Wire.projectedBody left
+    b = Wire.projectedBody right
+    ca = Wire.projectedConstructors a
+    cb = Wire.projectedConstructors b
+    table = Map.fromList . zip (map Wire.ConstructorId [0..])
+    ctorA = table ca
+    ctorB = table cb
+    sameCtor x y = case (Map.lookup x ctorA,Map.lookup y ctorB) of
+      (Just p,Just q) -> p == q
+      _ -> False
+    sameHeap (Wire.HeapBinding i x) (Wire.HeapBinding j y) = i == j && sameRhs x y
+    sameRhs (Wire.Constructor c xs) (Wire.Constructor d ys) = sameCtor c d && xs == ys
+    sameRhs (Wire.Thunk i p xs u) (Wire.Thunk j q ys v) =
+      (i,p,xs) == (j,q,ys) && sameExpr u v
+    sameRhs _ _ = False
+    sameExpr (Wire.Let (Wire.NonRecursive x) u) (Wire.Let (Wire.NonRecursive y) v) =
+      sameHeap x y && sameExpr u v
+    sameExpr x@Wire.Call{} y = x == y
+    sameExpr _ _ = False
+    ra = Wire.projectedConstructorReplies a
+    rb = Wire.projectedConstructorReplies b
+    sameReply (x,p) (y,q) = sameCtor x y && p == q
+    -- Include auxiliary answer roots as well as site and reply roots.
+    -- Their slots stay exact. Only nodes below these roots may move.
+    roots = [ Wire.TypeNodeId (fromIntegral i)
+            | (i, Wire.TypeRoot{}) <- IntMap.toAscList (Wire.typeGraphNodes (Wire.projectedTypes a)) ]
+
+-- Walk all ordered role-labelled edges under one bijection, preserving
+-- sharing and cycles across site and reply roots. Reject unvisited nodes.
+sameTypes :: (Wire.ConstructorId -> Wire.ConstructorId -> Bool)
+  -> [Wire.TypeNodeId] -> Wire.TypeGraph -> Wire.TypeGraph -> Bool
+sameTypes sameCtor roots a b =
+  complete a && complete b && walk Map.empty Set.empty (zip roots roots)
+  where
+    complete graph = IntMap.keys (Wire.typeGraphNodes graph) == IntMap.keys (Wire.typeGraphEdges graph)
+    row graph (Wire.TypeNodeId slot) =
+      (,) <$> IntMap.lookup (fromIntegral slot) (Wire.typeGraphNodes graph)
+          <*> IntMap.lookup (fromIntegral slot) (Wire.typeGraphEdges graph)
+    sameNode (Wire.TypeConstructorTemplate c) (Wire.TypeConstructorTemplate d) = sameCtor c d
+    sameNode x y = x == y
+    walk known used [] =
+      Map.size known == IntMap.size (Wire.typeGraphNodes a)
+      && Set.size used == IntMap.size (Wire.typeGraphNodes b)
+    walk known used ((x,y):rest)
+      | Just z <- Map.lookup x known = z == y && walk known used rest
+      | Set.member y used = False
+      | Just (p,es) <- row a x, Just (q,fs) <- row b y =
+          sameNode p q && map fst es == map fst fs
+          && walk (Map.insert x y known) (Set.insert y used) (zip (map snd es) (map snd fs) ++ rest)
+      | otherwise = False

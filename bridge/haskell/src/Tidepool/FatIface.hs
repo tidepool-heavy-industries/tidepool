@@ -12,8 +12,9 @@ module Tidepool.FatIface
   , OwnerInterfaceSnapshot, freezeOwnerInterfaceCache, thawOwnerInterfaceCache, selectOwnerInterfaceSnapshot, restrictOwnerInterfaceSnapshot, lookupOwnerInterfaceSnapshot
   , FatIfaceLookup(..), FatIfaceMissing(..), lookupFatIfaceExact, lookupFatIfaceBodies
   , FatOriginalVersion, fatOriginalOwner, fatOriginalFingerprints
+  , CoreOutline, CoreComponent, finalizedCoreOutline, selectCoreComponents
   , FatIfaceComponent, fatComponentVersion, fatComponentOrdinals
-  , fatComponentBindings, fatComponentAllBinders, fatComponentOrdinal
+  , fatComponentBindings, fatComponentAllBinders, fatComponentOrdinal, fatComponentReservedSpellings
   , FatIfaceSelection, fatSelectionVersion, fatSelectionComponents
   , fatSelectionDemandedGroupCount, fatSelectionPreparedGroupCount
   , FatIfaceComponentLookup(..), lookupFatIfaceComponents, privateOriginalDependencies
@@ -28,7 +29,9 @@ import GHC.Core (CoreBind, Bind(..))
 import GHC.Core.FVs (exprSomeFreeVars)
 import GHC.Core.TyCon (TyCon)
 import GHC.Driver.Env (HscEnv, hsc_NC, hsc_dflags, hsc_FC, hsc_HUG, hsc_units, hsc_home_unit_maybe, hsc_home_unit, hsc_HPT)
-import GHC.Types.Name (Name, nameModule_maybe, isExternalName)
+import GHC.Types.Name (Name, nameModule_maybe, isExternalName, nameOccName)
+import GHC.Types.Name.Occurrence (occNameString)
+import qualified Data.Text as Text
 import GHC.Types.Var (Id, isId, isLocalId)
 import GHC.Types.Id (isFCallId, isPrimOpId_maybe)
 import Data.Maybe (isJust)
@@ -36,6 +39,8 @@ import GHC.Types.Var (varName)
 import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Types.Var.Env (emptyVarEnv, extendVarEnv, lookupVarEnv)
 import GHC.Unit.Types (Module, moduleUnit, moduleName, mkModule, toUnitId)
+import GHC.Unit.Module.ModGuts (CgGuts(..))
+import Tidepool.FinalizedModule (FinalizedModule, finalizedTidyGuts)
 import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_extra_decls, mi_iface_hash, mi_final_exts)
 import GHC.Utils.Fingerprint (Fingerprint)
 import GHC.Utils.Outputable (showSDocUnsafe, ppr, text)
@@ -88,14 +93,7 @@ data FatIfaceLookup
 -- become indistinguishable from a successfully loaded interface with no
 -- matching binding.
 data FatIfaceModule
-  = FatIfaceBindings
-      !FatOriginalVersion
-      !(IntMap.IntMap CoreBind)
-      !(Map.Map Name Int)
-      !(IntMap.IntMap [Int])
-      !(IntMap.IntMap [Int])
-      !(IntMap.IntMap Int)
-      !(IntMap.IntMap FatIfaceComponent)
+  = FatIfaceBindings !(CoreOutline FatOriginalVersion)
   | FatIfaceNoExtraDeclarations
   | FatIfaceLoadFailureOutcome String
 
@@ -113,14 +111,19 @@ fatOriginalFingerprints (FatOriginalVersion _ interface core) = (interface, core
 -- | One canonical undirected connected component of private references in an
 -- original fat interface. Bindings retain their authoritative original group
 -- ordinals; allBinders is the complete original binder census for scope checks.
-data FatIfaceComponent = FatIfaceComponent
-  { fatComponentVersion :: !FatOriginalVersion
+type FatIfaceComponent = CoreComponent FatOriginalVersion
+
+data CoreComponent source = CoreComponent
+  { fatComponentVersion :: !source
   , fatComponentOrdinals :: ![Int]
   , fatComponentBindings :: !(IntMap.IntMap CoreBind)
   , fatComponentAllBinders :: ![Id]
+  -- Shared by every component. Only forcing a private spelling needs this
+  -- census, and it must include siblings outside the current selection.
+  , fatComponentReservedSpellings :: Set.Set Text.Text
   }
 
-fatComponentOrdinal :: FatIfaceComponent -> Int
+fatComponentOrdinal :: CoreComponent source -> Int
 fatComponentOrdinal component = case fatComponentOrdinals component of
   ordinal : _ -> ordinal
   [] -> error "FatIfaceComponent invariant: empty ordinal roster"
@@ -155,12 +158,13 @@ lookupFatIfaceBodies :: HscEnv -> FatIfaceCache -> Module -> [Name] -> IO FatIfa
 lookupFatIfaceBodies hscEnv cache owner requested = do
   outcome <- lookupModuleOutcome hscEnv cache owner
   pure $ case outcome of
-    FatIfaceBindings _ groups names dependencies _ _ _ -> case traverse (`Map.lookup` names) requested of
+    FatIfaceBindings outline -> case traverse (\name -> Map.lookup name (outlineNames outline)) requested of
       Nothing -> FatIfaceMissing BindingAbsent
       Just roots ->
         -- The ordinal index already defines original order. Visit only the
         -- selected closure, even for a singleton in a large package module.
-        case traverse (`IntMap.lookup` groups) (IntSet.toAscList (originalClosure dependencies roots)) of
+        case traverse (\ordinal -> IntMap.lookup ordinal (outlineGroups outline))
+            (IntSet.toAscList (originalClosure (outlineDependencies outline) roots)) of
           Just bodies -> FatIfaceFound bodies
           Nothing -> FatIfaceLoadFailure owner "selected ordinal missing from original binding index"
     FatIfaceNoExtraDeclarations -> FatIfaceMissing NoExtraDeclarations
@@ -183,22 +187,11 @@ lookupFatIfaceComponents
 lookupFatIfaceComponents hscEnv cache owner requested = do
   outcome <- lookupModuleOutcome hscEnv cache owner
   pure $ case outcome of
-    FatIfaceBindings version _groups names _dependencies privateDependencies componentOf components ->
-      case traverse (`Map.lookup` names) requested of
-        Nothing -> FatIfaceComponentsMissing BindingAbsent
-        Just roots ->
-          let demanded = originalClosure privateDependencies roots
-              selectedComponentOrdinals = IntSet.fromList
-                [ componentOrdinal
-                | ordinal <- roots
-                , Just componentOrdinal <- [IntMap.lookup ordinal componentOf] ]
-              selectedComponents =
-                [ component
-                | componentOrdinal <- IntSet.toAscList selectedComponentOrdinals
-                , Just component <- [IntMap.lookup componentOrdinal components] ]
-              preparedCount = sum (map (length . fatComponentOrdinals) selectedComponents)
-          in FatIfaceComponents (FatIfaceSelection version selectedComponents
-               (IntSet.size demanded) preparedCount)
+    FatIfaceBindings outline -> case selectCoreComponents outline requested of
+      Nothing -> FatIfaceComponentsMissing BindingAbsent
+      Just (demanded,components) ->
+        FatIfaceComponents (FatIfaceSelection (outlineSource outline) components demanded
+          (sum (map (length . fatComponentOrdinals) components)))
     FatIfaceNoExtraDeclarations -> FatIfaceComponentsMissing NoExtraDeclarations
     FatIfaceLoadFailureOutcome reason -> FatIfaceComponentsLoadFailure owner reason
 
@@ -349,9 +342,7 @@ loadModuleExtraDeclsUnsafe hscEnv modl = do
           logTrace logger "module.extra-declarations-loaded"
             [ ("module", LogText (showSDocUnsafe (ppr modl)))
             , ("bindings", LogInteger (fromIntegral (length coreBinds))) ]
-          let (groups, names, dependencies, privateDependencies, componentOf, components) =
-                indexOriginalBindings version coreBinds
-          return (FatIfaceBindings version groups names dependencies privateDependencies componentOf components)
+          return (FatIfaceBindings (indexOriginalBindings modl version coreBinds))
 
 renderExactInterfaceFailure :: ExactInterfaceFailure -> String
 renderExactInterfaceFailure failure = case failure of
@@ -365,23 +356,43 @@ bindingsToMap = foldl' addBind Map.empty . zip [0..]
     addBind m (ordinal, NonRec binder _) = Map.insert (varName binder) ordinal m
     addBind m (ordinal, Rec pairs) = foldl' (\m' (binder, _) -> Map.insert (varName binder) ordinal m') m pairs
 
--- | Build all immutable ownership and graph indexes once, while the original
--- decoded binding table is first admitted to the cache.
-indexOriginalBindings
-  :: FatOriginalVersion -> [CoreBind]
-  -> ( IntMap.IntMap CoreBind
-     , Map.Map Name Int
-     , IntMap.IntMap [Int]
-     , IntMap.IntMap [Int]
-     , IntMap.IntMap Int
-     , IntMap.IntMap FatIfaceComponent
-     )
-indexOriginalBindings version coreBinds =
-  (groups, names, dependencies, privateDependencies, componentOf, components)
+-- | The complete defining Core determines component membership. A live
+-- finalized HOME owner and a decoded fat interface share that calculation,
+-- while retaining distinct evidence for subsequent preparation.
+data CoreOutline source = CoreOutline
+  { outlineSource :: !source
+  , outlineGroups :: !(IntMap.IntMap CoreBind)
+  , outlineNames :: !(Map.Map Name Int)
+  , outlineDependencies :: IntMap.IntMap [Int]
+  , outlinePrivateDependencies :: IntMap.IntMap [Int]
+  , outlineComponentOf :: !(IntMap.IntMap Int)
+  , outlineComponents :: !(IntMap.IntMap (CoreComponent source))
+  }
+
+finalizedCoreOutline :: FinalizedModule -> CoreOutline FinalizedModule
+finalizedCoreOutline original =
+  let guts = finalizedTidyGuts original
+  in indexOriginalBindings (cg_module guts) original (cg_binds guts)
+
+-- Directed demand is smaller than the weak components needed by CorePrep.
+-- Missing roots refuse the complete query, including mixed valid/absent roots.
+selectCoreComponents :: CoreOutline source -> [Name] -> Maybe (Int,[CoreComponent source])
+selectCoreComponents outline requested = do
+  roots <- traverse (\name -> Map.lookup name (outlineNames outline)) requested
+  anchors <- traverse (\ordinal -> IntMap.lookup ordinal (outlineComponentOf outline)) roots
+  components <- traverse (\anchor -> IntMap.lookup anchor (outlineComponents outline))
+    (IntSet.toAscList (IntSet.fromList anchors))
+  let demanded = originalClosure (outlinePrivateDependencies outline) roots
+  pure (IntSet.size demanded,components)
+
+indexOriginalBindings :: Module -> source -> [CoreBind] -> CoreOutline source
+indexOriginalBindings owner version coreBinds =
+  CoreOutline version groups names dependencies privateDependencies componentOf components
   where
     groups = IntMap.fromList (zip [0..] coreBinds)
     names = bindingsToMap coreBinds
     allBinders = concatMap groupBinders coreBinds
+    reserved = Set.fromList (map (Text.pack . occNameString . nameOccName . varName) allBinders)
     legacyDependencySets = IntMap.mapWithKey legacyPrivateDependencies groups
     legacyPrivateDependencies _ binding = Set.fromList
       [ dependency
@@ -390,7 +401,7 @@ indexOriginalBindings version coreBinds =
       , Just dependency <- [Map.lookup (varName identifier) names] ]
     privateId identifier = isId identifier && not (isExternalName (varName identifier))
     dependencies = IntMap.map Set.toAscList legacyDependencySets
-    localDependencySets = privateOriginalDependencies (fatOriginalOwner version) groups
+    localDependencySets = privateOriginalDependencies owner groups
     privateDependencies = IntMap.map Set.toAscList localDependencySets
     rosters = map Set.toAscList $ Shared.privateComponents
       (Map.fromList (IntMap.toAscList localDependencySets))
@@ -400,8 +411,8 @@ indexOriginalBindings version coreBinds =
       , ordinal <- roster ]
     componentOf = validateCrossComponentEdges localDependencySets componentOrdinals `seq` componentOrdinals
     components = IntMap.fromList
-      [ (componentOrdinal, FatIfaceComponent version roster
-          (IntMap.restrictKeys groups (IntSet.fromList roster)) allBinders)
+      [ (componentOrdinal, CoreComponent version roster
+          (IntMap.restrictKeys groups (IntSet.fromList roster)) allBinders reserved)
       | roster@(componentOrdinal:_) <- rosters ]
 
 -- | Private scope edges from actual original Ids. The result carries no Core

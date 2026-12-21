@@ -64,7 +64,7 @@ import Tidepool.GhcPipeline
   , withResidentPipelineSelected )
 import Tidepool.PreparedStg
   ( PreparedCoverage(..), preparedBindingGroups, pmModule, pmCoverage, pmBindings, pmYieldSites, pmPreparedSites, pmTypeGraph, pmSiteRejections
-  , RecoveredModuleInput(..), prepareRecoveredModule, newPreparedBodyCache, newPreparedBodyPreparer
+  , RecoveredModuleInput(..), prepareRecoveredModule, prepareRecoveredBodies, newPreparedBodyCache, newPreparedBodyPreparer
   , preparedUsesSiteAuthority, filterPreparedBindings, preparedRejectsIntrinsic
   , resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent )
 import Tidepool.ConstructorIdentity (issuedDataCon)
@@ -75,6 +75,7 @@ import Tidepool.HomeProducts.Internal (withCompilerInterfaceViews, materializeCa
 import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), captureCompilerFixture, writeGenuineMetadataScope)
 import Tidepool.FatIface.Internal (issueOwnerInterfaceContext)
 import GHC.Unit.Module.ModIface (mi_iface_hash, mi_final_exts, mi_module)
+import Tidepool.FatIface qualified as Outline
 import Tidepool.FatIface
   ( OwnerInterfaceContext, ownerInterfaceLocation, ownerInterfaceTyCons, ownerInterfaceEntries, newOwnerInterfaceCache, cacheOwnerInterface )
 import qualified Data.Map.Strict as Map
@@ -615,7 +616,54 @@ verifyProjectionInterning dir = do
   strictPlainResult <- runPipelineSelected PreparedStg strictPlain
     [dir, "lib", effects]
   verifyRepeatedConstructorEvidence strictPlainResult
+  verifyGeneratedComponents context strictPlainResult
   putStrLn "projection interning: deterministic bytes and 16 constructor-conflict paths passed"
+
+-- Reuse the real generated library compiled above. Its dictionary and
+-- reflection groups exercise the same partition as decoded interfaces.
+verifyGeneratedComponents :: Projection.ProjectionContext -> PreparedPipelineResult -> IO ()
+verifyGeneratedComponents context result = do
+  let owner = mkModuleName "Tidepool.Effects.Core"
+      env = prHscEnv (pprPipelineResult result)
+  original <- maybe (fail "missing generated effect original") pure
+    (Map.lookup owner (pprFinalizedModules result))
+  eager <- case [m | m <- pprModules result, moduleName (pmModule m) == owner] of
+    [m] -> pure m
+    _ -> fail "missing generated effect preparation"
+  let groups = cg_binds (finalizedTidyGuts original)
+      outline = Outline.finalizedCoreOutline original
+      roots = ["$fEqKvError","$fShowKvError","$tcKvError"]
+      select names = maybe (fail "generated component missing") pure
+        (Outline.selectCoreComponents outline names)
+      nameOf = occNameString . nameOccName . varName
+      emitted names m = Set.fromList
+        [index | (index,view) <- preparedBindingGroups m, (binding,_) <- pmBindings view
+        , any ((`elem` names) . nameOf) (Projection.topBinders binding)]
+  names <- mapM (\root -> case [varName b | b <- bindersOfBinds groups, nameOf b == root] of
+    [name] -> pure name
+    _ -> fail ("missing generated root " ++ root)) roots
+  (needed,components) <- select names
+  singles <- mapM (select . pure) names
+  let selected = IntMap.unions . map Outline.fatComponentBindings
+      ordinals = IntMap.keysSet . selected
+      rows = selected components
+  assert (needed > 0 && needed <= IntMap.size rows && IntMap.size rows < length groups
+    && ordinals components == ordinals (concatMap snd singles))
+    ("generated component selection changed with demand order: "
+      ++ show (needed,IntMap.size rows,length groups))
+  owners <- newOwnerInterfaceCache
+  bodies <- newPreparedBodyCache
+  subset <- prepareRecoveredBodies env owners bodies (pmModule eager) (IntMap.elems rows)
+    >>= either (fail . show) pure
+  let project m = sortByBinders <$> Projection.projectPreparedModuleGroupsSelected context m
+        (Just (emitted roots m))
+      sortByBinders = Map.fromList . map (\g -> (Schema.projectedBinders g,Schema.projectedBody g))
+  expected <- either (fail . show) pure (project eager)
+  actual <- either (fail . show) pure (project subset)
+  let issued = Set.fromList (map Schema.symbolOccurrence (concat (Map.keys expected)))
+  assert (all ((`Set.member` issued) . Text.pack) roots && expected == actual)
+    ("demand changed generated dictionary or reflection groups " ++ show (Map.keys actual,Map.keys expected))
+  putStrLn ("Effects.Core demanded/selected/all Core groups: " ++ show (needed,IntMap.size rows,length groups))
 
 writePlainConstructorEvidenceFixture :: FilePath -> IO FilePath
 writePlainConstructorEvidenceFixture dir = do

@@ -24,6 +24,7 @@ module Tidepool.PreparedStg
   , PreparedComponents, PreparedComponentTask, newPreparedComponentUnitsPreparer, newPreparedComponentUnitsPreparerWithPackages
   , PackagePreparationContext, PackagePreparationFailure(..), newPackagePreparationContext, packagePreparationEnvironment, samePackagePreparationContext
   , runPreparedComponentTask, PreparedUnitKey, PreparedUnitTask
+  , PreparedUnitOrigin(..), FatPreparationUnit(..), preparedUnitOrigin
   , runPreparedUnitTaskWithTiming
   , preparedUnitTaskKey, preparedComponentTaskKnown, preparedComponentTaskPending
   , runPreparedUnitTask, finishPreparedComponentTask, preparedComponentUnitRows
@@ -84,8 +85,6 @@ import GHC.Types.Var (Id, isId, varName, varUnique)
 import GHC.Types.Name.Cache (NameCache(nsNames,nsUniqChar))
 import GHC.Types.Name (Name, isExternalName, nameModule_maybe, wiredInNameTyThing_maybe)
 import GHC.Types.TyThing (TyThing(..))
-import GHC.Types.Name (nameOccName)
-import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.Name.Env (plusNameEnv, emptyNameEnv, disjointNameEnv)
 import GHC.Unit.Types (Module, moduleUnit)
 import GHC.Unit.Module.Location
@@ -123,7 +122,7 @@ import Tidepool.TypePolicy (TypeGraph, emptyTypeGraph)
 import Tidepool.FatIface
   ( ExactInterfaceFailure(..), readHomeInterface, readCapturedDefiningInterface
   , FatOriginalVersion, fatOriginalOwner, fatOriginalFingerprints, FatIfaceComponent, fatComponentVersion
-  , fatComponentOrdinals, fatComponentOrdinal, fatComponentBindings, fatComponentAllBinders
+  , fatComponentOrdinals, fatComponentOrdinal, fatComponentBindings, fatComponentReservedSpellings
   , FatIfaceSelection, fatSelectionVersion, fatSelectionComponents
   , fatSelectionDemandedGroupCount, fatSelectionPreparedGroupCount
   , OwnerInterfaceContext, ownerInterfaceModIface, ownerInterfaceLocation, ownerInterfaceBytes, ownerInterfaceTyCons, ownerInterfaceEntries
@@ -449,14 +448,14 @@ completedFatUnit (CompletedFatComponent _ unit) = unit
 data PreparedBodyCache = PreparedBodyCache
   { cachedExactBodies :: MVar (Map Module (Map PreparedBodyKey PreparedVariants))
   , cachedOriginalModules :: MVar (Map Module (Map OriginalVersion PreparedOriginalAlternatives))
-  , cachedFatComponents :: MVar (Map Module (Shared.LoadCache (FatOriginalVersion, Unique, FatPreparationUnit) CompletedFatComponent))
+  , cachedFatComponents :: MVar (Map Module (Shared.LoadCache PreparedUnitKey CompletedFatComponent))
   }
 
 -- Immutable owner slices cannot retain mutable nested component caches.
 data PreparedBodySnapshot = PreparedBodySnapshot
   !(Map Module (Map PreparedBodyKey PreparedVariants))
   !(Map Module (Map OriginalVersion PreparedOriginalAlternatives))
-  !(Map Module (Shared.CompletedLoads (FatOriginalVersion, Unique, FatPreparationUnit) CompletedFatComponent))
+  !(Map Module (Shared.CompletedLoads PreparedUnitKey CompletedFatComponent))
 
 freezePreparedBodyCache :: PreparedBodyCache -> IO PreparedBodySnapshot
 freezePreparedBodyCache cache = PreparedBodySnapshot
@@ -483,7 +482,7 @@ packagePreparedBodySnapshot (PackagePreparationContext universe environment) own
   PreparedBodySnapshot Map.empty Map.empty (Map.mapWithKey select
     (Map.filterWithKey (\owner _ -> not (isHomeUnit (hsc_home_unit environment) (moduleUnit owner))) components))
   where
-    select owner = Shared.selectCompletedLoads (\(version,issuer,_) (CompletedFatComponent origin unit) ->
+    select owner = Shared.selectCompletedLoads (\(PreparedUnitKey (PreparedUnitOrigin version _) issuer) (CompletedFatComponent origin unit) ->
       origin == Just universe && not (preparedUsesSiteAuthority (preparedUnitModule unit))
         && case lookupOwnerInterfaceSnapshot owners owner of
           Just context -> Shared.ownerInterfaceIdentity context == issuer
@@ -602,8 +601,8 @@ preparedBodyHasOriginalVersion :: PreparedBodyCache -> OriginalVersion -> IO Boo
 preparedBodyHasOriginalVersion cache version =
   isJust . lookupOwnerEntry (originalVersionOwner version) version <$> readMVar (cachedOriginalModules cache)
 
-mergeComponentBuckets :: [Map Module (Shared.LoadCache (FatOriginalVersion, Unique, FatPreparationUnit) CompletedFatComponent)]
-  -> IO (Map Module (Shared.LoadCache (FatOriginalVersion, Unique, FatPreparationUnit) CompletedFatComponent))
+mergeComponentBuckets :: [Map Module (Shared.LoadCache PreparedUnitKey CompletedFatComponent)]
+  -> IO (Map Module (Shared.LoadCache PreparedUnitKey CompletedFatComponent))
 mergeComponentBuckets sources = mapM
   (Shared.mergeLoadCaches . map (\cache -> (cache,const True)))
   (Map.unionsWith (++) (map (Map.map pure) sources))
@@ -788,37 +787,56 @@ data PreparedComponents = PreparedComponents
   , componentsBodies :: Map Int ([Int],PreparedUnit)
   }
 
--- The key names the logical unit under its exact defining-context issuer.
--- Site authority remains independently checked by the prepared-body owner.
-data PreparedUnitKey = PreparedUnitKey FatOriginalVersion Unique FatPreparationUnit
+-- Within one compiler and profile, a group is addressed by this origin
+-- and its ordinal in the unit's complete STG roster. The component number
+-- comes from the unfiltered Core outline, independent of demand order.
+data PreparedUnitOrigin = PreparedUnitOrigin !FatOriginalVersion !FatPreparationUnit
+  deriving (Eq,Ord)
+
+-- Only a live cache key includes the declaring context issuer. Site
+-- authority remains independently checked by the prepared-body owner.
+data PreparedUnitKey = PreparedUnitKey !PreparedUnitOrigin !Unique
   deriving (Eq,Ord)
 
 -- The actual completed input stays alive with its spelling view. StableName
 -- compares only these ephemeral objects; it grants no compiler authority and
 -- never enters a durable identity. A false miss only recomputes derived facts.
 data PreparedUnit = PreparedUnit PreparedUnitKey PreparedModule
-  (StableName PreparedModule) PreparedModule PreparedReferenceGroups
+  (StableName PreparedModule) PreparedModule PreparedReferenceGroups !(Maybe Unique)
+
+-- The declaring context in the cache key does not identify imported site
+-- authority. Only the preparer that checked a pending site variant may
+-- complete it. Pure bodies coalesce across preparers, and carried rows
+-- have already passed dependency checks at acquisition.
+issuedForSites :: Unique -> PreparedUnit -> Bool
+issuedForSites scope (PreparedUnit _ _ _ _ _ issued) = maybe True (== scope) issued
+
+preparedUnitKey :: PreparedUnit -> PreparedUnitKey
+preparedUnitKey (PreparedUnit key _ _ _ _ _) = key
+
+preparedUnitOrigin :: PreparedUnit -> PreparedUnitOrigin
+preparedUnitOrigin unit = case preparedUnitKey unit of PreparedUnitKey origin _ -> origin
 
 preparedUnitModule :: PreparedUnit -> PreparedModule
-preparedUnitModule (PreparedUnit _ _ _ view _) = view
+preparedUnitModule (PreparedUnit _ _ _ view _ _) = view
 
 -- The cache evicts these facts with their exact body. No request, projected
 -- reachability, retained-generation map or consuming entry is captured.
 preparedUnitReferences :: PreparedUnit -> PreparedReferenceGroups
-preparedUnitReferences (PreparedUnit _ _ _ _ groups) = groups
+preparedUnitReferences (PreparedUnit _ _ _ _ groups _) = groups
 
 samePreparedUnit :: PreparedUnit -> PreparedUnit -> Bool
-samePreparedUnit (PreparedUnit key _ identity _ _) (PreparedUnit key' _ identity' _ _) =
+samePreparedUnit (PreparedUnit key _ identity _ _ _) (PreparedUnit key' _ identity' _ _ _) =
   key == key' && identity == identity'
 
-issuePreparedUnit :: PreparedUnitKey -> (PreparedModule -> PreparedModule)
+issuePreparedUnit :: Maybe Unique -> PreparedUnitKey -> (PreparedModule -> PreparedModule)
   -> PreparedModule -> IO PreparedUnit
-issuePreparedUnit key view raw = do
+issuePreparedUnit scope key view raw = do
   completed <- evaluate raw
   identity <- makeStableName completed
   let issued = view completed
       groups = preparedReferenceGroups (pmModule issued) (map fst (pmBindings issued))
-  pure (PreparedUnit key completed identity issued groups)
+  pure (PreparedUnit key completed identity issued groups scope)
 
 data PreparedUnitTask = PreparedUnitTask PreparedUnitKey
   (IO (Either RecoveredModuleFailure PreparedUnit))
@@ -826,9 +844,16 @@ data PreparedUnitTask = PreparedUnitTask PreparedUnitKey
 data PreparedComponentTask = PreparedComponentTask
   { componentTaskSelection :: FatIfaceSelection
   , componentTaskContext :: OwnerInterfaceContext
-  , preparedComponentTaskKnown :: Map PreparedUnitKey PreparedUnit
-  , preparedComponentTaskPending :: [PreparedUnitTask]
+  , componentTaskSites :: !Unique
+  , componentKnown :: Map PreparedUnitKey PreparedUnit
+  , componentPending :: [PreparedUnitTask]
   }
+
+preparedComponentTaskKnown :: PreparedComponentTask -> Map PreparedUnitKey PreparedUnit
+preparedComponentTaskKnown = componentKnown
+
+preparedComponentTaskPending :: PreparedComponentTask -> [PreparedUnitTask]
+preparedComponentTaskPending = componentPending
 
 preparedUnitTaskKey :: PreparedUnitTask -> PreparedUnitKey
 preparedUnitTaskKey (PreparedUnitTask key _) = key
@@ -838,7 +863,7 @@ runPreparedUnitTask = runPreparedUnitTaskWithTiming Nothing Nothing
 
 runPreparedUnitTaskWithTiming :: Maybe ReuseContext -> Maybe TaskAttempt -> PreparedUnitTask
   -> IO (Either RecoveredModuleFailure PreparedUnit)
-runPreparedUnitTaskWithTiming context attempt (PreparedUnitTask (PreparedUnitKey version issuer unit) action) = do
+runPreparedUnitTaskWithTiming context attempt (PreparedUnitTask (PreparedUnitKey (PreparedUnitOrigin version unit) issuer) action) = do
   timing <- readTimingEnabled
   let (interface,core) = fatOriginalFingerprints version
       component = case unit of
@@ -855,13 +880,20 @@ finishPreparedComponentTask task completed = do
       context = componentTaskContext task
       version = fatSelectionVersion selection
       owner = fatOriginalOwner version
-      key unit = PreparedUnitKey version (Shared.ownerInterfaceIdentity context) unit
-      units = Map.union completed (preparedComponentTaskKnown task)
-      missing = [preparedUnitTaskKey pending | pending <- preparedComponentTaskPending task
-        , Map.notMember (preparedUnitTaskKey pending) units]
-      lookupUnit unit = maybe (Left (RecoveredModulePreparationFailure owner "component unit did not complete")) Right
-        (Map.lookup (key unit) units)
-  unless (null missing) (Left (RecoveredModulePreparationFailure owner "component selection has unfinished units"))
+      key unit = PreparedUnitKey (PreparedUnitOrigin version unit) (Shared.ownerInterfaceIdentity context)
+      lookupUnit unit =
+        let expected = key unit
+            carried = Map.lookup expected (preparedComponentTaskKnown task)
+            supplied = Map.lookup expected completed
+            invalid = Left (RecoveredModulePreparationFailure owner "component completion has a different origin or issuer")
+        in case (carried,supplied) of
+          (Just previous,Just next) | not (samePreparedUnit previous next) -> invalid
+          (Just previous,_) -> Right previous
+          (_,Just next)
+            | preparedUnitKey next /= expected -> invalid
+            | issuedForSites (componentTaskSites task) next -> Right next
+            | otherwise -> Left (RecoveredModulePreparationFailure owner "component completion has stale site authority")
+          _ -> Left (RecoveredModulePreparationFailure owner "component unit did not complete")
   workers <- lookupUnit ConstructorWorkers
   bodies <- forM (fatSelectionComponents selection) $ \component -> do
     let ordinal = fatComponentOrdinal component
@@ -877,10 +909,8 @@ runPreparedComponentTask task = do
 
 preparedComponentUnitRows :: PreparedComponents -> Map PreparedUnitKey PreparedUnit
 preparedComponentUnitRows selected = Map.fromList
-  ([(key ConstructorWorkers,componentsWorkers selected)]
-    ++ [(key (OriginalComponent ordinal),prepared) | (ordinal,(_,prepared)) <- Map.toList (componentsBodies selected)])
-  where key unit = PreparedUnitKey (preparedComponentVersion selected)
-          (Shared.ownerInterfaceIdentity (componentsContext selected)) unit
+  [ (preparedUnitKey unit,unit)
+  | unit <- componentsWorkers selected : map snd (Map.elems (componentsBodies selected)) ]
 
 preparedComponentVersion :: PreparedComponents -> FatOriginalVersion
 preparedComponentVersion = fatSelectionVersion . componentsSelection
@@ -920,6 +950,7 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
       (throwIO PackagePreparationNameCacheMismatch)
   disabled <- bodyReuseDisabled
   environment <- resolvePreparedSiteEnvironment env
+  siteScope <- newUnique
   acquireSiteComponent <- newPreparedBodyTaskPreparerWithWorkers OmitConstructorWorkers environment env owners stable
   timing <- readTimingEnabled
   pure $ \previous selection -> do
@@ -942,8 +973,7 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
             cache <- Shared.newLoadCache
             pure (Map.insert owner cache buckets,cache)
         let contextIdentity = Shared.ownerInterfaceIdentity context
-            key unit = PreparedUnitKey version contextIdentity unit
-            cacheKey unit = (version,contextIdentity,unit)
+            key unit = PreparedUnitKey (PreparedUnitOrigin version unit) contextIdentity
             reusable = case previous of
               Just old | not disabled && preparedComponentVersion old == version
                 && sameOwnerInterfaceContext context (componentsContext old) -> preparedComponentUnitRows old
@@ -951,7 +981,7 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
             classify component = do
               let ordinal = fatComponentOrdinal component
                   retained = preparedUnitModule <$> Map.lookup (key (OriginalComponent ordinal)) reusable
-              cached <- fmap (preparedUnitModule . completedFatUnit) <$> Shared.lookupCompletedLoadCache bucket (cacheKey (OriginalComponent ordinal))
+              cached <- fmap (preparedUnitModule . completedFatUnit) <$> Shared.lookupCompletedLoadCache bucket (key (OriginalComponent ordinal))
               pure $ case retained `orElse` cached of
                 Just prepared -> not (preparedUsesSiteAuthority prepared)
                 Nothing -> intrinsicFree (censusPreparedIntrinsics (ownerInterfaceTyCons context)
@@ -959,8 +989,11 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
             wrap unit action = PreparedUnitTask (key unit) $ do
               outcome <- trySynchronous action
               pure (either (Left . RecoveredModulePreparationFailure owner) Right outcome)
-            acquireCached unit bindings workers = do
-              cached <- fmap completedFatUnit <$> Shared.lookupCompletedLoadCache bucket (cacheKey unit)
+            acquireCached selected = do
+              let unit = maybe ConstructorWorkers (OriginalComponent . fatComponentOrdinal) selected
+                  bindings = maybe [] (IntMap.elems . fatComponentBindings) selected
+                  workers = maybe IncludeConstructorWorkers (const OmitConstructorWorkers) selected
+              cached <- fmap completedFatUnit <$> Shared.lookupCompletedLoadCache bucket (key unit)
               case Map.lookup (key unit) reusable of
                 Just prepared | not disabled -> pure (Right (Left (key unit,prepared)))
                 _ -> case cached of
@@ -970,17 +1003,16 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
                     pure $ fmap (\task -> Right (wrap unit $ do
                       let lower = do
                             output <- runPreparedModuleTask task
-                            case unit of
-                              OriginalComponent ordinal -> do
+                            case selected of
+                              Just component -> do
                                 unless (not (preparedUsesSiteAuthority output)) (fail "pure fat component acquired site authority")
-                                let component = head [item | item <- components,fatComponentOrdinal item == ordinal]
                                 emitCount timing "prepared_recover_component_new_groups"
                                   (fromIntegral (length (fatComponentOrdinals component)))
                                 whenDisabled cached component
                                 pure (issueComponentSpellings component output)
-                              ConstructorWorkers -> pure output
-                          issue = lower >>= issuePreparedUnit (key unit) id
-                      if disabled then issue else completedFatUnit <$> Shared.lookupLoadCache bucket (cacheKey unit)
+                              Nothing -> pure output
+                          issue = lower >>= issuePreparedUnit Nothing (key unit) id
+                      if disabled then issue else completedFatUnit <$> Shared.lookupLoadCache bucket (key unit)
                         (CompletedFatComponent (case packageContext of
                           Just (PackagePreparationContext identity _) -> Just identity
                           Nothing -> Nothing) <$> issue))) acquired
@@ -993,7 +1025,7 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
                   acquired <- acquireSiteComponent (Just version) owner (IntMap.elems (fatComponentBindings component))
                   pure $ fmap (\task -> Right (wrap unit $ do
                     raw <- runPreparedBodyTask task >>= either (fail . show) pure
-                    issuePreparedUnit (key unit) (issueComponentSpellings component) raw)) acquired
+                    issuePreparedUnit (Just siteScope) (key unit) (issueComponentSpellings component) raw)) acquired
             whenDisabled hit component = case hit of
               Just _ | disabled -> emitCount timing "prepared_recover_component_disabled_groups"
                 (fromIntegral (length (fatComponentOrdinals component)))
@@ -1004,13 +1036,12 @@ newPreparedComponentUnitsPreparerUsing packages env owners stable = do
         emitCount timing "prepared_recover_component_demanded_groups" (fromIntegral (fatSelectionDemandedGroupCount selection))
         emitCount timing "prepared_recover_component_prepared_groups" (fromIntegral (fatSelectionPreparedGroupCount selection))
         plans <- forM classified $ \(component,plain) -> if plain
-          then acquireCached (OriginalComponent (fatComponentOrdinal component))
-            (IntMap.elems (fatComponentBindings component)) OmitConstructorWorkers
+          then acquireCached (Just component)
           else acquireSite component
-        workerPlan <- acquireCached ConstructorWorkers [] IncludeConstructorWorkers
+        workerPlan <- acquireCached Nothing
         pure $ do
           units <- sequence (workerPlan:plans)
-          pure (PreparedComponentTask selection context
+          pure (PreparedComponentTask selection context siteScope
             (Map.fromList [known | Left known <- units]) [task | Right task <- units])
 
 issueComponentSpellings :: FatIfaceComponent -> PreparedModule -> PreparedModule
@@ -1022,8 +1053,7 @@ issueComponentSpellings component prepared = prepared
       , not (isExternalName (varName binder))] }
   where
     allTops = concatMap (preparedTopBinders . fst) (pmBindings prepared)
-    reserved = Set.fromList (map (Text.pack . occNameString . nameOccName . varName)
-      (fatComponentAllBinders component))
+    reserved = fatComponentReservedSpellings component
     choose stem | stem `Set.notMember` reserved = stem
     choose stem = head [candidate | suffix <- [1 :: Int ..]
       , let candidate = stem <> Text.pack (".reserved." ++ show suffix)
