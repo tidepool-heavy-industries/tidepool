@@ -898,22 +898,84 @@ fn bare_expression_discards_lazy_bottom_without_binding_or_generation() {
 
 #[test]
 fn effectful_expression_runs_once_and_discards_lazy_result() {
+    use tidepool_repr::native_code::NativeCodeImport;
+    use tidepool_toolchain::linked_native::LinkedNativeTargetImport;
+    use tidepool_toolchain::timing::{HostWorkCounter as C, HostWorkObservation};
+
     let mut session = SemanticSession::new();
     let before = session.resident.binding_names_in(session.public);
     let generation = session.resident.val_gen();
-    session
-        .execute(
-            "effectful_discard",
-            "segmentRecord 1 >> pure (error \"discarded effectful bottom\" :: Int)",
-            0,
-        )
+    let first = HostWorkObservation::new();
+    first
+        .scope(|| {
+            session.execute(
+                "effectful_discard",
+                "segmentRecord 1 >> pure (error \"discarded effectful bottom\" :: Int)",
+                0,
+            )
+        })
         .unwrap();
+    assert_eq!(first.snapshot().get(C::NativeApplySupportPrepared), 1);
     assert_eq!(session.observed(), [1]);
     assert_eq!(session.resident.binding_names_in(session.public), before);
     assert_eq!(session.resident.val_gen(), generation);
-    session
-        .execute("effectful_followup", "segmentRecord (23 :: Int)", 0)
-        .unwrap();
+    let work = HostWorkObservation::new();
+    let mut skipped = 0;
+    work.scope(|| {
+        session.execute_observed(
+            "effectful_followup",
+            "segmentRecord (23 :: Int)",
+            CellDeclarationExpectation::Total(0),
+            SemanticChecks::None,
+            &SourceImports::new(),
+            None,
+            |program| {
+                let [item] = program.items() else {
+                    panic!("one checked expression")
+                };
+                let target = item
+                    .native_products()
+                    .unwrap()
+                    .linked_native_target()
+                    .unwrap();
+                let entry = target.get(target.entry_occurrence().unwrap()).unwrap();
+                // Independently walk the actual immutable code slots. The issuer
+                // projects the acquisition graph instead.
+                let mut pending = target
+                    .imports()
+                    .iter()
+                    .filter_map(|slot| match slot {
+                        LinkedNativeTargetImport::Code { acquired, .. } => {
+                            Some(acquired.code().clone())
+                        }
+                        LinkedNativeTargetImport::RetainedCapture(_) => None,
+                    })
+                    .collect::<Vec<_>>();
+                let mut required = BTreeSet::new();
+                while let Some(code) = pending.pop() {
+                    if required.insert(code.id()) {
+                        pending.extend(code.imports().filter_map(|slot| match slot {
+                            NativeCodeImport::Code { code, .. } => Some(code),
+                            NativeCodeImport::Retained(_) => None,
+                        }));
+                    }
+                }
+                assert!(!required.is_empty());
+                assert!(!required.contains(&entry.code().id()));
+                assert_eq!(target.execution_dependencies(), required);
+                let acquired = target
+                    .acquired()
+                    .map(|row| row.code().id())
+                    .collect::<BTreeSet<_>>();
+                skipped = acquired.difference(&required).count() as u64;
+            },
+        )
+    })
+    .unwrap();
+    let counts = work.snapshot();
+    assert_eq!(counts.get(C::NativeProofOnlyImageSkipped), skipped);
+    assert_eq!(counts.get(C::NativeApplySupportPrepared), 0);
+    assert_eq!(counts.get(C::NativeApplySupportPinned), 1);
     assert_eq!(session.observed(), [1, 23]);
     assert_eq!(session.resident.val_gen(), generation);
 }

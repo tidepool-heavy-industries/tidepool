@@ -15,7 +15,7 @@ use tidepool_toolchain::linked_native::{
     AcquiredNativeCode, AcquiredNativeImport, LinkedNativeTarget, LinkedNativeTargetImport,
     NativeCodeGrant, NativeOccurrenceId,
 };
-use tidepool_toolchain::timing::InvocationTiming;
+use tidepool_toolchain::timing::{record_host_work, HostWorkCounter, InvocationTiming};
 
 pub(in crate::session) struct RetainedNativeRequirement {
     leaf: NativeRetainedRequirement,
@@ -86,8 +86,25 @@ impl ClosedPackageDefinition<'_> {
 pub(in crate::session) struct NativeInstantiationPlan {
     linked: Arc<LinkedNativeTarget>,
     programs: BTreeMap<NativeCodeId, Arc<PreparedNativeCode>>,
+    // Keep constructor admission independent of executable reachability.
+    proof_only: Vec<NativeCodeRef>,
     target: Arc<CompiledProgram>,
-    apply_support: Option<ApplySupportPlan>,
+    apply_support: ApplySupport,
+}
+
+enum ApplySupport {
+    Absent,
+    Pinned,
+    Prepared(ApplySupportPlan),
+}
+
+impl ApplySupport {
+    fn prepared(&self) -> Option<&ApplySupportPlan> {
+        match self {
+            Self::Prepared(plan) => Some(plan),
+            Self::Absent | Self::Pinned => None,
+        }
+    }
 }
 
 /// The reduced compiler helpers and their exact slots in the issued target.
@@ -122,11 +139,13 @@ impl ClosedInstantiationPlan {
     pub(in crate::session) fn restrict(
         native: Arc<NativeInstantiationPlan>,
     ) -> Result<Self, PreparedRuntimeError> {
-        if native
-            .linked
-            .imports()
-            .iter()
-            .any(|import| matches!(import, LinkedNativeTargetImport::RetainedCapture(_)))
+        if !native.proof_only.is_empty()
+            || matches!(native.apply_support, ApplySupport::Pinned)
+            || native
+                .linked
+                .imports()
+                .iter()
+                .any(|import| matches!(import, LinkedNativeTargetImport::RetainedCapture(_)))
             || native.programs.values().any(|program| {
                 program
                     .code()
@@ -152,9 +171,24 @@ impl NativeInstantiationPlan {
         code: &super::super::turn::TurnCode<'_>,
         registry: &ImageRegistry,
     ) -> Result<Self, PreparedRuntimeError> {
-        let linked = code
+        Self::prepare_for_engine(code, registry, None)
+    }
+
+    pub(in crate::session) fn prepare_for_engine(
+        code: &super::super::turn::TurnCode<'_>,
+        registry: &ImageRegistry,
+        engine: Option<&PreparedEngine>,
+    ) -> Result<Self, PreparedRuntimeError> {
+        let certification = code
             .certification()
-            .and_then(|certification| certification.linked_target.as_ref())
+            .ok_or_else(PreparedRuntimeError::certified_target_owners)?;
+        let checked = matches!(
+            certification.purpose(),
+            super::super::turn::TurnPurpose::Execution { .. }
+        );
+        let linked = certification
+            .linked_target
+            .as_ref()
             .ok_or_else(|| PreparedRuntimeError::certified_target_owners())?;
         if !Arc::ptr_eq(linked.prepared(), code.prepared_owner()) {
             return Err(PreparedRuntimeError::certified_target_owners());
@@ -173,8 +207,14 @@ impl NativeInstantiationPlan {
                 ((!producer, node.id()), node)
             })
             .collect::<BTreeMap<_, _>>();
+        let needed = checked.then(|| linked.execution_dependencies());
+        let mut proof_only = Vec::new();
         let mut programs = BTreeMap::new();
         for ((_, id), node) in codes {
+            if needed.as_ref().is_some_and(|set| !set.contains(&id)) {
+                proof_only.push(node);
+                continue;
+            }
             let program = match registry
                 .prepare_without_literal_imports(&node)
                 .map_err(PreparedRuntimeError::Compile)?
@@ -207,10 +247,16 @@ impl NativeInstantiationPlan {
             registry,
         )
         .map_err(PreparedRuntimeError::Compile)?;
-        let apply_support = Self::prepare_apply_support(linked, &programs, registry)?;
+        record_host_work(
+            HostWorkCounter::NativeProofOnlyImageSkipped,
+            proof_only.len() as u64,
+        );
+        let pinned = checked && engine.is_some_and(|e| e.apply_host.is_some());
+        let apply_support = Self::prepare_apply_support(linked, &programs, registry, pinned)?;
         Ok(Self {
             linked: Arc::clone(linked),
             programs,
+            proof_only,
             target,
             apply_support,
         })
@@ -220,9 +266,10 @@ impl NativeInstantiationPlan {
         linked: &LinkedNativeTarget,
         programs: &BTreeMap<NativeCodeId, Arc<PreparedNativeCode>>,
         registry: &ImageRegistry,
-    ) -> Result<Option<ApplySupportPlan>, PreparedRuntimeError> {
+        pinned: bool,
+    ) -> Result<ApplySupport, PreparedRuntimeError> {
         let Some(prepared) = linked.prepared().extract_apply_support()? else {
-            return Ok(None);
+            return Ok(ApplySupport::Absent);
         };
         let target_globals = prepared
             .globals()
@@ -280,12 +327,19 @@ impl NativeInstantiationPlan {
                 }
             }
         }
+        // The engine already owns a permanent helper. Still check this
+        // target's helpers and package selections before omitting codegen.
+        if pinned {
+            record_host_work(HostWorkCounter::NativeApplySupportPinned, 1);
+            return Ok(ApplySupport::Pinned);
+        }
         let (owners, packages, sources) =
             Self::literal_inputs(prepared.globals(), imports.into_iter(), programs)?;
         let image =
             CompiledProgram::prepare_target_code(&prepared, &owners, &packages, &sources, registry)
                 .map_err(PreparedRuntimeError::Compile)?;
-        Ok(Some(ApplySupportPlan {
+        record_host_work(HostWorkCounter::NativeApplySupportPrepared, 1);
+        Ok(ApplySupport::Prepared(ApplySupportPlan {
             image,
             entry: prepared.entry(),
             target_globals,
@@ -323,7 +377,12 @@ impl NativeInstantiationPlan {
     }
     pub(in crate::session) fn images(&self) -> impl Iterator<Item = &Arc<CompiledProgram>> {
         std::iter::once(&self.target)
-            .chain(self.apply_support.iter().map(|support| &support.image))
+            .chain(
+                self.apply_support
+                    .prepared()
+                    .into_iter()
+                    .map(|support| &support.image),
+            )
             .chain(self.programs.values().map(|program| program.image()))
     }
     fn literal_inputs(
@@ -430,7 +489,7 @@ impl NativeInstantiationPlan {
             image: self.target.clone(),
             imports: imports(Self::target_imports(&self.linked).collect())?,
         });
-        if let Some(support) = &self.apply_support {
+        if let Some(support) = self.apply_support.prepared() {
             let target_imports = Self::target_imports(&self.linked).collect::<Vec<_>>();
             batch.push(BatchProgram {
                 image: Arc::clone(&support.image),
@@ -714,6 +773,11 @@ impl NativeInstantiationPlan {
         self.programs
             .values()
             .flat_map(|program| program.image().constructor_declarations())
+            .chain(
+                self.proof_only
+                    .iter()
+                    .flat_map(|code| code.body().definitions().constructors()),
+            )
     }
     fn scoped_slots(
         expected_execution: Option<(&ExactCheckedItem, [u8; 32])>,
@@ -1064,6 +1128,9 @@ impl PreparedEngine {
         scope: tidepool_codegen::scope::ScopeId,
     ) -> Result<CertifiedTurnInstall, PreparedRuntimeError> {
         let plan = &instantiation.plan;
+        if matches!(plan.apply_support, ApplySupport::Pinned) && self.apply_host.is_none() {
+            return Err(PreparedRuntimeError::SourceScopeAdmission);
+        }
         for authorized in instantiation.retained_values() {
             let Some((item, digest)) = &instantiation.expected_execution else {
                 return Err(PreparedRuntimeError::certified_target_owners());
@@ -1286,7 +1353,7 @@ impl PreparedEngine {
             let support = self
                 .apply_host
                 .is_none()
-                .then_some(plan.apply_support.as_ref())
+                .then_some(plan.apply_support.prepared())
                 .flatten();
             if let Some(support) = support {
                 let slots = support

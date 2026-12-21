@@ -134,6 +134,10 @@ pub enum HostWorkCounter {
     NativeOccurrenceNodeVisit,
     NativeOccurrenceEdgeVisit,
     NativeOccurrenceDuplicateVisit,
+    /// Dependency images omitted from checked execution and apply helper preparation.
+    NativeProofOnlyImageSkipped,
+    NativeApplySupportPrepared,
+    NativeApplySupportPinned,
 
     /// Input bytes submitted to verification, including unsupported CID refusals;
     /// this is not a count of bytes actually hashed.
@@ -287,6 +291,9 @@ impl HostWorkCounter {
         Self::NativeOccurrenceNodeVisit,
         Self::NativeOccurrenceEdgeVisit,
         Self::NativeOccurrenceDuplicateVisit,
+        Self::NativeProofOnlyImageSkipped,
+        Self::NativeApplySupportPrepared,
+        Self::NativeApplySupportPinned,
         Self::FrontierVerificationInputByte,
         Self::FrontierDecodeInputByte,
         Self::FrontierIssuedScopeLeaf,

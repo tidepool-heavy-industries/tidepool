@@ -9279,10 +9279,13 @@ where
             }
             let plan = match images {
                 Some(images) => images.native_plan(&code)?,
-                None => Arc::new(super::prepared::NativeInstantiationPlan::prepare_code(
-                    &code,
-                    &self.state.certified_image_registry(),
-                )?),
+                None => Arc::new(
+                    super::prepared::NativeInstantiationPlan::prepare_for_engine(
+                        &code,
+                        &self.state.certified_image_registry(),
+                        self.state.prepared(),
+                    )?,
+                ),
             };
             match certification.purpose() {
                 super::turn::TurnPurpose::Execution { .. } => NativeTurnAdmission::Native(

@@ -27,7 +27,7 @@ use std::sync::Arc;
 use tidepool_repr::{
     execution_schema::{CertifiedGroupCode, InventoryOperation, PreparedProgram, ValueId},
     native_code::{
-        NativeCodeBody, NativeCodeImport, NativeCodeLocation, NativeCodeRef,
+        NativeCodeBody, NativeCodeId, NativeCodeImport, NativeCodeLocation, NativeCodeRef,
         NativeRetainedRequirement,
     },
 };
@@ -749,6 +749,27 @@ pub struct LinkedNativeTarget {
 impl LinkedNativeTarget {
     pub fn entry_occurrence(&self) -> Option<NativeOccurrenceId> {
         self.entry_occurrence
+    }
+    /// Immutable images that can be installed from physical target slots.
+    /// A checked entry can prove a capture without supplying executable code.
+    /// Equal code has equal linked children, but never transfers their grants.
+    pub fn execution_dependencies(&self) -> BTreeSet<NativeCodeId> {
+        let mut pending = self
+            .imports()
+            .iter()
+            .filter_map(|slot| match slot {
+                LinkedNativeTargetImport::Code { acquired, .. } => Some(acquired.occurrence()),
+                LinkedNativeTargetImport::RetainedCapture(_) => None,
+            })
+            .collect::<Vec<_>>();
+        let mut needed = BTreeSet::new();
+        while let Some(occurrence) = pending.pop() {
+            let node = &self.closure.occurrences[&occurrence];
+            if needed.insert(node.code().id()) {
+                pending.extend(node.children());
+            }
+        }
+        needed
     }
     pub fn get(&self, occurrence: NativeOccurrenceId) -> Option<AcquiredNativeCode> {
         self.closure
