@@ -6,6 +6,10 @@ Keep values, closures, native execution, effects and publication in Rust.
 Optimize elapsed time through the next model request, then contention across
 actors. GHCi provides a language and latency reference.
 
+[Reuse across stages and workers](reuse.md) compares the latest hosted
+builds for warm displays, long histories, worker changes and eight actors.
+It also measures what stays live when the compiler drops selected caches.
+
 [Where a warm display allocates 1.35 GB](allocation.md) breaks down the
 compiler cost by phase and separates diagnostic overhead from ordinary work.
 

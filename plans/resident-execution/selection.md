@@ -161,7 +161,11 @@ allocation (1,702 versus 1,700 MB) and very different median delivery times
 (3,064 versus 1,828 ms). Cutting repeated allocation and shrinking the
 long-lived graph address different parts of the problem.
 
-## Where to look next
+## Follow-up investigations
+
+The [subsequent reuse measurements](reuse.md) cover source qualification,
+whole-stage selection and controlled removal of two retained products.
+The following leads came from the earlier single-item measurements.
 
 * Compare the lifetime of decoded interface declarations with their
   [recovery contexts](../../bridge/haskell/src/Tidepool/FatIface/Internal.hs).
