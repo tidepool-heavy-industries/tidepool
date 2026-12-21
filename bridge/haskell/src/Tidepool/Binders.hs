@@ -50,7 +50,7 @@ module Tidepool.Binders
   , defaultParserDynFlags, templateParserFlags, sourceModuleFlags
   , renderCellCheckSource, renderCellCheckSourceWithLineOffset
   , renderCellCheckSourceWithImports
-  , PreparedTypedSegmentSource(..), prepareTypedSegmentSource
+  , PreparedTypedSegmentSource(..), prepareTypedSegmentSource, prepareWorldTypedSegmentSource
   , CellExpressionPlan(..), ExpressionLiftPlan(..)
   , CheckedBinderPin(..)
     -- * Turn-mode template selection (--turn)
@@ -120,6 +120,7 @@ import Tidepool.TurnSource
   ( CompilerDefaultRecipe, emptyCompilerDefaultRecipe
   , captureCompilerDefaultRecipe
   , importQualifierNamespaces
+  , generatedScaffoldModuleName, checkingModuleRendering, fillCheckingModule
   , ImportRendering, literalImportRendering
   , appendImportRendering, replaceImportRendering, importRenderingSource
   , qualifyCompilerDefaultRendering, prepareDeclarationTemplateWithImports
@@ -987,8 +988,27 @@ data PreparedTypedSegmentSource = PreparedTypedSegmentSource
 
 prepareTypedSegmentSource :: String -> CellSourcePlan -> String
   -> [(Int, TypedItemPlacement)] -> Either String PreparedTypedSegmentSource
+prepareTypedSegmentSource template sourcePlan reservation slots =
+  snd <$> renderTypedSegment (Right . literalImportRendering) template sourcePlan reservation slots
+
+-- The admission identity commits to the canonical CellCheck source. The final
+-- TidepoolScaffold_<hex> name cannot introduce a reserved __tidepool_segment_
+-- identifier or TidepoolResume qualifier, so the same freshness decisions hold.
+prepareWorldTypedSegmentSource :: [String] -> String -> CellSourcePlan -> String
+  -> [(Int, TypedItemPlacement)] -> Either String (String,PreparedTypedSegmentSource)
+prepareWorldTypedSegmentSource fields checking sourcePlan reservation slots = do
+  (protected,canonical) <- renderTypedSegment checkingModuleRendering checking sourcePlan reservation slots
+  let owner = generatedScaffoldModuleName (fields ++ [reservation,preparedTypedSegmentSource canonical])
+  template <- fillCheckingModule owner protected
+  source <- fillCheckingModule owner (preparedTypedSegmentImports canonical)
+  pure (owner,canonical { preparedTypedSegmentTemplate=importRenderingSource template
+                        , preparedTypedSegmentSource=importRenderingSource source
+                        , preparedTypedSegmentImports=source })
+
 -- Private helpers avoid authored syntax, including capture companions.
-prepareTypedSegmentSource template sourcePlan reservation slots = do
+renderTypedSegment :: (String -> Either String ImportRendering) -> String -> CellSourcePlan -> String
+  -> [(Int, TypedItemPlacement)] -> Either String (ImportRendering,PreparedTypedSegmentSource)
+renderTypedSegment capture template sourcePlan reservation slots = do
   let items = cellPlanItems sourcePlan
       occupied = template ++ concatMap cellAnalysisSource items
       fresh candidate | candidate `isInfixOf` occupied = fresh (candidate ++ "X")
@@ -1024,12 +1044,13 @@ prepareTypedSegmentSource template sourcePlan reservation slots = do
     "{{CELL_PRAGMAS}}\n{-# LANGUAGE PackageImports #-}" template
     >>= replaceOnce "{{CELL_IMPORTS}}"
       ("import qualified \"tidepool-resume\" Tidepool.Internal.Resume as " ++ moduleNameString qualifier ++ "\n{{CELL_IMPORTS}}")
-  (rendered, generatedLineOffset) <- renderCellSourceWithImports False protected sourcePlan
+  tracked <- capture protected
+  (rendered, generatedLineOffset) <- renderCellSourceWithImports False tracked sourcePlan
   renamedRoot <- replaceImportRendering "__tidepool_cell_check ::" (literalImportRendering (root ++ " ::")) rendered
     >>= replaceImportRendering "__tidepool_cell_check =" (literalImportRendering (root ++ " ="))
   let sealed = appendImportRendering renamedRoot (literalImportRendering
         ("\n-- tidepool-typed-segment-plan-v2 " ++ typedSegmentPlanDigest plan ++ "\n"))
-  pure (PreparedTypedSegmentSource plan (importRenderingSource sealed) protected generatedLineOffset
+  pure (tracked,PreparedTypedSegmentSource plan (importRenderingSource sealed) protected generatedLineOffset
     (GeneratedSegmentOperations qualifier) sealed)
 
 renderCellCheckSource :: String -> CellSourcePlan -> Either String String
@@ -1039,16 +1060,16 @@ renderCellCheckSourceWithLineOffset :: String -> CellSourcePlan -> Either String
 renderCellCheckSourceWithLineOffset = renderCellSourceWithLineOffset True
 
 renderCellCheckSourceWithImports :: String -> CellSourcePlan -> Either String (ImportRendering,Int)
-renderCellCheckSourceWithImports = renderCellSourceWithImports True
+renderCellCheckSourceWithImports = renderCellSourceWithImports True . literalImportRendering
 
 renderCellSourceWithLineOffset :: Bool -> String -> CellSourcePlan -> Either String (String,Int)
 renderCellSourceWithLineOffset checking template plan = do
-  (rendered, offset) <- renderCellSourceWithImports checking template plan
+  (rendered, offset) <- renderCellSourceWithImports checking (literalImportRendering template) plan
   pure (importRenderingSource rendered, offset)
 
-renderCellSourceWithImports :: Bool -> String -> CellSourcePlan -> Either String (ImportRendering,Int)
+renderCellSourceWithImports :: Bool -> ImportRendering -> CellSourcePlan -> Either String (ImportRendering,Int)
 renderCellSourceWithImports checking template plan = do
-  withPragmas <- replaceImportRendering "{{CELL_PRAGMAS}}" (literalImportRendering pragmas) (literalImportRendering template)
+  withPragmas <- replaceImportRendering "{{CELL_PRAGMAS}}" (literalImportRendering pragmas) template
   withImports <- replaceImportRendering "{{CELL_IMPORTS}}" imports withPragmas
   (prepared, defaultLineOffset) <- qualifyCompilerDefaultRendering (prologueCompilerDefault (cellPlanPrologue plan))
     (concatMap locatedImportNamespaces (prologueImports (cellPlanPrologue plan))) withImports

@@ -10,7 +10,7 @@ module Tidepool.ImportSyntax.Internal
   , ImportLineage(..), importOccurrenceLineage
   , ImportRefinement(..), mapRefinedImportsM, insertSyntheticPrelude, mapImportPreservingSource
   , sameImportSourcePolicy
-  , ImportOrigin(..), ImportRendering(..)
+  , ImportOrigin(..), RenderingSite(..), ImportRendering(..)
   , AuthoredImports(..), InheritedImports(..), ProtectedImports(..)
   , authoredImportsRendering, inheritedImportsRendering, protectedImportsRendering
   , CellSourceSpan(..), LocatedImport(..), ImportIntent(..)
@@ -48,7 +48,12 @@ sameImportSourcePolicy left right =
 data ImportOrigin = AuthoredCurrent | InheritedLexical | ProtectedCompiler
   deriving (Eq, Ord, Show)
 
-data ImportRendering = ImportRendering String [(Int, Int, ImportOrigin)]
+-- Positions count decoded characters. The protected checking module name
+-- follows the same edits as import occurrences until its final owner is known.
+data RenderingSite = RenderedImport ImportOrigin | CheckingModuleSlot
+  deriving (Eq, Show)
+
+data ImportRendering = ImportRendering String [(Int, Int, RenderingSite)]
   deriving (Eq, Show)
 
 newtype AuthoredImports = AuthoredImports String
@@ -57,15 +62,15 @@ newtype ProtectedImports = ProtectedImports String
 
 authoredImportsRendering :: AuthoredImports -> ImportRendering
 authoredImportsRendering (AuthoredImports source) =
-  ImportRendering source [(0,length source,AuthoredCurrent)]
+  ImportRendering source [(0,length source,RenderedImport AuthoredCurrent)]
 
 inheritedImportsRendering :: InheritedImports -> ImportRendering
 inheritedImportsRendering (InheritedImports source) =
-  ImportRendering source [(0,length source,InheritedLexical)]
+  ImportRendering source [(0,length source,RenderedImport InheritedLexical)]
 
 protectedImportsRendering :: ProtectedImports -> ImportRendering
 protectedImportsRendering (ProtectedImports source) =
-  ImportRendering source [(0,length source,ProtectedCompiler)]
+  ImportRendering source [(0,length source,RenderedImport ProtectedCompiler)]
 
 data CellSourceSpan = CellSourceSpan
   { cellStartLine :: Int

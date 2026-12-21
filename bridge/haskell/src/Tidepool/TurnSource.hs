@@ -11,7 +11,7 @@ module Tidepool.TurnSource
   , spliceTemplate
   , renderImportBinder
   , replaceTemplateMarker
-  , generatedScaffoldModuleName
+  , generatedScaffoldModuleName, checkingModuleRendering, fillCheckingModule
   , renameScaffoldModuleHeader
   , CompilerDefaultRecipe, emptyCompilerDefaultRecipe, captureCompilerDefaultRecipe
   , qualifyCompilerDefault, qualifyCompilerDefaultWithLineOffset
@@ -53,7 +53,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.ByteString as BS
 import Tidepool.ExtractUtil (shaHex)
 import Tidepool.ImportSyntax.Internal
-  ( ImportOrigin(..), ImportRendering(..)
+  ( ImportOrigin(..), RenderingSite(..), ImportRendering(..)
   , AuthoredImports, InheritedImports, ProtectedImports(..)
   , authoredImportsRendering, inheritedImportsRendering, protectedImportsRendering )
 
@@ -64,7 +64,40 @@ importRenderingSource :: ImportRendering -> String
 importRenderingSource (ImportRendering source _) = source
 
 importRenderingOrigins :: ImportRendering -> [(Int, Int, ImportOrigin)]
-importRenderingOrigins (ImportRendering _ origins) = origins
+importRenderingOrigins (ImportRendering _ sites) =
+  [(start,end,origin) | (start,end,RenderedImport origin) <- sites]
+
+-- Capture the exact normalized wrapper line before any authored syntax is
+-- inserted. Later edits move this site even across LINE pragmas and Unicode.
+checkingModuleRendering :: String -> Either String ImportRendering
+checkingModuleRendering source = case break (== header) (lines source) of
+  (before,_:after) | header `notElem` after ->
+    let start = sum (map ((+1) . length) before) + length prefix
+    in Right (ImportRendering source [(start,start + length canonical,CheckingModuleSlot)])
+  _ -> Left "typed segment requires one protected checking module header"
+  where
+    prefix = "module "
+    canonical = "CellCheck"
+    header = prefix ++ canonical ++ " where"
+
+fillCheckingModule :: String -> ImportRendering -> Either String ImportRendering
+fillCheckingModule owner (ImportRendering source sites) =
+  case [(start,end) | (start,end,CheckingModuleSlot) <- sites] of
+    [(start,end)] -> do
+      let (before,rest) = splitAt start source
+          (name,after) = splitAt (end-start) rest
+      if name /= "CellCheck" then Left "typed segment lost its checking module name" else do
+        moved <- mapM (moveSite start end (length owner))
+          [site | site@(_,_,RenderedImport _) <- sites]
+        pure (ImportRendering (before ++ owner ++ after) moved)
+    _ -> Left "typed segment lost its checking module slot"
+
+moveSite :: Int -> Int -> Int -> (Int,Int,RenderingSite) -> Either String (Int,Int,RenderingSite)
+moveSite start end width site@(first,last',origin)
+  | last' <= start = Right site
+  | first >= end = Right (first+delta,last'+delta,origin)
+  | otherwise = Left "source rendering edit crosses an issued occurrence"
+  where delta = width - (end-start)
 
 appendImportRendering :: ImportRendering -> ImportRendering -> ImportRendering
 appendImportRendering (ImportRendering left before) (ImportRendering right after) =
@@ -77,15 +110,10 @@ replaceImportRendering marker (ImportRendering replacement added) (ImportRenderi
       suffix = T.drop (length marker) after
       start = length (T.unpack before)
       end = start + length marker
-      delta = length replacement - length marker
-      move (first,last',origin)
-        | last' <= start = Right (first,last',origin)
-        | first >= end = Right (first+delta,last'+delta,origin)
-        | otherwise = Left "source rendering edit crosses an issued import occurrence"
   if null marker || T.null after || T.pack marker `T.isInfixOf` suffix
     then Left "checked recipe marker is missing or duplicated"
     else do
-      moved <- mapM move existing
+      moved <- mapM (moveSite start end (length replacement)) existing
       pure (ImportRendering (T.unpack before ++ replacement ++ T.unpack suffix)
         (moved ++ [(first+start,last'+start,origin) | (first,last',origin) <- added]))
 

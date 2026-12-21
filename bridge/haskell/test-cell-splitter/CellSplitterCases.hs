@@ -102,7 +102,7 @@ import Tidepool.CheckedCell (NativeParsedModule, nativeParsedModule, nativeImpor
 import Tidepool.TypedSegment.Source
   ( ParsedModuleDemand, prepareModuleDemand, projectRefinedDemandImports, moduleInputOccurrences
   , moduleImportRequests, newSegmentDemandScope )
-import Tidepool.TypedSegment.Types (TypedSegmentFailure(..))
+import Tidepool.TypedSegment.Types (TypedSegmentFailure(..), TypedItemPlacement(..))
 import Tidepool.GhcPipeline
 import Tidepool.ExtractRequest
   ( ExactInputsRequest(..), ExactInputsAcquisition(..), EnsureExactInputsOutcome(..), ExactInputsRejection(..)
@@ -179,6 +179,37 @@ generatedScaffoldIdentityChecks = do
   renamedDecoy <- either fail pure (renameScaffoldModuleHeader flags owner commentDecoy)
   assertEqual "scaffold rename retains a comment decoy verbatim"
     ("{-\nmodule Decoy where\n-}\n{-# LANGUAGE OverloadedStrings #-}\nmodule " ++ owner ++ " where\n__result = {{TURN}}\n") renamedDecoy
+
+  -- Compare with the two independent renders including authored header text,
+  -- reserved-name collisions, default qualification and shifted import spans.
+  forM_ ["",preambleDefaultDeclaration] $ \defaults -> do
+    let wrapper name = unicodePrefix ++ unlines
+          [ "{{CELL_PRAGMAS}}", "module " ++ name ++ " where", "import Prelude"
+          , "{{CELL_IMPORTS}}", defaults ++ "{{CELL_DECLS}}"
+          , "__tidepool_cell_check :: IO ()", "__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }" ]
+        checking = wrapper "CellCheck"
+        authored = unlines
+          [ "{-# LANGUAGE OverloadedStrings #-}", "import qualified Data.List as TidepoolResume"
+          , "(\"module CellCheck where\", \"__tidepool_segment_check\")" ]
+        reservation = replicate 64 'd'
+        slots = [(0,ExpressionPlacement)]
+    whole <- analyzeOrderedCellWithFlags flags checking authored >>= either (fail . show) pure
+    plan <- case [segment | segment <- cellInferenceSegments whole
+        , [item] <- [cellPlanItems segment], sbKind (cellAnalysisVerdict item) == KExpr] of
+      [one] -> pure one
+      _ -> fail "scaffold identity control needs a single expression segment"
+    let render name = either fail pure (prepareTypedSegmentSource (wrapper name) plan reservation slots)
+    initial <- render "CellCheck"
+    let expectedName = generatedScaffoldModuleName (fields ++ [reservation,preparedTypedSegmentSource initial])
+    expected <- render expectedName
+    (actualName,actual) <- either fail pure (prepareWorldTypedSegmentSource fields checking plan reservation slots)
+    assertEqual "typed scaffold owner" expectedName actualName
+    assertEqual "typed scaffold plan" (preparedTypedSegmentPlan expected) (preparedTypedSegmentPlan actual)
+    assertEqual "typed scaffold qualifier" (preparedTypedSegmentOperations expected) (preparedTypedSegmentOperations actual)
+    assertEqual "typed scaffold template" (preparedTypedSegmentTemplate expected) (preparedTypedSegmentTemplate actual)
+    assertEqual "typed scaffold bytes" (preparedTypedSegmentSource expected) (preparedTypedSegmentSource actual)
+    assertEqual "typed scaffold offsets" (preparedTypedSegmentLineOffset expected) (preparedTypedSegmentLineOffset actual)
+    assertEqual "typed scaffold imports" (preparedTypedSegmentImports expected) (preparedTypedSegmentImports actual)
 
 -- The chosen owner is the oracle; generated trivia and header layouts must
 -- never create another owner. This does not compare two calls to GHC's parser.

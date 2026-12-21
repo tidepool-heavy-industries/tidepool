@@ -249,7 +249,7 @@ import Data.Foldable (toList)
 import Data.Unique qualified as RequestUnique
 import Data.Word (Word64)
 import Tidepool.CborEncode (encodeCellOut)
-import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImports, sourceModuleFlags, renderCellSplitError, CellAnalysisItem(..), CellBindingForm(..), TurnKind(..), StmtBinders(..), cellInferenceSegments, CellSourceSpan(..), PreparedTypedSegmentSource(..), prepareTypedSegmentSource, CheckedBinderPin(..), CellSourcePlan(..), SourcePrologue(..), LocatedPragma(..), LocatedImport, ImportIntent(..), CellGenericDeclaration(..), CellStructuralDisplayTarget(..), CellExpressionPlan(..), ExpressionLiftPlan(..), omitCellGenericDeclarations, omitCellStructuralDisplayDeclarations)
+import Tidepool.Binders (analyzeOrderedCellWithFlags, analyzeOrderedCellWithImports, sourceModuleFlags, renderCellSplitError, CellAnalysisItem(..), CellBindingForm(..), TurnKind(..), StmtBinders(..), cellInferenceSegments, CellSourceSpan(..), PreparedTypedSegmentSource(..), prepareWorldTypedSegmentSource, CheckedBinderPin(..), CellSourcePlan(..), SourcePrologue(..), LocatedPragma(..), LocatedImport, ImportIntent(..), CellGenericDeclaration(..), CellStructuralDisplayTarget(..), CellExpressionPlan(..), ExpressionLiftPlan(..), omitCellGenericDeclarations, omitCellStructuralDisplayDeclarations)
 import Tidepool.CheckedCell (CheckedSignature, captureCheckedSignature, rewriteHostInputType, rewriteRequestTypes
   , NativeParsedModule, unannotatedModule, nativeParsedModule, nativeImportSyntax, mapNativeModule, typecheckNativeModuleWithDiagnostics
   , ResolvedNativeSlots, resolveNativeAnnotations, annotateNativeModule)
@@ -4138,12 +4138,9 @@ renderHeldWorldCellStage flags question plan items offset = do
                 PlannedExpression -> [ExpressionPlacement]
                 _ -> []]
       unless (length valueSlots == length slots) (throwIO WorldCellCorrupt)
-      initial <- either fail pure (prepareTypedSegmentSource checking plan reservation valueSlots)
-      let owner = generatedScaffoldModuleName ["held-world-cell-v1",worldCellPrepareIdentity question
-            ,hexBytes (SHA256.hash (worldCellPreparePlan question)),reservation,preparedTypedSegmentSource initial]
-      named <- either fail pure (replaceTemplateModuleHeader ("module " ++ owner ++ " where") checking)
-      source <- either fail pure (prepareTypedSegmentSource named plan reservation valueSlots)
-      unless (preparedTypedSegmentPlan source == preparedTypedSegmentPlan initial) (throwIO WorldCellCorrupt)
+      let identity = ["held-world-cell-v1",worldCellPrepareIdentity question
+            ,hexBytes (SHA256.hash (worldCellPreparePlan question))]
+      (owner,source) <- either fail pure (prepareWorldTypedSegmentSource identity checking plan reservation valueSlots)
       let protected = preparedTypedSegmentTemplate source
           path = directory </> owner ++ ".hs"
       imports <- either fail pure (captureProtectedTemplateImportsAt "{{CELL_IMPORTS}}" flags protected)
