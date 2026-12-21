@@ -1042,7 +1042,8 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
             pure identifiers
     let checkDependency identity = forM_ (preparedCompilationWorldInputs completion >>= worldCellDependencyBasis) $ \basis ->
           requireUnambiguousDependencySymbols basis (Set.singleton identity)
-    recover <- newPreparedRecoveryWithDemandAndReuse (compilerPackagePreparation recoveryCaches) checkDependency (Just (pprReuseContext prepared)) (Just executor) demandPackages
+    recover <- newPreparedRecoveryWithDemandAndReuse (compilerPackagePreparation recoveryCaches)
+      (compilerPackageExpansion recoveryCaches) checkDependency (Just (pprReuseContext prepared)) (Just executor) demandPackages
       hscEnv (compilerFatIface recoveryCaches) (compilerOwnerIface recoveryCaches)
       (compilerPreparedBodies recoveryCaches) homeSelection []
     artifacts <- forM targets $ \target -> do

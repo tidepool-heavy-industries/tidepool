@@ -101,7 +101,7 @@ import Tidepool.PreparedRecovery
   ( RecoveryFailure(..), RecoveredClosure(..), extendRecoveryDemand
   , RecoveryPublicationFailure(..), requirePreparedRecoveryPublication
   , recoverPreparedClosure, newPreparedRecovery, newPreparedRecoveryWithPackageRoots, newPreparedRecoveryWithDemand
-  , preparedRecoveryClosure, growPreparedRecovery )
+  , newPreparedRecoveryWithDemandAndReuse, preparedRecoveryClosure, growPreparedRecovery )
 import Tidepool.CompilerExecution (withCompilerExecutor, compilerExecutionGrant)
 import Tidepool.CertifiedProducts (resolvePackageGlobal)
 import Tidepool.PreparedStg
@@ -134,6 +134,7 @@ tests = testGroup "test-prepared-stg"
   , testCase "declaration ABI identities survive source edits and retained interfaces" declarationAbiIdentityRegression
   , testCase "prepared identity resolver stays with acquisition across a later compile" preparedIdentityResolverCaptureRegression
   , testCase "homonymous real compiler units preserve closure and refuse host alias" homonymousUnitProperty
+  , testCase "package expansion rechecks dependencies, root types and live units" packageExpansionAuthority
   , testCase "standalone package groups ignore consuming entry and auxiliary roots" packageGroupContextIsolation
   , testCase "auxiliary answer evidence distinguishes polymorphic results and concrete roots" auxiliaryAnswerEvidence
   , testCase "package recovery refuses a foreign compiler NameCache" packageRecoveryUniverseIsolation
@@ -1180,6 +1181,44 @@ verifyContextHistories owner first second = do
       QC.cover 20 (any (\case InstallContext _ 1 -> True; _ -> False) operations) "changed issuer" $
       QC.counterexample (show operations) (QC.ioProperty (history False operations)))
   unless (QC.isSuccess result) (fail "retained declaring-context histories diverged")
+
+packageExpansionAuthority :: IO ()
+packageExpansionAuthority = withRootProjectionFixture $ \packages environment prepared context -> do
+  let root = SymbolIdentity "ghc-internal" "GHC.Internal.List" "value" "reverse" Nothing
+      entry = projectionEntry context
+      selection = Projection.prepareHomeSelection context (Projection.prepareHomeIndex [prepared])
+  (identifier,_) <- resolvePackageGlobal environment root >>= either fail pure
+  cache <- newFatIfaceCache
+  owners <- newOwnerInterfaceCache
+  bodies <- newPreparedBodyCache
+  slot <- newIORef Nothing
+  let recover live requested check = do
+        let demand _ roots _ = pure [requested | null roots]
+        run <- newPreparedRecoveryWithDemandAndReuse packages slot check Nothing Nothing demand
+          environment cache owners live selection []
+        preparedRecoveryClosure <$> run entry
+      units = Map.unions . map preparedComponentUnitRows . closureComponentSelections
+      allow _ = pure ()
+  cold <- recover bodies identifier allow
+  issued <- readIORef slot
+  assert (isJust issued && not (Map.null (units cold)))
+    ("no completed package expansion for dependency control: " ++ show (closureFailures cold))
+  checked <- newIORef False
+  refused <- try (recover bodies identifier (\symbol -> when (symbol == root)
+    (writeIORef checked True >> fail "dependency withdrawn"))) :: IO (Either IOError RecoveredClosure)
+  seen <- readIORef checked
+  assert (seen && either (const True) (const False) refused)
+    "a held expansion bypassed the current dependency checker"
+  bad <- recover bodies (setIdType identifier boolTy) allow
+  assert (any (\case
+      IncompatibleImplementation name _ -> name == varName identifier
+      _ -> False) (closureFailures bad))
+    "a held expansion masked a wrong-typed package root"
+  replacement <- newPreparedBodyCache
+  fresh <- recover replacement identifier allow
+  assert (Map.keysSet (units cold) == Map.keysSet (units fresh)
+      && not (or (Map.intersectionWith samePreparedUnit (units cold) (units fresh))))
+    "a held expansion resurrected units absent from the consuming body cache"
 
 -- Changing the consuming roots preserves the same package group. A second
 -- preparation with the same version and declaring context is a distinct owner.

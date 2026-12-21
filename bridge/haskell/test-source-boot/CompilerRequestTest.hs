@@ -52,7 +52,8 @@ import Tidepool.CompilerProducts
 import Tidepool.CompilerRequest
 import Tidepool.ExtractRequest
 import Tidepool.GhcPipeline
-import Tidepool.ExecutionProjection (packageTargetGroups, projectedPackageModule, projectedPackageInterfaceBody, projectedPackageDefiningVersion, projectedPackageInterfaceSha256)
+import Tidepool.ExecutionEncode (projectedGroupEncodingBytes)
+import Tidepool.ExecutionProjection (packageTargetGroups, projectedPackageEncoding, projectedPackageModule, projectedPackageInterfaceBody, projectedPackageDefiningVersion, projectedPackageInterfaceSha256)
 import qualified Tidepool.ExecutionSchema as Wire
 import Tidepool.ExecutionSchema (WireProgram(..), SymbolIdentity(..), Group(..), TopBinding(..))
 import Tidepool.DependencyEvidence (DependencyEvidence(..), DependencyModule(..))
@@ -930,25 +931,29 @@ completedRequestOwnerBoundaries = withRequestFixture $ \scope request work -> do
 recoveryOutputPublicationHistory :: IO ()
 recoveryOutputPublicationHistory = withTiming $ withRequestFixture $ \_ request work -> do
   copyFile "test-source-boot/fixtures/RecoveryPublication.hs" (work </> "BoundPreparedA.hs")
-  let counters = [("prepared_recover_units_started",4096),("prepared_recover_cached_units",4096)]
-      prepare name = do
+  let counters = [(label,4096) | label <-
+        ["prepared_recover_units_started", "prepared_recover_cached_units", "prepared_recover_unit_fact_admissions"
+        ,"prepared_recover_package_expansion_hits", "prepared_recover_package_expansion_misses"
+        ,"prepared_recover_package_expansion_stored"]]
+      prepare name targetName = do
         let directory = work </> name
         createDirectory directory
         ((completion,interfaces,artifacts,products,packageFacts),observed,_) <- captureDiagnosticsWithCounters counters $ do
           completion <- compileA request work
           interfaces <- newPreparedCompilationInterfaceArtifacts completion directory
-          (artifacts,products) <- prepareArtifacts interfaces ["__result"] [] Map.empty []
-          let packageFacts = Map.fromList
+          (artifacts,products) <- prepareArtifacts interfaces [targetName] [] Map.empty []
+          let packageFacts =
                 [(projectedPackageModule group,
-                  (projectedPackageDefiningVersion group, projectedPackageInterfaceSha256 group))
+                  (projectedPackageDefiningVersion group, projectedPackageInterfaceSha256 group,
+                   projectedGroupEncodingBytes (projectedPackageEncoding group)))
                 | artifact <- artifacts, Just target <- [paPackageTarget artifact]
                 , group <- packageTargetGroups target]
-          unless (not (Map.null packageFacts))
+          unless (not (null packageFacts))
             (fail "recovery publication fixture has no actual package products")
           pure (completion,interfaces,artifacts,products,packageFacts)
         pure (directory,completion,interfaces,artifacts,products,packageFacts,observed)
       count label observed = maybe (error "recovery publication counter was not selected") sum (capturedDiagnosticCounterValues observed label)
-  (failedDirectory,_,failedInterfaces,failedArtifacts,failedProducts,failedFacts,failedCounts) <- prepare "failed-writer"
+  (failedDirectory,_,failedInterfaces,failedArtifacts,failedProducts,failedFacts,failedCounts) <- prepare "failed-writer" "__result"
   unless (count "prepared_recover_units_started" failedCounts > 0)
     (fail "cold recovery publication control did not prepare package units")
   createDirectory (failedDirectory </> "certified-products.cbor")
@@ -958,7 +963,7 @@ recoveryOutputPublicationHistory = withTiming $ withRequestFixture $ \_ request 
     Right _ -> fail "blocked product output unexpectedly issued a terminal receipt"
   noOutputChanges failedDirectory $ requirePurpose
     (writePreparedRequestProducts failedInterfaces failedProducts failedArtifacts)
-  (_,_,retryInterfaces,retryArtifacts,retryProducts,retryFacts,retryCounts) <- prepare "retry-writer"
+  (_,_,retryInterfaces,retryArtifacts,retryProducts,retryFacts,retryCounts) <- prepare "retry-writer" "__result"
   unless (count "prepared_recover_units_started" retryCounts == count "prepared_recover_units_started" failedCounts
       && count "prepared_recover_cached_units" retryCounts == count "prepared_recover_cached_units" failedCounts)
     (fail ("failed writer changed retry package work: cold/retry started="
@@ -966,12 +971,16 @@ recoveryOutputPublicationHistory = withTiming $ withRequestFixture $ \_ request 
       ++ ", cached=" ++ show (count "prepared_recover_cached_units" failedCounts, count "prepared_recover_cached_units" retryCounts)))
   (_,receipt) <- writePreparedRequestProducts retryInterfaces retryProducts retryArtifacts
   finishPreparedSourceOutput receipt
-  (_,_,warmInterfaces,warmArtifacts,warmProducts,warmFacts,warmCounts) <- prepare "after-terminal"
+  (_,_,warmInterfaces,warmArtifacts,warmProducts,warmFacts,warmCounts) <- prepare "after-terminal" "__result"
   unless (failedFacts == retryFacts && retryFacts == warmFacts)
     (fail "package recovery publication changed the issued defining versions or interface seals")
-  unless (count "prepared_recover_cached_units" warmCounts > 0
+  let counts observed = [(label,count label observed) | (label,_) <- counters]
+  unless (all (\cold -> count "prepared_recover_package_expansion_hits" cold == 0
+        && count "prepared_recover_package_expansion_stored" cold == 1) [failedCounts,retryCounts]
+      && count "prepared_recover_package_expansion_hits" warmCounts == 1
+      && count "prepared_recover_unit_fact_admissions" warmCounts < count "prepared_recover_unit_fact_admissions" retryCounts
       && count "prepared_recover_units_started" warmCounts == 0)
-    (fail "successful terminal reconstructed completed pure package units")
+    (fail ("package expansion did not follow output publication: " ++ show (map counts [failedCounts,retryCounts,warmCounts])))
   let selectedTarget artifacts = case artifacts of
         [artifact] -> paTarget artifact == "__result" && any
           (\(identity,binding) -> symbolModule identity == "BoundPreparedA"
@@ -984,6 +993,11 @@ recoveryOutputPublicationHistory = withTiming $ withRequestFixture $ \_ request 
     (fail "package recovery publication changed the authored executable target")
   (_,warmReceipt) <- writePreparedRequestProducts warmInterfaces warmProducts warmArtifacts
   finishPreparedSourceOutput warmReceipt
+  (_,_,_,_,_,changedFacts,changedCounts) <- prepare "changed-roots" "alternate"
+  unless (count "prepared_recover_package_expansion_hits" changedCounts == 0
+      && count "prepared_recover_package_expansion_misses" changedCounts == 1
+      && changedFacts /= warmFacts)
+    (fail ("changed package roots accepted stale expansion: " ++ show (counts changedCounts)))
 
 checkedRequestOwnerBoundaries :: IO ()
 checkedRequestOwnerBoundaries = withCompilerFixture $ \scope work -> withInspectionWork $ \inspection -> do

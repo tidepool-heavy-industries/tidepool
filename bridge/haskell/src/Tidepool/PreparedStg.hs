@@ -29,7 +29,7 @@ module Tidepool.PreparedStg
   , preparedUnitTaskKey, preparedComponentTaskKnown, preparedComponentTaskPending
   , runPreparedUnitTask, finishPreparedComponentTask, preparedComponentUnitRows
   , PreparedUnit, preparedUnitModule, preparedUnitReferences, samePreparedUnit, preparedComponentUnits
-  , preparedUnitProjections, retainPreparedUnitProjections
+  , preparedUnitProjections, retainPreparedUnitProjections, packageComponentsCurrent
   , preparedComponentModules, preparedComponentVersion, preparedComponentInterfaceBody, capturePreparedPackageInterfaces, validatePreparedComponents
   ) where
 
@@ -493,12 +493,37 @@ packagePreparedBodySnapshot (PackagePreparationContext universe environment) own
   PreparedBodySnapshot Map.empty Map.empty (Map.mapWithKey select
     (Map.filterWithKey (\owner _ -> not (isHomeUnit (hsc_home_unit environment) (moduleUnit owner))) components))
   where
-    select owner = Shared.selectCompletedLoads (\(PreparedUnitKey (PreparedUnitOrigin version _) issuer) (CompletedFatComponent origin unit _) ->
-      origin == Just universe && not (preparedUsesSiteAuthority (preparedUnitModule unit))
-        && case lookupOwnerInterfaceSnapshot owners owner of
-          Just context -> Shared.ownerInterfaceIdentity context == issuer
-            && ownerInterfaceMatchesOriginal context version
-          Nothing -> False)
+    select owner = Shared.selectCompletedLoads
+      (purePackageUnit universe (lookupOwnerInterfaceSnapshot owners owner))
+
+purePackageUnit :: Unique -> Maybe OwnerInterfaceContext -> PreparedUnitKey -> CompletedFatComponent -> Bool
+purePackageUnit universe owner (PreparedUnitKey (PreparedUnitOrigin version _) issuer) (CompletedFatComponent origin unit _) =
+  origin == Just universe && not (preparedUsesSiteAuthority (preparedUnitModule unit))
+    && case owner of
+      Just context -> Shared.ownerInterfaceIdentity context == issuer
+        && ownerInterfaceMatchesOriginal context version
+      Nothing -> False
+
+-- A relation cannot outlive its package checkpoint's exact cache entries.
+-- Merging a concurrent publication or evicting an owner may withdraw one.
+packageComponentsCurrent :: PackagePreparationContext -> OwnerInterfaceCache -> PreparedBodyCache
+  -> [PreparedComponents] -> IO Bool
+packageComponentsCurrent (PackagePreparationContext universe environment) owners cache selected = do
+  disabled <- bodyReuseDisabled
+  buckets <- readMVar (cachedFatComponents cache)
+  if disabled then pure False else fmap and $ forM selected $ \components -> do
+    let owner = fatOriginalOwner (preparedComponentVersion components)
+    context <- lookupOwnerInterface owners owner
+    case Map.lookup owner buckets of
+      Just bucket | not (isHomeUnit (hsc_home_unit environment) (moduleUnit owner))
+        , maybe False (sameOwnerInterfaceContext (componentsContext components)) context ->
+          fmap and $ forM (preparedComponentUnits components) $ \unit -> do
+            let key = preparedUnitKey unit
+            Shared.lookupCompletedLoadCache bucket key >>= \case
+              Just live -> pure (purePackageUnit universe context key live
+                && samePreparedUnit unit (completedFatUnit live))
+              Nothing -> pure False
+      _ -> pure False
 
 -- Defining-context wrappers retain their exact binder census. Canonical fat
 -- selections additionally seal the original body version. Every key retains

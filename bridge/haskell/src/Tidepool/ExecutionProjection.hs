@@ -2,7 +2,7 @@
 {-# LANGUAGE MagicHash #-}
 
 module Tidepool.ExecutionProjection
-  ( ProjectionContext(..)
+  ( ProjectionContext(..), PackageAuthorities, packageProjectionAuthorities
   , ProjectionError(..)
   , projectPrepared
   , projectPreparedTarget
@@ -1495,11 +1495,7 @@ projectPreparedPackageGroupsWithIdentities cache context components reach identi
     owners = map (fatOriginalOwner . preparedComponentVersion) components
     envelope = ProgramEnvelope schemaVersion (projectionProfile context) (projectionToolchain context)
       executionAbiVersion (projectionTarget context)
-    authorities = PackageAuthorities (projectionFormattingAuthority context)
-      (projectionTimeAuthority context) (strictMap jsonAuthorityModules (projectionJsonAuthority context))
-      (strictMap (\(TextUnitAuthority unit) -> unit) (projectionTextUnit context))
-    strictMap _ Nothing = Nothing
-    strictMap f (Just value) = Just $! f value
+    authorities = packageProjectionAuthorities context
     -- projectReference checks raw spellings before resolving globals, while
     -- internGlobal consults generations at the assigned spelling. Neither
     -- lookup may acquire a generation or an Original through a cached result.
@@ -2025,6 +2021,14 @@ preparedModuleRecoveryFacts :: ProjectionContext -> PreparedModule
   -> (Map Word64 [ReferenceFact], [(Id, [Unique])])
 preparedModuleRecoveryFacts context prepared = recoveryFacts context
   (preparedReferenceGroups (pmModule prepared) (map fst (pmBindings prepared)))
+
+packageProjectionAuthorities :: ProjectionContext -> PackageAuthorities
+packageProjectionAuthorities context = PackageAuthorities (projectionFormattingAuthority context)
+      (projectionTimeAuthority context) (strictMap jsonAuthorityModules (projectionJsonAuthority context))
+      (strictMap (\(TextUnitAuthority unit) -> unit) (projectionTextUnit context))
+  where
+    strictMap _ Nothing = Nothing
+    strictMap f (Just value) = Just $! f value
 
 preparedUnitRecoveryFacts :: ProjectionContext -> PreparedUnit
   -> (Map Word64 [ReferenceFact], [(Id, [Unique])])
