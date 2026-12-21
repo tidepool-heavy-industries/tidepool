@@ -52,7 +52,7 @@ import Data.List (foldl')
 import Data.ByteString qualified as BS
 import Data.IORef (newIORef, readIORef, writeIORef, modifyIORef', atomicModifyIORef')
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe, isJust)
+import Data.Maybe (mapMaybe, isJust, maybeToList)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -320,21 +320,14 @@ completedWorldPredecessor (CompletedWorldProducts completion _ _ _) = completion
 stageWorldProducts :: [(BS.ByteString,Word64)] -> FileOffer -> OriginalInterfaceArtifacts -> FilePath -> WorldStageInputs
   -> PreparedProductContext -> IO PendingWorldProducts
 stageWorldProducts offered files interfaces directory inputs@(WorldStageInputs stage _ _ _ _ _ _) products =
-  withPreparedWorldStageInputs inputs $ \prepared world _ -> do
+  withPreparedWorldStageInputs inputs $ \prepared _ _ -> do
     case preparedStageInputs products of
       Just (WorldStageInputs issued _ _ _ _ _ _) -> requireSameCompiledWorldStage stage issued
       Nothing -> fail "World certification lacks its bound stage inputs"
-    StagedOriginalProducts certified path bytes outputs additions <- writeCertifiedSegmentProducts offered files
+    (staged,receipt) <- writeSegmentOutputs offered files
       (importPaths (hsc_dflags (prHscEnv (pprPipelineResult prepared)))) interfaces directory prepared products
-    domain <- case preparedSourceRoute prepared of
-      PreparedWorldSource _ sha -> pure sha
-      _ -> throwIO WorldCellCorrupt
-    (selection,selectedOutput) <- writeWorldSourceSelection (originalProjectionRowOwner =<< preparedRowCache products)
-      files directory domain (worldCellSourceRootAliases world) (worldCellSourceSelection world)
-    let current = stagedSemanticSeals outputs
-    seals <- either fail pure (maybe (Right current) (appendFreshOutputSeals current) selectedOutput)
-    let staged = StagedOriginalProducts certified path bytes (outputs {stagedSemanticSeals=seals}) additions
-        versions = [version | owner <- Map.keys (preparedRetainedOriginals products)
+    selection <- maybe (throwIO WorldCellCorrupt) pure receipt
+    let versions = [version | owner <- Map.keys (preparedRetainedOriginals products)
           , Just input <- [lookupStageCanonical inputs owner]
           , Just version <- [canonicalOriginalVersion input]]
     pure (PendingWorldProducts inputs staged versions selection)
@@ -1626,17 +1619,25 @@ writeCertifiedProductsKeepingWithOriginals
   :: [FilePath] -> OriginalInterfaceArtifacts -> FilePath -> PreparedPipelineResult -> Maybe PreparedProductContext
   -> [(String, WireProgram)] -> IO CertifiedOriginalProducts
 writeCertifiedProductsKeepingWithOriginals includes originals directory prepared context targets = do
-  (certified,_,_,()) <- writeCertifiedProducts ArchiveInventory includes originals directory prepared context targets
+  (certified,_,_,(),_) <- writeCertifiedProducts ArchiveInventory includes originals directory prepared context targets
   pure certified
 
 writeCertifiedSegmentProducts
   :: [(BS.ByteString,Word64)] -> FileOffer -> [FilePath] -> OriginalInterfaceArtifacts -> FilePath -> PreparedPipelineResult
   -> PreparedProductContext -> IO StagedOriginalProducts
-writeCertifiedSegmentProducts offered files includes originals directory prepared rawContext = do
+writeCertifiedSegmentProducts offered files includes originals directory prepared context =
+  fst <$> writeSegmentOutputs offered files includes originals directory prepared context
+
+-- A live selection is consumed by the pending receipt. Completed stages keep
+-- only its seal alongside the other logical outputs.
+writeSegmentOutputs
+  :: [(BS.ByteString,Word64)] -> FileOffer -> [FilePath] -> OriginalInterfaceArtifacts -> FilePath -> PreparedPipelineResult
+  -> PreparedProductContext -> IO (StagedOriginalProducts,Maybe Encoding)
+writeSegmentOutputs offered files includes originals directory prepared rawContext = do
   context <- admitCurrentOriginalProducts originals directory prepared rawContext
   inventory <- maybe (fail "World stage lacks its admitted current original inventory") pure
     (preparedCurrentOriginalInventory context)
-  (certified,bytes,outputs,(packSeal,pack)) <- writeCertifiedProducts (WorldRowInventory (Set.fromList offered) files)
+  (certified,bytes,outputs,(packSeal,pack),selection) <- writeCertifiedProducts (WorldRowInventory (Set.fromList offered) files)
     includes originals directory prepared (Just context) []
   let current = finalizedTypeInterfaces (certifiedFinalizedArtifacts certified)
       prior = case preparedStageInputs context of Just (WorldStageInputs _ previous _ _ _ _ _) -> previous; Nothing -> Nothing
@@ -1646,8 +1647,9 @@ writeCertifiedSegmentProducts offered files includes originals directory prepare
       Just old -> either fail (const (pure known))
         (retainTypeInterfaceCaptures (Map.singleton key old) (Map.singleton key pair))) Map.empty (Map.toAscList candidates)
   let canonical = canonicalOriginalInputAdditions (lookupCompletedCanonical prior) (pprCanonicalOriginalInputs prepared)
-  pure (StagedOriginalProducts certified (directory </> "certified-products.cbor") bytes (StagedOutputFiles outputs packSeal pack)
-    (StageInputAdditions additions canonical (currentOriginalGroupMetadata inventory)))
+      staged = StagedOriginalProducts certified (directory </> "certified-products.cbor") bytes (StagedOutputFiles outputs packSeal pack)
+        (StageInputAdditions additions canonical (currentOriginalGroupMetadata inventory))
+  pure (staged,selection)
 
 writeCertifiedSegmentItemProducts
   :: PreparedPipelineResult -> StagedOriginalProducts -> FilePath -> PreparedPackageTarget -> IO FilePath
@@ -1747,7 +1749,7 @@ data ProductInventory output where
 writeCertifiedProducts
   :: ProductInventory output
   -> [FilePath] -> OriginalInterfaceArtifacts -> FilePath -> PreparedPipelineResult -> Maybe PreparedProductContext
-  -> [(String, WireProgram)] -> IO (CertifiedOriginalProducts, BS.ByteString, FreshOutputSeals, output)
+  -> [(String, WireProgram)] -> IO (CertifiedOriginalProducts, BS.ByteString, FreshOutputSeals, output, Maybe Encoding)
 writeCertifiedProducts delivery includes originalInterfaces outDir prepared productContext targets = do
     let hscEnv = prHscEnv (pprPipelineResult prepared)
         kind :: CertifiedProductKind
@@ -1811,7 +1813,7 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
           _ -> freshDependencies
             { dependencyCacheSafe = False, dependencySelectionComplete = False }
         rowOwner = originalProjectionRowOwner =<< (preparedRowCache =<< issued)
-    (dependencyOutput@(_,evidenceBytes),dependencyBases) <- timeDetailPhase timing "module_products" "dependency_evidence" $
+    (dependencyOutput@(_,evidenceBytes),dependencyBases,selection) <- timeDetailPhase timing "module_products" "dependency_evidence" $
       case (kind,preparedSourceRoute prepared) of
         (SegmentOriginalFacts,PreparedWorldSource _ domain) -> do
           inputs <- maybe (fail "World dependencies lack their issuing stage") pure (issued >>= preparedStageInputs)
@@ -1822,10 +1824,12 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
                   pure result
             (descriptor,body) <- writeWorldDependencyEvidence reuse fileOffer outDir domain
               (worldCellSourceRootAliases world) (worldCellSourceSnapshot world) finalDependencies
-            pure ((outDir </> "dependencies.cbor",descriptor),[body])
+            (receipt,selected) <- writeWorldSourceSelection rowOwner fileOffer outDir domain
+              (worldCellSourceRootAliases world) (worldCellSourceSelection world)
+            pure ((outDir </> "dependencies.cbor",descriptor),body : maybeToList selected,Just receipt)
         _ -> do
           json <- writeDependencyEvidence outDir finalDependencies
-          pure ((outDir </> "dependencies.json",json),[])
+          pure ((outDir </> "dependencies.json",json),[],Nothing)
     sourceRecipe <- case preparedSourceRoute prepared of
       PreparedOrdinarySource -> pure OrdinaryExecutionSource
       PreparedWorldSource base domain -> pure
@@ -1940,7 +1944,8 @@ writeCertifiedProducts delivery includes originalInterfaces outDir prepared prod
           Nothing -> do
             revalidateExactScopesAtWithOutputs RetainedProductsPublication hscEnv [] outputSeals >>= either fail pure
             publishCertificate
-    pure (CertifiedOriginalProducts freshProducts sourceCaptures finalized sourceRecipe retainedProofs targetContext nameBindings freshDependencies, certificateBytes, outputSeals, transport)
+    pure (CertifiedOriginalProducts freshProducts sourceCaptures finalized sourceRecipe retainedProofs targetContext nameBindings freshDependencies,
+      certificateBytes, outputSeals, transport, selection)
 
 
 -- An immutable original product needs captured finalized Core as well as its

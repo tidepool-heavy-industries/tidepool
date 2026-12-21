@@ -1658,7 +1658,7 @@ encodeSelectionClaims selected = E.encodeListLen 2
   where text = E.encodeString . T.pack
 
 writeWorldSourceSelection :: Maybe ExactInputOwner -> FileOffer -> FilePath -> BS.ByteString -> [FilePath]
-  -> Maybe SourceSelectedOriginals -> IO (E.Encoding,Maybe FreshOutputSeals)
+  -> Maybe SourceSelectedOriginals -> IO (E.Encoding,Maybe (FilePath,DeliveredArtifact))
 writeWorldSourceSelection _ _ _ _ _ Nothing = pure (encodeSourceSelectedOriginals Nothing,Nothing)
 writeWorldSourceSelection owner offers directory domain aliases (Just selected) = do
   when (null (selectedOriginalRows selected)) (fail "World source selection lacks claims")
@@ -1670,8 +1670,7 @@ writeWorldSourceSelection owner offers directory domain aliases (Just selected) 
         pure result
   (descriptor,output) <- writeWorldSelectedEvidence reuse offers directory domain aliases
     (selectedOriginalEvidence selected)
-  seals <- either fail pure (freshOutputSealsFromWrites [] [output])
-  pure (encodeSelectionClaims selected <> descriptor,Just seals)
+  pure (encodeSelectionClaims selected <> descriptor,Just output)
 
 -- Selected source bytes and the ordered negative lookups are independent
 -- obligations. Recheck both against the current filesystem at each boundary.

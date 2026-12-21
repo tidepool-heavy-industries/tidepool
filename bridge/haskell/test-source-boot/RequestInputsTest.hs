@@ -686,7 +686,8 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
       issueSelection directory scope offers selection = do
         (encoded,writes) <- writeWorldSourceSelection (Just owner) offers directory scope (aliases directory) selection
         receipt <- worldFixtureTerm (toStrictByteString encoded)
-        pure (receipt,maybe [] freshOutputSealFacts writes)
+        seals <- either fail pure (freshOutputSealsFromWrites [] (maybe [] pure writes))
+        pure (receipt,freshOutputSealFacts seals)
   exact <- worldFixtureTerm (toStrictByteString (encodeSourceSelectedOriginals (Just before)))
   unless (exact == TList [claimTerms,TString (TE.decodeUtf8 (encodeDependencyEvidence (selectedOriginalEvidence before)))])
     (fail "exact source selection lost its physical evidence")
