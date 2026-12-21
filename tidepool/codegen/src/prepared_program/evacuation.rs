@@ -536,19 +536,13 @@ impl PreparedMachine<'_> {
         let missing = self.missing_parcel_images(&images);
         // Check the complete admission, including ownerless constructors and
         // conflicts between different incoming images, before any registration.
-        let carried_declarations = constructors
-            .iter()
-            .map(|entry| (entry.declaration.clone(), Arc::clone(&entry.descriptor)))
-            .collect::<Vec<_>>();
-        let mut declarations = carried_declarations.clone();
-        declarations.extend(
-            missing
-                .iter()
-                .flat_map(|entry| entry.image.interned_constructors.iter().cloned()),
-        );
-        self.interner
-            .check_absorb(&declarations)
-            .map_err(ExecutionError::from)?;
+        self.interner.check_absorb(
+            constructors.iter().map(|entry| &entry.declaration).chain(
+                missing
+                    .iter()
+                    .flat_map(|entry| entry.image.constructor_declarations()),
+            ),
+        )?;
         let new_constructors: Vec<&ParcelConstructor> = constructors
             .iter()
             .filter(|entry| {
@@ -880,7 +874,10 @@ impl PreparedMachine<'_> {
         })();
         match result {
             Ok(imported) => {
-                self.interner.commit_absorb(&carried_declarations);
+                for entry in &constructors {
+                    self.interner
+                        .commit_declaration(&entry.declaration, &entry.descriptor);
+                }
                 if let Some(admission) = &mut static_admission {
                     admission.committed();
                 }

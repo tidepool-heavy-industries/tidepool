@@ -326,13 +326,13 @@ impl DescriptorInterner {
     /// Validate a batch for [`Self::commit_absorb`] without changing
     /// anything. Both constructor identities and host IDs must agree with
     /// existing entries and with the entire incoming batch.
-    pub(super) fn check_absorb(
+    pub(super) fn check_absorb<'a>(
         &self,
-        entries: &[(ConstructorDecl, Arc<ObjectDescriptor>)],
+        declarations: impl IntoIterator<Item = &'a ConstructorDecl>,
     ) -> Result<(), AbsorbConflict> {
         let mut identities = BTreeMap::new();
         let mut hosts = BTreeMap::new();
-        for (declaration, _) in entries {
+        for declaration in declarations {
             let known_identity = self
                 .constructor(&declaration.identity)
                 .map(|(decl, _)| decl);
@@ -367,9 +367,17 @@ impl DescriptorInterner {
     /// first canonical descriptor.
     pub(super) fn commit_absorb(&mut self, entries: &[(ConstructorDecl, Arc<ObjectDescriptor>)]) {
         for (declaration, descriptor) in entries {
-            if self.constructor(&declaration.identity).is_none() {
-                self.insert_new(declaration, Arc::clone(descriptor));
-            }
+            self.commit_declaration(declaration, descriptor);
+        }
+    }
+
+    pub(super) fn commit_declaration(
+        &mut self,
+        declaration: &ConstructorDecl,
+        descriptor: &Arc<ObjectDescriptor>,
+    ) {
+        if self.constructor(&declaration.identity).is_none() {
+            self.insert_new(declaration, Arc::clone(descriptor));
         }
     }
 
@@ -379,7 +387,7 @@ impl DescriptorInterner {
         &mut self,
         entries: &[(ConstructorDecl, Arc<ObjectDescriptor>)],
     ) -> Result<(), AbsorbConflict> {
-        self.check_absorb(entries)?;
+        self.check_absorb(entries.iter().map(|(decl, _)| decl))?;
         self.commit_absorb(entries);
         Ok(())
     }
@@ -667,12 +675,7 @@ mod tests {
         // ...and through `check_absorb` (a cross-program conflict at
         // install), which is the same conflict class under a different
         // caller.
-        let descriptor = DescriptorInterner::default()
-            .intern(&target(), &incoming)
-            .unwrap();
-        let conflict = interner
-            .check_absorb(&[(incoming.clone(), descriptor)])
-            .unwrap_err();
+        let conflict = interner.check_absorb([&incoming]).unwrap_err();
         match conflict {
             AbsorbConflict::Identity {
                 existing: found_existing,
@@ -706,7 +709,10 @@ mod tests {
         for (name, incoming) in [("known", &entries), ("mixed", &mixed)] {
             let (elapsed_ns, counts) = measure(|| {
                 for _ in 0..128 {
-                    black_box(destination.check_absorb(black_box(incoming))).unwrap();
+                    black_box(
+                        destination.check_absorb(black_box(incoming).iter().map(|(decl, _)| decl)),
+                    )
+                    .unwrap();
                 }
             });
             let allocations = serde_json::to_value(counts).unwrap();
@@ -771,7 +777,9 @@ mod tests {
         assert_eq!(machine.constructor_count(), 1);
         assert!(machine.by_host(second.host_id).is_none());
         let entries = [(first, shared), (second.clone(), added.clone())];
-        machine.check_absorb(&entries).unwrap();
+        machine
+            .check_absorb(entries.iter().map(|(decl, _)| decl))
+            .unwrap();
         drop(compile);
         machine.commit_absorb(&entries);
         // With the compile gone the machine owns its base again.

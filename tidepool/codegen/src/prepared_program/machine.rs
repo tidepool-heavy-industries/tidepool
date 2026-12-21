@@ -1253,8 +1253,7 @@ impl<'code> PreparedMachine<'code> {
         // Validate only: the machine's interner is extended at the very end,
         // after every fallible step, so a refused install leaves it as is.
         self.interner
-            .check_absorb(&compiled.interned_constructors)
-            .map_err(ExecutionError::from)?;
+            .check_absorb(compiled.constructor_declarations())?;
 
         // Reserve (capacity/contiguity, above) then verify EVERY declared
         // import before any other install side effect -- no statics
@@ -4186,6 +4185,70 @@ mod tests {
             &MachineImports::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn batch_constructor_admission_preserves_order_and_reuses_machine_rows() {
+        let mut machine = PreparedMachine::empty(PreparedMachineOptions {
+            nursery_bytes: RunOptions::default().nursery_bytes,
+        })
+        .unwrap();
+        let image = |revision| {
+            let prepared = testing::prepare(versioned_family_wire(revision, 62000)).unwrap();
+            Arc::new(CompiledProgram::compile_prepared_definitions(&prepared).unwrap())
+        };
+        let a = image(0);
+        let b = image(1);
+        let member = |image: &Arc<CompiledProgram>| BatchProgram {
+            image: Arc::clone(image),
+            imports: Vec::new(),
+        };
+        let host_id = DataConId(62000);
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let error = machine
+                .install_shared_batch(vec![member(first), member(first), member(second)])
+                .unwrap_err();
+            let ExecutionError::HostIdConflict {
+                host_id: refused,
+                identity,
+                existing,
+            } = error
+            else {
+                panic!("expected a conflict within the incoming batch")
+            };
+            assert_eq!(refused, host_id);
+            assert_eq!(*existing, first.interned_constructors[0].0.identity);
+            assert_eq!(*identity, second.interned_constructors[0].0.identity);
+            assert!(machine.interner.by_host(host_id).is_none());
+            assert_eq!(machine.residency().programs, 0);
+        }
+        machine.fail_catalog_after_stage = true;
+        assert!(machine.install_shared_batch(vec![member(&a)]).is_err());
+        assert!(machine.interner.by_host(host_id).is_none());
+        machine.fail_catalog_after_stage = false;
+        machine.install_shared_batch(vec![member(&a)]).unwrap();
+        // The descriptor itself is globally shared. Check the machine-owned
+        // declaration storage independently of that descriptor.
+        let storage = |machine: &PreparedMachine<'_>| {
+            machine
+                .interner
+                .by_host(host_id)
+                .unwrap()
+                .0
+                .identity
+                .symbol
+                .occurrence
+                .as_ptr()
+        };
+        let before = storage(&machine);
+        machine.install_shared_batch(vec![member(&a)]).unwrap();
+        assert_eq!(storage(&machine), before);
+        assert!(matches!(
+            machine.install_shared_batch(vec![member(&b)]),
+            Err(ExecutionError::HostIdConflict { .. })
+        ));
+        assert_eq!(storage(&machine), before);
+        assert_eq!(machine.residency().programs, 2);
     }
 
     #[test]

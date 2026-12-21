@@ -803,31 +803,14 @@ impl PreparedMachine<'_> {
             }
         }
 
-        let mut staged_interner = self.interner.clone();
-        for candidate in &batch {
-            staged_interner
-                .check_absorb(&candidate.image.interned_constructors)
-                .map_err(|conflict| match conflict {
-                    super::super::interner::AbsorbConflict::Identity { existing, incoming } => {
-                        ExecutionError::DescriptorShape {
-                            identity: Box::new(incoming.identity.clone()),
-                            existing_field_reps: existing.field_reps.clone(),
-                            incoming_field_reps: incoming.field_reps.clone(),
-                        }
-                    }
-                    super::super::interner::AbsorbConflict::HostId {
-                        host_id,
-                        identity,
-                        existing,
-                    } => ExecutionError::HostIdConflict {
-                        host_id,
-                        identity,
-                        existing,
-                    },
-                })?;
-            staged_interner.commit_absorb(&candidate.image.interned_constructors);
-            staged_interner.commit_externals(&candidate.image.externals);
-        }
+        // Check all images together in publication order, including conflicts
+        // across images. commit_batch_metadata absorbs each admitted row once
+        // after staging, leases and catalog acquisition have all succeeded.
+        self.interner.check_absorb(
+            batch
+                .iter()
+                .flat_map(|candidate| candidate.image.constructor_declarations()),
+        )?;
 
         let mut candidates = Vec::with_capacity(batch.len());
         for item in batch {
@@ -1006,7 +989,6 @@ impl PreparedMachine<'_> {
 
         // Everything below is infallible publication of fully initialized
         // candidates. The machine's descriptor owner mark is committed.
-        self.interner = staged_interner;
         let mut ids = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             let id = ProgramId(self.next_program);
