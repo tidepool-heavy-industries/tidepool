@@ -417,9 +417,114 @@ struct PendingCell {
 
 struct DisplayedCell {
     pending: PendingCell,
-    elapsed_ns: u128,
+    displayed: Instant,
     response: Value,
     release: oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct DisplayPhase {
+    elapsed: Duration,
+    operations: Vec<OperationId>,
+}
+
+/// Keep provider windows separate from the fixture's verification and placement
+/// barriers. Concurrent cells form one wave from first issue to last display.
+pub(super) struct HostedCampaign {
+    started: Instant,
+    last_display: Instant,
+    setup_elapsed: Option<Duration>,
+    pub(super) setup: Vec<OperationId>,
+    seed: DisplayPhase,
+    measured: DisplayPhase,
+    pub(super) replies: Vec<OperationId>,
+}
+
+impl HostedCampaign {
+    pub(super) fn start() -> Self {
+        let started = Instant::now();
+        Self {
+            started,
+            last_display: started,
+            setup_elapsed: None,
+            setup: Vec::new(),
+            seed: DisplayPhase::default(),
+            measured: DisplayPhase::default(),
+            replies: Vec::new(),
+        }
+    }
+
+    pub(super) fn wave<'a>(
+        &mut self,
+        measured: bool,
+        first_issue: Instant,
+        last_display: Instant,
+        operations: impl Iterator<Item = &'a OperationId>,
+    ) {
+        assert!(self.last_display <= first_issue && first_issue <= last_display);
+        self.setup_elapsed.get_or_insert(first_issue - self.started);
+        self.last_display = last_display;
+        let phase = if measured {
+            assert!(!self.seed.operations.is_empty());
+            &mut self.measured
+        } else {
+            assert!(self.measured.operations.is_empty());
+            &mut self.seed
+        };
+        phase.elapsed += last_display - first_issue;
+        phase.operations.extend(operations.cloned());
+    }
+
+    pub(super) fn report(
+        self,
+        clients: &ClientRequests,
+        epoch: &str,
+        runner: &str,
+        arm: impl serde::Serialize,
+        replies_started: Instant,
+        stopping: Instant,
+    ) {
+        let stopped = Instant::now();
+        assert!(self.last_display <= replies_started && replies_started <= stopping);
+        assert!(!self.measured.operations.is_empty());
+        let mut remaining = stopped - self.started;
+        let mut seen = HashSet::new();
+        let mut phase = |name: &str, elapsed: Duration, operations: Vec<OperationId>| {
+            remaining -= elapsed;
+            let operations = operations
+                .into_iter()
+                .map(|operation| {
+                    assert!(seen.insert(operation.clone()));
+                    let requests = clients.requests(&operation);
+                    assert!(
+                        !requests.is_empty(),
+                        "no attributed compiler work for {operation:?}"
+                    );
+                    assert!(requests.iter().all(|request| request.daemon_epoch == epoch));
+                    json!({"operation_id": operation, "compiler_requests": requests})
+                })
+                .collect::<Vec<_>>();
+            json!({"phase": name, "elapsed_ns": elapsed.as_nanos(), "operations": operations})
+        };
+        // Operations belong to the phase that issued them. The launch operation
+        // spans the children, and its own compiler requests retain its identity.
+        let phases = [
+            phase("setup", self.setup_elapsed.unwrap(), self.setup),
+            phase("seed", self.seed.elapsed, self.seed.operations),
+            phase("measured", self.measured.elapsed, self.measured.operations),
+            phase("reply", stopping - replies_started, self.replies),
+            phase("stop", stopped - stopping, Vec::new()),
+        ];
+        assert_eq!(seen.len(), clients.0.lock().issued.len());
+        eprintln!(
+            "hosted-campaign-phases {}",
+            json!({
+                "schema": 1, "runner_id": runner, "arm": arm, "daemon_epoch": epoch,
+                "elapsed_ns": (stopped - self.started).as_nanos(),
+                "between_waves_ns": remaining.as_nanos(), "phases": phases,
+            })
+        );
+    }
 }
 
 enum Campaign {
@@ -475,7 +580,6 @@ impl WarmTransport {
             }
         };
         if let Some((pending, displayed, response)) = completed {
-            let elapsed_ns = displayed.duration_since(pending.started).as_nanos();
             if self.history_messages > 0 {
                 // Check the actual successor provider input after stopping the timer.
                 let retained = request
@@ -492,7 +596,7 @@ impl WarmTransport {
             self.displayed
                 .send(DisplayedCell {
                     pending,
-                    elapsed_ns,
+                    displayed,
                     response,
                     release,
                 })
@@ -1157,6 +1261,7 @@ async fn measure_warm_display_cells(profile: MeasurementProfile, campaign: Campa
         concurrent_jobs: 1,
     };
     let provider: Arc<dyn ResponsesTransport> = transport.clone();
+    let mut phases = HostedCampaign::start();
     let fixture = HostedTestRuntime::start(&settings, &provider)
         .await
         .unwrap();
@@ -1242,6 +1347,13 @@ async fn measure_warm_display_cells(profile: MeasurementProfile, campaign: Campa
             "one exact invocation per compiler request"
         );
         let measured = sequence >= warmup;
+        let elapsed_ns = (observed.displayed - observed.pending.started).as_nanos();
+        phases.wave(
+            measured,
+            observed.pending.started,
+            observed.displayed,
+            std::iter::once(operation),
+        );
         let index = sequence.saturating_sub(warmup);
         let completion = trace
             .completion_with_preparation(
@@ -1266,7 +1378,7 @@ async fn measure_warm_display_cells(profile: MeasurementProfile, campaign: Campa
                 json!({
                     "transaction_gc_diagnostic":gc, "history_messages":messages, "history_bindings":bindings,
                     "schema":1, "runner_id":"warm_cell", "composition":"engine-store", "kind":"warm_cell", "index":index,
-                    "elapsed_ns":observed.elapsed_ns, "completed":true, "displayed":true,
+                    "elapsed_ns":elapsed_ns, "completed":true, "displayed":true,
                     "workload":workload.workload, "source":source, "source_digest":workload.source_digest,
                     "daemon_epoch":epoch, "compiler_requests":correlations, "operation_id":operation,
                     "boundary":"raw-tool-submission-to-engine-returned-display", "compiler_trace":trace_path,
@@ -1304,7 +1416,7 @@ async fn measure_warm_display_cells(profile: MeasurementProfile, campaign: Campa
         } else {
             eprintln!(
                 "resident-performance-warmup {}",
-                json!({"sequence":sequence, "elapsed_ns":observed.elapsed_ns, "operation_id":operation, "compiler_requests":correlations})
+                json!({"sequence":sequence, "elapsed_ns":elapsed_ns, "operation_id":operation, "compiler_requests":correlations})
             );
         }
         observed.release.send(()).unwrap();
@@ -1314,10 +1426,19 @@ async fn measure_warm_display_cells(profile: MeasurementProfile, campaign: Campa
         measured_cells == 1 || workers.values().all(|cells| cells.len() >= 2),
         "every participating worker must have measured reuse: {workers:?}"
     );
+    let stopping = Instant::now();
     fixture
         .stop(&crate::actor_host::hosted_test_context::ScenarioOutcome::Passed)
         .await
         .expect("production host and owned resident actors cleanly stop");
+    phases.report(
+        &clients,
+        &epoch,
+        "warm_cell",
+        Value::Null,
+        stopping,
+        stopping,
+    );
     for background in trace
         .final_preparation_drain(&epoch, &daemon_pid, measured_cells - 1)
         .await

@@ -2,7 +2,7 @@
 
 use super::warm_cell_performance::{
     require_owned_daemon, transaction_gc_diagnostic, ClientRequests, CompilerInvocation,
-    DaemonTrace, MeasurementProfile, TimingFile, Workload,
+    DaemonTrace, HostedCampaign, MeasurementProfile, TimingFile, Workload,
 };
 use super::*;
 use harness::model::{CallId, ConversationIdentity, OperationId, RequestId};
@@ -93,7 +93,7 @@ struct ChildState {
     ordinal: usize,
     next: usize,
     pending: Option<ActorCell>,
-    replied: bool,
+    reply: Option<OperationId>,
 }
 enum RootStep {
     Setup,
@@ -272,9 +272,10 @@ impl EightActorTransport {
                     started: Instant::now(),
                 });
                 haskell_call(&call, &self.workload(child.ordinal, sequence).source)
-            } else if !child.replied {
-                child.replied = true;
-                self.clients.issue(&operation("eight-actor-reply"));
+            } else if child.reply.is_none() {
+                let reply = operation("eight-actor-reply");
+                self.clients.issue(&reply);
+                child.reply = Some(reply);
                 haskell_call("eight-actor-reply", "respond (42 :: Int)")
             } else {
                 final_item("Measured cells and typed reply complete.")
@@ -454,6 +455,7 @@ async fn measure_campaign(
         concurrent_jobs: ACTORS + 1,
     };
     let provider: Arc<dyn ResponsesTransport> = transport.clone();
+    let mut phases = HostedCampaign::start();
     let fixture = HostedTestRuntime::start(&settings, &provider)
         .await
         .unwrap();
@@ -505,6 +507,7 @@ async fn measure_campaign(
         retained_committed_display_text(&store, &root, &setup),
         "True"
     );
+    phases.setup.push(setup_operation);
     let mut timings = TimingFile::open(profile);
     let mut measured = Vec::new();
     let mut next = [0; ACTORS];
@@ -561,13 +564,14 @@ async fn measure_campaign(
         }
         // Start at the first release and stop at the last provider observation.
         // Verification and snapshots between waves stay outside both timers.
-        let wave_elapsed_ns = released_at.map(|start| {
-            wave.iter()
-                .map(|d| d.displayed.duration_since(start))
-                .max()
-                .unwrap()
-                .as_nanos()
-        });
+        let last_display = wave.iter().map(|d| d.displayed).max().unwrap();
+        let wave_elapsed_ns = released_at.map(|start| (last_display - start).as_nanos());
+        phases.wave(
+            sequence > 0,
+            wave.iter().map(|d| d.cell.started).min().unwrap(),
+            last_display,
+            wave.iter().map(|d| &d.cell.operation),
+        );
         let mut placement_evidence = if let Some(lease) = lease {
             let observed = &wave[0];
             let (actor, slot) = placement_step.unwrap();
@@ -676,6 +680,7 @@ async fn measure_campaign(
     if let Some(gate) = &transport.placement {
         gate.send_replace(Gate::Reply);
     }
+    let replies_started = released_at.expect("all final cells were released");
     let (launch_operation, launch) =
         tokio::time::timeout(Duration::from_secs(300), root_responses.recv())
             .await
@@ -691,11 +696,14 @@ async fn measure_campaign(
         retained_committed_display_text(&store, &root, &launch),
         "True"
     );
+    phases.setup.push(launch_operation);
     {
         let children = transport.children.lock();
         assert_eq!(children.len(), ACTORS);
         for child in children.values() {
-            assert!(child.replied);
+            phases
+                .replies
+                .push(child.reply.clone().expect("child issued its typed reply"));
             assert_eq!(child.next, next[child.ordinal]);
         }
     }
@@ -733,10 +741,19 @@ async fn measure_campaign(
     .await
     .expect("every exact measured operation joins a real compiler completion");
     assert_eq!(completed.into_iter().collect::<BTreeSet<_>>(), expected);
+    let stopping = Instant::now();
     fixture
         .stop(&crate::actor_host::hosted_test_context::ScenarioOutcome::Passed)
         .await
         .expect("supervisor and all child owners acknowledge cleanup");
+    phases.report(
+        &clients,
+        epoch,
+        "actor_workload",
+        placement,
+        replies_started,
+        stopping,
+    );
     let gc = transaction_gc_diagnostic();
     let prefix = if placement.is_some() {
         "actor-worker-placement"
