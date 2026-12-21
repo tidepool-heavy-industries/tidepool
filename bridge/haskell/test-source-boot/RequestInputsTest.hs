@@ -669,8 +669,9 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
   -- with identical bytes to the generated target, must name an actual slot.
   let claims = [(("main","A"),digest "cert A",digest "iface A",digest supportBytes)
                ,(("main","Target"),digest "cert Target",digest "iface Target",digest sourceBytes)]
-      claimTerms = TList [TList (map (TString . T.pack) [unit,name,cert,iface,sha])
-        | ((unit,name),cert,iface,sha) <- claims]
+      otherClaims = [(key,digest (BS8.pack cert),iface,sha) | (key,cert,iface,sha) <- claims]
+      claimTerms rows = TList [TList (map (TString . T.pack) [unit,name,cert,iface,sha])
+        | ((unit,name),cert,iface,sha) <- rows]
       selectionEvidence leaf entry rows = DependencyEvidence True True [support leaf,source entry]
         rows ["Prelude"] [target entry leaf,node leaf]
       captured directory leaf facts = SourceSelectedOriginals claims
@@ -679,7 +680,7 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
       after = captured second selected moved
       selectionBody = encodeDependencyEvidence (selectionEvidence "1/A.hs" "0/Target.hs" resolutions)
       selectionFile directory = directory </> (digest selectionBody ++ ".selected.cbor")
-      selectionReceipt scope = TList [claimTerms,TList [TString "TPCWSELECT1",TBytes (SHA.hash selectionBody),
+      selectionReceipt scope rows = TList [claimTerms rows,TList [TString "TPCWSELECT1",TBytes (SHA.hash selectionBody),
         TInt (BS.length selectionBody),TBytes scope]]
       selectionSize = fromIntegral (BS.length selectionBody)
       selectionOffer = Set.singleton (SHA.hash selectionBody,selectionSize)
@@ -687,24 +688,26 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
         (encoded,writes) <- writeWorldSourceSelection (Just owner) offers directory scope (aliases directory) selection
         receipt <- worldFixtureTerm (toStrictByteString encoded)
         seals <- either fail pure (freshOutputSealsFromWrites [] (maybe [] pure writes))
-        pure (receipt,freshOutputSealFacts seals)
+        let storage = BSI.toForeignPtr . artifactBytes . deliveredBody . snd <$> writes
+        pure ((receipt,freshOutputSealFacts seals),storage)
   exact <- worldFixtureTerm (toStrictByteString (encodeSourceSelectedOriginals (Just before)))
-  unless (exact == TList [claimTerms,TString (TE.decodeUtf8 (encodeDependencyEvidence (selectedOriginalEvidence before)))])
+  unless (exact == TList [claimTerms claims,TString (TE.decodeUtf8 (encodeDependencyEvidence (selectedOriginalEvidence before)))])
     (fail "exact source selection lost its physical evidence")
   emptySelection <- issueSelection first domain mempty Nothing
-  unless (emptySelection == (TList [TList [],TNull],[])) (fail "empty World selection issued evidence")
+  unless (emptySelection == ((TList [TList [],TNull],[]),Nothing)) (fail "empty World selection issued evidence")
   (_,baseCharge,_) <- moduleRowRetention owner
-  issued <- issueSelection first domain mempty (Just before)
+  (issued,storage) <- issueSelection first domain mempty (Just before)
   (_,combinedCharge,_) <- moduleRowRetention owner
   selectedBytes <- BS.readFile (selectionFile first)
-  unless (issued == (selectionReceipt domain,[(selectionFile first,(SHA.hash selectionBody,Nothing))])
+  unless (issued == (selectionReceipt domain claims,[(selectionFile first,(SHA.hash selectionBody,Nothing))])
       && selectedBytes == selectionBody && combinedCharge > baseCharge + toInteger selectionSize)
     (fail "selected evidence lost claims, ordered slots, output seal or independent retention charge")
-  forM_ [domain,SHA.hash "another domain"] $ \scope -> do
-    held <- issueSelection second scope selectionOffer (Just after)
+  forM_ [(domain,claims),(SHA.hash "another domain",claims),(domain,otherClaims)] $ \(scope,rows) -> do
+    (held,reused) <- issueSelection second scope selectionOffer (Just (after {selectedOriginalRows=rows}))
     written <- doesFileExist (selectionFile second)
-    unless (held == (selectionReceipt scope,[(selectionFile second,(SHA.hash selectionBody,Just selectionSize))])
-        && not written) (fail "relocated selection rematerialized an offer or lost its current domain")
+    unless (held == (selectionReceipt scope rows,[(selectionFile second,(SHA.hash selectionBody,Just selectionSize))])
+        && storage == reused && not written)
+      (fail "relocated selection rebuilt its body or lost its current claims or domain")
   let incomplete = (selectedOriginalEvidence after) {dependencySelectionComplete=False}
       outside = moved {dependencyCacheSafe=True,dependencySelectionComplete=True}
   requireUserError "incomplete selection" "World source selection lacks complete dependency evidence"
@@ -728,8 +731,8 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
     (warm True offer moved {dependencyModules=dependencyModules moved ++ dependencyModules moved})
   let changed = moved {dependencyResolutions=
         [row {dependencyResolutionPaths=reverse (dependencyResolutionPaths row)} | row <- dependencyResolutions moved]}
-  (changedReceipt,changedFiles) <- issueSelection second domain selectionOffer (Just (captured second selected changed))
-  unless (changedReceipt /= selectionReceipt domain && [Nothing] == map (snd . snd) changedFiles)
+  ((changedReceipt,changedFiles),replaced) <- issueSelection second domain selectionOffer (Just (captured second selected changed))
+  unless (changedReceipt /= selectionReceipt domain claims && [Nothing] == map (snd . snd) changedFiles && replaced /= storage)
     (fail "reordered selection inherited an offered dependency body")
   (different,(_,reordered)) <- warm False offer changed
   unless (different /= descriptor && not (deliveredByHost reordered))
