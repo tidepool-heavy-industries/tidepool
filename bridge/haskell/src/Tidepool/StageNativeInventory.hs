@@ -1,7 +1,7 @@
 module Tidepool.StageNativeInventory
   ( StageNativeInputBasis, HomeModuleProjectionScope
   , StageNativeInventory, AdmittedHomeGroup, TargetProjectionScope, TargetNativeSelection, TargetOutputRoots(..)
-  , requiredOutputRoots, targetProjectionScope, targetOriginalBindings, inventoryOriginalBinders, inventoryOriginalBindings
+  , requiredOutputRoots, targetProjectionScope, targetLocalBinders, targetOriginalBindings, inventoryOriginalBinders, inventoryOriginalBindings
   , admittedDirectPackageIdentities, requiredAdmittedOriginalPackageDemand
   , OriginalDemandSeed(..), OriginalExternalDemand, emptyOriginalExternalDemand
   , originalExternalHomeGroups, originalExternalHomeImports, originalExternalPackageGlobals, originalExternalPriorHomeGroups
@@ -137,6 +137,13 @@ targetProjectionScope inventory roots = do
         _ -> Nothing
     requireCurrent identity = maybe (Left (TargetRootWithoutCurrentGroup identity)) Right
       (currentGroup identity)
+
+-- Scope construction validated every local key against this same inventory.
+-- Include recursive peers even when only one member was named as a root.
+targetLocalBinders :: TargetProjectionScope -> Set.Set SymbolIdentity
+targetLocalBinders (TargetProjectionScope inventory _ local) = Set.fromList
+  [binder | key <- Set.toList local
+    , binder <- admittedGroupBinders (inventoryGroups inventory Map.! key)]
 
 targetOriginalBindings :: TargetProjectionScope -> Map.Map Name SymbolIdentity
 targetOriginalBindings (TargetProjectionScope inventory _ local) = originalBindingsOutside inventory local

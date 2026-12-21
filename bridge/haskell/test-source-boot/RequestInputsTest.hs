@@ -4199,8 +4199,10 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
             -- allowance; overflow refuses evidence rather than implying reuse.
             parsedHeader = "world.cell.source_headers_parsed.main:FreshCanonicalBridge"
             reusedHeader = "world.cell.source_headers_reused.main:FreshCanonicalBridge"
+            preprocessed = "world.cell.source_headers_preprocessed.main:FreshCanonicalBridge"
+            physicalReuse = "world.cell.source_headers_physical_reused.main:FreshCanonicalBridge"
             nativeCounters = frontendCounters ++ [("world.cell.source_frontends.main:FreshCanonicalBridge",32)
-              ,(parsedHeader,32),(reusedHeader,32)
+              ,(parsedHeader,32),(reusedHeader,32),(preprocessed,32),(physicalReuse,32)
               ,("finalized_core_admitted_seeds",64)
               ,("world.cell.canonical_body_cache_hits",64),("original_prepared_cache_hits",64)]
         firstInterface <- runScope (pure ()) $ \compiler -> do
@@ -4246,6 +4248,17 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           firstHeaders <- observed firstEvidence parsedHeader
           warmHeaders <- observed warmEvidence parsedHeader
           warmReuses <- observed warmEvidence reusedHeader
+          firstPreprocessing <- observed firstEvidence preprocessed
+          warmPreprocessing <- observed warmEvidence preprocessed
+          warmPhysical <- observed warmEvidence physicalReuse
+          unless (sum firstPreprocessing == 1 && sum warmPreprocessing == 0
+              && sum warmPhysical == sum warmReuses && sum warmPhysical > 0)
+            (fail ("physical dependency summaries did not avoid GHC preprocessing: "
+              ++ show (firstPreprocessing,warmPreprocessing,warmPhysical,warmReuses)))
+          firstIdentity <- freshInterface first
+          warmIdentity <- freshInterface warm
+          unless (warmIdentity == firstIdentity)
+            (fail "physical summary reuse changed the fresh importer interface")
           unless (sum firstHeaders == 1 && sum warmHeaders == 0 && sum warmReuses > 0)
             (fail ("generated targets did not share their captured dependency header: "
               ++ show (firstHeaders,warmHeaders,warmReuses)))
@@ -4254,7 +4267,7 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           (sequential,_,sequentialDiagnostics) <- captureDiagnosticsWithCounters nativeCounters
             (prepareWith True compiler identity reference rootB "native-sequential" 121)
           requireProducts expected sequential `onException` hPutStrLn stderr sequentialDiagnostics
-          freshInterface first
+          pure firstIdentity
         runScope (pure ()) $ \compiler -> do
           siblingRef <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (CompleteExactInputs siblingPath))
             >>= requireReady
@@ -4271,7 +4284,8 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           decoded <- observed evidence "finalized_core_admitted_seeds"
           fresh <- observed evidence "world.cell.source_frontends.main:FreshCanonicalBridge"
           siblingHeaders <- observed evidence parsedHeader
-          unless (sum siblingHeaders == 1)
+          siblingPreprocessing <- observed evidence preprocessed
+          unless (sum siblingHeaders == 1 && sum siblingPreprocessing == 1)
             (fail "an independent materialization did not parse its own dependency header")
           unless (sum borrowed > 0 && sum decoded == 0 && sum fresh == 1)
             (fail ("independent World reused private source or missed canonical bodies: "
@@ -4308,6 +4322,42 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
         unless (sum coldSeeds > 0)
           (fail "cold native World request did not decode its retained canonical Core")
         noSelectedFrontends names coldEvidence
+      -- Start without any complete projection. The sibling must reissue
+      -- checked groups from a partial donor under its own resolver.
+      withQuietStdout $ withResidentCompilerScopes [] $ \runScope -> do
+        let issue compiler world reference label generation = do
+              let projected = "original_support_new_groups"
+                  rebound = "original_rebound_group_hits"
+                  counters = [(projected,64),(rebound,64)]
+                    ++ [("world.cell.source_frontends.main:" ++ name,1) | name <- names]
+              (result,evidence,diagnostics) <- captureDiagnosticsWithCounters counters $
+                prepareSlice compiler world reference rootB label generation
+              requireProducts expected result `onException` hPutStrLn stderr diagnostics
+              noSelectedFrontends names evidence
+              fresh <- observed evidence projected
+              reused <- observed evidence rebound
+              unless (length fresh == 2) (fail (label ++ " missing support counts: " ++ show fresh))
+              rows <- either (fail . show) pure result
+              let independent products = or [defines "CanonicalPartial" "familyValue" group
+                    | TList [_,_,_,TList groups] <- Map.findWithDefault [] "CanonicalPartial" products
+                    , group <- groups]
+              unless (independent expected && not (independent rows))
+                (fail "canonical selection did not omit its unrelated exported group")
+              pure (rows,sum fresh,sum reused)
+        first <- runScope (pure ()) $ \compiler -> do
+          reference <- scopedEnsureWorld compiler (ExactInputsRequest identity (CompleteExactInputs packetPath))
+            >>= requireReady
+          (cold,new,_) <- issue compiler identity reference "slice-cold" 141
+          (warm,additional,_) <- issue compiler identity reference "slice-warm" 151
+          unless (new == 3 && additional == 0 && cold == warm)
+            (fail ("canonical warm selection changed or reprojected groups: " ++ show (new,additional)))
+          pure cold
+        runScope (pure ()) $ \compiler -> do
+          reference <- scopedEnsureWorld compiler (ExactInputsRequest siblingIdentity (CompleteExactInputs siblingPath))
+            >>= requireReady
+          (sibling,fresh,reused) <- issue compiler siblingIdentity reference "slice-sibling" 161
+          unless (fresh == 2 && reused == 1 && sibling == first)
+            (fail ("canonical sibling lost selected group evidence: " ++ show (fresh,reused,sibling == first)))
       -- Ordinary startup completion and the World have independent source
       -- custody. Reuse must validate the newly admitted World graph, including
       -- a changed dependency of an otherwise byte-identical importer.
@@ -4503,32 +4553,64 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
               pure (Just (T.unpack name,[row]))
         _ -> pure Nothing
       pure (Map.fromList [entry | Just entry <- rows])
+    prepareSlice compiler identity reference root label generation =
+      issueCanonical compiler identity reference (root </> label) generation
+        ["import qualified CanonicalPartialConsumer"] "let answer = CanonicalPartialConsumer.usePartial 7"
+        [(0,PlannedBind generation)] $ \directory -> do
+          products <- readUnofferedWorldProducts (directory </> "stage-0")
+          let names = ["CanonicalPartial","CanonicalPartialConsumer"]
+              selected = [(coverage,row) | (coverage,_,row@(TList [TString "main",TString name,_,_])) <- products
+                , elem (T.unpack name) names]
+          unless (map fst selected == replicate (length names) SelectedWorldGroups)
+            (fail ("canonical standalone cell did not issue selected support: " ++ show (map fst selected)))
+          selectedRows names (map snd selected)
     prepare = prepareWith False
     prepareWith sequential compiler identity reference root label generation = do
-      let template = unlines
-            ["{-# LANGUAGE DataKinds, FlexibleContexts, FlexibleInstances, UndecidableInstances, GADTs, StandaloneDeriving #-}"
-            ,"{{CELL_PRAGMAS}}","module CellCheck where","import Prelude"
-            ,"import Control.Monad.Freer (Eff)","{{CELL_IMPORTS}}"
-            ,"__tidepoolInEffectRow :: Eff '[] value -> Eff '[] value"
-            ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
-            ,"__tidepool_cell_check :: Eff '[] ()"
-            ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
-          source = if sequential then unlines
+      let source = if sequential then unlines
             ["import qualified CanonicalPartial", "import qualified CanonicalPartialConsumer"
             ,"let early = CanonicalPartial.partial (Just 7)","readRetained :: Int -> Int"
             ,"readRetained value = CanonicalPartialConsumer.usePartial value","let answer = readRetained 7"]
             else unlines ["import qualified FreshCanonicalBridge","readRetained :: Int -> Int"
               ,"readRetained value = FreshCanonicalBridge.bridge value","let answer = readRetained 7"]
+          slots = if sequential then [(0,PlannedPrologue generation),(1,PlannedBind (generation+1))
+              ,(2,PlannedDeclaration (generation+2)),(3,PlannedBind (generation+3))]
+            else [(0,PlannedPrologue generation),(1,PlannedDeclaration (generation+1)),(2,PlannedBind (generation+2))]
+      issueCanonical compiler identity reference (root </> label) generation [] source slots $ \directory -> do
+        when sequential $ do
+          mapM_ (createDirectoryIfMissing True . (directory </>)) ["first-facts","second-facts"]
+          first <- readCertificateCodecFacts (directory </> "first-facts")
+            (directory </> "stage-1" </> "certified-products.cbor")
+          second <- readCertificateCodecFacts (directory </> "second-facts")
+            (directory </> "stage-2" </> "certified-products.cbor")
+          let firstGroups = [groups | ("main","CanonicalPartial",groups) <- codecCertificateModules first]
+              laterOwners = [(unit,name) | (unit,name,_) <- codecCertificateModules second]
+              priorEdges = [(ordinal,binder) | CodecSourceOwner "main" "CanonicalPartial" Nothing ordinal binder
+                <- codecCertificateOwners second]
+          unless (not (null firstGroups) && ("main","CanonicalPartialConsumer") `elem` laterOwners
+              && ("main","CanonicalPartial") `notElem` laterOwners
+              && any (\(ordinal,binder) -> ordinal `elem` concat firstGroups
+                && symbolOccurrence binder == "partial") priorEdges)
+            (fail "sequential World history did not consume its prior exact native source owner")
+          putStrLn "sequential native seals: retained Partial at stage1, distinct Consumer at stage2, exact prior Source edge"
+        rows <- forM [0..length slots-1] $ \ordinal ->
+          readUnofferedModuleProducts (directory </> ("stage-" ++ show ordinal)) >>=
+            selectedRows ["CanonicalPartial","CanonicalPartialConsumer","FreshCanonicalBridge"] . map snd
+        pure (Map.unionsWith (++) rows)
+    issueCanonical compiler identity reference directory generation imports source slots readProducts = do
+      let template = unlines $
+            ["{-# LANGUAGE DataKinds, FlexibleContexts, FlexibleInstances, UndecidableInstances, GADTs, StandaloneDeriving #-}"
+            ,"{{CELL_PRAGMAS}}","module CellCheck where","import Prelude"
+            ,"import Control.Monad.Freer (Eff)"] ++ imports ++ ["{{CELL_IMPORTS}}"
+            ,"__tidepoolInEffectRow :: Eff '[] value -> Eff '[] value"
+            ,"__tidepoolInEffectRow = id","{{CELL_DECLS}}"
+            ,"__tidepool_cell_check :: Eff '[] ()"
+            ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
           recipe = WorldCellRecipe source template []
-          directory = root </> label
           planRequest = WorldCellPlanRequest identity reference recipe Nothing (directory </> "plan.cbor")
       createDirectory directory
       planArgs <- decodeWorldArgs [WorldCellPlan planRequest]
       plan <- (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest planArgs) >=> finishCompletion) runBoundWorldCellPlan
-      let slots = if sequential then [(0,PlannedPrologue generation),(1,PlannedBind (generation+1))
-              ,(2,PlannedDeclaration (generation+2)),(3,PlannedBind (generation+3))]
-            else [(0,PlannedPrologue generation),(1,PlannedDeclaration (generation+1)),(2,PlannedBind (generation+2))]
-          question = WorldCellPrepareRequest identity reference recipe Nothing plan (BS.replicate 32 29)
+      let question = WorldCellPrepareRequest identity reference recipe Nothing plan (BS.replicate 32 29)
             generation slots directory (directory </> "prepared.cbor") [] []
       args <- decodeWorldArgs [WorldCellPrepare question]
       (withBoundCompilerRequest (const (pure ())) compiler (admitFixtureRequest args) >=> finishCompletion) $ \request -> do
@@ -4538,32 +4620,18 @@ worldCanonicalOriginalReuse = withTiming $ withScratch $ \work ->
           Right completed -> do
             unless (length completed == length slots) (fail "canonical World fixture lost its ordered stages")
             let work = map preparedCompilationPhasePreparationWork completed
-            unless (sum (map passiveCanonicalObservations work) > 0
-                && all ((== 0) . passivePhasePreparations) work
-                && sum (map checkedPhasePreparations work) > 0
-                && sum (map makePhasePreparations work) > 0)
-              (fail ("passive canonical observations entered frontend preparation or fresh work vanished: " ++ show work))
-            when sequential $ do
-              mapM_ (createDirectoryIfMissing True . (directory </>)) ["first-facts","second-facts"]
-              first <- readCertificateCodecFacts (directory </> "first-facts")
-                (directory </> "stage-1" </> "certified-products.cbor")
-              second <- readCertificateCodecFacts (directory </> "second-facts")
-                (directory </> "stage-2" </> "certified-products.cbor")
-              let firstGroups = [groups | ("main","CanonicalPartial",groups) <- codecCertificateModules first]
-                  laterOwners = [(unit,name) | (unit,name,_) <- codecCertificateModules second]
-                  priorEdges = [(ordinal,binder) | CodecSourceOwner "main" "CanonicalPartial" Nothing ordinal binder
-                    <- codecCertificateOwners second]
-              unless (not (null firstGroups) && ("main","CanonicalPartialConsumer") `elem` laterOwners
-                  && ("main","CanonicalPartial") `notElem` laterOwners
-                  && any (\(ordinal,binder) -> ordinal `elem` concat firstGroups
-                    && symbolOccurrence binder == "partial") priorEdges)
-                (fail "sequential World history did not consume its prior exact native source owner")
-              putStrLn "sequential native seals: retained Partial at stage1, distinct Consumer at stage2, exact prior Source edge"
-            rows <- forM [0..length slots-1] $ \ordinal ->
-              readUnofferedModuleProducts (directory </> ("stage-" ++ show ordinal)) >>=
-                selectedRows ["CanonicalPartial","CanonicalPartialConsumer","FreshCanonicalBridge"] . map snd
+                expected = case slots of
+                  [(_,PlannedBind _)] -> work == [PhasePreparationWork
+                    { passiveCandidateObservations=0, passiveCanonicalObservations=2
+                    , checkedPhasePreparations=1, makePhasePreparations=0, passivePhasePreparations=0 }]
+                  _ -> sum (map passiveCanonicalObservations work) > 0
+                    && all ((== 0) . passivePhasePreparations) work
+                    && sum (map checkedPhasePreparations work) > 0
+                    && sum (map makePhasePreparations work) > 0
+            unless expected (fail (directory ++ " unexpected canonical preparation: " ++ show work))
+            products <- readProducts directory
             mapM_ (commitPreparedWorldDependencies request) completed
-            pure (Right (Map.unionsWith (++) rows))
+            pure (Right products)
 
 -- Reuse the genuine compiled HMI Names and admitted World associations. The
 -- framed peer supplies observations only; it cannot issue executable products.
@@ -4927,8 +4995,10 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
   generatedRoot <- lookupEnv "TIDEPOOL_TEST_EFFECTS_DIR" >>= maybe
     (fail "missing declared generated effects source resource") pure
   generated <- captureWorldSourceFiles generatedRoot generatedRoot
+  -- A source-only dependency gives the checked phase two consecutive
+  -- memo hits without adding an executable edge to the selected groups.
   let support = BS8.unlines
-        ["module Selection where"
+        ["module Selection where","import SelectionEvidence ()"
         ,"{-# NOINLINE supportLeaf #-}", "supportLeaf :: Bool -> Bool", "supportLeaf x = not x"
         ,"{-# NOINLINE independent #-}", "independent :: Bool -> Bool", "independent x = x"
         ,"{-# NOINLINE supportEntry #-}", "supportEntry :: Bool -> Bool"
@@ -4942,7 +5012,7 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
         ,"__tidepool_cell_check :: Eff '[] ()"
         ,"__tidepool_cell_check = do { {{CELL_BODY}} ; pure () }"]
   (packet,_) <- writeWorldCellAdmissionPacketWithSources handles work producer profile parcel
-    (("Selection.hs",support):generated)
+    (("Selection.hs",support):("SelectionEvidence.hs","module SelectionEvidence where\n"):generated)
   facts <- newExactInputOwner >>= \owner -> readWorldInputsWithOwner owner packet
   let identity = worldInputsIdentity facts
   directory <- canonicalizePath work
@@ -4976,8 +5046,14 @@ worldSelectedHomeSupport = withCapturedWorldContext $ \handles work producer pro
                     _ -> fail (label ++ " lacks its unique support owner")
                 hits = "original_raw_cache_hits"
                 projected = "original_support_new_groups"
-            forM requests $ \(label,statements,expectedHits,newGroups) -> do
-              (result,counts,diagnostics) <- captureDiagnosticsWithCounters [(hits,1),(projected,1)] (issue label statements)
+                roster = "checked_memo_roster_reuses"
+            forM (zip [0 :: Int ..] requests) $ \(index,(label,statements,expectedHits,newGroups)) -> do
+              (result,counts,diagnostics) <- captureDiagnosticsWithCounters
+                [(hits,1),(projected,1),(roster,1)] (issue label statements)
+              case capturedDiagnosticCounterValues counts roster of
+                Just [0] | index == 0 -> pure ()
+                Just [n] | index > 0 && n > 0 -> pure ()
+                other -> fail ("unexpected checked HOME roster reuse for " ++ label ++ ": " ++ show other)
               -- Each recipe has a new scaffold. Only the support owner
               -- can hit, and it must satisfy the entire current demand.
               unless (capturedDiagnosticCounterValues counts hits == Just [expectedHits]

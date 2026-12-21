@@ -48,7 +48,7 @@ import GHC.Core.TyCo.Subst (substTyWith)
 import GHC.Core.Coercion
   ( Role(Nominal, Representational), mkSymCo, mkUnbranchedAxInstCo )
 import GHC.Core.Utils (mkCast)
-import GHC.Data.FastString (fsLit)
+import GHC.Data.FastString (LexicalFastString(..), fsLit, mkFastString)
 import GHC.Types.Unique.Supply (UniqSupply, initUs, mkSplitUniqSupply, takeUniqFromSupply)
 import GHC.Core.Type
   ( mkTyConApp, splitTyConApp_maybe
@@ -64,7 +64,7 @@ import GHC.Types.TyThing (TyThing (..))
 import GHC.Iface.Type (ShowForAllFlag (..), ShowHowMuch (..), ShowSub (..))
 import GHC.Types.Literal (LitNumType (..), Literal (..))
 import GHC.Types.Name (Name, isSystemName, nameModule_maybe, nameOccName, nameUnique)
-import GHC.Types.Name.Occurrence (OccName, mkTcOcc, mkVarOcc, occNameString)
+import GHC.Types.Name.Occurrence (OccName, mkTcOcc, mkVarOcc, occNameFS, occNameString)
 import GHC.Types.Id (Id, idName, mkSysLocal)
 import GHC.Types.Var (varType)
 import GHC.Utils.Fingerprint (Fingerprint)
@@ -908,19 +908,44 @@ resolvePreparedInterfaceSiblings env = resolvePreparedSiblingIds
   , nameModule_maybe (idName binder) == Just owner
   ]
 
+-- The schema matches spelling across namespaces and units. Keep the actual
+-- first Id so that consumers can still verify its defining unit.
+type VerbSpelling = (LexicalFastString, ModuleName)
+
+schemaSpelling :: String -> String -> VerbSpelling
+schemaSpelling owner occurrence = (LexicalFastString (mkFastString occurrence), mkModuleName owner)
+
+nameSpelling :: Name -> Maybe VerbSpelling
+nameSpelling name = do
+  owner <- nameModule_maybe name
+  pure (LexicalFastString (occNameFS (nameOccName name)), moduleName owner)
+
+surfaceVerbs :: Map VerbSpelling VerbSpec
+surfaceVerbs = Map.fromListWith (flip const)
+  [(schemaSpelling (vsModule spec) (vsName spec), spec) | spec <- sitedVerbs]
+
+siblingKeys :: [(VerbSpelling, String)]
+siblingKeys =
+  [(schemaSpelling (vsSitedModule spec) (vsSitedName spec), verbKey spec) | spec <- sitedVerbs]
+
+siblingSpellings :: Set.Set VerbSpelling
+siblingSpellings = Set.fromList (map fst siblingKeys)
+
 resolvePreparedSiblingIds :: [Id] -> Map String Id
 resolvePreparedSiblingIds identifiers = Map.fromList
-  [ (verbKey spec, binder)
-  | spec <- sitedVerbs
-  , binder : _ <- [filter (isSibling spec) identifiers]
-  ]
+  -- Replay schema order for shared siblings and repeated surface keys.
+  [(key, binder) | (spelling, key) <- siblingKeys, Just binder <- [Map.lookup spelling found]]
   where
-    isSibling spec binder =
-      occNameString (nameOccName (idName binder)) == vsSitedName spec
-        && not (isSystemName (idName binder))
-        && case nameModule_maybe (idName binder) of
-          Just modul -> moduleNameString (moduleName modul) == vsSitedModule spec
-          Nothing -> False
+    found = collect siblingSpellings Map.empty identifiers
+    collect missing seen _ | Set.null missing = seen
+    collect _ seen [] = seen
+    collect missing seen (binder : rest)
+      | not (isSystemName name)
+      , Just spelling <- nameSpelling name
+      , Set.member spelling missing =
+          collect (Set.delete spelling missing) (Map.insert spelling binder seen) rest
+      | otherwise = collect missing seen rest
+      where name = idName binder
 
 -- | Before simplification SOURCE capture still sees surface markers. Elaborating
 -- a site preserves its supplied type/evidence/value arguments and introduces
@@ -955,13 +980,7 @@ lookupPreparedVerb :: Id -> Maybe VerbSpec
 lookupPreparedVerb = lookupPreparedVerbName . idName
 
 lookupPreparedVerbName :: Name -> Maybe VerbSpec
-lookupPreparedVerbName name = find matches sitedVerbs
-  where
-    matches spec =
-      occNameString (nameOccName name) == vsName spec
-        && case nameModule_maybe name of
-          Just modul -> moduleNameString (moduleName modul) == vsModule spec
-          Nothing -> False
+lookupPreparedVerbName name = nameSpelling name >>= (`Map.lookup` surfaceVerbs)
 
 siteType :: Bool -> Type -> SiteType
 siteType listAnswer ty = SiteType rendered

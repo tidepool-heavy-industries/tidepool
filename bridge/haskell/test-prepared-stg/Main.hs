@@ -12,7 +12,7 @@ import Data.Either (isLeft)
 import Data.Foldable (toList)
 import Data.IntMap.Strict qualified as IntMap
 import Data.IORef (modifyIORef')
-import Data.List (isInfixOf, nub, sort, foldl')
+import Data.List (find, isInfixOf, nub, sort, foldl')
 import Data.String (fromString)
 import Data.Set qualified as Set
 import Data.Text qualified as Text
@@ -28,7 +28,7 @@ import GHC.Unit.Module.ModDetails (ModDetails(..))
 import GHC.Unit.Module.Env (extendModuleEnv)
 import GHC.Types.TypeEnv (emptyTypeEnv, plusTypeEnv)
 import GHC.Builtin.Types (boolTy)
-import GHC.Core (Expr(..), bindersOf, bindersOfBinds, flattenBinds)
+import GHC.Core (Bind(Rec), Expr(..), bindersOf, bindersOfBinds, flattenBinds)
 import GHC.Core.DataCon (dataConName, dataConRepArgTys)
 import GHC.Core.DataCon qualified as DC
 import GHC.Core.TyCon (PromDataConInfo(NoPromInfo))
@@ -38,19 +38,21 @@ import GHC.Core.Coercion (mkNomReflCo)
 import GHC.Builtin.Types.Prim (wordPrimTy)
 import GHC.Core.FVs (exprSomeFreeVarsList)
 import GHC.Core.TyCo.Rep (Scaled(..), Type(TyConApp, CastTy))
-import GHC.Types.Id (idName, idType)
+import GHC.Types.Id (idName, idType, mkVanillaGlobal)
 import GHC.Types.Var (varName, varUnique)
 import GHC.Types.Unique.Set (elementOfUniqSet)
-import GHC.Types.Name (nameOccName, setNameUnique)
+import GHC.Types.Name (isSystemName, mkExternalName, mkSystemName, nameModule_maybe, nameOccName, setNameUnique)
 import GHC.Types.Unique (mkUnique, getKey)
-import GHC.Types.Name.Occurrence (occNameString)
+import GHC.Types.Name.Occurrence (mkTcOcc, mkVarOcc, occNameString)
+import GHC.Types.SrcLoc (noSrcSpan)
 import GHC.Types.Id.Make (nospecId)
 import GHC.Types.RepType (typePrimRep_maybe)
 import GHC.Core.TyCo.Compare (eqType)
 import Tidepool.PreparedSites qualified as Sites
 import Tidepool.SiteClassifier
   ( SiteFailure(..), classifySiteOccurrence, isNospecVar, stripNospecSpine )
-import GHC.Unit.Types (moduleName)
+import GHC.Unit.Module (mkModule)
+import GHC.Unit.Types (moduleName, stringToUnit)
 import System.Directory
   ( copyFile, createDirectory, createDirectoryIfMissing, getTemporaryDirectory, makeAbsolute, removeFile, removePathForcibly )
 import System.IO (openTempFile, hClose)
@@ -79,7 +81,7 @@ import Tidepool.ExactScope (readExactScope, scopeCanonicalInterfaces, CanonicalI
 import Tidepool.HomeProducts.Internal (withCompilerInterfaceViews, materializeCapturedInterfaceView, registerBackedInterface)
 import Tidepool.Test.GenuineCandidate (FixtureCompilerInput(..), captureCompilerFixture, writeGenuineMetadataScope)
 import Tidepool.FatIface.Internal (issueOwnerInterfaceContext)
-import GHC.Unit.Module.ModIface (mi_iface_hash, mi_final_exts, mi_module)
+import GHC.Unit.Module.ModIface (mi_module)
 import Tidepool.FatIface qualified as Outline
 import Tidepool.FatIface
   ( OwnerInterfaceContext, ownerInterfaceLocation, ownerInterfaceTyCons, ownerInterfaceEntries, newOwnerInterfaceCache, cacheOwnerInterface )
@@ -89,7 +91,7 @@ import qualified Tidepool.ExecutionSchema as Schema
 import qualified Tidepool.TypePolicy as TypePolicy
 import Tidepool.EffectSchema
   ( SiteDelivery(..), SiteType(..), SiteWireSource(..), YieldSite(..)
-  , sitedVerbs, vsDelivery, vsName, vsWireSource )
+  , sitedVerbs, verbKey, vsDelivery, vsModule, vsName, vsSitedModule, vsSitedName, vsWireSource )
 import Tidepool.ExecutionEncode (encodeWireProgram, encodeProjectedGroup)
 import Tidepool.ExecutionIR
   ( LiteralInventory(..), PreparedFact(..), PreparedInventory(..), PreparedSupport(..), inventoryPreparedModule
@@ -1224,6 +1226,7 @@ tests = testGroup "prepared-stg-pipeline"
   , testCase "original prepared pipeline and compiler authority" fullMain
   , testCase "native declaration opacity and scoped GHC reuse" $
       withCaseScratch "native-opacity" verifyNativeBoundary
+  , testCase "prepared verb and sibling spelling preserves first match" verifyPreparedVerbSpelling
   , testCase "ordered alternatives preserve first match and fallback" verifyOrderedAlternatives
   , testCase "projection interning and constructor conflicts" $
       withCaseScratch "projection-interning" verifyProjectionInterning
@@ -1232,6 +1235,41 @@ tests = testGroup "prepared-stg-pipeline"
   , testCase "original product catalogue" $
       withCaseScratch "original-product-catalogue" verifyOriginalProductCatalogue
   ]
+
+-- Compare the indexed lookups with the original schema-order string searches.
+verifyPreparedVerbSpelling :: IO ()
+verifyPreparedVerbSpelling = do
+  let samples tag ownerOf occurrenceOf = concat
+        [ let owner = ownerOf spec
+              occurrence = occurrenceOf spec
+              external offset unit modName occ = mkVanillaGlobal
+                (mkExternalName (mkUnique tag (4 * index + offset))
+                  (mkModule (stringToUnit unit) (mkModuleName modName)) occ noSrcSpan) boolTy
+          in [ mkVanillaGlobal (mkSystemName (mkUnique tag (4 * index)) (mkVarOcc occurrence)) boolTy
+             , external 1 "main" "Unrelated" (mkVarOcc occurrence)
+             , external 2 "foreign" owner (mkTcOcc occurrence)
+             , external 3 "main" owner (mkVarOcc occurrence)
+             ]
+        | (index, spec) <- zip [1..] sitedVerbs ]
+      siblings = samples 's' vsSitedModule vsSitedName
+      surfaces = samples 'v' vsModule vsName
+      matches owner occurrence binder =
+        let name = idName binder
+        in occNameString (nameOccName name) == occurrence
+          && fmap (moduleNameString . moduleName) (nameModule_maybe name) == Just owner
+      sibling spec binder = not (isSystemName (idName binder))
+        && matches (vsSitedModule spec) (vsSitedName spec) binder
+      expected identifiers = Map.fromList
+        [(verbKey spec, binder) | spec <- sitedVerbs, Just binder <- [find (sibling spec) identifiers]]
+      group identifiers = Rec [(binder, Var binder) | binder <- identifiers]
+  forM_ [[], take 7 siblings, siblings, reverse siblings] $ \identifiers ->
+    assert (resolvePreparedSiblings [group identifiers] == expected identifiers)
+      "sibling selection changed with module, namespace or unit collisions"
+  forM_ (surfaces ++ siblings) $ \binder ->
+    assert (lookupPreparedVerb binder == find (\spec -> matches (vsModule spec) (vsName spec) binder) sitedVerbs)
+      "surface verb lookup disagreed with the defining module and occurrence"
+  assert (resolvePreparedSiblings (group siblings : error "forced tail after all siblings") == expected siblings)
+    "complete sibling lookup changed the selected binders"
 
 -- Every control starts from actual GHC finalized output. The recovered body
 -- cache receives its defining location/type context from that same output.
@@ -1353,8 +1391,8 @@ verifyTypedPreparationCacheLifetime dir = do
     mapM_ (\name -> do
         let recovered = input name
             iface = hm_iface (finalizedHomeModInfo (finalizedFixtureOwner name cold))
-        context <- issueOwnerInterfaceContext (recoveredModule recovered) (mi_iface_hash (mi_final_exts iface)) iface
-          (recoveredLocation recovered) (recoveredTyCons recovered) (recoveredEntries recovered) Nothing
+        context <- issueOwnerInterfaceContext iface (recoveredLocation recovered) Nothing $ \_ ->
+          pure (recoveredTyCons recovered, recoveredEntries recovered)
         cacheOwnerInterface owners (recoveredModule recovered) context)
       ["TypedPreparationPlain", "TypedPreparationOwner"]
     request <- newPreparedBodyPreparer env owners bodies

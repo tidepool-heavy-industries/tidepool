@@ -13,7 +13,7 @@ import GHC.Core.TyCon (TyCon)
 import GHC.Types.Name (Name)
 import GHC.Types.Var (Id)
 import GHC.Unit.Types (Module)
-import GHC.Unit.Module.ModIface (ModIface, mi_extra_decls)
+import GHC.Unit.Module.ModIface (ModIface, mi_module, mi_iface_hash, mi_final_exts, mi_extra_decls, set_mi_extra_decls)
 import GHC.Iface.Recomp.Binary (computeFingerprint, putNameLiterally)
 import GHC.Unit.Module.Location (ModLocation)
 import GHC.Utils.Fingerprint (Fingerprint)
@@ -45,14 +45,21 @@ data OwnerInterfaceContext = OwnerInterfaceContext
   , ownerInterfaceEntries :: Map.Map Name Id
   }
 
-issueOwnerInterfaceContext :: Module -> Fingerprint -> ModIface -> ModLocation -> [TyCon]
-  -> Map.Map Name Id -> Maybe ArtifactBytes -> IO OwnerInterfaceContext
-issueOwnerInterfaceContext owner fingerprint iface location tycons entries capturedBytes = do
-  identity <- newUnique
+-- Typechecking can retain its input through lazy declarations. Give it the
+-- same interface as the cache and fingerprint package Core on the original.
+issueOwnerInterfaceContext :: ModIface -> ModLocation -> Maybe ArtifactBytes
+  -> (ModIface -> IO ([TyCon], Map.Map Name Id)) -> IO OwnerInterfaceContext
+issueOwnerInterfaceContext iface location capturedBytes loadDetails = do
+  defining <- case capturedBytes of
+    Nothing -> pure iface
+    Just _ -> evaluate (set_mi_extra_decls Nothing iface)
+  (tycons, entries) <- loadDetails defining
   core <- case capturedBytes of
     Nothing -> pure Nothing
     Just _ -> traverse (computeFingerprint putNameLiterally) (mi_extra_decls iface)
-  pure (OwnerInterfaceContext identity (owner,fingerprint) iface location capturedBytes core tycons entries)
+  identity <- newUnique
+  let version = (mi_module defining, mi_iface_hash (mi_final_exts defining))
+  pure (OwnerInterfaceContext identity version defining location capturedBytes core tycons entries)
 
 data Entry value = Cached value | Loading (MVar (Maybe value))
 data Selection value = UseCached value | AwaitLoad (MVar (Maybe value)) | StartLoad (MVar (Maybe value))

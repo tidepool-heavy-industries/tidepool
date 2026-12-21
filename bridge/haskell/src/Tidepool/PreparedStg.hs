@@ -8,7 +8,7 @@
 module Tidepool.PreparedStg
   ( PreparedModule, PreparedCoverage(..)
   , pmModule, pmIdentityResolver, pmCoverage, pmHasOriginalRoster, pmBindings, pmOriginalTopNames, pmStableTopSpellings, pmTagSigs, pmSitedSiblings, pmYieldSites, pmPreparedSites, pmTypeGraph, pmSiteRejections, pmRequestSiteTyCon
-  , preparedBindingGroups, filterPreparedBindings, preparedRejectsIntrinsic, preparedUsesSiteAuthority, preparedExpectedEntry
+  , preparedBindingGroups, filterPreparedBindings, emptyPreparedBindingView, preparedRejectsIntrinsic, preparedUsesSiteAuthority, preparedExpectedEntry
   , prepareModule, PreparedModuleTask, acquirePreparedModule, runPreparedModuleTask
   , PreparedSiteEnvironment, resolvePreparedSiteEnvironment, preparedSiteDependenciesMatch, preparedSiteDependenciesEquivalent
   , acquirePreparedModuleWithSiteEnvironment, prepareModuleWithSiteEnvironment
@@ -90,7 +90,7 @@ import GHC.Unit.Types (Module, moduleUnit)
 import GHC.Unit.Module.Location
   ( ModLocation, pattern ModLocation
   , ml_hs_file, ml_hi_file, ml_dyn_hi_file, ml_obj_file, ml_dyn_obj_file, ml_hie_file )
-import GHC.Unit.Module.ModIface (ModIface, mi_iface_hash, mi_final_exts)
+import GHC.Unit.Module.ModIface (ModIface)
 import GHC.Unit.Module.ModDetails (md_types)
 import GHC.Unit.Module.ModGuts (CgGuts(..))
 import GHC.Types.TypeEnv (typeEnvTyCons, typeEnvIds)
@@ -173,6 +173,9 @@ pmRequestSiteTyCon = preparedRequestSiteTyCon
 -- | Projection can select existing groups; it cannot introduce bodies or sites.
 filterPreparedBindings :: ((CgStgTopBinding, IdSet) -> Bool) -> PreparedModule -> PreparedModule
 filterPreparedBindings keep prepared = bindingView prepared (filter keep (preparedBindings prepared))
+
+emptyPreparedBindingView :: PreparedModule -> PreparedModule
+emptyPreparedBindingView prepared = bindingView prepared []
 
 bindingView :: PreparedModule -> [(CgStgTopBinding, IdSet)] -> PreparedModule
 bindingView prepared items = prepared { preparedRoster = BindingView, preparedBindings = items }
@@ -1230,13 +1233,11 @@ acquireRecoveredContext hscEnv ownerCache owner = do
         Left (ExactInterfaceReadFailure reason) ->
           pure (Left (RecoveredModuleInterfaceFailure owner reason))
         Right (iface, location, capturedBytes) -> do
-          details <- trySynchronous (loadDefiningDetails hscEnv iface)
-          case details of
+          issued <- trySynchronous (Shared.issueOwnerInterfaceContext iface location capturedBytes
+            (loadDefiningDetails hscEnv))
+          case issued of
             Left reason -> pure (Left (RecoveredModuleInterfaceFailure owner reason))
-            Right (tycons, entries) -> do
-              hit <- Shared.issueOwnerInterfaceContext owner (mi_iface_hash (mi_final_exts iface))
-                iface location tycons (Map.fromList [(varName identifier,identifier) | identifier <- entries])
-                capturedBytes
+            Right hit -> do
               cacheOwnerInterface ownerCache owner hit
               pure (Right hit)
   where
@@ -1246,14 +1247,15 @@ acquireRecoveredContext hscEnv ownerCache owner = do
     logicalHomeLocation = let label = "<captured-home>/" ++ showSDocUnsafe (ppr owner) in ModLocation
       { ml_hs_file = Nothing, ml_hi_file = label, ml_dyn_hi_file = label
       , ml_obj_file = label, ml_dyn_obj_file = label, ml_hie_file = label }
-    loadDefiningDetails :: HscEnv -> ModIface -> IO ([TyCon], [Id])
+    loadDefiningDetails :: HscEnv -> ModIface -> IO ([TyCon], Map Name Id)
     loadDefiningDetails env iface = do
       let doc = text "Tidepool recovered defining interface"
       -- Executable entry metadata belongs to the defining interface, even
       -- when an -O0 caller intentionally ignores optimization pragmas.
       let definingEnv = env { hsc_dflags = gopt_unset (hsc_dflags env) Opt_IgnoreInterfacePragmas }
       details <- initIfaceCheck doc definingEnv (typecheckIface iface)
-      pure (typeEnvTyCons (md_types details), typeEnvIds (md_types details))
+      let types = md_types details
+      pure (typeEnvTyCons types, Map.fromList [(varName identifier,identifier) | identifier <- typeEnvIds types])
 
 trySynchronous :: IO a -> IO (Either String a)
 trySynchronous action = do

@@ -734,11 +734,13 @@ single frontend issuer. Unavailable reasons are `no-fresh-originals`,
 `incomplete-source-evidence`, `unsupported-source-recipe` and
 `unavailable-source-root`.
 
-Native product origins are `fresh`, `cached`, or `retained-core`. The last is
-exact-request-only: actual projected home globals demand complete native
-preparation from the original admitted canonical interface/Core pair. It keeps
-that original certificate, source identity, package imports and dependency
-seals; it grants neither current source selection nor a source execution recipe.
+Native product origins are `fresh`, `cached`, or `retained-core`. Retained
+Core is prepared from the original admitted canonical interface/Core pair.
+A standalone World executable can select the reached groups of a canonical
+support owner. Prior-stage and exact-input recovery require whole products.
+The retained owner keeps its original certificate, source identity, package
+imports and dependency seals. It grants neither current source selection nor
+a source execution recipe.
 Its module row seals the original certificate in the dependency-witness field.
 The product field seals the ordinary aggregate or the live stage manifest
 according to the issuing variant. Each contextual module version uses the

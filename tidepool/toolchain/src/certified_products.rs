@@ -5465,7 +5465,7 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn validate_selected_support_origin(
+fn validate_selected_fresh_support(
     accepted: &CertifiedModuleReceipt,
     evidence: &DependencyEvidence,
     root: &crate::declaration_join::ExactModuleIdentity,
@@ -5484,6 +5484,36 @@ fn validate_selected_support_origin(
         return Err(CertificationError::Mismatch(
             "selected World support origin",
         ));
+    }
+    Ok(())
+}
+
+fn validate_retained_support_promotion(
+    canonical: &CertifiedModuleInterface,
+    accepted: &CertifiedModuleReceipt,
+    producer: [u8; 32],
+    inherited_seals: &BTreeMap<(String, String), [u8; 32]>,
+    framed: &FramedModuleProduct,
+    package_imports: &[u8],
+    selected_root: Option<&crate::declaration_join::ExactModuleIdentity>,
+) -> CertResult<()> {
+    // Retained Core has no current source row. Its inherited canonical
+    // certificate must authenticate the promotion even for a body-cache hit.
+    canonical.validate_native_promotion(
+        accepted,
+        producer,
+        inherited_seals,
+        &framed.interface,
+        package_imports,
+    )?;
+    if framed.coverage() == ModuleProductCoverage::Selected {
+        let root =
+            selected_root.ok_or(CertificationError::Mismatch("selected World support root"))?;
+        if accepted.unit == root.unit && accepted.module == root.module {
+            return Err(CertificationError::Mismatch(
+                "selected World support origin",
+            ));
+        }
     }
     Ok(())
 }
@@ -15264,6 +15294,12 @@ fn certify_products_with_support(
                     ));
                 }
                 let framed = matching_product(parsed_fresh, &key.0, &key.1)?;
+                if framed.coverage() == ModuleProductCoverage::Selected {
+                    let root = selected_root
+                        .as_ref()
+                        .ok_or(CertificationError::Mismatch("selected World support root"))?;
+                    validate_selected_fresh_support(accepted, final_evidence, root)?;
+                }
                 let product = framed.product();
                 let module_bytes = framed.framing();
                 let source_sha = ready_source_sha(final_evidence, &key.0, &key.1)?;
@@ -15446,12 +15482,14 @@ fn certify_products_with_support(
                 let package_bytes = fresh_package_imports
                     .get(&key)
                     .ok_or(CertificationError::Mismatch("retained package imports"))?;
-                canonical.validate_native_promotion(
+                validate_retained_support_promotion(
+                    canonical,
                     accepted,
                     producer_sha256,
                     &retained_seals,
-                    &product.interface,
+                    framed,
                     package_bytes,
+                    selected_root.as_ref(),
                 )?;
                 let source_sha = canonical.source_sha256();
                 // Local source edges are validated before assigning stable
@@ -15472,12 +15510,6 @@ fn certify_products_with_support(
                 )
             }
         };
-        if coverage == ModuleProductCoverage::Selected {
-            let root = selected_root
-                .as_ref()
-                .ok_or(CertificationError::Mismatch("selected World support root"))?;
-            validate_selected_support_origin(accepted, final_evidence, root)?;
-        }
         let owner = CachedHomeOwner {
             unit: key.0.clone(),
             module: key.1.clone(),
@@ -18831,6 +18863,18 @@ pub(crate) mod tests {
         receipt_bytes(&packet)
     }
 
+    fn fixture_world_body(module: &str, bytes: &[u8]) -> WorldModuleProducts {
+        tidepool_repr::execution_schema::ModuleProductOffer::default()
+            .resolve(
+                &world_module_manifest(&[("fixture", module, bytes)]),
+                &world_module_pack(&[bytes]),
+                &crate::prepared_artifact::production_requirements().unwrap(),
+                Arc::new(InventoryOperation::new(Default::default())),
+                tidepool_repr::execution_schema::ModuleOfferEligibility::FinalStage,
+            )
+            .unwrap()
+    }
+
     pub(crate) fn fixture_slice_product(
         module: &str,
         ordinals: &[u32],
@@ -18846,15 +18890,7 @@ pub(crate) mod tests {
             producer,
         );
         let bytes = selected_singleton(complete.product_bytes());
-        let rows = tidepool_repr::execution_schema::ModuleProductOffer::default()
-            .resolve(
-                &world_module_manifest(&[("fixture", module, &bytes)]),
-                &world_module_pack(&[&bytes]),
-                &crate::prepared_artifact::production_requirements().unwrap(),
-                Arc::new(InventoryOperation::new(Default::default())),
-                tidepool_repr::execution_schema::ModuleOfferEligibility::FinalStage,
-            )
-            .unwrap();
+        let rows = fixture_world_body(module, &bytes);
         let row = &rows.products()[0];
         assert_eq!(row.coverage(), ModuleProductCoverage::Selected);
         let mut witness = decode_home_witness(complete.certification_bytes()).unwrap();
@@ -18907,24 +18943,73 @@ pub(crate) mod tests {
             unit: accepted.unit.clone(),
             module: "Entry".into(),
         };
-        assert!(validate_selected_support_origin(&accepted, &evidence, &root).is_err());
+        assert!(validate_selected_fresh_support(&accepted, &evidence, &root).is_err());
         let path = PathBuf::from("/owned/Fresh.hs");
         evidence.modules[0].source = path.clone();
         evidence.sources[0].path = path;
-        validate_selected_support_origin(&accepted, &evidence, &root).unwrap();
+        validate_selected_fresh_support(&accepted, &evidence, &root).unwrap();
         root.module.clone_from(&accepted.module);
-        assert!(validate_selected_support_origin(&accepted, &evidence, &root).is_err());
+        assert!(validate_selected_fresh_support(&accepted, &evidence, &root).is_err());
         root.module = "Entry".into();
         for origin in [ProductOrigin::RetainedCore, ProductOrigin::Cached] {
             accepted.origin = origin;
-            assert!(validate_selected_support_origin(&accepted, &evidence, &root).is_err());
+            assert!(validate_selected_fresh_support(&accepted, &evidence, &root).is_err());
         }
         accepted.origin = ProductOrigin::Fresh;
         evidence.modules.push(evidence.modules[0].clone());
-        assert!(validate_selected_support_origin(&accepted, &evidence, &root).is_err());
+        assert!(validate_selected_fresh_support(&accepted, &evidence, &root).is_err());
         evidence.modules.truncate(1);
         evidence.modules[0].product = ProductAvailability::InterfaceOnly;
-        assert!(validate_selected_support_origin(&accepted, &evidence, &root).is_err());
+        assert!(validate_selected_fresh_support(&accepted, &evidence, &root).is_err());
+    }
+
+    #[test]
+    fn selected_retained_support_requires_canonical_promotion_and_distinct_root() {
+        let producer = [4; 32];
+        let slice = fixture_slice_product("Retained", &[17], producer);
+        let canonical = slice.module_interface();
+        let rows = fixture_world_body(canonical.module(), slice.product_bytes());
+        let framed = &rows.products()[0];
+        let mut accepted = CertifiedModuleReceipt {
+            origin: ProductOrigin::RetainedCore,
+            unit: canonical.unit().into(),
+            module: canonical.module().into(),
+            module_version: None,
+            source_sha256: canonical.source_sha256(),
+            skinny_iface_sha256: *framed.interface_sha256(),
+            product_sha256: *rows.manifest_sha256(),
+            dependency_witness_sha256: sha(canonical.certificate_bytes()),
+            groups: Arc::from([AcceptedGroup {
+                original_ordinal: 17,
+                globals: vec![],
+                site_metadata: None,
+            }]),
+            interface_requirements: BTreeMap::new(),
+        };
+        let entry = crate::declaration_join::ExactModuleIdentity {
+            unit: accepted.unit.clone(),
+            module: "Entry".into(),
+        };
+        let support = crate::declaration_join::ExactModuleIdentity {
+            unit: accepted.unit.clone(),
+            module: accepted.module.clone(),
+        };
+        let validate = |receipt: &CertifiedModuleReceipt, root| {
+            validate_retained_support_promotion(
+                canonical,
+                receipt,
+                producer,
+                &BTreeMap::new(),
+                framed,
+                slice.package_imports_bytes(),
+                root,
+            )
+        };
+        validate(&accepted, Some(&entry)).unwrap();
+        assert!(validate(&accepted, None).is_err());
+        assert!(validate(&accepted, Some(&support)).is_err());
+        accepted.dependency_witness_sha256[0] ^= 1;
+        assert!(validate(&accepted, Some(&entry)).is_err());
     }
 
     #[test]

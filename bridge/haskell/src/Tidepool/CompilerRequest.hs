@@ -65,7 +65,7 @@ import Tidepool.CompilerProducts
   , CurrentOriginalInventory, preparedCurrentOriginalInventory, preparedProductInventory, currentOriginalBinders
   , currentNativeInventory, currentOriginalHomeIndex
   , currentOriginalGroupMetadata, lookupStageGroupMetadata )
-import Tidepool.StageNativeInventory (TargetOutputRoots(..), targetProjectionScope, targetOriginalBindings, requiredAdmittedOriginalPackageDemand
+import Tidepool.StageNativeInventory (TargetOutputRoots(..), targetProjectionScope, requiredAdmittedOriginalPackageDemand
   , inventoryOriginalBindings, inventoryOriginalBinders, NativeInventoryError(..)
   , OriginalDemandSeed(..), originalExternalPackageGlobals, emptyOriginalExternalDemand)
 import Tidepool.DiagJson (Diag, InputRejection(..), SourceRejection(..))
@@ -80,7 +80,8 @@ import Tidepool.ExecutionProjection
   ( ProjectionContext(..), ProjectionError(..), prepareComponentProjectionWithReachability
   , PreparedCandidate, PreparedPackageProjection, projectSelectedCandidateWithHostBindings, candidateGlobals
   , finalizePreparedCandidate, preparedTopIdentities, preparedModuleProductOutcomes
-  , preparedRootIdentity, PreparedPackageTarget, prepareHomeIndex, prepareHomeSelection, projectPreparedPackageProjection
+  , preparedRootIdentity, PreparedPackageTarget, prepareHomeIndex, prepareHomeSelection, prepareTargetHomeSelection
+  , homeSelectionContext, projectPreparedPackageProjection
   , packageProjectionGlobals, packageProjectionDemandSeeds, attachPreparedPackageDemand
   , packageTargetProgram, packageTargetConstructors, packageTargetGroups, projectedPackageModule, projectedPackageInterfaceSha256, projectedPackageEncoding
   , projectedPackageConstructors, projectedPackageYieldSites
@@ -862,25 +863,28 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
     (preparedModule,firstContext) <- projectionBasis projectionTiming prepared prior retainedGenerations
       firstTarget auxiliaryRoots hostBindings
     let targetModule = pmModule preparedModule
-        contextFor target = firstContext
-          { projectionEntry = (projectionEntry firstContext) {symbolOccurrence = T.pack target} }
-    (homeIndex,productContext,originalBindings,admittedOriginalBinders,
+        entryFor target = (projectionEntry firstContext) {symbolOccurrence = T.pack target}
+    (homeSelection,productContext,admittedOriginalBinders,
       originalGroupMetadata,originalPackageGlobals) <- case intent of
       PortableExecutable -> do
         unless (isNothing exactScope && null candidates && Map.null retainedGenerations
             && null hostBindings) $
           fail "portable output cannot consume retained native or host-binding inputs"
-        pure (prepareHomeIndex modules,Nothing,Map.empty,Set.empty,Map.empty
+        pure (prepareHomeSelection (firstContext {projectionCurrentOriginals = Map.empty})
+          (prepareHomeIndex modules),Nothing,Set.empty,Map.empty
           ,const (Right emptyOriginalExternalDemand))
       NativeOriginals -> do
         let outputRoots = ExecutableOutputRoots (projectionEntry firstContext)
-              (map (projectionEntry . contextFor) (tail targets)) (projectionAuxiliaryRoots firstContext)
+              (map entryFor (tail targets)) (projectionAuxiliaryRoots firstContext)
         (productContext,inventory,admittedOriginalBinders) <- admitCompilationOriginals
           projectionTiming completion prior originalInterfaces outDir firstContext outputRoots
         let stage = currentNativeInventory inventory
-            roots = map (projectionEntry . contextFor) targets
-        (originalBindings, rootAdmission) <- case targetProjectionScope stage outputRoots of
-          Right scope -> pure (targetOriginalBindings scope, Right ())
+            roots = map entryFor targets
+            index = currentOriginalHomeIndex inventory
+        (selection, rootAdmission) <- case targetProjectionScope stage outputRoots of
+          Right scope -> do
+            selected <- prepareTargetHomeSelection timing scope firstContext index
+            pure (selected, Right ())
           Left failure@TargetRootWithoutCurrentGroup{} -> case
               lookup targetModule (preparedModuleProductOutcomes (preparedProductInventory productContext)) of
             Just (Left UnavailableOriginalHomeDependencies{})
@@ -890,15 +894,15 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
               current <- Set.fromList <$> project (preparedTopIdentities [preparedModule])
               unless (all (\root -> Set.member root current && Set.notMember root (inventoryOriginalBinders stage)) roots)
                 (throwIO failure)
-              pure (inventoryOriginalBindings stage, Left failure)
+              let diagnostic = firstContext {projectionCurrentOriginals = inventoryOriginalBindings stage}
+              pure (prepareHomeSelection diagnostic index, Left failure)
             _ -> throwIO failure
           Left failure -> throwIO failure
         let originalPackageGlobals seeds = rootAdmission >>
               requiredAdmittedOriginalPackageDemand stage (Map.keysSet retainedGenerations) seeds
-        pure (currentOriginalHomeIndex inventory,Just productContext,originalBindings,admittedOriginalBinders,
+        pure (selection,Just productContext,admittedOriginalBinders,
           currentOriginalGroupMetadata inventory,originalPackageGlobals)
-    let withOriginals context = context {projectionCurrentOriginals = originalBindings}
-        homeSelection = prepareHomeSelection (withOriginals firstContext) homeIndex
+    let contextFor target = (homeSelectionContext homeSelection) {projectionEntry = entryFor target}
     finalProjections <- newIORef Map.empty
     finalDependencySelections <- newIORef Map.empty
     nativeUseObligations <- newIORef Map.empty
@@ -913,7 +917,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
         demandPackages entry packageRoots recovered = do
           let target = T.unpack (symbolOccurrence entry)
               roots = Set.toAscList (Set.fromList (map preparedRootIdentity packageRoots))
-              context = withOriginals (contextFor target)
+              context = contextFor target
               reachabilityContext = context
                 { projectionAuxiliaryRoots = projectionAuxiliaryRoots context ++ roots }
           requirePreparedRecoveryPublication target recovered
@@ -1040,7 +1044,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
       hscEnv (compilerFatIface recoveryCaches) (compilerOwnerIface recoveryCaches)
       (compilerPreparedBodies recoveryCaches) homeSelection []
     artifacts <- forM targets $ \target -> do
-      let context = withOriginals (contextFor target)
+      let context = contextFor target
       -- The same component ledger closes ordinary dependencies and exact
       -- original-package demand before the final candidate is flattened.
       closed <- measureCompilerTimingPhase projectionTiming Projection $ timePhase timing "prepared_recover" (recover (projectionEntry context))
@@ -1101,7 +1105,7 @@ prepareArtifactsWithProjectionIntent prior project originalInterfaces outDir com
       pure (PreparedArtifact target program bytes (constructors ++ concatMap fst selectedMetadata) sealedSites
         packageTarget terminals)
     finalResults <- forM targets $ \target -> do
-      let entry = projectionEntry (contextFor target)
+      let entry = entryFor target
       final <- readIORef finalProjections >>= maybe
         (fail "closed recovery did not issue its final projection") pure . Map.lookup entry
       pure (target, final)

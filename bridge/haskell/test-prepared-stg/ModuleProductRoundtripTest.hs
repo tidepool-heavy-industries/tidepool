@@ -29,6 +29,7 @@ import GHC.Types.Id (idName)
 import GHC.Types.Name (nameOccName)
 import GHC.Types.Name.Occurrence (occNameString)
 import GHC.Types.Unique (getKey)
+import GHC.Types.Unique.FM (sizeUFM)
 import GHC.Types.Var (varUnique)
 import GHC.Types.Unique.Set (nonDetEltsUniqSet)
 import GHC.Unit.Finder (addHomeModuleToFinder)
@@ -51,7 +52,8 @@ import Tidepool.ExecutionProjection
   , prepareHomeIndex, preparedModuleReachFacts, preparedRootIdentity, projectedGroupWire
   , indexedHomeNames, preparedTopIdentityBindings, preparedSeedUniques
   , projectCachedOriginalWithTops, assembleOriginalHomeIndex
-  , prepareHomeSelection, homeRecoveryBasis, indexedPreparedSeedUniques, admitReachFacts
+  , prepareHomeSelection, prepareTargetHomeSelection, homeRecoveryBasis
+  , PreparedReachability(..), indexedPreparedSeedUniques, admitReachFacts
   , projectPreparedPackageProjection, packageProjectionGlobals, packageProjectionDemandSeeds
   , prepareProjection, projectSelected )
 import Tidepool.ExecutionSchema qualified as Schema
@@ -617,15 +619,38 @@ verifyOriginalProductCatalogue work = do
         { projectedGlobals = filter (not . entersPair) (projectedGlobals body) } }) source predicted
   unless (discrepancies severed == (Set.singleton recursive,Set.empty)) $
     fail ("lost transitive edge escaped detection " ++ show (discrepancies severed))
+  -- The generic recovery graph still contains the rejected sibling. Cutting
+  -- its body must preserve the complete census and the actual reached set.
+  let projectScope selected expectedBodies = do
+        scope <- either (fail . show) pure (Inventory.targetProjectionScope native
+          (Inventory.ExecutableOutputRoots entry [] (projectionAuxiliaryRoots selected)))
+        selection <- prepareTargetHomeSelection False scope selected index
+        let reference = prepareHomeSelection
+              (selected {projectionCurrentOriginals = Inventory.targetOriginalBindings scope}) index
+            close view = let (_,_,base,_) = homeRecoveryBasis view
+              in admitReachFacts (nonDetEltsUniqSet (indexedPreparedSeedUniques selected index)) [] base
+            full = close reference
+            reach = close selection
+            bodies = sizeUFM . topDependencies
+        unless (uniqueKeys (admittedTops reach) == uniqueKeys (admittedTops full)
+            && uniqueKeys (reachedUniques reach) == uniqueKeys (reachedUniques full)
+            && maybe (bodies reach == bodies full)
+                 (\count -> bodies reach == count && count < bodies full) expectedBodies) $
+          fail ("target HOME recovery lost its census, closure or body cut "
+            ++ show (projectionAuxiliaryRoots selected,bodies reach,bodies full))
+        pure (projectPreparedPackageProjection env [] (Schema.symbolOccurrence entry) selection [] [] reach)
+      auxiliary root = targetContext {projectionAuxiliaryRoots = [projectionEntry root]}
+  blocked <- projectScope (auxiliary rejected) Nothing
+  case blocked of
+    Left (RejectedTypedSite _) -> pure ()
+    _ -> fail "target HOME recovery hid a rejected auxiliary"
+  forM_ [(auxiliary absent,1),(withSibling,2)] $ \(selected,count) -> do
+    answer <- projectScope selected (Just count)
+    either (fail . show) (const (pure ())) answer
   forM_ [Nothing, Just 7] $ \generation -> do
     let generations = maybe Map.empty (Map.singleton safe) generation
-        selected = currentContext { projectionRetainedGenerations = generations }
-        selection = prepareHomeSelection selected index
-        (_, _, baseReach, _) = homeRecoveryBasis selection
-        reach = admitReachFacts (nonDetEltsUniqSet (indexedPreparedSeedUniques selected index))
-          [] baseReach
-    projection <- either (fail . show) pure (projectPreparedPackageProjection
-      (prHscEnv (pprPipelineResult result)) [] (Schema.symbolOccurrence entry) selection [] [] reach)
+        selected = targetContext { projectionRetainedGenerations = generations }
+    projection <- projectScope selected (Just 1) >>= either (fail . show) pure
     let seeds = packageProjectionDemandSeeds projection
         safeGenerations = [Schema.globalRequiredGeneration global
           | global <- packageProjectionGlobals projection, Schema.globalIdentity global == safe]

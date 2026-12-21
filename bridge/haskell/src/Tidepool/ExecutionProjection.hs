@@ -9,7 +9,7 @@ module Tidepool.ExecutionProjection
   , projectPreparedTargetWithConstructors
   , ProjectedGroup(..), ProjectedGroupBody(..)
   , projectPreparedModuleGroups, projectPreparedModuleGroupsSelected
-  , PreparedHomeSelection, prepareHomeSelection, homeRecoveryBasis
+  , PreparedHomeSelection, prepareHomeSelection, prepareTargetHomeSelection, homeSelectionContext, homeRecoveryBasis
   , PreparedPackageTarget, PreparedPackageProjection, projectPreparedPackageProjection
   , packageProjectionGlobals, packageProjectionDemandSeeds, attachPreparedPackageDemand
   , packageTargetName, packageTargetProgram, packageTargetConstructors, packageTargetGroups
@@ -89,6 +89,7 @@ import Tidepool.ExactScope (ExactInputOwner, WorldOriginalReference, lookupModul
 import Tidepool.StageNativeInventory
   ( StageNativeInputBasis, HomeModuleProjectionScope, NativeInventoryError(..), basisOriginalBindings
   , homeModuleProjectionScope, homeProjectionKeepsGroup
+  , TargetProjectionScope, targetLocalBinders, targetOriginalBindings
   , OriginalDemandSeed(..), OriginalExternalDemand, originalExternalHomeGroups, originalExternalHomeImports
   , originalExternalPriorHomeGroups, originalExternalHistoricalHomeImports )
 import Tidepool.OriginalProductRoots (PriorHomeGroup)
@@ -133,7 +134,7 @@ import GHC.Types.RepType
 import GHC.Types.Unique.Set (UniqSet, addListToUniqSet, addOneToUniqSet, disjointUniqSets, elementOfUniqSet, emptyUniqSet, mkUniqSet, nonDetEltsUniqSet, unionUniqSets)
 import GHC.Types.Unique (Unique, getKey, getUnique)
 import GHC.Types.Unique.FM
-  (UniqFM, addToUFM, emptyUFM, listToUFM, lookupUFM, plusUFM)
+  (UniqFM, addToUFM, emptyUFM, listToUFM, lookupUFM, lookupUFM_Directly, plusUFM)
 import GHC.Types.Var (Id, varName, varType, varUnique)
 import GHC.Types.Var.Env (VarEnv, emptyVarEnv, extendVarEnv, lookupVarEnv)
 import GHC.Types.Var.Set (dVarSetElems, isEmptyVarSet)
@@ -164,7 +165,7 @@ import Tidepool.PreparedStg
   ( PreparedModule, PreparedCoverage(..), pmModule, pmCoverage, pmHasOriginalRoster, pmBindings
   , ReboundOriginal, reboundOriginalBodies
   , pmIdentityResolver, pmTypeGraph, pmPreparedSites, pmSiteRejections, pmRequestSiteTyCon, pmStableTopSpellings, pmOriginalTopNames
-  , preparedBindingGroups, filterPreparedBindings, preparedRejectsIntrinsic, preparedExpectedEntry
+  , preparedBindingGroups, emptyPreparedBindingView, filterPreparedBindings, preparedRejectsIntrinsic, preparedExpectedEntry
   , PreparedUnit, preparedUnitReferences
   , PreparedComponents, preparedComponentModules, preparedComponentVersion, preparedComponentInterfaceBody )
 import Tidepool.PreparedSites (SiteRejection(..))
@@ -458,6 +459,11 @@ data OriginalProjectionEntry = OriginalProjectionEntry
 -- eligibility, missing groups, or failures. Only a complete projection can
 -- satisfy a subsequent lookup by the native completion worklist.
 type ReboundGroups = Map Word32 ([SymbolIdentity], ProjectedGroupEvidence)
+
+availableGroups :: ReboundGroups -> [SupportGroup]
+availableGroups groups = [(ordinal,binders,Right evidence)
+  | (ordinal,(binders,evidence)) <- Map.toAscList groups]
+
 data OriginalProjectionResult
   = CompleteProjection RawModuleProducts !ModuleTops
   | SiblingProjection !ReboundGroups
@@ -573,6 +579,12 @@ inheritReboundOriginalProjections (OriginalProjectionCache _ target) (OriginalPr
             let accepted = evidence {projectedGroupConstructors=constructors'}
             accepted `seq` pure (ordinal,(binders,accepted))
       group _ = Nothing
+      -- A local selection certifies individual groups. Never transfer its
+      -- detached roster or forward an unconsumed sibling offer.
+      donorGroups (CompleteProjection (RawModuleProducts (OriginalModuleSemantics WholeOriginal issued groups) _) _)
+        | issued == owner = groups
+      donorGroups (SupportProjection saved _) = availableGroups saved
+      donorGroups _ = []
   identity <- evaluate prepared >>= makeStableName
   let incoming = foldr mergeOriginalProjectionAlternatives emptyOrderedAlternatives
         -- Force the donor's lookup inputs before detaching the entry. Lazy
@@ -580,11 +592,10 @@ inheritReboundOriginalProjections (OriginalProjectionCache _ target) (OriginalPr
         [names `seq` symbols `seq` tops `seq` homes `seq` length (projectionAuxiliaryRoots context) `seq`
           singletonOriginalProjection (OriginalProjectionEntry identity names symbols tops context homes True
             (Right ()) (SiblingProjection checked))
-        | OriginalProjectionEntry old names symbols tops context homes True (Right ())
-            (CompleteProjection (RawModuleProducts (OriginalModuleSemantics WholeOriginal issued groups) _) _) <-
-              orderedAlternativeCandidates (hashStableName source) known
-        , old == source, issued == owner
-        , let checked = Map.fromList (mapMaybe group groups), not (Map.null checked)]
+        | OriginalProjectionEntry old names symbols tops context homes True (Right ()) result <-
+            orderedAlternativeCandidates (hashStableName source) known
+        , old == source
+        , let checked = Map.fromList (mapMaybe group (donorGroups result)), not (Map.null checked)]
   if null (pmPreparedSites prepared) then inheritProjectionAlternatives target owner incoming
     else pure 0
 
@@ -931,19 +942,22 @@ beginSupportSelection basis cache@(OriginalProjectionCache _ entries) env interf
       homes = hsc_all_home_unit_ids env
       byBinder groups = Map.fromList
         [(binder,group) | group@(_,binders,_) <- groups, binder <- binders]
-      (saved,index,tops) = case previous of
-        Just (SupportProjection groups roster,symbols) -> (groups,roster,symbols)
-        _ -> (Map.empty,detachModuleTops inputs,projectionInputTopSymbols inputs)
-      reuse = byBinder [(ordinal,binders,Right evidence)
-        | (ordinal,(binders,evidence)) <- Map.toList saved]
+      (saved,index,tops,rebound) = case previous of
+        Just (SupportProjection groups roster,symbols) -> (groups,roster,symbols,False)
+        Just (SiblingProjection groups,symbols) -> (groups,detachModuleTops inputs,symbols,True)
+        _ -> (Map.empty,detachModuleTops inputs,projectionInputTopSymbols inputs,False)
+      reuse = byBinder (availableGroups saved)
       publish groups = do
         let added = Map.difference groups saved
             hit = Map.null added
             raw values token = RawModuleProducts (OriginalModuleSemantics SelectedOriginal owner (Map.elems values)) token
         enabled <- readTimingEnabled
         emitCount enabled "original_support_new_groups" (fromIntegral (Map.size added))
+        when rebound $ emitCount enabled "original_rebound_group_hits"
+          (fromIntegral (Map.size groups - Map.size added))
         observation <- if hit then pure Nothing else newProjectionObservation enabled
-        unless hit $ do
+        -- A fully reused sibling selection still needs a receiver-owned index.
+        when (rebound || not hit) $ do
           _ <- forceRawModuleProducts (raw added observation)
           identity <- evaluate prepared >>= makeStableName
           let !available = Map.union saved (Map.fromList
@@ -1484,31 +1498,70 @@ attachPreparedPackageDemand (PreparedPackageProjection candidate _ attach) deman
   finalized <- finalizePreparedCandidate candidate
   attach finalized demand originals
 
--- A selection cuts only complete imported groups. Their definitions remain
--- admitted for reachability and their modules retain site and identity custody.
--- Mixed recursive groups still pass through the per-member recovery rules.
+-- Preserve all defining uniques and module metadata, including for owners
+-- whose executable view is empty. Only active groups supply recovery facts.
 data PreparedHomeSelection = PreparedHomeSelection
   ProjectionContext PreparedHomeIndex (Set SymbolIdentity) [(PreparedModule, UniqSet Unique)]
+  [(PreparedModule, (Map Word64 [ReferenceFact], [(Id, [Unique])]))]
+
+homeSelectionContext :: PreparedHomeSelection -> ProjectionContext
+homeSelectionContext (PreparedHomeSelection context _ _ _ _) = context
+
+homeSelectionWith :: ProjectionContext -> PreparedHomeIndex
+  -> (PreparedModule -> UniqSet Unique -> PreparedModule) -> PreparedHomeSelection
+homeSelectionWith context index select = PreparedHomeSelection context index
+  (originalImportSymbols context) views facts
+  where
+    views = [(select prepared definitions,definitions)
+      | (prepared,definitions) <- homeModuleDefinitions index]
+    facts = [(prepared,preparedModuleRecoveryFacts context prepared)
+      | (prepared,_) <- views, not (null (pmBindings prepared))]
 
 prepareHomeSelection :: ProjectionContext -> PreparedHomeIndex -> PreparedHomeSelection
-prepareHomeSelection context index = PreparedHomeSelection context index
-  (originalImportSymbols context)
-  [(executableView prepared, definitions) | (prepared,definitions) <- homeModuleDefinitions index]
+prepareHomeSelection context index = homeSelectionWith context index executableView
   where
-    executableView
-      | Map.null (projectionCurrentOriginals context) && Map.null (projectionRetainedGenerations context) = id
-      | otherwise = filterPreparedBindings (keepPreparedTop context . fst)
+    executableView prepared _
+      | Map.null (projectionCurrentOriginals context) && Map.null (projectionRetainedGenerations context) = prepared
+      | otherwise = filterPreparedBindings (keepPreparedTop context . fst) prepared
+
+-- Admitted nonlocal groups are imports. Other available HOME bodies may
+-- have been omitted or rejected, so an auxiliary or dependency that needs
+-- one must still pass through ordinary recovery and its typed diagnostics.
+prepareTargetHomeSelection :: Bool -> TargetProjectionScope -> ProjectionContext
+  -> PreparedHomeIndex -> IO PreparedHomeSelection
+prepareTargetHomeSelection timing scope basis index = do
+  let context = basis {projectionCurrentOriginals = targetOriginalBindings scope}
+      local = targetLocalBinders scope
+      selected = indexedHomeUniques (Set.toList local) index
+      select prepared definitions
+        | disjointUniqSets definitions selected = emptyPreparedBindingView prepared
+        | otherwise = filterPreparedBindings (isLocal . fst) prepared
+      isLocal binding = any ((`elementOfUniqSet` selected) . varUnique) (topBinders binding)
+        && keepPreparedTop context binding
+      narrowed@(PreparedHomeSelection _ _ imported _ facts) = homeSelectionWith context index select
+      uncovered identity = identity `Set.notMember` local && identity `Set.notMember` imported
+        && Map.notMember identity (projectionRetainedGenerations context)
+      fallback = any (\aux -> uncovered aux && any (Map.member aux) (homeSeedIndexes index))
+          (projectionAuxiliaryRoots context)
+        || or [uncovered identity | (_,(_,edges)) <- facts, (_,uses) <- edges, unique <- uses
+              , Just identity <- [lookupUFM_Directly (homeTopIdentities index) unique]]
+      chosen = if fallback then prepareHomeSelection context index else narrowed
+  when timing $ do
+    let PreparedHomeSelection _ _ _ _ active = chosen
+    emitCount timing "prepared_recover_home_groups" (fromIntegral (sum
+      [length (pmBindings prepared) | (prepared,_) <- active]))
+    emitCount timing "prepared_recover_home_owners" (fromIntegral (length active))
+    emitCount timing "prepared_recover_home_scope_fallback" (if fallback then 1 else 0)
+  pure chosen
 
 -- The immutable HOME graph has no reached roots yet. Targets and replacement
 -- rounds start from these same facts, never from a sibling's visited groups.
 homeRecoveryBasis :: PreparedHomeSelection
   -> (ProjectionContext, PreparedHomeIndex, PreparedReachability, PreparedReferenceWorklist)
-homeRecoveryBasis (PreparedHomeSelection context index _ views) =
+homeRecoveryBasis (PreparedHomeSelection context index _ views facts) =
   (context, index, initialReach, initialReferences)
   where
     definitions = foldl' unionUniqSets emptyUniqSet (map snd views)
-    facts = [(prepared,preparedModuleRecoveryFacts context prepared)
-      | (prepared,_) <- views, not (null (pmBindings prepared))]
     initialReach = admitReachFacts [] [edges | (_,(_,edges)) <- facts]
       (emptyPreparedReachability {admittedTops = definitions})
     initialReferences = admitPreparedReferenceUnits
@@ -1522,7 +1575,7 @@ projectPreparedPackageProjection :: HscEnv -> [HostBindingRepresentation] -> Tex
   -> [PreparedComponents] -> [PreparedComponents] -> PreparedReachability
   -> Either ProjectionError PreparedPackageProjection
 projectPreparedPackageProjection env hostBindings targetName
-    (PreparedHomeSelection basis index originalIdentities views) extraHome components reach = do
+    (PreparedHomeSelection basis index originalIdentities views _) extraHome components reach = do
   let context = basis {projectionEntry = (projectionEntry basis) {symbolOccurrence = targetName}}
       recoveredHome = concatMap preparedComponentModules extraHome
       home = indexedHomeModules index ++ recoveredHome
@@ -2114,8 +2167,12 @@ extendHomeIdentities index additions
     incomingSpellings = Map.unions (map pmStableTopSpellings additions)
 
 indexedPreparedSeedUniques :: ProjectionContext -> PreparedHomeIndex -> UniqSet Unique
-indexedPreparedSeedUniques context index = foldl' unionUniqSets emptyUniqSet
-  [ uniques | root <- projectionEntry context : projectionAuxiliaryRoots context
+indexedPreparedSeedUniques context =
+  indexedHomeUniques (projectionEntry context : projectionAuxiliaryRoots context)
+
+indexedHomeUniques :: [SymbolIdentity] -> PreparedHomeIndex -> UniqSet Unique
+indexedHomeUniques roots index = foldl' unionUniqSets emptyUniqSet
+  [ uniques | root <- roots
   , seeds <- homeSeedIndexes index, Just uniques <- [Map.lookup root seeds]
   ]
 

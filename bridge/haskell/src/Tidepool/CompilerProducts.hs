@@ -1124,6 +1124,23 @@ prepareOriginalProductsForRoots roots basis reuse cache collector executor sourc
   prepareOriginalProductsUsingCollectorWithReuse roots basis collector (Just cache) executor reuse sourceInputs
     (case sourceInputs of Just (WorldStageInputs _ _ _ _ _ acquired _) -> acquired; Nothing -> Map.empty)
 
+-- Recovery may produce the same finalized representation from distinct
+-- owners. Keep the acquisition route until the worklist chooses coverage.
+data SupportSource
+  = DeferredSupport
+  | CanonicalSupport !AdmittedFinalizedOriginal
+  | PriorOrExactSupport !AdmittedFinalizedOriginal
+
+supportFinalization :: SupportSource -> Maybe AdmittedFinalizedOriginal
+supportFinalization DeferredSupport = Nothing
+supportFinalization (CanonicalSupport original) = Just original
+supportFinalization (PriorOrExactSupport original) = Just original
+
+selectableSupport :: SupportSource -> Bool
+selectableSupport DeferredSupport = True
+selectableSupport CanonicalSupport{} = True
+selectableSupport PriorOrExactSupport{} = False
+
 -- The coordinator owns incorporation and demand discovery. Workers publish
 -- only immutable raw leaves through the existing projection cache. This driver
 -- lives for one compiler result; completed body/raw nodes live in its universe.
@@ -1207,7 +1224,7 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
   attemptedRef <- newIORef Set.empty
   knownRef <- newIORef external
   -- A later stage in the same submission can still require new exports
-  -- from an earlier owner. Only slice fresh support for a standalone item.
+  -- from an earlier owner. Only slice support for a standalone item.
   standalone <- case sourceInputs of
     Nothing -> pure False
     Just inputs -> withPreparedWorldStageInputs inputs $ \_ facts prior ->
@@ -1238,13 +1255,14 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
         case local of
           Just (observation,run) -> do
             emitCount timing "world.cell.deferred_source_acquisitions" 1
-            pure (Just (Nothing,observation,run))
+            pure (Just (DeferredSupport,observation,run))
           Nothing -> do
-            recovered <- case lookupCanonical owner of
-              Just _ -> canonicalPreparer siblings owner
-              Nothing -> acquirePrior siblings owner producer missing
+            let (source,acquire) = case lookupCanonical owner of
+                  Just _ -> (CanonicalSupport,canonicalPreparer siblings owner)
+                  Nothing -> (PriorOrExactSupport,acquirePrior siblings owner producer missing)
+            recovered <- acquire
             pure (fmap (\(original,observation,task) ->
-              (Just original,observation,do
+              (source original,observation,do
                 prepared <- runPreparedModuleTask task
                 pure (prepared,pure ()))) recovered)
       acquirePrior siblings owner producer missing = do
@@ -1373,10 +1391,10 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
           -- prepared hit avoids decoding and lowering, not validation work.
           case original of
             Nothing -> report OriginalRecovery ReuseMiss Absent version (Just 0)
-            Just (retained,observation,_) -> do
+            Just (source,observation,_) -> do
               let hit = observation == PreparedBodyReused
                   disabled = observation == PreparedBodyDisabled
-              when (isJust retained) $ do
+              when (isJust (supportFinalization source)) $ do
                 report OriginalRecovery ReuseWork Recovery version Nothing
                 -- A prepared hit also retained its decoded canonical original.
                 when (hit || disabled) (report OriginalRecovery ReuseHit Matched version Nothing)
@@ -1390,31 +1408,29 @@ newOriginalProductWorklist pipelineBasis completedRaw cache executor reuse env e
                   PreparedBodyMiss -> Recovery) version (if hit then Just 0 else Nothing)
           pure (fmap (\value -> (owner,value)) original)
         admitted <- readIORef admittedRef
-        let originals = Map.mapMaybe (\(original,_,_) -> original) acquired
+        let originals = Map.mapMaybe (\(source,_,_) -> supportFinalization source) acquired
             allAdmitted = Map.union admitted originals
             selected = Map.union interfaces (Map.fromList
               [(moduleName owner,hm_iface (finalizedHomeModInfo (admittedOriginalModule original)))
                 | (owner,original) <- Map.toAscList allAdmitted])
         modifyIORef' admittedRef (Map.union originals)
-        let tasks = [(owner,task) | (owner,(_,_,task)) <- Map.toAscList acquired]
+        let tasks = Map.toAscList acquired
         modifyIORef' reuseRef (\(hits,lowered) ->
           (hits + fromIntegral (length [() | (_,PreparedBodyReused,_) <- Map.elems acquired]),
            lowered + fromIntegral (length [() | (_,observation,_) <- Map.elems acquired, observation /= PreparedBodyReused])))
         _ <- runCompilerTasksWithAttempt executor
-          (\attempt (owner,task) -> do
+          (\attempt (owner,(source,observation,task)) -> do
             let versionStamp = case ownerVersion selected owner of
                   Just (ReuseModule _ _ _ stamp) -> Just stamp
                   _ -> Nothing
             (original,remember) <- timeTaskDetailPhase timing "prepared_graph" "prepared_stg_task_service"
               reuse (Just attempt) (TaskOwner owner versionStamp Nothing WholeModuleTask)
               task
-            case Map.lookup owner acquired of
-              Just (_,observation,_) | observation /= PreparedBodyReused ->
-                report PreparedBody ReuseWork
-                  (if observation == PreparedBodyDisabled then CacheDisabled else Recovery)
-                  (ownerVersion selected owner) Nothing
-              _ -> pure ()
-            selection <- if standalone && Map.notMember owner allAdmitted
+            unless (observation == PreparedBodyReused) $
+              report PreparedBody ReuseWork
+                (if observation == PreparedBodyDisabled then CacheDisabled else Recovery)
+                (ownerVersion selected owner) Nothing
+            selection <- if standalone && selectableSupport source && Map.notMember owner admitted
               then beginSupportSelection basis completedRaw env selected context original
               else pure Nothing
             row <- case selection of

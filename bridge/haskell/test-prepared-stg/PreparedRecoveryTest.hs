@@ -18,7 +18,7 @@ import Data.List (stripPrefix)
 import Data.List.NonEmpty qualified as NE
 import Data.ByteString qualified as BS
 import Tidepool.CborEncode (encodeMetadata)
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef, modifyIORef')
 import System.Mem.StableName (makeStableName)
 import System.Mem (performGC)
@@ -43,6 +43,7 @@ import GHC.Core.TyCo.Rep (scaledThing)
 import GHC.Core.TyCon (tyConDataCons, tyConName)
 import GHC.Types.TypeEnv (typeEnvTyCons)
 import GHC.Unit.Module.ModDetails (md_types)
+import GHC.Unit.Module.ModIface (mi_extra_decls)
 import GHC.Unit.Home.ModInfo (HomeModInfo(..))
 import GHC.Iface.Binary (writeBinIface, TraceBinIFace(..), CompressionIFace(..))
 import GHC.Iface.Load (readIface)
@@ -93,7 +94,7 @@ import Tidepool.FatIface
   ( newFatIfaceCache, newOwnerInterfaceCache, lookupFatIfaceComponents
   , FatIfaceComponentLookup(..), fatSelectionComponents
   , readPackageInterface, readCapturedDefiningInterface, lookupFatIfaceExact, FatIfaceLookup(..), FatIfaceMissing(..)
-  , OwnerInterfaceContext, copyOwnerInterfaceCache, lookupOwnerInterface, cacheOwnerInterface
+  , OwnerInterfaceContext, ownerInterfaceModIface, copyOwnerInterfaceCache, lookupOwnerInterface, cacheOwnerInterface
   , selectOwnerInterfaceCaches, evictOwnerInterfaceMatching, sameOwnerInterfaceContext
   , freezeOwnerInterfaceCache, restrictOwnerInterfaceSnapshot, thawOwnerInterfaceCache )
 import Tidepool.PreparedRecovery
@@ -2182,13 +2183,17 @@ verifyRecoveryPublication env context modules original = do
       -- A custom mutable finder location is captured, not forbidden or reread
       -- by the decoder. Its source path remains provenance, never the temp copy.
       BS.writeFile path originalBytes
-      (_, capturedLocation, capturedBody) <- readCapturedDefiningInterface broken owner
+      (originalIface, capturedLocation, capturedBody) <- readCapturedDefiningInterface broken owner
         >>= either (fail . show) pure
       assert (ml_hi_file capturedLocation == path && artifactSha256 capturedBody == shaHex originalBytes)
         "captured package interface did not preserve its actual bytes and defining location"
       capturedOwners <- newOwnerInterfaceCache
       held <- capturePreparedPackageInterfaces broken capturedOwners
         [(owner, Just (artifactDigestBytes capturedBody))] >>= either (fail . show) pure
+      cached <- lookupOwnerInterface capturedOwners owner >>= maybe
+        (fail "captured package has no cached defining context") pure
+      assert (isJust (mi_extra_decls originalIface) && isNothing (mi_extra_decls (ownerInterfaceModIface cached)))
+        "expected executable Core only in the original package interface"
       BS.writeFile path "not-a-ghc-interface"
       repeated <- capturePreparedPackageInterfaces broken capturedOwners
         [(owner, Just (artifactDigestBytes capturedBody))] >>= either (fail . show) pure

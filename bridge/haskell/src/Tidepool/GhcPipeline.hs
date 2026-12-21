@@ -83,6 +83,7 @@ import GHC.Driver.Pipeline.Execute (runPhase)
 import GHC.Driver.Pipeline.Phases (TPhase(..), PhaseHook(..))
 import GHC.Driver.Hooks (Hooks, hscCompileCoreExprHook, hscFrontendHook, runPhaseHook, runMetaHook)
 import GHC.Data.StringBuffer (stringToStringBuffer, hGetStringBuffer)
+import GHC.Data.OsPath (unsafeEncodeUtf)
 import qualified GHC.Data.StringBuffer as Buffer
 import qualified GHC.Data.Maybe as MaybeErr
 import GHC.Driver.Backend (backendGeneratesCode, backendWritesFiles, backendCanReuseLoadedCode)
@@ -115,14 +116,15 @@ import GHC.Iface.Recomp (MaybeValidated(..), checkOldIface)
 import GHC.Unit.Finder (initFinderCache)
 import GHC.Unit.Module.ModIface (set_mi_extra_decls, mi_iface_hash)
 import GHC.Unit.Module.Deps (imp_mods)
-import GHC.Unit.Finder (FindResult(..), findImportedModule)
+import GHC.Unit.Finder (FindResult(..), findImportedModule, mkHomeModLocation)
+import GHC.Driver.Config.Finder (initFinderOpts)
 import Codec.CBOR.Encoding qualified as WorldEncoding
 import Codec.CBOR.Write (toStrictByteString)
 import GHC.Iface.Tidy (mkBootModDetailsTc)
 import GHC.Types.SourceFile (HscSource(..))
-import GHC.Types.Error (MessageClass(..), mkLocMessage, getMessages, mkMessages, errMsgDiagnostic, errMsgSeverity, unionMessages)
+import GHC.Types.Error (MessageClass(..), mkLocMessage, getMessages, mkMessages, isEmptyMessages, errMsgDiagnostic, errMsgSeverity, unionMessages)
 import GHC.Types.SourceError (SourceError, srcErrorMessages, throwErrors)
-import GHC.Parser.Header (getImports)
+import GHC.Parser.Header (getImports, getOptions)
 import GHC.Parser.Lexer (pExtsBitmap)
 import GHC.Driver.Config.Parser (initParserOpts)
 import GHC.Driver.Errors.Types (GhcMessage(..))
@@ -150,7 +152,7 @@ import GHC.Unit.Env (UnitEnv(..))
 import GHC.Unit.Types (unitString, unitIdString, stringToUnit, toUnitId, GenWithIsBoot(..), IsBootInterface(..))
 import GHC.Data.Graph.Directed (flattenSCCs)
 import GHC.Driver.Session
-  ( updOptLevel, gopt_set, gopt_unset, xopt
+  ( updOptLevel, gopt_set, gopt_unset, xopt, parseDynamicFilePragma, setUnsafeGlobalDynFlags
   , WarningFlag
       ( Opt_WarnMissingFields
       , Opt_WarnIncompletePatterns
@@ -2318,8 +2320,17 @@ data WorldHomeSource = WorldHomeSource Int FilePath FilePath BS.ByteString
 data WorldHeaderInput = WorldHeaderInput !Module !Word64 !Bool deriving Eq
 data WorldSourceHeader = WorldSourceHeader !WorldHeaderInput
   ![(RawPkgQual, Located ModuleName)] ![(RawPkgQual, Located ModuleName)]
+  !(Maybe WorldPhysicalHeader)
+-- Physical spans precede the logical parser-coordinate rewrite. GHC owns
+-- both sets of spans. The two ordered import lists are checked at admission.
+data WorldPhysicalHeader = WorldPhysicalHeader !WorldDependencyPolicy !Fingerprint !Bool
+  ![SrcSpan] ![SrcSpan] ![Located String]
 type WorldHeaderTable = IORef (Map.Map FilePath WorldSourceHeader)
 data WorldSourceHeaders = WorldSourceHeaders !(Map.Map FilePath WorldHomeSource) !WorldHeaderTable
+  !(Maybe WorldPhysicalSweep)
+-- Per-operation FileArgs observations distinguish GHC's own cache hits
+-- from fallback, including warnings that must be re-issued on every load.
+data WorldPhysicalSweep = WorldPhysicalSweep !WorldDependencyPolicy ![FilePath] !(IORef (Map.Map FilePath Bool))
 
 data WorldMaterialization = WorldMaterialization FilePath FilePath [FilePath]
   (Map.Map ModuleName WorldHomeSource) (Map.Map FilePath WorldHomeSource) (Set.Set String) !Integer !Int WorldBackingLease !WorldHeaderTable
@@ -2331,7 +2342,7 @@ type WorldModuleVersions = Map.Map Module (Map.Map MemoSelectionKey (Map.Map Mem
 -- This policy is issued only by the fixed world-cell route. The worker instance
 -- owns the boot flags; captured source bytes own module-local OPTIONS pragmas.
 -- Public-module metadata never issues this policy or completed dependency rows.
-data WorldDependencyPolicy = WorldDependencyPolicy BS.ByteString BS.ByteString BS.ByteString BS.ByteString
+data WorldDependencyPolicy = WorldDependencyPolicy !BS.ByteString !BS.ByteString !BS.ByteString !BS.ByteString
   deriving (Eq)
 newtype WorldCanonicalRecovery = WorldCanonicalRecovery (Map.Map OriginalVersion HomeRecoverySlice)
 
@@ -2934,6 +2945,65 @@ materializeWorldSourcesWithRelease release parent sources hints publish = mask $
       headers <- newIORef Map.empty
       evaluate (WorldMaterialization directory products (map fst roots) names paths hints copiedBytes nodes lease headers)
 
+worldHeaderBytes :: WorldSourceInputBasis -> FilePath -> Maybe BS.ByteString
+worldHeaderBytes basis physical = do
+  let WorldSourceHeaders paths _ _ = wsibSourceHeaders basis
+  WorldHomeSource ordinal relative _ _ <- Map.lookup physical paths
+  root <- listToMaybe (drop ordinal (worldSourceRoots (worldInputsSources (wsibFacts basis))))
+  Map.lookup relative (worldSourceFiles root)
+
+-- FileArgs already admitted these exact bytes. Only replay warning-free
+-- LANGUAGE flags, never arbitrary file options. Keep neither DynFlags nor
+-- GHC's post-downsweep codegen and temporary output overrides.
+physicalHeader :: WorldDependencyPolicy -> DynFlags -> ModSummary -> Buffer.StringBuffer
+  -> FilePath -> Maybe WorldPhysicalHeader
+physicalHeader policy flags summary buffer physical = do
+  guard (ms_hsc_src summary == HsSrcFile && takeExtension physical == ".hs"
+    && ms_hspp_file summary == physical && ms_hs_hash summary == Buffer.fingerprintStringBuffer buffer)
+  let (messages,options) = getOptions (initParserOpts flags) buffer physical
+  guard (isEmptyMessages messages && all (isPrefixOf "-X" . unLoc) options)
+  let spans = force . map (getLoc . snd)
+  pure $! WorldPhysicalHeader policy (ms_hs_hash summary) (ms_ghc_prim_import summary)
+    (spans (ms_srcimps summary)) (spans (ms_textual_imps summary)) (force options)
+
+-- GHC 9.12 re-runs Finder, checks exclusions and hashes each reached file
+-- before accepting an old summary by (unit,path). It refreshes timestamps but
+-- keeps the offered location and flags. Build both in this attempt and let
+-- depanal derive all graph edges and any backend overrides from scratch.
+offerPhysicalHeaders :: WorldSourceInputBasis -> WorldPhysicalSweep -> Ghc ()
+offerPhysicalHeaders basis (WorldPhysicalSweep policy roots _) = do
+  env <- getSession
+  let flags = hsc_dflags env
+      WorldSourceHeaders _ table _ = wsibSourceHeaders basis
+      resolve span' (qualifier,L _ name) = (renameRawPkgQual (hsc_unit_env env) name qualifier,L span' name)
+      offer (physical,WorldSourceHeader key@(WorldHeaderInput owner _ _) sources ordinary
+          (Just (WorldPhysicalHeader issued fingerprint prim srcSpans ordinarySpans options)))
+        | issued == policy, moduleUnit owner == homeUnitAsUnit (hsc_home_unit env)
+        , Just bytes <- worldHeaderBytes basis physical = do
+            let name = moduleName owner
+                location = mkHomeModLocation (initFinderOpts flags) name (unsafeEncodeUtf physical)
+                local = flags {dumpPrefix=dropExtension physical ++ "."}
+            (effective,unhandled,messages) <- parseDynamicFilePragma local options
+            let current = WorldHeaderInput owner (pExtsBitmap (initParserOpts effective))
+                  (xopt LangExt.ImplicitPrelude effective)
+            pure $ do
+              guard (null unhandled && isEmptyMessages messages && current == key
+                && ml_hs_file location == Just physical)
+              pure (ModuleNode [] ModSummary
+                {ms_mod=owner,ms_hsc_src=HsSrcFile,ms_location=location,ms_hs_hash=fingerprint
+                ,ms_obj_date=Nothing,ms_dyn_obj_date=Nothing,ms_iface_date=Nothing,ms_hie_date=Nothing
+                ,ms_srcimps=zipWith resolve srcSpans sources,ms_textual_imps=zipWith resolve ordinarySpans ordinary
+                ,ms_ghc_prim_import=prim,ms_parsed_mod=Nothing,ms_hspp_file=physical
+                ,ms_hspp_opts=effective,ms_hspp_buf=Just (Buffer.stringBufferFromByteString bytes)})
+      offer _ = pure Nothing
+  when (null (mgModSummaries' (hsc_mod_graph env)) && importPaths flags == roots
+      && isNothing (workingDirectory flags) && not (gopt Opt_ForceRecomp flags)
+      && not (enableTimeStats flags) && isNothing (ghcHeapSize flags)) $ do
+    headers <- liftIO (readIORef table)
+    -- parseDynamicFilePragma also sets GHC's global diagnostic flags.
+    seeds <- liftIO (mapM offer (Map.toList headers) `finally` setUnsafeGlobalDynFlags flags)
+    setSession env {hsc_mod_graph=mkModuleGraph (catMaybes seeds)}
+
 -- Parser coordinates enter generated error literals and therefore GHC's nominal
 -- type fingerprints. Fresh HOME parsing starts at unit/module-based coordinates,
 -- independently of physical custody and ordered search roots.
@@ -2965,22 +3035,19 @@ stabilizeSourceLocations timing captured basis graph = do
             headerInput = WorldHeaderInput owner (pExtsBitmap parserOptions) preludeEnabled
             table = do
               selected <- basis
-              let WorldSourceHeaders paths headers = wsibSourceHeaders selected
-              WorldHomeSource ordinal relative _ _ <- Map.lookup physical paths
-              root <- listToMaybe (drop ordinal (worldSourceRoots (worldInputsSources (wsibFacts selected))))
-              bytes <- Map.lookup relative (worldSourceFiles root)
+              bytes <- worldHeaderBytes selected physical
               -- Check the actual parser input, including preprocessing effects.
               -- This view is consumed here and never stored in the table.
               if Buffer.cur buffer == 0
                   && BSI.fromForeignPtr (Buffer.buf buffer) 0 (Buffer.len buffer) == bytes
-                then Just headers else Nothing
+                then Just (wsibSourceHeaders selected) else Nothing
             counter event = emitCount timing ("world.cell.source_headers_" ++ event ++ "."
               ++ unitString (moduleUnit owner) ++ ":" ++ moduleNameString (moduleName owner)) 1
         prior <- liftIO $ case table of
           Nothing -> pure Nothing
-          Just headers -> Map.lookup physical <$> readIORef headers
+          Just (WorldSourceHeaders _ headers _) -> Map.lookup physical <$> readIORef headers
         (sourceImports, ordinaryImports, parsedName, reused) <- case prior of
-          Just (WorldSourceHeader previous sources ordinary) | previous == headerInput ->
+          Just (WorldSourceHeader previous sources ordinary _) | previous == headerInput ->
             pure (sources, ordinary, moduleName owner, True)
           _ -> do
             (sources, ordinary, _, name) <- liftIO
@@ -2998,9 +3065,20 @@ stabilizeSourceLocations timing captured basis graph = do
             && sameEdges (ms_textual_imps summary) ordinary) $
           liftIO (throwIO (ExecutionSourceIncomplete
             (unitString (moduleUnit owner),moduleNameString (moduleName owner))))
-        liftIO $ forM_ table $ \headers -> if reused then counter "reused" else do
-          modifyIORef' headers (Map.insert physical (WorldSourceHeader headerInput sourceImports ordinaryImports))
-          counter "parsed"
+        liftIO $ forM_ table $ \(WorldSourceHeaders _ headers sweep) -> do
+          counter (if reused then "reused" else "parsed")
+          let publish seed = modifyIORef' headers (Map.insert physical
+                (WorldSourceHeader headerInput sourceImports ordinaryImports seed))
+          case sweep of
+            Nothing -> unless reused (publish Nothing)
+            Just (WorldPhysicalSweep policy _ observations) -> do
+              observed <- Map.lookup physical <$> readIORef observations
+              case observed of
+                Nothing | reused -> counter "physical_reused"
+                Just clean -> do
+                  counter "preprocessed"
+                  publish (if clean then physicalHeader policy (hsc_dflags environment) summary buffer physical else Nothing)
+                Nothing -> unless reused (publish Nothing)
         pure (ModuleNode edges summary
           {ms_hspp_file=logical,ms_hspp_buf=Just buffer,ms_parsed_mod=Nothing
           ,ms_srcimps=sources,ms_textual_imps=ordinary})
@@ -3670,6 +3748,11 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         WorldCellSource _ _ (WorldCellPrefix _ _ _ previous _ _ _ _) _ _ _ -> previous
         WorldObservationSource {} -> Nothing
   dependencies <- liftIO (beginHeldWorldDependencyAttempt timing universe world privateDependencies)
+  physicalSweep <- case operation of
+    WorldCellSource {} -> do
+      let WorldDependencyAttempt _ _ policy _ _ _ _ _ _ _ _ _ = dependencies
+      Just . WorldPhysicalSweep policy roots <$> liftIO (newIORef Map.empty)
+    WorldObservationSource {} -> pure Nothing
   identity <- liftIO newTimingRequestIdentity
   start <- monotonicTime
   resources <- beginResourceTiming timing
@@ -3693,7 +3776,7 @@ runHeldWorldSource guard producer universe baseEnv timing attempt
         , pvWorldOperand=operand
         , pvWorldSources=Just WorldSourceInputBasis
             {wsibOwner=universeOriginalInputs universe,wsibFacts=facts,wsibReceipt=importsRef
-            ,wsibSourceHeaders=WorldSourceHeaders paths headers
+            ,wsibSourceHeaders=WorldSourceHeaders paths headers physicalSweep
             ,wsibDemand=parsedDemand,wsibAccumulated=accumulated,wsibImports=importBasis
             ,wsibPrefix=prefixImports,wsibDeclarations=verifiedDeclarations,wsibIntents=capturedRequests
             ,wsibHydratedImports=importHydrated}
@@ -6557,11 +6640,17 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
     -- before any shared package interface is demanded. Package unfoldings and
     -- home type identities remain available without an EPS flush.
     previous <- getSession
-    physicalGraph <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ withSourcePreprocessing (checksPublicModule selection || pvWorldOnly variant) path (Just warnRef) $
-      depanalSourceModules (pvDownsweepExcludes variant)
+    let headerBasis = if sourceReuseDisabled then Nothing else pvWorldSources variant
+        physicalSweep = do
+          basis <- headerBasis
+          let WorldSourceHeaders _ _ sweep = wsibSourceHeaders basis
+          (,) basis <$> sweep
+    physicalGraph <- timeDetailPhase timing "ghc_setup" "source_downsweep" $ do
+      forM_ physicalSweep (uncurry offerPhysicalHeaders)
+      withSourcePreprocessing (checksPublicModule selection || pvWorldOnly variant) path (Just warnRef)
+        (snd <$> physicalSweep) (depanalSourceModules (pvDownsweepExcludes variant))
     modGraphDownsweep <- timeDetailPhase timing "ghc_setup" "source_locations" $
-      stabilizeSourceLocations timing (pvCapturedSourcePaths variant)
-        (if sourceReuseDisabled then Nothing else pvWorldSources variant) physicalGraph
+      stabilizeSourceLocations timing (pvCapturedSourcePaths variant) headerBasis physicalGraph
     targetOwner <- liftIO (targetModuleFor modGraphDownsweep path)
     targetSummary <- case [summary | ModuleNode _ summary <- mgModSummaries' modGraphDownsweep
         , ms_mod summary == targetOwner, ms_hsc_src summary == HsSrcFile] of
@@ -8531,35 +8620,58 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
                 output <- liftIO $ evaluate (ModuleOutput (ms_mod summary) bindingFacts)
                 pure (LoadedModule summary facts output (ReusedCanonical admitted))
           let interfaceUses = zipWith homeInterfaceUse summaries (homeInterfaceConsumers summaries)
-          (observations, results, preparedModules, mReachable) <- case bodyTier of
-            OptimizeEveryModule -> do
-              finalizedObservations <- forM (zip summaries interfaceUses) $ \(modSum, interfaceUse) -> do
-                let name = ms_mod_name modSum
-                case Map.lookup name acceptedCandidates of
+              -- In a bare World cell, checked support has no lexical or operand
+              -- transition. Without a boot knot the per-summary direct imports
+              -- cannot change HOME selection either. Keep this proof local to
+              -- one run of already published memo hits after both load barriers.
+              shareCheckedRoster :: Bool
+              shareCheckedRoster = case pepRegime plan of
+                WorldPhaseEnvironment world
+                  | WorldCellSource _ _ (WorldCellPrefix _ EmptyPrefixHomes graph _ _ _ _ _) _ _ _ <- wmpOperation world ->
+                      null (mgModSummaries' graph)
+                      && null (worldImportEntries (wmpImportBasis world))
+                      && null (hydratedInterfaceProducts (hydratedExactInputs (wmpImportHydrated world)))
+                      && isNothing (wmpOperand world)
+                      && Set.null observedBootNodes && Set.null plannedBootNodes
+                      && Set.null sourceDependentOwners
+                _ -> False
+              observeFinalized (settled,reuses,previous) (modSum,interfaceUse) = do
+                let next observation = pure (False,reuses,observation:previous)
+                case Map.lookup (ms_mod_name modSum) acceptedCandidates of
                   Just candidate -> do
                     observation <- observeCandidate modSum candidate
-                    recordExecutableValidity modSum True
-                    pure observation
+                    case bodyTier of
+                      OptimizeEveryModule -> recordExecutableValidity modSum True
+                      OptimizeCoreReachable -> pure ()
+                    next observation
                   Nothing | Just canonical <- canonicalOriginalFor modSum ->
-                    observeCanonical modSum canonical
+                    observeCanonical modSum canonical >>= next
                   Nothing -> do
-                    -- Memo completion consumes Make's current HOME, including
-                    -- retied SOURCE knots. Only passive retained observations
-                    -- can bypass this frontend phase preparation.
-                    beforeModule CheckedModuleFrontend modSum
+                    let published = shareCheckedRoster && ms_mod_name modSum /= targetName
+                          && ms_mod modSum `Map.member` cachedOnly
+                        reuse = settled && published
+                    unless reuse (beforeModule CheckedModuleFrontend modSum)
                     cached <- lookupValidMemo modSum
                     case cached of
                       Just entry | interfaceReady interfaceUse modSum entry -> do
                         recordValidity modSum True
-                        rememberFinalized (payloadLoaded modSum (gmePayload entry))
+                        -- cachedOnly was installed before the first checked
+                        -- phase. A hit reads its unchanged payload and HPT.
+                        unless published (rememberFinalized (payloadLoaded modSum (gmePayload entry)))
                         when (needsPreparedInterface interfaceUse) $
                           requireLoadedMemoHome modSum entry
-                        pure (CachedObservation modSum entry)
+                        pure (published,if reuse then reuses + 1 else reuses,CachedObservation modSum entry:previous)
                       _ -> do
+                        when reuse (beforeModule CheckedModuleFrontend modSum)
                         recordValidity modSum False
                         loaded <- finalizeCurrent interfaceUse modSum
                         rememberFinalized loaded
-                        pure (LoadedObservation loaded)
+                        next (LoadedObservation loaded)
+          (_,rosterReuses,reversedObservations) <- foldM observeFinalized (False,0,[]) (zip summaries interfaceUses)
+          liftIO (emitCount timing "checked_memo_roster_reuses" rosterReuses)
+          let finalizedObservations = reverse reversedObservations
+          (observations, results, preparedModules, mReachable) <- case bodyTier of
+            OptimizeEveryModule -> do
               (siteEnvironment,preparedNormallyReusable,preparedReusable,observations') <- acquirePreparationEnvironment finalizedObservations
               tasks <- case preparation of
                 CheckOnly -> pure []
@@ -8612,34 +8724,6 @@ runCompileCycle selection cycleState retained incarnation timing requestIdentity
               pure (observations', [output | (Just output, _) <- pairs],
                     [prepared | (_, Just prepared) <- pairs], Nothing)
             OptimizeCoreReachable -> do
-              -- Install every valid finalized owner before checking any later
-              -- importer. Reference facts select STG only after this pass;
-              -- unprepared owners retain their same interface/Core pair.
-              finalizedObservations <- forM (zip summaries interfaceUses) $ \(modSum, interfaceUse) -> do
-                case Map.lookup (ms_mod_name modSum) acceptedCandidates of
-                  Just candidate -> observeCandidate modSum candidate
-                  Nothing | Just canonical <- canonicalOriginalFor modSum ->
-                    observeCanonical modSum canonical
-                  Nothing -> do
-                    -- Memo completion consumes Make's current HOME, including
-                    -- retied SOURCE knots. Only passive retained observations
-                    -- can bypass this frontend phase preparation.
-                    beforeModule CheckedModuleFrontend modSum
-                    cached <- lookupValidMemo modSum
-                    case cached of
-                      Just entry
-                        | interfaceReady interfaceUse modSum entry -> do
-                        let loaded = payloadLoaded modSum (gmePayload entry)
-                        recordValidity modSum True
-                        rememberFinalized loaded
-                        when (needsPreparedInterface interfaceUse) $
-                          requireLoadedMemoHome modSum entry
-                        pure (CachedObservation modSum entry)
-                      _ -> do
-                        recordValidity modSum False
-                        loaded <- finalizeCurrent interfaceUse modSum
-                        rememberFinalized loaded
-                        pure (LoadedObservation loaded)
               -- Sibling identities precede lowering even for native cycles.
               (siteEnvironment,preparedNormallyReusable,preparedReusable,observations') <- acquirePreparationEnvironment finalizedObservations
               facts <- liftIO (mapM observationFacts observations')
@@ -11614,8 +11698,8 @@ withCycleHooks action = reifyGhc $ \session -> bracket
 -- GHC's summary walk reaches this phase hook for every actually demanded
 -- source. FileArgs parses the module's real LANGUAGE/OPTIONS before either
 -- preprocessing phase can run; a frontend-only check would be too late.
-withSourcePreprocessing :: Bool -> FilePath -> Maybe (IORef [(String,Diag)]) -> Ghc a -> Ghc a
-withSourcePreprocessing enabled path warnings action
+withSourcePreprocessing :: Bool -> FilePath -> Maybe (IORef [(String,Diag)]) -> Maybe WorldPhysicalSweep -> Ghc a -> Ghc a
+withSourcePreprocessing enabled path warnings sweep action
   | not enabled && isNothing warnings = action
   | otherwise = reifyGhc $ \session -> do
       targetInputs <- newIORef (Set.singleton path)
@@ -11657,6 +11741,9 @@ withSourcePreprocessing enabled path warnings action
               when enabled (requireWorldHeaderPolicy WorldBeforeFileArguments source admitted (hsc_dflags sourceEnv))
               result@(effective,parserWarnings,flagWarnings) <- delegate phase
               when enabled (requireWorldHeaderPolicy WorldAfterFileArguments source admitted effective)
+              forM_ sweep $ \(WorldPhysicalSweep _ _ observations) ->
+                modifyIORef' observations (Map.insert source
+                  (isEmptyMessages parserWarnings && isEmptyMessages flagWarnings))
               selected <- Set.member source <$> readIORef targetInputs
               let messages = unionMessages (GhcPsMessage <$> parserWarnings) (GhcDriverMessage <$> flagWarnings)
                   visible = mkMessages (listToBag [message | message <- toList (getMessages messages)
@@ -12113,7 +12200,7 @@ validateCanonicalSourceInputsWithViews interfaceViews
   -- only canonical roots here: its session/operand imports belong to the
   -- operation-local view, not to the canonical SOURCE closure.
   setTargets (if worldOnly then targets else hsc_targets initial ++ targets)
-  physicalGraph <- withSourcePreprocessing worldOnly "<canonical source qualification>" Nothing (depanalSourceModules excluded)
+  physicalGraph <- withSourcePreprocessing worldOnly "<canonical source qualification>" Nothing Nothing (depanalSourceModules excluded)
   let capturedPaths = if worldOnly then Set.fromList
         [physical | ModuleNode _ summary <- mgModSummaries' sourceGraph
           , Just physical <- [ml_hs_file (ms_location summary)]] else Set.empty

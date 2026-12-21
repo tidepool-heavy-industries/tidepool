@@ -61,12 +61,24 @@ supply a subsequent offer. Ordinary archives retain their self-contained
 TPMOD1 inventory. [World row resolution](../tidepool/repr/src/execution_schema/world_modules.rs)
 owns transfer validation and accounting.
 
-A standalone executable item keeps its whole scaffold. Each fresh support
-module contributes the original STG groups reached through lowered globals.
+A standalone executable item keeps its whole scaffold. Fresh support and
+support recovered from the admitted canonical interface and Core contribute
+the original STG groups reached through lowered globals.
 The worklist follows new edges until it has visited every reachable group.
 It keeps recursive groups intact and assigns ordinals before filtering.
-Retained generations terminate the walk. Imported and recovered owners,
-declarations and multi-item cells keep their existing coverage rules.
+Retained generations terminate the walk. Prior-stage and exact-input
+recovery still require whole products, as do declarations and multi-item
+cells.
+
+Package recovery takes its local HOME groups from the same target selection.
+It keeps the full defining identities and module context. Admitted nonlocal
+groups are imports. If an auxiliary root or local edge needs a HOME binder
+outside that partition, ordinary recovery supplies the diagnostic or body.
+
+A bounded World file offer may retain a parsed package body with its pinned
+envelope. The receiver charges the original parse work and checks its own
+interface, dependency and use witnesses. Neither an equal allocation nor a
+digest alone can reuse the parse. No new witness crosses the wire.
 
 Admission resolves each newly projected input against the issuing selection.
 A stored input keeps its generation, World reference, source group or package
@@ -85,8 +97,10 @@ selection and each live closure keeps its issued references.
 The matched worker and host use **TPSLICE 1** for a selected support
 singleton. It has the TPMOD 1 row layout with a distinct header and a
 nonempty ordered list of TPGRP 2 bodies. The manifest digest covers that
-header. The reader checks the single executable stage, issuing source and
-fresh support owner even on an offered body hit. A selected row can grant
+header. Even on an offered body hit the reader requires a single executable
+stage and a support owner distinct from its root. Fresh rows require unique
+source evidence. Retained Core requires the inherited canonical certificate,
+producer, package imports and dependency seals. A selected row can grant
 individual groups through a checked closure. It cannot establish complete
 coverage, even after recovery or when it lists every available group.
 Ordinary inventories and candidate admission continue to require TPMOD.
