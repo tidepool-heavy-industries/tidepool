@@ -696,13 +696,13 @@ worldDependencyEvidenceHistory = withScratch $ \scratch -> do
   issued <- issueSelection first domain mempty (Just before)
   (_,combinedCharge,_) <- moduleRowRetention owner
   selectedBytes <- BS.readFile (selectionFile first)
-  unless (issued == (selectionReceipt domain,[(selectionFile first,(digest selectionBody,Nothing))])
+  unless (issued == (selectionReceipt domain,[(selectionFile first,(SHA.hash selectionBody,Nothing))])
       && selectedBytes == selectionBody && combinedCharge > baseCharge + toInteger selectionSize)
     (fail "selected evidence lost claims, ordered slots, output seal or independent retention charge")
   forM_ [domain,SHA.hash "another domain"] $ \scope -> do
     held <- issueSelection second scope selectionOffer (Just after)
     written <- doesFileExist (selectionFile second)
-    unless (held == (selectionReceipt scope,[(selectionFile second,(digest selectionBody,Just selectionSize))])
+    unless (held == (selectionReceipt scope,[(selectionFile second,(SHA.hash selectionBody,Just selectionSize))])
         && not written) (fail "relocated selection rematerialized an offer or lost its current domain")
   let incomplete = (selectedOriginalEvidence after) {dependencySelectionComplete=False}
       outside = moved {dependencyCacheSafe=True,dependencySelectionComplete=True}
